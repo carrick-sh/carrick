@@ -53,6 +53,7 @@ pub const RUN: [Part; 5] = [
             ladder("kernel_threads"),
             ladder("line"),
             ladder("space"),
+            ladder("stumble"),
         ],
         libraries: &[],
     },
@@ -77,16 +78,10 @@ pub const RUN: [Part; 5] = [
     },
 ];
 /// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
-pub const NOT_YET: [(TestFile, &str); 2] = [
-    (
-        ladder("kernel_times"),
-        "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
-    ),
-    (
-        ladder("stumble"),
-        "it isn't built for arm64 Linux. Three of its tests need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
-    ),
-];
+pub const NOT_YET: [(TestFile, &str); 1] = [(
+    ladder("kernel_times"),
+    "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
+)];
 
 /// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
 /// answer. This list may get shorter, never longer.

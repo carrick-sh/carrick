@@ -118,7 +118,8 @@ impl Row<'_, '_, '_> {
         shared().out[4].store(latest * 1_000_000 / record().counter_hz, Relaxed);
     }
 
-    /// Wherever it is when the kill comes.
+    /// Wherever it is when the kill comes. In every second round one computes for certain by then. Without that, the
+    /// first kill to meet one that computes was anywhere from the 1st to the 319th, so a run could be over before it.
     fn a_kill_ends_a_program(&mut self) {
         for n in 0..rounds() {
             // It waits for the token, which nobody else will ever pass on.
@@ -128,6 +129,9 @@ impl Row<'_, '_, '_> {
             // It never calls, so only an interrupt gets its CPU back.
             let computes = self.toy(toy!("toy_spins"));
             self.has_loaded(&computes);
+            if n % 2 == 0 {
+                the_other_cpu_computes()
+            }
             self.kill_it_computes(&computes, n);
             // It loads, and waits meanwhile.
             let loads = self.launch(Does::SleepOnce);
@@ -161,7 +165,7 @@ impl Row<'_, '_, '_> {
     }
     /// It sleeps on our CPU, goes on at the other one, and computes there. So nobody gets it back but an
     /// interrupt at its new CPU. In every second round the kill waits until it computes for certain, and in the
-    /// others it may come just before that. There are two CPUs, so whatever isn't ours is the other one.
+    /// others it may come just before that.
     ///
     /// Somebody keeps a CPU until it sleeps. So we can only wake where it has slept.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
@@ -181,8 +185,7 @@ impl Row<'_, '_, '_> {
             spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
             assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
             if n % 2 == 0 {
-                let computes = || last_event(1 - here) == Event::EnterUser as u32;
-                spin_until_or("a program has loaded, and never computes", computes)
+                the_other_cpu_computes()
             }
             self.kill_it_computes(&process, n);
             self.give_turn_to(NOBODYS);
@@ -281,4 +284,13 @@ impl Row<'_, '_, '_> {
             round_done();
         }
     }
+}
+
+/// Returns once a program computes on the CPU that isn't ours, and nothing but an interrupt gets it out any more. There
+/// are two CPUs, and we keep ours meanwhile. It must be a program without calls and faults, as `toy_spins` is, or it
+/// would look at its word again by itself.
+fn the_other_cpu_computes() {
+    let other = 1 - Cpu::cpu().id.0;
+    let computes = || last_event(other) == Event::EnterUser as u32;
+    spin_until_or("a program has loaded, and never computes", computes)
 }

@@ -1008,7 +1008,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 
 | Row | Planted |
 |---|---|
-| `a_kill_ends_a_program`, wherever it is: it waits for the token, it computes and never calls, it waits while it loads, or it hasn't begun | `KillTellsNobody`, `NudgeWakesNobody` |
+| `a_kill_ends_a_program`, wherever it is: it waits for the token, it computes and never calls (in every second round for certain), it waits while it loads, or it hasn't begun | `KillTellsNobody`, `NudgeWakesNobody` |
 | `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: somebody keeps the other CPU until it sleeps. In every second round the kill waits until that CPU has noted `EnterUser`, so the program computes for certain | `OnlyItsFirstCpuIsKnown` |
 | `a_call_ends_its_own_program`: a call has an object wait for a time, and that one ends the program, on the way back or while it computes. Its own CPU does that, so nobody sends an interrupt | `LooksBeforeItDrains` |
 | `killed_programs_leave_the_token`. Three programs pass a token on two CPUs, and die at a moment that is another one each time. Two more then pass it on. They call all the time, so they need no interrupt | – |
@@ -1654,7 +1654,7 @@ impl GuestRam { pub fn write(&self, at: Gpa, parts: &[&[u8]]) -> Result<u64, Out
 impl Images { pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]>; }                      // no hypervisor looks into them for a soft CPU
 ```
 
-- **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private.
+- **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private. A CPU that says `Broken` ends the machine: one of its instructions is done by half, and nothing in the engine stops the others.
 - **`GuestRam` and `Images` take over** from `SoftMmuMemory`, `LinearPlacement` and the extents. RAM never moves and never leaves in this design. So nothing retires a frame of the host's, and the row `retire` goes, with `NoWait`.
 - **Each CPU gets its share of one budget for translated code** (#4592): 256 MiB for a CPU and 1 GiB for all of a machine's, unless the embedder says otherwise. `TranslationBudget` has both and the arithmetic, and a CPU keeps within its share already, with everything that it keeps beside the code. `Soft` has to hand the shares out.
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
