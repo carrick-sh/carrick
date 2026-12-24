@@ -7,6 +7,10 @@ use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
+    /// The first thread of a launch is there, and will load its program next. Whoever wants to reach it from elsewhere takes its
+    /// [`process`](Cx::process) and its [`thread`](Cx::thread) here. For a copy, [`ForkReady::commit`](crate::ForkReady::commit)
+    /// gives out both.
+    fn begins(&self, _: &mut Cx<'_, S>) {}
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
     ///
     /// Bare: the number in the CPU's instruction, which Linux never looks at.
@@ -79,8 +83,8 @@ impl<S: Sys> Kinds<S> {
 
 pub struct Launch<S: Sys> {
     pub personality: PersonalityName,
-    /// Only the personality reads it.
-    pub payload: Bytes<S>,
+    /// Only the personality reads it. It's gone once the program has loaded, unless a role keeps it.
+    pub payload: Ref<Bytes<S>>,
     /// Standard input, output and error. `None` is an output that nobody wants. A program that writes there
     /// hears that all of it has gone.
     pub stdio: [Option<Ref<Stream<S>>>; 3],

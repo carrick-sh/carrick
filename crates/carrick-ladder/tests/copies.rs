@@ -216,6 +216,7 @@ fn a_record_is_copied_once() {
 /// `asks` writes so many bytes to standard output, or none. All else that it does is the same.
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod on_carrick {

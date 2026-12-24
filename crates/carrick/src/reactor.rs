@@ -198,6 +198,9 @@ struct Desk {
 struct Line {
     to: Arc<Near>,
     errands: VecDeque<Errand>,
+    /// The last try found no room, and `poll` hasn't said since then that there is some. Each try copies a whole piece,
+    /// so nobody tries in vain.
+    is_full: bool,
 }
 impl Desk {
     fn run(&mut self) {
@@ -221,16 +224,24 @@ impl Desk {
                 let_others_run();
                 self.woken.empty();
             }
+            if over && !wrong!(TheEndTrustsTheLastTry) {
+                // Somebody may have read since then.
+                self.lines.iter_mut().for_each(|line| line.is_full = false);
+            }
             (self.lines).retain_mut(|line| line.go_on(&mut bytes, &self.alarm));
             if over {
                 // Every reader finds the end now.
                 return;
             }
             if wrong!(PipesNeverSleep) && !self.lines.is_empty() {
+                self.lines.iter_mut().for_each(|line| line.is_full = false);
                 continue;
             }
             let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
-            until_ready(full, [self.woken.0.as_raw_fd()]);
+            let ready = until_ready(full, [self.woken.0.as_raw_fd()]);
+            for (line, is_ready) in self.lines.iter_mut().zip(ready) {
+                line.is_full = !is_ready || wrong!(FullForEver);
+            }
         }
     }
     fn take(&mut self, to: Arc<Near>, errand: Errand) {
@@ -239,7 +250,11 @@ impl Desk {
             line.errands.push_back(errand);
         } else {
             let errands = [errand].into();
-            self.lines.push(Line { to, errands });
+            self.lines.push(Line {
+                to,
+                errands,
+                is_full: false,
+            });
         }
     }
 }
@@ -251,11 +266,20 @@ impl Line {
         let closes = self.errands.back().is_some_and(is_close);
         let known = &self.to.known;
         let waits = !known.let_go.load(Relaxed) && (!closes || wrong!(CloseWaitsForAReader));
+        if self.is_full && waits && !wrong!(TriesWhatIsFull) {
+            return true;
+        }
+        self.is_full = false;
         while let Some(errand) = self.errands.front_mut() {
             let became = match &mut errand.what {
+                // Nothing goes after a gap.
+                Some(What::Send(_)) if self.is_full && !wrong!(TriesAllThatIsRefused) => {
+                    Became::Full
+                }
                 Some(What::Send(batch)) => write_all(&self.to.file, batch, bytes),
                 Some(What::Close(_)) | None => Became::Answer(None),
             };
+            self.is_full |= matches!(became, Became::Full);
             let error = match became {
                 Became::Full if waits => return true,
                 Became::Full => Some(HostError::Closed),
@@ -286,7 +310,7 @@ enum Became {
 /// Writes what is there, and then what has come meanwhile.
 fn write_all(mut to: impl Write, batch: &mut Batch, bytes: &mut Vec<u8>) -> Became {
     loop {
-        let done = batch.piece.copy_to(bytes);
+        let done = batch.copy_to(bytes);
         let done = done.and_then(|()| write_some(&mut to, bytes));
         if done
             .as_ref()
@@ -402,11 +426,12 @@ pub(crate) fn dont_block(file: &impl AsRawFd) -> io::Result<()> {
     }
     Ok(())
 }
-/// Until one of these has room, or one of those has something to read. Or its other end has gone.
+/// Until one of these has room, or one of those has something to read. Or its other end has gone. Says of each whether
+/// it's so, in this order.
 pub(crate) fn until_ready(
     room: impl IntoIterator<Item = RawFd>,
     bytes: impl IntoIterator<Item = RawFd>,
-) {
+) -> Vec<bool> {
     let on = |events| {
         move |fd| libc::pollfd {
             fd,
@@ -416,11 +441,14 @@ pub(crate) fn until_ready(
     };
     let bytes = bytes.into_iter().map(on(libc::POLLIN));
     let room = room.into_iter().map(on(libc::POLLOUT));
-    let mut all: Vec<_> = bytes.chain(room).collect();
-    // There are never so many. The caller looks at all of them in any case.
+    let mut all: Vec<_> = room.chain(bytes).collect();
+    // There are never so many.
     let len = libc::nfds_t::try_from(all.len()).unwrap_or(0);
     // SAFETY: there are as many of them, and it changes nothing else.
-    unsafe { libc::poll(all.as_mut_ptr(), len, -1) };
+    let failed = unsafe { libc::poll(all.as_mut_ptr(), len, -1) } < 0;
+    // Then nobody knows, and the caller has to try each.
+    let is_ready = |one: &libc::pollfd| failed || one.revents != 0;
+    all.iter().map(is_ready).collect()
 }
 
 #[cfg(test)]
@@ -494,6 +522,89 @@ mod tests {
         pipes.thread.join().unwrap();
         other.read_to_end(&mut all).unwrap();
         assert_eq!(all[there + 7..], *b"three");
+    }
+    /// Each try copies all that waits, so there is none before somebody reads: not when another program writes, however
+    /// often, and not when more comes for the same pipe.
+    #[test]
+    fn a_full_pipe_is_tried_once() {
+        let pipes = pipes();
+        let ((full, mut reader), (free, _other)) = (pipe(), pipe());
+        let there = pipes.fill(&full);
+        let [first, second] = [(1, &b"one "[..]), (2, b"two")].map(|(slot, bytes)| {
+            let batch = pipes.kernel.sends(slot, bytes);
+            let copies = batch.copies.clone();
+            pipes.reactor.send(full.clone(), batch);
+            copies
+        });
+        for _ in 0..1000 {
+            pipes.send(&free, 3, b"x");
+            assert_eq!(pipes.kernel.hears(), (3, 1, None));
+        }
+        let copies = [&first, &second].map(|copies| copies.load(Relaxed));
+        assert_eq!(copies, [1, 0], "copies, and nobody has read");
+
+        reader.read_exact(&mut vec![0; there]).unwrap();
+        assert_eq!(pipes.kernel.hears(), (1, 4, None));
+        assert_eq!(pipes.kernel.hears(), (2, 3, None));
+        let mut all = [0; 7];
+        reader.read_exact(&mut all).unwrap();
+        assert_eq!(all, *b"one two");
+        let copies = [&first, &second].map(|copies| copies.load(Relaxed));
+        assert_eq!(copies, [2, 1], "copies, and somebody has read once");
+    }
+    /// One try says it for all of them. A close behind them still works.
+    #[test]
+    fn once_let_go_one_try_is_enough() {
+        let pipes = pipes();
+        let ((full, _reader), (free, _other)) = (pipe(), pipe());
+        pipes.fill(&full);
+        let copies = [1, 2, 3].map(|slot| {
+            let batch = pipes.kernel.sends(slot, b"it waits");
+            let copies = batch.copies.clone();
+            pipes.reactor.send(full.clone(), batch);
+            copies
+        });
+        // The thread has tried the first before it answers this.
+        pipes.send(&free, 4, b"free");
+        assert_eq!(pipes.kernel.hears(), (4, 4, None));
+        pipes.reactor.let_go(&full.known);
+        for slot in 1..=3 {
+            assert_eq!(pipes.kernel.hears(), (slot, 0, CLOSED));
+        }
+        let copies = copies.map(|copies| copies.load(Relaxed));
+        assert_eq!(copies, [2, 0, 0], "copies for a pipe that is full");
+        pipes.reactor.close(full, pipes.kernel.reply_to(5));
+        assert_eq!(pipes.kernel.hears(), (5, 0, None));
+    }
+    /// A pipe was full, somebody reads, and the end comes before the thread has heard of that.
+    #[test]
+    fn the_end_tries_once_more() {
+        let kernel = Kernel::new();
+        let (near, mut reader) = pipe();
+        let (asks, asked) = mpsc::channel();
+        let (_wake, woken) = Wake::new().unwrap();
+        let errand = Errand {
+            what: Some(What::Send(kernel.sends(1, b"it fits"))),
+            known: near.known.clone(),
+        };
+        let line = Line {
+            to: near,
+            errands: [errand].into(),
+            is_full: true,
+        };
+        let mut desk = Desk {
+            asked,
+            woken,
+            lines: vec![line],
+            alarm: threads::no_alarm(),
+        };
+        asks.send(Ask::End).unwrap();
+        desk.run();
+        drop(desk);
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"it fits", "there was room, and it's lost");
+        assert_eq!(kernel.hears(), (1, 7, None));
     }
     /// A program that writes on while the host is at what it wrote before.
     struct Meanwhile<F>(Vec<u8>, F);

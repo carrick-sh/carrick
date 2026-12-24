@@ -63,7 +63,14 @@ pub mod host;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod interrupts;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod isa;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod machine;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -112,6 +119,8 @@ pub use cpu_profile::{Feature, GUEST_CPU_PROFILE, GuestCpuProfile};
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use isa::*;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use machine::{Soft, SoftCpu};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

@@ -1,8 +1,8 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
     AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, MOST_TURNS, Machine, NOBODY, OURS, ROW,
-    Row, SLEPT_ON, late, left, record, ring_at, round_done, rounds, shared, takes_a_busy_lock,
-    total, turn,
+    Row, SLEPT_ON, last_event, late, left, record, ring_at, round_done, rounds, shared, spin_until,
+    takes_a_busy_lock, total, turn,
 };
 use carrick_arch::{Arch, KernelStack};
 use carrick_kernel::Launch;
@@ -12,7 +12,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{Platform, SpinLock, Ticks, Until};
-use carrick_wire::{Count, End, How, StartError, bytes_of};
+use carrick_wire::{Count, End, Event, How, StartError, bytes_of};
 use core::{
     cell::Cell,
     hint::spin_loop,
@@ -25,6 +25,7 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     match test {
         "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
         "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
+        "a_sleeping_cpu_is_woken_once" => row.a_sleeping_cpu_is_woken_once(),
         "a_load_that_fails_ends_the_process" => row.a_load_that_fails_ends_the_process(),
         "a_launch_without_memory" => row.a_launch_without_memory(),
         "a_process_ends_in_order" => row.a_process_ends_in_order(),
@@ -46,6 +47,27 @@ impl Row<'_, '_, '_> {
         self.together([Does::Pass(0, times), Does::PassAwake(1, times)]);
         // Here one CPU does nearly all of it. The other wakes, and finds nothing.
         self.together([Does::Pass(0, times), Does::Pass(1, times)]);
+    }
+    /// We never sleep, and the other CPU has nothing but a program that waits for us. So each time that we let it go on, its CPU
+    /// sleeps, and it takes one wake. Nobody wakes anybody for us.
+    fn a_sleeping_cpu_is_woken_once(&mut self) {
+        // Once more, so that the program has run before the first round. Its CPU has slept before that too, and we couldn't tell.
+        let other = self.launch(Does::Pass(0, rounds() + 1));
+        for round in 0..=rounds() {
+            if round != 0 {
+                let other = 1 - Cpu::cpu().id.0;
+                spin_until(|| last_event(other) == Event::Idle as u32)
+            }
+            let before = total(Count::Wake);
+            self.give_turn_to(0);
+            spin_until(|| turn().try_now(self.at, &1).is_some());
+            let wakes = total(Count::Wake) - before;
+            assert!(
+                round == 0 || wakes == 1,
+                "{wakes} wakes for one thread, and its CPU was asleep"
+            )
+        }
+        self.end_of(&other);
     }
     fn a_load_that_fails_ends_the_process(&mut self) {
         for _ in 0..rounds() {
@@ -90,9 +112,12 @@ impl Row<'_, '_, '_> {
                 }
             }
         }
-        // Its payload, both roles, the container, the space's frame and the space, the process, its place in the
-        // container, and the thread.
-        assert_eq!(places, 0b1_1111_1111, "a launch has failed at these places");
+        // Its payload, and what all who have that share; both roles, the container, the space's frame and the space, the
+        // process, its place in the container, and the thread.
+        assert_eq!(
+            places, 0b11_1111_1111,
+            "a launch has failed at these places"
+        );
         all.give_back(self.at);
         round_done()
     }
@@ -102,8 +127,9 @@ impl Row<'_, '_, '_> {
         let got = || total(Count::PieceOut) + total(Count::FrameOut);
         let before = got();
         let does = Does::End(StartError::BadProgram).words();
-        let Ok(payload) = Bytes::new(self.at, bytes_of(&does)) else {
-            return Some(0);
+        let payload = Bytes::new(self.at, bytes_of(&does));
+        let Ok(payload) = payload.and_then(|payload| payload.share(self.at)) else {
+            return Some(got() - before);
         };
         let what = Launch {
             personality: ROW,

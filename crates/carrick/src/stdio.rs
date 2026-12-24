@@ -213,7 +213,9 @@ fn write(to: &File, bytes: &[u8]) -> io::Result<usize> {
         match write_some(to, bytes) {
             // Somebody has made it so, and we leave it like that.
             Err(why) if why.kind() == ErrorKind::WouldBlock && wrong!(LentNeverSleeps) => {}
-            Err(why) if why.kind() == ErrorKind::WouldBlock => until_ready([to.as_raw_fd()], []),
+            Err(why) if why.kind() == ErrorKind::WouldBlock => {
+                until_ready([to.as_raw_fd()], []);
+            }
             done => return done,
         }
     }

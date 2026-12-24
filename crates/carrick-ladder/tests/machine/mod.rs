@@ -2,9 +2,11 @@
 use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes as passes_on, run_told};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_kvm::{Kvm as Machine, KvmOptions};
 use carrick_machine::{Backend, Crash, HaltCode};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use carrick_soft_arm64::Soft as Machine;
 use carrick_wire::BootRecord;
 use std::sync::{Mutex, PoisonError};
 
@@ -15,11 +17,11 @@ pub fn kernel(bin: &str, tests: &'static [TestSpec]) -> TestKernel {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_arch = "x86_64")]
 const OPTIONS: <Machine as Backend>::Options = KvmOptions {
     kick_signal: libc::SIGUSR1,
 };
-#[cfg(target_os = "macos")]
+#[cfg(target_arch = "aarch64")]
 const OPTIONS: <Machine as Backend>::Options = ();
 
 /// One machine at a time: a Mac has one for each process, and each test wants its CPUs to itself.

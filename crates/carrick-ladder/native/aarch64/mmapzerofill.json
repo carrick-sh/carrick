@@ -1,7 +1,7 @@
 {
   "program": "mmapzerofill",
   "arch": "aarch64",
-  "program_sha256": "5d1efabeeb28683355e88688e9cd7ae8e260452b6a2cdc62a4af0ee475c19b4c",
+  "program_sha256": "406c0f810b0d2231e4fe32f8a46376e15557164ae837ad16a32787eba815a4c9",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,22 @@
   "stdout": "second_mmap_ok=true\nanon_mmap_is_zero_filled=true\nno_stale_bytes_leaked=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      215,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
 }

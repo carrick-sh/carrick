@@ -41,7 +41,11 @@ mod stdio;
 mod threads;
 
 pub use api::*;
+#[doc(hidden)]
+pub use carrick_machine::Noted;
 pub use carrick_machine::{BadKernel, Crash, RegisterFile, Wreck};
+#[doc(hidden)]
+pub use carrick_wire::Event;
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};
 pub use stdio::Lent;
 

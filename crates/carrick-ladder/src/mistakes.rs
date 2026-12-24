@@ -115,6 +115,28 @@ carrick_wire::mistakes! {
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
+    /// A program has never been refused a call, and neither its record nor the list says so.
+    NobodyIsMissedOnTheList => ["carrick-ladder refused::tests::who_isnt_asked_is_on_the_list"
+        says "nobody misses `new`"];
+    /// A program stays on the list of those that were never asked, although it has been.
+    TheListKeepsWhoIsDone => ["carrick-ladder refused::tests::whoever_has_been_asked_leaves_the_list"
+        says "`done` can stay"];
+    /// Nobody heard the last call that a program made, and its record looks like any other.
+    ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
+    /// A test's folder is still there when the test is over.
+    AFolderStays => ["carrick-ladder folder::tests::nothing_is_left_of_a_folder" says "stays behind"];
+    /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.
+    ANewChildForks => ["carrick-ladder meetings::tests::a_new_childs_first_fault_is_no_fork"
+        says "it has only begun"];
+    /// Whoever waits in a call and sleeps has no CPU, and what the next one does there is still that call.
+    SleepersAreStillAtIt => ["carrick-ladder meetings::tests::a_call_ends_where_its_caller_falls_asleep"
+        says "it slept"];
+    /// A CPU has had the lock after a call was over, and that call has met somebody all the same.
+    WhoeverHasTheLockIsInACall => ["carrick-ladder meetings::tests::two_calls_meet_if_one_has_what_the_other_wants"
+        says "after 3 notes"];
+    /// A storm that is too small has the meetings of the one before it.
+    AStormBeginsWithTheLastOne => ["carrick-ladder meetings::tests::what_was_before_doesnt_count"
+        says "that was before"];
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
