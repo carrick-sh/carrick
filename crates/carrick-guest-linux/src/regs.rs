@@ -5,7 +5,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, UserRegs};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu, Feature};
+use carrick_linux_abi::{Answer, Call, Cpu, Feature, Word};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -24,6 +24,8 @@ pub trait LinuxRegs: UserRegs {
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
+    /// Where the program's stack is now. It can be any number.
+    fn sp(&self) -> Word;
 }
 /// The one that a program of this machine runs on.
 pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
@@ -45,6 +47,9 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn sp(&self) -> Word {
+        Word::from(self.rsp)
+    }
 }
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_arm64::Regs {
@@ -65,5 +70,8 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     fn answer(&mut self, a: Answer) {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
     }
 }

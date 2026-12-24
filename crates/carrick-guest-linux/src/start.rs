@@ -1,18 +1,90 @@
 //! What a C library asks for before `main`, and what a program can ask about the system.
 //!
-//! None of it is written yet. Each declaration has its call's arguments in the order of its man page.
+//! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, Place, PlaceOrNull, Undecided, arguments,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided, arguments,
     linux::{Early, LinuxThread},
 };
+use carrick_arch::Arch;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, Rlimit, Tid, Utsname, Word};
+use carrick_linux_abi::{
+    ByteCount, Limit, Limits, Resource, Rlimit, RobustList, Tid, UtsText, Utsname, Word,
+};
 use carrick_mem::Sys;
+use carrick_sync::{At, Law, Level, Locked, ObjectL};
+use carrick_wire::{must, wrong};
+use core::ffi::CStr;
 
-#[derive(Default)]
-pub(crate) struct OfProcess {}
-#[derive(Default)]
-pub(crate) struct OfThread {}
+/// A child begins with a copy: fork(2).
+pub(crate) struct OfProcess<S: Sys> {
+    limits: Locked<AllLimits, ObjectL, S>,
+}
+struct AllLimits(Limits);
+impl Law for AllLimits {
+    /// Each has a law of its own, and [`Rlimit::may_become`] is that.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Default for OfProcess<S> {
+    fn default() -> Self {
+        let limits = Locked::new(AllLimits(Limits::new(first_limit)));
+        OfProcess { limits }
+    }
+}
+/// What the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
+fn first_limit(of: Resource) -> Rlimit {
+    let both = |of| Rlimit {
+        soft: Limit(of),
+        hard: Limit(of),
+    };
+    let without = Rlimit {
+        soft: Limit::INFINITY,
+        hard: Limit::INFINITY,
+    };
+    match of {
+        Resource::Stack => Rlimit {
+            soft: Limit(8 << 20),
+            ..without
+        },
+        Resource::Core => Rlimit {
+            soft: Limit(0),
+            ..without
+        },
+        Resource::OpenFiles => Rlimit {
+            soft: Limit(1024),
+            hard: Limit(1 << 19),
+        },
+        Resource::LockedMemory => both(8 << 20),
+        Resource::PendingSignals => both(1 << 16),
+        Resource::MessageQueues => both(819_200),
+        Resource::Nice | Resource::RealtimePriority => both(0),
+        Resource::Cpu
+        | Resource::FileSize
+        | Resource::Data
+        | Resource::Rss
+        | Resource::Processes
+        | Resource::AddressSpace
+        | Resource::FileLocks
+        | Resource::RealtimeTime => without,
+    }
+}
+
+/// A new thread begins without one, and so does a child.
+pub(crate) struct OfThread<S: Sys> {
+    robust: Locked<Robust, ObjectL, S>,
+}
+/// Where the list of the locks begins that a thread still has when it ends, as it says itself. Nobody looks there yet: that
+/// comes with the futexes in slice 4.
+struct Robust(Word);
+impl Law for Robust {
+    /// Linux takes any number.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Default for OfThread<S> {
+    fn default() -> Self {
+        let robust = Locked::new(Robust(Word::ZERO));
+        OfThread { robust }
+    }
+}
 
 arguments! {
     pub(crate) unwritten struct ArchPrctlArgs {
@@ -42,21 +114,24 @@ pub(crate) fn set_tid_address<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    pub(crate) unwritten struct SetRobustListArgs {
+    pub(crate) struct SetRobustListArgs {
         head: Word,
-        len: Undecided,
+        len: LengthOf<RobustList>,
     }
 }
-/// set_robust_list(2)
+/// set_robust_list(2). Only the length can be wrong (EINVAL). Linux doesn't look where the list is.
 pub(crate) fn set_robust_list<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: SetRobustListArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SetRobustListArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    args.len.read()?;
+    let head = args.head.read();
+    (me.start.robust).with(&mut cx.at, |now, _| now.0 = head);
+    Ok(())
 }
 arguments! {
-    pub(crate) unwritten struct GetRobustListArgs {
+    pub(crate) struct GetRobustListArgs {
         who: Option<Tid> | ESRCH,
         head: Place<Word>,
         len: Place<Word>,
@@ -65,12 +140,21 @@ arguments! {
 /// get_robust_list(2). An `Option<Tid>` says whose, and `None` is the caller. Nobody there (ESRCH) comes before the places
 /// (EFAULT). The length goes first: if that place is bad, there is no `head` either, and if only `head` is, the length is
 /// there.
+///
+/// Threads have no numbers yet. So whoever names one hears that this isn't written.
 pub(crate) fn get_robust_list<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: GetRobustListArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    if args.who.read()?.is_some() {
+        return Err(Early::Unwritten);
+    }
+    let head = me.start.robust.with(&mut cx.at, |now, _| now.0);
+    let len = Word::from(size_of::<RobustList>() as u64);
+    args.len.read().put(cx, len)?;
+    args.head.read().put(cx, head)?;
+    Ok(())
 }
 arguments! {
     pub(crate) unwritten struct RseqArgs {
@@ -89,23 +173,71 @@ pub(crate) fn rseq<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    pub(crate) unwritten struct Prlimit64Args {
+    pub(crate) struct Prlimit64Args {
         who: Option<Tid> | ESRCH,
-        what: Undecided,
+        what: Resource | EINVAL,
         new: PlaceOrNull<Rlimit>,
         old: PlaceOrNull<Rlimit>,
     }
 }
 /// prlimit(2). An `Option<Tid>` says whose, and `None` is the caller.
 ///
-/// Linux's order: the new limit (EFAULT), who (ESRCH), what (EINVAL), then what is in the new limit (EINVAL). If the place
-/// for the old one is bad, it's EFAULT, and the new one holds all the same.
+/// Linux's order: the new limit (EFAULT), who (ESRCH), what (EINVAL), then what is in the new limit (EINVAL, EPERM). If the
+/// place for the old one is bad, it's EFAULT, and the new one holds all the same.
+///
+/// A limit that a program sets has to hold. So as long as [`nobody_holds_it`], setting it isn't written. Nor is another
+/// process's, because they have no numbers yet.
 pub(crate) fn prlimit64<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: Prlimit64Args,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Prlimit64Args,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    let new = args.new.read().map(|from| from.get(cx)).transpose()?;
+    if args.who.read()?.is_some() {
+        return Err(Early::Unwritten);
+    }
+    let what = args.what.read()?;
+    let old = me.process.start.limits.with(&mut cx.at, |all, _| {
+        let old = all.0.of(what);
+        if let Some(new) = new {
+            old.may_become(new)?;
+            if new != old && nobody_holds_it(what) {
+                return Err(Early::Unwritten);
+            }
+            all.0.set(what, new)
+        }
+        Ok(old)
+    })?;
+    if let Some(to) = args.old.read() {
+        to.put(cx, old)?
+    }
+    Ok(())
+}
+/// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
+/// here.
+fn nobody_holds_it(what: Resource) -> bool {
+    match what {
+        // Nobody counts a process's memory, its time or its children yet.
+        Resource::Cpu | Resource::Data | Resource::Processes | Resource::AddressSpace => {
+            !wrong!(ALimitThatNobodyHolds)
+        }
+        // For the next program, as on Linux. This one has its stack already, and it's 8 MiB long whatever the limit says.
+        Resource::Stack => false,
+        // `descriptors` goes by it.
+        Resource::OpenFiles => false,
+        // Linux goes by it no more: getrlimit(2).
+        Resource::Rss => false,
+        // There is nothing yet that a program could have too much of.
+        Resource::FileSize
+        | Resource::Core
+        | Resource::LockedMemory
+        | Resource::FileLocks
+        | Resource::PendingSignals
+        | Resource::MessageQueues
+        | Resource::Nice
+        | Resource::RealtimePriority
+        | Resource::RealtimeTime => false,
+    }
 }
 arguments! {
     pub(crate) unwritten struct GetrandomArgs {
@@ -122,15 +254,30 @@ pub(crate) fn getrandom<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    pub(crate) unwritten struct UnameArgs {
-        to: Place<Utsname>,
-    }
+    pub(crate) struct UnameArgs { to: Place<Utsname> }
 }
-/// uname(2)
+/// Which Linux a program thinks this is. The only place that has it.
+///
+/// Programs compare the numbers with what they need, so they are those of a real one. And it says that it's carrick.
+const RELEASE: &CStr = c"6.12.0-carrick";
+/// uname(2). The host's name is ours until there are UTS namespaces, and "(none)" is what Linux says without a domain.
 pub(crate) fn uname<S: Sys>(
-    _: &mut Cx<'_, S>,
+    cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: UnameArgs,
-) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    args: UnameArgs,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let text = |text: &CStr| must(UtsText::new(text), "all of ours are short");
+    let names = Utsname {
+        system: text(c"Linux"),
+        node: text(c"carrick"),
+        release: text(RELEASE),
+        version: text(c"#1 SMP"),
+        machine: text(<S::A as Arch>::Regs::PLATFORM),
+        domain: text(c"(none)"),
+    };
+    args.to.read().put(cx, names)?;
+    Ok(())
 }

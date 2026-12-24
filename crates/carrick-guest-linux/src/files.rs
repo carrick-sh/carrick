@@ -1,6 +1,6 @@
 //! Descriptors, and what a program does with an open file. `write` has a file of its own.
 //!
-//! None of it is written yet. Each declaration has its call's arguments in the order of its man page.
+//! Only `umask` is written yet. Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, Place, PlaceOrNull, PollList, ReadOrWriteBuffer,
     Undecided, WritevPieces, arguments,
@@ -12,9 +12,24 @@ use carrick_linux_abi::{
     Answer, ByteCount, Cpu, Dup3Flags, Fd, ReadyCount, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::Sys;
+use carrick_sync::{At, Law, Level, Locked, ObjectL};
+use core::mem::replace;
 
-#[derive(Default)]
-pub(crate) struct OfProcess {}
+pub(crate) struct OfProcess<S: Sys> {
+    /// A child begins with a copy: umask(2).
+    mask: Locked<Mask, ObjectL, S>,
+}
+struct Mask(Umask);
+impl Law for Mask {
+    /// Any will do.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Default for OfProcess<S> {
+    fn default() -> Self {
+        let mask = Locked::new(Mask(Umask::USUAL));
+        OfProcess { mask }
+    }
+}
 #[derive(Default)]
 pub(crate) struct OfThread {}
 
@@ -168,17 +183,17 @@ pub(crate) fn ppoll<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    pub(crate) unwritten struct UmaskArgs {
-        mask: Umask,
-    }
+    pub(crate) struct UmaskArgs { mask: Umask }
 }
 /// umask(2). It answers the mask from before.
 pub(crate) fn umask<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: UmaskArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: UmaskArgs,
 ) -> Result<Umask, Early> {
-    Err(Early::Unwritten)
+    let new = args.mask.read();
+    let mask = &me.process.files.mask;
+    Ok(mask.with(&mut cx.at, |now, _| replace(&mut now.0, new)))
 }
 
 /// `ppoll`'s own declaration has room for what it does with the time. This only has to build. Its name begins with `_`

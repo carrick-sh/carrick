@@ -8,7 +8,7 @@ use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
 use core::fmt::Write;
 
-/// For one kernel. Two of its calls do something so far, `write` and `exit_group`.
+/// For one kernel. A program can write, say and hear what it will need before its `main`, and end.
 pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
@@ -47,7 +47,7 @@ where
             files: Default::default(),
             pipe: Default::default(),
             memory: Default::default(),
-            signal: Default::default(),
+            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
         let process = Ref::new(at, &self.processes, process)?;
@@ -106,8 +106,8 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
-    pub(crate) signal: signal::OfThread,
-    pub(crate) start: start::OfThread,
+    pub(crate) signal: signal::OfThread<S>,
+    pub(crate) start: start::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -152,11 +152,11 @@ pub(crate) struct LinuxProcess<S: Sys> {
     /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
     pub(crate) out: [Option<Ref<Stream<S>>>; 2],
     pub(crate) family: family::OfProcess,
-    pub(crate) files: files::OfProcess,
+    pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess,
-    pub(crate) start: start::OfProcess,
+    pub(crate) signal: signal::OfProcess<S>,
+    pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

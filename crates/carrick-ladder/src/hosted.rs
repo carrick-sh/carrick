@@ -8,7 +8,7 @@ use carrick_arch::CpuId;
 use carrick_cpu_x86::Regs;
 use carrick_guest_linux::{Arg, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
-use carrick_linux_abi::{Answer, Call, Feature, X86_64};
+use carrick_linux_abi::{Answer, Call, Feature, Word, X86_64};
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
@@ -62,6 +62,9 @@ impl LinuxRegs for FakeRegs {
     }
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register()
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
     }
 }
 fn as_on_x86(regs: &FakeRegs) -> Regs {

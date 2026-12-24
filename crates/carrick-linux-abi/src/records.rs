@@ -3,12 +3,12 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, FdWord, FromAnyArg, FromArg, Pid, Signal, SignalSet, Status,
+    Answer, Cpu, Errno, FdWord, FromAnyArg, FromArg, Pid, Signal, SignalSet, Status,
     call::only_here::OnlyHere,
 };
 use carrick_arch::UserVa;
-use carrick_wire::{Record, Writer, check, low_half, record, wrong};
-use core::{ffi::CStr, mem::offset_of, time::Duration};
+use carrick_wire::{Record, Writer, check, low_half, must, record, wrong};
+use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
 /// there are no two ways to read the answer. And [`NONE`](PollEvents::NONE) is no flag: whether it's set has no answer.
@@ -207,6 +207,10 @@ record! {
 /// the ones from before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Umask(u32);
+impl Umask {
+    /// A program's first, unless whoever starts it says otherwise: only the owner may write.
+    pub const USUAL: Umask = Umask(0o022);
+}
 impl OnlyHere for Umask {}
 impl FromAnyArg for Umask {
     fn from_any_arg(raw: u64) -> Umask {
@@ -366,6 +370,87 @@ impl UtsText {
 impl Limit {
     pub const INFINITY: Limit = Limit(u64::MAX);
 }
+impl Rlimit {
+    /// Whether a process that has this one may have `new` instead, if it isn't allowed more than others:
+    /// `CAP_SYS_RESOURCE` in capabilities(7). No program has that here.
+    pub fn may_become(self, new: Rlimit) -> Result<(), Errno> {
+        if new.soft.0 > new.hard.0 && !wrong!(SoftAboveHard) {
+            return Err(Errno::EINVAL);
+        }
+        if new.hard.0 > self.hard.0 && !wrong!(AnybodyRaisesALimit) {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+}
+/// What a process may only have so much of. getrlimit(2) has the names, and says what each counts.
+macro_rules! resources {
+    ($($name:ident = $number:literal,)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Resource { $($name,)+ }
+        impl Resource {
+            /// In the order of their numbers.
+            pub const ALL: &[Resource] = &[$(Resource::$name,)+];
+            /// Bare: the number that a program has for it.
+            pub const fn number(self) -> u32 {
+                match self { $(Resource::$name => $number,)+ }
+            }
+        }
+        /// Only the low half counts. Anything else is EINVAL.
+        impl FromArg for Resource {
+            fn from_arg(raw: u64) -> Option<Resource> {
+                match low_half(raw) {
+                    $($number => Some(Resource::$name),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+resources! {
+    Cpu = 0,
+    FileSize = 1,
+    Data = 2,
+    Stack = 3,
+    Core = 4,
+    Rss = 5,
+    Processes = 6,
+    OpenFiles = 7,
+    LockedMemory = 8,
+    AddressSpace = 9,
+    FileLocks = 10,
+    PendingSignals = 11,
+    MessageQueues = 12,
+    Nice = 13,
+    RealtimePriority = 14,
+    RealtimeTime = 15,
+}
+impl OnlyHere for Resource {}
+/// How much a process may have of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits([Rlimit; Resource::ALL.len()]);
+impl Limits {
+    pub fn new(mut of: impl FnMut(Resource) -> Rlimit) -> Limits {
+        let mut all = Resource::ALL.iter();
+        Limits(from_fn(|_| of(*must(all.next(), HAS_ONE))))
+    }
+    pub fn of(&self, what: Resource) -> Rlimit {
+        *must(self.0.get(what.number() as usize), HAS_ONE)
+    }
+    pub fn set(&mut self, what: Resource, to: Rlimit) {
+        *must(self.0.get_mut(what.number() as usize), HAS_ONE) = to
+    }
+}
+const HAS_ONE: &str = "every resource has a limit";
+record! {
+    /// What set_robust_list(2) points to: `struct robust_list_head`, in get_robust_list(2). Nobody looks into it before
+    /// there are futexes, but its length is asked for and told.
+    pub struct RobustList {
+        first: Word,
+        futex_offset: Word,
+        pending: Word,
+    }
+}
 
 // Signals.
 record! {
@@ -414,6 +499,27 @@ flags! {
 impl SigAction {
     pub const DEFAULT: Word = Word(0);
     pub const IGNORE: Word = Word(1);
+    /// What a new program wants done with each of them.
+    pub const NONE: SigAction = SigAction {
+        handler: SigAction::DEFAULT,
+        flags: SigActionFlags::NONE,
+        restorer: Word::ZERO,
+        mask: SignalSet::EMPTY,
+    };
+    /// What Linux makes of one that a program passes, and says when it's asked: only flags that it knows, and no signal in
+    /// the mask that is [`unstoppable`](SignalSet::unstoppable).
+    #[must_use]
+    pub fn kept(self) -> SigAction {
+        let mut flags = self.flags.only(SigActionFlags::ALL);
+        if wrong!(EveryActionFlagIsKept) {
+            flags = self.flags
+        }
+        SigAction {
+            flags,
+            mask: self.mask.without(SignalSet::unstoppable()),
+            ..self
+        }
+    }
 }
 impl SigStackFlags {
     /// Whether a program wants to have no other stack from now on. `None` is EINVAL.
@@ -437,6 +543,45 @@ impl SigStack {
             _gap: 0,
             len,
         }
+    }
+    /// What a new program has, and what `sigaltstack` says after somebody has disabled it.
+    pub const NONE: SigStack = SigStack::new(
+        Word::ZERO,
+        SigStackFlags(SigStackFlag::DISABLE.0),
+        Word::ZERO,
+    );
+    /// What Linux makes of one that a program passes. Of the flags only `AUTODISARM` stays, and `DISABLE`. Then nothing is
+    /// left of the place.
+    pub fn kept<C: Cpu>(self) -> Result<SigStack, Errno> {
+        let disarms = self.flags.only(SigStackFlag::AUTODISARM.into());
+        match self.flags.disables() {
+            None => Err(Errno::EINVAL),
+            Some(true) => Ok(SigStack {
+                flags: disarms.with(SigStackFlag::DISABLE),
+                ..SigStack::NONE
+            }),
+            Some(false) if self.is_long_enough::<C>() || wrong!(AnyStackIsLongEnough) => {
+                Ok(SigStack::new(self.base, disarms, self.len))
+            }
+            Some(false) => Err(Errno::ENOMEM),
+        }
+    }
+    /// Whether a thread with this `sp` is on it. `sp` can be where the stack ends, because it's empty then, but not where it
+    /// begins. With `AUTODISARM` a thread is never on it, because a handler begins without one.
+    pub fn is_under(self, sp: Word) -> bool {
+        let used = sp.0.checked_sub(self.base.0);
+        let inside =
+            used.is_some_and(|used| (used > 0 || wrong!(AFullStackIsInUse)) && used <= self.len.0);
+        inside && !self.flags.has(SigStackFlag::AUTODISARM)
+    }
+    /// What `sigaltstack` says about it to a thread with this `sp`.
+    #[must_use]
+    pub fn seen_from(self, sp: Word) -> SigStack {
+        if self.is_under(sp) {
+            let flags = self.flags.with(SigStackFlag::ONSTACK);
+            return SigStack { flags, ..self };
+        }
+        self
     }
     /// If not, sigaltstack(2) answers ENOMEM. For a stack that is [`disabled`](SigStackFlags::disables) any length will do.
     pub fn is_long_enough<C: Cpu>(self) -> bool {
