@@ -16,6 +16,8 @@ carrick_wire::mistakes! {
     WindowsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an exclusive wrote to it"] only_on "aarch64-linux";
     /// `TLBI` is only for the CPU that runs it.
     FlushTellsNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
+    /// A CPU that has missed more flushes than anybody remembers takes the last ones for all of them.
+    OldFlushesAreForgotten => ["carrick-soft-arm64 a_cpu_that_was_away_hears_of_each_flush" says "it read a page that was gone"] only_on "aarch64-linux";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.
@@ -34,10 +36,14 @@ carrick_wire::mistakes! {
     IsbSeesNoNewCode => ["carrick-soft-arm64 rewrite_behind_isb" says "it called code that was gone"] only_on "aarch64-linux";
     /// `DMB` does nothing.
     BarrierDropped => ["carrick-soft-arm64 sb_dmb" says "both missed the other's store"] only_on "aarch64-linux";
-    /// Translated code doesn't look whether the stack pointer is a multiple of 16.
+    /// A block runs with tables of links of another size than its code has.
+    BlocksForAnyTable => ["carrick-soft-arm64 dispatch::tests::a_block_runs_only_with_tables_of_its_size" says "a block for other tables ran"];
+    /// A translated load or store doesn't look whether the stack pointer is a multiple of 16.
     OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A loop in one block looks for itself in the table each time.
     LoopsLookForThemselves => ["carrick-soft-arm64 a_loop_in_one_block_goes_straight_back" says "it looked for itself"];
+    /// The same for an exclusive window, which has a check of its own.
+    OddStackWindowIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A block goes, and a link to it still holds its memory.
     LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
     /// The same, for the address spaces that aren't running.

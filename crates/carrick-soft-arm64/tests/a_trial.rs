@@ -74,10 +74,7 @@ fn profile(built: &[(&str, &str, Option<String>)]) {
     let home = concat!(env!("CARGO_MANIFEST_DIR"), "/../carrick-ladder");
     // So that the kernel is built before.
     sh(&format!("cd {home} && {exe} --exact hello_makes_exactly_these_requests | tail -2"));
-    for test in [
-        "a_call_that_does_nothing_costs_nothing",
-        "a_token_between_two_cpus",
-    ] {
+    for test in ["a_token_between_two_cpus"] {
         sh(&format!(
             "cd {home} && perf record -e cpu-clock -F 499 -o /tmp/p.data -- timeout 10 {exe} --exact {test} 2>&1 | tail -3; \
              perf report -i /tmp/p.data --no-children --stdio -F overhead,dso 2>/dev/null | grep -v '^$' | grep -v '^#' | head -5; perf report -i /tmp/p.data --no-children --stdio --percent-limit 0.6 -F overhead,sym 2>/dev/null | grep -v '^$' | head -70"
@@ -92,21 +89,21 @@ fn trial() {
         .args(["-c", "lscpu | head -20; nproc"])
         .status();
     let files = [
-        ("carrick-ladder", "kernel_threads"),
-        ("carrick-ladder", "kernel_idle_check"),
-        ("carrick-ladder", "memory"),
-        ("carrick-ladder", "space"),
         ("carrick-ladder", "shared"),
         ("carrick-ladder", "load"),
         ("carrick-ladder", "code"),
         ("carrick", "machine"),
         ("carrick-soft-arm64", "adapter"),
         ("carrick-ladder", "kernel_family"),
+        ("carrick-ladder", "space"),
+        ("carrick-ladder", "kernel_threads"),
         ("carrick-ladder", "kernel_programs"),
         ("carrick-ladder", "ladder"),
         ("carrick-ladder", "kernel"),
-        ("carrick-ladder", "linux_too"),
         ("carrick-ladder", "line"),
+        ("carrick-ladder", "linux_too"),
+        ("carrick-ladder", "kernel_idle_check"),
+        ("carrick-ladder", "memory"),
         ("carrick-bare", "arm64"),
     ];
     let built: Vec<_> = files

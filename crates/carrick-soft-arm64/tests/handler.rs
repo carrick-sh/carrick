@@ -199,9 +199,12 @@ fn an_odd_stack_pointer_faults_where_the_kernel_wants_it() {
         0xfd40_03e0,
         0x4c40_73e0,
     ];
+    // ldadd x9, x10, [sp]; cas x9, x10, [sp]. Programs don't have them on this CPU.
+    let atomics = [0xf829_03ea, 0xc8a9_7fea];
     let prefetch = 0xf980_03e0;
     for (el, bit) in [(0, 0), (0, 8), (0, 16), (1, 0), (1, 8), (1, 16)] {
-        for word in words.into_iter().chain([prefetch]) {
+        let atomics = atomics.iter().filter(|_| el == 1);
+        for &word in words.iter().chain(atomics).chain([&prefetch]) {
             let mut r = if el == 0 { Rig::el0() } else { Rig::el1() };
             r.cpu
                 .write_operand(OperandRegister::Sp, RegisterValue(0x1_1008));

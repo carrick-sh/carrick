@@ -363,6 +363,24 @@ fn an_exclusive_is_of_a_frame() {
     assert!(same.1 > 0, "a window that never passes shows nothing");
 }
 
+/// A CPU that isn't running can't be told of a flush. When it comes back, it drops what every one of them named, and all it
+/// has if there were too many.
+#[test]
+fn a_cpu_that_was_away_hears_of_each_flush() {
+    let _one = one();
+    for others in [0, 1, 62, 63, 64, 65, 300] {
+        let sees = Machine::new().sees_the_new_page(others);
+        assert!(sees, "it read a page that was gone, {others} flushes later");
+    }
+}
+/// A flush of one page leaves the others alone. The kernel flushes pages all the time.
+#[test]
+fn a_flush_is_for_what_it_names() {
+    let _one = one();
+    let [few, many] = [1, 100].map(|flushes| Machine::new().walks_beside_flushes(flushes));
+    assert_eq!(few, many, "each flush cost a walk");
+}
+
 /// `DC CVAU` translates its address, so it faults where a load would.
 #[test]
 fn a_clean_faults_like_a_load() {
@@ -497,7 +515,8 @@ fn signal_for(exception: Syndrome) -> libc::c_int {
         _ => panic!("no program should get {exception:?}"),
     }
 }
-/// The same programs on the engine and on the host's own CPU: the same instruction faults, for the same reason.
+/// The same programs on the engine and on the host's own CPU: the same instruction faults, with the same
+/// signal.
 #[test]
 fn faults_are_those_of_a_real_cpu() {
     let mut wrong = Vec::new();

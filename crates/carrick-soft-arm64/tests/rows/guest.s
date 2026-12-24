@@ -593,9 +593,17 @@ spin:
         .globl  \name
 \name:
         .endm
+// The stack's two pages are in use before that. Otherwise the engine would take its slow way for the page's sake, and
+// nobody would see whether translated code looks at the stack pointer.
         .macro  on_odd_stack, name, instruction:vararg
         faulting \name
+        ldr     x9, [x0]
+        str     x9, [x0]
+        ldr     x9, [x0, #-16]
+        str     x9, [x0, #-16]
         mov     sp, x1
+        b       1f
+1:
         \instruction
         through
         .endm
@@ -726,6 +734,39 @@ clock:
         hvc     #2
         .balign 8
 1:      .quad   0
+
+// Reads the word in x3 each time that somebody lets it go on.
+        .globl  look
+look:   ldr     x9, [x3]
+        hvc     #2
+        b       look
+// Gives the page at x3 its other frame, and then flushes another page x0 times.
+        .globl  flush_often
+flush_often:
+        str     x6, [x4]
+        dsb     ishst
+        lsr     x10, x3, #12
+        tlbi    vae1is, x10
+        dsb     ish
+        add     x10, x10, #64
+1:      cbz     x0, 2f
+        tlbi    vae1is, x10
+        dsb     ish
+        sub     x0, x0, #1
+        b       1b
+2:      hvc     #2
+// X0 turns: a flush of one page, and a look at another one.
+        .globl  flush_beside
+flush_beside:
+        ldr     x9, [x3]
+        lsr     x10, x3, #12
+        add     x10, x10, #64
+1:      tlbi    vae1is, x10
+        dsb     ish
+        ldr     x9, [x3]
+        sub     x0, x0, #1
+        cbnz    x0, 1b
+        hvc     #2
 
 // X0 turns of one block, which adds 3 to X1 each time.
         .globl  turns
