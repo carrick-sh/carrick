@@ -1,0 +1,38 @@
+{
+  "program": "regroup",
+  "arch": "x86_64",
+  "program_sha256": "5d174514fb91529480de9b29c82a276fbfa3343c3f037e613be756757505974e",
+  "args": [
+    "ignored"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 468,
+  "stdout_sha256": "76f2c5209bda8ad93d24bb336189ea631a2e0017404e54e9826dcf09b912217e",
+  "stdout": "process 1 ignores SIGCHLD, and sleeps in a wait for its group, and A is its child in there\n  A ends -10\n  A goes, and B, which is still there, ends -10\n  A goes and ends, and a \"clone\" child comes and ends 11\n  A ends, and then a \"clone\" child, which was there 11\nB is a child of its as well, outside, and C is B's child, inside\n  A goes, C ends, and B ends -10\n  A goes, B ends, and C ends -10\n  A goes, C goes and ends, B ends, and a \"clone\" child comes and ends 13\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      39,
+      56,
+      61,
+      109,
+      112,
+      121,
+      293
+    ],
+    "unnoticed": [
+      257
+    ]
+  }
+}
