@@ -1,5 +1,6 @@
 //! Linux file descriptors, checked once at the syscall door, and how a file is open.
 use crate::{Answer, Cpu, FromAnyArg, FromArg, X86_64, call::only_here::OnlyHere};
+use carrick_arch::PAGE;
 use carrick_wire::{check, low_half, record, wrong};
 use core::marker::PhantomData;
 
@@ -285,10 +286,14 @@ pub enum FileCommand {
     Flags,
     /// `F_SETFL`
     SetFlags,
+    /// `F_GETPIPE_SZ`
+    PipeSize,
+    /// `F_SETPIPE_SZ`
+    SetPipeSize,
     /// `F_GETLK`, `F_SETLK`, `F_SETLKW`, and the same three with `F_OFD_`. They belong to
     /// [`FileLocks`](crate::Feature::FileLocks). We don't have them yet.
     Lock,
-    /// Linux knows it, and we don't yet: leases, whom to signal, how long a pipe is, and more.
+    /// Linux knows it, and we don't yet: leases, whom to signal, and more.
     Another,
 }
 impl OnlyHere for FileCommand {}
@@ -302,9 +307,39 @@ impl FromArg for FileCommand {
             3 => FileCommand::Flags,
             4 => FileCommand::SetFlags,
             5..=7 | 36..=38 => FileCommand::Lock,
-            8..=11 | 15..=17 | 1024..=1040 => FileCommand::Another,
+            1031 => FileCommand::SetPipeSize,
+            1032 => FileCommand::PipeSize,
+            8..=11 | 15..=17 | 1024..=1030 | 1033..=1040 => FileCommand::Another,
             _ => return None,
         })
+    }
+}
+/// How many bytes a pipe holds: a page, or two, or four, and so on. fcntl(2) and pipe(7) have the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PipeSize(u32);
+impl PipeSize {
+    const LEAST: PipeSize = PipeSize(1 << 12);
+    /// Every new pipe's.
+    pub const FIRST: PipeSize = PipeSize(1 << 16);
+    /// `/proc/sys/fs/pipe-max-size`: more is for the privileged only.
+    pub const MOST: PipeSize = PipeSize(1 << 20);
+    /// Bare: a count of pages.
+    pub const fn pages(self) -> usize {
+        self.0 as usize / PAGE
+    }
+}
+const _: () = check(PipeSize::LEAST.pages() == 1, "the least is a page");
+impl OnlyHere for PipeSize {}
+/// Rounded up, and at least a page. Linux 7.0 (x86-64) says EINVAL from 2^31 + 1 on, and doesn't look at the upper half.
+impl FromArg for PipeSize {
+    fn from_arg(raw: u64) -> Option<Self> {
+        let asked = low_half(raw).max(Self::LEAST.0);
+        Some(PipeSize(asked.checked_next_power_of_two()?))
+    }
+}
+impl From<PipeSize> for Answer {
+    fn from(size: PipeSize) -> Answer {
+        Answer::number(size.0)
     }
 }
 /// `F_GETFL`.

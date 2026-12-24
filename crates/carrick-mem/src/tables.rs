@@ -221,19 +221,26 @@ impl<S: Sys> Spare<S> {
     pub(crate) fn covers(&self, Missing(n): Missing) -> bool {
         self.0.len() >= n
     }
-    pub(crate) fn new<H: MaySleep>(
+    /// How many aren't used yet.
+    ///
+    /// Bare: a count of frames.
+    pub(crate) fn left(&self) -> usize {
+        self.0.len()
+    }
+    /// Until there are so many. If one is missing, those that came stay here.
+    pub(crate) fn fill<H: MaySleep>(
+        &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,
-    ) -> Result<Spare<S>, NoMemory> {
-        let mut all = Array::new();
-        all.reserve(at, n)?;
-        for _ in 0..n {
+    ) -> Result<(), NoMemory> {
+        self.0.reserve(at, n.saturating_sub(self.0.len()))?;
+        while self.0.len() < n {
             check(
-                all.push(S::memory().frames.take(at)?).is_ok(),
+                self.0.push(S::memory().frames.take(at)?).is_ok(),
                 "there is room for all of them",
             )
         }
-        Ok(Spare(all))
+        Ok(())
     }
 }
 

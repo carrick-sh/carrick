@@ -18,7 +18,7 @@ use crate::state::{
     CpuState, DC_ZVA_BYTES, ExceptionLevel, InterruptMasks, ProgramCounter, RegisterValue,
     StackSelect, SystemAccessException, SystemValue, VirtualAddress,
 };
-use crate::translate::GuestInstruction;
+use crate::translate::{GuestInstruction, STACK_ALIGNMENT};
 use crate::{
     AtomicRmwOp, AtomicTransferKind, Barrier, BarrierKind, Branch, Crc32, CrcPolynomial, Decoded,
     ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, IcOperation, Immediate16, Instruction,
@@ -858,6 +858,9 @@ fn finish_memory(cpu: &mut CpuState, result: Result<Option<()>, MemoryAccessErro
         Ok(None) => Outcome::Event(Event::Unsupported),
         Err(MemoryAccessError::Provider(fault)) => Outcome::Event(Event::MemoryFault(fault)),
         Err(MemoryAccessError::NotAlone) => Outcome::Event(Event::NotAlone),
+        Err(MemoryAccessError::Stack) => {
+            enter_memory_exception(cpu, Some(Exception::StackAlignment))
+        }
         Err(MemoryAccessError::Alignment { access, address }) => {
             enter_memory_exception(cpu, Some(Exception::Alignment { access, address }))
         }
@@ -1147,6 +1150,7 @@ fn set_memory_register(
 enum MemoryAccessError {
     Provider(MemoryFault),
     NotAlone,
+    Stack,
     Alignment {
         access: DataAccess,
         address: VirtualAddress,
@@ -1282,6 +1286,24 @@ fn structure_access(
     Ok(())
 }
 
+/// The register that an access starts from. A prefetch isn't an access.
+fn base_of(i: &Instruction) -> Option<OperandRegister> {
+    match i {
+        Instruction::StructureMemory(m) => Some(m.base),
+        Instruction::ScalarMemory(m) | Instruction::UnprivilegedMemory(m) => match m.address {
+            MemoryAddress::Immediate { base, .. } | MemoryAddress::Register { base, .. } => {
+                Some(base)
+            }
+            MemoryAddress::Literal(_) => None,
+        },
+        Instruction::PairMemory(p) => Some(p.base),
+        Instruction::AtomicTransfer(t) => Some(t.base),
+        Instruction::AtomicRmw(a) => Some(a.base),
+        Instruction::AtomicCas(c) => Some(c.base),
+        _ => None,
+    }
+}
+
 /// Returns Ok(None) when the instruction is not a supported memory form.
 fn memory_operation(
     cpu: &mut CpuState,
@@ -1289,6 +1311,13 @@ fn memory_operation(
     memory: &mut impl GuestMemory,
     i: &GuestInstruction,
 ) -> Result<Option<()>, MemoryAccessError> {
+    // CheckSPAlignment comes before everything else.
+    if base_of(&i.instruction()) == Some(OperandRegister::Sp)
+        && !operand(cpu, OperandRegister::Sp).is_multiple_of(STACK_ALIGNMENT)
+        && cpu.el1.sctlr.stack_check(cpu.pstate.el)
+    {
+        return Err(MemoryAccessError::Stack);
+    }
     match i.instruction() {
         Instruction::Prefetch => {}
         Instruction::StructureMemory(m) => structure_access(cpu, monitor, memory, m)?,

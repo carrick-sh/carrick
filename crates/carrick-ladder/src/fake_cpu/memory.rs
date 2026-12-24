@@ -439,6 +439,12 @@ pub(super) fn publish_entries() {
     spaces().publish();
     barrier()
 }
+/// Which frame the program that runs here has at `at`, by its page tables and not by what this CPU remembers. For a test that
+/// counts on one.
+pub fn frame_at(at: UserVa) -> Option<Frame> {
+    let (first, _) = lock(machine().cpu(here())).active?;
+    look_up(first, Page::of(at.get()), in_ram).map(|(frame, _)| frame)
+}
 /// Whatever this CPU does from now on, it looks for the entry again.
 pub(super) fn barrier() {
     lock(machine().cpu(here())).looked.clear()

@@ -356,11 +356,57 @@ fn what_fcntl_is_asked() {
         (38, Some(FileCommand::Lock)),
         (999, None),
         (1030, Some(FileCommand::Dup(CloseOnExec(true)))),
-        (1032, Some(FileCommand::Another)),
+        (1031, Some(FileCommand::SetPipeSize)),
+        (1032, Some(FileCommand::PipeSize)),
         (u64::MAX, None),
     ] {
         assert_eq!(FileCommand::from_arg(raw), want, "command {raw}");
     }
+}
+/// What a pipe makes of a size. Above the most, only the privileged hear a size, so nobody asks for one there.
+#[test]
+fn how_much_a_pipe_can_hold() {
+    let page = Some(1);
+    for (raw, pages) in [
+        (0, page),
+        (1, page),
+        (4096, page),
+        (4097, Some(2)),
+        (8193, Some(4)),
+        (1 << 20, Some(256)),
+        (HIGH, page),
+        (HIGH | 8192, Some(2)),
+        (1 << 63, page),
+        ((1 << 31) + 1, None),
+        (HIGH - 1, None),
+        (u64::MAX, None),
+    ] {
+        let size = PipeSize::from_arg(raw);
+        assert_eq!(size.map(PipeSize::pages), pages, "{raw:#x}");
+        #[cfg(target_os = "linux")]
+        {
+            use std::{io, os::fd::AsRawFd};
+            let (_reading, writing) = io::pipe().expect("a pipe");
+            let command = libc::F_SETPIPE_SZ;
+            // SAFETY: it's our own pipe, and no address is among the arguments.
+            let says = unsafe { libc::syscall(libc::SYS_fcntl, writing.as_raw_fd(), command, raw) };
+            let says = if says < 0 {
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                None
+            } else {
+                Some(says as usize / 4096)
+            };
+            assert_eq!(says, pages, "Linux makes of {raw:#x}");
+        }
+    }
+    assert_eq!(
+        PipeSize::from_arg(1 << 31).map(PipeSize::pages),
+        Some(1 << 19)
+    );
+    assert_eq!(PipeSize::from_arg(1 << 20), Some(PipeSize::MOST));
 }
 /// Nothing that Linux answers is a command that we call unknown. The other way round there may be more than one reason for
 /// EINVAL. And its ranges are ours.
@@ -384,7 +430,15 @@ fn linux_knows_no_other_commands() {
         if !unknown {
             known += 1;
             let ours = FileCommand::from_arg(command);
-            let known = matches!(ours, Some(FileCommand::Another | FileCommand::Lock));
+            let known = matches!(
+                ours,
+                Some(
+                    FileCommand::Another
+                        | FileCommand::Lock
+                        | FileCommand::PipeSize
+                        | FileCommand::SetPipeSize
+                )
+            );
             assert!(known, "command {command}: {ours:?}");
         }
     }

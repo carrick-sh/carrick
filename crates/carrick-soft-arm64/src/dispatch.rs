@@ -599,7 +599,8 @@ impl<C> ResidentBlock<C> {
 struct CacheContext {
     domain: MachineId,
     limits: BlockLimits,
-    chaining: bool,
+    /// How large the executor's tables of links are. A block has that in its code.
+    links: Option<LinkBits>,
     inline_memory: bool,
 }
 
@@ -1258,11 +1259,12 @@ pub fn run<'ram, X: ExecuteBlock>(
     let mut work = RunWork::default();
 
     let persist_domain = memory.code_cache_domain();
+    let links = chaining.then(|| executor.links());
     let context = if retain_blocks {
         persist_domain.map(|domain| CacheContext {
             domain,
             limits,
-            chaining,
+            links: links.filter(|_| !wrong!(BlocksForAnyTable)),
             inline_memory,
         })
     } else {
@@ -1474,7 +1476,7 @@ pub fn run<'ram, X: ExecuteBlock>(
             });
             work.decoded_blocks += 1;
             work.emitted_blocks += 1;
-            let block = match emit_block_for_run(&guest, chaining.then(|| executor.links())) {
+            let block = match emit_block_for_run(&guest, links) {
                 Ok(block) => block,
                 Err(error) => break Stop::Translate(error),
             };
@@ -3282,9 +3284,11 @@ mod tests {
         );
     }
 
-    /// Follows links by PC, as translated code does.
-    #[derive(Default)]
-    struct Follows(BTreeMap<u64, Held<ResidentBlock<TranslatedBlock>>>);
+    /// Follows links by PC, as translated code does. Its tables would be those of this budget.
+    struct Follows(
+        BTreeMap<u64, Held<ResidentBlock<TranslatedBlock>>>,
+        CpuBudget,
+    );
     impl ExecuteBlock for Follows {
         type Error = &'static str;
         type Code = TranslatedBlock;
@@ -3296,6 +3300,9 @@ mod tests {
         }
         fn chain_blocks(&self) -> bool {
             true
+        }
+        fn links(&self) -> LinkBits {
+            LinkBits::within(self.1)
         }
         fn link_block(&mut self, resident: &Held<ResidentBlock<TranslatedBlock>>) -> bool {
             let pc = resident.prepared().0.start().0;
@@ -3448,7 +3455,7 @@ mod tests {
                 &mut cpu,
                 &mut ExclusiveMonitor::default(),
                 &mut memory,
-                &mut Follows::default(),
+                &mut Follows(BTreeMap::new(), CpuBudget::DEFAULT),
                 BlockLimits::default(),
                 100,
                 &RunControl::default(),
@@ -3485,7 +3492,8 @@ mod tests {
             let jump = 0x1400_0000 | offset;
             memory.write(at, &jump.to_le_bytes()).unwrap();
         }
-        let (mut links, mut cache) = (Follows::default(), DispatchCache::new(budget));
+        let mut links = Follows(BTreeMap::new(), budget);
+        let mut cache = DispatchCache::new(budget);
         let mut cpu = el1();
         cpu.pc = ProgramCounter(BASE);
         for turn in 0..3 {
@@ -3510,6 +3518,42 @@ mod tests {
         assert_eq!(cache.census().blocks, places);
         assert!(cache.census().evictions >= 100);
         assert_eq!(links.0.len(), places, "there are no links to speak of");
+    }
+
+    /// A block has the size of its executor's tables in its code. With smaller tables it would look past their end.
+    #[test]
+    fn a_block_runs_only_with_tables_of_its_size() {
+        const BASE: u64 = 4 << 30;
+        let ram = carrick_machine::GuestRam::new(Gpa(BASE), 2 << 20).unwrap();
+        let shared = Shared::new(&ram, TWO, TranslationBudget::DEFAULT).unwrap();
+        let mut memory = Memory::new(&shared, 0);
+        // b .
+        let jump = 0x1400_0000_u32.to_le_bytes();
+        memory.write(VirtualAddress(BASE), &jump).unwrap();
+        let mut cache = DispatchCache::default();
+        let least = CpuBudget::new(CpuBudget::LEAST).unwrap();
+        let mut translated = |links: &mut Follows| {
+            let mut cpu = el1();
+            cpu.pc = ProgramCounter(BASE);
+            let report = run(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut memory,
+                links,
+                BlockLimits::default(),
+                3,
+                &RunControl::default(),
+                &mut cache,
+            );
+            assert_eq!(report.stop, Stop::Budget);
+            report.work.emitted_blocks
+        };
+        let [mut large, mut small] =
+            [CpuBudget::DEFAULT, least].map(|budget| Follows(BTreeMap::new(), budget));
+        assert_ne!(large.links(), small.links());
+        let each = [&mut large, &mut small].map(&mut translated);
+        assert_eq!(each, [1, 1], "a block for other tables ran");
+        assert_eq!(translated(&mut small), 0, "it translates again for nothing");
     }
 
     /// #4078: soft-a64's resident code cache must hold at least 64K blocks
