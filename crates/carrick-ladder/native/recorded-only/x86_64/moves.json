@@ -1,7 +1,7 @@
 {
   "program": "moves",
   "arch": "x86_64",
-  "program_sha256": "77ae21f4fd6f58fd4ffaf864498d9155d0b16096f44057c282acc85ad7a0f262",
+  "program_sha256": "f36f86ba78a8fbe0eade2221d54587511d2cc1229c5ef9afc289619db7651c93",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",

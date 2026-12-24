@@ -10,14 +10,6 @@
 mod shared;
 use shared::*;
 
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-const MUNMAP: u64 = number(11, 215);
 const MREMAP: u64 = number(25, 216);
 const PRLIMIT64_AS: u64 = 9;
 
@@ -81,31 +73,6 @@ fn moved(answer: i64, at: u64) -> i64 {
     }
 }
 
-/// What is in each page: its letter, `0` for a new one, or `-` if nobody may read there. The kernel says whether one may, and then
-/// this program looks itself.
-fn see(words: &[u8], at: u64, pages: u64) {
-    let mut line = [0; 100];
-    line[..words.len()].copy_from_slice(words);
-    let mut ends = [0u32; 2];
-    must(call(PIPE2, [ends.as_mut_ptr() as u64]));
-    let [out, into] = ends.map(u64::from);
-    for page in 0..pages {
-        let from = at + page * P;
-        let found = if call(WRITE, [into, from, 1]) == 1 {
-            // SAFETY: the kernel has just read there, and nobody has changed it since.
-            match unsafe { (from as *const u8).read_volatile() } {
-                0 => b'0',
-                letter => letter,
-            }
-        } else {
-            b'-'
-        };
-        line[words.len() + page as usize] = found;
-    }
-    must(call(CLOSE, [out]));
-    must(call(CLOSE, [into]));
-    title(&line[..words.len() + pages as usize]);
-}
 /// A child writes there. 0 if it could, and otherwise the signal that has ended it.
 fn say_write(words: &[u8], at: u64) {
     let child = fork();
