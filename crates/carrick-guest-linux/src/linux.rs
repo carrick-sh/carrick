@@ -141,6 +141,7 @@ impl<S: Sys> LinuxThread<S> {
             start: _,
         } = &**process;
         files.open.close_for_exec(at);
+        member.begins_again(at);
         member.signals.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)

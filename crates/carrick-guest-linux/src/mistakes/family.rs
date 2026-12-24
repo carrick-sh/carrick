@@ -132,9 +132,38 @@ carrick_wire::mistakes! {
     ASessionLosesItsNumber => ["carrick-guest-linux family::tests::groups_and_sessions" says "whose number is taken"];
     /// `setpgid` moves a process that isn't a child of the caller.
     AnybodyMovesAnybody => ["carrick-guest-linux family::tests::groups_and_sessions"
-        says "a child moves that isn't its parent's"];
+        says "what setpgid says"];
     /// A child has begun a session, and its parent still moves it.
     AChildIsFetchedFromItsSession => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// A child has become another program, and its parent still moves it to another group.
+    AnotherProgramIsMoved => [
+        "carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "that has become one 0"];
+    /// Such a child has begun a session too. Its parent hears EACCES, and Linux says EPERM.
+    TheProgramBeforeItsSession => [
+        "carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "that has become another program -13"];
+    /// Its parent wants to move it to a group that isn't there, and hears EPERM. Linux says EACCES.
+    TheGroupBeforeTheProgram => [
+        "carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
+    /// A child becomes another program, and then its parent ends. Process 1 can move it.
+    AnOrphanIsTheOldProgram => [
+        "carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says",
+        "carrick-ladder what_an_exec_is_to_the_parent"
+            says "which has become another program, and whose parent has ended 0"];
+    /// A child looks for its parent and tells it about its `execve` in the next hold. In between that parent has left it to process 1.
+    AnExecTellsItsOldParent => [
+        "carrick-kernel model::exits::many::an_exec_beside_the_parents_end"
+            says "a child becomes another program that isn't its parent's",
+        "carrick-kernel model::exits::one::an_exec_beside_the_parents_end"
+            says "a child becomes another program that isn't its parent's"];
+    /// A child whose parent asked for no signal becomes another program, and a plain wait still doesn't see it.
+    AnotherProgramSendsTheSame => ["carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program"];
+    /// A child that sends nothing becomes another program while its parent is leaving, and ends. It goes back to that one as a child that
+    /// still sends nothing. SIGCHLD is ignored there, and process 1 hears of the child all the same.
+    TheOldProgramGoesBack => [
+        "carrick-guest-linux family::tests::another_program_ends_while_its_parent_leaves" says "whom a wait takes"];
     /// Whoever leads a session goes to another group.
     ALeaderLeavesItsGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
     /// `setpgid` puts somebody into a group of another session.

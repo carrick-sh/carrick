@@ -45,6 +45,7 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 /// `packs`, `strikes` and `targets` can't be asked yet. They send signals to everybody or to their own group, and `refuses calls`
 /// is one of those: it ends, and the program hears ENOSYS from then on.
 pub const NOT_ASKED_YET: &[&str] = &[
+    "another",
     "carries",
     "mappings",
     "mappings-child",
