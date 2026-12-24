@@ -1,6 +1,6 @@
 //! Who is who: processes, threads and groups. credentials(7).
 use crate::{Fd, FromAnyArg, FromArg, Signal, Word, call::only_here::OnlyHere};
-use carrick_wire::{InARow, low_half, record, wrong};
+use carrick_wire::{low_half, record, wrong};
 
 /// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
 ///
@@ -27,11 +27,6 @@ impl Pid {
     /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
-    }
-}
-impl InARow for Pid {
-    fn after(self) -> Option<Pid> {
-        Pid::new(self.0.saturating_add(1))
     }
 }
 
