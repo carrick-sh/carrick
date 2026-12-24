@@ -13,7 +13,7 @@ use carrick_ladder::{
     },
     toy::{
         AGAIN, HAS_ROOM, IS_BROKEN, LOOK, Refusal, START_BESIDE, WRITE_AGAIN, WRITE_ERROR,
-        WRITE_LINE,
+        WRITE_LINE, WRITE_NOW,
     },
 };
 use carrick_wire::{
@@ -243,6 +243,71 @@ fn the_count_never_goes_back() {
         host.answer(send, took(160));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
+/// Somebody copies, and there's room for both. That one is soon done, so the other one waits for it, and doesn't say that
+/// the stream is full. A pipe of Linux does the same: four threads fill it to the last byte, and none hears EAGAIN.
+#[test]
+fn a_write_that_mustnt_wait_beside_a_copy() {
+    alone("a_write_that_mustnt_wait_beside_a_copy", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        // It tries only once.
+        let now = Step::Call([WRITE_NOW, CODE, 50]);
+        let child = code(&[Step::Load(THERE), now, LEAVE]);
+        let start = [START_BESIDE, CODE + 3 * Step::LEN, child.len() as u64];
+        let own = code(&[Step::Call(start), write(HERE, 100), LEAVE]);
+        host.hold(HERE);
+        host.hold(THERE);
+        launch(&mut host, 1, [0, 1, 0], &[&own[..], &child].concat());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 2, "one copies, and one is on its way");
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, HERE);
+        host.let_go(HERE);
+        slow.serve(&mut host, |_, _| ());
+        let all = [&[0; 100], &child[..50]].concat();
+        assert!(slow.closed == [all], "its line is lost");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
+/// The other writer waits for room, and the host takes nothing. So nobody knows how long that will be, and the write says
+/// at once that the stream is full.
+#[test]
+fn a_write_that_mustnt_wait_beside_one_that_waits() {
+    const HALF: usize = PAGE / 2;
+    alone("a_write_that_mustnt_wait_beside_one_that_waits", || {
+        // The stream holds one page.
+        let mut host = in_pieces::<{ 14 << 20 }, 1>(2);
+        let mut slow = Slow::new(PAGE);
+        let now = Step::Call([WRITE_NOW, CODE, 100]);
+        let child = code(&[Step::Load(WAIT), now, Step::Load(WAIT + 8), LEAVE]);
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        let own = [
+            write(CODE, HALF),
+            write(CODE, HALF - 100),
+            Step::Call(start),
+            write(CODE, HALF),
+            LEAVE,
+        ];
+        let program = [&code(&own), &child[..]].concat();
+        host.hold(WAIT);
+        host.hold(WAIT + 8);
+        launch(&mut host, 1, [0, 1, 0], &program);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WAIT);
+        host.let_go(WAIT);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WAIT + 8);
+        host.let_go(WAIT + 8);
+        slow.take(&mut host, open);
+        slow.serve(&mut host, |_, _| ());
+        let own = page(&program);
+        let all = [&own[..HALF], &own[..HALF - 100], &own[..HALF]].concat();
+        assert!(slow.closed == [all], "it writes before the one that waits");
         stop(host)
     })
 }

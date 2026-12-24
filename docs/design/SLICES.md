@@ -1649,7 +1649,7 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 
 - **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private.
 - **`GuestRam` and `Images` take over** from `SoftMmuMemory`, `LinearPlacement` and the extents. RAM never moves and never leaves in this design. So nothing retires a frame of the host's, and the row `retire` goes, with `NoWait`.
-- **What a block keeps beside its code gets a bound** (#4592). 1.7a counts it: up to some 800 MiB for each CPU, and nothing stops it there.
+- **Each CPU gets its share of one budget for translated code** (#4592): 256 MiB for a CPU and 1 GiB for all of a machine's, unless the embedder says otherwise. `TranslationBudget` has both and the arithmetic, and a CPU keeps within its share already, with everything that it keeps beside the code. `Soft` has to hand the shares out.
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
 
 *Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs, each on a host thread of its own.

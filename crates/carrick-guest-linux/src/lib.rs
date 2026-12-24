@@ -9,10 +9,8 @@
 #![deny(clippy::todo)]
 
 mod args;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the calls that use it come next: #4643")
-)]
+#[cfg(test)]
+mod calls;
 mod descriptors;
 mod door;
 mod family;

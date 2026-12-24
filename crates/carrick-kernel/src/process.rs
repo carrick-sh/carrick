@@ -1,7 +1,8 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, Thread,
-    ThreadId, drain_here,
+    Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, ThisCpu,
+    Thread, ThreadId,
+    drain::{drain_here, drain_quietly},
 };
 use carrick_mem::{Pooled, Ref, Space, Sys, Vacant};
 use carrick_sync::{
@@ -161,13 +162,19 @@ impl<S: Sys> Process<S> {
         // All that the thread has dropped ends now, and the program's memory. The process's role tells others of the
         // end. By then a pipe's last writer has gone, and no page counts for this process any more.
         if !wrong!(ThreadsErrandsWait) {
-            drain_here::<S>(&mut at.lend())
+            drain_quietly::<S>(&mut at.lend())
         }
         let mut last = LastOut { at, process: self };
         self.role.ending(&mut last, end);
         let LastOut { mut at, .. } = last;
         if !wrong!(ClosedBesideErrands) {
+            drain_quietly::<S>(&mut at.lend())
+        }
+        if wrong!(ItsOutputsRingAlone) {
             drain_here::<S>(&mut at.lend())
+        }
+        if wrong!(NobodyRingsForWhoLeaves) {
+            ThisCpu::<S>::here(&mut at).0.host.must_ring.set(false)
         }
         if !wrong!(ClosedBeforeItsRoleEnds) {
             drop(self.members.with(&mut at, |members, _| members.close()))

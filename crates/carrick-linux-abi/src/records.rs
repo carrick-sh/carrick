@@ -213,6 +213,32 @@ flags! {
         RDHUP = 0x2000,
     }
 }
+/// How long poll(2) and ppoll(2) wait if nothing is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patience {
+    None,
+    For(Duration),
+    Forever,
+}
+impl From<Duration> for Patience {
+    fn from(time: Duration) -> Patience {
+        if time.is_zero() {
+            Patience::None
+        } else {
+            Patience::For(time)
+        }
+    }
+}
+impl OnlyHere for Patience {}
+/// `poll`'s milliseconds, a C `int`. Any negative number is for ever.
+impl FromAnyArg for Patience {
+    fn from_any_arg(raw: u64) -> Patience {
+        match u64::try_from(low_half(raw).cast_signed()) {
+            Ok(time) => Duration::from_millis(time).into(),
+            Err(_) => Patience::Forever,
+        }
+    }
+}
 /// How many of the descriptors have an answer: poll(2). 0 if the time was up first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadyCount(pub u32);
