@@ -327,19 +327,28 @@ fn a_call_wakes_the_kernels_own_thread() {
 }
 
 /// Both CPUs sleep until the same moment, and whichever went to sleep last looks at everything just then.
+///
+/// That moment never comes by itself. The one that looks makes it come, so they meet in each round, however busy the host is.
 #[test]
 fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
     const ROUNDS: u32 = if cfg!(miri) { 3 } else { 100 };
-    const SOON: u64 = if cfg!(miri) { 20_000_000 } else { 300_000 };
+    const AN_HOUR: u64 = 3_600 * FakeCpu::HZ;
+    /// For so long the one that looks gives the other one time to leave too early.
+    const STAYS_FOR: u64 = if cfg!(miri) { 20_000_000 } else { 300_000 };
+    const BOTH: u32 = 0b11;
     static WAKES: AtomicU64 = AtomicU64::new(0);
+    /// The CPUs on which somebody is on its way to sleep until then, a bit for each. Nobody sleeps for anything else on that
+    /// way, so once all CPUs are idle, these have their alarms.
+    static GOING: AtomicU32 = AtomicU32::new(0);
     static LOOKING: AtomicBool = AtomicBool::new(false);
     static MET: AtomicU32 = AtomicU32::new(0);
     fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>, sets_the_time: bool) {
         meet(at, me);
         if sets_the_time {
-            WAKES.store(FakeCpu::now().0 + SOON, Relaxed)
+            WAKES.store(FakeCpu::now().0 + AN_HOUR, Relaxed)
         }
         meet(at, me);
+        GOING.fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
         sleep_until(at, me, WAKES.load(Relaxed));
         assert!(!LOOKING.load(Acquire), "{STAYS}")
     }
@@ -348,24 +357,28 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
             let other = row.launch(0);
             (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me, true));
             row.end_of(&other);
-            let met = MET.load(Relaxed);
-            println!("both alarms rang during the check {met} times of {ROUNDS}");
-            assert!(met > ROUNDS / 2, "they met only {met} times");
+            assert_eq!(MET.load(Relaxed), ROUNDS, "how often they met")
         },
         program: |cx, _| {
             (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me, false));
             Err(StartError::BadProgram)
         },
         audit: || {
-            let wakes = WAKES.load(Relaxed);
-            if FakeCpu::now().0 < wakes {
-                LOOKING.store(true, Release);
-                while FakeCpu::now().0 < wakes + SOON {
-                    thread::yield_now()
-                }
-                MET.fetch_add(1, Relaxed);
-                LOOKING.store(false, Release)
+            if GOING.load(Relaxed) != BOTH {
+                return;
             }
+            GOING.store(0, Relaxed);
+            LOOKING.store(true, Release);
+            FakeCpu::skip_to(Ticks(WAKES.load(Relaxed)));
+            while (0..2).any(|cpu| FakeCpu::sleeps(CpuId(cpu))) {
+                thread::yield_now()
+            }
+            let ends = FakeCpu::now().0 + STAYS_FOR;
+            while FakeCpu::now().0 < ends {
+                thread::yield_now()
+            }
+            MET.fetch_add(1, Relaxed);
+            LOOKING.store(false, Release)
         },
         ..PLAIN
     };
