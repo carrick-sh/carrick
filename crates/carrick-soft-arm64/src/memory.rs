@@ -67,7 +67,12 @@ impl Versions {
             .ok()
             .filter(|&page| page < self.pages.len())
     }
-    /// For whoever makes a block from the page, or has one.
+    /// Its version, if somebody has made a block from it.
+    fn known(&self, page: usize) -> Option<u64> {
+        let own = self.pages.get(page)?.load(Acquire);
+        (own != 0).then(|| own.checked_add(self.all.load(Acquire)))?
+    }
+    /// For whoever makes a block from the page.
     fn of(&self, page: usize) -> Option<u64> {
         let own = self.pages.get(page)?;
         // `Acquire`: whoever sees a version sees the code that it is for.
@@ -559,6 +564,13 @@ impl GuestMemory for Memory<'_> {
                 image.map(|_| CodeGeneration(versions.all.load(Acquire)))
             }
         }
+    }
+    fn known_code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+        let versions = &self.shared.versions;
+        let Some(page) = versions.page(frame.raw()) else {
+            return self.code_generation(frame);
+        };
+        versions.known(page).map(CodeGeneration)
     }
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
         let versions = &self.shared.versions;

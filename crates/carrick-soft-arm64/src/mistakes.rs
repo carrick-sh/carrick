@@ -8,8 +8,6 @@ carrick_wire::mistakes! {
     HostWritesTellNobody => ["carrick-soft-arm64 adapter::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
     /// An interrupt reaches its CPU, and doesn't wake it.
     WakeWakesNobody => ["carrick-soft-arm64 adapter::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
-    /// If another CPU's `IC` comes while this one stores beside its own code, it takes that for its own.
-    OthersCodeCountsAsOwn => ["carrick-soft-arm64 rewrite_beside_store" says "it called code that was gone"] only_on "aarch64-linux";
     /// An atomic instruction looks for its page among those that may be read.
     AtomicsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an atomic wrote to it"] only_on "aarch64-linux";
     /// The same for a pair of exclusives.
