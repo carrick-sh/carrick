@@ -538,6 +538,10 @@ unsafe impl Arch for X86 {
         // SAFETY: the caller's promise.
         unsafe { copy_user_asm(to.get() as *mut u8, from, len) }
     }
+    unsafe fn write_user_bytes(to: UserVa, from: &[u8]) -> usize {
+        // SAFETY: the caller's promise, and our side is only read.
+        unsafe { copy_user_asm(to.get() as *mut u8, from.as_ptr(), from.len()) }
+    }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {
             return Err(Refused);

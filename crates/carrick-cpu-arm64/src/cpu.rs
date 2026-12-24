@@ -500,6 +500,10 @@ unsafe impl Arch for Arm64 {
         // SAFETY: the caller's promise.
         unsafe { copy_out_asm(to.get(), from, len) }
     }
+    unsafe fn write_user_bytes(to: UserVa, from: &[u8]) -> usize {
+        // SAFETY: the caller's promise, and our side is only read.
+        unsafe { copy_out_asm(to.get(), from.as_ptr(), from.len()) }
+    }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {
             return Err(Refused);

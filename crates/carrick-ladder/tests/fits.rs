@@ -88,6 +88,7 @@ mod x86 {
         fn window(_: Frame) -> NonNull<u8> { todo!() }
         unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize { todo!() }
         unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize { todo!() }
+        unsafe fn write_user_bytes(_: UserVa, _: &[u8]) -> usize { todo!() }
         fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> { todo!() }
         fn cpu() -> &'static CpuHead { todo!("through GS") }
         fn now() -> Ticks { todo!("RDTSC") }

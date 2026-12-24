@@ -109,6 +109,11 @@ pub unsafe trait Arch: Sized + 'static {
     /// # Safety
     /// The same, with the two sides the other way round.
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;
+    /// The same, from bytes that nobody changes meanwhile, and that maybe nobody may write to.
+    ///
+    /// # Safety
+    /// As many bytes from `to` on are in the user half.
+    unsafe fn write_user_bytes(to: UserVa, from: &[u8]) -> usize;
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;
 

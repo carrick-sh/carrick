@@ -42,6 +42,71 @@ impl UserRange {
     }
 }
 
+/// The kernel's side of a copy, and which way the bytes go.
+#[derive(Clone, Copy)]
+enum Ours<'a> {
+    /// To the program.
+    Put(Racy<'a>),
+    /// To the program, from bytes that nobody changes.
+    PutBytes(&'a [u8]),
+    /// From the program.
+    Get(Racy<'a>),
+}
+impl Ours<'_> {
+    fn access(self) -> Access {
+        match self {
+            Ours::Put(_) | Ours::PutBytes(_) => Access::Write,
+            Ours::Get(_) => Access::Read,
+        }
+    }
+    /// Bare: a count of bytes.
+    fn len(self) -> usize {
+        match self {
+            Ours::Put(ours) | Ours::Get(ours) => ours.len(),
+            Ours::PutBytes(ours) => ours.len(),
+        }
+    }
+    /// `None` if it isn't all inside.
+    ///
+    /// Bare: a place in it, and a count of bytes.
+    fn part(self, at: usize, len: usize) -> Option<Self> {
+        Some(match self {
+            Ours::Put(ours) => Ours::Put(ours.part(at, len)?),
+            Ours::PutBytes(ours) => {
+                let at = if wrong!(BytesStartOver) { 0 } else { at };
+                Ours::PutBytes(ours.get(at..)?.get(..len)?)
+            }
+            Ours::Get(ours) => Ours::Get(ours.part(at, len)?),
+        })
+    }
+    /// The CPU's own copy. Returns how many bytes it hasn't copied.
+    ///
+    /// # Safety
+    /// As many bytes from `program` on as this has are in the user half.
+    ///
+    /// Bare: a count of bytes, as the CPU's own copy has it.
+    unsafe fn by_cpu<A: Arch>(self, program: UserVa) -> usize {
+        match self {
+            // SAFETY: the caller's promise, and a `Racy` is what this wants of our side. It takes no reference to either.
+            Ours::Put(ours) => unsafe {
+                A::write_user(program, ours.as_ptr().as_ptr(), ours.len())
+            },
+            // SAFETY: the caller's promise.
+            Ours::PutBytes(ours) => unsafe { A::write_user_bytes(program, ours) },
+            // SAFETY: as for the first.
+            Ours::Get(ours) => unsafe { A::read_user(ours.as_ptr().as_ptr(), program, ours.len()) },
+        }
+    }
+    /// The kernel's own, with a part of the program's page that is held.
+    fn by_hand(self, theirs: &Racy<'_>) {
+        match self {
+            Ours::Put(ours) => ours.move_to(theirs),
+            Ours::PutBytes(ours) => theirs.copy_from(ours),
+            Ours::Get(ours) => theirs.move_to(&ours),
+        }
+    }
+}
+
 /// One copy in progress, and the only way kernel code touches user memory. It remembers how far it
 /// got, so a copy can carry on after a wait. The space may be another program's: only the active one
 /// gets the CPU's own copy, and in any other each page is held while its bytes move.
@@ -94,10 +159,17 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         me: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(at, me, Access::Write, from, |program, ours, len| {
-            // SAFETY: `copy` says so. The CPU's own copy needs no reference to either side.
-            unsafe { S::A::write_user(program, ours, len) }
-        })
+        self.copy(at, me, Ours::Put(*from))
+    }
+    /// The same from bytes that nobody changes meanwhile. Nobody has to be allowed to write to them, so they may be an
+    /// image's.
+    pub fn put_bytes<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &[u8],
+    ) -> Result<(), AccessError> {
+        self.copy(at, me, Ours::PutBytes(from))
     }
     /// Fills `to` from the program.
     pub fn get<H: MayWaitForever>(
@@ -106,21 +178,14 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(at, me, Access::Read, to, |program, ours, len| {
-            // SAFETY: as above.
-            unsafe { S::A::read_user(ours, program, len) }
-        })
+        self.copy(at, me, Ours::Get(*to))
     }
     /// Piece by piece.
-    ///
-    /// Bare: counts of bytes, as the CPU's own copy has them.
     fn copy<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        access: Access,
-        ours: &Racy<'_>,
-        cpu: impl Fn(UserVa, *mut u8, usize) -> usize,
+        ours: Ours<'_>,
     ) -> Result<(), AccessError> {
         let len = ours.len();
         check(len <= self.left, "a copy longer than what is left");
@@ -132,41 +197,35 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             }
             let some = self.piece.len.min(len - copied);
             let part = must(ours.part(copied, some), "a part of what is left");
-            self.copy_in_one(at, me, access, &part, &cpu)?;
+            self.copy_in_one(at, me, part)?;
             copied += some
         }
         Ok(())
     }
-    /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied.
-    ///
-    /// It refuses where a page isn't there, or is still shared, or somebody is changing the mappings at that moment.
-    /// So that page is repaired, and the kernel copies up to its end by itself, while nobody can change it again. What
-    /// can't be repaired is the program's mistake. If the space isn't the active one, the CPU isn't asked.
-    ///
-    /// `cpu` is only called while the program's address is in the active space, and all of the range is in the user
-    /// half. Ours is valid for the length, and nobody has a reference to it.
-    ///
-    /// Bare: counts of bytes, as the CPU's own copy has them.
+    /// The CPU's own copy refuses where a page isn't there, or is still shared, or somebody is changing the mappings at
+    /// that moment. So that page is repaired, and the kernel copies up to its end by itself, while nobody can change it
+    /// again. What can't be repaired is the program's mistake. If the space isn't the active one, the CPU isn't asked.
     fn copy_in_one<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        access: Access,
-        ours: &Racy<'_>,
-        cpu: impl Fn(UserVa, *mut u8, usize) -> usize,
+        ours: Ours<'_>,
     ) -> Result<(), AccessError> {
-        let len = ours.len();
+        let (len, access) = (ours.len(), ours.access());
         if len > 0 {
             S::count(Count::Copy)
         }
         let may_ask = self.space.is_active() || wrong!(CopiesIntoAnySpace);
-        let all = ours.as_ptr().as_ptr();
         // Only for a byte that it still has to copy. An empty range may end where the user half does.
         let place = |done: usize| {
             let at = UserVa::new(self.piece.start + done as u64);
             must(at, "all of the range is in the user half")
         };
-        let copy = |done: usize, len: usize| len - cpu(place(done), all.wrapping_add(done), len);
+        let part = |done, len| must(ours.part(done, len), "a piece is a part of the copy");
+        let copy = |done: usize, len: usize| {
+            // SAFETY: all of the range is in the user half.
+            len - unsafe { part(done, len).by_cpu::<S::A>(place(done)) }
+        };
         let mut copied = 0;
         let end = loop {
             if copied == len {
@@ -188,11 +247,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                     return 0;
                 }
                 let theirs = must(page.part(first, piece), "a piece is in one page");
-                let ours = must(ours.part(copied, piece), "a piece is a part of the copy");
-                match access {
-                    Access::Write => ours.move_to(&theirs),
-                    Access::Read | Access::Execute => theirs.move_to(&ours),
-                }
+                part(copied, piece).by_hand(&theirs);
                 piece
             };
             match self.space.with_page(at, me, place(copied), access, held) {

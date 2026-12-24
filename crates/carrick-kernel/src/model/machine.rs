@@ -379,6 +379,9 @@ unsafe impl Arch for Cpu {
     unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize {
         unreachable!("{NOT_HERE}")
     }
+    unsafe fn write_user_bytes(_: UserVa, _: &[u8]) -> usize {
+        unreachable!("{NOT_HERE}")
+    }
     fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> {
         unreachable!("{NOT_HERE}")
     }

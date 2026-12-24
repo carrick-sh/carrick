@@ -38,6 +38,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
         "a_copy_into_another_space" => a_copy_into_another_space(cx),
         "a_copy_in_pieces_into_another_space" => a_copy_in_pieces_into_another_space(cx),
+        "bytes_that_nobody_may_change" => bytes_that_nobody_may_change(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
@@ -854,6 +855,55 @@ pub fn a_copy_in_pieces_into_another_space(cx: &mut Cx) {
         drop((space, mine));
         cx.drain();
         cx.round_done()
+    }
+}
+
+/// A text goes to a program from where nobody may write, as an image's bytes do. On its way are a page that a child shares, two
+/// that nobody has touched, and a hole. All that lies before the hole arrives, in one copy or in two, and the child keeps its
+/// own page.
+pub fn bytes_that_nobody_may_change(cx: &mut Cx) {
+    static TEXT: [u8; 4 * PAGE] = {
+        let mut text = [0; 4 * PAGE];
+        let mut n = 0;
+        while n < text.len() {
+            text[n] = (n % 251) as u8;
+            n += 1
+        }
+        text
+    };
+    let start = va(1 << 21);
+    for _ in 0..cx.rounds() {
+        let space = Active::own(cx);
+        map(cx, &space, Some(start), 3, WRITE).expect("room");
+        put(cx, &space, start.get(), &mut [0xff; PAGE / 8]).expect("it may be written");
+        let child = shared_tests::fork(cx, &space);
+
+        let skip = cx.below(PAGE);
+        let (whole, past) = (3 * PAGE - skip, cx.below(100));
+        let (at, first) = (start.get() + skip as u64, cx.below(whole));
+        let user = range_of(at, whole + past).expect("in the user half");
+        let mut copy = Transfer::new(&*space, user);
+        let (one, two) = TEXT[..whole + past].split_at(first);
+        let end = copy.put_bytes(&mut cx.at, &cx.me, one);
+        assert_eq!(end.map_err(how_far), Ok(()));
+        let end = copy.put_bytes(&mut cx.at, &cx.me, two);
+        assert_eq!(
+            end.map_err(how_far),
+            if past > 0 { Err(whole) } else { Ok(()) }
+        );
+
+        let mut was = [0; 512];
+        for (nr, want) in TEXT[..whole].chunks(was.len()).enumerate() {
+            let (was, at) = (&mut was[..want.len()], at + (nr * was.len()) as u64);
+            get(cx, &space, at, was).expect("it's there");
+            assert_eq!(was, want, "other bytes");
+        }
+        let mut was = [0; PAGE / 8];
+        get(cx, &child, start.get(), &mut was).expect("it's there");
+        assert_eq!(was, [0xff; PAGE / 8], "the child's page");
+        drop((child, space));
+        cx.drain();
+        cx.round_done();
     }
 }
 
