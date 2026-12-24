@@ -6,7 +6,7 @@
 //! The old carrick kept only the last signal of another process, so the first one was lost, and whoever waited for it
 //! waited for ever.
 use conformance_probes::Child;
-use slice5::{first, must};
+use slice5::{first, is_pending, must};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 #[path = "../slice5/mod.rs"]
@@ -69,6 +69,10 @@ fn main() {
 
         wr(to_child[1]); // parent has blocked both
         rd(to_parent[0]); // child has sent both → both are pending+blocked now
+
+        let both_wait = is_pending(libc::SIGUSR1) && is_pending(libc::SIGUSR2);
+        let early = G1.load(Ordering::SeqCst) + G2.load(Ordering::SeqCst);
+        println!("both_wait={both_wait} handled_early={early}");
 
         // Now both have to come.
         must(libc::sigprocmask(
