@@ -18,7 +18,7 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 14] = [
+pub const RUN: [TestFile; 15] = [
     ladder("linux"),
     ladder("embedder"),
     ladder("exec"),
