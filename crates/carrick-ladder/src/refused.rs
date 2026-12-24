@@ -144,10 +144,16 @@ pub const EXCEPTIONS: &[Exception] = &[
         "the C library's `open` says once more that a file closes on exec",
     ),
     Exception {
+        name: "fcntl",
+        call: both(72, 25),
+        why: "fcntl: this case only has the C library's, in its `open`. The other one asks for itself",
+        whose: Cases(&["stopmatrix-clocks"]),
+    },
+    Exception {
         name: "fstat",
         call: both(5, 80),
         why: "fstat: the standard library asks how long a file is, only to have enough room",
-        whose: Cases(&["etchostnamefile"]),
+        whose: Cases(&["etchostnamefile", "stopmatrix-clocks", "stopmatrix-waits"]),
     },
     Exception {
         name: "futex",
@@ -201,6 +207,8 @@ pub const EXCEPTIONS: &[Exception] = &[
             "pipes",
             "sharedanonfutexfork",
             "sleepers",
+            "stopmatrix-clocks",
+            "stopmatrix-waits",
             "tlsswitch",
         ]),
     },
@@ -234,7 +242,16 @@ pub const EXCEPTIONS: &[Exception] = &[
             aarch64: None,
         },
         why: "pipe2: the C library then takes the older `pipe`, which arm64 doesn't have",
-        whose: Cases(&["execpipe"]),
+        whose: Cases(&["execpipe", "stopmatrix-clocks", "stopmatrix-waits"]),
+    },
+    Exception {
+        name: "epoll_create1",
+        call: Number {
+            x86_64: Some(291),
+            aarch64: None,
+        },
+        why: "epoll_create1: the C library then takes the older `epoll_create`, which arm64 doesn't have",
+        whose: Cases(&["stopmatrix-waits"]),
     },
     Exception {
         name: "clock_nanosleep",

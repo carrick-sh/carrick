@@ -19,6 +19,8 @@ pub struct Early {
     pub slice: u8,
     pub programs: &'static [Spec],
     pub cases: &'static [Case],
+    /// The page doesn't have these programs: the old carrick had others in their place.
+    pub new: &'static [&'static str],
     /// The page gives them to this slice, and they aren't here. Each with the reason.
     pub not_ready: &'static [(&'static str, &'static str)],
     /// The cases that ask for something that this slice doesn't bring, each with the reason. Its programs can pass without them, and then
@@ -27,10 +29,11 @@ pub struct Early {
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
-pub const SLICES: &[Early] = &[SLICE_3, SLICE_4];
+pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
-pub const CPUS_DIFFER: &[&str] = &[];
+/// - `stopmatrix-clocks`: on arm64 the C library's `poll` is the call `ppoll`, and that one goes on after a stop.
+pub const CPUS_DIFFER: &[&str] = &["stopmatrix-clocks"];
 
 /// Every program that is only recorded.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
@@ -148,6 +151,7 @@ const SLICE_3: Early = Early {
         Case::plain("selfhostnameresolve"),
         Case::plain("sysinfo"),
     ],
+    new: &[],
     not_ready: &[],
     later: &[
         (
@@ -226,6 +230,7 @@ const SLICE_4: Early = Early {
         Case::plain("vforkvmshare"),
         Case::plain("waitidcputime"),
     ],
+    new: &[],
     not_ready: &[
         ("clocknanosleepcpu", ANEW),
         ("clone3args", ANEW),
@@ -237,6 +242,150 @@ const SLICE_4: Early = Early {
     ],
     later: &[],
 };
+
+const fn five_d(name: &'static str) -> Spec {
+    in_archive(name, Archive("std-slice5d"))
+}
+const SLICE_5: Early = Early {
+    slice: 5,
+    programs: &[five_d("stopmatrix")],
+    cases: &[
+        Case {
+            name: "stopmatrix-waits",
+            args: &["waits"],
+            ..Case::plain("stopmatrix")
+        },
+        Case {
+            name: "stopmatrix-clocks",
+            args: &["clocks"],
+            ..Case::plain("stopmatrix")
+        },
+    ],
+    new: &["stopmatrix"],
+    not_ready: &[
+        ("abortdeath", ANEW),
+        ("alarmretval", ANEW),
+        ("blockingpipewrite", LATER),
+        ("brkbeyondbreak", LATER),
+        ("bsd_signal_xlate", LATER),
+        ("childrusage", LATER),
+        ("childsubreaper", LATER),
+        ("clone3exithandled", ANEW),
+        ("clone3pidfdsig", ANEW),
+        ("clone3signalflight", ANEW),
+        ("cloneexithandled", ANEW),
+        ("cloneexitsig", LATER),
+        ("epollclosenodel", LATER),
+        ("epolletblockedhup", LATER),
+        ("epolletchildhup", LATER),
+        ("epolletmanyhup", LATER),
+        ("epolletpipeeof", LATER),
+        ("epollexclusive", ANEW),
+        ("epollforkeventfd", LATER),
+        ("epollinmemwake", LATER),
+        ("epollstaledel", LATER),
+        ("epollstopcont", LATER),
+        ("epollzoneclose", LATER),
+        ("epollzoneeintr", LATER),
+        ("epollzonepingpong", LATER),
+        ("epollzonesigmask", LATER),
+        ("epollzonetimeout", LATER),
+        ("epollzonetrigger", LATER),
+        ("eventfdsignalmatrix", LATER),
+        ("execsig", LATER),
+        ("execvereset", LATER),
+        ("faultaddr", LATER),
+        ("forkchildkernelcow", LATER),
+        ("forkexecstorm", LATER),
+        ("forkprotectexec", LATER),
+        ("forksigwalk", ANEW),
+        ("forksleepfork", LATER),
+        ("futexcheckpointexit", ANEW),
+        ("futexforkrequeue", ANEW),
+        ("futexforkwakegroups", ANEW),
+        ("futexwaiterstates", ANEW),
+        ("itimer", ANEW),
+        ("itimerprofidle", LATER),
+        ("killchld", ANEW),
+        ("killfault", ANEW),
+        ("killgroup", ANEW),
+        ("killreap", LATER),
+        ("killrt", LATER),
+        ("killtarget", ANEW),
+        ("maskfork", LATER),
+        ("mprotectexec", ANEW),
+        ("mremapshrink", ANEW),
+        ("mtforkcorrupt", LATER),
+        ("mtsigrelease", LATER),
+        ("nanosleeprem", LATER),
+        ("nativebrk", LATER),
+        ("nxwritableimage", LATER),
+        ("pauseeintr", ANEW),
+        ("pauseinterrupt2", ANEW),
+        ("pendingunblock", LATER),
+        ("pidnsinitsig", LATER),
+        ("pidnswait", LATER),
+        ("pipelargewrite", LATER),
+        ("pollevent", LATER),
+        ("ppollunblock", LATER),
+        ("preemptsigstorm", LATER),
+        ("procladder", LATER),
+        ("procladder_mt", LATER),
+        ("proclife", LATER),
+        ("procselfstatleader", ANEW),
+        ("procsignalmask", LATER),
+        ("procsignalmulti", LATER),
+        ("procstat", ANEW),
+        ("procstatstate", LATER),
+        ("ringclockchild", LATER),
+        ("roprotect", LATER),
+        ("rtsigqueueinfo", ANEW),
+        ("rtsigqueueinfoxthread", ANEW),
+        ("rtsigtimedwaitsiginfo", LATER),
+        ("saresethand", LATER),
+        ("selectnfds", ANEW),
+        ("selecttimeout", ANEW),
+        ("selfraise", LATER),
+        ("setpgidparentgroup", LATER),
+        ("shmnestedfork", ANEW),
+        ("sigactionresetinfo", ANEW),
+        ("sigbadstack", ANEW),
+        ("sigchld", LATER),
+        ("siginfo", LATER),
+        ("signalexit", LATER),
+        ("signalfd4", ANEW),
+        ("signalfdread", LATER),
+        ("signals", LATER),
+        ("sigpairrace", LATER),
+        ("sigpipewrite", ANEW),
+        ("sigqueueusr1", LATER),
+        ("sigreenter", LATER),
+        ("sigstopjobcontrol", LATER),
+        ("sigsuspendxthread", LATER),
+        ("sigtimedwaitintr", ANEW),
+        ("sigunblockpending", LATER),
+        ("sigwaitalarm", LATER),
+        ("sigwaitblock", ANEW),
+        ("sigwaitmatrix", LATER),
+        ("sigwaitthread", LATER),
+        ("tgsigqueue", ANEW),
+        ("threadstatstate", ANEW),
+        ("timeclock", LATER),
+        ("timeschildren", LATER),
+        ("tlbibroadcast", LATER),
+        ("vforkpid", LATER),
+        ("waitidspec", ANEW),
+        ("waitrestart", ANEW),
+        ("waitsiblingsigchld", ANEW),
+        ("windowcoherence", LATER),
+        ("xprocsigign", LATER),
+        ("xsignal", ANEW),
+        ("xthreadsig", LATER),
+    ],
+    later: &[],
+};
+/// Slice 5 has too many programs for one review.
+const LATER: &str = "it comes with another pull request";
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
 /// `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and `/sys`. Nobody can change any of it.

@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 31 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slices-3-and-4). Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 31 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slices-3-to-5). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
@@ -16,7 +16,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
 
-## Only recorded: slices 3 and 4
+## Only recorded: slices 3 to 5
 
 **Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that each slice finds its yardstick ready. `../../src/early.rs` has the list. When a slice begins, its programs move from there to the list of what must pass, and their records move too.
 
@@ -49,6 +49,13 @@ Slice 4 has 29 of its 36, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aa
 - **`exitgroupmainthreads` ends with 37,** because 0 is also what a process has that just returns.
 - **`schedaffinitythreads` lost two lines** with numbers that depend on the machine.
 - **A call that fails ends the program, also in a second thread or a child.** `must` in `src/lib.rs` looks at the answer of each call that nothing else looks at. Without it, `altstacktid`, `execpipe`, `forkcowwaitoutput` and `threadbarrier` waited for ever if a call wasn't there.
+
+Slice 5 has 118 programs, and 78 of them come in three parts. 40 are left out, to be written anew from the manual pages, and `../../src/early.rs` names them. One more isn't among the 118: `stopmatrix`, with two cases, in `../std-slice5d.x86_64.tar.xz` and `../std-slice5d.aarch64.tar.xz`. It asks what a stop, a continue and a signal with a handler do to a call that waits, also with SA_RESTART. In its place the old carrick had 66 programs in C with shared headers, and each took four seconds.
+
+- **`stopmatrix waits` asks all combinations.** 19 waits, and nine things that can happen to each. The old one had chosen some.
+- **It guesses no times.** The old one waited 900 ms to see whether a call had come back, and gave up with exit code 97 if the machine was too slow. A thread that sleeps says so in `/proc/<pid>/task/<tid>/stat`. After a stop it is woken in any case, so if it sleeps again, it waits on. The program looks twice, because a thread also sleeps for a moment at each call while `refuses` listens. That takes milliseconds.
+- **`stopmatrix clocks` needs time,** two seconds for each question, all side by side. Where it can, it compares with the time that the kernel can't have had, and not with a guess.
+- **What isn't here:** `flock` and `fcntl` locks belong to slice 6, sockets to slices 7 and 8, and System V's queues and semaphores to a later one.
 
 ## What a record is worth
 

@@ -21,9 +21,18 @@ fn the_lists_are_the_page() {
         let query = super::on_the_page(early.slice);
         let cases = early.cases(TargetArch::Aarch64);
         let old = cases.filter(|case| matches!(case.spec().kind, ProgramKind::Std(_)));
-        let cases = old.map(|case| case.program);
+        let (new, cases): (BTreeSet<&str>, _) = old
+            .map(|case| case.program)
+            .partition(|name| early.new.contains(name));
+        assert_eq!(
+            new,
+            early.new.iter().copied().collect(),
+            "slice {}",
+            early.slice
+        );
+        assert!(new.is_disjoint(&query), "the page has them: {new:?}");
         let not_ready = early.not_ready.iter().map(|&(name, _)| name);
-        let ours: BTreeSet<&str> = cases.chain(not_ready).collect();
+        let ours: BTreeSet<&str> = cases.into_iter().chain(not_ready).collect();
         assert_eq!(ours, query, "slice {}: ours, and the page's", early.slice);
         let built: BTreeSet<&str> = early.programs.iter().map(|spec| spec.name).collect();
         for (name, why) in early.not_ready {
@@ -141,6 +150,11 @@ fn the_early_programs_are_built_from_their_source() {
                     .unwrap_or_else(|why| panic!("build {}: {why:?}", spec.name));
                 let committed = committed_bytes(spec, arch).expect("it is committed");
                 let (name, arch) = (spec.name, arch.name());
+                let path = b"/registry/src/";
+                assert!(
+                    !committed.windows(path.len()).any(|here| here == path),
+                    "{name} for {arch} names a folder of whoever built it, so another machine gives other bytes"
+                );
                 assert!(
                     built == committed,
                     "the committed {name} for {arch} isn't what its source gives"
@@ -261,6 +275,7 @@ fn a_case_for_later_keeps_no_slice_early() {
         slice: 3,
         programs: &[],
         cases: CASES,
+        new: &[],
         not_ready: &[],
         later: &[("openempty", "its second call is a later slice's")],
     };
