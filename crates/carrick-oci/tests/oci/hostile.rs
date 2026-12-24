@@ -308,6 +308,34 @@ fn an_image_that_is_too_large_is_refused() {
         .pull(&name(&registry, "a:1"), CPU, &limits(size), &mut on)
         .unwrap();
 
+    // No blob has two sizes. Nobody asks for one of which the manifest says so.
+    let (small, large) = ("large".as_bytes(), "large".repeat(10_000));
+    let mut two = [blob(GZIP, large.as_bytes()), blob(GZIP, large.as_bytes())];
+    two[1]["size"] = json!(small.len());
+    let ours = settings(CPU, 2);
+    let mut both = [two.clone(), two];
+    both[1].reverse();
+    for two in both {
+        registry.reply(
+            &blob_path(large.as_bytes()),
+            Reply::Bytes(large.clone().into()),
+        );
+        registry.reply(&blob_path(&ours), Reply::Bytes(ours.clone()));
+        registry.add_manifest("a", "1", &manifest(&blob(SETTINGS, &ours), &two));
+        registry.asked();
+        let folder = Folder::new();
+        let why = refused_with(&registry, &folder, &limits(1000));
+        assert_eq!(
+            Registry::count(&registry.asked(), "/blobs/"),
+            0,
+            "it should have been refused at once: {why}"
+        );
+        assert!(
+            matches!(why, Error::NotAnImage(_) | Error::TooBig { .. }),
+            "{why}"
+        );
+    }
+
     // The sum doesn't fit into any number.
     let settings = settings(CPU, 2);
     let huge = |text: &str| json!({"mediaType": GZIP, "digest": Digest::of(text.as_bytes()), "size": u64::MAX});
@@ -455,31 +483,51 @@ fn a_registry_that_falls_silent_is_given_up() {
     }
 }
 
-/// A byte now and then isn't silence, and nobody hears of a manifest's bytes. So nobody could stop this either.
+/// A byte now and then isn't silence, and nobody can wait for ever.
 #[test]
 fn a_registry_that_drips_is_given_up() {
     let head = "HTTP/1.1 200 So\r\nConnection: close\r\n";
+    let chunked = format!("{head}Transfer-Encoding: chunked\r\n\r\n");
     // It takes several times as long as we wait, though no pause does.
-    let long = " ".repeat(200);
-    let (body, headers) = (
-        format!("{head}\r\n{long}"),
-        format!("{head}X-Long: {long}\r\n\r\none"),
-    );
+    let long = "x".repeat(200);
     let layer = blob_path(b"one");
+    let manifest = "/v2/a/manifests/1";
     let cases = [
-        ("a manifest", "/v2/a/manifests/1", &body),
-        ("a manifest's headers", "/v2/a/manifests/1", &headers),
-        ("a token", "/token", &body),
-        ("a layer's headers", &layer, &headers),
+        ("a manifest", manifest, format!("{head}\r\n"), long.clone()),
+        (
+            "its head",
+            manifest,
+            head.into(),
+            format!("X-Long: {long}\r\n\r\none"),
+        ),
+        ("a token", "/token", format!("{head}\r\n"), long.clone()),
+        (
+            "a layer's head",
+            &layer,
+            head.into(),
+            format!("X-Long: {long}\r\n\r\none"),
+        ),
+        (
+            "a layer",
+            &layer,
+            format!("{chunked}3;"),
+            format!("{long}\r\none\r\n0\r\n\r\n"),
+        ),
+        (
+            "its end",
+            &layer,
+            format!("{chunked}3\r\none\r\n0\r\n"),
+            format!("X: {long}\r\n\r\n"),
+        ),
     ];
-    let given_up = |path: &str, bytes: &str| {
+    let given_up = |path: &str, at_once: &str, slowly: &str| {
         let (registry, folder) = (Registry::new(), Folder::new());
         registry.add("a", "1", &image(CPU, &["one"]));
         if path == "/token" {
             let ours = format!("Bearer realm=\"http://{}/token\"", registry.address);
-            registry.reply("/v2/a/manifests/1", Reply::Challenge(ours));
+            registry.reply(manifest, Reply::Challenge(ours));
         }
-        registry.reply(path, Reply::Drips(bytes.into()));
+        registry.reply(path, Reply::Drips(at_once.into(), slowly.into()));
         let limits = Limits {
             silence: DRIP * 40,
             ..Limits::default()
@@ -489,19 +537,52 @@ fn a_registry_that_drips_is_given_up() {
         matches!(done, Err(Error::Silent { .. }))
     };
     let all: Vec<_> = std::thread::scope(|scope| {
-        let each = cases.map(|(_, path, bytes)| scope.spawn(move || given_up(path, bytes)));
+        let each = cases.each_ref();
+        let each = each
+            .map(|(_, path, at_once, slowly)| scope.spawn(move || given_up(path, at_once, slowly)));
         each.map(|it| it.join().unwrap()).into()
     });
-    let whole: Vec<_> = cases
-        .iter()
-        .zip(all)
-        .filter(|(_, given_up)| !given_up)
-        .collect();
-    let whole: Vec<_> = whole.iter().map(|((what, ..), _)| what).collect();
+    let whole = cases.iter().zip(all).filter(|(_, given_up)| !given_up);
+    let whole: Vec<_> = whole.map(|((what, ..), _)| what).collect();
     assert!(
         whole.is_empty(),
         "we waited for these to the end: {whole:?}"
     );
+}
+
+/// Nobody has to wait until we give up.
+#[test]
+fn a_slow_layer_can_be_stopped() {
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["one"]));
+    let head = "HTTP/1.1 200 So\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let at_once = format!("{head}3\r\none\r\n0\r\n");
+    let slowly = format!("X: {}\r\n\r\n", "x".repeat(200));
+    registry.reply(
+        &blob_path(b"one"),
+        Reply::Drips(at_once.into(), slowly.into()),
+    );
+    let store = Store::open(folder.path()).unwrap();
+    let layer = Digest::of(b"one");
+    let mut heard = 0;
+    let done = store.pull(
+        &name(&registry, "a:1"),
+        CPU,
+        &Limits::default(),
+        &mut |step| {
+            heard +=
+                u32::from(matches!(step, Step::Has { what: What::Blob(it), .. } if *it == layer));
+            if heard == 3 {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    assert!(
+        matches!(done, Err(Error::Stopped)),
+        "nobody could stop it: {done:?}"
+    );
+    assert_eq!(folder.files("partial"), [""; 0]);
 }
 
 /// A large layer may take longer than any silence may last. Whoever watches can stop it.
@@ -528,4 +609,59 @@ fn a_layer_may_take_its_time() {
     });
     let pulled = pulled.expect("a layer may take its time");
     assert!(!first && contents(&pulled) == [long]);
+}
+
+/// An error goes to somebody's terminal, and part of its text is the registry's.
+#[test]
+fn an_error_is_plain_text() {
+    let evil = "\u{1b}[2Jevil\u{7}\u{202e}\u{9b}1m\r\n";
+    let made = image(CPU, &["one"]);
+    let good: serde_json::Value = serde_json::from_slice(&made.manifest).unwrap();
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut manifest = good.clone();
+        change(&mut manifest);
+        manifest.to_string()
+    };
+    let for_nobody = |os: &str, cpu: &str, variant: &str| {
+        let platform = json!({"os": os, "architecture": cpu, "variant": variant});
+        json!({"manifests": [{"digest": made.id(), "platform": platform}]}).to_string()
+    };
+    let mut settings: serde_json::Value = serde_json::from_slice(&made.blobs[0]).unwrap();
+    settings["os"] = json!(evil);
+    let settings = settings.to_string();
+    let texts = [
+        for_nobody(evil, "arm64", "v8"),
+        for_nobody("linux", evil, ""),
+        for_nobody("linux", "arm64", evil),
+        with(&|it| it["mediaType"] = json!(evil)),
+        with(&|it| it["config"]["mediaType"] = json!(evil)),
+        with(&|it| it["layers"][0]["mediaType"] = json!(evil)),
+        with(&|it| it["layers"][0]["digest"] = json!(evil)),
+        with(&|it| it["layers"][0]["size"] = json!(evil)),
+        with(&|it| it["layers"] = json!(evil)),
+        with(&|it| it["config"] = blob(SETTINGS, settings.as_bytes())),
+        evil.to_owned(),
+    ];
+    for text in texts {
+        let (registry, folder) = (Registry::new(), Folder::new());
+        registry.add("a", "0", &made);
+        registry.reply(
+            &blob_path(settings.as_bytes()),
+            Reply::Bytes(settings.clone().into()),
+        );
+        registry.add_manifest("a", "1", text.as_bytes());
+        let why = refused(&registry, &folder).to_string();
+        let odd = why.chars().any(|c| c.is_control() || c == '\u{202e}');
+        assert!(!odd, "this moves the cursor: {why:?} of {text}");
+    }
+    let (registry, folder) = (Registry::new(), Folder::new());
+    for location in [evil, "http://\u{1b}[2J/", "\u{1b}[2J"] {
+        let location = location.trim_end().to_owned();
+        registry.reply("/v2/a/manifests/1", Reply::Redirect(location));
+        let why = refused(&registry, &folder).to_string();
+        assert!(
+            !why.chars().any(char::is_control),
+            "this moves the cursor: {why:?}"
+        );
+    }
 }

@@ -2,7 +2,7 @@
 use crate::{Digest, Error, Limits, Platform, error::excerpt};
 use carrick_wire::wrong;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How a layer's tar is packed. The store keeps it as it came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +139,12 @@ impl Manifest {
                 what: "the image",
                 most: limits.image,
             });
+        }
+        let sizes: BTreeSet<_> = manifest.blobs().map(|it| (&it.digest, it.size)).collect();
+        let blobs: BTreeSet<_> = sizes.iter().map(|(digest, _)| digest).collect();
+        if sizes.len() != blobs.len() && !wrong!(ReadsLoosely) {
+            let why = "it says two sizes for one blob".into();
+            return Err(Error::NotAnImage(why));
         }
         Ok(manifest)
     }

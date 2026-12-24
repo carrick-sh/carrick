@@ -1,7 +1,7 @@
 //! What the store does with the images that it has.
 use super::{registry::*, *};
-use carrick_oci::{Digest, Name};
-use std::{fs, path::PathBuf};
+use carrick_oci::{Digest, Freed, Name};
+use std::{fs, path::PathBuf, str::FromStr};
 
 /// Puts one image there for each name.
 fn filled(registry: &Registry, folder: &Folder, all: &[(&str, &[&str])]) -> Store {
@@ -59,7 +59,20 @@ fn a_clean_up_deletes_what_nobody_needs() {
     let mut store = filled(&registry, &folder, &two);
     assert_eq!(store.clean_up(&mut on).unwrap().files, 0);
     // Somebody else's, and not ours to delete.
-    fs::write(folder.path().join("blobs/.DS_Store"), "").unwrap();
+    let theirs = ["blobs", "names", "partial"].map(|dir| {
+        let dir = folder.path().join(dir);
+        fs::write(dir.join(".DS_Store"), "").unwrap();
+        fs::create_dir(dir.join("a folder")).unwrap();
+        fs::write(dir.join(format!("{}.old", Digest::of(b"").hex())), "").unwrap();
+        folder.files(dir.to_str().unwrap())
+    });
+    let half = format!("partial/{}.17", Digest::of(b"").hex());
+    fs::write(folder.path().join(&half), "half").unwrap();
+    assert_eq!(
+        store.clean_up(&mut on).unwrap(),
+        Freed { files: 1, bytes: 4 }
+    );
+    assert!(!folder.path().join(&half).exists());
     assert_eq!(store.remove(&registry.name("a:1")).unwrap().len(), 1);
     let gone = image(CPU, two[0].1);
     let freed = store.clean_up(&mut on).unwrap();
@@ -67,7 +80,15 @@ fn a_clean_up_deletes_what_nobody_needs() {
     let size = gone.manifest.len() + "only a".len();
     assert_eq!((freed.files, freed.bytes), (2, size as u64));
     assert_eq!(there(&store, &registry, "b:1").unwrap(), ["both", "only b"]);
-    assert!(folder.path().join("blobs/.DS_Store").exists());
+    for (dir, theirs) in ["blobs", "names", "partial"].iter().zip(theirs) {
+        let left = folder.files(dir);
+        let theirs = theirs
+            .iter()
+            .filter(|it| Digest::from_str(&format!("sha256:{it}")).is_err());
+        for file in theirs {
+            assert!(left.contains(file), "{file} in {dir} wasn't ours");
+        }
+    }
 }
 
 #[test]

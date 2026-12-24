@@ -134,6 +134,22 @@ fn a_layer_may_be_there_twice() {
     assert_eq!(contents(&pulled), ["empty", "one", "empty"]);
     let empty = Digest::of(b"empty").to_string();
     assert_eq!(Registry::count(&registry.asked(), &empty), 1);
+    // Nor does anybody read it twice, now that it's here.
+    let mut known = Vec::new();
+    let again = store.pull(
+        &name(&registry, "a:1"),
+        CPU,
+        &Limits::default(),
+        &mut |step| {
+            if let Step::Known(blob) = step {
+                known.push(blob.clone());
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    drop(again.unwrap());
+    let wanted = [&made.blobs[0][..], b"empty", b"one"].map(Digest::of);
+    assert_eq!(known, wanted, "it was read again for each time");
     let size = made.blobs[0].len() + "empty".len() + "one".len();
     assert_eq!(store.list().unwrap().images[0].size, size as u64);
 }

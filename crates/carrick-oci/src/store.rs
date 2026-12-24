@@ -150,7 +150,7 @@ impl Store {
     pub fn open(root: &Path) -> Result<Store, Error> {
         let store = Store { root: root.into() };
         for dir in [store.blobs(), store.names(), store.partial()] {
-            fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
+            partial::make_folder(&dir)?;
             // Else a clean-up would delete what is there, and that may be another store's.
             let it = fs::symlink_metadata(&dir).map_err(disk("look at", &dir))?;
             if it.is_symlink() {
@@ -158,7 +158,6 @@ impl Store {
                 return Err(Error::Damaged { file: dir, why });
             }
         }
-        partial::sync(root)?;
         Ok(store)
     }
 
@@ -194,9 +193,14 @@ impl Store {
         // If these are for another CPU, nobody needs the layers.
         self.get(&manifest.settings, &mut registry, watch)?;
         self.settings(&manifest, platform)?;
+        let mut seen = BTreeSet::new();
         for (layer, _) in &manifest.layers {
-            self.get(layer, &mut registry, watch)?;
+            if seen.insert(&layer.digest) || wrong!(ReadsEachRepeat) {
+                self.get(layer, &mut registry, watch)?;
+            }
         }
+        // Also those that another pull has just brought. The image's name mustn't be on the disk before they are.
+        partial::sync(&self.blobs())?;
         let image = self.put_together(&id, platform, blobs_stay)?;
         self.give(&name, &id, watch)?;
         Ok(image)
@@ -342,8 +346,10 @@ impl Store {
         // A name that has just gone must not come back when the power goes, once its blobs are gone.
         partial::sync(&self.names())?;
         let mut freed = Freed::default();
-        for (file, _) in files(&self.partial())? {
-            freed.delete(&file, watch)?;
+        for (file, name) in files(&self.partial())? {
+            if partial::is_ours(&name) || wrong!(PartialIsAllOurs) {
+                freed.delete(&file, watch)?;
+            }
         }
         for (file, name) in files(&self.blobs())? {
             // Whatever has another name isn't ours.
@@ -492,6 +498,7 @@ impl Store {
         let checked = partial::write(&self.partial(), &whole, from, &disk("write", to), watch)?;
         let names_stay = Lock::take(&self.names_lock(), How::Alone, watch)?;
         checked.gets_its_name()?;
+        partial::sync(&self.names())?;
         drop(names_stay);
         go_on(watch, Step::Kept(whole.what))
     }
@@ -610,12 +617,15 @@ fn wait(_: Step<'_>) -> ControlFlow<()> {
     ControlFlow::Continue(())
 }
 
-/// What is in a folder, with its name.
+/// What is in a folder, with its name. The store makes no folder in there, so it leaves out what somebody else made.
 fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
-    let all = fs::read_dir(dir).map_err(disk("list", dir))?;
-    let all = all.map(|one| {
+    let mut all = Vec::new();
+    for one in fs::read_dir(dir).map_err(disk("list", dir))? {
         let one = one.map_err(disk("list", dir))?;
-        Ok((one.path(), one.file_name().to_string_lossy().into_owned()))
-    });
-    all.collect()
+        let kind = one.file_type().map_err(disk("look at", &one.path()))?;
+        if !kind.is_dir() {
+            all.push((one.path(), one.file_name().to_string_lossy().into_owned()));
+        }
+    }
+    Ok(all)
 }

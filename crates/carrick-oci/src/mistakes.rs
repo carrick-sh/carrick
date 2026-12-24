@@ -56,4 +56,16 @@ carrick_wire::mistakes! {
     LengthIsEnough => ["carrick-oci store::a_pull_mends_a_damaged_image" says "bytes have another digest than its name says"];
     /// A registry that sends a byte now and then keeps a pull for ever, and nobody can stop it.
     DripsForEver => ["carrick-oci hostile::a_registry_that_drips_is_given_up" says "we waited for these to the end"];
+    /// A layer's body has no deadline.
+    ABodyHasNoDeadline => ["carrick-oci hostile::a_registry_that_drips_is_given_up" says "we waited for these to the end"];
+    /// Whoever watches hears of nothing before the next piece of a layer is whole.
+    NobodyLooksUp => ["carrick-oci hostile::a_slow_layer_can_be_stopped" says "nobody could stop it"];
+    /// A manifest is checked less strictly.
+    ReadsLoosely => ["carrick-oci hostile::an_image_that_is_too_large_is_refused" says "it should have been refused at once"];
+    /// A layer that a manifest names twice is also read twice.
+    ReadsEachRepeat => ["carrick-oci pull::a_layer_may_be_there_twice" says "it was read again for each time"];
+    /// An error has the registry's text in it as it came.
+    PrintsAnything => ["carrick-oci hostile::an_error_is_plain_text" says "this moves the cursor"];
+    /// A clean-up deletes whatever lies in the folder for halves.
+    PartialIsAllOurs => ["carrick-oci store::a_clean_up_deletes_what_nobody_needs" says "files: 3, bytes: 4"];
 }

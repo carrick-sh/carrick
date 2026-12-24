@@ -42,8 +42,9 @@ pub enum Reply {
     Silence,
     /// It says that there are more, and sends nothing after these.
     Stall(Vec<u8>),
-    /// These, head and all, one after the other, with a pause after each. So it's never silent for long.
-    Drips(Vec<u8>),
+    /// The first part at once. Then the second, one byte after the other, with a pause after each. Both begin with the
+    /// answer's head, and it's never silent for long.
+    Drips(Vec<u8>, Vec<u8>),
     /// 401 with this for `WWW-Authenticate`.
     Challenge(String),
 }
@@ -241,9 +242,10 @@ impl State {
                 self.waiting.lock().unwrap().push(to);
                 Ok(())
             }
-            Reply::Drips(bytes) => {
+            Reply::Drips(at_once, slowly) => {
+                to.write_all(&at_once)?;
                 to.set_read_timeout(Some(DRIP))?;
-                for byte in bytes {
+                for byte in slowly {
                     to.write_all(&[byte])?;
                     // Nothing more comes from the other side. So this ends when they have gone, or the time is over.
                     if to.read(&mut [0]).is_ok_and(|n| n == 0) {

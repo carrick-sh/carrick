@@ -1,5 +1,6 @@
 //! What can go wrong, in words for whoever asked for the image.
 use crate::{Digest, Name, Platform};
+use carrick_wire::wrong;
 use std::{fmt, io, path::PathBuf};
 use ureq::http::StatusCode;
 
@@ -143,11 +144,20 @@ impl std::error::Error for Error {
     }
 }
 
-/// The first part of something that somebody else wrote. They may have sent megabytes.
+/// The first part of something that somebody else wrote. They may have sent megabytes, and orders for the terminal.
 pub(crate) fn excerpt(text: &str) -> String {
     const MOST: usize = 300;
-    if text.len() <= MOST {
-        return text.to_owned();
+    let mut plain = String::new();
+    for (n, c) in text.chars().enumerate() {
+        if n == MOST {
+            plain.push_str("...");
+            break;
+        }
+        if matches!(c, '"' | '\'' | '\\') || wrong!(PrintsAnything) {
+            plain.push(c);
+        } else {
+            plain.extend(c.escape_debug());
+        }
     }
-    text.chars().take(MOST).chain("...".chars()).collect()
+    plain
 }

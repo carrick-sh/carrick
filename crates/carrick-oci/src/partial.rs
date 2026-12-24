@@ -19,6 +19,12 @@ pub(crate) struct Whole<'a> {
     pub(crate) to: &'a Path,
 }
 
+/// Is this what a [`Partial`]'s file is called? Whatever has another name isn't ours to delete.
+pub(crate) fn is_ours(name: &str) -> bool {
+    name.split_once('.')
+        .is_some_and(|(hex, n)| Digest::from_hex(hex).is_some() && n.parse::<u64>().is_ok())
+}
+
 /// A file without its name yet, and where it is. If nobody gives it one, it goes.
 struct Partial(Option<PathBuf>);
 
@@ -67,13 +73,14 @@ pub(crate) struct Checked<'a> {
 }
 
 impl Checked<'_> {
-    /// The power may go at any moment: whoever sees the name after that finds the whole file.
+    /// The power may go at any moment: whoever sees the name after that finds the whole file. The name itself is on the
+    /// disk after a [`sync`] of its folder.
     pub(crate) fn gets_its_name(mut self) -> Result<(), Error> {
         let path = self.partial.path();
         fs::rename(path, self.to).map_err(disk("rename", path))?;
         // From now on that is free, and may be somebody else's a moment later.
         self.partial.0 = None;
-        self.to.parent().map_or(Ok(()), sync)
+        Ok(())
     }
 }
 
@@ -117,6 +124,11 @@ pub(crate) fn write<'a>(
             Ok([]) => break,
             Ok(some) => some,
             Err(why) if why.kind() == ErrorKind::Interrupted => continue,
+            // Something came, and it's no piece yet. Whoever watches may have waited long enough.
+            Err(why) if why.kind() == ErrorKind::WouldBlock => {
+                go_on(watch, Step::Has { what, bytes, size })?;
+                continue;
+            }
             // The other side is gone. What came is either enough or not.
             Err(why) if why.kind() == ErrorKind::UnexpectedEof => break,
             Err(why) => return Err(failed(why)),
@@ -155,4 +167,21 @@ pub(crate) fn write<'a>(
 pub(crate) fn sync(folder: &Path) -> Result<(), Error> {
     let open = File::open(folder).and_then(|folder| folder.sync_all());
     open.map_err(disk("write", folder))
+}
+
+/// Makes a folder, and those above it that aren't there yet. All of them are on the disk after this.
+pub(crate) fn make_folder(folder: &Path) -> Result<(), Error> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    // `a` has nothing above it in its own words.
+    let above = folder.parent().filter(|it| !it.as_os_str().is_empty());
+    let above = above.unwrap_or(Path::new("."));
+    make_folder(above)?;
+    match fs::create_dir(folder) {
+        // Somebody else was quicker.
+        Err(why) if why.kind() == ErrorKind::AlreadyExists && folder.is_dir() => {}
+        made => made.map_err(disk("make the folder", folder))?,
+    }
+    sync(above)
 }

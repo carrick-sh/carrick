@@ -97,7 +97,8 @@ fn a_pull_waits_for_a_clean_up() {
             pull(&store, &registry, "stays:1").unwrap();
             store.remove(&registry.name("a:1")).unwrap();
             // As a killed pull leaves it.
-            let half = folder.path().join("partial").join("half");
+            let half = format!("{}.0", Digest::of(b"half").hex());
+            let half = folder.path().join("partial").join(half);
             fs::write(half, "half").unwrap();
 
             let test = "locks::a_pull_waits_for_a_clean_up";

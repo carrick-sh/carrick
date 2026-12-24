@@ -27,6 +27,7 @@ mod manifest;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod partial;
+mod patience;
 mod platform;
 mod reference;
 mod registry;
@@ -76,7 +77,7 @@ impl Default for Limits {
 pub enum Step<'a> {
     /// There is a file for this, and nothing in it yet.
     Begins { what: What<'a>, size: u64 },
-    /// So many of its bytes are there.
+    /// So many of its bytes are there. It may come more than once with the same number.
     Has {
         what: What<'a>,
         bytes: u64,
