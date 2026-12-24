@@ -33,6 +33,7 @@
 //! `whoever_runs_stumbles_too` fails as soon as one of them does.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
@@ -100,6 +101,9 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take. The second one is there for `execve`: whatever that wants
 /// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
 const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
+/// One run of these takes seconds, so they stumble only if there is time for more than in a pull request: [`times`]. `getrandom`
+/// fills 32 MiB, and that was a quarter of the time of all programs.
+const AT_NIGHT: &[&str] = &["getrandom"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
 /// all are there, and they need more memory than [`machine`] has then.
@@ -858,8 +862,10 @@ impl Together {
     const SOME: u32 = 100;
     /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
     ///
-    /// On KVM about 1 in 100 does with two CPUs, and with one CPU none did. On the fake CPU, with a host that takes up to 200 µs
-    /// for an answer, it was 7 in 100 at most. And if all names are out of date, it's every one (#4759).
+    /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
+    /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
+    /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
+    /// most. And if all names are out of date, it's every one (#4759).
     const ONE_IN: u32 = 4;
     fn has_tried(&self, came: Came) -> Result<(), String> {
         let missed = u32::from(came == Came::Missed);
@@ -1022,7 +1028,10 @@ fn everywhere(what: Stumble) {
     carrick_bare::alone(LIMIT * times(), move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
-        let mut programs = Program::all(|name| !NOT_YET.contains(&name));
+        let is_night = times() > 1;
+        let mut programs = Program::all(|name| {
+            !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name))
+        });
         // This one knows best what is wrong.
         programs.sort_by_key(|program| program.name != AGAIN);
         let each = programs.iter();
