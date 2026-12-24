@@ -2,23 +2,26 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, Place, PlaceOrNull, PollList, ReadOrWriteBuffer,
-    args::{list, tell_what_poll_found},
+    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, Place, PlaceOrNull, PollList,
+    ReadOrWriteBuffer,
+    args::{list, list_of_pieces, tell_what_poll_found},
     arguments,
     descriptors::{Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
+    pieces_of, pipe,
+    write::split,
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
     ReadyCount, SignalSet, TimeSpec, Umask,
 };
-use carrick_mem::{Array, NoMemory, Pool, Ref, Sys};
+use carrick_mem::{Array, NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
-use core::mem::replace;
+use core::{iter, mem::replace};
 
 const STAYS: CloseOnExec = CloseOnExec(false);
 
@@ -83,18 +86,63 @@ pub(crate) fn read<S: Sys>(
     me: &LinuxThread<S>,
     args: ReadArgs,
 ) -> Result<ByteCount, Early> {
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    if !file.access().reads() {
-        return Err(Errno::EBADF.into());
+    let file = to_read(cx, me, args.fd.read()?)?;
+    let (all, _) = split(args.to.read()?, ByteCount::MAX);
+    take(cx, me, &file, all.len(), iter::once(all))
+}
+arguments! {
+    pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
+}
+/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order.
+pub(crate) fn readv<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ReadvArgs,
+) -> Result<ByteCount, Early> {
+    let file = to_read(cx, me, args.fd.read()?)?;
+    let at = args.list.read()?;
+    let all = list_of_pieces(cx, at)?;
+    let len = pieces_of(&all)?.map(UserRange::len).sum();
+    take(cx, me, &file, len, pieces_of(&all)?)
+}
+/// EBADF if it isn't open for reading.
+fn to_read<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    fd: Fd,
+) -> Result<Ref<OpenFile<S>>, Errno> {
+    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    if file.access().reads() {
+        Ok(file)
+    } else {
+        Err(Errno::EBADF)
     }
-    args.to.read()?;
+}
+/// What there is now, into one buffer behind the other, and at most `len` bytes. If there's nothing, it waits.
+///
+/// Bare: a count of bytes.
+fn take<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange>,
+) -> Result<ByteCount, Early> {
     match file.what() {
         // Its end, before the first byte. So it never looks at the buffer's bytes.
         What::Null => Ok(ByteCount::capped(0)),
-        // Slice 3: standard input.
-        What::Stream(_) => Err(Early::Unwritten),
-        // 2.5: `pipe2` and this come together. `access` has said already that nobody reads a writing end.
-        What::Reading(_) | What::Writing(_) => Err(Early::Unwritten),
+        What::Reading(end) => {
+            let len = if wrong!(AReadEndsWithAPage) {
+                len.min(PAGE)
+            } else {
+                len
+            };
+            let mut to = Transfer::of_pieces(&cx.space, buffers, len);
+            let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
+            got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
+        }
+        // Slice 3: standard input. A writing end is never open for reading.
+        What::Stream(_) | What::Writing(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -206,7 +254,7 @@ fn dup_over<S: Sys>(
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
-fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
+pub(crate) fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
     let below = me.process.start.open_files(&mut cx.at).soft;
     Numbers { from, below }
 }
@@ -247,6 +295,8 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
+        FileCommand::PipeSize => pipe::size(cx, me, &file)?.into(),
+        FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>

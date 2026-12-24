@@ -20,10 +20,6 @@ mod load;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the calls that use it come next: #4674")
-)]
 mod pipe;
 mod process;
 mod regs;
@@ -32,9 +28,9 @@ mod start;
 mod write;
 
 pub use args::{
-    Always, Arg, Argument, Arguments, Dup3Fds, Fits, GetrandomBuffer, LengthOf, NotCopied, Place,
-    PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer, RoomFor, Undecided,
-    Unread, WritevPieces, pieces_of_writev,
+    Always, Arg, Argument, Arguments, Dup3Fds, Fits, GetrandomBuffer, LengthOf, NotCopied,
+    PieceList, Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer,
+    RoomFor, Undecided, Unread, pieces_of,
 };
 /// For [`arguments!`], which names an error by its type.
 #[doc(hidden)]

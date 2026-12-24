@@ -404,16 +404,27 @@ pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal
     }
     ends_of(cx, me, signal)
 }
-/// What a write answers when nobody can read what it writes any more: pipe(7). The thread gets SIGPIPE, and if it lives on, EPIPE.
-pub(crate) fn nobody_reads<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
-    if !wrong!(NobodyHearsOfABrokenPipe) {
-        let it = (&**cx.process(), &**cx.thread());
-        let sent = me
-            .signals()
-            .gets(&mut cx.at, it, Signal::SIGPIPE, To::Thread);
-        must(sent.ok(), "SIGPIPE stops nobody")
+/// Whoever writes, for the moment when nobody reads any more.
+pub(crate) struct Writer<'a, S: Sys> {
+    signals: &'a OfProcess<S>,
+    its: (&'a Process<S>, &'a Thread<S>),
+}
+impl<'a, S: Sys> Writer<'a, S> {
+    pub(crate) fn new(cx: &Cx<'a, S>, me: &'a LinuxThread<S>) -> Self {
+        Writer {
+            signals: me.signals(),
+            its: (cx.process(), cx.thread()),
+        }
     }
-    Errno::EPIPE.into()
+    /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
+    /// much went in before.
+    pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
+        if !wrong!(NobodyHearsOfABrokenPipe) {
+            let sent = (self.signals).gets(at, self.its, Signal::SIGPIPE, To::Thread);
+            must(sent.ok(), "SIGPIPE stops nobody")
+        }
+        Errno::EPIPE
+    }
 }
 
 /// What a thread has said that nobody else ever asks for. Slice 4: a new thread begins with a copy too, but without the other

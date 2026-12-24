@@ -12,7 +12,7 @@
 use carrick_wire::wrong;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
-use crate::cflow::compute_effective_va;
+use crate::address::{Linear, effective_address};
 use crate::context::{DescriptorTablePtr, SoftCpuContext, SoftSegment, X86Exception, reg};
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{SensitiveOp, gpr_index};
@@ -456,10 +456,7 @@ fn emulate_lgdt_lidt<M: SoftMmuMemory>(
     if ctx.cpl != 0 {
         return Err(X86Exception::general_protection(va, 0));
     }
-    let ea = compute_effective_va(raw, ctx);
-    if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(9)) {
-        return Err(X86Exception::general_protection(va, 0));
-    }
+    let ea = Linear::of(raw, ctx).checked(10, va)?;
     let mut buf = [0u8; 10];
     read_guest_bytes(ctx, mem, ea, &mut buf, SoftAccessKind::Read)
         .map_err(|fault| fault.exception(va))?;
@@ -492,10 +489,7 @@ fn emulate_sgdt_sidt<M: SoftMmuMemory>(
     if ctx.cpl != 0 && (ctx.cr4 & CR4_UMIP) != 0 {
         return Err(X86Exception::general_protection(va, 0));
     }
-    let ea = compute_effective_va(raw, ctx);
-    if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(9)) {
-        return Err(X86Exception::general_protection(va, 0));
-    }
+    let ea = Linear::of(raw, ctx).checked(10, va)?;
     let dt = if is_gdt { ctx.gdtr } else { ctx.idtr };
     let mut buf = [0u8; 10];
     buf[0..2].copy_from_slice(&dt.limit.to_le_bytes());
@@ -547,10 +541,7 @@ fn emulate_smsw<M: SoftMmuMemory>(
             }
         }
         OpKind::Memory => {
-            let ea = compute_effective_va(raw, ctx);
-            if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(1)) {
-                return Err(X86Exception::general_protection(va, 0));
-            }
+            let ea = Linear::of(raw, ctx).checked(2, va)?;
             check_guest_alignment(ctx, mem, ea, 2, 2, SoftAccessKind::Write, va)?;
             let word = (ctx.cr0 as u16).to_le_bytes();
             write_guest_bytes(ctx, mem, ea, &word).map_err(|fault| fault.exception(va))?;
@@ -634,10 +625,7 @@ fn emulate_iret<M: SoftMmuMemory>(
         return Err(X86Exception::general_protection(va, 0));
     }
     let frame_bytes = slot * 5;
-    let rsp = ctx.gpr[reg::RSP];
-    if !is_canonical_va(rsp) || !is_canonical_va(rsp.wrapping_add((frame_bytes - 1) as u64)) {
-        return Err(X86Exception::stack_segment_fault(va, 0));
-    }
+    let rsp = Linear::stack(ctx.gpr[reg::RSP]).checked(frame_bytes, va)?;
 
     let mut frame = [0u8; 40];
     read_guest_bytes(
@@ -775,7 +763,7 @@ fn emulate_invlpg(
     if ctx.cpl != 0 {
         return Err(X86Exception::general_protection(va, 0));
     }
-    let ea = compute_effective_va(raw, ctx);
+    let ea = effective_address(raw, ctx);
     // SDM Vol. 2A `INVLPG`: never faults on unmapped or non-canonical addresses;
     // canonical addresses invalidate matching TLB entries.
     if is_canonical_va(ea) && !wrong!(NoFlush) {

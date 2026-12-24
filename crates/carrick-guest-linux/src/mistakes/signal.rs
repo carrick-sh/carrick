@@ -8,7 +8,9 @@ carrick_wire::mistakes! {
     /// A process ignores a signal that waits, and later that one still ends it.
     AnIgnoredOneStillWaits => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
     /// A thread sleeps in a call, and a signal that should end that doesn't wake it.
-    AWaitThatHearsNothing => ["carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place"];
+    AWaitThatHearsNothing => [
+        "carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place",
+        "carrick-ladder a_signal_ends_a_pipes_wait" says "in a read"];
     /// A call goes on for long without waiting, and never looks whether a signal has come.
     LongCallIsDeafToSignals => ["carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end"];
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
@@ -42,7 +44,9 @@ carrick_wire::mistakes! {
     /// A thread takes its other stack away while it's on it.
     TheStackInUseCanChange => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
     /// Somebody writes where nobody reads, and gets EPIPE but no SIGPIPE.
-    NobodyHearsOfABrokenPipe => ["carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended"];
+    NobodyHearsOfABrokenPipe => [
+        "carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended",
+        "carrick-ladder a_writer_hears_how_much_went_in" says "by default"];
     /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
     AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
         says "handlers were counted"];

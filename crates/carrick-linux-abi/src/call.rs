@@ -26,6 +26,7 @@ pub enum Call {
     // Descriptors.
     Read,
     Write,
+    Readv,
     Writev,
     Close,
     CloseRange,
@@ -104,6 +105,7 @@ pub mod x86_64 {
         SYS_BRK = 12 => Brk,
         SYS_RT_SIGACTION = 13 => RtSigaction,
         SYS_RT_SIGPROCMASK = 14 => RtSigprocmask,
+        SYS_READV = 19 => Readv,
         SYS_WRITEV = 20 => Writev,
         SYS_PIPE = 22 => Pipe,
         SYS_SCHED_YIELD = 24 => SchedYield,
@@ -177,6 +179,7 @@ pub mod aarch64 {
         SYS_PIPE2 = 59 => Pipe2,
         SYS_READ = 63 => Read,
         SYS_WRITE = 64 => Write,
+        SYS_READV = 65 => Readv,
         SYS_WRITEV = 66 => Writev,
         SYS_PPOLL = 73 => Ppoll,
         SYS_FSTAT = 80 => Fstat,

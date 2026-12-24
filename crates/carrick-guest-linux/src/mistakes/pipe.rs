@@ -14,6 +14,26 @@ carrick_wire::mistakes! {
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
+    /// A long write has breathed and stands in line again, and there it hears no signal.
+    WhoGoesOnIsDeaf => ["carrick-ladder a_signal_after_a_breath" says "how the parent ended"];
+    /// `pipe2` hears that its ends mustn't wait, and forgets it.
+    PipeForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    /// `pipe` marks both ends close-on-exec.
+    PipeMarksItsEnds => ["carrick-ladder pipe_makes_plain_ends" says "how a program with a plain pipe ended"];
+    /// `O_NONBLOCK` goes to the reading end only.
+    AWriterForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    /// A program asks for a pipe of packets, gets an ordinary one, and nobody counts it.
+    PacketsAreBytes => ["carrick-ladder what_a_pipe_cant_do_is_counted" says "a pipe of packets"];
+    /// A writer sleeps on in the middle of its bytes although its end has `O_NONBLOCK` by now.
+    AWriterAsksOnce => ["carrick-ladder a_sleeping_writer_hears_of_its_flag" says "a wait takes them in the order"];
+    /// After a breath a write looks before it lines up, like a new one, and takes the page that somebody in the line needs.
+    ABreathGoesPast => ["carrick-ladder who_breathes_goes_behind_the_others" says "a wait takes them in the order"];
+    /// A reader that has waited in vain hears EAGAIN, because its end has `O_NONBLOCK` by now.
+    AReaderAsksAgain => ["carrick-ladder a_sleeping_reader_doesnt_hear_of_its_flag" says "a wait takes them in the order"];
+    /// A pipe grows, and a writer that waits for room sleeps on.
+    ANewSizeTellsNobody => ["carrick-ladder a_pipe_grows_and_its_writer_goes_on" says "a wait takes them in the order"];
+    /// A pipe gets smaller than what is in it, and the last pages are gone.
+    ASmallPipeLosesPages => ["carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end"];
     /// The last writer goes, and no reader hears of it.

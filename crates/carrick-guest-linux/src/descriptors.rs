@@ -2,7 +2,10 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
-use crate::pipe::{PipeId, Reading, Writing};
+use crate::{
+    pipe::{PipeId, Reading, Writing},
+    signal,
+};
 use carrick_arch::PAGE;
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
@@ -10,7 +13,7 @@ use carrick_linux_abi::{
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
-use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
+use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{StreamId, check, must, stop, wrong};
 use core::{iter, ops::ControlFlow, time::Duration};
 
@@ -27,9 +30,7 @@ pub(crate) enum What<S: Sys> {
     Null,
     Stream(Ref<Stream<S>>),
     /// pipe(7). Each of its two ends is one open file.
-    #[cfg_attr(not(test), expect(dead_code, reason = "2.5: `pipe2` makes both"))]
     Reading(Reading<S>),
-    #[cfg_attr(not(test), expect(dead_code, reason = "2.5: `pipe2` makes both"))]
     Writing(Writing<S>),
 }
 /// What `F_SETFL` can change: fcntl(2).
@@ -69,6 +70,11 @@ impl<S: Sys> OpenFile<S> {
     }
     pub(crate) fn flags<H: Level>(&self, at: &mut At<'_, H>) -> FileFlags {
         self.flags.with(at, |flags, _| *flags)
+    }
+    /// How long a read or a write of it may wait. `None` is not at all, for `O_NONBLOCK`.
+    pub(crate) fn waits<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {
+        let waits = !self.flags(at).nonblocking || wrong!(NonblockingWaits);
+        waits.then(signal::until_a_signal)
     }
     /// In one hold, so that whoever changes only one of them keeps what another thread sets.
     pub(crate) fn change_flags<H: Level>(
@@ -248,7 +254,6 @@ impl<S: Sys> Files<S> {
     /// free again, whatever the reason, so a call can't forget them. `at` finds the token in what `make` needs.
     ///
     /// Bare: a count of files.
-    #[cfg_attr(not(test), expect(dead_code, reason = "2.5: `pipe2` calls it"))]
     pub(crate) fn open_new<'a, C, E: From<Errno>, const N: usize>(
         &self,
         cx: &mut C,

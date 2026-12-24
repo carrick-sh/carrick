@@ -8,6 +8,7 @@ use iced_x86::{
     Mnemonic, OpAccess, OpKind, Register,
 };
 
+use crate::address::{Linear, effective_address};
 use crate::context::{FxsaveArea, SoftCpuContext, X86Exception, X86ExceptionVector, operand};
 use crate::mmu::SoftAccessKind;
 
@@ -572,7 +573,8 @@ pub(crate) fn step(
             run.gpr[i as usize] = crate::context::read_reg_sized(ctx, insn.op_register(i)).0;
         }
         if insn.op_kind(i) == OpKind::Memory {
-            let va = crate::cflow::compute_effective_va(insn, ctx);
+            let at = Linear::of(insn, ctx);
+            let va = at.number();
             let size = insn.memory_size().size();
             if size > 32 {
                 return Err(X86Exception::invalid_opcode(ip));
@@ -615,14 +617,14 @@ pub(crate) fn step(
             let write = op_write & (1 << i) != 0;
             transfer(
                 ctx,
-                va,
+                at,
                 &mut run.operand[..size],
                 write,
                 false,
                 ip,
                 alignment_check(insn, size),
             )?;
-            memory = Some((va, size, write));
+            memory = Some((at, size, write));
         }
     }
     // FTZ changes the masked response to *all* tiny arithmetic results,
@@ -661,10 +663,10 @@ pub(crate) fn step(
             X86Exception::invalid_opcode(ip)
         });
     }
-    if let Some((va, size, true)) = memory {
+    if let Some((at, size, true)) = memory {
         transfer(
             ctx,
-            va,
+            at,
             &mut run.operand[..size],
             true,
             true,
@@ -718,7 +720,7 @@ fn alignment_check(insn: &Instruction, size: usize) -> bool {
 
 fn transfer(
     ctx: &mut SoftCpuContext,
-    va: u64,
+    at: Linear,
     bytes: &mut [u8],
     write: bool,
     commit: bool,
@@ -730,7 +732,7 @@ fn transfer(
     } else {
         SoftAccessKind::Read
     };
-    let span = operand(ctx, va, bytes.len(), kind, ip, alignment_check)?;
+    let span = operand(ctx, at, bytes.len(), kind, ip, alignment_check)?;
     match (write, commit) {
         (true, true) => span.store(bytes),
         (true, false) => {}
@@ -758,7 +760,7 @@ fn step_masked(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
     } else {
         [0; 32]
     };
-    let base = crate::cflow::compute_effective_va(insn, ctx);
+    let base = Linear::of(insn, ctx);
     // Validate all selected lanes before a store. Masked-off lanes have no
     // address access, including at noncanonical/unmapped page boundaries.
     for commit in [false, true] {
@@ -766,7 +768,7 @@ fn step_masked(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
             if mask[off + width - 1] & 0x80 != 0 {
                 transfer(
                     ctx,
-                    base.wrapping_add(off as u64),
+                    base.plus(off as u64),
                     &mut data[off..off + width],
                     store,
                     commit,
@@ -798,7 +800,7 @@ fn step_gather(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
     let mut address = *insn;
     address.set_memory_index(Register::None);
     address.set_segment_prefix(Register::None);
-    let base = crate::cflow::compute_effective_va(&address, ctx);
+    let base = effective_address(&address, ctx);
     // SDM VGATHER: completed lanes and mask progress survive a later fault.
     // The excess destination and mask lanes are zeroed even on partial completion.
     data[lanes * width..].fill(0);
@@ -837,7 +839,7 @@ fn step_gather(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
         });
         transfer(
             ctx,
-            va,
+            Linear::of(insn, ctx).at(va),
             &mut data[off..off + width],
             false,
             false,

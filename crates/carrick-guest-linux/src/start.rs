@@ -280,9 +280,8 @@ pub(crate) fn prlimit64<S: Sys>(
     }
     Ok(())
 }
-/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all: the
-/// family knows who is called so, but it can't give out the process before 2.7. On Linux it's ESRCH only for nobody, and a child
-/// that has ended is somebody until its parent has waited for it.
+/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all. On Linux
+/// it's ESRCH only for nobody, and a child that has ended is somebody until its parent has waited for it.
 fn is_the_caller<S: Sys>(me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Early> {
     let own = Tid::first_of(me.process.family.member.pid());
     match who {

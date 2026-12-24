@@ -105,6 +105,23 @@ fn a_call_that_works_is_no_gap() {
         stop(host)
     })
 }
+/// Whatever isn't on that list is a gap. So whoever writes a call and forgets the list hears of it on any machine.
+#[test]
+fn a_call_that_isnt_on_the_list_is_a_gap() {
+    alone("a_call_that_isnt_on_the_list_is_a_gap", || {
+        let mut host = boot_linux(2);
+        let end = Step::Call([x86_64::SYS_EXIT_GROUP.into(), 0, 0]);
+        let others = x86_64::CALLS
+            .iter()
+            .filter(|(_, call)| !WRITTEN.contains(call));
+        for (job, (n, call)) in (1..).zip(others) {
+            let steps = [Step::Call([(*n).into(), u32::MAX.into(), 0]), end];
+            let gaps = missing(&mut host, job, Features::default(), &steps);
+            assert_eq!(gaps, 1, "{call:?} works, and isn't in WRITTEN");
+        }
+        stop(host)
+    })
+}
 /// It asks for the same calls as its parent, which waits for it. If it had a feature that its parent hasn't, its calls would
 /// be gaps.
 #[test]
