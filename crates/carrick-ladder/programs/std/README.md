@@ -1,13 +1,13 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 31 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
 ## What we changed
 
 - **A child that ends badly is seen.** `forkcow` and `waitexitstorm` never looked. `forkaltstack`, `forkhighva` and `forkfpregs` asked `wait4` again for as long as it failed, so with a wrong `wait4` they would hang and never say why. Now `forkcow` and those three ask again only if a signal came between, and say how the child ended. `waitexitstorm` stops at the first child that didn't end with 0.
-- **A `fork` that fails is no child that ended well.** `wait4` takes the -1 that it gives, and `bigread`, `forkcow` and `forkhighva` then printed all that they should, although nothing had run. `Child` in `src/lib.rs` can't be made from -1, and the program ends. It also ends if nobody can wait for the child: `bigread`, `forksnapshot`, `pidnsroot` and `ppid` didn't look.
+- **A `fork` that fails is no child that ended well.** `wait4` takes the -1 that it gives, and `bigread`, `forkcow` and `forkhighva` then printed all that they should, although nothing had run. `Child` in `src/lib.rs` can't be made from -1, and the program ends. It also ends if nobody can wait for the child: `bigread`, `forksnapshot` and `pidnsroot` didn't look.
 - **`bigread` takes only the two answers that Linux can give:** 4 bytes, or EFAULT. It took every number of bytes, so also 0.
 - **`forkfpregs` asks on x86-64 too,** about XMM0 and XMM15.
 - **`ctrel0`, `mailboxregs`, `nativex18` and `syscallregpreserve` are for arm64 only.** They ask about registers that no other CPU has. The last three used to print "not applicable" on x86-64, and passed there.
@@ -21,7 +21,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 They find a few files more than slice 2's: a small `/etc`, `/bin/true`, a name for the machine. All of it is read-only. `src/early.rs` has these too.
 
-Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.aarch64.tar.xz`, also from `old` at 0dca8939e7. What we changed:
+Slice 3 has all of its 19, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.aarch64.tar.xz`, also from `old` at 0dca8939e7. What we changed:
 
 - **`mapfixed`, `mapfixedfork`, `recursionguard` and `rosharedbus` say how their child ended.** The first two asked `wait4` again for as long as it failed, and never looked at the answer. The other two took a failed `fork` or `wait4` for a success. The child of `recursionguard` now ends with 42, and only behind the recursion.
 - **`mapfixedfork` doesn't hang if its child is gone.** Parent and child close the ends of the pipes that they don't use, and both look whether they could write.
@@ -30,7 +30,7 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 - **`mmapv8align` runs on x86-64 too, and uses its memory.** It made its calls with arm64 instructions, and now it uses the C library's `mmap`, `munmap` and `madvise`. It never touched what it had got.
 - **`mmaptrimprotect` looks at what `madvise` answers.**
 - **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`, `closedstdio` wants EBADF from `isatty`, and `selfhostnameresolve` wants 127.0.1.1.** They took every number that is no error, every error, and every address.
-- **`accessx` and `prctldumpable` have Linux's answers in their comments.** Their code is as it was.
+- **`accessx` has Linux's answers in its comments.** Its code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
 
 ## What a record is worth
@@ -50,9 +50,9 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 `../std.x86_64.tar.xz` and `../std.aarch64.tar.xz` have the built programs. The test `the_programs_are_built_from_their_source` builds them again on Linux and compares every byte. After a change, here, for each CPU (without the four for arm64 on x86-64):
 
 ```sh
-cargo build --locked --release --target x86_64-unknown-linux-musl --target-dir /tmp/std --bin ppid --bin ...
+cargo build --locked --release --target x86_64-unknown-linux-musl --target-dir /tmp/std --bin bigread --bin ...
 tar --create --xz --file ../std.x86_64.tar.xz --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=755 \
-    --directory /tmp/std/x86_64-unknown-linux-musl/release ppid ...
+    --directory /tmp/std/x86_64-unknown-linux-musl/release bigread ...
 ```
 
 ## What is inside them, and its licence

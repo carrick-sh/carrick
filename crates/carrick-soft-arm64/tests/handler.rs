@@ -64,6 +64,7 @@ impl Flat {
     fn unmapped(address: VirtualAddress, len: usize) -> Result<(), MemoryFault> {
         match (address.0..address.0 + len as u64).find(|a| !Self::mapped(*a)) {
             Some(a) => Err(MemoryFault {
+                access: carrick_soft::LeafAccess::Read,
                 address: VirtualAddress(a),
             }),
             None => Ok(()),
@@ -170,6 +171,21 @@ fn mrs_reads_into_rt_and_advances() {
     r.cpu.el1.sctlr = Sctlr(0x30d0_0800);
     assert_eq!(r.run(0xd5381003), Outcome::Continue); // mrs x3, sctlr_el1
     assert_eq!((r.get(3), r.pc()), (0x30d0_0800, PC + 4));
+}
+
+/// A kernel that needs more than we have stops there, by name. An exception would say that the kernel is wrong. A program
+/// gets one, because the ID registers don't promise it any of these.
+#[test]
+fn a_kernel_stops_at_an_instruction_that_we_dont_have() {
+    // caspal x0, x1, x2, x3, [x4]; dc cisw, x0; and what no CPU has.
+    for word in [0x4860_fc82, 0xd508_7e40, 0xffff_ffff] {
+        let mut r = Rig::el1();
+        assert_eq!(r.run(word), Outcome::Event(Event::Unsupported), "{word:#x}");
+        assert_eq!(r.pc(), PC);
+        assert_eq!(Rig::el0().run(word), Outcome::Fault, "{word:#x}");
+    }
+    // `udf #0` is there to be undefined.
+    assert_eq!(Rig::el1().run(0), Outcome::Fault);
 }
 
 /// `SCTLR_EL1.SA` (bit 3) is for EL1 and `SA0` (bit 4) for EL0. Without its bit an odd stack pointer is like any address.
@@ -630,6 +646,7 @@ fn unmapped_access_stops_with_no_state_change() {
     assert_eq!(
         r.run(0xf8410c01), // ldr x1, [x0, #16]!
         Outcome::Event(Event::MemoryFault(MemoryFault {
+            access: carrick_soft::LeafAccess::Read,
             address: VirtualAddress(0x9000_0010)
         }))
     );
