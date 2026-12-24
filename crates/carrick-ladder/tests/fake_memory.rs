@@ -4,6 +4,7 @@
 mod cx;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+mod objects;
 #[path = "../kernel/shared_tests.rs"]
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]

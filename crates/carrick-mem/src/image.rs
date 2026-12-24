@@ -1,6 +1,6 @@
 //! The packed images that the host has mapped.
 use crate::Sys;
-use carrick_arch::{Arch, Frame, PAGE};
+use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_wire::{
     Gpa,
     image::{BLOCK, FileBytes, Piece},
@@ -11,6 +11,12 @@ use core::{ops::Range, slice};
 /// A page of a file or of an object, counted from 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageNr(pub u64);
+impl PageNr {
+    /// So many pages further on. No object is as long as the highest number, so that's behind the end of each.
+    pub(crate) fn behind(self, Pages(n): Pages) -> PageNr {
+        PageNr(self.0.saturating_add(n as u64))
+    }
+}
 
 /// The bytes of one image, which a launch names. All programs of that image use the same ones, so nobody in the machine can
 /// write there, and this kernel can't either. They stay for as long as the machine.
@@ -50,6 +56,10 @@ impl ImageBytes {
         // machine.
         let all = unsafe { slice::from_raw_parts(all, index(len)) };
         Some(ImageBytes { first, all })
+    }
+    /// The same one, and not only one with the same bytes.
+    pub(crate) fn is(&self, other: &ImageBytes) -> bool {
+        self.first == other.first
     }
     /// Another one for each image of this machine: the number of its first block of 2 MiB in the area for images, from 1 on.
     /// So it's at most 8,192, and says nothing about where the area is.

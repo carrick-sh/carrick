@@ -362,8 +362,10 @@ pub(super) fn reach<R>(
     machine.stop_if_held(at, len);
     let mut user = lock(machine.cpu(here()));
     let frame = user.find(at, access)?;
+    let is_theirs = access == Access::Write && machine.is_an_images(frame);
+    assert!(!is_theirs, "a program may write to an image's page");
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {
-        beside(machine.code(), frame)
+        machine.code_of(frame)
     } else {
         place(frame)
     };
@@ -529,7 +531,7 @@ pub(super) fn barrier() {
 pub(super) fn publish_code(frame: Frame) {
     // SAFETY: a whole frame each, there for ever, and nobody has a reference to plain bytes in them.
     let page = |at| unsafe { Racy::new(at, PAGE) };
-    page(place(frame)).move_to(&page(beside(machine().code(), frame)))
+    page(place(frame)).move_to(&page(machine().code_of(frame)))
 }
 /// # Safety
 /// As [`Arch::write_user`].

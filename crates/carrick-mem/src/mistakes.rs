@@ -326,6 +326,23 @@ carrick_wire::mistakes! {
     /// The kernel makes one page ready for a copy, and takes the whole copy for done.
     RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
         says "a new page is empty"];
+    /// A program that only reads a file takes a page of memory for each page of it.
+    AReadTakesACopy => ["carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
+        says "a block and three tables"];
+    /// The entry of an image's page says that the program may write there.
+    AnImagePageIsWritable => ["carrick-ladder objects::a_write_copies_and_the_image_stays"
+        says "a program may write to an image's page"];
+    /// A fork takes an image's page for one of RAM, and counts it.
+    AnImagePageIsCounted => ["carrick-ladder objects::a_child_shares_what_it_should"
+        says "this frame isn't ours to count"];
+    /// What is left of a mapping shows its file from the beginning.
+    ACutBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
+    /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.
+    StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
+    /// A program runs an image's page, and the CPUs have never heard that it's code.
+    ImageCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
+    /// Somebody who may only read a shared file gets the right to write to it.
+    ProtectGivesMore => ["carrick-ladder objects::protect_cant_give_more" says "later"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.

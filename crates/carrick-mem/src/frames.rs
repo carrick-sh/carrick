@@ -60,7 +60,6 @@ pub struct Memory<S: Sys> {
     pub(crate) heap: Heap<S>,
     pub(crate) spaces: Pool<Space<S>>,
     pub(crate) bytes: Pool<Bytes<S>>,
-    #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
@@ -689,6 +688,14 @@ pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
     Image(Frame),
 }
+impl<S: Sys> PageRef<S> {
+    pub(crate) fn frame(&self) -> Frame {
+        match self {
+            PageRef::Ram(page) => page.frame(),
+            PageRef::Image(frame) => *frame,
+        }
+    }
+}
 /// An `Option<PageRef>` in 8 bytes, because every fork copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
@@ -720,12 +727,14 @@ impl<S: Sys> PageSlot<S> {
     }
     /// Its frame of RAM, which is counted.
     fn counted(&self) -> Option<Frame> {
-        self.frame().filter(|_| self.word & 1 == 0)
+        self.frame()
+            .filter(|_| self.word & 1 == 0 || wrong!(AnImagePageIsCounted))
     }
     /// Would a write there reach anybody else? An image's page is everybody's.
     pub(crate) fn is_shared(&self) -> bool {
         let shared = |frame| S::memory().frames.is_shared(frame);
-        self.word != 0 && self.counted().is_none_or(shared) && !wrong!(NobodyCounts)
+        let is_images = self.counted().is_none() && !wrong!(AnImagePageIsWritable);
+        self.word != 0 && (is_images || self.counted().is_some_and(shared)) && !wrong!(NobodyCounts)
     }
     /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
     /// it could (PAGE).

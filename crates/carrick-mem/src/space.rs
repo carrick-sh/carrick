@@ -1,16 +1,17 @@
-//! Address spaces, and the objects they map.
+//! Address spaces.
 use crate::{
-    About, Counted, Map, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Map, Mapped, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
     frames::PageSlot,
+    object::Below,
     tables::{Missing, Shootdown, Spare, Tables},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
-    At, ChangeL, Current, Drain, Ended, Gate, Killed, LayoutL, Locked, MaySleep, MayWaitForever,
-    Mutex, PagesL, RwMutex, State, TablesL, Top, Until,
+    At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Locked, MaySleep, MayWaitForever, Mutex,
+    RwMutex, TablesL, Top, Until,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
-use core::{iter, marker::PhantomData, mem, ptr::null};
+use core::{iter, mem, ptr::null};
 
 pub struct Space<S: Sys> {
     /// Whoever changes what is mapped, or copies it, has this all the while. So nobody else changes it in between, though
@@ -24,7 +25,7 @@ pub struct Space<S: Sys> {
 }
 /// What is mapped where, and the pages there. No two mappings overlap.
 struct Layout<S: Sys> {
-    mappings: Map<UserVa, Mapping, S, Gaps>,
+    mappings: Map<UserVa, Mapping<S>, S, Gaps>,
     front: Front<S>,
 }
 /// Two addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
@@ -33,30 +34,36 @@ pub type Notes = Option<[UserVa; 2]>;
 /// What a personality keeps with a mapping. It means nothing here, but two mappings with different ones never become one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mark(pub u8);
-type Room<S> = Vacant<UserVa, Mapping, S, Gaps>;
+type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
 /// Which pages of its own it has is in the [`Front`], by their addresses. So any part of a mapping is one like it.
-#[derive(Clone, Copy)]
-struct Mapping {
+struct Mapping<S: Sys> {
     pages: Pages,
     /// `None` if nothing may be done there. So it is if there are no pages.
     rights: Option<Rights>,
     mark: Mark,
     /// Somebody has touched a page of it, or of what it was a part of.
     is_touched: bool,
-    holds: Holds,
+    /// What a page shows as long as it has none of its own.
+    what: Mapped<S>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Holds {
-    /// Addresses only.
-    Nothing,
-    /// Pages of the space's own, and zeros where nobody has touched any.
-    Private,
+impl<S: Sys> Clone for Mapping<S> {
+    fn clone(&self) -> Mapping<S> {
+        self.cut(Pages(0), self.pages)
+    }
 }
-impl Mapping {
-    /// Whether the two are alike in all but their places.
-    fn is_like(&self, other: &Mapping) -> bool {
-        let what = |of: &Mapping| (of.rights, of.mark, of.holds);
-        what(self) == what(other)
+impl<S: Sys> Mapping<S> {
+    /// So many `pages` of it, behind the first `skipped` ones.
+    fn cut(&self, skipped: Pages, pages: Pages) -> Mapping<S> {
+        Mapping {
+            pages,
+            what: self.what.behind(skipped),
+            ..*self
+        }
+    }
+    /// Whether `next`, which begins where this one ends, is more of the same.
+    fn goes_on_in(&self, next: &Mapping<S>) -> bool {
+        (self.rights, self.mark) == (next.rights, next.mark)
+            && self.what.goes_on_in(self.pages, &next.what)
     }
     fn part(&self, start: UserVa) -> Part {
         Part {
@@ -65,9 +72,9 @@ impl Mapping {
                 pages: self.pages,
             },
             rights: self.rights,
+            most: self.what.most(),
             mark: self.mark,
             is_touched: self.is_touched,
-            is_reserved: self.holds == Holds::Nothing,
         }
     }
 }
@@ -92,8 +99,8 @@ struct Gaps {
     /// Bare: a count of bytes.
     widest: u64,
 }
-impl About<UserVa, Mapping> for Gaps {
-    fn new(at: &UserVa, mapping: &Mapping, left: Option<&Gaps>, right: Option<&Gaps>) -> Gaps {
+impl<S: Sys> About<UserVa, Mapping<S>> for Gaps {
+    fn new(at: &UserVa, mapping: &Mapping<S>, left: Option<&Gaps>, right: Option<&Gaps>) -> Gaps {
         let start = at.get().max(UserVa::LOWEST.get());
         let end = end_of(*at, mapping.pages).max(start);
         let before = left.map_or(0, |left| left.widest.max(start - left.end));
@@ -145,11 +152,11 @@ fn each_page(range: VaRange) -> impl Iterator<Item = UserVa> {
 struct Turns(Option<VaRange>);
 impl Turns {
     /// None at all if the mapping has only addresses.
-    fn of(start: UserVa, mapping: &Mapping) -> Turns {
+    fn of<S: Sys>(start: UserVa, mapping: &Mapping<S>) -> Turns {
         let pages = mapping.pages;
-        Turns(match mapping.holds {
-            Holds::Nothing => None,
-            Holds::Private => Some(VaRange { start, pages }),
+        Turns(match mapping.what {
+            Mapped::Reserved => None,
+            Mapped::Private(_) | Mapped::Shared(_) => Some(VaRange { start, pages }),
         })
     }
     fn next<S: Sys>(&mut self, front: &Front<S>) -> Option<VaRange> {
@@ -180,7 +187,7 @@ impl<S: Sys> Layout<S> {
         }
     }
     /// All of them, from the lowest on, and where each starts.
-    fn each(&self) -> impl Iterator<Item = (UserVa, &Mapping)> {
+    fn each(&self) -> impl Iterator<Item = (UserVa, &Mapping<S>)> {
         let mut next = UserVa::new(0);
         iter::from_fn(move || {
             let (at, mapping) = self.mappings.starting_at(&next?)?;
@@ -197,7 +204,8 @@ impl<S: Sys> Layout<S> {
         let mut new = Layout::new();
         for (start, mapping) in self.each() {
             goes_on(me)?;
-            new.mappings.insert(Vacant::new(at)?, start, *mapping);
+            new.mappings
+                .insert(Vacant::new(at)?, start, mapping.clone());
         }
         let mut next = BlockNr(0);
         while let Some(nr) = self.front.block_from(next) {
@@ -208,12 +216,12 @@ impl<S: Sys> Layout<S> {
         Ok(new)
     }
     /// The mapping that has this page, and where it starts.
-    fn at(&self, va: UserVa) -> Option<(UserVa, &Mapping)> {
+    fn at(&self, va: UserVa) -> Option<(UserVa, &Mapping<S>)> {
         let (at, mapping) = self.mappings.up_to(&va)?;
         (va.get() < end_of(*at, mapping.pages)).then_some((*at, mapping))
     }
     /// The lowest mapping that has a page in `range`.
-    fn first_in(&self, range: VaRange) -> Option<(UserVa, &Mapping)> {
+    fn first_in(&self, range: VaRange) -> Option<(UserVa, &Mapping<S>)> {
         self.at(range.start).or_else(|| {
             let (at, mapping) = self.mappings.starting_at(&range.start)?;
             (at.get() < end_of(range.start, range.pages)).then_some((*at, mapping))
@@ -266,7 +274,7 @@ impl<S: Sys> Layout<S> {
     }
     /// Puts one where nothing is. If the one below is alike, they are one from now on. For the one above there is
     /// [`join`](Layout::join), because whoever goes over several mappings isn't there yet.
-    fn put(&mut self, rooms: &mut Rooms<S>, start: UserVa, mapping: Mapping) {
+    fn put(&mut self, rooms: &mut Rooms<S>, start: UserVa, mapping: Mapping<S>) {
         let old = self.mappings.insert(rooms.get(), start, mapping);
         check(old.is_none(), "a mapping takes the place of another");
         self.join(start.get(), rooms)
@@ -283,20 +291,15 @@ impl<S: Sys> Layout<S> {
         let (Some(before), Some(at)) = (before, UserVa::new(at)) else {
             return;
         };
-        let below = self.at(before).map(|(start, below)| (start, *below));
-        let above = self.mappings.get(&at).copied();
-        let (Some((start, below)), Some(above)) = (below, above) else {
+        let (Some((start, below)), Some(above)) = (self.at(before), self.mappings.get(&at)) else {
             return;
         };
-        if below.is_like(&above) {
-            let (room, _) = must(self.mappings.take(&at), "it was there just now");
+        if below.goes_on_in(above) {
+            let (room, above) = must(self.mappings.take(&at), "it was there just now");
             rooms.put(room);
-            let (room, _) = must(self.mappings.take(&start), "it was there just now");
-            let one = Mapping {
-                pages: Pages(below.pages.0 + above.pages.0),
-                is_touched: below.is_touched || above.is_touched,
-                ..below
-            };
+            let (room, mut one) = must(self.mappings.take(&start), "it was there just now");
+            one.pages.0 += above.pages.0;
+            one.is_touched |= above.is_touched;
             self.mappings.insert(room, start, one);
         }
     }
@@ -304,7 +307,7 @@ impl<S: Sys> Layout<S> {
     /// pages in the blocks that are there, because each piece whose pages go has a flush of its own. A change of rights is
     /// flushed once, so there it's as many as a block has, and it lets go of the list less often. Where nobody has touched
     /// anything, a piece is as long as that goes on.
-    fn piece(&self, range: VaRange, to: &Becomes<'_>) -> VaRange {
+    fn piece(&self, range: VaRange, to: &Becomes<'_, S>) -> VaRange {
         let up_to = |end: u64| VaRange::up_to(range.start, end);
         let mut left = match to {
             Becomes::Free | Becomes::New(_) => AT_ONCE,
@@ -332,7 +335,7 @@ impl<S: Sys> Layout<S> {
     /// piece of it. All others together need one more, which each gives back when it's joined with the one before.
     ///
     /// Bare: a count of places.
-    fn lacks(&self, range: VaRange, piece: VaRange, to: &Becomes<'_>) -> usize {
+    fn lacks(&self, range: VaRange, piece: VaRange, to: &Becomes<'_, S>) -> usize {
         let goes_on = piece.end() < range.end() && !wrong!(OnlyTheFirstPieceHasRoom);
         // The place of the one that goes does for one end.
         let in_the_middle = self.cuts(piece) == [true, true] && self.all_one(piece);
@@ -357,7 +360,7 @@ impl<S: Sys> Layout<S> {
     }
     /// Takes the lowest mapping out of `range`, or the part of it that lies in there. The rest stays. `rooms`
     /// has what [`cuts`](Layout::cuts) says, and gets the room of what is gone.
-    fn take_from(&mut self, range: VaRange, rooms: &mut Rooms<S>) -> Option<(UserVa, Mapping)> {
+    fn take_from(&mut self, range: VaRange, rooms: &mut Rooms<S>) -> Option<(UserVa, Mapping<S>)> {
         let (at, _) = self.first_in(range)?;
         let (room, all) = must(self.mappings.take(&at), "it was there just now");
         rooms.put(room);
@@ -368,18 +371,12 @@ impl<S: Sys> Layout<S> {
         let inside = pages(start.get(), end.min(end_of(range.start, range.pages)));
         let after = Pages(all.pages.0 - before.0 - inside.0);
         if before.0 > 0 {
-            let part = Mapping {
-                pages: before,
-                ..all
-            };
+            let part = all.cut(Pages(0), before);
             self.mappings.insert(rooms.get(), at, part);
         }
         if after.0 > 0 && !wrong!(ACutLosesWhatIsBehind) {
             let others = Pages(before.0 + inside.0);
-            let part = Mapping {
-                pages: after,
-                ..all
-            };
+            let part = all.cut(others, after);
             let at = page_of(
                 VaRange {
                     start: at,
@@ -389,11 +386,7 @@ impl<S: Sys> Layout<S> {
             );
             self.mappings.insert(rooms.get(), at, part);
         }
-        let part = Mapping {
-            pages: inside,
-            ..all
-        };
-        Some((start, part))
+        Some((start, all.cut(before, inside)))
     }
 }
 /// Places in the list, taken before anything in it changes.
@@ -584,7 +577,7 @@ impl<S: Sys> Front<S> {
         must(frame, "PAGE: an entry for a page that isn't there")
     }
     /// Before any page of the mapping may be run.
-    fn publish_code(&self, start: UserVa, mapping: &Mapping) {
+    fn publish_code(&self, start: UserVa, mapping: &Mapping<S>) {
         if wrong!(CodeNotPublished) {
             return;
         }
@@ -708,7 +701,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         front: &Front<S>,
         start: UserVa,
-        mapping: &Mapping,
+        mapping: &Mapping<S>,
         rights: Rights,
     ) {
         if rights.execute && !wrong!(ShownCodeNotPublished) {
@@ -736,7 +729,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         range: VaRange,
-        mut to: Becomes<'_>,
+        mut to: Becomes<'_, S>,
     ) -> Result<(), MapError> {
         let range = whole(range.start, range.pages).ok_or(MapError::Refused)?;
         if wrong!(MapTakesOutFirst) && matches!(to, Becomes::New(_)) {
@@ -755,7 +748,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         range: VaRange,
-        to: &mut Becomes<'_>,
+        to: &mut Becomes<'_, S>,
         old: &mut Shootdown<'_, S>,
     ) -> Result<(), MapError> {
         let (mut left, mut rooms) = (Some(range), None);
@@ -788,7 +781,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         range: VaRange,
-        to: &mut Becomes<'_>,
+        to: &mut Becomes<'_, S>,
         rooms: &mut Option<Rooms<S>>,
         old: &mut Shootdown<'_, S>,
     ) -> Result<Option<VaRange>, MapError> {
@@ -809,8 +802,9 @@ impl<S: Sys> Space<S> {
             }
             Becomes::New(new) => {
                 self.take_out(at, layout, piece, rooms, old);
-                let pages = piece.pages;
-                layout.put(rooms, piece.start, Mapping { pages, ..*new })
+                let this = new.cut(Pages(0), piece.pages);
+                *new = new.cut(piece.pages, left.map_or(Pages(0), |left| left.pages));
+                layout.put(rooms, piece.start, this)
             }
             Becomes::Other(asked) => {
                 let mut next = Some(piece);
@@ -900,7 +894,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         front: &Front<S>,
         start: UserVa,
-        mapping: &Mapping,
+        mapping: &Mapping<S>,
         to: Option<Rights>,
         out: &mut Shootdown<'_, S>,
     ) {
@@ -1175,6 +1169,7 @@ impl<S: Sys> Space<S> {
         let pages = mapping.pages;
         let n = index((va.get() - start.get()) / PAGE as u64);
         let page = page_of(VaRange { start, pages }, n);
+        let below = mapping.what.below(Pages(n));
         let there = self.tables.with(at, |tables, _| tables.look(page));
         let trusts = wrong!(ATouchLooksOnce) && has.page.is_some();
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
@@ -1189,12 +1184,23 @@ impl<S: Sys> Space<S> {
         if trusts && !matches!(found, Found::NoBlock) {
             found = Found::Nothing
         }
+        let writes = matches!(access, Access::Write);
+        let does = match (&found, below) {
+            (Found::Own, _) => Does::Keep,
+            (Found::Shared(old), _) if writes => Does::Fill(Some(*old)),
+            (Found::Shared(_), _) => Does::Keep,
+            (Found::NoBlock | Found::Nothing, Below::Zeros) => Does::Fill(None),
+            (Found::NoBlock | Found::Nothing, Below::Image(old))
+                if writes || wrong!(AReadTakesACopy) =>
+            {
+                Does::Fill(Some(old))
+            }
+            (Found::NoBlock | Found::Nothing, Below::Image(its)) => Does::Show(its),
+            #[expect(clippy::todo, reason = "3.4")]
+            (Found::NoBlock | Found::Nothing, Below::Nothing) => todo!("3.4"),
+        };
         let needs = Needs {
-            page: match found {
-                Found::NoBlock | Found::Nothing => true,
-                Found::Shared(_) => matches!(access, Access::Write),
-                Found::Own => false,
-            },
+            page: matches!(does, Does::Fill(_)),
             block: matches!(found, Found::NoBlock),
             tables: there.err().unwrap_or(Missing(0)),
         };
@@ -1213,25 +1219,35 @@ impl<S: Sys> Space<S> {
         if let Some(block) = has.block.take_if(|_| needs.block) {
             layout.front.add(BlockNr::of(page), block)
         }
-        let new = has.page.take_if(|_| needs.page);
-        if let Some(new) = &new {
-            if let Found::Shared(old) = found {
-                if !wrong!(BreaksBesideAnother) {
-                    copy_page(old, new)
+        let new = match does {
+            Does::Keep => None,
+            Does::Show(its) => Some(PageRef::Image(its)),
+            Does::Fill(old) => {
+                let new = must(has.page.take(), "it has all that it needs");
+                if let Some(old) = old
+                    && !wrong!(BreaksBesideAnother)
+                {
+                    copy_page(old, &new)
                 }
-                if wrong!(ACopyKeepsTheOldPage) {
-                    #[expect(clippy::mem_forget, reason = "that's the mistake")]
-                    mem::forget(layout.front.slot_mut(page).share());
-                }
+                Some(PageRef::Ram(new))
             }
-            // Before any entry says that it may run.
-            let forgets = match found {
-                Found::Shared(_) => wrong!(CopiedCodeNotPublished),
-                Found::NoBlock | Found::Nothing | Found::Own => wrong!(ZerosNotPublished),
-            };
-            if rights.execute && !forgets {
-                S::A::publish_code(new.frame())
-            }
+        };
+        if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            mem::forget(layout.front.slot_mut(page).share());
+        }
+        // Before any entry says that it may run.
+        let forgets = match does {
+            Does::Keep => false,
+            Does::Show(_) => wrong!(ImageCodeNotPublished),
+            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) => wrong!(ZerosNotPublished),
+        };
+        if let Some(new) = &new
+            && rights.execute
+            && !forgets
+        {
+            S::A::publish_code(new.frame())
         }
         self.replace(at, &mut layout.front, page, new, Some(rights), has);
         Ok(layout.front.frame(page))
@@ -1245,7 +1261,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         front: &mut Front<S>,
         va: UserVa,
-        new: Option<Counted<S>>,
+        new: Option<PageRef<S>>,
         to: Option<Rights>,
         has: &mut Supplies<S>,
     ) {
@@ -1258,7 +1274,7 @@ impl<S: Sys> Space<S> {
             tables.change(va, front.slot(va), None, &mut old)
         });
         if let Some(new) = new {
-            front.replace(va, PageSlot::new(PageRef::Ram(new)), &mut old)
+            front.replace(va, PageSlot::new(new), &mut old)
         }
         if forgets {
             old.pretend()
@@ -1273,6 +1289,16 @@ impl<S: Sys> Space<S> {
     }
 }
 
+/// What becomes of a page's place in the set.
+#[derive(Clone, Copy)]
+enum Does {
+    /// It stays. Only its entry is missing, or doesn't allow enough.
+    Keep,
+    /// The image's own page goes there, and it takes no memory.
+    Show(Frame),
+    /// A page of the space's own goes there: a copy of this one, or zeros.
+    Fill(Option<Frame>),
+}
 /// What it takes to make a page usable, besides what is there.
 struct Needs {
     /// The page itself, or a copy of it.
@@ -1360,8 +1386,7 @@ pub enum AccessError {
 pub enum MapError {
     /// Not for the list of mappings. For pages nobody takes any here.
     NoMemory,
-    /// The object can't give these rights, or part of the range isn't mapped. Or it isn't whole pages
-    /// in the user half.
+    /// The mapping can't have these rights, or part of the range isn't mapped. Or it isn't whole pages in the user half.
     Refused,
     /// In the middle of it. What is done stays so.
     Killed(Killed),
@@ -1418,11 +1443,22 @@ pub struct NewMapping<S: Sys> {
 pub struct Part {
     pub range: VaRange,
     pub rights: Option<Rights>,
+    /// It can't have more than these. `None` if it has only addresses.
+    pub most: Option<Rights>,
     pub mark: Mark,
     /// Somebody has touched a page of the mapping, here or elsewhere.
     pub is_touched: bool,
-    /// It has only addresses.
-    pub is_reserved: bool,
+}
+impl Part {
+    /// Whether it can have these rights.
+    pub fn can_have(&self, rights: Option<Rights>) -> bool {
+        within(rights, self.most) || wrong!(ProtectGivesMore)
+    }
+}
+fn within(rights: Option<Rights>, most: Option<Rights>) -> bool {
+    rights.is_none_or(|rights| {
+        most.is_some_and(|most| (most.write || !rights.write) && (most.execute || !rights.execute))
+    })
 }
 /// What a mapping allows from now on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1454,17 +1490,16 @@ impl Asked<'_> {
         if part.range.start != range.start {
             return None;
         }
-        // One without pages has none that anybody could have a right to.
-        let new = (self.says)(&part).filter(|new| new.rights.is_none() || !part.is_reserved)?;
+        let new = (self.says)(&part).filter(|new| part.can_have(new.rights))?;
         self.last = Some((part.range.end(), new));
         Some(new)
     }
 }
 /// What a range is to be.
-enum Becomes<'f> {
+enum Becomes<'f, S: Sys> {
     Free,
-    /// One like this, as long as the range.
-    New(Mapping),
+    /// This one, or what is left of it.
+    New(Mapping<S>),
     /// It keeps its pages.
     Other(Asked<'f>),
 }
@@ -1507,7 +1542,7 @@ impl<S: Sys> Mappings<'_, S> {
         })
     }
     /// Whatever was in `range` is gone, and this is there. It takes addresses, and no memory for pages: each comes with its
-    /// first touch, and is all zeros.
+    /// first touch. If it can't have the rights that it asks for, it's `Refused`.
     ///
     /// Only a kill can stop it in the middle. Without memory for the list, nothing has changed.
     pub fn map(
@@ -1517,22 +1552,21 @@ impl<S: Sys> Mappings<'_, S> {
         range: VaRange,
         new: NewMapping<S>,
     ) -> Result<(), MapError> {
-        let holds = match new.what {
-            Mapped::Reserved => Holds::Nothing,
-            Mapped::Private(None) => Holds::Private,
-            #[expect(clippy::todo, reason = "slice 3: objects")]
-            Mapped::Private(Some(_)) | Mapped::Shared(..) => todo!("slice 3: objects"),
-        };
+        let most = new.what.most();
+        let rights = new.rights.filter(|_| most.is_some());
+        if !within(rights, most) {
+            return Err(MapError::Refused);
+        }
         let new = Mapping {
             pages: range.pages,
-            rights: new.rights.filter(|_| holds == Holds::Private),
+            rights,
             mark: new.mark,
             is_touched: false,
-            holds,
+            what: new.what,
         };
         if wrong!(AMappingPaysForItsLength) {
             for _ in 0..range.pages.0 >> 18 {
-                drop(Vacant::<UserVa, Mapping, S>::new(at)?)
+                drop(Vacant::<UserVa, Mapping<S>, S>::new(at)?)
             }
         }
         self.space.go_over(at, me, range, Becomes::New(new))
@@ -1567,58 +1601,5 @@ impl<S: Sys> Mappings<'_, S> {
             last: None,
         };
         self.space.go_over(at, me, range, Becomes::Other(asked))
-    }
-}
-/// Offsets are in pages.
-pub enum Mapped<S: Sys> {
-    /// Takes up addresses, and nothing else.
-    Reserved,
-    /// Private pages over an object, or over zeros.
-    Private(
-        /// Bare until #4616: an offset in the object, in pages.
-        Option<(Ref<MemObject<S>>, u64)>,
-    ),
-    Shared(
-        Ref<MemObject<S>>,
-        /// Bare until #4616: an offset in the object, in pages.
-        u64,
-    ),
-}
-
-/// Pages that spaces can map: a file's, or shared memory.
-#[expect(dead_code, reason = "slice 3: objects")]
-pub struct MemObject<S: Sys> {
-    pages: Gate<PageMap<S>, PagesL, S>,
-    back: Back,
-}
-impl<S: Sys> Pooled for MemObject<S> {
-    #[expect(clippy::todo, reason = "slice 3: objects")]
-    fn last(&mut self, _: &mut At<'_, Drain>) {
-        todo!("slice 3: objects")
-    }
-}
-/// What an absent page of the object holds.
-#[derive(Clone, Copy, Debug)]
-pub enum Back {
-    Zero,
-    Image { first: Frame },
-}
-/// The size, and who maps it, are in here too.
-struct PageMap<S: Sys> {
-    pages: PhantomData<PageRef<S>>,
-}
-#[expect(clippy::todo, reason = "slice 3: objects")]
-impl<S: Sys> State for PageMap<S> {
-    /// This page has settled: it is present, or it is certain that it can't be.
-    ///
-    /// Bare until #4616: which page of the object.
-    type Want = u64;
-    type Got = Option<PageRef<S>>;
-    const NAME: &'static str = "a page";
-    fn ready(&self, _: &u64) -> bool {
-        todo!("slice 3: objects")
-    }
-    fn take(&mut self, _: &u64) -> Option<PageRef<S>> {
-        todo!("slice 3: objects")
     }
 }

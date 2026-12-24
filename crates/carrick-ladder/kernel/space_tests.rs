@@ -78,6 +78,10 @@ pub const RUN: Rights = Rights {
     write: false,
     execute: true,
 };
+pub const ALL: Rights = Rights {
+    write: true,
+    execute: true,
+};
 
 /// The space that this CPU's user addresses mean.
 pub struct Active(Option<Ref<Space>>);
@@ -1257,9 +1261,9 @@ fn pages_that_change_and_change_back(cx: &mut Cx) {
         Some(Part {
             range,
             rights: Some(READ),
+            most: Some(ALL),
             mark: Mark::default(),
             is_touched,
-            is_reserved: false,
         })
     };
     assert_eq!(
@@ -1328,9 +1332,9 @@ fn pieces_that_nobody_sees(cx: &mut Cx) {
         let new = Some(Part {
             range: all,
             rights: Some(rights),
+            most: Some(ALL),
             mark: Mark::default(),
             is_touched: false,
-            is_reserved: false,
         });
         let is = first_in(cx, &space, all);
         assert_eq!(is, new, "what is new, and nobody has touched");
