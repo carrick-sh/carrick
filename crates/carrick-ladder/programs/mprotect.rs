@@ -15,6 +15,8 @@ use core::ffi::CStr;
 mod shared;
 use shared::*;
 
+const MUNMAP: u64 = number(11, 215);
+
 const NONE: u64 = 0;
 const READ: u64 = 1;
 const WRITE: u64 = 2;

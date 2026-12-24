@@ -15,7 +15,11 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
+
+const MUNMAP: u64 = number(11, 215);
 
 const SA_NOCLDSTOP: u64 = 1;
 const SA_NOCLDWAIT: u64 = 2;

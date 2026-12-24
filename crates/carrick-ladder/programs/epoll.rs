@@ -14,7 +14,9 @@
 use core::ffi::CStr;
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const EPOLL_CREATE1: u64 = if cfg!(target_arch = "x86_64") {
     291
@@ -140,7 +142,7 @@ fn a_new_one() {
 }
 fn the_list(path: &CStr) {
     let epoll = Epoll::new();
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let one = reader.descriptor();
     title(b"a pipe's reading end");
     for (words, does) in [
@@ -240,7 +242,7 @@ fn the_list(path: &CStr) {
 }
 fn exclusive() {
     let epoll = Epoll::new();
-    let (reader, _writer) = Pipe::new().ends();
+    let (reader, _writer) = Pipe::ends();
     let one = reader.descriptor();
     title(b"EPOLLEXCLUSIVE");
     for (words, events) in [
@@ -288,7 +290,7 @@ fn exclusive() {
 fn one_in_another() {
     title(b"one epoll in another");
     let (a, b) = (Epoll::new(), Epoll::new());
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     b.add(reader.descriptor(), EPOLLIN, 1);
     say(b"  B in A ", a.control(ADD, b.0, EPOLLIN, 2));
     say(b"  A in B ", b.control(ADD, a.0, EPOLLIN, 3));
@@ -317,7 +319,7 @@ fn what_one_hears() {
     let epoll = Epoll::new();
     epoll.say(b"its list is empty ", 8, AT_ONCE);
     epoll.say(b"  for 20 milliseconds ", 8, 20);
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let one = reader.descriptor();
     epoll.add(one, EPOLLIN | EPOLLOUT, u64::MAX - 1);
     title(b"a pipe's reading end, EPOLLIN and EPOLLOUT");
@@ -355,7 +357,7 @@ fn what_one_hears() {
     must(epoll.control(MOD, one, 0, 8));
     epoll.say(b"  and nobody asks for anything ", 8, AT_ONCE);
     epoll.remove(one);
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     epoll.add(writer.descriptor(), 0, 9);
     reader.close();
     epoll.say(
@@ -411,7 +413,7 @@ fn once_only() {
         (b"EPOLLET and EPOLLONESHOT", EPOLLET | EPOLLONESHOT),
     ] {
         let epoll = Epoll::new();
-        let (reader, writer) = Pipe::new().ends();
+        let (reader, writer) = Pipe::ends();
         let one = reader.descriptor();
         title(words);
         writer.give(1);
@@ -434,7 +436,7 @@ fn once_only() {
 }
 fn how_many_at_once() {
     let epoll = Epoll::new();
-    let pipes: [_; 3] = core::array::from_fn(|_| Pipe::new().ends());
+    let pipes: [_; 3] = core::array::from_fn(|_| Pipe::ends());
     for ((reader, writer), data) in pipes.iter().zip(1..) {
         epoll.add(reader.descriptor(), EPOLLIN, data);
         writer.give(1);
@@ -464,7 +466,7 @@ fn how_many_at_once() {
 }
 fn mistakes() {
     let epoll = Epoll::new();
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let one = reader.descriptor();
     epoll.add(one, EPOLLIN, 1);
     let mut events = [OLD_EVENT; 2];
@@ -514,7 +516,7 @@ fn mistakes() {
 /// It sleeps until somebody does something.
 fn sleeps() {
     let epoll = Epoll::new();
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let child = fork();
     if child == 0 {
         // This may be before its parent waits, or after that.
@@ -529,7 +531,7 @@ fn sleeps() {
     epoll.say(b"nobody can write any more: for a long time ", 8, 1 << 30);
     epoll.remove(reader.descriptor());
     title(b"its list is empty, and a second thread puts something in it");
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     writer.give(1);
     struct Both(u64, u64);
     let both = Both(epoll.0, reader.descriptor());
@@ -585,7 +587,7 @@ fn signals() {
         b"  a closed epoll, and a set nowhere ",
         call(EPOLL_PWAIT, [-1i64 as u64, good, 1, 0, NOWHERE, SET_LEN]),
     );
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     writer.give(1);
     epoll.add(reader.descriptor(), EPOLLIN, 1);
     title(b"SIGUSR1 has come, and there is an event too");
@@ -629,7 +631,7 @@ fn old() {
     }
     title(b"epoll_wait");
     let epoll = Epoll(must(call(EPOLL_CREATE, [1])));
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     epoll.add(reader.descriptor(), EPOLLIN, 5);
     let mut events = [OLD_EVENT; 2];
     let good = events.as_mut_ptr() as u64;

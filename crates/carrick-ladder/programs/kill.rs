@@ -13,7 +13,9 @@
 //! knows here who that is.
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const SIGINT: u64 = 2;
 const SIGTSTP: u64 = 20;
@@ -287,7 +289,7 @@ fn stopped() {
         writer.give(1);
         exit(0)
     }
-    say(b"  its parent waits ", wait(child, WUNTRACED));
+    say_must(b"  its parent waits ", wait(child, WUNTRACED));
     say(b"  gets SIGUSR1, twice ", kill(child, SIGUSR1));
     must(kill(child, SIGUSR1));
     say(
@@ -315,7 +317,7 @@ fn stopped() {
             must(kill(me(), SIGSTOP));
             sleep_forever()
         }
-        say(b"  its parent waits ", wait(child, WUNTRACED));
+        say_must(b"  its parent waits ", wait(child, WUNTRACED));
         say_must(b"  sends it ", kill(child, signal));
         if signal != SIGKILL {
             say(

@@ -14,7 +14,9 @@
 use core::ffi::CStr;
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const PSELECT6: u64 = if cfg!(target_arch = "x86_64") {
     270
@@ -93,7 +95,7 @@ fn count<const N: usize>(all: [u64; N]) -> u64 {
 const AT_FDCWD: u64 = -100i64 as u64;
 
 fn what_is_ready(which: Which, path: &CStr) {
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let (out, into) = (reader.descriptor(), writer.descriptor());
     let both = Set::of([out, into]);
     let last = count([out, into]);
@@ -126,7 +128,7 @@ fn what_is_ready(which: Which, path: &CStr) {
         count([out]),
         [one; 3],
     );
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let one = Set::of([reader.descriptor()]);
     writer.close();
     which.say(
@@ -134,7 +136,7 @@ fn what_is_ready(which: Which, path: &CStr) {
         count([reader.descriptor()]),
         [one; 3],
     );
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let one = Set::of([writer.descriptor()]);
     let last = count([writer.descriptor()]);
     reader.close();
@@ -148,7 +150,7 @@ fn what_is_ready(which: Which, path: &CStr) {
 }
 fn numbers(which: Which) {
     const F_DUPFD: u64 = 0;
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     writer.give(1);
     let one = reader.descriptor();
     // In the second word of a set, and in the third.
@@ -262,7 +264,7 @@ fn numbers(which: Which) {
     say(b"  written there ", changed_where_one_may_only_read());
 }
 fn times(which: Which) {
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let one = reader.descriptor();
     let last = one + 1;
     let wait = |time: &mut [i64; 2]| {
@@ -405,7 +407,7 @@ fn signals() {
         ),
     );
     after();
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     writer.give(1);
     let one = reader.descriptor();
     let mut ready = Set::of([one]);

@@ -14,7 +14,9 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const CLOCK_NANOSLEEP: u64 = if cfg!(target_arch = "x86_64") {
     230

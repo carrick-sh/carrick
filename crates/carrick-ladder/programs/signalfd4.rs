@@ -11,7 +11,11 @@
 use core::ffi::CStr;
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
+
+const MUNMAP: u64 = number(11, 215);
 
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
@@ -105,8 +109,7 @@ fn the_call() {
     }
     title(b"which descriptor");
     let good = at_once(two);
-    let pipe = Pipe::new();
-    let (reader, writer) = pipe.ends();
+    let (reader, writer) = Pipe::ends();
     let gone = must(call(DUP, [good]));
     close(gone);
     for (words, descriptor) in [

@@ -17,7 +17,11 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
+
+const MUNMAP: u64 = number(11, 215);
 
 const UMASK: u64 = if cfg!(target_arch = "x86_64") {
     95
@@ -75,7 +79,7 @@ fn without_children(does: fn()) {
     }
     ended(child, 0)
 }
-fn number() -> AtomicU32 {
+fn fresh() -> AtomicU32 {
     AtomicU32::new(7)
 }
 fn at(number: &AtomicU32) -> u64 {
@@ -161,7 +165,7 @@ fn numbers() {
         (b"neither", 0),
     ] {
         title(words);
-        let (parent, own) = (self::number(), self::number());
+        let (parent, own) = (fresh(), fresh());
         let child = clone(flags | SIGCHLD, at(&parent), at(&own));
         if child == 0 {
             let me = must(call(GETPID, []));
@@ -212,7 +216,7 @@ fn pidfd() {
         must(call(CLOSE, [free]));
         free
     };
-    let place = number();
+    let place = fresh();
     let (ready, end) = (Pipe::new(), Pipe::new());
     let next = free();
     let child = clone(CLONE_PIDFD | SIGCHLD, at(&place), 0);
@@ -493,7 +497,7 @@ fn vfork(path: &CStr) {
     ended(child, 0);
     title(b"  its child runs another program after a while");
     let done = Together::new();
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let child = forks(CLONE_VFORK | SIGCHLD, || {
         a_while();
         done.add();
@@ -511,9 +515,9 @@ fn vfork(path: &CStr) {
     writer.close();
     ended(child as u64, 0);
     title(b"  another thread goes on meanwhile. The child waits for it");
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     // Only the first thread asks for a child, so the other one begins before.
-    let ready = Pipe::new().ends();
+    let ready = Pipe::ends();
     struct Both {
         ready: Reader,
         writer: Writer,
@@ -716,7 +720,7 @@ fn threads(path: &CStr) {
         must(call(READ, [told, at, 8]));
         leave(5)
     }
-    let ((told, tell), (hear, tells)) = (Pipe::new().ends(), Pipe::new().ends());
+    let ((told, tell), (hear, tells)) = (Pipe::ends(), Pipe::ends());
     PIPES[0].store(told.descriptor(), Ordering::SeqCst);
     PIPES[1].store(tells.descriptor(), Ordering::SeqCst);
     let child = fork();

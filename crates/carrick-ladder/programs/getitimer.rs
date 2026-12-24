@@ -14,7 +14,9 @@
 use core::ffi::CStr;
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const GETITIMER: u64 = if cfg!(target_arch = "x86_64") {
     36

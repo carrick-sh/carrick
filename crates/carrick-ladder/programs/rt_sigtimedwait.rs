@@ -8,7 +8,9 @@
 //! - `rt_sigtimedwait sleeps` asks about signals that come later, and about those that others hear.
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const SA_RESTART: u64 = 0x1000_0000;
 /// `struct timespec`: seconds and nanoseconds.
@@ -264,7 +266,7 @@ fn two_threads() {
     }
     title(b"a second thread waits for SIGUSR1, and both block it");
     block_only(EVERY_ONE);
-    let (reader, writer) = Pipe::new().ends();
+    let (reader, writer) = Pipe::ends();
     let second = Thread::new(waits, &raw const writer as u64);
     say_must(b"  kill to the process ", call(KILL, [me(), SIGUSR1]));
     say(b"    the second thread gets ", reader.take());

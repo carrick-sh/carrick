@@ -10,6 +10,9 @@
 mod shared;
 use shared::*;
 
+const MUNMAP: u64 = number(11, 215);
+const MREMAP: u64 = number(25, 216);
+
 const MAYMOVE: u64 = 1;
 const FIXED: u64 = 2;
 const DONTUNMAP: u64 = 4;

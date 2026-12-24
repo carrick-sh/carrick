@@ -10,7 +10,9 @@
 //! EPERM for a process of others depends on who runs this, and EAGAIN on how many signals wait for all the processes of a user.
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const RT_TGSIGQUEUEINFO: u64 = if cfg!(target_arch = "x86_64") {
     297

@@ -12,7 +12,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
+mod signals;
 use shared::*;
+use signals::*;
 
 const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x100_0000;
@@ -166,9 +168,9 @@ extern "C" fn second(with: u64) {
 }
 fn threads() {
     const SA_RESTART: u64 = 0x1000_0000;
-    let (told, tell) = Pipe::new().ends();
-    let (wait, done) = Pipe::new().ends();
-    let (who, writer) = Pipe::new().ends();
+    let (told, tell) = Pipe::ends();
+    let (wait, done) = Pipe::ends();
+    let (who, writer) = Pipe::ends();
     TELLS.store(&raw const writer as u64, Ordering::SeqCst);
     Action {
         handler: hears as *const () as u64,
