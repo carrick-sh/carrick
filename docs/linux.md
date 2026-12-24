@@ -18,7 +18,7 @@ A program starts if its file is
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
-others in there are killed. Its stack doesn't grow.
+others in there are killed. Its stack can grow to 8 MiB.
 
 It can run other programs with `execve`. There are no images yet, so you bring their files
 with the launch, each with a path (`Program::brings`). They come under the same rules.
@@ -52,7 +52,7 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 | What | How much |
 |---|---|
 | All files of a launch, its arguments and its environment together, less a few bytes | 1 MiB |
-| Stack, beside what is on it at the start | 128 KiB |
+| Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |
@@ -189,7 +189,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
 | **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing |
 | **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
-| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above |
+| **Another limit for the stack** | A program can set one with `prlimit64`, and nothing changes: its stack stays 8 MiB long. On Linux the limit holds from then on, and for the programs that it starts |
 | **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |

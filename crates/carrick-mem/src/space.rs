@@ -594,14 +594,15 @@ impl<S: Sys> Front<S> {
     /// them any more, and every CPU knows.
     ///
     /// It goes over places and not over addresses, because the last block has a place behind the user half.
-    fn share(&self, me: &Current<'_, S>, new: &mut Front<S>) -> Result<(), Killed> {
+    fn share(&mut self, me: &Current<'_, S>, new: &mut Front<S>) -> Result<(), Killed> {
         let mut next = BlockNr(0);
-        while let Some((&nr, ours)) = self.blocks.starting_at(&next) {
+        while let Some(nr) = self.block_from(next) {
+            let ours = must(self.blocks.get_mut(&nr), NO_SLOT);
             let theirs = must(new.blocks.get_mut(&nr), "PAGE: a child lacks a block");
-            let ours = ours.slots().chunks(AT_ONCE);
+            let ours = ours.slots_mut().chunks_mut(AT_ONCE);
             for (ours, theirs) in ours.zip(theirs.slots_mut().chunks_mut(AT_ONCE)) {
                 goes_on(me)?;
-                for (page, place) in ours.iter().zip(theirs) {
+                for (page, place) in ours.iter_mut().zip(theirs) {
                     *place = page.share()
                 }
             }
@@ -951,20 +952,16 @@ impl<S: Sys> Space<S> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes)?;
         #[cfg(carrick_planted)]
-        if wrong!(AForkFlushesAlone) {
+        if wrong!(AForkFlushesAlone) || wrong!(ForksGoTogether) {
             let theirs = self.share_in_two_holds(at, me)?;
             new.layout.write(at, me, |layout, _| *layout = theirs);
             return Ok(new);
         }
         // Alone, until every CPU has flushed. A second fork would find nothing to flush, and share pages that a CPU may
         // still write to. And whoever touched a new page in between would bring a block that the child hasn't got.
-        let theirs = if wrong!(ForksGoTogether) {
-            self.layout
-                .read(at, me, |layout, at| self.share_all(at, me, layout))
-        } else {
-            self.layout
-                .write(at, me, |layout, at| self.share_all(at, me, layout))
-        }?;
+        let theirs = self
+            .layout
+            .write(at, me, |layout, at| self.share_all(at, me, layout))?;
         // Nobody else has it yet.
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)
@@ -993,7 +990,7 @@ impl<S: Sys> Space<S> {
         &self,
         at: &mut At<'_, LayoutL>,
         me: &Current<'_, S>,
-        layout: &Layout<S>,
+        layout: &mut Layout<S>,
     ) -> Result<Layout<S>, NoFork> {
         let mut old = Shootdown::new(self);
         if wrong!(ForkLowersFirst) {
@@ -1097,6 +1094,10 @@ impl<S: Sys> Space<S> {
         if wrong!(AFrameJustInCase) {
             has.page = Some(S::memory().frames.take(at)?)
         }
+        #[cfg(carrick_planted)]
+        if wrong!(TheBytesComeTooLate) && !self.is_active() {
+            return self.with_page_of_before(at, me, va, access, f);
+        }
         loop {
             if wrong!(BreaksBesideAnother) && matches!(access, Access::Write) {
                 // It has its frame before the first look. Otherwise it would have to wait for the list alone to hear that it
@@ -1121,6 +1122,34 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
             }
         }
+    }
+    /// As [`with_page`](Space::with_page), but the list is let go before `f`. Somebody takes the page out as soon as they
+    /// can, and `f` comes when its frame is free.
+    #[cfg(carrick_planted)]
+    fn with_page_of_before<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        f: impl Fn(&Racy<'_>) -> R,
+    ) -> Result<R, AccessError> {
+        let mut has = Supplies::none();
+        let frame = loop {
+            let found = self.layout.write(at, me, |layout, at| {
+                self.repair(at, layout, va, access, &mut has)
+            });
+            match found {
+                Ok(frame) => break frame,
+                Err(NotYet::Never(why)) => return Err(why),
+                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+            }
+        };
+        while !S::memory().frames.is_free(frame) {
+            core::hint::spin_loop()
+        }
+        // SAFETY: none. That's the mistake.
+        Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
     }
     /// Which frame it is. If it fails, nothing has changed.
     fn repair(
@@ -1184,7 +1213,7 @@ impl<S: Sys> Space<S> {
                 }
                 if wrong!(ACopyKeepsTheOldPage) {
                     #[expect(clippy::mem_forget, reason = "that's the mistake")]
-                    mem::forget(layout.front.slot(page).share());
+                    mem::forget(layout.front.slot_mut(page).share());
                 }
             }
             // Before any entry says that it may run.
@@ -1483,6 +1512,11 @@ impl<S: Sys> Mappings<'_, S> {
             is_touched: false,
             holds,
         };
+        if wrong!(AMappingPaysForItsLength) {
+            for _ in 0..range.pages.0 >> 18 {
+                drop(Vacant::<UserVa, Mapping, S>::new(at)?)
+            }
+        }
         self.space.go_over(at, me, range, Becomes::New(new))
     }
     /// Whatever is mapped in `range` is gone when it returns, on every CPU too, and so is all memory that was only for that.

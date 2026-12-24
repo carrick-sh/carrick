@@ -104,6 +104,10 @@ fn unmap_beside_a_copy() {
     passes("unmap_beside_a_copy", 3_000);
 }
 #[test]
+fn a_copy_beside_an_unmap() {
+    passes("a_copy_beside_an_unmap", 2_000);
+}
+#[test]
 fn a_mapping_takes_anothers_place() {
     passes("a_mapping_takes_anothers_place", 5_000);
 }

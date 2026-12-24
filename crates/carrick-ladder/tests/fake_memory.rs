@@ -18,10 +18,10 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory, NewMapping,
-    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Vacant,
+    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
-use carrick_wire::{Count, bytes_of};
+use carrick_wire::{Count, Racy, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
 use space_tests::{
@@ -132,6 +132,7 @@ mod rows {
         what_is_gone_costs_nothing: 1;
         every_cpu_cuts_one_space: 180;
         unmap_beside_a_copy: 500;
+        a_copy_beside_an_unmap: 100;
         a_mapping_takes_anothers_place: 500;
         more_than_64_pages_go_in_turns: 3;
         ids_are_reused_safely: 1_000;
@@ -1393,6 +1394,81 @@ fn a_repair_without_memory_changes_nothing() {
                 [[1, 0], [4, 1]],
                 "frames and pieces that were refused"
             );
+        })
+    })
+}
+/// A copy over several pieces finds no memory on its way, at each place where it can. It says how much is left, and goes
+/// on from there once there is some. No byte is lost, and none is copied to another place.
+#[test]
+fn a_copy_in_pieces_goes_on_after_no_memory() {
+    const PAGES: usize = 601;
+    /// Where each piece begins in the pages, and how long it is. One is empty. What is between them stays zeros.
+    const PIECES: [(usize, usize); 4] = [
+        (PAGE - 5, 8),
+        (3 * PAGE, 2 * PAGE),
+        (0, 0),
+        (600 * PAGE + 1, 3),
+    ];
+    const LEN: usize = 8 + 2 * PAGE + 3;
+    let text: Vec<u8> = (0..LEN).map(|n| (n % 251) as u8 + 1).collect();
+    // What the program has after so many bytes. A page that isn't there is all zeros.
+    let check = |cx: &mut Cx, space: &Ref<Space>, done: usize| {
+        let mut want = vec![0; PAGES * PAGE];
+        let mut copied = 0;
+        for (at, len) in PIECES {
+            let now = len.min(done - copied);
+            want[at..][..now].copy_from_slice(&text[copied..][..now]);
+            copied += now
+        }
+        Active::with(cx, space, |_, _| {
+            for (page, want) in want.chunks(PAGE).enumerate() {
+                let mut has = [0; PAGE];
+                let at = pages(page as u64, 1).start;
+                // SAFETY: a page of ours, and the space is active.
+                let left = unsafe { FakeCpu::read_user(has.as_mut_ptr(), at, PAGE) };
+                assert!(left == 0 || left == PAGE);
+                assert!(has == want, "page {page} after {done} bytes")
+            }
+        })
+    };
+    alone("a_copy_in_pieces_goes_on_after_no_memory", || {
+        once(16 << 20, |cx| {
+            for runs_here in [true, false] {
+                let [frames, pieces] = each_refused(cx, |cx, refuse, now| {
+                    let space = Active::own(cx).leave();
+                    map(cx, &space, Some(pages(0, 1).start), PAGES, WRITE).expect("room");
+                    let here = if runs_here {
+                        space.clone()
+                    } else {
+                        Active::own(cx).leave()
+                    };
+                    let ranges = PIECES.map(|(at, len)| {
+                        let at = pages(0, 1).start.get() + at as u64;
+                        space_tests::range_of(at, len).expect("in the user half")
+                    });
+                    let mut copy = Transfer::of_pieces(&space, ranges.into_iter(), LEN);
+                    let mut ours = text.clone();
+                    let ours = Racy::of(&mut ours);
+                    now(cx);
+                    let (put, no) = Active::with(cx, &here, |cx, _| {
+                        refuse.during(|| copy.put(&mut cx.at, &cx.me, &ours))
+                    });
+                    if no {
+                        assert!(matches!(put, Err(AccessError::NoMemory)));
+                        let left = copy.left();
+                        check(cx, &space, LEN - left);
+                        let rest = ours.part(LEN - left, left).expect("a part");
+                        Active::with(cx, &here, |cx, _| copy.put(&mut cx.at, &cx.me, &rest))
+                            .expect("now there is memory")
+                    } else {
+                        assert!(put.is_ok())
+                    }
+                    assert_eq!(copy.left(), 0);
+                    check(cx, &space, LEN);
+                    no
+                });
+                assert!(frames > 4 && pieces > 0, "{frames} frames, {pieces} pieces")
+            }
         })
     })
 }
