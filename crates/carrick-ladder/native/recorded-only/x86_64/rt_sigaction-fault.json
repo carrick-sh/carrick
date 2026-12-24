@@ -1,0 +1,40 @@
+{
+  "program": "rt_sigaction",
+  "arch": "x86_64",
+  "program_sha256": "2bc3f6c13725e82a33cbb2759cc9541009ff39c99bc593302adda9c6263e87e8",
+  "args": [
+    "fault"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 738,
+  "stdout_sha256": "1a011f65de2597c153b3f74aac64b3a236ac7582d920992acca81b895414bdc1",
+  "stdout": "a read where nothing is\n  has read 0\n    signal 11\n      errno 0\n      code 1\n      the address is right 1\na write where nothing is\n  has written 7\n    signal 11\n      errno 0\n      code 1\n      the address is right 1\na write where one may only read\n  has written 8\n    signal 11\n      errno 0\n      code 2\n      the address is right 1\na read where one may do nothing\n  has read 0\n    signal 11\n      errno 0\n      code 2\n      the address is right 1\na call with an address there -14\n  heard 0\na read where nothing is\n  by default, a child ends with 11\n  SIGSEGV is ignored 11\n  it's blocked 11\nsomebody sends SIGSEGV\n  it can be ignored\n    signal 11\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      11,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      102,
+      157
+    ],
+    "unnoticed": []
+  }
+}
