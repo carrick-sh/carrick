@@ -43,7 +43,8 @@ const TABLE: &[Row] = &[
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
     ("carrick-soft", ENGINE, &["libc"]),
     ("carrick-soft-x86", &["carrick-soft", "carrick-machine", "carrick-cpu-model", "carrick-wire"], &["iced-x86"]),
-    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], NONE),
+    // It asks Linux whether it answers for the host's ID registers: getauxval(3).
+    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], &["libc"]),
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
         "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], &["libc"]),
     ("carrick-linux", &["carrick", "carrick-linux-abi"], NONE),
