@@ -274,7 +274,7 @@ impl<S: Sys> Member<S> {
         self.pid
     }
     /// `None` if that is outside the container, or has gone with it.
-    pub(crate) fn parent(&self, at: &mut At<'_, Top>) -> Option<Pid> {
+    pub(crate) fn parent<H: Level>(&self, at: &mut At<'_, H>) -> Option<Pid> {
         (self.family.known).with(at, |known, _| match known.people.get(&self.pid) {
             Some(Person::Lives { parent, .. }) => *parent,
             Some(Person::Comes | Person::Left) | None => stop("a process that nobody knows asks"),

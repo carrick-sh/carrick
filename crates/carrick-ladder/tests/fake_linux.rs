@@ -11,12 +11,12 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        EXITED, PAGE, Part, Slow, THERE, boot_with, code, launch, launch_as, linux_program, stop,
-        with_a_third,
+        EXITED, PAGE, Part, Slow, THERE, boot_with, code, launch, launch_as, linux_program,
+        only_one_is_at, stop, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Answer, Errno, Features, LINUX};
+use carrick_linux_abi::{Answer, CloseOnExec, Errno, Fd, Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, PersonalityName, StartError};
@@ -92,7 +92,7 @@ where
 /// Where a Linux program has its code, a page of its own, and another one so far away that no page table has both.
 const AT: u64 = 0x40_0000;
 const OWN: u64 = AT + PAGE as u64;
-const FAR: u64 = 0x1_0000_0000;
+const FAR: u64 = 0x8000_0000;
 /// Where the test holds a child, first at one and then at the other. The file has nothing for that page, so the loader
 /// never comes there.
 const FIRST: u64 = OWN + PAGE as u64 / 2;
@@ -118,9 +118,13 @@ fn program(steps: &[Step], begins: u64) -> Vec<u8> {
     linux_program(Features::default(), &parts, AT + begins * Step::LEN)
 }
 const WRITE: u64 = 1;
+const CLOSE: u64 = 3;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
+const FCNTL: u64 = 72;
 const EXIT_GROUP: u64 = 231;
+const PPOLL: u64 = 271;
+const DUP3: u64 = 292;
 const SIGCHLD: u64 = 17;
 const SIGKILL: u64 = 9;
 
@@ -131,65 +135,80 @@ const SIGKILL: u64 = 9;
 #[test]
 fn no_memory_for_a_childs_write() {
     alone("no_memory_for_a_childs_write", || {
-        let mut host = boot_with(2, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                type S = Real<FakeCpu>;
-                let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
-                kinds.add(at, Thief { toy, threads })?;
-                kinds.add(at, Linux::default())
-            })
-        });
-        let steps = [
-            // The child. If it lives on, it ends with 3.
-            Step::Load(FIRST),
-            Step::Load(SECOND),
-            Step::Call([WRITE, with_a_third(1, 8), FAR]),
-            Step::Call([EXIT_GROUP, 3, 0]),
-            // The parent. Its first child has number 2. It ends with 3 too, unless that has been killed.
-            Step::Call([CLONE, SIGCHLD, 0]),
-            Step::Until { back: 5, n: 2 },
-            Step::Store(OWN, 0),
-            Step::Call([WAIT4, u32::MAX.into(), OWN]),
-            Step::Load(OWN),
-            Step::Until {
-                back: 6,
-                n: SIGKILL,
-            },
-            Step::Call([EXIT_GROUP, 0, 0]),
-        ];
-        let mut slow = Slow::new(PAGE);
-        [FIRST, SECOND, THERE]
-            .into_iter()
-            .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 4));
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(host.held().len(), 1, "the child has begun");
-
-        let thief = [
-            Step::Call([TAKE, 0, 0]),
-            Step::Load(THERE),
-            Step::Call([GIVE, 0, 0]),
-        ];
-        launch(&mut host, 2, [0; 3], &code(&thief));
-        // Only one CPU hears of that. If it's the child's, it does so now, and before the child's next step.
-        host.let_go(FIRST);
-        slow.serve(&mut host, |_, _| ());
-        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-        places.sort();
-        let want = [THERE, SECOND];
-        assert_eq!(places, want, "all the memory is gone, and the child writes");
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        assert!(
-            slow.news.contains(&(1, EXITED)),
-            "a child without memory is killed: {:?}",
-            slow.news
-        );
-        host.let_go(THERE);
-        slow.serve(&mut host, |_, _| ());
-        assert!(slow.news.contains(&(2, EXITED)));
-        stop(host)
+        a_child_without_memory([WRITE, with_a_third(1, 8), FAR])
     })
+}
+/// The same for a record that a call takes from there: the time that `ppoll` would wait.
+#[test]
+fn no_memory_for_a_childs_record() {
+    alone("no_memory_for_a_childs_record", || {
+        let time = u32::try_from(FAR).expect("half a register");
+        a_child_without_memory([PPOLL, with_a_third(0, time), 0])
+    })
+}
+/// It makes this call, which needs something that is on the far page.
+fn a_child_without_memory(call: [u64; 3]) {
+    let mut host = boot_with(2, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            type S = Real<FakeCpu>;
+            let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
+            kinds.add(at, Thief { toy, threads })?;
+            kinds.add(at, Linux::default())
+        })
+    });
+    let steps = [
+        // The child. If it lives on, it ends with 3.
+        Step::Load(FIRST),
+        Step::Load(SECOND),
+        Step::Call(call),
+        Step::Call([EXIT_GROUP, 3, 0]),
+        // The parent. Its first child has number 2. It ends with 3 too, unless that has been killed.
+        Step::Call([CLONE, SIGCHLD, 0]),
+        Step::Until { back: 5, n: 2 },
+        Step::Store(OWN, 0),
+        Step::Call([WAIT4, u32::MAX.into(), OWN]),
+        Step::Load(OWN),
+        Step::Until {
+            back: 6,
+            n: SIGKILL,
+        },
+        Step::Call([EXIT_GROUP, 0, 0]),
+    ];
+    let mut slow = Slow::new(PAGE);
+    [FIRST, SECOND, THERE]
+        .into_iter()
+        .for_each(|at| host.hold(at));
+    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 4));
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(host.held().len(), 1, "the child has begun");
+
+    let thief = [
+        Step::Call([TAKE, 0, 0]),
+        Step::Load(THERE),
+        Step::Call([GIVE, 0, 0]),
+    ];
+    launch(&mut host, 2, [0; 3], &code(&thief));
+    // Only one CPU hears of that. If it's the child's, it does so now, and before the child's next step.
+    host.let_go(FIRST);
+    slow.serve(&mut host, |_, _| ());
+    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    places.sort();
+    let want = [THERE, SECOND];
+    assert_eq!(
+        places, want,
+        "all the memory is gone, and the child makes its call"
+    );
+    host.let_go(SECOND);
+    slow.serve(&mut host, |_, _| ());
+    assert!(
+        slow.news.contains(&(1, EXITED)),
+        "a child without memory is killed: {:?}",
+        slow.news
+    );
+    host.let_go(THERE);
+    slow.serve(&mut host, |_, _| ());
+    assert!(slow.news.contains(&(2, EXITED)));
+    stop(host)
 }
 
 /// A program with children, each of which has code of its own. If something isn't as the program wants it, it ends with 3.
@@ -223,12 +242,26 @@ impl Family {
         self.0.push(Step::Call([WAIT4, whom.into(), 0]));
         self.back(WRONG, number)
     }
+    /// It makes this call, and has to get that answer.
+    fn asks(&mut self, call: [u64; 3], answer: Answer) {
+        self.0.push(Step::Call(call));
+        let back = self.here().0 - WRONG.0;
+        let n = answer.register();
+        self.0.push(Step::Until { back, n })
+    }
+    /// It waits for this child, and that has to have ended well.
+    fn waits_for_a_good_one(&mut self, number: u32) {
+        self.0.push(Step::Store(OWN, u64::MAX << 32));
+        self.0.push(Step::Call([WAIT4, number.into(), OWN]));
+        self.back(WRONG, number);
+        self.0.push(Step::Load(OWN));
+        let back = self.here().0 - WRONG.0;
+        let n = u64::MAX << 32;
+        self.0.push(Step::Until { back, n })
+    }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
-        self.0.push(Step::Call([WAIT4, ANY.into(), 0]));
-        let n = Answer::from(Errno::ECHILD).register();
-        let back = self.here().0 - WRONG.0;
-        self.0.push(Step::Until { back, n })
+        self.asks([WAIT4, ANY.into(), 0], Errno::ECHILD.into())
     }
     /// A test can hold it there.
     fn comes_to(&mut self, place: u64) {
@@ -344,6 +377,80 @@ fn a_sleeper_gets_the_parent_before_its_orphans() {
         in_this_order(all, begins, &[FIRST])
     })
 }
+/// A child gets a copy of its parent's descriptors. Each of the two has its own marks and its own numbers from then on, so what
+/// one of them closes stays open in the other: fork(2).
+#[test]
+fn a_child_has_its_own_descriptors() {
+    const GET_MARK: u64 = 1;
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    let mark = |fd: u32| [FCNTL, fd.into(), GET_MARK];
+    let (closes, stays) = (CloseOnExec(true), CloseOnExec(false));
+    let new = Fd::new(3).expect("a descriptor");
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(mark(0), stays.into());
+    all.asks(mark(3), closes.into());
+    all.asks([CLOSE, 3, 0], ().into());
+    all.asks(mark(3), Errno::EBADF.into());
+    all.ends();
+    let begins = all.here();
+    all.asks([DUP3, with_a_third(0, CLOSES_ON_EXEC), 3], new.into());
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.asks(mark(3), closes.into());
+    all.ends();
+    alone("a_child_has_its_own_descriptors", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A child is the last one that has an output, and it ends while its parent sleeps in a wait. The host hears that the output is
+/// closed, and only then does the parent wake. If it were the other way round, the parent could tell the host something first.
+///
+/// On real Linux (6.12, x86-64), a parent that had waited for its child found the end of that one's pipe each time, in 60,000
+/// rounds. There is no pipe here yet, so no program can ask both.
+#[test]
+fn a_childs_output_closes_beside_its_parent() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.asks([CLOSE, 1, 0], ().into());
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_childs_output_closes_beside_its_parent", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let childs = only_one_is_at(&host, FIRST);
+        assert_eq!(slow.open.len(), 1, "the child still has the output");
+        host.hold_waker(childs);
+        host.let_go(FIRST);
+        // Either the host hears something, or nobody can go on.
+        let next = host.next_request();
+        let next =
+            next.expect("the parent wakes, and the child's output is still open for the host");
+        slow.take(&mut host, next);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.closed, [[0; 0]], "the output is closed");
+        let held = host.held();
+        assert_eq!(
+            held.len(),
+            1,
+            "somebody is about to wake the parent: {held:x?}"
+        );
+        host.let_go_waker(childs);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 
 /// Linux, but somebody else has nearly all the memory while a program's first process forks.
 struct Short {
@@ -352,11 +459,9 @@ struct Short {
 }
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-/// Of this machine, because each time somebody takes all of it.
-const LITTLE: u64 = 16 << 20;
-/// So often does a fork of this program need memory: four times for its family, twice for what Linux knows of a process and its
-/// thread, and the rest for the kernel's half. That part grows with the program.
-const PLACES: u32 = 32;
+/// So often does a fork of this program need memory: four times for its family, five times for its three descriptors, twice for
+/// what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows with the program.
+const PLACES: u32 = 37;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -410,7 +515,7 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
 impl ShortThread {
     /// Again and again, and each time something else is missing.
     fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
-        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, LITTLE);
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
         // First without frames. There are enough pieces of the heap, and no stack.
         let mut frames = 0;
         all.leave(&mut cx.at, Free::Apart(frames), Some(0), None);
@@ -479,7 +584,7 @@ fn a_fork_without_memory_is_refused() {
     all.ends();
     alone("a_fork_without_memory_is_refused", || {
         // With one CPU nobody else takes or gives anything during a fork.
-        let mut host = boot_with(1, LITTLE, |record, cpu| {
+        let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
                 kinds.add(at, Short { linux, threads })

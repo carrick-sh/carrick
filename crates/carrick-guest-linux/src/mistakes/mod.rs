@@ -3,8 +3,19 @@ mod args;
 mod descriptors;
 mod door;
 mod family;
+mod files;
 mod linux;
 mod load;
 mod process;
 mod write;
-carrick_wire::mistakes_of!(args, descriptors, door, family, linux, load, process, write);
+carrick_wire::mistakes_of!(
+    args,
+    descriptors,
+    door,
+    family,
+    files,
+    linux,
+    load,
+    process,
+    write
+);

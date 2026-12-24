@@ -10,4 +10,15 @@ carrick_wire::mistakes! {
     /// There is no memory for a page that a program writes from, and it hears that its address is bad.
     NoMemoryIsABadPlace => ["carrick-ladder no_memory_for_a_childs_write"
         says "a child without memory is killed"];
+    /// The first pages of a write are in, there's no room for the next one, and the program hears only of that. So it writes
+    /// all of them again.
+    WhatWentInIsForgotten => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait" says "with room for a page"];
+    /// Each piece of `writev`'s is a write of its own, so others' bytes may come in between.
+    EachPieceIsAWrite => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
+        says "with a full stream"];
+    /// Nobody asks whether a write may wait.
+    NonblockingWaits => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
+        says "with a full stream"];
+    /// A program can write to what it has opened only for reading.
+    AnyFileIsWritten => ["carrick-guest-linux calls::the_first_mistake_counts" says "Linux's order"];
 }

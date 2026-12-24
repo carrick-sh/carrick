@@ -9,13 +9,15 @@ const ACCESS: [(u64, Access, [bool; 2]); 4] = [
     (3, Access::Neither, [false, false]),
 ];
 /// Each flag with its number in `F_GETFL`, on a CPU that has these two for `O_DIRECT` and `O_LARGEFILE`.
-fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 5] {
+fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 7] {
     [
         (OpenFlag::APPEND, 0x400),
         (OpenFlag::NONBLOCK, 0x800),
         (OpenFlag::DIRECT, direct),
         (OpenFlag::LARGEFILE, large),
         (OpenFlag::CLOEXEC, 0x80000),
+        (OpenFlag::ASYNC, 0x2000),
+        (OpenFlag::NOATIME, 0x40000),
     ]
 }
 fn open<C: Cpu>(number: u64) -> OpenFlags<C> {
@@ -43,7 +45,7 @@ fn a_file_is_open_for_reading_or_writing() {
 }
 #[test]
 fn a_flag_is_set_or_not() {
-    fn on<C: Cpu>(flags: [(OpenFlag<C>, u64); 5]) {
+    fn on<C: Cpu>(flags: [(OpenFlag<C>, u64); 7]) {
         let every = flags.iter().fold(0, |all, (_, bit)| all | bit);
         assert_eq!(
             number(open::<C>(every)),
@@ -267,5 +269,108 @@ mod linux {
             assert!(now.flags.has(SigStackFlag::DISABLE));
         };
         std::thread::spawn(all).join().unwrap()
+    }
+}
+
+const HIGH: u64 = 1 << 32;
+type Range = (u64, u64, Option<(u32, u32)>);
+/// `close_range`'s first and last, and what that means.
+const RANGES: [Range; 7] = [
+    (3, 3, Some((3, 3))),
+    (3, 9, Some((3, 9))),
+    (9, 8, None),
+    (HIGH | 9, HIGH | 10, Some((9, 10))),
+    (9, HIGH | 8, None),
+    (2000, u64::MAX, Some((2000, 0x7fff_ffff))),
+    (1 << 31, u64::MAX, Some((0x7fff_ffff, 0x7fff_ffff))),
+];
+#[test]
+fn a_range_of_descriptors() {
+    for (first, last, want) in RANGES {
+        let got = FdRange::new(first, last).map(|got| (got.first.get(), got.last.get()));
+        assert_eq!(got, want, "{first} to {last}");
+    }
+}
+const CLOSE_RANGE: [(u64, Option<bool>); 8] = [
+    (0, Some(false)),
+    (1, None),
+    (2, Some(false)),
+    (4, Some(true)),
+    (6, Some(true)),
+    (8, None),
+    (HIGH, Some(false)),
+    (1 << 31, None),
+];
+#[test]
+fn how_a_range_is_closed() {
+    for (raw, want) in CLOSE_RANGE {
+        let got = CloseRangeFlags::from_arg(raw).map(|flags| flags.only_on_exec);
+        assert_eq!(got, want, "flags {raw:#x}");
+    }
+}
+#[test]
+fn what_fcntl_is_asked() {
+    for (raw, want) in [
+        (0, Some(FileCommand::Dup(CloseOnExec(false)))),
+        (1, Some(FileCommand::CloseOnExec)),
+        (2, Some(FileCommand::SetCloseOnExec)),
+        (HIGH | 3, Some(FileCommand::Flags)),
+        (4, Some(FileCommand::SetFlags)),
+        (5, Some(FileCommand::Lock)),
+        (7, Some(FileCommand::Lock)),
+        (8, Some(FileCommand::Another)),
+        // Only 32-bit programs have these.
+        (12, None),
+        (14, None),
+        (38, Some(FileCommand::Lock)),
+        (999, None),
+        (1030, Some(FileCommand::Dup(CloseOnExec(true)))),
+        (1032, Some(FileCommand::Another)),
+        (u64::MAX, None),
+    ] {
+        assert_eq!(FileCommand::from_arg(raw), want, "command {raw}");
+    }
+}
+/// Nothing that Linux answers is a command that we call unknown. The other way round there may be more than one reason for
+/// EINVAL. And its ranges are ours.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_knows_no_other_commands() {
+    #[cfg(target_arch = "aarch64")]
+    use carrick_linux_abi::aarch64 as host;
+    #[cfg(target_arch = "x86_64")]
+    use carrick_linux_abi::x86_64 as host;
+    use std::{fs::File, io::Error, os::fd::AsRawFd};
+
+    let null = File::open("/dev/null").unwrap();
+    let fd = null.as_raw_fd() as u64;
+    let mut known = 0;
+    // Those that change something are ours by name.
+    for command in (5..2048u64).filter(|n| *n != 1030) {
+        // SAFETY: a null pointer is no place for Linux to write to.
+        let answer = unsafe { libc::syscall(host::SYS_FCNTL.into(), fd, command, 0u64) };
+        let unknown = answer == -1 && Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        if !unknown {
+            known += 1;
+            let ours = FileCommand::from_arg(command);
+            let known = matches!(ours, Some(FileCommand::Another | FileCommand::Lock));
+            assert!(known, "command {command}: {ours:?}");
+        }
+    }
+    assert!(known > 10, "it knows only {known}");
+
+    // Nobody here has a descriptor as high as 2000, so nothing is closed.
+    for (first, last, want) in RANGES.map(|(first, last, want)| (first + 2000, last, want)) {
+        let last = if want.is_some() {
+            last.max(first)
+        } else {
+            1999
+        };
+        for (flags, good) in CLOSE_RANGE {
+            // SAFETY: as above.
+            let answer = unsafe { libc::syscall(host::SYS_CLOSE_RANGE.into(), first, last, flags) };
+            let taken = FdRange::new(first, last).is_some() && good.is_some();
+            assert_eq!(answer == 0, taken, "{first} to {last}, flags {flags:#x}");
+        }
     }
 }

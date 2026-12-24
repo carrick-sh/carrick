@@ -1,153 +1,311 @@
-//! Descriptors, and what a program does with an open file. `write` has a file of its own.
+//! Descriptors, and what a program does with an open file. `write` has a file of its own, and [`Files`] is the table.
 //!
-//! None of it is written yet. Each declaration has its call's arguments in the order of its man page.
+//! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, Place, PlaceOrNull, PollList, ReadOrWriteBuffer,
-    Undecided, WritevPieces, arguments,
+    args::{list, tell_what_poll_found},
+    arguments,
+    descriptors::{Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
-    Answer, ByteCount, Cpu, Dup3Flags, Fd, ReadyCount, SignalSet, TimeSpec, Umask,
+    Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
+    Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
+    ReadyCount, Rlimit, SignalSet, TimeSpec, Umask,
 };
-use carrick_mem::Sys;
+use carrick_mem::{Array, NoMemory, Pool, Ref, Sys};
+use carrick_sync::{At, Top};
+use carrick_wire::wrong;
 
-#[derive(Clone, Default)]
-pub(crate) struct OfProcess {}
+/// How many descriptors a process may have: `RLIMIT_NOFILE`. 2.4 gives each process limits of its own, with `prlimit64`.
+/// These are the ones that the records in `carrick-ladder/native` were taken with.
+const OPEN_FILES: Rlimit = Rlimit {
+    soft: Limit(1024),
+    hard: Limit(524_288),
+};
+const STAYS: CloseOnExec = CloseOnExec(false);
+
+pub(crate) struct OfProcess<S: Sys> {
+    pub(crate) open: Files<S>,
+}
+impl<S: Sys> OfProcess<S> {
+    /// For a program that the host starts. 0 is the null device, and can only be read. 1 and 2 can only be written. Each
+    /// is the null device if nobody wants its bytes.
+    pub(crate) fn first(
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<OpenFile<S>>,
+        [_, out, err]: &[Option<Ref<Stream<S>>>; 3],
+    ) -> Result<Self, NoMemory> {
+        let open = Files::new();
+        let output = |to: &Option<_>| to.clone().map_or(What::Null, What::Stream);
+        let three = [
+            (What::Null, Access::Read),
+            (output(out), Access::Write),
+            (output(err), Access::Write),
+        ];
+        let any = Numbers {
+            from: Fd::STDIN,
+            below: Limit::INFINITY,
+        };
+        for (what, access) in three {
+            let file = Ref::new(at, pool, OpenFile::new(what, access))?;
+            open.open(at, file, any, STAYS).or(Err(NoMemory))?;
+        }
+        Ok(OfProcess { open })
+    }
+    /// For a child, before its fork is committed.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let open = self.open.copy_for_a_child(at)?;
+        Ok(OfProcess { open })
+    }
+}
 #[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {
-    pub(crate) unwritten struct ReadArgs {
+    pub(crate) struct ReadArgs {
         fd: Fd | EBADF,
         to(at, len): ReadOrWriteBuffer,
     }
 }
 /// read(2). The descriptor (EBADF) comes before the buffer (EFAULT).
 pub(crate) fn read<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: ReadArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ReadArgs,
 ) -> Result<ByteCount, Early> {
-    Err(Early::Unwritten)
-}
-arguments! {
-    pub(crate) unwritten struct WritevArgs {
-        fd: Fd | EBADF,
-        list(at, count): WritevPieces,
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    if !file.access().reads() {
+        return Err(Errno::EBADF.into());
+    }
+    args.to.read()?;
+    match file.what() {
+        // Its end, before the first byte. So it never looks at the buffer's bytes.
+        What::Null => Ok(ByteCount::capped(0)),
+        // Slice 3: standard input.
+        What::Stream(_) => Err(Early::Unwritten),
     }
 }
-/// writev(2). `Arg::pieces` is where the list is, and `pieces_of_writev` reads it. The list can be 16 KiB, so it never
-/// goes on the stack.
-///
-/// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), then where the list is (EFAULT).
-pub(crate) fn writev<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: WritevArgs,
-) -> Result<ByteCount, Early> {
-    Err(Early::Unwritten)
-}
 arguments! {
-    pub(crate) unwritten struct CloseArgs {
+    pub(crate) struct CloseArgs {
         fd: Fd | EBADF,
     }
 }
 /// close(2)
 pub(crate) fn close<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: CloseArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: CloseArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    let fd = args.fd.read()?;
+    Ok(me.process.files.open.close(&mut cx.at, fd)?)
 }
 arguments! {
-    pub(crate) unwritten struct FstatArgs<C: Cpu> {
+    pub(crate) struct CloseRangeArgs {
+        which(first, last): FdRange,
+        flags: CloseRangeFlags | EINVAL,
+    }
+}
+/// close_range(2). Both of its errors are EINVAL, and there is none for a range where nothing is open.
+pub(crate) fn close_range<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: CloseRangeArgs,
+) -> Result<(), Early> {
+    let (which, flags) = (args.which.read()?, args.flags.read()?);
+    me.process.files.open.close_range(&mut cx.at, which, flags);
+    Ok(())
+}
+arguments! {
+    pub(crate) struct FstatArgs<C: Cpu> {
         fd: Fd | EBADF,
         to: Place<C::Stat>,
     }
 }
 /// fstat(2). A bad descriptor comes before a bad address.
 pub(crate) fn fstat<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: FstatArgs<CpuOf<S>>,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FstatArgs<CpuOf<S>>,
 ) -> Result<(), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    Err(Early::Unwritten)
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    Ok(args.to.read().put(cx, file.info().into())?)
 }
 arguments! {
-    pub(crate) unwritten struct DupArgs {
+    pub(crate) struct DupArgs {
         old: Fd | EBADF,
     }
 }
-/// dup(2)
-pub(crate) fn dup<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>, _: DupArgs) -> Result<Fd, Early> {
-    Err(Early::Unwritten)
+/// dup(2). Linux's order: the old one (EBADF), then whether a number is free (EMFILE).
+pub(crate) fn dup<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: DupArgs,
+) -> Result<Fd, Early> {
+    let (old, any) = (args.old.read()?, from(Fd::STDIN));
+    Ok(me.process.files.open.dup(&mut cx.at, old, any, STAYS)?)
 }
 arguments! {
-    pub(crate) unwritten struct Dup2Args {
+    pub(crate) struct Dup2Args {
         old: Fd | EBADF,
         new: Fd | EBADF,
     }
 }
 /// dup2(2). Unlike in `dup3`, the same descriptor twice is no error if it's open, and EBADF if it isn't.
 pub(crate) fn dup2<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: Dup2Args,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Dup2Args,
 ) -> Result<Fd, Early> {
-    Err(Early::Unwritten)
+    let (old, new) = (args.old.read()?, args.new.read()?);
+    dup_over(cx, me, old, new, STAYS)
 }
 arguments! {
-    pub(crate) unwritten struct Dup3Args {
+    pub(crate) struct Dup3Args {
         fds(old, new): Dup3Fds,
         flags: Dup3Flags | EINVAL,
     }
 }
 /// dup3(2). Linux's order: the flags (EINVAL), the same descriptor twice (EINVAL), then a bad one (EBADF).
 pub(crate) fn dup3<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: Dup3Args,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Dup3Args,
 ) -> Result<Fd, Early> {
-    Err(Early::Unwritten)
+    let (flags, fds) = if wrong!(DescriptorsBeforeTheFlags) {
+        let fds = args.fds.read()?;
+        (args.flags.read()?, fds)
+    } else {
+        (args.flags.read()?, args.fds.read()?)
+    };
+    dup_over(cx, me, fds.old, fds.new, flags.closes())
+}
+fn dup_over<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    old: Fd,
+    new: Fd,
+    closes: CloseOnExec,
+) -> Result<Fd, Early> {
+    let open = &me.process.files.open;
+    Ok(open.dup_over(&mut cx.at, old, new, OPEN_FILES.soft, closes)?)
+}
+/// The free numbers from there up.
+fn from(from: Fd) -> Numbers {
+    let below = OPEN_FILES.soft;
+    Numbers { from, below }
 }
 arguments! {
-    pub(crate) unwritten struct FcntlArgs {
+    pub(crate) struct FcntlArgs {
         fd: Fd | EBADF,
-        command: Undecided,
+        command: FileCommand | EINVAL,
         with: Arg,
     }
 }
-/// fcntl(2). The descriptor (EBADF) comes before the command (EINVAL). What it answers depends on the command: an `Fd`, a `CloseOnExec`, some `OpenFlags`, or nothing.
+/// fcntl(2). The descriptor (EBADF) comes before the command (EINVAL). What it answers depends on the command: an `Fd`, a
+/// `CloseOnExec`, some `OpenFlags`, or nothing.
 pub(crate) fn fcntl<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: FcntlArgs,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FcntlArgs,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let (open, fd) = (&me.process.files.open, args.fd.read()?);
+    let file = open.get(&mut cx.at, fd)?;
+    Ok(match args.command.read()? {
+        FileCommand::Dup(closes) => {
+            let numbers = from(args.with.read().read(Errno::EINVAL)?);
+            // From the limit on there is no number at all, and that isn't the same as none that is free (EMFILE).
+            if !numbers.any() && !wrong!(NoSuchNumberIsNoneFree) {
+                return Err(Errno::EINVAL.into());
+            }
+            open.open(&mut cx.at, file, numbers, closes)?.into()
+        }
+        FileCommand::CloseOnExec => open.closes_on_exec(&mut cx.at, fd)?.into(),
+        FileCommand::SetCloseOnExec => {
+            open.set_closes_on_exec(&mut cx.at, fd, args.with.read().any())?;
+            ().into()
+        }
+        FileCommand::Flags => flags_of::<S>(cx, &file).into(),
+        FileCommand::SetFlags => {
+            set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
+        }
+        // Linux says that of any command that it doesn't know.
+        FileCommand::Lock
+            if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        FileCommand::Lock | FileCommand::Another => return Err(Early::Unwritten),
+    })
+}
+/// `F_GETFL`
+fn flags_of<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> OpenFlags<CpuOf<S>>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let now = file.flags(&mut cx.at);
+    let mut flags = OpenFlags::new(file.access());
+    // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
+    if let What::Null = file.what() {
+        flags = flags.with(OpenFlag::LARGEFILE)
+    }
+    if now.append {
+        flags = flags.with(OpenFlag::APPEND)
+    }
+    if now.nonblocking {
+        flags = flags.with(OpenFlag::NONBLOCK)
+    }
+    flags
+}
+/// `F_SETFL`. It keeps the access, and forgets what it can't change. The null device can't do without the page cache
+/// (EINVAL), and has nobody to signal. What Linux would keep and we don't have is unwritten.
+fn set_flags<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    file: &OpenFile<S>,
+    to: OpenFlags<C>,
+) -> Result<(), Early> {
+    let unwritten = match file.what() {
+        What::Null if to.has(OpenFlag::DIRECT) => return Err(Errno::EINVAL.into()),
+        What::Null => to.has(OpenFlag::NOATIME),
+        What::Stream(_) => {
+            let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
+            ours.iter().any(|flag| to.has(*flag))
+        }
+    };
+    if unwritten {
+        return Err(Early::Unwritten);
+    }
+    file.change_flags(&mut cx.at, |flags| {
+        flags.append = to.has(OpenFlag::APPEND);
+        flags.nonblocking = to.has(OpenFlag::NONBLOCK)
+    });
+    Ok(())
 }
 arguments! {
-    pub(crate) unwritten struct PollArgs {
+    pub(crate) struct PollArgs {
         list(at, count): PollList,
-        milliseconds: Undecided,
+        time: Patience,
     }
 }
 /// poll(2). `Arg::polled` is where the list is. It goes by the process's `RLIMIT_NOFILE`, and too many (EINVAL) come before
 /// a bad address (EFAULT).
 pub(crate) fn poll<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: PollArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PollArgs,
 ) -> Result<ReadyCount, Early> {
-    Err(Early::Unwritten)
+    look(cx, me, args.list.read(), args.time.read())
 }
 arguments! {
-    pub(crate) unwritten struct PpollArgs {
+    pub(crate) struct PpollArgs {
         list(at, count): PollList,
         time: PlaceOrNull<TimeSpec>,
         mask: PlaceOrNull<SignalSet>,
@@ -157,15 +315,65 @@ arguments! {
 /// ppoll(2), like `poll`. Its fifth argument is one that only the kernel knows: poll(2), "C library/kernel differences".
 ///
 /// Linux's order: the time (EFAULT, then EINVAL), how long the mask is (EINVAL), the mask (EFAULT), and then the list as in
-/// `poll`. Without a mask nobody looks at its length, so leave that unread.
+/// `poll`. Without a mask nobody looks at its length.
 ///
-/// In the end the rest of the time goes back to where it came from, and it's no error if it can't.
+/// In the end the rest of the time goes back to where it came from, and it's no error if it can't. A look takes none, so
+/// all of it is left.
 pub(crate) fn ppoll<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: PpollArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PpollArgs,
 ) -> Result<ReadyCount, Early> {
-    Err(Early::Unwritten)
+    let (mut patience, mut rest) = (Patience::Forever, None);
+    if let Some(time) = args.time.read() {
+        let (time, back) = time.get_to_change(cx)?;
+        patience = time.duration().ok_or(Errno::EINVAL)?.into();
+        rest = Some((time, back))
+    }
+    if let Some(mask) = args.mask.read() {
+        args.mask_len.read()?;
+        // Slice 5: which signals may end the wait. A look doesn't wait.
+        let _: SignalSet = mask.get(cx)?;
+    }
+    let found = look(cx, me, args.list.read(), patience);
+    if let Some((time, back)) = rest {
+        let (Ok(()) | Err(_)) = back.put(cx, time);
+    }
+    found
+}
+/// Whether each of them is ready now. If none is, somebody would have to wait, and that is unwritten.
+fn look<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    asked: PollList,
+    patience: Patience,
+) -> Result<ReadyCount, Early> {
+    let range = asked.within(OPEN_FILES)?;
+    let mut all: Array<PollFd, S> = list(cx, range)?;
+    let mut ready = 0u32;
+    for one in all.iter_mut() {
+        one.revents = PollEvents::NONE;
+        // A program leaves one out with a negative number.
+        if let Some(fd) = one.fd.fd() {
+            one.revents = match me.process.files.open.get(&mut cx.at, fd) {
+                Ok(file) => {
+                    // These come whether or not anybody has asked.
+                    let wanted = one.events.with(PollEvent::ERR).with(PollEvent::HUP);
+                    file.found(&mut cx.at).only(wanted)
+                }
+                Err(_) => PollEvent::NVAL.into(),
+            }
+        }
+        if one.revents != PollEvents::NONE {
+            ready = ready.saturating_add(1)
+        }
+    }
+    let waits = ready == 0 && patience != Patience::None;
+    if waits && !wrong!(PollNeverWaits) {
+        return Err(Early::Unwritten);
+    }
+    tell_what_poll_found(cx, range, &all)?;
+    Ok(ReadyCount(ready))
 }
 arguments! {
     pub(crate) unwritten struct UmaskArgs {

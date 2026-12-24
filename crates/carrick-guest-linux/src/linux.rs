@@ -1,6 +1,8 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
-    LinuxRegs, door,
+    LinuxRegs,
+    descriptors::OpenFile,
+    door,
     family::{Families, Member},
     files, memory, pipe, place, process, signal, start,
 };
@@ -12,11 +14,12 @@ use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError, must, stop, wrong};
 use core::fmt::Write;
 
-/// For one kernel. A program can write, fork, wait for its children and end.
+/// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
     families: Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
+    files: Pool<OpenFile<S>>,
 }
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
@@ -24,6 +27,7 @@ impl<S: Sys> Default for Linux<S> {
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
+            files: Pool::new::<S>(),
         }
     }
 }
@@ -58,7 +62,6 @@ impl<S: Sys> LinuxThread<S> {
         let LinuxProcess {
             linux,
             features,
-            out,
             family: _,
             files,
             pipe,
@@ -74,11 +77,14 @@ impl<S: Sys> LinuxThread<S> {
         let process = LinuxProcess {
             linux,
             features,
-            out: out.clone(),
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files: files.clone(),
+            files: if wrong!(AChildStartsWithThree) {
+                files::OfProcess::first(at, &linux.files, &[None, None, None])?
+            } else {
+                files.copy(at)?
+            },
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.clone(),
@@ -115,15 +121,13 @@ where
         } else {
             payload.features
         };
-        let [_, out, err] = what.stdio.clone();
         let process = LinuxProcess {
             linux: self,
             features,
-            out: [out, err],
             family: process::OfProcess {
                 member: self.families.first(at)?,
             },
-            files: Default::default(),
+            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
@@ -225,10 +229,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
     linux: &'static Linux<S>,
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
-    /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
-    pub(crate) out: [Option<Ref<Stream<S>>>; 2],
     pub(crate) family: process::OfProcess<S>,
-    pub(crate) files: files::OfProcess,
+    pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
     pub(crate) signal: signal::OfProcess,
@@ -245,7 +247,22 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             Status::try_from(end).ok(),
             "no Linux process ends like that",
         );
-        self.family.member.leaves(&mut last.at(), how.into())
+        let (member, mut at) = (&self.family.member, last.at());
+        let somebody_hears = member.parent(&mut at).is_some();
+        if wrong!(StatusBeforeTheFiles) {
+            member.leaves(&mut at, how.into())
+        }
+        if !wrong!(AnEndLeavesFilesOpen) {
+            self.files.open.close_all(&mut at)
+        }
+        // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
+        // included. Without a parent nobody hears, and the kernel does this together with the rest.
+        if somebody_hears && !wrong!(ClosesAfterTheStatus) {
+            drain_here::<S>(&mut at)
+        }
+        if !wrong!(StatusBeforeTheFiles) {
+            member.leaves(&mut at, how.into())
+        }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {

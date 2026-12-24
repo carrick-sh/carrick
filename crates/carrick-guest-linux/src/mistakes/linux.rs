@@ -10,4 +10,16 @@ carrick_wire::mistakes! {
     /// A fork gives its child every feature, also those that the parent hasn't got.
     AChildGetsEverything => ["carrick-ladder a_child_has_its_parents_features"
         says "a child's gaps"];
+    /// A process has ended, and its parent hears of that while the outputs are still open.
+    AnEndLeavesFilesOpen => ["carrick-guest-linux calls::an_output_closes_with_its_last_descriptor"
+        says "what the host hears"];
+    /// A child gets the three descriptors of a new program, and not those of its parent.
+    AChildStartsWithThree => ["carrick-ladder a_child_has_its_own_descriptors"
+        says "how the parent ended"];
+    /// A process has ended, and its parent hears of that before its files are closed.
+    StatusBeforeTheFiles => ["carrick-ladder a_childs_output_closes_beside_its_parent"
+        says "is still open for the host"];
+    /// Its files are closed, but what that leaves behind waits until its parent has heard.
+    ClosesAfterTheStatus => ["carrick-ladder a_childs_output_closes_beside_its_parent"
+        says "is still open for the host"];
 }
