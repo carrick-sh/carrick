@@ -205,6 +205,7 @@ fn native_linux_agrees_with_the_record() {
                 self, Linux, NewRecords, record_from_run, record_of, record_path, refuses_sha256,
             },
             programs::{Case, TargetArch},
+            refused::NOT_ASKED_YET,
         };
         use std::sync::Mutex;
 
@@ -269,7 +270,8 @@ fn native_linux_agrees_with_the_record() {
             compare_run(&record, &kernel, &run)
                 .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
             let refused = record.refused.as_ref();
-            if refused.is_none_or(|refused| refused.by_sha256 != refuses) {
+            let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
+            if !later && refused.is_none_or(|refused| refused.by_sha256 != refuses) {
                 new_record(case, record)
             }
         };
@@ -616,11 +618,11 @@ fn a_record_of_another_case_is_refused() {
                 ..first
             },
             Case {
-                brings: None,
+                brings: &[],
                 ..second
             },
             Case {
-                brings: Some("hello"),
+                brings: &["hello"],
                 ..second
             },
         ] {

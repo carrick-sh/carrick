@@ -41,6 +41,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Prlimit64,
     Call::Umask,
     Call::Uname,
+    Call::Execve,
     Call::Clone,
     Call::Fork,
     Call::Wait4,
@@ -232,6 +233,10 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_child"),
     linux("first_program"),
     linux("second_program"),
+    linux("becomes"),
+    linux("execs"),
+    linux("fresh"),
+    linux("often"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -249,6 +254,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("clones"),
     linux("null"),
     linux("descriptors"),
+    linux("manyfiles"),
     linux("pages"),
     linux("sleepers"),
     linux("ends"),
@@ -363,8 +369,8 @@ pub struct Case {
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
     pub env: &'static [&'static str],
-    /// Another program that it runs, so that one has to be there too.
-    pub brings: Option<&'static str>,
+    /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
+    pub brings: &'static [&'static str],
     /// Its standard input isn't `/dev/null`. Whoever runs it answers each of its lines `more N` with so many letters, and closes it
     /// after the line `the end`.
     pub wants_letters: bool,
@@ -378,7 +384,7 @@ impl Case {
             is_ours: true,
             args: &[],
             env: &[],
-            brings: None,
+            brings: &[],
             wants_letters: false,
         }
     }
@@ -388,6 +394,36 @@ impl Case {
     /// The same, or nothing for somebody else's program.
     pub fn ours(&self) -> Option<&'static Spec> {
         self.is_ours.then(|| self.spec())
+    }
+}
+/// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
+#[derive(Clone, Copy, Debug)]
+pub struct Plain {
+    pub name: &'static str,
+    /// May anybody run it?
+    pub runs: bool,
+    pub bytes: &'static [u8],
+}
+pub const PLAIN: &[Plain] = &[
+    Plain {
+        name: "no_program",
+        runs: true,
+        bytes: b"neither a program nor a script\n",
+    },
+    // It is no program either. So whoever says EACCES hasn't looked into it.
+    Plain {
+        name: "not_executable",
+        runs: false,
+        bytes: b"nobody may run this\n",
+    },
+];
+/// What a case [`brings`](Case::brings) by this name: may it be run, and its bytes.
+///
+/// Bare: a whole file.
+pub fn brought(name: &str, arch: TargetArch) -> io::Result<(bool, Vec<u8>)> {
+    match PLAIN.iter().find(|plain| plain.name == name) {
+        Some(plain) => Ok((plain.runs, plain.bytes.to_vec())),
+        None => Ok((true, committed_bytes(named(name), arch)?)),
     }
 }
 /// The committed program with this name.
@@ -410,8 +446,25 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("first_child")
     },
     Case {
-        brings: Some("second_program"),
+        brings: &["second_program"],
         ..Case::plain("first_program")
+    },
+    Case {
+        brings: &["second_program"],
+        ..Case::plain("becomes")
+    },
+    Case {
+        brings: &["no_program", "not_executable"],
+        ..Case::plain("execs")
+    },
+    Case {
+        brings: &["fresh"],
+        ..Case::plain("fresh")
+    },
+    Case {
+        args: &["2000"],
+        brings: &["often"],
+        ..Case::plain("often")
     },
     Case::plain("kills"),
     Case {
@@ -438,7 +491,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("pipes"),
     Case::plain("thousand"),
     Case {
-        brings: Some("storm"),
+        brings: &["storm"],
         ..Case::plain("storm")
     },
     // Without what still needs `kill` or `execve`.
@@ -456,6 +509,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
+    Case::plain("manyfiles"),
     Case::plain("pages"),
     Case::plain("sleepers"),
     Case {

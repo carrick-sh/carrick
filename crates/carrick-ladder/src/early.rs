@@ -8,6 +8,7 @@
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
+use crate::images::Official;
 use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
 use carrick_wire::wrong;
 
@@ -18,9 +19,8 @@ pub enum Image {
     Small,
     /// All that a path can meet: [`yardstick`](crate::yardstick).
     Yardstick,
-    /// The official ones: [`images`](crate::images). Our programs are in the folder `carrick` there.
-    Debian,
-    Alpine,
+    /// Somebody else's: [`images`](crate::images). Our programs are in its folder `carrick`.
+    Official(Official),
 }
 
 /// What we have for one slice, in one image. A slice may have more than one of these.
@@ -225,7 +225,7 @@ const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
 const TRAPS: &[&str; 2] = &["-c", "trap 'echo hi' INT; kill -INT $$"];
 const SLICE_3_DEBIAN: Early = Early {
     slice: 3,
-    image: Image::Debian,
+    image: Image::Official(Official::Debian),
     programs: &[],
     cases: &[
         // The first program of a distribution that runs, and the first with somebody else's loader.
@@ -239,7 +239,7 @@ const SLICE_3_DEBIAN: Early = Early {
 };
 const SLICE_3_ALPINE: Early = Early {
     slice: 3,
-    image: Image::Alpine,
+    image: Image::Official(Official::Alpine),
     programs: &[],
     cases: &[
         somebodys("alpine-true", "bin/true"),

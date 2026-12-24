@@ -7,7 +7,7 @@ use carrick_ladder::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
     programs::{Case, ProgramKind, Spec, TargetArch, slice_2},
-    refused::{NEED_NOTHING, lost_the_last, needs_no_notice},
+    refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -173,7 +173,15 @@ fn the_early_programs_are_built_from_their_source() {
 #[test]
 fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
+    // The CPUs where nobody has refused a case of slice 2 its calls.
+    let mut lacking = BTreeMap::new();
     for arch in TargetArch::ALL {
+        for case in slice_2(arch) {
+            let cpus: &mut Vec<_> = lacking.entry(case.name).or_default();
+            if record_of(case, arch).expect("its record").refused.is_none() {
+                cpus.push(arch.name())
+            }
+        }
         let refuses = refuses_sha256(arch).expect("it is committed");
         let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
         let early = all_cases(arch).into_iter();
@@ -182,6 +190,9 @@ fn a_program_without_its_calls_says_so() {
             let (name, on) = (case.name, arch.name());
             let record = record.expect("its record");
             let Some(refused) = record.refused else {
+                if lacking.contains_key(name) {
+                    continue;
+                }
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
                 continue;
             };
@@ -205,6 +216,7 @@ fn a_program_without_its_calls_says_so() {
             }
         }
     }
+    wrong.extend(not_asked_yet(NOT_ASKED_YET, &lacking));
     assert!(wrong.is_empty(), "{wrong:#?}");
     // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
     let fork = [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)];
@@ -282,7 +294,7 @@ fn every_source_is_on_a_list() {
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
-    ask_linux(|image| matches!(image, Image::Small | Image::Yardstick))
+    ask_linux(|image| !matches!(image, Image::Official(_)))
 }
 
 /// The same for the official images. No check may depend on somebody else's server, so this one has to be asked for. It asks the server
@@ -291,7 +303,7 @@ fn the_records_are_what_linux_says() {
 #[ignore = "it may ask a registry on the internet"]
 fn the_official_images_say_what_their_records_say() {
     #[cfg(target_os = "linux")]
-    ask_linux(|image| matches!(image, Image::Debian | Image::Alpine))
+    ask_linux(|image| matches!(image, Image::Official(_)))
 }
 
 /// Asks real Linux about every case in these images, and compares what it says with the record. If that is missing or old, it asks 20

@@ -5,60 +5,69 @@
 //! else's server is asked once and not in each run. If an image can't be had, nobody can say whether carrick is right.
 
 use crate::programs::TargetArch;
-use carrick_oci::{Error, Image, Limits, Platform, Reference, Store};
+use carrick_oci::{Image, Limits, Platform, Reference, Step, Store};
 use serde::Deserialize;
 use std::{env, fs, io, ops::ControlFlow, path::PathBuf};
 
-/// One image, as somebody publishes it for several CPUs.
-#[derive(Clone, Debug, Deserialize)]
-pub struct Official {
-    /// For people. Tomorrow it may be another image: only the digests stay.
-    pub name: String,
-    pub version: String,
-    /// Of the list that names one for each CPU.
-    pub every_cpu: String,
-    pub x86_64: String,
-    pub aarch64: String,
-}
-#[derive(Clone, Debug, Deserialize)]
-pub struct Officials {
-    pub debian: Official,
-    pub alpine: Official,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Official {
+    Debian,
+    Alpine,
 }
 
-/// What `native/images.json` says.
-pub fn officials() -> io::Result<Officials> {
-    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/images.json");
-    Ok(serde_json::from_str(&fs::read_to_string(file)?)?)
+/// `native/images.json`.
+#[derive(Deserialize)]
+struct All {
+    debian: One,
+    alpine: One,
 }
+/// One image, and the digest of its manifest for each CPU. The name is for people, and may be another image tomorrow.
+#[derive(Deserialize)]
+struct One {
+    name: String,
+    x86_64: String,
+    aarch64: String,
+}
+
 /// This machine's store: `CARRICK_IMAGES`, or a folder below `target`.
-pub fn store() -> Result<Store, Error> {
+pub fn store() -> io::Result<Store> {
     let ours = || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/images");
-    Store::open(&env::var_os("CARRICK_IMAGES").map_or_else(ours, PathBuf::from))
+    let folder = env::var_os("CARRICK_IMAGES").map_or_else(ours, PathBuf::from);
+    Store::open(&folder).map_err(io::Error::other)
 }
 impl Official {
-    /// Of its manifest for this CPU.
-    pub fn digest(&self, arch: TargetArch) -> &str {
-        match arch {
-            TargetArch::X86_64 => &self.x86_64,
-            TargetArch::Aarch64 => &self.aarch64,
-        }
+    /// Its name with the digest, so it's always the same image.
+    pub fn name(self, arch: TargetArch) -> io::Result<Reference> {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/images.json");
+        let all: All = serde_json::from_str(&fs::read_to_string(file)?)?;
+        let one = match self {
+            Official::Debian => all.debian,
+            Official::Alpine => all.alpine,
+        };
+        let digest = match arch {
+            TargetArch::X86_64 => one.x86_64,
+            TargetArch::Aarch64 => one.aarch64,
+        };
+        let name = format!("{}@{digest}", one.name);
+        name.parse().map_err(io::Error::other)
     }
-    /// The image for this CPU. The registry is asked only if the store doesn't have it yet.
-    pub fn get<'store>(
-        &self,
-        store: &'store Store,
-        arch: TargetArch,
-    ) -> Result<Image<'store>, Error> {
-        let name: Reference = format!("{}@{}", self.name, self.digest(arch)).parse()?;
+    /// The image for this CPU. The registry is asked only if the store doesn't have it yet. An error says that nobody has asked anything, so
+    /// it says nothing about carrick.
+    pub fn get(self, store: &Store, arch: TargetArch) -> io::Result<Image<'_>> {
+        let name = self.name(arch)?;
         let platform = match arch {
             TargetArch::X86_64 => Platform::Amd64,
             TargetArch::Aarch64 => Platform::Arm64,
         };
-        if let Some(image) = store.image(&name, platform)? {
-            return Ok(image);
-        }
-        let mut go_on = |_: carrick_oci::Step<'_>| ControlFlow::Continue(());
-        store.pull(&name, platform, &Limits::default(), &mut go_on)
+        let mut go_on = |_: Step<'_>| ControlFlow::Continue(());
+        let image = match store.image(&name, platform) {
+            Ok(None) => store.pull(&name, platform, &Limits::default(), &mut go_on),
+            Ok(Some(image)) => Ok(image),
+            Err(why) => Err(why),
+        };
+        image.map_err(|why| {
+            let why = format!("{name} can't be had, so nobody has asked anything: {why}");
+            io::Error::other(why)
+        })
     }
 }
