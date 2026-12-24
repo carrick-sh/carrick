@@ -47,7 +47,7 @@ lint --workspace --all-targets --target aarch64-apple-darwin -- $tests
 # Some tests ask the Linux that they run on, each on its own CPU.
 lint --workspace --all-targets --target aarch64-unknown-linux-gnu -- $tests
 # What an embedder builds with their own profile, where a sum that is too big may wrap without a word.
-for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+for target in x86_64-unknown-linux-gnu aarch64-apple-darwin aarch64-unknown-linux-gnu; do
     lint --no-deps --target $target $(as embedder) -- $all $door
     lint --no-deps --target $target $(as library) -- $all $library
 done

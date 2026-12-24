@@ -45,28 +45,22 @@ pub(crate) fn publish_instructions(start: *const u8, len: usize) -> Result<(), P
     let begin = start as usize;
     let end = begin.saturating_add(len);
     if ctr & (1 << 28) == 0 {
-        let line = 4usize << ((ctr >> 16) & 0xf);
-        let mut address = begin & !(line - 1);
-        while address < end {
+        for address in lines(begin, end, ctr >> 16) {
             // SAFETY: `address` lies in a line of this owner's live mapping,
             // which is readable; DC CVAU only cleans the line.
             unsafe {
                 core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags));
             }
-            address += line;
         }
     }
     // SAFETY: a barrier with no operands; it orders the cleans before what follows.
     unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
     if ctr & (1 << 29) == 0 {
-        let line = 4usize << (ctr & 0xf);
-        let mut address = begin & !(line - 1);
-        while address < end {
+        for address in lines(begin, end, ctr) {
             // SAFETY: as for DC CVAU; IC IVAU only invalidates the line.
             unsafe {
                 core::arch::asm!("ic ivau, {}", in(reg) address, options(nostack, preserves_flags));
             }
-            address += line;
         }
         // SAFETY: a barrier with no operands; it completes the invalidations.
         unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
@@ -74,4 +68,29 @@ pub(crate) fn publish_instructions(start: *const u8, len: usize) -> Result<(), P
     // SAFETY: a context synchronization event with no operands.
     unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
     Ok(())
+}
+
+/// Where each cache line begins that has a byte in `begin..end`. The lowest four bits of `size` say how long a line is, as
+/// CTR_EL0 does: 4 bytes, doubled so many times.
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "linux")))]
+fn lines(begin: usize, end: usize, size: u64) -> impl Iterator<Item = usize> {
+    let line = 4usize << (size & 0xf);
+    (begin & line.wrapping_neg()..end).step_by(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lines;
+
+    #[test]
+    fn each_line_once() {
+        let of = |begin, end, size| lines(begin, end, size).collect::<Vec<_>>();
+        // 64 bytes, and the bits above the fourth are somebody else's.
+        assert_eq!(of(0x1007, 0x1081, 0x54), [0x1000, 0x1040, 0x1080]);
+        assert_eq!(of(0x1040, 0x1080, 4), [0x1040], "it ends with its line");
+        assert_eq!(of(0x1007, 0x1007, 5), [0x1000], "one too many does no harm");
+        assert_eq!(of(0x1000, 0x1000, 4), [], "nothing");
+        let last = usize::MAX & !0x3f;
+        assert_eq!(of(usize::MAX - 1, usize::MAX, 4), [last], "the very last");
+    }
 }

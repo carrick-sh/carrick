@@ -242,7 +242,7 @@ fn whole(_place: usize, _n: usize) -> bool {
 }
 #[cfg(target_arch = "aarch64")]
 fn whole(place: usize, n: usize) -> bool {
-    let inside_16 = place % 16 + n <= 16;
+    let inside_16 = (place % 16).strict_add(n) <= 16;
     place.is_multiple_of(n) || (inside_16 && std::arch::is_aarch64_feature_detected!("lse2"))
 }
 
