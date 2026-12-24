@@ -8,8 +8,9 @@
 //! answered that. If several children have ended, it doesn't say who comes first, so nobody asks that here.
 //!
 //! Without an argument, it waits for one child or for any, until that one ends. The other questions each have an argument: `options`,
-//! `groups`, `usage`, `ignored` for a parent that doesn't want to hear of its children, `clones` for children that don't end with
-//! SIGCHLD, and `signals` for children that stop, go on or are killed, and for a wait that a handler interrupts.
+//! `groups`, `usage`, `ignored` for a parent that doesn't want to hear of its children, `clones` and `clones-usr1` for children that
+//! end without a signal or with another one than SIGCHLD, and `signals` for children that stop, go on or are killed, and for a wait
+//! that a handler interrupts.
 
 mod shared;
 mod shared_signals;
@@ -246,9 +247,9 @@ fn options() {
     say_nobody(b"  and the lowest number ", LOWEST, WRONG);
     let bad = [living.child, NOWHERE, WNOHANG | WRONG, NOWHERE];
     say(b"  and no place for an answer ", call(WAIT4, bad));
-    let bad = [living.child, NOWHERE, WNOHANG, NOWHERE];
+    let bad = [living.child, NOWHERE, WNOHANG];
     say(
-        b"WNOHANG, a child that lives, no place for an answer ",
+        b"WNOHANG, a child that lives, no place for its status ",
         call(WAIT4, bad),
     );
     let child = living.let_go();
@@ -350,6 +351,8 @@ fn usage() {
         b"  the place for the usage is as before ",
         (usage == OLD_USAGE).into(),
     );
+    let bad = [living.child, NOWHERE, WNOHANG, NOWHERE];
+    say(b"  no place for an answer ", call(WAIT4, bad));
     let child = living.let_go();
     let answer = wait_for(child, 0, &mut status, &mut usage);
     say(b"a child that ends ", is(answer, child));
@@ -459,15 +462,8 @@ fn ignored() {
 }
 /// clone(2): the lowest byte of the flags is the signal that the parent gets at the child's end. For wait4, a child with another one
 /// than SIGCHLD is a clone.
-fn clones() {
-    const SIGUSR1: u64 = 10;
-    // It would end this process.
-    sigaction(SIGUSR1, SIG_IGN, 0);
-    for (words, signal) in [
-        (&b"a child that ends with SIGCHLD"[..], SIGCHLD),
-        (b"a child that ends with SIGUSR1", SIGUSR1),
-        (b"a child that ends without a signal", 0),
-    ] {
+fn clones<const N: usize>(each: [(&[u8], u64); N]) {
+    for (words, signal) in each {
         title(words);
         let living = Living::new(signal, 1);
         for (words, options) in [
@@ -592,7 +588,15 @@ fn main(start: Start) {
         b"groups" => groups(),
         b"usage" => usage(),
         b"ignored" => ignored(),
-        b"clones" => clones(),
+        b"clones" => clones([
+            (b"a child that ends with SIGCHLD", SIGCHLD),
+            (b"a child that ends without a signal", 0),
+        ]),
+        b"clones-usr1" => {
+            // It would end this process.
+            sigaction(SIGUSR1, SIG_IGN, 0);
+            clones([(b"a child that ends with SIGUSR1", SIGUSR1)])
+        }
         b"signals" => signals(),
         _ => no_such_part(),
     }

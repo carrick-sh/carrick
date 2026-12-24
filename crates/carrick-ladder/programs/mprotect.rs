@@ -4,7 +4,9 @@
 //! mprotect(2): what a program may do with its pages. The page doesn't say what holds after a range that runs into a hole, nor which of
 //! two mistakes wins. Real Linux has answered that.
 //!
-//! Without an argument, it asks about its own memory. With `file`, about a file that it may only read.
+//! - `mprotect` asks about memory that a program has for itself.
+//! - `mprotect kinds` asks about memory that grows downwards, and about memory that a child has together with its parent.
+//! - `mprotect file` asks about a file that it may only read.
 //!
 //! Whether a page may be read, written or run is for a child to find out, because a page that may not be used ends whoever tries.
 //! Whether a page can be run that may only be read is for the CPU to say, so nobody asks that here, and nobody asks for PROT_EXEC
@@ -188,38 +190,28 @@ fn a_part() {
 }
 /// "Apply the protection mode down to the beginning of a mapping that grows downward", or up to the end of one that grows upwards.
 /// Linux has no mappings of the second kind on these CPUs.
-fn mappings_that_grow() {
-    const MAP_GROWSDOWN: u64 = 0x100;
+fn up_to_the_end(kind: u64) {
     let len = PAGE as u64;
-    for (words, kind) in [
-        (&b"three pages that don't grow"[..], PRIVATE_ANONYMOUS),
+    for (words, grows) in [
         (
-            b"three pages that grow downwards",
-            PRIVATE_ANONYMOUS | MAP_GROWSDOWN,
+            &b"  the middle one, PROT_READ and PROT_GROWSDOWN "[..],
+            PROT_GROWSDOWN,
+        ),
+        (
+            b"  the middle one, PROT_READ and PROT_GROWSUP ",
+            PROT_GROWSUP,
         ),
     ] {
-        title(words);
-        for (words, grows) in [
-            (
-                &b"  the middle one, PROT_READ and PROT_GROWSDOWN "[..],
-                PROT_GROWSDOWN,
-            ),
-            (
-                b"  the middle one, PROT_READ and PROT_GROWSUP ",
-                PROT_GROWSUP,
-            ),
-        ] {
-            let at = pages(3, kind);
-            say(words, mprotect(page(at, 1), len, READ | grows));
-            for which in 0..3 {
-                say(b"    a child writes to page ", which as i64);
-                say(
-                    b"      and ends with ",
-                    a_child(Does::Write, page(at, which)),
-                );
-            }
-            unmap(at, 3);
+        let at = pages(3, kind);
+        say(words, mprotect(page(at, 1), len, READ | grows));
+        for which in 0..3 {
+            say(b"    a child writes to page ", which as i64);
+            say(
+                b"      and ends with ",
+                a_child(Does::Write, page(at, which)),
+            );
         }
+        unmap(at, 3);
     }
 }
 /// The page doesn't say what becomes of the pages before a hole.
@@ -274,31 +266,25 @@ fn wrong_rights() {
     say(b"  a wrong right ", mprotect(at, len, READ | WRONG));
 }
 /// A child has a copy of its parent's rights, also for memory that both have together.
-fn a_child_has_its_own() {
+fn a_child_has_its_own(kind: u64) {
     let len = PAGE as u64;
-    for (words, kind) in [
-        (&b"a page of its own"[..], PRIVATE_ANONYMOUS),
-        (b"a page that both have together", SHARED_ANONYMOUS),
-    ] {
-        title(words);
-        let at = pages(1, kind);
-        let child = fork();
-        if child == 0 {
-            say(
-                b"  a child takes its right to write ",
-                mprotect(at, len, READ),
-            );
-            say_can(at);
-            exit(0)
-        }
-        ended(child, 0);
-        title(b"  its parent");
+    let at = pages(1, kind);
+    let child = fork();
+    if child == 0 {
+        say(
+            b"  a child takes its right to write ",
+            mprotect(at, len, READ),
+        );
         say_can(at);
-        must(mprotect(at, len, NONE));
-        title(b"  a child of one that has no right there");
-        say_can(at);
-        unmap(at, 1);
+        exit(0)
     }
+    ended(child, 0);
+    title(b"  its parent");
+    say_can(at);
+    must(mprotect(at, len, NONE));
+    title(b"  a child of one that has no right there");
+    say_can(at);
+    unmap(at, 1);
 }
 static CONSTANT: [u8; PAGE] = [0; PAGE];
 /// Every page of a program, also one with its code: "it is always permissible". The page has its bytes from a file, and the file is
@@ -366,13 +352,22 @@ fn main(start: Start) {
             each_right();
             lengths();
             a_part();
-            mappings_that_grow();
+            title(b"three pages that don't grow");
+            up_to_the_end(PRIVATE_ANONYMOUS);
             holes();
             wrong_rights();
-            a_child_has_its_own();
+            title(b"a page of its own");
+            a_child_has_its_own(PRIVATE_ANONYMOUS);
             what_the_program_came_with();
         }
         b"file" => files(start.path),
+        b"kinds" => {
+            const MAP_GROWSDOWN: u64 = 0x100;
+            title(b"three pages that grow downwards");
+            up_to_the_end(PRIVATE_ANONYMOUS | MAP_GROWSDOWN);
+            title(b"a page that both have together");
+            a_child_has_its_own(SHARED_ANONYMOUS);
+        }
         _ => no_such_part(),
     }
 }

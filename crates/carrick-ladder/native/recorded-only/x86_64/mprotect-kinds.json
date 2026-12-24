@@ -1,0 +1,34 @@
+{
+  "program": "mprotect",
+  "arch": "x86_64",
+  "program_sha256": "3746421fa0ed5e6730c05e6cc85bb1557269daa9470345475e7985adf53f3fbb",
+  "args": [
+    "kinds"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 731,
+  "stdout_sha256": "ccf5cf83e63bc56cba4f4e982568a70d6492ffcbf9eaba765bc7307bcf316271",
+  "stdout": "three pages that grow downwards\n  the middle one, PROT_READ and PROT_GROWSDOWN 0\n    a child writes to page 0\n      and ends with 11\n    a child writes to page 1\n      and ends with 11\n    a child writes to page 2\n      and ends with 0\n  the middle one, PROT_READ and PROT_GROWSUP -22\n    a child writes to page 0\n      and ends with 0\n    a child writes to page 1\n      and ends with 0\n    a child writes to page 2\n      and ends with 0\na page that both have together\n  a child takes its right to write 0\n    a child reads, and ends with 0\n    a child writes 11\n  its parent\n    a child reads, and ends with 0\n    a child writes 0\n  a child of one that has no right there\n    a child reads, and ends with 11\n    a child writes 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
+}

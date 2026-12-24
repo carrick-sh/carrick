@@ -477,6 +477,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("wait4")
     },
     Case {
+        name: "wait4-clones-usr1",
+        args: &["clones-usr1"],
+        ..Case::plain("wait4")
+    },
+    Case {
         name: "wait4-groups",
         args: &["groups"],
         ..Case::plain("wait4")

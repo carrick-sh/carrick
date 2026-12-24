@@ -189,6 +189,11 @@ const SLICE_3: Early = Early {
             args: &["file"],
             ..Case::plain("mprotect")
         },
+        Case {
+            name: "mprotect-kinds",
+            args: &["kinds"],
+            ..Case::plain("mprotect")
+        },
         Case::plain("mremap"),
         Case::plain("mremapgrow"),
         Case::plain("newfstatat"),
