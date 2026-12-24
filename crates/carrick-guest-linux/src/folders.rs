@@ -150,10 +150,13 @@ impl<S: Sys> Copy<'_, S> {
     ) -> ControlFlow<End> {
         let len = EntryHead::whole(name.len());
         let room = self.to.len().saturating_sub(self.done);
-        if len > room && !wrong!(AListSplitsARecord) {
+        if len > room {
+            if wrong!(WhatHasNoRoomIsLost) {
+                self.behind = behind
+            }
             return Break(End::NoRoom);
         }
-        let Ok(place) = self.to.part(self.done, len.min(room)) else {
+        let Ok(place) = self.to.part(self.done, len) else {
             return Break(End::NoPlace(AccessError::Fault { done: 0 }));
         };
         let mut to = Transfer::new(self.space, place);
