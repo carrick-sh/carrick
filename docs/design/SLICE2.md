@@ -841,7 +841,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **11** | A child killed before its first instruction | It ends as any other, and gives everything back | Real: F3 |
 | **12** | Exit beside `wait4` | The status arrives once, whichever comes first | The gate's own models cover the wait. Real: F4 |
 | **13** | A child that ends before its parent's `fork` has returned | The parent can wait for it | Real: F4 |
-| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. In every order of the holds: `two_that_leave_at_once`. Real: `exitfork`, `subshell`, `inherits` |
+| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | Two exits, in every order of the holds: `two_that_leave_at_once`. **Missing:** an exit beside a fork or a wait of a relative meets only by chance. Fake: `a_crowd_that_forks_is_killed`. Real: `exitfork`, `subshell`, `inherits`. A model of three processes under `FamilyL` would have every order (below) |
 | **15** | A kill beside a wait that takes the child's number | The signal goes to the old process or to nobody, never to a new one with its number | Real: 2.7. `kill` turns the number into a `Ref` once, under `FamilyL` |
 | **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1. Real: F5 |
 | **17** | Exec beside a CPU that still has the old space | The old pages stay until that CPU has let go | Fake, Real: F5 |
@@ -875,7 +875,17 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
 | `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
 
-All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`.
+All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. If the container is ending, `CpuL` is the fourth, because the parent is killed right there (`Census::tell`).
+
+**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `SizeL` 12, `LayoutL` 20, `FrontL` 70, `TablesL` 80, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
+
+| Held | Taken under it | By whom | For what |
+|---|---|---|---|
+| `PositionL` | `SizeL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
+| `SizeL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
+| `LayoutL` | `FrontL`, `TablesL`, `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | the pages and their entries. A fork and an unmapping also take memory for their lists |
+| `FrontL` | `TablesL` | every change of a page | the page and its entry change in one hold. With #4710 (2.2) `FrontL` goes, and `LayoutL` alone guards the pages |
+| `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object. With the clock, only test kernels do that yet |
 
 **Five orders that would be wrong, and what is done instead:**
 
