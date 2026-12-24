@@ -296,9 +296,11 @@ fn work_and_its_clock() {
     let start = nanoseconds(MONOTONIC);
     work(OF_THE_PROCESS, 20 * MILLISECOND);
     let took = nanoseconds(MONOTONIC) - start;
+    // Whoever corrects the machine's clock may make the monotonic one a tenth slower: adjtimex(2). No manual page says whether CPU time is
+    // corrected with it. If it isn't, 20 ms of work take 18 ms there, or a little less.
     say(
-        b"  20 ms of work take at least 19 ms ",
-        (took >= 19 * MILLISECOND).into(),
+        b"  20 ms of work take at least 17 ms ",
+        (took >= 17 * MILLISECOND).into(),
     );
     let worked = nanoseconds(OF_THE_THREAD) - thread;
     say(
@@ -309,10 +311,11 @@ fn work_and_its_clock() {
     let before = nanoseconds(MONOTONIC);
     let child = fork();
     if child == 0 {
-        // Its own time begins with it, so it can't be more than what has gone by since then. Its parent's is 20 ms more.
+        // Its own time begins with it, so it can't be more than what has gone by since then. Its parent's is 20 ms more. The eighth is for
+        // a clock that is corrected, as above.
         let its = nanoseconds(OF_THE_PROCESS);
         let gone_by = nanoseconds(MONOTONIC) - before;
-        exit((its <= gone_by + MILLISECOND).into())
+        exit((its <= gone_by + gone_by / 8 + MILLISECOND).into())
     }
     say(
         b"  a child begins without its parent's ",

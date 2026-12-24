@@ -227,7 +227,30 @@ fn a_lost_call_is_seen() {
 }
 
 /// Once carrick knows every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
-/// that has waited for this slice, or only for its calls.
+/// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
+fn have_to_pass_now(
+    all: &[Early],
+    arch: TargetArch,
+    ours: &BTreeSet<u32>,
+    calls_of: impl Fn(&Case) -> Vec<u32>,
+) -> Vec<String> {
+    let all_are_here = |cases: &[&Case]| {
+        let mut calls = cases.iter().flat_map(|case| calls_of(case));
+        calls.all(|call| ours.contains(&call))
+    };
+    let mut now = Vec::new();
+    for early in all {
+        let cases = early.has_to_pass(all, arch);
+        if all_are_here(&cases) {
+            let names: Vec<_> = cases.iter().map(|case| case.name).collect();
+            now.push(format!("slice {}: {}", early.slice, names.join(" ")))
+        }
+        let waiting = early.waits_for_calls(arch);
+        let here = waiting.filter(|case| all_are_here(&[*case]));
+        now.extend(here.map(|case| case.name.to_owned()))
+    }
+    now
+}
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
     use carrick_linux_abi::{aarch64, x86_64};
@@ -238,59 +261,81 @@ fn a_slice_whose_calls_are_here_isnt_early() {
         };
         let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
         let now = Linux::taken(arch).expect("the runner's files are committed");
-        let any_is_missing = |cases: &[&Case]| {
-            cases.iter().any(|case| {
-                let record = early_record_of(case, arch, &now).expect("its record");
-                let refused = record.refused.expect("nobody has refused it anything");
-                let calls = [refused.noticed, refused.unnoticed].concat();
-                calls.iter().any(|call| !ours.contains(call))
-            })
-        };
-        for early in SLICES {
-            let slice = early.slice;
-            let cases = early.has_to_pass(SLICES, arch);
-            let names: Vec<_> = cases.iter().map(|case| case.name).collect();
-            assert!(
-                any_is_missing(&cases),
-                "carrick has every call of slice {slice}'s programs. They have to pass now: move them to `programs::SLICE_{slice}`: {names:?}"
-            );
-            for case in early.waits_for_calls(arch) {
-                let name = case.name;
-                assert!(
-                    any_is_missing(&[case]),
-                    "carrick has every call of {name}, and nothing keeps it from passing"
-                );
-            }
-        }
+        let have_to = have_to_pass_now(SLICES, arch, &ours, |case| {
+            let record = early_record_of(case, arch, &now).expect("its record");
+            let refused = record.refused.expect("nobody has refused it anything");
+            [refused.noticed, refused.unnoticed].concat()
+        });
+        assert!(
+            have_to.is_empty(),
+            "carrick has every call of these on {}. They have to pass now: move them to `programs::SLICE_N`: {have_to:#?}",
+            arch.name()
+        );
+    }
+}
+
+const NOTHING: Early = Early {
+    slice: 3,
+    programs: &[],
+    cases: &[],
+    not_ready: &[],
+    later: &[],
+};
+/// Two slices for the tests of the check above.
+const TWO: &[Early] = &[
+    Early {
+        cases: &[
+            Case::plain("accessx"),
+            Case::plain("openempty"),
+            Case::plain("mapfixed"),
+        ],
+        later: &[
+            Later {
+                case: "openempty",
+                until: Until::Slice(4),
+                why: "its second call is slice 4's",
+            },
+            Later {
+                case: "mapfixed",
+                until: Until::ItsCalls,
+                why: "no slice has its call",
+            },
+        ],
+        ..NOTHING
+    },
+    Early {
+        slice: 4,
+        cases: &[Case::plain("hugepage")],
+        ..NOTHING
+    },
+];
+#[test]
+fn whoever_has_all_its_calls_has_to_pass() {
+    let calls_of = |case: &Case| match case.name {
+        "openempty" => vec![1, 2],
+        "mapfixed" => vec![3],
+        _ => vec![1],
+    };
+    const THREE: &str = "slice 3: accessx";
+    const FOUR: &str = "slice 4: hugepage openempty";
+    const HAVE_TO: &[(&[u32], &[&str])] = &[
+        (&[], &[]),
+        (&[1], &[THREE]),
+        (&[2], &[]),
+        (&[3], &["mapfixed"]),
+        (&[1, 2], &[THREE, FOUR]),
+        (&[1, 2, 3], &[THREE, "mapfixed", FOUR]),
+    ];
+    for &(ours, want) in HAVE_TO {
+        let has: BTreeSet<u32> = ours.iter().copied().collect();
+        let now = have_to_pass_now(TWO, TargetArch::X86_64, &has, calls_of);
+        assert_eq!(now, want, "carrick has {ours:?}");
     }
 }
 
 /// The check above looks at the calls of a slice's own cases, and at those of a case that waits only in the slice that it waits for.
 #[test]
 fn a_case_for_later_keeps_no_slice_early() {
-    const SLICE: Early = Early {
-        slice: 3,
-        programs: &[],
-        cases: &[],
-        not_ready: &[],
-        later: &[],
-    };
-    const TWO: &[Early] = &[
-        Early {
-            cases: &[Case::plain("accessx"), Case::plain("openempty")],
-            later: &[Later {
-                case: "openempty",
-                until: Until::Slice(4),
-                why: "its second call is slice 4's",
-            }],
-            ..SLICE
-        },
-        Early {
-            slice: 4,
-            cases: &[Case::plain("hugepage")],
-            ..SLICE
-        },
-    ];
     let names = |early: &Early| -> Vec<_> {
         let cases = early.has_to_pass(TWO, TargetArch::X86_64);
         cases.iter().map(|case| case.name).collect()

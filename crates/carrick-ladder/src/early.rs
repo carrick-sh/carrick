@@ -2,7 +2,9 @@
 //! that we have is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
 //! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
-//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded.
+//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
+//! and moves to the entry of the next slice. A case that has waited for that one is then one of its own, and the others stay in
+//! its `later`. Their program is on both lists then, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
 //!
 //! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
