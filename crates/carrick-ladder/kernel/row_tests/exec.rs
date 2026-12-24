@@ -286,7 +286,7 @@ impl ExecThread {
                 .iter()
                 .zip(out(cx))
                 .for_each(|(at, n)| at.store(n, Relaxed))
-        } else if (n + 1) % 100 == 0 {
+        } else if (n + 1).is_multiple_of(100) {
             let earlier = [0, 1, 2].map(|n| EARLIER[n].load(Relaxed));
             assert_eq!(out(cx), earlier, "frames, pieces and stacks that are out")
         }

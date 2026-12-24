@@ -1,11 +1,12 @@
 //! How a program gets into its space.
 use crate::LinuxRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
-use carrick_wire::{Racy, StartError, check, must, stop, wrong};
-use core::iter::once;
+use carrick_wire::{Racy, StartError, must, stop, wrong};
+use core::{ffi::CStr, iter::once};
 
 /// Where a program begins. Its other registers are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,30 +26,86 @@ const WRITE: Rights = Rights {
     execute: false,
 };
 
-/// Maps the program's parts and its first stack. `space` is new, and this CPU's user addresses mean it.
-/// `random` is for this program alone, which can read it.
+/// Where a new program's strings come from: its arguments, and then its environment.
+pub trait Strings<S: Sys> {
+    /// Why no more of them come. What else can fail in [`place`] becomes one too.
+    type Error: From<StartError>;
+    /// The next bytes, one string behind the other, each with its zero. Says how many it has put there. 0 means that no
+    /// more will come.
+    ///
+    /// Bare: a piece of the strings, and a count of bytes.
+    fn next(
+        &mut self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        into: &mut [u8],
+    ) -> Result<usize, Self::Error>;
+}
+/// Those that came with a launch: what is left of them.
 ///
-/// If it fails, some of that may be mapped already. It goes with the space.
-///
-/// Bare: `random` means nothing to anybody.
-pub fn place<S: Sys>(
-    space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
-    what: &Payload<'_>,
-    random: [u8; 16],
-) -> Result<Start, StartError>
+/// Bare: strings, which mean something only to the program.
+pub struct Brought<'a>(pub &'a [u8]);
+impl<S: Sys> Strings<S> for Brought<'_> {
+    type Error = StartError;
+    fn next(
+        &mut self,
+        _: &mut At<'_, Top>,
+        _: &Current<'_, S>,
+        into: &mut [u8],
+    ) -> Result<usize, StartError> {
+        let n = into.len().min(self.0.len());
+        let (now, later) = self.0.split_at_checked(n).unwrap_or((self.0, &[]));
+        must(into.get_mut(..n), "at most all of it").copy_from_slice(now);
+        self.0 = later;
+        Ok(n)
+    }
+}
+
+/// What a program finds on its stack. The random bytes are made here, for it alone.
+pub(crate) fn first_stack<'a, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    told: Told,
+    path: &'a CStr,
+    program: &'a Program<'a>,
+) -> Result<FirstStack<'a>, StartError>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let program = Program::parse(what.program, <S::A as Arch>::Regs::MACHINE);
-    let program = program.map_err(refused)?;
+    let mut random = [0; 16];
+    cx.kernel().random(&mut cx.at, &mut random);
+    if wrong!(HalfOfThemAreZero) {
+        random.iter_mut().skip(8).for_each(|byte| *byte = 0)
+    }
+    let platform = <S::A as Arch>::Regs::PLATFORM;
+    let stack = FirstStack::new(told, path, program, platform, random);
+    stack.ok_or(StartError::NoMemory)
+}
+/// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet.
+///
+/// If it fails, some of that may be mapped already. It goes with the space.
+pub fn place<S: Sys, F: Strings<S>>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    stack: &FirstStack<'_>,
+    strings: &mut F,
+) -> Result<Start, F::Error> {
+    let program = stack.program();
     for part in program.parts() {
         put_part(space, at, me, &part)?;
     }
-    let sp = put_stack(space, at, me, &program, what, random)?;
+    let sp = put_stack(space, at, me, stack, strings)?;
     let pc = program.entry;
     Ok(Start { pc, sp })
+}
+/// The program that is in a file, if this CPU can run it.
+///
+/// Bare: a whole file, which nobody has looked at yet.
+pub fn parse<S: Sys>(file: &[u8]) -> Result<Program<'_>, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    Program::parse(file, <S::A as Arch>::Regs::MACHINE).map_err(refused)
 }
 fn refused(why: BadProgram) -> StartError {
     match why {
@@ -85,37 +142,28 @@ fn put_part<S: Sys>(
     (space.protect(at, me, part.pages, rights)).map_err(no_map)
 }
 /// Returns the program's `sp`.
-///
-/// Bare: `random` means nothing to anybody.
-fn put_stack<S: Sys>(
+fn put_stack<S: Sys, F: Strings<S>>(
     space: &Space<S>,
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
-    program: &Program<'_>,
-    what: &Payload<'_>,
-    random: [u8; 16],
-) -> Result<UserVa, StartError>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
-    let platform = <S::A as Arch>::Regs::PLATFORM;
-    let stack = FirstStack::new(what, program, platform, random).ok_or(StartError::NoMemory)?;
+    stack: &FirstStack<'_>,
+    strings: &mut F,
+) -> Result<UserVa, F::Error> {
+    let program = stack.program();
     let len = stack.len();
     let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
     let range = pages.and_then(|pages| hole(program, pages));
     let range = range.ok_or(StartError::NoMemory)?;
     map(space, at, me, range)?;
-    let sp = range.end().checked_sub(len as u64);
+    let sp = range.end().checked_sub(len as u64).and_then(UserVa::new);
     let sp = sp.ok_or(StartError::NoMemory)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "we have just chosen where the first stack is"
-    )]
-    let to = UserRange::new(sp, len).ok_or(StartError::NoMemory)?;
-    let sp = UserVa::new(sp).ok_or(StartError::NoMemory)?;
-    let mut to = Transfer::new(space, to);
-    stack.write(sp, |piece| put(&mut to, at, me, piece))?;
-    check(to.left() == 0, "a first stack is as long as it says");
+    let mut from_there_to_here = Moves {
+        space,
+        at,
+        me,
+        strings,
+    };
+    stack.write(sp, &mut from_there_to_here)?;
     let mut rights = program.stack();
     if wrong!(StackNeverRuns) {
         rights.execute = false;
@@ -125,6 +173,28 @@ where
     }
     (space.protect(at, me, range, Some(rights))).map_err(no_map)?;
     Ok(sp)
+}
+/// From wherever the strings are into the new space.
+struct Moves<'a, 'b, 'c, S: Sys, F> {
+    space: &'a Space<S>,
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'c, S>,
+    strings: &'a mut F,
+}
+impl<S: Sys, F: Strings<S>> Ends for Moves<'_, '_, '_, S, F> {
+    type Error = F::Error;
+    fn next(&mut self, into: &mut [u8]) -> Result<usize, F::Error> {
+        self.strings.next(self.at, self.me, into)
+    }
+    fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), F::Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "we have just chosen where the first stack is"
+        )]
+        let to = UserRange::new(to.get(), piece.len()).ok_or(StartError::NoMemory)?;
+        let done = Transfer::new(self.space, to).put(self.at, self.me, piece);
+        Ok(done.map_err(no_page)?)
+    }
 }
 /// New pages that can be written.
 fn map<S: Sys>(
@@ -141,7 +211,7 @@ fn map<S: Sys>(
     };
     space.map(at, me, new).map(drop).map_err(no_map)
 }
-/// Bare: a part of the file or of the stack, which means something only to the program.
+/// Bare: a part of the file, which means something only to the program.
 fn put<S: Sys>(
     to: &mut Transfer<'_, S>,
     at: &mut At<'_, Top>,
@@ -156,13 +226,17 @@ fn put<S: Sys>(
             "a piece is longer than it may be",
         );
         copy.copy_from(piece);
-        to.put(at, me, &copy).map_err(|e| match e {
-            AccessError::Killed(_) => StartError::Killed,
-            AccessError::NoMemory => StartError::NoMemory,
-            AccessError::Fault { .. } => stop("a new program's own pages are there"),
-        })?;
+        to.put(at, me, &copy).map_err(no_page)?;
     }
     Ok(())
+}
+/// For the new space alone. That it has no memory is the new program's trouble, and never the old one's.
+fn no_page(e: AccessError) -> StartError {
+    match e {
+        AccessError::Killed(_) => StartError::Killed,
+        AccessError::NoMemory => StartError::NoMemory,
+        AccessError::Fault { .. } => stop("a new program's own pages are there"),
+    }
 }
 fn no_map(e: MapError) -> StartError {
     match e {

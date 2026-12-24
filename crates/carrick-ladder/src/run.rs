@@ -1,13 +1,13 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
 use crate::{
     native::{NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, ProgramKind, Spec, TargetArch, committed_bytes},
+    programs::{Case, ProgramKind, Spec, TargetArch, committed_bytes, named},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Stdio};
-use carrick_linux::{Features, Program};
+use carrick_linux::{Features, File, Program};
 use carrick_linux_abi::Status;
-use std::ffi::CString;
+use std::{ffi::CString, iter};
 
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -29,6 +29,26 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
     }
 }
+/// A case as [`native`](crate::native) runs it on real Linux: each program is at `/` and its name.
+pub fn launch_case(case: &Case) -> LaunchSpec {
+    let text = |text: String| CString::new(text).expect("no zeros");
+    let path = |name: &str| text(format!("/{name}"));
+    let more = case.args.iter().map(|arg| text(arg.to_string()));
+    let env = case.env.iter().map(|one| text(one.to_string()));
+    let brings = case.brings.iter().map(|name| File {
+        path: path(name),
+        runs: true,
+        bytes: file(named(name)),
+    });
+    with_output(LaunchSpec::from(Program {
+        path: path(case.program),
+        file: file(case.spec()),
+        args: iter::once(path(case.program)).chain(more).collect(),
+        env: env.collect(),
+        features: Features::default(),
+        brings: brings.collect(),
+    }))
+}
 /// The same for a Linux program that isn't on any list.
 pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
     linux(Features::default(), file, name, args)
@@ -39,8 +59,8 @@ fn linux(features: Features, file: Vec<u8>, name: &str, args: &[&str]) -> Launch
     with_output(LaunchSpec::from(Program {
         file,
         args: args.collect(),
-        env: Vec::new(),
         features,
+        ..Program::default()
     }))
 }
 fn with_output(launch: LaunchSpec) -> LaunchSpec {

@@ -102,7 +102,8 @@ impl Row<'_, '_, '_> {
         let got = || total(Count::PieceOut) + total(Count::FrameOut);
         let before = got();
         let does = Does::End(StartError::BadProgram).words();
-        let Ok(payload) = Bytes::new(self.at, bytes_of(&does)) else {
+        let payload = Bytes::new(self.at, bytes_of(&does));
+        let Ok(payload) = payload.and_then(|payload| payload.share(self.at)) else {
             return Some(0);
         };
         let what = Launch {

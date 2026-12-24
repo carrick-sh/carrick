@@ -1,5 +1,8 @@
 //! What can go wrong in `load.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// Half of a program's 16 random bytes are always zero.
+    HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
+        says "in every program"];
     /// A program can run its own data, although its file doesn't say so.
     EveryPartRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A part without any rights stays as it was while it was filled, so the program can read and write it.

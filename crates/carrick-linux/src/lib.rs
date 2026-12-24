@@ -9,10 +9,12 @@
 //! let system = System::from_kernel_file(std::fs::read("carrick-kernel-linux")?);
 //! let machine = Machine::new(system, Duration::from_secs(10))?;
 //! let hello = Program {
+//!     path: c"/bin/hello".into(),
 //!     file: std::fs::read("hello")?,
 //!     args: vec![c"hello".into()],
 //!     env: vec![c"HOME=/".into()],
 //!     features: carrick_linux::without(["internet", "ptrace"])?,
+//!     brings: Vec::new(),
 //! };
 //! let running = machine.run(LaunchSpec {
 //!     stdout: Stdio::Captured { most: 1 << 20 },
@@ -25,17 +27,20 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
 use carrick::LaunchSpec;
+use carrick_linux_abi::{self as abi, LINUX, Payload};
 pub use carrick_linux_abi::{Feature, Features, MissingNeed};
-use carrick_linux_abi::{LINUX, Payload};
 use std::{
     error::Error,
     ffi::{CStr, CString},
-    fmt,
+    fmt, iter,
 };
 
 /// A Linux program, and what it finds when it starts.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
+    /// Where the program and its children find it again, such as `/bin/hello`. It also hears this itself (`AT_EXECFN`).
+    /// If it's empty, nobody can run it a second time.
+    pub path: CString,
     /// A static ELF file for this CPU, at fixed addresses. Nothing else runs yet.
     pub file: Vec<u8>,
     /// The first is the program's own name.
@@ -45,6 +50,20 @@ pub struct Program {
     /// What it and all its children have of Linux. The default is everything. If one is off, they see a Linux that was built
     /// without it, and none of them can switch it on again.
     pub features: Features,
+    /// What else it and its children can run. There are no images yet, so these files and the program's own are all that
+    /// `execve` finds, and only by exactly their path.
+    ///
+    /// The kernel keeps the files of a launch in the machine's memory, each byte once, until the last process that comes from
+    /// it has ended. It doesn't if no file has a path.
+    pub brings: Vec<File>,
+}
+/// A file that a program can run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct File {
+    pub path: CString,
+    /// May it be run? If not, `execve` says EACCES.
+    pub runs: bool,
+    pub bytes: Vec<u8>,
 }
 
 /// Everything but these features, by their names, as a command line or a file has them. [`Feature`] has the list. In code,
@@ -93,9 +112,18 @@ impl From<Program> for LaunchSpec {
 fn payload(program: &Program) -> Option<Vec<u8>> {
     let args: Vec<&CStr> = program.args.iter().map(CString::as_c_str).collect();
     let env: Vec<&CStr> = program.env.iter().map(CString::as_c_str).collect();
-    let mut payload = vec![0; Payload::len(&args, &env, &program.file)?];
-    let features = program.features;
-    Payload::write(features, &args, &env, &program.file, &mut payload)?;
+    let own = abi::File {
+        path: &program.path,
+        ..abi::File::unnamed(&program.file)
+    };
+    let others = program.brings.iter().map(|file| abi::File {
+        path: &file.path,
+        runs: file.runs,
+        bytes: &file.bytes,
+    });
+    let files: Vec<_> = iter::once(own).chain(others).collect();
+    let mut payload = vec![0; Payload::len(&args, &env, &files)?];
+    Payload::write(program.features, &args, &env, &files, &mut payload)?;
     Some(payload)
 }
 
@@ -132,5 +160,28 @@ mod tests {
             let payload = Payload::read(&launch.payload).expect("a payload");
             assert_eq!(payload.features, program.features, "without {off:?}");
         }
+    }
+    #[test]
+    fn a_launch_takes_every_file_along() {
+        let file = |path: &CStr, runs, bytes: &[u8]| File {
+            path: path.into(),
+            runs,
+            bytes: bytes.into(),
+        };
+        let brings = vec![file(c"/b", true, b"two"), file(c"/c", false, b"")];
+        let program = Program {
+            path: c"/a".into(),
+            file: b"one".into(),
+            brings: brings.clone(),
+            ..Program::default()
+        };
+        let launch = LaunchSpec::from(program);
+        let payload = Payload::read(&launch.payload).expect("a payload");
+        assert_eq!(payload.program.bytes, b"one");
+        let there = payload
+            .files()
+            .map(|one| file(one.path, one.runs, one.bytes));
+        let all = iter::once(file(c"/a", true, b"one")).chain(brings);
+        assert!(there.eq(all));
     }
 }

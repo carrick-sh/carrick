@@ -404,7 +404,7 @@ impl<S: Sys> ToyThread<S> {
         let code = code.get_mut(..from.left()).ok_or(Refusal::NoStart)?;
         from.get(&mut cx.at, &cx.me, &Racy::of(code))
             .map_err(StreamEnd::from)?;
-        let payload = Bytes::new(&mut cx.at, code)?;
+        let payload = Bytes::new(&mut cx.at, code)?.share(&mut cx.at)?;
         let stdio = self.process.stdio.clone();
         let child = cx
             .kernel()

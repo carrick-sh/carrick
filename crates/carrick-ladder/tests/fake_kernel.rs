@@ -66,7 +66,9 @@ impl Row<'_, '_, '_> {
     fn launch(&mut self, number: u8) -> Ref<Process<Machine>> {
         let what = Launch {
             personality: NAME,
-            payload: Bytes::new(self.at, &[number]).expect("room"),
+            payload: Bytes::new(self.at, &[number])
+                .and_then(|payload| payload.share(self.at))
+                .expect("room"),
             stdio: [None, None, None],
         };
         self.kernel.launch(self.at, what).expect("a program")

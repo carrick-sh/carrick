@@ -1,8 +1,12 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
-use crate::{LinuxRegs, door, family, files, memory, pipe, place, signal, start};
+use crate::{
+    Brought, LinuxRegs, door, exec, family, files,
+    load::{first_stack, parse, place},
+    memory, pipe, signal, start,
+};
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
@@ -43,6 +47,7 @@ where
         let process = LinuxProcess {
             features,
             out: [out, err],
+            exec: exec::OfProcess::new(&payload, &what.payload),
             family: Default::default(),
             files: Default::default(),
             pipe: Default::default(),
@@ -68,12 +73,11 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let mut random = [0; 16];
-        cx.kernel().random(&mut cx.at, &mut random);
-        if wrong!(HalfOfThemAreZero) {
-            random.iter_mut().skip(8).for_each(|byte| *byte = 0)
-        }
-        let start = place(&cx.space, &mut cx.at, &cx.me, &payload, random)?;
+        let File { path, bytes, .. } = payload.program;
+        let program = parse::<S>(bytes)?;
+        let stack = first_stack(cx, payload.told(), path, &program)?;
+        let mut strings = Brought(payload.strings());
+        let start = place(&cx.space, &mut cx.at, &cx.me, &stack, &mut strings)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
@@ -151,6 +155,7 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) features: Features,
     /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
     pub(crate) out: [Option<Ref<Stream<S>>>; 2],
+    pub(crate) exec: exec::OfProcess<S>,
     pub(crate) family: family::OfProcess,
     pub(crate) files: files::OfProcess,
     pub(crate) pipe: pipe::OfProcess,

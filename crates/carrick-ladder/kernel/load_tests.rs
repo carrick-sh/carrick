@@ -7,9 +7,9 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
-use carrick_guest_linux::{LinuxRegs, Start, place};
-use carrick_ladder::one_each::Cpu;
-use carrick_linux_abi::{ByteCount, Call, Fd, Features, FirstStack, Payload, Program};
+use carrick_guest_linux::{Brought, LinuxRegs, Start, parse, place};
+use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_linux_abi::{ByteCount, Call, Ends, Fd, Features, File, FirstStack, Payload, Program};
 use carrick_mem::Transfer;
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
@@ -55,6 +55,7 @@ const LONG: &CStr = {
     }
 };
 const RANDOM: [u8; 16] = *b"sixteen of these";
+const PATH: &CStr = c"/bin/it";
 /// Room for a payload with one of the programs here. It lies on the kernel's stack.
 const SMALL: usize = 4096;
 
@@ -67,14 +68,20 @@ fn start(
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
     let mut buffer = [0; SMALL];
-    let len = Payload::write(Features::default(), args, env, file, &mut buffer).expect("room");
+    let files = [File::unnamed(file)];
+    let len = Payload::write(Features::default(), args, env, &files, &mut buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
-    let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
+    let program = match parse::<OneEach>(file) {
+        Ok(program) => program,
+        Err(why) => return (space, Err(why)),
+    };
+    let stack = FirstStack::new(payload.told(), PATH, &program, Regs::PLATFORM, RANDOM);
+    let stack = stack.expect("short");
+    let mut strings = Brought(payload.strings());
+    let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
     if let Ok(start) = &start {
-        let program = Program::parse(file, Regs::MACHINE).expect("it runs");
         check_parts(cx, &space, &program);
-        let stack = FirstStack::new(&payload, &program, Regs::PLATFORM, RANDOM).expect("short");
-        check_stack(cx, &space, &stack, start.sp, program.stack());
+        check_stack(cx, &space, &stack, payload.strings(), start.sp);
     }
     (space, start)
 }
@@ -132,26 +139,49 @@ fn runs(at: u64) -> bool {
     assert!(runs || trap == refused, "{trap:?} at {at:?}");
     runs
 }
+/// Looks whether everything that goes on a first stack is there.
+struct Looks<'a> {
+    cx: &'a mut Cx,
+    space: &'a Space,
+    strings: &'a [u8],
+    /// So many bytes were as they should be.
+    good: usize,
+}
+impl Ends for Looks<'_> {
+    type Error = usize;
+    fn next(&mut self, into: &mut [u8]) -> Result<usize, usize> {
+        // Other pieces than the loader has.
+        let n = self.strings.len().min(into.len()).min(100);
+        let (now, later) = self.strings.split_at(n);
+        into[..n].copy_from_slice(now);
+        self.strings = later;
+        Ok(n)
+    }
+    fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), usize> {
+        let (mut there, mut wanted) = ([0; 512], [0; 512]);
+        let there = &mut there[..piece.len()];
+        get(self.cx, self.space, to.get(), there)?;
+        let wanted = &mut wanted[..piece.len()];
+        piece.copy_to(wanted);
+        assert_eq!(there, wanted, "at {to:?}");
+        self.good += piece.len();
+        Ok(())
+    }
+}
 /// `sp` is where the stack begins, and below there is more room, and then a hole.
-fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, rights: Rights) {
+fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, strings: &[u8], sp: UserVa) {
+    let rights = stack.program().stack();
     assert_eq!(sp.get() % 16, 0);
-    let mut at = sp.get();
-    let same = stack.write(sp, |mut piece| {
-        while let Some((now, later)) = piece.split_at_checked(piece.len().min(64)) {
-            if now.is_empty() {
-                break;
-            }
-            let mut there = [0; 64];
-            let there = &mut there[..now.len()];
-            get(cx, space, at, there)?;
-            assert_eq!(there, now, "at {at:#x}");
-            at += now.len() as u64;
-            piece = later;
-        }
-        Ok::<_, usize>(())
-    });
-    assert_eq!(same, Ok(()));
-    assert_eq!(at % PAGE as u64, 0, "something is above it");
+    let mut looks = Looks {
+        cx: &mut *cx,
+        space,
+        strings,
+        good: 0,
+    };
+    assert_eq!(stack.write(sp, &mut looks), Ok(()));
+    assert_eq!(looks.good, stack.len(), "it isn't all there");
+    let end = sp.get() + stack.len() as u64;
+    assert_eq!(end % PAGE as u64, 0, "something is above it");
     let lowest = lowest(stack.len(), sp);
     let whole = sp.get() - sp.get() % PAGE as u64;
     for page in (lowest..whole).step_by(PAGE) {

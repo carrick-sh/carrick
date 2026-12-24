@@ -228,7 +228,7 @@ impl Row<'_, '_, '_> {
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
             personality,
-            payload: Bytes::new(self.at, payload)?,
+            payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
         };
         self.kernel.launch(self.at, what)

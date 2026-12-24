@@ -269,6 +269,7 @@ mod carrick {
                 args: text(&case.args),
                 env: text(&case.env),
                 features,
+                ..Program::default()
             }
             .into()
         }

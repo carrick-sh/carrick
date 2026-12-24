@@ -8,7 +8,7 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step},
     hosted::{CODE, EXITED, PAGE, Slow, boot_with, code, launch_as, stop},
 };
-use carrick_linux_abi::{Answer, Errno, Feature, Features, LINUX, Payload, x86_64};
+use carrick_linux_abi::{Answer, Errno, Feature, Features, File, LINUX, Payload, x86_64};
 use carrick_wire::{Count, News, StartError, Writer};
 
 /// A program of these steps, as Linux wants it.
@@ -50,8 +50,9 @@ fn file(steps: &[Step]) -> Vec<u8> {
 }
 fn payload(features: Features, steps: &[Step]) -> Vec<u8> {
     let file = file(steps);
-    let mut payload = vec![0; Payload::len(&[c"it"], &[], &file).expect("it's short")];
-    Payload::write(features, &[c"it"], &[], &file, &mut payload).expect("room");
+    let files = [File::unnamed(&file)];
+    let mut payload = vec![0; Payload::len(&[c"it"], &[], &files).expect("it's short")];
+    Payload::write(features, &[c"it"], &[], &files, &mut payload).expect("room");
     payload
 }
 /// Makes each of these calls, and goes on once it has heard ENOSYS. Then it ends well.

@@ -175,6 +175,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_child"),
     linux("first_program"),
     linux("second_program"),
+    linux("becomes"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -309,6 +310,10 @@ const SLICE_2: &[Case] = &[
     Case {
         brings: Some("second_program"),
         ..Case::plain("first_program")
+    },
+    Case {
+        brings: Some("second_program"),
+        ..Case::plain("becomes")
     },
     Case::plain("kills"),
     Case {

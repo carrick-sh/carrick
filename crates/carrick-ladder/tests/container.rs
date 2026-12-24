@@ -95,7 +95,7 @@ impl<S: Sys> Crowded<S> {
         for n in 0..ENDERS.len() {
             let ender = Launch {
                 personality: CROWDED,
-                payload: Bytes::new(&mut cx.at, &[n as u8])?,
+                payload: Bytes::new(&mut cx.at, &[n as u8])?.share(&mut cx.at)?,
                 stdio: [None, None, None],
             };
             drop(cx.kernel().launch(&mut cx.at, ender)?)

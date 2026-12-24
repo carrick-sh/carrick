@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    family, files,
+    exec, family, files,
     linux::{Early, LinuxThread},
     memory, pipe, signal, start, write,
 };
@@ -32,6 +32,7 @@ where
     let answer = match call {
         Call::Clone => passed.to(|args| family::clone(cx, me, args)),
         Call::Fork => answer(family::fork(cx, me)),
+        Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
         Call::Wait4 => passed.to(|args| family::wait4(cx, me, args)),
         Call::Waitid => passed.to(|args| family::waitid(cx, me, args)),
         Call::Exit => passed.to(|args| family::exit(cx, me, args)),
