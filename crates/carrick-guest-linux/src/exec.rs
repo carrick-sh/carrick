@@ -99,7 +99,13 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let (space, start) = all_that_can_fail(cx, me, args)?;
-    let sole = cx.narrow().or(Err(Early::Dying))?;
+    let sole = cx.narrow().map_err(|_| {
+        if wrong!(AKilledExecKeepsItsNewSpace) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            core::mem::forget(space.clone());
+        }
+        Early::Dying
+    })?;
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
     me.begin_again(&mut cx.at);
