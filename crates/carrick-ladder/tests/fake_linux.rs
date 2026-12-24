@@ -1353,7 +1353,7 @@ fn a_kill_beside_a_fork() {
 /// time. So many leave at once, with children that have ended and with orphans that are on their way. Whatever of them stays
 /// behind stops the kernel.
 ///
-/// `two_that_leave_at_once` in `family.rs` has every order of two of them. Here it is chance who meets whom.
+/// The model in `carrick-kernel/src/model/exits.rs` tries the orders in which two of them can leave. Here it is chance who meets whom.
 #[test]
 fn a_crowd_that_forks_is_killed() {
     const CONTAINERS: u32 = if cfg!(miri) { 3 } else { 300 };

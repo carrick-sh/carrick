@@ -3,7 +3,8 @@
 //! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
-    family::{Family, Its, add, launch, leaves},
+    family::{Its, add, end_all, launch, leaves, runs_where},
+    linux_family::Member,
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
         start, wait_for,
@@ -55,7 +56,7 @@ type Parent<const ONE: bool> = Ref<Process<Loom<ONE>>>;
 /// What others can reach of a parent that forks.
 struct Forks<const ONE: bool> {
     parent: Parent<ONE>,
-    family: &'static Family<Loom<ONE>>,
+    member: Ref<Member<Loom<ONE>>>,
     /// Somebody has ended the parent. Whoever finds this set knows all that was done before it.
     ended: Arc<AtomicBool>,
 }
@@ -64,7 +65,7 @@ impl<const ONE: bool> Forks<ONE> {
     fn ends(&self, how: impl FnOnce(&Self, &mut At<'_, Top>) + 'static) {
         let this = Forks {
             parent: self.parent.clone(),
-            family: self.family,
+            member: self.member.clone(),
             ended: self.ended.clone(),
         };
         beside::<ONE>(move || {
@@ -92,7 +93,7 @@ struct KillsEverybody;
 impl Meets for KillsEverybody {
     const ENDS_ALL: bool = true;
     fn begin<const ONE: bool>(forks: &Forks<ONE>) {
-        forks.ends(|it, at| it.family.end_all(at))
+        forks.ends(|it, at| end_all(&it.member, at))
     }
 }
 /// The embedder, or the machine's stop.
@@ -124,12 +125,12 @@ fn a_fork_beside<W: Meets, const GOES_FIRST: bool, const ONE: bool>() {
         let child = its.fork(cx, makes_a_step::<ONE>);
         let forks = Forks {
             parent: cx.process().clone(),
-            family: its.family,
+            member: its.member().clone(),
             ended: Arc::new(AtomicBool::new(false)),
         };
         W::begin(&forks);
         let ended = forks.ended.load(Acquire);
-        if its.family.commit(&mut cx.at, child).is_ok() {
+        if its.commit(&mut cx.at, child).is_ok() {
             assert!(!ended, "a process forks after its end");
             CHILDREN.set([1, 0]);
             join_all::<ONE>();
@@ -160,14 +161,14 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
     let first = launch(kernel::<ONE>(), |cx, its| {
         let mut forks = |program| {
             let child = its.fork(cx, program);
-            let child = its.family.commit(&mut cx.at, child);
+            let child = its.commit(&mut cx.at, child);
             child.expect("nobody has ended anybody yet")
         };
-        (0..OTHERS).for_each(|_| drop(forks(makes_a_step::<ONE>)));
+        (0..OTHERS).for_each(|_| _ = forks(makes_a_step::<ONE>));
         let second = forks(|cx, its| {
             let child = its.fork(cx, makes_a_step::<ONE>);
             reach::<ONE>(1);
-            if its.family.commit(&mut cx.at, child).is_ok() {
+            if its.commit(&mut cx.at, child).is_ok() {
                 CHILDREN.set([1, 0])
             } else {
                 knows_of_its_end(cx)
@@ -179,7 +180,8 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
         beside::<ONE>(run_the_last::<ONE>);
         wait_for::<ONE>(1);
         if KILL {
-            beside::<ONE>(move || second.process.end(&mut top(), Kill::Asked))
+            let second = runs_where(its.member(), second).process;
+            beside::<ONE>(move || second.end(&mut top(), Kill::Asked))
         }
         leaves(cx, its)
     });

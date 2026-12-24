@@ -1,7 +1,9 @@
 //! One PID namespace: who is in it, who is whose parent, and how a parent hears of its child's end. pid_namespaces(7).
 //!
-//! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the model `families`
-//! in `carrick-kernel` can run this very file.
+//! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the loom model `families`
+//! in `carrick-kernel` can run this very file, by its path. Whatever this takes from its own crate comes through the first `use`,
+//! and the model has something there that goes by the same name.
+use super::{fewer_in_the_model, tests_beside, wrong};
 use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{
     Group, Pid, Sees, Session, Signal, Status, Tid, ToGroup, WaitOptions, Whom,
@@ -11,7 +13,7 @@ use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
     Until,
 };
-use carrick_wire::{check, must, stop, wrong};
+use carrick_wire::{check, must, stop};
 use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
@@ -211,14 +213,14 @@ pub(crate) enum Found<'a, S: Sys> {
         #[cfg_attr(not(test), expect(dead_code, reason = "2.7: its signals"))]
         member: &'a Ref<Member<S>>,
         /// To end it, or to tell its thread something. See [`Person::Lives`].
-        #[expect(dead_code, reason = "2.7: `kill`")]
+        #[cfg_attr(not(test), expect(dead_code, reason = "2.7: `kill`"))]
         runs: Option<&'a Forked<S>>,
     },
     /// It has ended, and nobody has waited for it. `kill` finds it all the same, and a signal does nothing to it: kill(2).
     Over,
 }
 /// So many children change their parent in one hold, because every other CPU may be waiting for the lock.
-const AT_ONCE: usize = 16;
+const AT_ONCE: usize = fewer_in_the_model!(16);
 /// The highest number: proc_sys_kernel(5), `pid_max`.
 const HIGHEST: u32 = 4_194_303;
 /// The one that comes after it, as on real Linux (#4694). So the numbers below are given out only once.
@@ -532,7 +534,7 @@ impl<S: Sys> Leaving<S> {
             self.leaves_some(known, at, first.as_deref())
         };
         let nobody = self.who.children.with(at, |all, _| all.is_empty());
-        self.is_over = self.has_left && nobody;
+        self.is_over = self.has_left && (nobody || wrong!(TheDeadStayBehind));
         gone
     }
     /// So many that the first process gets, or that nobody gets. If there is no more such child, their parent leaves too.
@@ -835,6 +837,16 @@ impl<S: Sys> Member<S> {
             at_its_end,
         } = child;
         let pid = member.pid;
+        #[cfg(carrick_planted)]
+        if wrong!(FamilyHearsLater) {
+            let known = &self.family.known;
+            let forked = known.with(at, |_, at| ready.commit(at, |_| Ok::<_, Killed>(())))?;
+            known.with(at, |known, at| {
+                let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked));
+                (self.children).with(at, |all, _| all.gets(place, pid, at_its_end, group))
+            });
+            return Ok(pid);
+        }
         let done = self.family.known.with(at, |known, at| {
             // 2.7: has a signal been sent to the whole group?
             let forked = ready.commit(at, |_| Ok::<_, Killed>(()))?;
@@ -889,7 +901,12 @@ impl<S: Sys> Member<S> {
             }
             let answer = |all: &mut Children<S>, _: &mut At<'_, _>| all.answers(&wants);
             let known = &self.family.known;
-            if let Some(got) = known.with(at, |_, at| self.children.with(at, answer)) {
+            let got = if wrong!(AnswersBesideTheFamily) {
+                self.children.with(at, answer)
+            } else {
+                known.with(at, |_, at| self.children.with(at, answer))
+            };
+            if let Some(got) = got {
                 break got;
             }
             // There is somebody by now.
@@ -1053,6 +1070,7 @@ pub(crate) struct Wants<W = Whom> {
     pub(crate) whom: W,
     pub(crate) how: WaitOptions,
 }
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Got {
     Child(Pid, Status),
     /// There are some, and none has ended. Only whoever doesn't want to wait hears that.
@@ -1369,5 +1387,4 @@ impl<S: Sys> Children<S> {
     }
 }
 
-#[cfg(test)]
-mod tests;
+tests_beside!();

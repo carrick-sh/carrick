@@ -1,9 +1,9 @@
-//! The model `families` of `SLICE2.md` section 5: processes that fork, end and are ended. Each scenario in `forks.rs`
-//! takes all orders of what it lets meet, or those with a few forced switches: its line there says which.
+//! The model `families` of `SLICE2.md` section 5: processes that fork, end and are ended. Each scenario takes
+//! all orders of what it lets meet, or those with a few forced switches: its line says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
-//! `carrick-mem`'s own memory. Only the CPU, the scheduler and the personality are the model's: `machine.rs` and
-//! `family.rs`. Each loom thread is a CPU.
+//! `carrick-mem`'s own memory and Linux's own `family.rs`, compiled in here by its path. Only the CPU, the scheduler and what
+//! is around the family are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
 //!
 //! **What it can't see:** memory's atomics, which aren't loom's, and an alert that is posted or read with a too weak order.
 //! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
@@ -13,7 +13,7 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
-//! | 14, an exit beside a fork, an exit or a wait of a relative | comes with F4, and so does Linux's own family |
+//! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | comes with F5 |
 //! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
 //!
@@ -28,8 +28,34 @@ macro_rules! note {
     };
 }
 
+/// What `linux_family` takes from its own crate.
+mod instead {
+    /// As in `carrick_wire`, but its mistakes are in the list of `carrick-guest-linux`.
+    macro_rules! wrong {
+        ($name:ident) => {
+            carrick_wire::planted()
+                == carrick_wire::mistake_number(concat!("carrick_guest_linux::", stringify!($name)))
+        };
+    }
+    /// They need a fake CPU.
+    macro_rules! tests_beside {
+        () => {};
+    }
+    /// One at a time, so that others come in between.
+    macro_rules! fewer_in_the_model {
+        ($how_many:expr) => {
+            if $how_many > 1 { 1 } else { $how_many }
+        };
+    }
+    pub(super) use {fewer_in_the_model, tests_beside, wrong};
+}
+use instead::{fewer_in_the_model, tests_beside, wrong};
+
+mod exits;
 mod family;
 mod forks;
+#[path = "../../../carrick-guest-linux/src/family.rs"]
+mod linux_family;
 mod machine;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(
