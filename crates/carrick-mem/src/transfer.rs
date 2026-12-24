@@ -3,6 +3,7 @@ use crate::{AccessError, Space, Sys};
 use carrick_arch::{Access, Arch, PAGE, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
 use carrick_wire::{Count, Racy, check, index, must, wrong};
+use core::iter::{Empty, empty};
 
 /// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,9 +45,17 @@ impl UserRange {
 /// One copy in progress, and the only way kernel code touches user memory. It remembers how far it
 /// got, so a copy can carry on after a wait. The space may be another program's: only the active one
 /// gets the CPU's own copy.
-pub struct Transfer<'s, S: Sys> {
+///
+/// The program's side may be in several pieces, as writev(2) has them. `Later` has those behind the first.
+pub struct Transfer<'s, S: Sys, Later = Empty<UserRange>> {
     space: &'s Space<S>,
-    left: UserRange,
+    /// What is left of the piece at hand.
+    piece: UserRange,
+    later: Later,
+    /// In all pieces together.
+    ///
+    /// Bare: a count of bytes.
+    left: usize,
     /// Bare: a count of bytes.
     done: usize,
 }
@@ -54,13 +63,29 @@ impl<'s, S: Sys> Transfer<'s, S> {
     pub fn new(space: &'s Space<S>, range: UserRange) -> Transfer<'s, S> {
         Transfer {
             space,
-            left: range,
+            piece: range,
+            later: empty(),
+            left: range.len,
+            done: 0,
+        }
+    }
+}
+impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
+    /// One piece behind the other, and `len` bytes of them. There must be as many.
+    ///
+    /// Bare: a count of bytes.
+    pub fn of_pieces(space: &'s Space<S>, pieces: Later, len: usize) -> Self {
+        Transfer {
+            space,
+            piece: UserRange { start: 0, len: 0 },
+            later: pieces,
+            left: len,
             done: 0,
         }
     }
     /// Bare: a count of bytes.
     pub fn left(&self) -> usize {
-        self.left.len
+        self.left
     }
     /// Writes all of `from` to the program.
     pub fn put<H: MayWaitForever>(
@@ -86,14 +111,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
             unsafe { S::A::read_user(ours, program, len) }
         })
     }
-    /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied.
-    ///
-    /// It refuses where a page isn't there, or is still shared, or somebody is changing the mappings at that moment.
-    /// So that page is repaired, and the CPU copies up to its end while nobody can change it again. What can't be
-    /// repaired is the program's mistake.
-    ///
-    /// The program's address is in the active space, and all of the range is in the user half. Ours is
-    /// valid for the length, and nobody has a reference to it.
+    /// Piece by piece.
     ///
     /// Bare: counts of bytes, as the CPU's own copy has them.
     fn copy<H: MayWaitForever>(
@@ -105,7 +123,39 @@ impl<'s, S: Sys> Transfer<'s, S> {
         cpu: impl Fn(UserVa, *mut u8, usize) -> usize,
     ) -> Result<(), AccessError> {
         let len = ours.len();
-        check(len <= self.left.len, "a copy longer than what is left");
+        check(len <= self.left, "a copy longer than what is left");
+        let mut copied = 0;
+        while copied < len {
+            if self.piece.is_empty() {
+                self.piece = must(self.later.next(), "the pieces are shorter than they say");
+                continue;
+            }
+            let some = self.piece.len.min(len - copied);
+            let part = must(ours.part(copied, some), "a part of what is left");
+            self.copy_in_one(at, me, access, &part, &cpu)?;
+            copied += some
+        }
+        Ok(())
+    }
+    /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied.
+    ///
+    /// It refuses where a page isn't there, or is still shared, or somebody is changing the mappings at that moment.
+    /// So that page is repaired, and the CPU copies up to its end while nobody can change it again. What can't be
+    /// repaired is the program's mistake.
+    ///
+    /// The program's address is in the active space, and all of the range is in the user half. Ours is
+    /// valid for the length, and nobody has a reference to it.
+    ///
+    /// Bare: counts of bytes, as the CPU's own copy has them.
+    fn copy_in_one<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        access: Access,
+        ours: &Racy<'_>,
+        cpu: impl Fn(UserVa, *mut u8, usize) -> usize,
+    ) -> Result<(), AccessError> {
+        let len = ours.len();
         #[expect(clippy::todo, reason = "slice 2: another program's memory")]
         if !self.space.is_active() && !wrong!(CopiesIntoAnySpace) {
             todo!("slice 2: another program's memory")
@@ -116,7 +166,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
         let ours = ours.as_ptr().as_ptr();
         // Only for a byte that it still has to copy. An empty range may end where the user half does.
         let place = |done: usize| {
-            let at = UserVa::new(self.left.start + done as u64);
+            let at = UserVa::new(self.piece.start + done as u64);
             must(at, "all of the range is in the user half")
         };
         let copy = |done: usize, len: usize| len - cpu(place(done), ours.wrapping_add(done), len);
@@ -151,9 +201,10 @@ impl<'s, S: Sys> Transfer<'s, S> {
             }
         };
         if copied == len || !wrong!(CopyStartsAgain) {
-            self.left.start += copied as u64;
+            self.piece.start += copied as u64;
         }
-        self.left.len -= copied;
+        self.piece.len -= copied;
+        self.left -= copied;
         self.done += copied;
         end.map_err(|why| match why {
             AccessError::Fault { .. } => AccessError::Fault { done: self.done },

@@ -43,6 +43,11 @@ pub mod block_cache;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod budget;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod code;
 #[cfg(all(
     target_os = "linux",

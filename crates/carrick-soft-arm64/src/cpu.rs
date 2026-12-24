@@ -1,10 +1,12 @@
 //! One CPU of a machine. Each runs on a thread of the host, and all of them at the same moment.
-use crate::dispatch::{AARCH64_RESIDENCY, DispatchCache, RunControl, RunWork, Stop, run};
+use crate::dispatch::{DispatchCache, ExecuteBlock, RunControl, RunWork, Stop, run};
 use crate::handler::{Event, ExclusiveMonitor};
 use crate::host::{HostBlockRunner, HostCode, HostError};
 use crate::memory::{Memory, Shared};
 use crate::state::CpuState;
 use crate::translate::BlockLimits;
+use carrick_soft::block_cache::ResidencyCensus;
+use carrick_soft::budget::HostBytes;
 use carrick_wire::wrong;
 use std::sync::Mutex;
 
@@ -38,11 +40,22 @@ impl<'m> Cpu<'m> {
             control,
             memory: Memory::new(shared, number),
             monitor: ExclusiveMonitor::default(),
-            runner: HostBlockRunner::new()?,
-            cache: DispatchCache::new(AARCH64_RESIDENCY),
+            runner: HostBlockRunner::new(shared.budget())?,
+            cache: DispatchCache::new(shared.budget()),
             work: RunWork::default(),
             window: None,
         })
+    }
+
+    /// All of the host's memory that this CPU takes for translated code now. It stays within its share of the machine's budget.
+    pub fn translation_bytes(&self) -> HostBytes {
+        self.cache
+            .translation_bytes()
+            .plus(self.runner.table_bytes())
+    }
+    /// How many blocks it has, and how many had to go.
+    pub fn code_residency(&self) -> ResidencyCensus {
+        self.cache.census()
     }
 
     /// Runs until the caller has something to do: it was kicked, the guest called it, or the CPU can't go on. `blocks`
