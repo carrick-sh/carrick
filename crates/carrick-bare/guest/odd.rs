@@ -17,17 +17,10 @@ pub fn ends_in_the_kernel(cx: &mut Cx) {
         execute: false,
     };
     space.map(DATA, new_frame(), data);
-    // SAFETY: a page of its own, which nobody else has.
-    let page = unsafe { core::slice::from_raw_parts_mut(new_bytes(PAGE), PAGE) };
-    const PER_PAGE: usize = PAGE / ODD_SLOT;
-    for first in (0..ODD_COUNT).step_by(PER_PAGE) {
-        page.fill(0);
-        for (n, to) in (first..ODD_COUNT).zip(page.chunks_exact_mut(ODD_SLOT)) {
-            let mut slot = [0; ODD_SLOT];
-            odd_code(n, &mut slot);
-            to.copy_from_slice(&slot);
-        }
-        space.map_code(CODE + (first * ODD_SLOT) as u64, page, 1);
+    for n in 0..ODD_COUNT {
+        let mut slot = [0; ODD_SLOT];
+        odd_code(n, &mut slot);
+        space.map_code(CODE + (n * ODD_SLOT) as u64, &slot, 1);
     }
     space.activate();
 
@@ -35,7 +28,10 @@ pub fn ends_in_the_kernel(cx: &mut Cx) {
         for n in 0..ODD_COUNT {
             let mut code = [0; ODD_SLOT];
             let len = odd_code(n, &mut code) as u64;
-            let name = code.first_chunk().map_or(0, |all| u64::from_be_bytes(*all));
+            let name = code
+                .iter()
+                .take(8)
+                .fold(0, |all, byte| all << 8 | u64::from(*byte));
             cx.shared.out[cx.cpu.0 as usize].store(name, Relaxed);
             let start = CODE + (n * ODD_SLOT) as u64;
             for value in [0, DATA, !0] {

@@ -287,7 +287,7 @@ pub fn odd_code(n: usize, slot: &mut [u8; ODD_SLOT]) -> usize {
     let word = odd_word(n);
     let call = 0xd400_0001u32;
     let code = u64::from(call) << 32 | u64::from(word);
-    *slot = code.to_le_bytes();
+    slot.copy_from_slice(carrick_wire::bytes_of(&code));
     ODD_SLOT
 }
 fn odd_word(mut n: usize) -> u32 {
