@@ -37,11 +37,11 @@ use carrick_bare::build_kernel;
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, LINUX, TargetArch, slice_2},
-    run::{launch, status},
+    run::{launch, launch_case, status},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
-    Count, Doing, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
+    Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -100,14 +100,13 @@ const ON_TWO: &[&str] = &["init"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-const NEVER_END: &[&str] = &["costs-pipe", "init", "pingpong", "thousand"];
+/// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end.
+const NEVER_END: &[&str] = &["costs-pipe", "getppid", "init", "pingpong", "thousand"];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
     // The rest of the pipes.
     "exitfork", "pages", "pipes", "sleepers", "storm",
-    // `execve`.
-    "first_program",
     // Signals and families.
     "clones", "kills", "kills-abort", "kills-sigpipe", "waits",
     // Memory calls.
@@ -119,6 +118,9 @@ const NOT_YET: &[&str] = &[
     "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
     "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
     "syscallregpreserve", "waitexitstorm", "waitpgid",
+    // What no program needs yet: the options and the usage of `wait4`, and what belongs to another process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-groups", "wait4-ignored",
+    "wait4-options", "wait4-usage",
 ];
 
 /// A program, and all that each run of it needs.
@@ -131,7 +133,7 @@ impl Program {
     fn new(case: &Case) -> Program {
         Program {
             name: case.name,
-            launch: launch(case.spec(), case.args),
+            launch: launch_case(case),
             linux: record_of(case, host()).expect("its record"),
         }
     }
@@ -422,7 +424,7 @@ enum Came {
 fn without_memory(call: Call) -> &'static [Came] {
     match call {
         // ENOMEM is in the manuals: clone(2), poll(2).
-        Call::Clone | Call::Fork | Call::Poll | Call::Ppoll => &[Came::Refused],
+        Call::Clone | Call::Fork | Call::Execve | Call::Poll | Call::Ppoll => &[Came::Refused],
         // dup(2) has it too. For `fcntl` and `pipe2` the manuals don't, but a new number takes the same memory there. All of
         // them get that first, and then the program's own mistakes come before a lack of it. So a call that
         // fails anyway, or that copies a number over itself, says what it always says.
@@ -467,22 +469,47 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Unknown(_) => &[],
     }
 }
-/// How a program ends once it has lost a child or a call has said ENOMEM: these codes, as its source says. All others end with
-/// 1.
-const AFTER: [(&str, &[u32]); 8] = [
+const fn exits(code: u32) -> End {
+    End {
+        how: How::Exited,
+        code,
+    }
+}
+/// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
+const AFTER: [(&str, &[End]); 16] = [
     // They say what each call has answered, and go on.
-    ("descriptors", &[0, 1]),
-    ("null", &[0]),
-    ("pingpong", &[0, 1]),
+    ("descriptors", &[exits(0), exits(1)]),
+    ("execs", &[exits(0), exits(1)]),
+    ("null", &[exits(0)]),
+    ("pingpong", &[exits(0), exits(1)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
-    ("init", &[1, 5]),
-    ("thousand", &[0, 1]),
+    ("init", &[exits(1), exits(5)]),
+    ("thousand", &[exits(0), exits(1)]),
+    // They ask what `dup` or a child does, and that is one of the answers.
+    ("prlimit64", &[exits(0), exits(1)]),
+    ("wait4", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
-    ("ends-exit", &[0, 1]),
-    // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts.
-    ("inherits", &[0, 1]),
-    ("subshell", &[0, 1]),
+    ("ends-exit", &[exits(0), exits(1)]),
+    // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
+    ("first_program", &[exits(0), exits(1)]),
+    ("inherits", &[exits(0), exits(1)]),
+    ("storm-exit-orphan", &[exits(0), exits(1)]),
+    ("subshell", &[exits(0), exits(1)]),
+    // It says how its child has ended, and then does the same.
+    ("kills-fault", &[exits(1), faults(11)]),
+    // It goes on without a number for a file. Behind its `execve` is an instruction that no CPU has: signal 4 on x86-64, and 5 on
+    // arm64.
+    ("fresh", &[exits(0), exits(1), faults(4), faults(5)]),
+    // A code for each thing that can go wrong: no number for a file, and no new program.
+    ("often", &[exits(3), exits(4)]),
 ];
+const OTHERS: &[End] = &[exits(1)];
+const fn faults(signal: u32) -> End {
+    End {
+        how: How::Faulted,
+        code: signal,
+    }
+}
 impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
     fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
@@ -492,7 +519,10 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
-        let says_so = came == [same(Noted::Refused)];
+        // `execve` can also lack a page of the new program, and the old one goes on.
+        let of_the_new_one =
+            is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
+        let says_so = came == [same(Noted::Refused)] || of_the_new_one;
         let came = match doing {
             Doing::Command if came.is_empty() => Came::NotStarted,
             // The loader writes to pages of the program too.
@@ -542,14 +572,12 @@ impl Ran {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
             Came::Nothing => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
-            // Process 1 says how its child has ended, and then does what the child did.
-            Came::Ended if program.name == "kills-fault" => end.how == How::Faulted,
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
-                let codes = its.map_or(&[1][..], |(_, codes)| codes);
+                let ends = its.map_or(OTHERS, |(_, ends)| ends);
                 // It may have come to its own end just before we ended it.
                 let is_ours = self.was_killed && end.how == How::Killed;
-                is_ours || end.how == How::Exited && codes.contains(&end.code)
+                is_ours || ends.contains(&end)
             }
             Came::NotStarted | Came::Queued | Came::Anyway | Came::Missed | Came::Often => false,
         };
@@ -729,6 +757,9 @@ impl Places {
             Spots::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
         }
     }
+}
+fn is_an_execve(doing: Doing) -> bool {
+    matches!(doing, Doing::Call(number) if call(number) == Call::Execve)
 }
 fn call(number: u32) -> Call {
     let numbers = match host() {
