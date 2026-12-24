@@ -1,21 +1,10 @@
-//! vfork must not leave the parent's fast-path getpid identity stamped with the
-//! child's pid. Go's os/signal TestDetectNohup uses vfork/exec before later
-//! kill(getpid(), sig) checks; if the EL1 identity page keeps the child's pid,
-//! self-kill returns ESRCH and no handler runs.
+//! A child of `vfork` has a number of its own, and its parent keeps its one: `getpid` in the parent says the same before and
+//! after, and a signal that it sends to that number runs its handler. In the old carrick the parent had the child's number then,
+//! and `kill` said ESRCH. Go's os/signal does this.
 //!
-//! The vfork is issued through the libc `clone()` WRAPPER (child function +
-//! dedicated child stack), exactly like the sibling `vforkvmshare` probe — NOT a
-//! raw `syscall(SYS_clone, …, NULL_stack)`. A raw CLONE_VM clone with a NULL
-//! stack returns into the PARENT's stack frame, so any code the child runs
-//! before `_exit` corrupts the shared frame: undefined behaviour that aarch64
-//! tolerated but that SEGV'd real Linux on x86_64 (the Docker oracle core-dumped),
-//! making the probe diverge on the x86_64 lane for a reason unrelated to carrick.
-//! The wrapper runs the child on its OWN stack, so the SAME source exercises the
-//! identical CLONE_VM|CLONE_VFORK shared-RAM window in carrick on every target
-//! without invoking UB. The child does nothing but `_exit(0)` — the only thing a
-//! vfork child may legally do.
+//! The child shares the parent's memory, so it has a stack of its own, from the C library's `clone`. It does nothing but end.
 //!
-//! Deterministic only: no raw pids or timings.
+//! It prints no numbers and no times.
 
 use conformance_probes::{errno, report};
 use slice5::install_handler;

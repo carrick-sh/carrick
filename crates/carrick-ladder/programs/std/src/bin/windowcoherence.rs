@@ -17,6 +17,7 @@
 
 use conformance_probes::Child;
 use slice5::must;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "../slice5/mod.rs"]
@@ -33,6 +34,24 @@ static PATTERN_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
 static NONZERO_AFTER_DONTNEED: AtomicUsize = AtomicUsize::new(0);
 static NONZERO_PRISTINE: AtomicUsize = AtomicUsize::new(0);
 static CHILD_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// How many rounds the four threads have made, all together.
+static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+/// `mmap`, and it has to give memory. Otherwise what follows wouldn't be asked, and nobody would see that.
+#[track_caller]
+unsafe fn map(
+    at: *mut c_void,
+    len: usize,
+    rights: i32,
+    flags: i32,
+    fd: i32,
+    offset: i64,
+) -> *mut c_void {
+    let memory = libc::mmap(at, len, rights, flags, fd, offset);
+    must(memory as isize);
+    memory
+}
 
 #[inline]
 fn canary(addr: usize, iter: usize) -> u64 {
@@ -71,7 +90,7 @@ fn fragment_mappings() {
     let mut ptrs = Vec::new();
     for _ in 0..16 {
         let p = unsafe {
-            libc::mmap(
+            map(
                 std::ptr::null_mut(),
                 65536,
                 libc::PROT_READ | libc::PROT_WRITE,
@@ -80,9 +99,7 @@ fn fragment_mappings() {
                 0,
             )
         };
-        if p != libc::MAP_FAILED {
-            ptrs.push(p);
-        }
+        ptrs.push(p);
     }
     for (i, &p) in ptrs.iter().enumerate() {
         if i % 2 == 1 {
@@ -146,7 +163,7 @@ extern "C" fn cross_thread_worker(arg_ptr: *mut libc::c_void) -> *mut libc::c_vo
 fn test_cross_thread_window() {
     let size = 2 * 1024 * 1024;
     let ptr = unsafe {
-        libc::mmap(
+        map(
             std::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE,
@@ -155,9 +172,6 @@ fn test_cross_thread_window() {
             0,
         )
     };
-    if ptr == libc::MAP_FAILED {
-        return;
-    }
     let base = ptr as *mut u8;
     let step = AtomicUsize::new(0);
 
@@ -220,7 +234,7 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
     fragment_mappings();
 
     let region = unsafe {
-        libc::mmap(
+        map(
             std::ptr::null_mut(),
             REGION_SIZE,
             libc::PROT_READ | libc::PROT_WRITE,
@@ -229,14 +243,11 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
             0,
         )
     };
-    if region == libc::MAP_FAILED {
-        return std::ptr::null_mut();
-    }
     let base = region as *mut u8;
 
     let reserve_size = 16 * 1024 * 1024;
     let reserve = unsafe {
-        libc::mmap(
+        map(
             std::ptr::null_mut(),
             reserve_size,
             libc::PROT_NONE,
@@ -245,11 +256,7 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
             0,
         )
     };
-    let reserve_base = if reserve != libc::MAP_FAILED {
-        reserve as *mut u8
-    } else {
-        std::ptr::null_mut()
-    };
+    let reserve_base = reserve as *mut u8;
 
     let total_pages = REGION_SIZE / PAGE_SIZE;
     let _num_windows = REGION_SIZE / WINDOW_SIZE;
@@ -366,7 +373,7 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
             let fixed_start = workload_start_page + fixed_w * (WINDOW_SIZE / PAGE_SIZE) + 8;
             let fixed_addr = unsafe { base.add(fixed_start * PAGE_SIZE) };
             let fixed = unsafe {
-                libc::mmap(
+                map(
                     fixed_addr as *mut libc::c_void,
                     COMPOUND_SIZE,
                     libc::PROT_READ | libc::PROT_WRITE,
@@ -375,7 +382,8 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
                     0,
                 )
             };
-            if fixed != libc::MAP_FAILED {
+            {
+                assert_eq!(fixed, fixed_addr.cast(), "MAP_FIXED gives another place");
                 let val = unsafe { *(fixed_addr as *const u64) };
                 if val != 0 {
                     NONZERO_PRISTINE.fetch_add(1, Ordering::Relaxed);
@@ -424,8 +432,16 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
                 } else {
                     CHILD_MISMATCHES.fetch_add(1, Ordering::Relaxed);
                 }
+                // Nobody here writes these, and what the child wrote is its own.
+                for p in 0..16 {
+                    let page_addr = unsafe { base.add(p * PAGE_SIZE) as *const u64 };
+                    if unsafe { page_addr.read_volatile() } != 0 {
+                        CHILD_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
+        ROUNDS.fetch_add(1, Ordering::Relaxed);
     }
 
     // Final verification of all written pages in workload area
@@ -441,9 +457,7 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
         }
     }
 
-    if !reserve_base.is_null() {
-        must(unsafe { libc::munmap(reserve, reserve_size) });
-    }
+    must(unsafe { libc::munmap(reserve, reserve_size) });
     must(unsafe { libc::munmap(region, REGION_SIZE) });
 
     std::ptr::null_mut()
@@ -504,7 +518,7 @@ extern "C" fn reuse_worker(arg_ptr: *mut libc::c_void) -> *mut libc::c_void {
         unsafe {
             (page1 as *mut u64).write_volatile(0xB6B6_B6B6_B6B6_B6B6);
             must(libc::munmap(page1 as *mut libc::c_void, PAGE_SIZE));
-            let p = libc::mmap(
+            let p = map(
                 page1 as *mut libc::c_void,
                 PAGE_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE,
@@ -529,7 +543,7 @@ extern "C" fn reuse_worker(arg_ptr: *mut libc::c_void) -> *mut libc::c_void {
         wait_step(step, 1);
         unsafe {
             must(libc::munmap(page1 as *mut libc::c_void, PAGE_SIZE));
-            let p = libc::mmap(
+            let p = map(
                 page1 as *mut libc::c_void,
                 PAGE_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE,
@@ -569,7 +583,7 @@ extern "C" fn reuse_worker(arg_ptr: *mut libc::c_void) -> *mut libc::c_void {
 
 fn test_partial_unmap_reuse() {
     let map = |len: usize| unsafe {
-        libc::mmap(
+        map(
             std::ptr::null_mut(),
             len,
             libc::PROT_READ | libc::PROT_WRITE,
@@ -582,10 +596,6 @@ fn test_partial_unmap_reuse() {
     // its VA is fixed, but it is not touched until the retired frame exists.
     let region = map(COMPOUND_SIZE * 2);
     let fresh = map(COMPOUND_SIZE * 2);
-    if region == libc::MAP_FAILED || fresh == libc::MAP_FAILED {
-        println!("partial_unmap_reuse=mmap_failed");
-        return;
-    }
     let align = |p: *mut libc::c_void| {
         let a = (p as usize + COMPOUND_SIZE - 1) & !(COMPOUND_SIZE - 1);
         a as *mut u8
@@ -657,13 +667,10 @@ enum PageState {
 fn fragment_stress(seed: u64, cross_thread: bool) -> (usize, usize, usize) {
     const PAGES: usize = 256; // 1 MiB region = 16 windows of 64 KiB
     const FRESH: usize = 64; // fresh 16 KiB mappings kept live
-    // The cross-thread variant spawns a thread per unmap/remap, which is the
-    // expensive part under a VMM; 1200 iterations keep the run inside the
-    // gate budget while still reaching the iteration (663 with this seed) at
-    // which the pre-fix binary livelocked on a stale row.
+    // The second kind makes a thread for each unmap and map, and that takes time. The old carrick went wrong after 663 rounds.
     let iters: u32 = if cross_thread { 1200 } else { 4000 };
     let region = unsafe {
-        libc::mmap(
+        map(
             std::ptr::null_mut(),
             PAGES * PAGE_SIZE + WINDOW_SIZE,
             libc::PROT_READ | libc::PROT_WRITE,
@@ -672,9 +679,6 @@ fn fragment_stress(seed: u64, cross_thread: bool) -> (usize, usize, usize) {
             0,
         )
     };
-    if region == libc::MAP_FAILED {
-        return (usize::MAX, 0, 0);
-    }
     let base = ((region as usize + WINDOW_SIZE - 1) & !(WINDOW_SIZE - 1)) as *mut u8;
     let mut state = [PageState::Zero; PAGES];
     let mut rng = XorShift::new(seed);
@@ -752,7 +756,7 @@ fn fragment_stress(seed: u64, cross_thread: bool) -> (usize, usize, usize) {
                 let len = (end - i) * PAGE_SIZE;
                 let mut ok = false;
                 run_remote(&mut || unsafe {
-                    ok = libc::mmap(
+                    ok = map(
                         ptr as *mut libc::c_void,
                         len,
                         libc::PROT_READ | libc::PROT_WRITE,
@@ -788,7 +792,7 @@ fn fragment_stress(seed: u64, cross_thread: bool) -> (usize, usize, usize) {
             _ => {
                 // Fresh 16 KiB mapping: must read zero; keep it live with a pattern.
                 let p = unsafe {
-                    libc::mmap(
+                    map(
                         std::ptr::null_mut(),
                         COMPOUND_SIZE,
                         libc::PROT_READ | libc::PROT_WRITE,
@@ -797,9 +801,7 @@ fn fragment_stress(seed: u64, cross_thread: bool) -> (usize, usize, usize) {
                         0,
                     )
                 };
-                if p != libc::MAP_FAILED
-                    && (p as usize) >= base as usize
-                    && (p as usize) < base as usize + PAGES * PAGE_SIZE
+                if (p as usize) >= base as usize && (p as usize) < base as usize + PAGES * PAGE_SIZE
                 {
                     // Linux (and carrick) may place the fresh mapping in a
                     // hole the region's own unmaps opened: those pages are
@@ -812,7 +814,7 @@ fn fragment_stress(seed: u64, cross_thread: bool) -> (usize, usize, usize) {
                         }
                         state[q] = PageState::Zero;
                     }
-                } else if p != libc::MAP_FAILED {
+                } else {
                     let p = p as *mut u8;
                     for q in 0..4 {
                         let v = unsafe { (p.add(q * PAGE_SIZE) as *const u64).read_volatile() };
@@ -908,7 +910,7 @@ static FRAGMENT_STRESS_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// control.
 fn compound_retirement(remote: bool, keep: usize) -> (u64, u64) {
     let map = |len: usize| unsafe {
-        libc::mmap(
+        map(
             std::ptr::null_mut(),
             len,
             libc::PROT_READ | libc::PROT_WRITE,
@@ -918,9 +920,6 @@ fn compound_retirement(remote: bool, keep: usize) -> (u64, u64) {
         )
     };
     let region = map(COMPOUND_SIZE * 2);
-    if region == libc::MAP_FAILED {
-        return (u64::MAX, u64::MAX);
-    }
     let base = ((region as usize + COMPOUND_SIZE - 1) & !(COMPOUND_SIZE - 1)) as *mut u8;
     let pattern = |q: usize| 0x7A7A_0000_0000_0000u64 ^ (q as u64 + 1) ^ ((keep as u64) << 8);
     for q in 0..4 {
@@ -956,8 +955,8 @@ fn compound_retirement(remote: bool, keep: usize) -> (u64, u64) {
     let after_unmap = unsafe { survivor.read_volatile() };
     // Fresh compound: written from this thread; the survivor must not move.
     let fresh = map(COMPOUND_SIZE * 2);
-    let mut after_fresh = after_unmap;
-    if fresh != libc::MAP_FAILED {
+    let after_fresh;
+    {
         let fresh_base = ((fresh as usize + COMPOUND_SIZE - 1) & !(COMPOUND_SIZE - 1)) as *mut u8;
         for q in 0..4 {
             unsafe {
@@ -999,22 +998,14 @@ fn test_compound_retirement() {
 /// Deterministic reducer for the Go startup `SIGSEGV` (SEGV_MAPERR) on the
 /// first touch of a chunk the same thread just `mmap`ed.
 ///
-/// Linux never faults a first touch inside a live private anonymous VMA. Under
-/// carrick that touch materializes backing through the MM-scoped frame-COW
-/// runtime binding: the faulting task reads the binding, quiesces the MM's
-/// vCPUs through it, then re-reads the binding and REFUSES the publication if
-/// it changed ("sparse publication MM changed during quiesce"), which the
-/// runtime lowers to SIGSEGV. Every new sibling thread's first run rebinds
-/// that same MM binding with its own authority object, so a thread being
-/// created while a sibling is inside its first-touch quiesce is enough.
+/// Linux never faults a first touch inside a live private anonymous mapping. The old carrick did, if a thread was made while
+/// another one was in the middle of such a touch.
 ///
 /// Shape: two threads busy in guest (so every quiesce has vCPUs to kick and
 /// drain, widening the window), two threads that `mmap` fresh private
 /// anonymous chunks of random page counts, write and read back the first
 /// word, and `munmap`; one thread creating and joining short-lived siblings
-/// `SIBLING_HANDOFF_SPAWNS` times. A SEGV ends the process through the fatal
-/// signal reporter (`FATAL_SIGNAL sig=11`), so the two summary lines below
-/// are missing from the transcript; a wrong byte counts as a mismatch.
+/// `SIBLING_HANDOFF_SPAWNS` times. A SIGSEGV ends the program; a wrong byte counts as a mismatch.
 const SIBLING_HANDOFF_SPAWNS: usize = 1500;
 static SIBLING_HANDOFF_TOUCH_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
 
@@ -1040,7 +1031,7 @@ fn test_sibling_handoff_first_touch() {
                     let pages = 1 + (rng.next_u32() as usize % 96);
                     let len = pages * PAGE_SIZE;
                     let ptr = unsafe {
-                        libc::mmap(
+                        map(
                             std::ptr::null_mut(),
                             len,
                             libc::PROT_READ | libc::PROT_WRITE,
@@ -1049,9 +1040,6 @@ fn test_sibling_handoff_first_touch() {
                             0,
                         )
                     };
-                    if ptr == libc::MAP_FAILED {
-                        break;
-                    }
                     let canary = canary(ptr as usize, touches.load(Ordering::Relaxed));
                     let word = ptr as *mut u64;
                     unsafe {
@@ -1116,6 +1104,7 @@ fn main() {
     let nonzero_pristine = NONZERO_PRISTINE.load(Ordering::SeqCst);
     let child_mismatches = CHILD_MISMATCHES.load(Ordering::SeqCst);
 
+    println!("worker_rounds={}", ROUNDS.load(Ordering::SeqCst));
     println!("pattern_mismatches={pattern_mismatches}");
     println!("nonzero_after_dontneed={nonzero_after_dontneed}");
     println!("nonzero_pristine={nonzero_pristine}");

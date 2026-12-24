@@ -153,7 +153,7 @@ pub const EXCEPTIONS: &[Exception] = &[
         name: "fstat",
         call: both(5, 80),
         why: "fstat: the standard library asks how long a file is, only to have enough room",
-        whose: Cases(&["etchostnamefile", "procstatstate"]),
+        whose: Cases(&["etchostnamefile", "procladder", "procstatstate"]),
     },
     Exception {
         name: "futex",
@@ -267,7 +267,7 @@ pub const EXCEPTIONS: &[Exception] = &[
             aarch64: None,
         },
         why: "pause: the program then asks again and again until its signal comes",
-        whose: Cases(&["procladder", "procladder_mt"]),
+        whose: Cases(&["procladder_mt"]),
     },
     Exception {
         name: "restart_syscall",

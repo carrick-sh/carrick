@@ -21,8 +21,9 @@ mod slice5;
 /// syscall that genuinely enters the kernel on aarch64 Linux: not vDSO-served,
 /// no fd or memory state, and nothing for a compiler to elide. Called through
 /// `syscall(2)` so glibc's `getpid` caching cannot turn it into a memory read.
+/// Linux counts some of it after a few 100,000 calls. After ten million this gives up, and the parent sees that nothing is counted.
 fn burn_system() {
-    loop {
+    for _ in 0..100 {
         for _ in 0..100_000 {
             must(unsafe { libc::syscall(libc::SYS_getpid) });
         }
@@ -141,8 +142,8 @@ fn main() {
             rusage_self_delta_below_children = self_delta_us < children_us,
             // Linux: true. The syscall-storm child was reaped.
             reaped_syscall_child = reaped_syscall_child,
-            // Linux: true. 400k real syscalls is tens of milliseconds of kernel
-            // CPU, so the children SYSTEM ledger must advance on its own. A
+            // Linux: true. The second child ends once some of its time went to the kernel,
+            // so the children SYSTEM ledger must advance on its own. A
             // runtime that reports every child burn as USER — which summing
             // user+system cannot detect — reports false here.
             children_system_advanced = system_after_us > system_before_us,

@@ -18,9 +18,14 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 /// Sibling thread: create pipes with a 1 ms cadence, concurrently with the
 /// main thread's forks — exactly the window where a multithreaded fork must
-/// quiesce a sibling that is mid-syscall. Bounds its fd use so we don't EMFILE.
+/// quiesce a sibling that is mid-syscall. It closes them after every 16, and the last ones at the end.
 extern "C" fn pipe_churner(_: *mut c_void) -> *mut c_void {
     let mut fds: Vec<i32> = Vec::new();
+    let close_all = |fds: &mut Vec<i32>| {
+        for fd in fds.drain(..) {
+            unsafe { must(libc::close(fd)) };
+        }
+    };
     while !STOP.load(Ordering::Relaxed) {
         let mut p = [0i32; 2];
         unsafe { must(libc::pipe(p.as_mut_ptr())) };
@@ -30,12 +35,11 @@ extern "C" fn pipe_churner(_: *mut c_void) -> *mut c_void {
             tv_nsec: 1_000_000,
         };
         unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
-        if fds.len() > 256 {
-            for fd in fds.drain(..) {
-                unsafe { must(libc::close(fd)) };
-            }
+        if fds.len() == 2 * 16 {
+            close_all(&mut fds);
         }
     }
+    close_all(&mut fds);
     std::ptr::null_mut()
 }
 
@@ -63,7 +67,8 @@ fn main() {
             std::ptr::null_mut(),
         )
     };
-    println!("thread_started={}", rc == 0);
+    assert_eq!(rc, 0, "pthread_create");
+    println!("thread_started=true");
     let _ = std::io::stdout().flush();
 
     // Let the churner enter its loop before we start forking.
@@ -109,6 +114,8 @@ fn main() {
         std::hint::black_box(&buf);
     }
     STOP.store(true, Ordering::Relaxed);
+    let joined = unsafe { libc::pthread_join(tid, std::ptr::null_mut()) };
+    println!("thread_joined={}", joined == 0);
 
     println!("forks_done={}", forks_ok == ITERS);
     println!("canaries_intact={}", first_corrupt_iter < 0);

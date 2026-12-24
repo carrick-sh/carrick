@@ -86,7 +86,12 @@ fn start_many(path: &CString) -> usize {
     let envp = [core::ptr::null()];
     let started = (0..TIMES).map(|_| unsafe {
         let pid = start(path.as_ptr().cast(), argv.as_ptr(), envp.as_ptr());
-        Child::of(must(if pid < 0 { -1 } else { pid })).ended()
+        if pid < 0 {
+            // Linux gives the error itself, and the C library didn't make this call.
+            *libc::__errno_location() = -pid;
+            must(-1);
+        }
+        Child::of(pid).ended()
     });
     let well = |&status: &i32| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7;
     started.filter(well).count()

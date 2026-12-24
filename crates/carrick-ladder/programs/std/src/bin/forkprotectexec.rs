@@ -33,6 +33,8 @@ unsafe fn code(pages: usize, rights: i32) -> *mut u8 {
 unsafe fn child(call: *mut u8, change: Option<(*mut u8, i32)>) -> i32 {
     let pid = must(libc::fork());
     if pid == 0 {
+        // Some end with SIGSEGV on purpose. Nobody wants a dump of their memory: core(5).
+        must(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0));
         if let Some((page, rights)) = change {
             must(libc::mprotect(page.cast(), PAGE, rights));
         }

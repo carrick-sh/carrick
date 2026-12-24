@@ -122,8 +122,12 @@ fn main() {
     let tid = unsafe { libc::syscall(libc::SYS_gettid) };
     let pid = unsafe { must(libc::fork()) };
     if pid == 0 {
+        // If the parent has gone, nobody has this end any more, and the child hears that.
+        unsafe { must(libc::close(go[1])) };
         holder(base, len, go[0], back[1]);
     }
+    // And the other way round: if the child has gone, `receive` below hears that.
+    unsafe { must(libc::close(back[1])) };
 
     // The kernel's writes into the parent's shared pages, with no user write
     // in between: a pass that drains the parent's copy-on-write grants
