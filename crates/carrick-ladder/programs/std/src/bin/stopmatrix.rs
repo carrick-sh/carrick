@@ -3,7 +3,8 @@
 //!
 //! `stopmatrix waits` asks every kind of wait the same nine questions, and needs no clock for it: a thread that sleeps
 //! says so in `/proc/<pid>/task/<tid>/stat`. After a stop it is woken in any case. Then it either comes back, or it sleeps
-//! again. `stopmatrix clocks` asks what became of the time, with two seconds for each question.
+//! again. `stopmatrix clocks` asks what became of the time, with two seconds for each question. `stopmatrix edges` has the
+//! lines that show how Linux does it: a stop makes a call leave the kernel and come back. No manual page says any of them.
 //!
 //! Process 1 of a container can't be stopped from inside it. So for each line one process stops another. They run side by
 //! side, and the first process prints what they found in the order of the questions.
@@ -155,9 +156,11 @@ enum Wait {
     Pause,
     Sigsuspend,
     Sigtimedwait,
+    Wait4,
+    Waitid,
 }
 use Wait::*;
-const ALL: [(Wait, &str); 19] = [
+const ALL: [(Wait, &str); 21] = [
     (Read, "read"),
     (Write, "write"),
     (Futex, "futex"),
@@ -180,7 +183,12 @@ const ALL: [(Wait, &str); 19] = [
     (Pause, "pause"),
     (Sigsuspend, "sigsuspend"),
     (Sigtimedwait, "sigtimedwait"),
+    (Wait4, "wait4"),
+    (Waitid, "waitid"),
 ];
+
+/// How the child ends that `wait4` and `waitid` wait for.
+const ENDS_WITH: i32 = 7;
 
 /// How much this pipe holds. pipe(7): that is less than usual if the user has very many of them.
 unsafe fn room(ends: [i32; 2]) -> usize {
@@ -218,7 +226,8 @@ impl Ask {
         }
     }
     /// What the call gives. A system call and not the C library's function, where the library would ask again or otherwise.
-    unsafe fn call(&self, epoll: i32) -> i64 {
+    /// `other` is the epoll, or the child that it waits for.
+    unsafe fn call(&self, other: i32) -> i64 {
         let mut byte = 0u8;
         let word = &shared().word;
         let (how_long, monotonic, wall) = (
@@ -329,10 +338,10 @@ impl Ask {
                     &mask,
                 )
             }
-            EpollWait => libc::epoll_wait(epoll, &mut event, 1, ms).into(),
+            EpollWait => libc::epoll_wait(other, &mut event, 1, ms).into(),
             EpollPwait => libc::syscall(
                 libc::SYS_epoll_pwait,
-                epoll,
+                other,
                 &mut event,
                 1,
                 ms,
@@ -342,6 +351,24 @@ impl Ask {
             Pause => libc::pause().into(),
             Sigsuspend => libc::syscall(libc::SYS_rt_sigsuspend, &self.mask, SET),
             Sigtimedwait => libc::syscall(libc::SYS_rt_sigtimedwait, &usr2, 0, &how_long, SET),
+            // These two give the child that has ended, and for that the answer is 0.
+            Wait4 => {
+                let mut status = 0;
+                let pid = libc::syscall(libc::SYS_wait4, -1, &mut status, 0, 0);
+                if pid != -1 {
+                    assert_eq!((pid, status), (other.into(), ENDS_WITH << 8));
+                }
+                pid.min(0)
+            }
+            Waitid => {
+                let mut info: libc::siginfo_t = core::mem::zeroed();
+                let (all, how) = (libc::P_ALL, libc::WEXITED);
+                let answer = libc::syscall(libc::SYS_waitid, all, 0, &mut info, how, 0);
+                if answer != -1 {
+                    assert_eq!((info.si_pid(), info.si_status()), (other, ENDS_WITH));
+                }
+                answer
+            }
         };
         if answer == -1 {
             -i64::from(errno())
@@ -356,15 +383,23 @@ impl Ask {
             // SIGTSTP stops nobody whose group has no parent outside of it in the same session. In a group of its own the
             // child has one.
             must(libc::setpgid(0, 0));
-            let mut epoll = -1;
+            let mut other = -1;
             if [EpollWait, EpollPwait].contains(&self.wait) {
-                epoll = must(libc::epoll_create1(0));
+                other = must(libc::epoll_create1(0));
                 let mut event = libc::epoll_event {
                     events: libc::EPOLLIN as u32,
                     u64: 0,
                 };
                 let add = libc::EPOLL_CTL_ADD;
-                must(libc::epoll_ctl(epoll, add, self.ends[0], &mut event));
+                must(libc::epoll_ctl(other, add, self.ends[0], &mut event));
+            }
+            if [Wait4, Waitid].contains(&self.wait) {
+                other = must(libc::fork());
+                if other == 0 {
+                    let mut byte = 0u8;
+                    let read = libc::read(self.ends[0], (&raw mut byte).cast(), 1);
+                    libc::_exit(if read == 1 { ENDS_WITH } else { 1 })
+                }
             }
             match self.wait {
                 Pause | Sigsuspend => handle(libc::SIGUSR2, 0),
@@ -373,7 +408,7 @@ impl Ask {
             }
             prepare();
             shared().began.store(now(libc::CLOCK_MONOTONIC), SeqCst);
-            let answer = self.call(epoll);
+            let answer = self.call(other);
             shared().back.store(1, SeqCst);
             shared().more[0].store(now(libc::CLOCK_MONOTONIC), SeqCst);
             shared().more[1].store(blocked() as i64, SeqCst);
@@ -391,7 +426,8 @@ impl Ask {
     /// What the wait is for comes.
     unsafe fn wake(&self, child: &Child) {
         match self.wait {
-            Read | Poll | Ppoll | Select | Pselect | EpollWait | EpollPwait => {
+            // The child that `wait4` waits for reads this byte, and ends.
+            Read | Poll | Ppoll | Select | Pselect | EpollWait | EpollPwait | Wait4 | Waitid => {
                 assert_eq!(libc::write(self.ends[1], [b'R'].as_ptr().cast(), 1), 1)
             }
             Write => {
@@ -524,7 +560,10 @@ unsafe fn one_wait(wait: Wait, happens: usize) -> String {
         1 => child.stops(libc::SIGTSTP),
         4 | 5 => {
             child.stops(libc::SIGSTOP);
-            child.gets(libc::SIGUSR1)
+            child.gets(libc::SIGUSR1);
+            // Only SIGCONT lets it go on.
+            let now = (child.lives(child.0), came(libc::SIGUSR1));
+            assert_eq!(now, ('T', 0), "it still stands")
         }
         _ => {}
     }
@@ -582,13 +621,14 @@ unsafe fn longer_than_the_wait(wait: Wait) -> String {
     }
     format!("some time is left: {}", in_words(child.answer()))
 }
-/// The stop ends before the wait does.
+/// The stop ends before the wait does. It begins in the middle, or what is left would be as long as the whole time.
 unsafe fn shorter_than_the_wait(wait: Wait) -> String {
     const TIME: i64 = 2 * SECOND;
     let child = Ask::new(wait, TIME).child(|| {});
     let began = shared().began.load(SeqCst);
+    sleep_until(began + TIME / 4);
     child.stops(libc::SIGSTOP);
-    sleep_until(began + TIME / 2);
+    sleep_until(began + TIME * 3 / 4);
     let goes_on = now(libc::CLOCK_MONOTONIC);
     child.goes_on();
     let answer = in_words(child.answer());
@@ -603,6 +643,10 @@ fn rest() -> i64 {
     seconds.load(SeqCst) * SECOND + ns.load(SeqCst)
 }
 const HOLD: i64 = SECOND / 5;
+/// Whether what is left was counted before the stop, and not when it was over: then it's more by all of the stop.
+fn without_the_stop(began: i64, goes_on: i64) -> bool {
+    rest() > MINUTE - (goes_on - began) + HOLD / 2
+}
 /// What a sleep says is left of it, after one stop and after another. It goes on, and yet it has written it.
 unsafe fn what_is_left(wait: Wait) -> String {
     shared().rest[0].store(-1, SeqCst);
@@ -627,7 +671,7 @@ unsafe fn what_is_left(wait: Wait) -> String {
         } else {
             // A sleep may last a bit longer than it was asked to.
             let sane = rest() <= MINUTE + SECOND / 1000;
-            let of_the_stop = rest() > MINUTE - (goes_on - began);
+            let of_the_stop = without_the_stop(began, goes_on);
             before = Some(rest());
             said.push(format!(
                 "after the {stop} stop no more than before: {sane}, and the stop itself doesn't count: {of_the_stop}"
@@ -656,7 +700,7 @@ unsafe fn what_is_left_at_the_end(wait: Wait, stops: usize) -> String {
     if shared().rest[0].load(SeqCst) == -1 {
         return format!("{answer}, and nothing is written");
     }
-    let of_the_stop = rest() > MINUTE - (goes_on - began);
+    let of_the_stop = without_the_stop(began, goes_on);
     format!("{answer}, and the last stop itself doesn't count: {of_the_stop}")
 }
 unsafe fn the_rest_goes_nowhere() -> String {
@@ -835,6 +879,8 @@ unsafe fn the_parent_hears(flags: i32) -> String {
     format!("a stop: {stop}, a continue: {goes_on}, the end: {end}")
 }
 
+const MASKED: &str = "a stop, and meanwhile a signal that its mask blocks";
+
 type Line = (String, Box<dyn Fn() -> String>);
 fn line(what: String, answer: impl Fn() -> String + 'static) -> Line {
     (what, Box::new(answer))
@@ -848,8 +894,8 @@ fn waits() -> Vec<Line> {
         }
     }
     for (wait, name) in ALL {
-        if [Ppoll, Pselect, EpollPwait, Sigsuspend].contains(&wait) {
-            let what = format!("{name}: a stop, and meanwhile a signal that its mask blocks");
+        if wait == EpollPwait {
+            let what = format!("{name}: {MASKED}");
             lines.push(line(what, move || unsafe { a_mask(wait) }));
         }
     }
@@ -857,8 +903,6 @@ fn waits() -> Vec<Line> {
     lines.push(line(what.into(), || unsafe { a_mask_lets_it_in() }));
     let what = "a write of more than the pipe holds: a stop";
     lines.push(line(what.into(), || unsafe { a_long_write() }));
-    let what = "nanosleep, what is left goes nowhere: a stop";
-    lines.push(line(what.into(), || unsafe { the_rest_goes_nowhere() }));
     let what = "read, futex and nanosleep in three threads: a stop";
     lines.push(line(what.into(), || unsafe { three_threads() }));
     lines.push(line("SIGCHLD".into(), || unsafe { the_parent_hears(0) }));
@@ -867,23 +911,40 @@ fn waits() -> Vec<Line> {
     }));
     lines
 }
+/// What only shows because Linux leaves the call at a stop, and then begins it again with what is left.
+fn edges() -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (wait, name) in ALL {
+        if [Ppoll, Pselect, Sigsuspend].contains(&wait) {
+            let what = format!("{name}: {MASKED}");
+            lines.push(line(what, move || unsafe { a_mask(wait) }));
+        }
+        if [Nanosleep, ClockNanosleep].contains(&wait) {
+            let what = format!("{name}: what is left");
+            lines.push(line(what, move || unsafe { what_is_left(wait) }));
+        }
+    }
+    let what = "nanosleep, what is left goes nowhere: a stop";
+    lines.push(line(what.into(), || unsafe { the_rest_goes_nowhere() }));
+    lines
+}
 fn clocks() -> Vec<Line> {
     let mut lines = Vec::new();
     for (wait, name) in ALL {
-        let has_a_time = ![Read, Write, Futex, Pause, Sigsuspend].contains(&wait);
+        let has_a_time = ![Read, Write, Futex, Pause, Sigsuspend, Wait4, Waitid].contains(&wait);
         // These two don't survive a stop at all.
         if !has_a_time || [EpollWait, EpollPwait, Sigtimedwait].contains(&wait) {
             continue;
         }
         let what = format!("{name}: two seconds, and a longer stop");
         lines.push(line(what, move || unsafe { longer_than_the_wait(wait) }));
-        if name.contains("sleep") || name.contains("futex") {
-            let what = format!("{name}: two seconds, and a shorter stop");
-            lines.push(line(what, move || unsafe { shorter_than_the_wait(wait) }));
-        }
+        let what = format!("{name}: two seconds, and a shorter stop");
+        lines.push(line(what, move || unsafe { shorter_than_the_wait(wait) }));
         if name.contains("sleep") {
-            let what = format!("{name}: what is left");
-            lines.push(line(what, move || unsafe { what_is_left(wait) }));
+            if ![Nanosleep, ClockNanosleep].contains(&wait) {
+                let what = format!("{name}: what is left");
+                lines.push(line(what, move || unsafe { what_is_left(wait) }));
+            }
             for stops in [1, 2] {
                 let what = format!("{name}: what is left, and stop {stops} brings a signal");
                 lines.push(line(what, move || unsafe {
@@ -902,7 +963,8 @@ fn main() {
     let lines = match std::env::args().nth(1).as_deref() {
         Some("waits") => waits(),
         Some("clocks") => clocks(),
-        other => panic!("waits or clocks, and not {other:?}"),
+        Some("edges") => edges(),
+        other => panic!("waits, clocks or edges, and not {other:?}"),
     };
     unsafe {
         for some in lines.chunks(SIDE_BY_SIDE) {

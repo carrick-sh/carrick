@@ -50,11 +50,17 @@ Slice 4 has 29 of its 36, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aa
 - **`schedaffinitythreads` lost two lines** with numbers that depend on the machine.
 - **A call that fails ends the program, also in a second thread or a child.** `must` in `src/lib.rs` looks at the answer of each call that nothing else looks at. Without it, `altstacktid`, `execpipe`, `forkcowwaitoutput` and `threadbarrier` waited for ever if a call wasn't there.
 
-Slice 5 has 118 programs, and 78 of them come in three parts. 40 are left out, to be written anew from the manual pages, and `../../src/early.rs` names them. One more isn't among the 118: `stopmatrix`, with two cases, in `../std-slice5d.x86_64.tar.xz` and `../std-slice5d.aarch64.tar.xz`. It asks what a stop, a continue and a signal with a handler do to a call that waits, also with SA_RESTART. In its place the old carrick had 66 programs in C with shared headers, and each took four seconds.
+Slice 5 has 118 programs, and 78 of them come in three parts. 40 are left out, to be written anew from the manual pages, and `../../src/early.rs` names them. One more isn't among the 118: `stopmatrix`, with three cases, in `../std-slice5d.x86_64.tar.xz` and `../std-slice5d.aarch64.tar.xz`. It asks what a stop, a continue and a signal with a handler do to a call that waits, also with SA_RESTART. In its place the old carrick had 66 programs in C with shared headers, and each took four seconds.
 
-- **`stopmatrix waits` asks all combinations.** 19 waits, and nine things that can happen to each. The old one had chosen some.
+- **`stopmatrix waits` asks all combinations.** 21 waits, and nine things that can happen to each. The old one had chosen some.
 - **It guesses no times.** The old one waited 900 ms to see whether a call had come back, and gave up with exit code 97 if the machine was too slow. A thread that sleeps says so in `/proc/<pid>/task/<tid>/stat`. After a stop it is woken in any case, so if it sleeps again, it waits on. The program looks twice, because a thread also sleeps for a moment at each call while `refuses` listens. That takes milliseconds.
 - **`stopmatrix clocks` needs time,** two seconds for each question, all side by side. Where it can, it compares with the time that the kernel can't have had, and not with a guess.
+- **`stopmatrix edges` has six lines that show how Linux does it.** Linux lets a call leave the kernel at a stop, and begins it again with what is left. A kernel whose threads stand still inside their wait can be right everywhere else and say something else here. So these lines are a case of their own, and a difference hides nothing else. Linux's answers stay the goal.
+- **Four answers that the manual pages don't lead one to expect:**
+  - A futex wait with a time gives EINTR after a handler, also with SA_RESTART. signal(7) says that it goes on, and that is right only without a time. After a mere stop it goes on in any case.
+  - A write that has put a part into the pipe comes back with that part after a mere stop. signal(7) says so for a handler only.
+  - `nanosleep` and `clock_nanosleep` write what is left after a mere stop, and go on. If that address isn't there, the sleep ends with EFAULT. nanosleep(2) speaks only of a handler.
+  - `ppoll`, `pselect6` and `sigsuspend` have a mask of their own. If a signal that it blocks comes during a stop, its handler runs, and the call still waits on. signal(7) says that these calls never go on after a handler.
 - **What isn't here:** `flock` and `fcntl` locks belong to slice 6, sockets to slices 7 and 8, and System V's queues and semaphores to a later one.
 
 ## What a record is worth

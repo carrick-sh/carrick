@@ -146,14 +146,19 @@ pub const EXCEPTIONS: &[Exception] = &[
     Exception {
         name: "fcntl",
         call: both(72, 25),
-        why: "fcntl: this case only has the C library's, in its `open`. The other one asks for itself",
-        whose: Cases(&["stopmatrix-clocks"]),
+        why: "fcntl: this case only has the C library's, in its `open`. `stopmatrix-waits` asks for itself",
+        whose: Cases(&["stopmatrix-clocks", "stopmatrix-edges"]),
     },
     Exception {
         name: "fstat",
         call: both(5, 80),
         why: "fstat: the standard library asks how long a file is, only to have enough room",
-        whose: Cases(&["etchostnamefile", "stopmatrix-clocks", "stopmatrix-waits"]),
+        whose: Cases(&[
+            "etchostnamefile",
+            "stopmatrix-clocks",
+            "stopmatrix-edges",
+            "stopmatrix-waits",
+        ]),
     },
     Exception {
         name: "futex",
@@ -208,6 +213,7 @@ pub const EXCEPTIONS: &[Exception] = &[
             "sharedanonfutexfork",
             "sleepers",
             "stopmatrix-clocks",
+            "stopmatrix-edges",
             "stopmatrix-waits",
             "tlsswitch",
         ]),
@@ -242,7 +248,12 @@ pub const EXCEPTIONS: &[Exception] = &[
             aarch64: None,
         },
         why: "pipe2: the C library then takes the older `pipe`, which arm64 doesn't have",
-        whose: Cases(&["execpipe", "stopmatrix-clocks", "stopmatrix-waits"]),
+        whose: Cases(&[
+            "execpipe",
+            "stopmatrix-clocks",
+            "stopmatrix-edges",
+            "stopmatrix-waits",
+        ]),
     },
     Exception {
         name: "epoll_create1",

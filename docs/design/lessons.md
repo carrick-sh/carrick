@@ -370,7 +370,7 @@ The kernel core has to survive each of these. *Allowed* lists every result Linux
 
 Repeat for every pair in table N1.
 
-**Allowed:** the handler runs promptly, every time. Then `read` on a pipe, `wait4` and futex waits restart under `SA_RESTART`, or else return EINTR. `poll`, `epoll_wait`, `sigsuspend`, sleeps, and `recv` with a receive timeout return EINTR always. An ignored signal wakes nobody.
+**Allowed:** the handler runs promptly, every time. Then `read` on a pipe, `wait4` and futex waits without a time restart under `SA_RESTART`, or else return EINTR. A futex wait with a time returns EINTR always, although signal(7) says otherwise: `stopmatrix` asked. `poll`, `epoll_wait`, `sigsuspend`, sleeps, and `recv` with a receive timeout return EINTR always. An ignored signal wakes nobody.
 **Old result:** never woke a thread waiting on the host (#4350, #4359), nor a parent whose child had exited (#4362). **Test:** N1.
 
 ### S4. The last CPU goes idle as work arrives

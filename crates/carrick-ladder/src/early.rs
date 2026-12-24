@@ -260,6 +260,11 @@ const SLICE_5: Early = Early {
             args: &["clocks"],
             ..Case::plain("stopmatrix")
         },
+        Case {
+            name: "stopmatrix-edges",
+            args: &["edges"],
+            ..Case::plain("stopmatrix")
+        },
     ],
     new: &["stopmatrix"],
     not_ready: &[
