@@ -322,10 +322,10 @@ fn a_case_for_later_keeps_no_slice_early() {
         _ => vec![1, 2],
     };
     let arch = TargetArch::X86_64;
-    let missing = slice.missing(arch, &BTreeSet::new(), calls_of);
-    assert_eq!(missing, BTreeSet::from([1]), "`accessx` can't pass yet");
     let missing = slice.missing(arch, &BTreeSet::from([1]), calls_of);
     assert_eq!(missing, BTreeSet::new(), "`openempty` is for later");
+    let missing = slice.missing(arch, &BTreeSet::new(), calls_of);
+    assert_eq!(missing, BTreeSet::from([1]), "`accessx` can't pass yet");
 
     for early in SLICES {
         for (name, why) in early.later {
