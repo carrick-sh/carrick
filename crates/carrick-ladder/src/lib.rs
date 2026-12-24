@@ -11,6 +11,8 @@ pub mod early;
 pub mod fake_cpu;
 #[cfg(not(target_os = "none"))]
 pub mod folder;
+#[cfg(not(target_os = "none"))]
+pub mod forms;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;

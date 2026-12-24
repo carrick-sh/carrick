@@ -118,6 +118,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
 | `again` | a program that goes on after ENOMEM, and after a child of its has been killed for want of memory. It makes sure that a refused call has done nothing | 2.8 |
 | `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
+| `in_a_child` | no program by itself, but a few instructions that go in front of one. They fork, the child goes on as the program, and its parent waits for it and says how it ended | 2.10 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
 
@@ -822,7 +823,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 
 *`sched_yield` came first.* It is `Cx::give_way`. `pipes`, `sleepers` and `exitfork` call it while they wait for something that another process has to do. If it did nothing, they would keep the CPU from that process until slice 4 brings time slices. Two loops like that at once had both CPUs of a small machine for ever (#4794). `a_yield_costs_exactly_this` counts the switches on one CPU. *Planted:* `AYieldKeepsTheCpu`.
 
-*Files:* `carrick-ladder/tests/ladder.rs`, `src/bin/against-docker.rs`.
+*Files:* `carrick-ladder/tests/ladder.rs`, `tests/forms.rs`, `src/forms.rs`, `src/bin/against-docker.rs`.
 
 | Test | What it shows |
 |---|---|
@@ -832,6 +833,16 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 | `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | the counts below, on one CPU and on two |
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
+
+**Every form of every program,** in `tests/forms.rs`. Each case of the slice's list runs on a machine of its own with two CPUs, first as process 1 and then as a child of it. For the second, `src/forms.rs` puts `in_a_child` in front of the program, in its file: the code and a longer table of segments come behind everything that was there, so the program finds itself where it always is, with the stack and the registers that a program starts with. Only process 1 forks there. So a program that becomes itself doesn't do that once more. Real Linux runs the same files, in `a_child_does_what_process_1_does`. There 68 of x86-64's 81 cases say in a child what they say as process 1, and need no second record. The other 13, and `mailboxregs` on arm64, ask for what only process 1 has: signals from inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each of those has a record of its own, such as `kills-in-a-child`. `groups` and `regroup` are all about process 1, and the numbers that they print would change from run to run in a child. So there they only say that they have to be process 1.
+
+A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. What such a program did wrong before it made that call shows only then.
+
+`UNFINISHED` in `src/programs.rs` names those that still lack something, 50 of 81 on x86-64. `no_unwritten_case` wants exactly these, for each form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.** The third form, after an `execve`, joins with F5.
+
+Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices. On our own arm64 CPU three cases take over 20 seconds each, and all others together two minutes. `TOO_SLOW` in `src/soft_arm64.rs` names them with their reasons, and only that CPU leaves them out. `inherits`, with some 11,500 processes one after the other, needs up to 20 seconds there in a child, so it alone has 60, and only there (`TAKES_LONGER`). How long each form took, and its longest case, stands in the log.
+
+*Planted:* `EverybodyIsProcess1`, `ACallGetsLost`, `AFinishedOneStaysListed`, `ANameWithoutACase`, `OnePlaceIsEverywhere`, `OneNeverEnds`, `ASlowOneIsNoCase`.
 
 **The storm has to be one.** A storm that is too small for two CPUs to do anything at the same moment shows nothing, and passes. So the test counts its meetings. Two calls meet if one of them has the kernel's lock at the moment when the other one wants it. The kernel has one lock under all its spinlocks, so then both have begun, neither is over, and two CPUs of the host really run. That two calls overlap in time isn't enough: on a host with one CPU they do that too, and there the test refuses to run.
 
@@ -1004,7 +1015,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 1. **The layout lock held alone for each broken page.** It is right, I think, but it stops every other fault and refused copy of that process meanwhile. For a large threaded program that forks, that may be too slow. Slice 4 will tell, and the fix stays inside one crate.
 2. **2.4 may be too large.** It has a loader, a first stack and a dozen calls. If it doesn't stay whole and small in review, the calls split from the loading.
 3. **Whether a fork can meet the target of twice Docker's time.** Nothing has been measured. `rewrite` pays a fault, a flush, a copy and four short holds of the kernel lock for each page *(inferred)*.
-4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. None of the listed programs does that, but `storm` mustn't either.
+4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. `init` and `kills` have one such child, so they need two CPUs until then. `storm` mustn't have any.
 5. **`families` as a model of an exit.** A fork beside a kill or a container's end has a few dozen orders, or some thousands with three CPUs, and all of 9 and 10 takes seconds. A whole exit takes the one kernel lock dozens of times, mostly to give memory back. So two exits side by side, as in 14, have far too many orders to try each. In `exits.rs` the processes do all but their family's part before they meet, and even that needs a limit: one or two forced switches. I tried three once, with a lock for each gate, for all but the one with two parents. All held.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.

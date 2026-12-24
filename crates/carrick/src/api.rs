@@ -81,6 +81,12 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// How often this has happened so far. For a test that has to know it while a program still runs, and may never end.
+    #[doc(hidden)]
+    pub fn count_so_far(&self, what: Count) -> u64 {
+        let all = self.0.link.counts();
+        all.get(what as usize).copied().unwrap_or_default()
+    }
     /// What each CPU has noted last, for a test that has to know what they did at the same moment.
     #[doc(hidden)]
     pub fn trace(&self) -> Vec<Vec<Noted>> {

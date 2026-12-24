@@ -1,6 +1,9 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
-use carrick_ladder::soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile};
+use carrick_ladder::{
+    programs::{TargetArch, slice_2},
+    soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile, slow_ones},
+};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
@@ -41,6 +44,14 @@ fn each_file_is_on_one_list() {
     );
     let gone: Vec<_> = once.difference(&there).collect();
     assert!(gone.is_empty(), "listed, and not there: {gone:?}");
+}
+
+/// Or the name would do nothing, and nobody would take it away.
+#[test]
+fn whoever_is_too_slow_is_a_case() {
+    let cases: BTreeSet<_> = slice_2(TargetArch::Aarch64).map(|case| case.name).collect();
+    let gone: Vec<_> = slow_ones().filter(|name| !cases.contains(name)).collect();
+    assert!(gone.is_empty(), "no case has these names: {gone:?}");
 }
 
 #[derive(Clone, Copy)]

@@ -1,0 +1,16 @@
+{
+  "program": "pidnsroot",
+  "arch": "aarch64",
+  "program_sha256": "0dc13b670616c5ae11460895fe21604795006e789e1bb871c72272ed60f429a4",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 96,
+  "stdout_sha256": "72d547c888bf0220e966c4ac0f5f04c39fe248d20691d66b411be528196143f0",
+  "stdout": "parent_is_init=true\nchild_parent_is_me=true\nwait_returned_child=true\nchild_pid_eq_fork_ret=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
