@@ -51,9 +51,12 @@ pub enum Count {
     /// Between the kernel and a program's memory, in either direction, however long it is. One that is tried again
     /// after a page was missing is still one.
     Copy,
+    /// Taken to repair a page, and given back unused: somebody else had done it meanwhile, or the repair came to nothing. It's
+    /// in `FrameOut` and in `FrameBack` too.
+    FrameUnused,
 }
 impl Count {
-    pub const ALL: usize = Count::Copy as usize + 1;
+    pub const ALL: usize = Count::FrameUnused as usize + 1;
 }
 
 crate::record! {
@@ -135,7 +138,7 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 17);
+    laid_out(Count::ALL == 18);
     laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 256);

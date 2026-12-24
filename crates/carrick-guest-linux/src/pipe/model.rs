@@ -31,6 +31,8 @@ enum Shape {
     TwoTurns,
     /// Ours, but nobody hears of what a write has put there before it failed.
     FailsInSilence,
+    /// Ours, but a write that goes on after a breath looks before it lines up, like a new one.
+    LooksAfterABreath,
     /// A free page is given to whoever sleeps, and is filled without a turn. A read that mustn't wait doesn't wait for
     /// a turn either.
     HandedOver,
@@ -105,6 +107,8 @@ struct Program {
     emptied: usize,
     /// It has the front of its line.
     front: bool,
+    /// It has left its line in the middle of its write, to let others have its CPU. The model does so once at most.
+    breathed: bool,
     said: Vec<Said>,
     /// Whose bytes it has read, in their order.
     got: String,
@@ -154,6 +158,7 @@ impl Pipe {
             done: 0,
             emptied: 0,
             front: false,
+            breathed: false,
             said: vec![],
             got: String::new(),
             dead: false,
@@ -282,6 +287,17 @@ impl Pipe {
         let pages = next.pages.len() + next.free;
         assert!(pages <= PAGES, "more pages than a pipe has: {next:?}");
         Some(next)
+    }
+    /// Instead of sleeping, a writer that has put something in leaves its line, and then stands behind the others there.
+    /// If it looked first, a short sleeper could miss the page that it has been waiting for, and never wake.
+    fn breathes(&self, who: usize, then: Step) -> Option<Pipe> {
+        let program = &self.programs[who];
+        let writes = matches!(program.todo.first(), Some(Write { waits: true, .. }));
+        let may = writes && program.done > 0 && !program.breathed && !program.dead;
+        let mut next = self.clone();
+        let its = &mut next.programs[who];
+        (its.step, its.front, its.breathed) = (then, false, true);
+        (may && program.step == Step::Sleeps).then_some(next)
     }
     fn reads(&mut self, who: usize, most: usize, waits: bool) {
         let left = most - self.programs[who].done;
@@ -456,6 +472,15 @@ fn ends(shape: Shape, start: &Pipe) -> BTreeSet<End> {
         if all.is_empty() {
             ends.insert(pipe.end());
         }
+        let then = match shape {
+            Shape::OneTurn => Some(Step::Lines),
+            Shape::LooksAfterABreath => Some(Step::Begins),
+            Shape::Whole | Shape::TwoTurns | Shape::FailsInSilence | Shape::HandedOver => None,
+        };
+        if let Some(then) = then {
+            let all_of_them = 0..pipe.programs.len();
+            all.extend(all_of_them.filter_map(|who| pipe.breathes(who, then)))
+        }
         if let Some(who) = pipe.may_kill {
             let mut next = pipe.clone();
             next.may_kill = None;
@@ -563,7 +588,8 @@ fn one_turn_is_as_good_as_linux() {
     }
     assert!(tried > 800, "only {tried} starts")
 }
-/// The two mistakes that the review found (#4697), one that this model found in the first mend, and a signal that is missing.
+/// The two mistakes that the review found (#4697), one that this model found in the first mend, a signal that is missing, and
+/// a breath in the wrong place.
 #[test]
 fn other_shapes_are_found_out() {
     let sleeps = |end: &End, who: usize| end.0[who].2 == "sleeps for ever";
@@ -589,6 +615,11 @@ fn other_shapes_are_found_out() {
     let start = Pipe::new(0, &[&[hole], &[read(PAGE)]]);
     let hangs = wrong(Shape::FailsInSilence, &start);
     assert!(hangs.iter().any(|end| sleeps(end, 1)), "{hangs:#?}");
+    // A long write breathes, and takes the page that a short sleeper would have found.
+    let long = [write(2 * PAGE + 1)];
+    let start = Pipe::new(0, &[&[write(1)], &long, &[read(PAGE)]]);
+    let hangs = wrong(Shape::LooksAfterABreath, &start);
+    assert!(hangs.iter().any(|end| sleeps(end, 0)), "{hangs:#?}");
     // Two readers, and the last writer has gone.
     let start = Pipe::new(3, &[&[read(3)], &[read(3).now()]]).closes();
     let again = wrong(Shape::HandedOver, &start);

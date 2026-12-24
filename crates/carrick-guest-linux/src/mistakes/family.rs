@@ -38,6 +38,18 @@ carrick_wire::mistakes! {
         "carrick-ladder the_first_child" says "a number is still taken",
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children, on 1 CPUs"];
+    /// A launch fails before its first process begins, and nobody expects that one's number to be there still. The whole
+    /// machine ends (#4758).
+    WhoNeverBeganStays => [
+        "carrick-guest-linux family::tests::a_family_that_never_begins_just_goes"
+            says "a number is still taken",
+        "carrick-ladder a_launch_without_memory_is_refused" says "a number is still taken"];
+    /// A family goes, and its first process lives. Nobody hears of it.
+    ALivingFirstJustGoes => ["carrick-guest-linux family::tests::nobody_goes_before_the_first"
+        says "and should stop with"];
+    /// A family goes, and a child was still to come. Nobody hears of it.
+    AnyNumberJustGoes => ["carrick-guest-linux family::tests::nobody_goes_before_a_child"
+        says "and should stop with"];
     /// After the highest number they begin again, and nobody looks whether a number is still taken.
     TwoHaveOneNumber => ["carrick-guest-linux family::tests::after_the_highest_number"
         says "the next ones that are free"];
