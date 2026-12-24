@@ -22,6 +22,8 @@ carrick_wire::mistakes! {
     FlagsSurviveAnExec => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// A new program has another stack for its handlers, somewhere in the memory of the old one.
     TheOtherStackStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A new program can't see that the old one's other stack had `SS_AUTODISARM`.
+    AnExecForgetsAFlag => ["carrick-ladder a_new_program_has_one_flag_of_the_old_stack" says "carrick's answers to"];
     /// A new program holds back no signal, whatever the old one held back.
     AnExecHoldsNothingBack => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
 }

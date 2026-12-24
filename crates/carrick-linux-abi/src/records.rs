@@ -623,22 +623,28 @@ impl SigStack {
             len,
         }
     }
-    /// What a new program has, and what `sigaltstack` says after somebody has disabled it.
+    /// What a program has that the host starts.
     pub const NONE: SigStack = SigStack::new(
         Word::ZERO,
         SigStackFlags(SigStackFlag::DISABLE.0),
         Word::ZERO,
     );
-    /// What Linux makes of one that a program passes. Of the flags only `AUTODISARM` stays, and `DISABLE`. Then nothing is
-    /// left of the place.
+    /// Nothing is left of the place then, but whether it had `AUTODISARM` can still be seen. sigaltstack(2) doesn't say so, and
+    /// Linux does it, for a program that wants no other stack any more and for the next one after an `execve`.
+    #[must_use]
+    pub fn disabled(self) -> SigStack {
+        let disarms = self.flags.only(SigStackFlag::AUTODISARM.into());
+        SigStack {
+            flags: disarms.with(SigStackFlag::DISABLE),
+            ..SigStack::NONE
+        }
+    }
+    /// What Linux makes of one that a program passes. Of the flags only `AUTODISARM` stays, and `DISABLE`.
     pub fn kept<C: Cpu>(self) -> Result<SigStack, Errno> {
         let disarms = self.flags.only(SigStackFlag::AUTODISARM.into());
         match self.flags.disables() {
             None => Err(Errno::EINVAL),
-            Some(true) => Ok(SigStack {
-                flags: disarms.with(SigStackFlag::DISABLE),
-                ..SigStack::NONE
-            }),
+            Some(true) => Ok(self.disabled()),
             Some(false) if self.is_long_enough::<C>() || wrong!(AnyStackIsLongEnough) => {
                 Ok(SigStack::new(self.base, disarms, self.len))
             }

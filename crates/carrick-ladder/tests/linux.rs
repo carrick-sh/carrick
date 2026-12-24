@@ -1137,6 +1137,39 @@ fn a_new_program_keeps_what_linux_lets_it_keep() {
     all.call(host::SYS_DUP, [0], EMFILE);
     everywhere([all.case()]);
 }
+/// The other stack goes with the old program, and one of its flags stays: whether a handler takes the stack away as it begins.
+/// sigaltstack(2) says nothing about that, but Linux does it, however often a program becomes another one.
+#[test]
+fn a_new_program_has_one_flag_of_the_old_stack() {
+    const DISARMS: u64 = 0x8000_0000;
+    const DISABLED: u64 = 2;
+    let (new, old) = (*TAKES, *GIVES);
+    let long = 1 << 16;
+    let cases = [
+        // What the old program says, one after the other, and the flags that the next one finds.
+        (&[[new, 0, long]][..], DISABLED),
+        (&[[new, DISARMS, long]], DISARMS | DISABLED),
+        (&[[new, DISARMS | 1, long]], DISARMS | DISABLED),
+        (&[[0, DISARMS | DISABLED, 0]], DISARMS | DISABLED),
+        // Only the last one counts.
+        (&[[new, DISARMS, long], [new, 0, long]], DISABLED),
+        (&[[new, DISARMS, long], [0, DISABLED, 0]], DISABLED),
+    ];
+    everywhere(cases.map(|(said, flags)| {
+        let mut all = Steps::default();
+        for stack in said {
+            all.put(new, stack);
+            all.call(host::SYS_SIGALTSTACK, [new, 0], 0);
+        }
+        for _ in 0..2 {
+            all.again();
+            all.put(old, &[JUNK; 3]);
+            all.call(host::SYS_SIGALTSTACK, [0, old], 0);
+            all.finds(old, &[0, flags, 0]);
+        }
+        all.case()
+    }))
+}
 /// A new program reads what the old one has written into a pipe: execve(2), pipe(7). The end that is there still has no
 /// close-on-exec, and the other one has. So nobody can write any more, and the reader comes to the end.
 #[test]
