@@ -498,12 +498,12 @@ impl<S: Sys> Files<S> {
 
 *Files:* `carrick-linux-abi/src/program.rs`, `carrick-guest-linux/src/{load,start,signal}.rs`, `carrick-kernel/src/{random,control}.rs`.
 
-- **A program that can go anywhere** (`static-pie`): the loader picks its place. 1.5c refuses one today, and says that it comes with exec in slice 3 *(code)*. D7 wants it here.
+- **A program that can go anywhere** (`static-pie`): the loader picks its place. All 32 listed programs for x86-64 that have a C library are of this kind, and none of those for arm64 is *(their headers)*. The place is 2^46 higher than the file says, in every run. The program sees to the addresses in its own memory itself.
 - **The first stack** gets what getauxval(3) lists and a static program needs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_BASE`, `AT_PAGESZ`, `AT_RANDOM`, `AT_EXECFN`, `AT_SECURE`, `AT_HWCAP` and the user and group ids. It is one mapping of 8 MiB whose pages come when touched, so it never has to grow.
-- **Calls that a program makes before `main`:** `arch_prctl`, through `Cx::extra`; `set_robust_list`, `get_robust_list`, `rseq`, `sigaltstack`, `rt_sigaction` and `rt_sigprocmask`, which remember; `prlimit64`, `uname`, `getrandom`, `umask`. A fork copies what is remembered, but for pending signals (fork(2)).
-- **The command buffer grows to 1 MiB,** and not to the 2 MiB of D7 (section 4, item 9).
+- **Calls that a program makes before `main`:** `arch_prctl`, through `Cx::extra`; `set_tid_address`, whose answer is a number of F4's; `set_robust_list`, `get_robust_list`, `rseq`, `sigaltstack`, `rt_sigaction` and `rt_sigprocmask`, which remember; `prlimit64`, `uname`, `getrandom`, `umask`. A fork copies what is remembered, but for pending signals (fork(2)).
+- **The command buffer has 1 MiB,** and not the 2 MiB of D7 (section 4, item 9). So the kernel needs 3 MiB at its start, because the buffer begins at a multiple of its length.
 
-*Tests:* `a_program_goes_anywhere`, `the_first_stack_is_linuxs` (a program prints it, less what is random), `two_programs_get_other_random_bytes`, `a_thread_pointer_survives_a_fork`. *Planted:* `NoProgramHeaders`, `SameBytesForAll`, `RelocatedTwice`.
+*Tests:* `a_program_goes_anywhere`, `a_moved_program_hears_where_it_is`, `random_bytes_stop_at_a_hole`, `random_bytes_of_any_kind`, `a_buffer_full_of_random_bytes`, `a_program_sets_its_thread_pointers`, and still to come: `the_first_stack_is_linuxs` (a program prints it, less what is random), `a_thread_pointer_survives_a_fork`. *Planted:* `NobodyMovesIt`, `NobodyAsksForTheAlignment`, `HeadersStayBehind`, `GetrandomTakesAnyFlag`, `EveryPieceIsTheSame`, `AHoleLosesTheCount`, `FsIsGs`, `ABadPointerIsForgotten`. The first plan's `RelocatedTwice` can't be planted, because the loader relocates nothing.
 
 *Yardstick:* `getrandomflags`, `rlimitresource`, `rlimitroundtrip`, `nofiledefault`, `robustlist`, `dsrconstantpool`, `syscallregpreserve`, `mailboxregs`, `nativex18`, `ctrel0`. Then those that waited for a C library: 2.1's, 2.2's and 2.3's, and with F4 `forkcow`, `forkheapalloc`, `forkhighva`, `clonestack`, `exitstatus127`, `budget_two_proc`, `waitexitstorm` and `execpermitchurn`.
 

@@ -37,4 +37,4 @@ pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{Start, place};
 use regs::CpuOf;
-pub use regs::LinuxRegs;
+pub use regs::{Base, LinuxRegs};
