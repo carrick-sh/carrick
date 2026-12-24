@@ -507,6 +507,27 @@ pub fn frame_at(at: UserVa) -> Option<Frame> {
     let (first, _) = lock(machine().cpu(here())).active?;
     look_up(first, Page::of(at.get()), in_ram).map(|(frame, _)| frame)
 }
+/// The program that runs here has a last page table for `at`. From now on a page is where the name of that table was, and no
+/// kernel should ever write one there. For a test that wants to see the kernel stop.
+pub fn put_page_among_tables(at: UserVa) {
+    let active = lock(machine().cpu(here())).active;
+    let (first, _) = active.expect("a program runs here");
+    let mut table = first;
+    for level in [3, 2, 1] {
+        let name = &in_ram(table)[Page::of(at.get()).place(level)];
+        let Entry::Table(next) = FakePte::decode(name.load(Acquire)) else {
+            panic!("there is no page table for {at:?} yet")
+        };
+        if level == 1 {
+            let rights = Rights {
+                write: true,
+                execute: false,
+            };
+            name.store(FakePte::encode(Entry::Page(next, rights)), Release)
+        }
+        table = next
+    }
+}
 /// Whatever this CPU does from now on, it looks for the entry again.
 pub(super) fn barrier() {
     lock(machine().cpu(here())).looked.clear()
