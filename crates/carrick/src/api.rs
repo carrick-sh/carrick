@@ -988,7 +988,7 @@ mod tests {
                 panic!("a machine has room for 32 GiB of images")
             };
             assert!(most <= 16 << 30, "{most:#x}");
-            with(2 << 20).expect("it was launched");
+            drop(with(2 << 20).expect("it was launched"));
             machine.shutdown(Duration::ZERO).expect("it stops");
         });
     }

@@ -133,11 +133,11 @@ impl Script {
         self.report(job, News::Ended(DONE))
     }
     fn end(self) -> LaunchSpec {
+        let payload = self.0.iter().flat_map(bytes_of).copied().collect();
         LaunchSpec {
-            personality: PERSONALITY,
-            payload: self.0.iter().flat_map(bytes_of).copied().collect(),
             stdout: PLENTY,
             stderr: PLENTY,
+            ..LaunchSpec::new(PERSONALITY, payload)
         }
     }
 }
