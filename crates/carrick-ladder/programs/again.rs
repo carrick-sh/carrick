@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 
-//! It goes on when there is no memory. After each ENOMEM it looks whether the call has really done nothing, and asks again. If
-//! a child is killed, another one does its work. So if memory is missing only once, all is as ever in the end.
+//! It goes on when there is no memory, and asks again. If that was a `fork` or a `write`, it first looks whether the call has
+//! really done nothing. If a child is killed, another one does its work. So if memory is missing only once, all is as ever.
 //!
 //! If a call still has none after a few tries, this ends with 2, so it always ends.
 //!

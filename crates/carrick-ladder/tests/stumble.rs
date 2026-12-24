@@ -5,10 +5,10 @@
 //! only in a build with planted mistakes:
 //! `RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo test -p carrick-ladder --test stumble`.
 //!
-//! **Which places are tried.** Each has a name: which thread comes there, what about, and how far that has come. A short
-//! program stumbles at every one. `forks` has hundreds of thousands, because it does the same thousands of times. Such a
-//! program stumbles at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
-//! and then at any others, for as long as its [`Budget`] lasts. The test prints the seed for what it does by chance.
+//! **Which places are tried.** Each has a name: which thread comes there, what about, and how far that has come. The programs in
+//! [`EVERYWHERE`] stumble at every one. `forks` has hundreds of thousands, because it does the same thousands of times. It and
+//! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
+//! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
 //! The threads may come in another order each time, because one CPU is faster than the other, or the host than the last time. So
 //! it may be that a run never gets to its place. The kernel says whether it did. If it did, it has to stumble there. If not, it
@@ -25,7 +25,9 @@
 //!
 //! **What this doesn't try.** Some things run out and aren't memory: the numbers of threads, streams and requests, and the
 //! addresses for kernel stacks. And if memory is really short, a program's buffer may get fewer pages than it wants, and not
-//! none.
+//! none. A place that comes up only in some runs is tried if it's on the list, and one run makes that. Another test has another
+//! list. And nobody looks here whether a refused `pipe2` has kept a number: `AReservedNumberIsLost` is planted for that, in
+//! `carrick-guest-linux`.
 //!
 //! **Which programs.** All of the slice's that carrick can run. Those that it can't are in [`NOT_YET`], and
 //! `whoever_runs_stumbles_too` fails as soon as one of them does.
@@ -92,9 +94,12 @@ const NOT_HERE: [(&str, &str); 3] = [
     ),
     ("limits", "its record is of another CPU"),
 ];
-/// It goes on when a call says ENOMEM and when it loses a child, and makes sure that nothing has come of it. So it does what it
-/// always does, and stumbles at each of its places, however long the others take.
+/// It goes on when a call says ENOMEM and when it loses a child, so it does what it always does. After a `fork` and a `write` that
+/// were refused, it also looks whether they have done anything all the same.
 const AGAIN: &str = "again";
+/// They stumble at each of their places, however long the others take. The second one is there for `execve`: whatever that wants
+/// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
+const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init"];
@@ -480,10 +485,11 @@ const fn exits(code: u32) -> End {
     }
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 16] = [
+const AFTER: [(&str, &[End]); 17] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
+    ("manyfiles", &[exits(0), exits(1)]),
     ("null", &[exits(0)]),
     ("pingpong", &[exits(0), exits(1)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
@@ -832,7 +838,7 @@ impl Trial<'_> {
             Stumble::WaitOnce => &[Spots::At],
         };
         let has_all = its.list.is_some();
-        let must = has_all && self.program.name == AGAIN;
+        let must = has_all && EVERYWHERE.contains(&self.program.name);
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
         loop {
