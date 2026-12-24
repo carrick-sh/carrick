@@ -7,7 +7,18 @@ use std::{
 };
 
 /// GitHub stops the job after ten minutes.
-const ALL: Duration = Duration::from_secs(400);
+const ALL: Duration = Duration::from_secs(330);
+
+/// Known to be slow, so they come last.
+const SLOW: [&str; 7] = [
+    "a_call_that_does_nothing_costs_nothing",
+    "a_token_between_two_cpus",
+    "a_token_beside_hello",
+    "the_toy_beside_hello",
+    "every_listed_program_ran",
+    "every_listed_program_ran_without_features",
+    "a_storm_on_more_cpus_than_the_host_has",
+];
 
 fn build(package: &str, file: &str) -> Option<String> {
     let start = Instant::now();
@@ -61,13 +72,15 @@ fn profile(built: &[(&str, &str, Option<String>)]) {
         return;
     };
     let home = concat!(env!("CARGO_MANIFEST_DIR"), "/../carrick-ladder");
+    // So that the kernel is built before.
+    sh(&format!("cd {home} && {exe} --exact hello_makes_exactly_these_requests | tail -2"));
     for test in [
         "a_call_that_does_nothing_costs_nothing",
         "a_token_between_two_cpus",
     ] {
         sh(&format!(
-            "cd {home} && perf record -e cpu-clock -F 499 -o /tmp/p.data -- timeout 15 {exe} --exact {test} 2>&1 | tail -3; \
-             perf report -i /tmp/p.data --no-children --stdio --percent-limit 0.6 -F overhead,sym 2>/dev/null | grep -v '^$' | head -70"
+            "cd {home} && perf record -e cpu-clock -F 499 -o /tmp/p.data -- timeout 10 {exe} --exact {test} 2>&1 | tail -3; \
+             perf report -i /tmp/p.data --no-children --stdio -F overhead,dso 2>/dev/null | grep -v '^$' | grep -v '^#' | head -5; perf report -i /tmp/p.data --no-children --stdio --percent-limit 0.6 -F overhead,sym 2>/dev/null | grep -v '^$' | head -70"
         ));
     }
 }
@@ -101,59 +114,49 @@ fn trial() {
         .map(|&(package, file)| (package, file, build(package, file)))
         .collect();
     profile(&built);
-    for cpus in ["0-3"] {
-        for (package, file, exe) in &built {
-            let Some(exe) = exe else { continue };
-            let home = format!("{}/../{package}", env!("CARGO_MANIFEST_DIR"));
-            let list = Command::new(exe)
-                .arg("--list")
-                .current_dir(&home)
-                .output()
-                .unwrap();
-            let list = String::from_utf8_lossy(&list.stdout).into_owned();
-            let (mut good, mut bad, mut sum) = (0, 0, Duration::ZERO);
-            for test in list.lines().filter_map(|line| line.strip_suffix(": test")) {
-                if begin.elapsed() > ALL {
-                    println!("TRIAL cpus {cpus} {file} {test}: no time left");
-                    continue;
-                }
-                let start = Instant::now();
-                let end = Command::new("timeout")
-                    .args([
-                        "25",
-                        "taskset",
-                        "-c",
-                        cpus,
-                        exe,
-                        "--exact",
-                        test,
-                        "--nocapture",
-                    ])
-                    .current_dir(&home)
-                    .output()
-                    .unwrap();
-                let took = start.elapsed();
-                sum += took;
-                let ok = end.status.success();
-                println!(
-                    "TRIAL cpus {cpus} {file} {test}: {} {took:.1?}",
-                    if ok { "ok" } else { "RED" }
-                );
-                if ok {
-                    good += 1;
-                } else {
-                    bad += 1;
-                    let all = [end.stdout, end.stderr].concat();
-                    let all = String::from_utf8_lossy(&all).into_owned();
-                    let lines: Vec<_> = all
-                        .lines()
-                        .filter(|line| !line.is_empty())
-                        .take(25)
-                        .collect();
-                    println!("{}\n{}", end.status, lines.join("\n"));
-                }
+    let cpus = "0-3";
+    let mut slow = Vec::new();
+    let one = |home: &str, exe: &str, file: &str, test: &str, limit: &str| {
+        let start = Instant::now();
+        let end = Command::new("timeout")
+            .args([limit, "taskset", "-c", cpus, exe, "--exact", test, "--nocapture"])
+            .current_dir(home)
+            .output()
+            .unwrap();
+        let (took, ok) = (start.elapsed(), end.status.success());
+        println!("TRIAL {file} {test}: {} {took:.1?}", if ok { "ok" } else { "RED" });
+        if !ok {
+            let all = [end.stdout, end.stderr].concat();
+            let all = String::from_utf8_lossy(&all).into_owned();
+            let lines: Vec<_> = all.lines().filter(|line| !line.is_empty()).take(25).collect();
+            println!("{}\n{}", end.status, lines.join("\n"));
+        }
+        (ok, took)
+    };
+    for (package, file, exe) in &built {
+        let Some(exe) = exe else { continue };
+        let home = format!("{}/../{package}", env!("CARGO_MANIFEST_DIR"));
+        let list = Command::new(exe).arg("--list").current_dir(&home).output().unwrap();
+        let list = String::from_utf8_lossy(&list.stdout).into_owned();
+        let (mut good, mut bad, mut sum) = (0, 0, Duration::ZERO);
+        for test in list.lines().filter_map(|line| line.strip_suffix(": test")) {
+            if SLOW.contains(&test) || begin.elapsed() > ALL {
+                slow.push((home.clone(), exe, *file, test.to_owned()));
+                continue;
             }
-            println!("TRIAL SUM cpus {cpus} {file}: {good} ok, {bad} red, {sum:.1?}");
+            let (ok, took) = one(&home, exe, file, test, "20");
+            sum += took;
+            good += u32::from(ok);
+            bad += u32::from(!ok);
+        }
+        println!("TRIAL SUM {file}: {good} ok, {bad} red, {sum:.1?}");
+    }
+    println!("TRIAL everything else took until {:.1?}", begin.elapsed());
+    for (home, exe, file, test) in slow {
+        if begin.elapsed() > ALL {
+            println!("TRIAL {file} {test}: left out");
+        } else {
+            one(&home, exe, file, &test, "90");
         }
     }
 }
