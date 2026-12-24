@@ -703,11 +703,12 @@ fn another_stack_is_remembered() {
     // All of the user half, so the program is on it, and nobody may change it then. A mistake in the new one comes later,
     // but for its place.
     let mut on_it = Steps::default();
-    on_it.put(new, &[1, 0, 1 << 47]);
+    let whole = if X86 { 1 << 47 } else { 1 << 48 };
+    on_it.put(new, &[1, 0, whole]);
     ask(&mut on_it, new, old, 0);
     on_it.finds(old, &DISABLED);
     for words in [
-        [1, 0, 1 << 47],
+        [1, 0, whole],
         [0x1000, 0, 1 << 16],
         [0, 2, 0],
         [0, 99, 0],
@@ -720,11 +721,11 @@ fn another_stack_is_remembered() {
     ask(&mut on_it, BAD, old, EFAULT);
     on_it.finds(old, &DISABLED);
     ask(&mut on_it, 0, old, 0);
-    on_it.finds(old, &[1, 1, 1 << 47]);
+    on_it.finds(old, &[1, 1, whole]);
 
     // Unless it's one that a handler takes away as it begins.
     let mut disarmed = Steps::default();
-    let whole = [1, DISARMS, 1 << 47];
+    let whole = [1, DISARMS, whole];
     disarmed.put(new, &whole);
     ask(&mut disarmed, new, old, 0);
     ask(&mut disarmed, new, old, 0);
