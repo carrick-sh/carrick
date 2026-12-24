@@ -17,6 +17,8 @@ pub struct PageNr(pub u64);
 ///
 /// The file may be damaged. So whoever reads a number in it checks that before it's used:
 /// [`Tables`](carrick_wire::image::Tables) does.
+///
+/// Bare: `all` is the packed file's bytes.
 #[derive(Clone, Copy)]
 pub struct ImageBytes {
     first: Frame,
@@ -56,6 +58,8 @@ impl ImageBytes {
     /// `None` if any of it is behind the end of this image, because a [`Piece`] doesn't say which image it's from.
     ///
     /// Only `carrick-files` calls it. Everybody else asks that crate for a file.
+    ///
+    /// Bare: bytes, as the packed file has them.
     pub fn piece(&self, what: Piece) -> Option<&'static [u8]> {
         let end = what.at().checked_add(what.len())?;
         if wrong!(APieceEndsAnywhere) {

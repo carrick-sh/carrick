@@ -4,9 +4,9 @@ use carrick_arch::{CpuId, Frame};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Host, Setup, Step},
-    hosted::{CODE, HERE, LEAVE, PAGE, Slow, boot, code, launch_in, short, stop, write},
+    hosted::{CODE, LEAVE, PAGE, Slow, boot, code, launch_in, short, stop, write},
     one_each::own_errands,
-    toy::{FORK, READ_FIRST, START_BESIDE, TOY},
+    toy::{FORK, PASS, READ_FIRST, START, TOY},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_machine::RAM_BASE;
@@ -31,7 +31,9 @@ fn image(bytes: &[u8]) -> Image {
     file.expect("nobody has that name");
     Image::of(packer).expect("room for a small file")
 }
-const READ: Step = Step::Call([READ_FIRST, HERE, 1024]);
+/// The toy's stack, behind its code. No step uses it, and nobody may write to the code.
+const STACK: u64 = CODE + PAGE as u64;
+const READ: Step = Step::Call([READ_FIRST, STACK, 1024]);
 
 /// Two images are mapped, and each program finds the file of its own, also one that has started another, or goes on twice.
 /// One without an image finds nothing.
@@ -42,7 +44,7 @@ fn each_program_reads_its_own_image() {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
         let (first, second) = (b"this is the first image\n", b"and this is another one\n");
         let len = first.len();
-        let reads = [READ, write(HERE, len), LEAVE];
+        let reads = [READ, write(STACK, len), LEAVE];
         let mut says = |host: &mut Host, image: Option<&Range<Gpa>>, job, code: &[u8]| {
             launch_in(host, TOY, image, job, [0, job, 0], code);
             slow.serve(host, |_, _| ());
@@ -58,11 +60,14 @@ fn each_program_reads_its_own_image() {
         let none = says(&mut host, None, 4, &code(&reads));
         assert_eq!(none, [0; 24], "it has no image, and reads one");
 
-        let twice = [&[Step::Call([FORK, 0, 0])][..], &reads].concat();
+        // The container ends with the first of the two. It passes the token twice, so the other one has passed it once
+        // before that, and has written.
+        let pass = Step::Call([PASS, 0, 0]);
+        let twice = [Step::Call([FORK, 0, 0]), READ, reads[1], pass, pass, LEAVE];
         let both = says(&mut host, Some(&other), 5, &code(&twice));
         assert_eq!(both, second.repeat(2), "a copy has the same image");
         let child = code(&reads);
-        let start = |at: u64| Step::Call([START_BESIDE, at, child.len() as u64]);
+        let start = |at: u64| Step::Call([START, at, child.len() as u64]);
         let own = |at| code(&[start(at), LEAVE]);
         let at = CODE + own(0).len() as u64;
         let parent = [own(at), child.clone()].concat();
@@ -157,7 +162,7 @@ fn the_file(image: &ImageBytes) -> (Tables, Piece) {
         let name: PackedName = record(image, tables.name(root.name(n)?));
         match what(name.node())? {
             What::File(bytes) => Some(bytes),
-            _ => None,
+            What::Folder(_) | What::Link(_) | What::Special => None,
         }
     });
     (tables, files.next().expect("the file"))
