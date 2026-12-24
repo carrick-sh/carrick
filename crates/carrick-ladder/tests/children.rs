@@ -593,9 +593,10 @@ fn kernel_memory_comes_back() {
     const TABLES: u64 = 64;
     // The host may not have answered yet that the last output is closed. It has up to 16 pages, and a few pieces of the heap.
     const OUTPUT: u64 = 24;
-    // The second program finds what the first one left. The first may have left none of the heap's pages, and 8 stacks. The
-    // second has fewer children, because each has its pipes too, so it needs no new page table.
-    const MORE: u64 = HEAP + 7 * 4 + OUTPUT;
+    // The second program finds what the first one left. That was at most 16 frames less than its own, on 388 machines with 1, 2
+    // and 4 CPUs, on x86-64 and on an M4 (#4863). The first may also leave 8 stacks and the second 15, which are 28 frames more.
+    // Those two have only been seen the other way round, or between other programs. So there is room for 28 and for 12.
+    const MORE: u64 = 7 * 4 + 12;
     alone(|| {
         for cpus in [1, 2] {
             let machine = machine(cpus, MEMORY);
