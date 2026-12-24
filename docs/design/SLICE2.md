@@ -799,10 +799,9 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 ### 2.10 The storm, the counts, and Docker (A, and the director)
 
-*Files:* `carrick-ladder/tests/ladder.rs`, `tests/forms.rs`, `src/forms.rs`, `src/bin/against-docker.rs`.
-*`sched_yield` came first:* it is `Cx::give_way`, and `storm` needs it. A grandchild asks for its parent again and again until that one has ended, and calls `sched_yield` in between. If two such parents wait for a CPU, their children would have both CPUs of a small machine for ever, until slice 4 brings time slices. `a_yield_costs_exactly_this` counts the switches on one CPU. *Planted:* `AYieldKeepsTheCpu`.
+*Files:* `carrick-ladder/tests/children.rs`, `tests/forms.rs`, `src/{forms,meetings,times}.rs`, `src/bin/against-docker.rs`.
 
-*Files:* `carrick-ladder/tests/ladder.rs`, `src/bin/against-docker.rs`.
+*`sched_yield` came first:* it is `Cx::give_way`, and `storm` needs it. A grandchild asks for its parent again and again until that one has ended, and calls `sched_yield` in between. If two such parents wait for a CPU, their children would have both CPUs of a small machine for ever, until slice 4 brings time slices. `a_yield_costs_exactly_this` counts the switches on one CPU. *Planted:* `AYieldKeepsTheCpu`.
 
 | Test | What it shows |
 |---|---|
@@ -812,36 +811,37 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
-**Every form of every program,** in `tests/forms.rs`. Each case of the slice's list runs on a machine of its own with two CPUs, first as process 1 and then as a child of it. For the second, `src/forms.rs` puts `in_a_child` in front of the program, in its file: the code and a longer table of segments come behind everything that was there, so the program finds itself where it always is, with the stack and the registers that a program starts with. Only process 1 forks there. So a program that becomes itself doesn't do that once more. Real Linux runs the same files, in `a_child_does_what_process_1_does`. There 53 of x86-64's 61 cases say in a child what they say as process 1, and need no second record. The other eight, and `mailboxregs` on arm64, ask for what only process 1 has: signals from inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each of those has a record of its own, such as `kills-in-a-child`.
+**Every form of every program,** in `tests/forms.rs`. Each case of the slice's list runs on a machine of its own with two CPUs: as process 1, as a child of it, and as what a child becomes by an `execve`. For the second, `src/forms.rs` puts `in_a_child` in front of the program, in its file: the code and a longer table of segments come behind everything that was there, so the program finds itself where it always is, with the stack and the registers that a program starts with. Only process 1 forks there. So a program that becomes itself doesn't do that once more. Real Linux runs the same files, in `a_child_does_what_process_1_does`. There 53 of x86-64's 61 cases say in a child what they say as process 1, and need no second record. The other eight, and `mailboxregs` on arm64, ask for what only process 1 has: signals from inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each of those has a record of its own, such as `kills-in-a-child`. For the third form, `runs_it` forks, its child becomes the program, and it passes on how that ended. An `execve` changes nothing of what a child says, so there are no records of its own for that: `an_exec_makes_no_difference` asks real Linux.
 
 A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. What such a program did wrong before it made that call shows only then.
 
-`UNFINISHED` in `src/programs.rs` names those that still lack something, 47 of 61 on x86-64. `no_unwritten_case` wants exactly these, in both forms. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.** The third form, after an `execve`, joins with F5.
+`UNFINISHED` in `src/programs.rs` names those that still lack something, 47 of 61 on x86-64. `no_unwritten_case` wants exactly these, in all three forms. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.**
 
 Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices.
 
-*Planted:* `EverybodyIsProcess1`, `ACallGetsLost`, `AFinishedOneStaysListed`, `OneNeverEnds`.
+*Planted:* `EverybodyIsProcess1`, `ACallGetsLost`, `AFinishedOneStaysListed`, `OneNeverEnds`, and `OrphansGoToTheirGrandparent`. In a kernel with the last one, every program still says what it should as process 1, and only the second form notices.
 
 **The storm has to be one.** A storm that is too small for two CPUs to do anything at the same moment shows nothing, and passes. So the test counts its meetings. Two calls meet if one of them has the kernel's lock at the moment when the other one wants it. The kernel has one lock under all its spinlocks, so then both have begun, neither is over, and two CPUs of the host really run. That two calls overlap in time isn't enough: on a host with one CPU they do that too, and there the test refuses to run.
 
 Whoever takes the lock in a checked build says which CPU it is and how many notes that one has made. A CPU that finds the lock taken notes both in its trace ring. Which calls those were follows from the other notes of the two, without looking at a clock: each CPU notes when a program leaves for the kernel, from where, and when it goes on. `storm` makes each kind of call from one place, and `storm places` says which. What a CPU does between two threads belongs to no call. The kernel that ships has none of this.
 
-On four CPUs, one storm begins after the other until two exits, two forks, a fork and an exit, a wait and an exit, and a wait and a fork have each met a thousand times. Two waits may never meet, because only process 1 waits. If a program doesn't end, the test says in which call each thread was last, and what the CPUs did.
+On four CPUs, one storm begins after the other until all 12 pairs of `exit`, `fork`, `execve`, `wait4` and `kill` that can meet have done so a thousand times each. For a kill beside an exit or a fork it's 300, because only process 1 kills, and it does that 800 times in a storm. Two waits may never meet, because only process 1 waits. In the whole storm so many children become other programs that two exits seldom meet, so each second one has only the first two kinds (`storm-exit-orphan`). If a program doesn't end, the test says in which call each thread was last, and what the CPUs did.
 
-`storm` has 2,000 children in four kinds: one ends, one leaves an orphan to process 1, one is killed, and one becomes another program. Process 1 knows them by the numbers that `fork` gave it, and each has to end with its own code. After every 32 it waits until nobody is left, so that an end that nobody heard can't be made good by the next one. The first two kinds run now (`storm-exit-orphan`), and the others join with `kill` and `execve`.
+`storm` has 2,000 children in five kinds: one ends, one leaves an orphan to process 1, one sleeps until it is killed, one becomes another program, and one does that again and again until it is killed in the middle of it. Two of a kind come one after the other, so that these can meet each other too. Process 1 kills a child when it needs that one's place for the next, so kills fall among forks and ends. It knows its children by the numbers that `fork` gave it, and each has to end with its own code, or by the kill. After every 32 it waits until nobody is left, so that an end that nobody heard can't be made good by the next one.
 
 | Row of section 5 | In the storm |
 |---|---|
-| 12, 14 | counted, and each status has to reach the right parent |
+| 12, 14, 16 | counted, and each status has to reach the right parent |
 | 13 | it happens, but looks like any other fork and exit |
-| 5, 18, 21 | they happen, and nobody counts them |
-| 9, 11, 15, 16, 17, 19, 20 | not before `kill` and `execve` join. Then those have to meet too |
+| 5, 17, 18, 21 | they happen, and nobody counts them |
+| 19 | a child is killed as it sleeps in a `read`, or before it has come so far. Nobody counts which |
+| 9, 11, 15, 20 | never: nobody is killed who forks or hasn't begun, and only process 1 kills and waits. `strikes` arranges them (2.7), and 11 is in `ends kill` |
 | 10, 25 | never: process 1 is the last to end |
 | the others | they need two CPUs in one process, or have tests that arrange them |
 
 *Planted:* `TwoSwapTheirEnds`, `EveryWaitSays1`, `AnEndIsntSeen`, `OrphansComeBeforeTheirParentGoes`, `TheLastOneStillHasTheLock`, and for the counting itself `ANewChildForks`, `SleepersAreStillAtIt`, `WhoeverHasTheLockIsInACall` and `AStormBeginsWithTheLastOne`.
 
-**How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. So far a child can only exit. Each other kind of end joins with its piece.
+**How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. Each of the four kinds of end does that by itself, on one CPU and on four.
 
 `COUNT` doesn't see what the host still has to do. A stream whose `Close` it hasn't answered is still out. So no program with a pipe or a file may end just before a count. Here the parents live until the last one, and the toy's own output stays in the machine's own process, where the answer comes before the CPU sleeps. The kernel that ships has no `COUNT` and nothing that it needs, and a test looks at that file. Whether ends and forks really met is for `storm` to say, not for this test.
 
