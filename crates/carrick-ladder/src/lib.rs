@@ -13,6 +13,8 @@ pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
 pub mod kernels;
+#[cfg(not(target_os = "none"))]
+pub mod lanes;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]

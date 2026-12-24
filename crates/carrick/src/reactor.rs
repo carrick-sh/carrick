@@ -800,14 +800,20 @@ mod tests {
             pipes.thread.join().unwrap();
         }
     }
-    /// The last bytes come right before the word that it's over. In each round this is a little later. We still have
-    /// our end of the pipe, so it never ends.
+    /// The last bytes come right before the word that it's over, and once the reader has taken all that was there. In
+    /// each round this is a little later. We still have our end of the pipe, so it never ends.
     #[test]
     fn whatever_came_before_the_end_is_read() {
         for round in 0..2_000 {
             let (near, mut reader) = Near::new().unwrap();
             let (wake, woken) = Wake::new().unwrap();
+            let pipe = reader.try_clone().unwrap();
+            assert_eq!(write_some(&near.file, b"first, ").unwrap(), 7);
             let reads = thread::spawn(move || read_until(woken, [None, Some(&mut reader)]));
+            // A reader that hasn't begun would find everything at once, whatever it does wrong.
+            while unread(&pipe) > 0 {
+                thread::yield_now();
+            }
             let start = Instant::now();
             while start.elapsed() < Duration::from_nanos(200) * (round % 400) {
                 std::hint::spin_loop();
@@ -816,8 +822,19 @@ mod tests {
             wake.wake();
             let [none, all] = reads.join().unwrap().unwrap();
             assert_eq!(none, b"");
-            assert_eq!(all, b"last", "the last bytes of round {round} stay there");
+            assert_eq!(
+                all, b"first, last",
+                "the last bytes of round {round} stay there"
+            );
         }
+    }
+    /// So many bytes wait in this pipe.
+    fn unread(pipe: &PipeReader) -> libc::c_int {
+        let mut count = 0;
+        // SAFETY: it writes one number, and `count` is one.
+        let done = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut count) };
+        assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        count
     }
     #[test]
     fn a_write_that_moves_nothing_is_an_error() {

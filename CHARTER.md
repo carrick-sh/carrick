@@ -128,12 +128,16 @@ straight after the proof.
 
 - The guest offering virtualization to its own programs (`/dev/kvm`).
 - The NT personality. The neutral core is checked against its needs on paper
-  before the core is built, including running beside Linux.
+  before the core is built, including running beside Linux. One small trial
+  comes right after slice 2: a Windows program that prints a line and ends, next
+  to a Linux one (#4699). It is there to find where the core is shaped like Linux
+  by accident. Real work on NT waits for slice 5.
 - A C interface.
 
 ## Guarding against the second-system trap
 
-- Anything not on this page is out of scope until the first proof passes.
+- Anything not on this page is out of scope until the first proof passes. The NT
+  trial above is the only exception (owner, 2026-12-23).
 - The first proof is built as thin slices that run real programs. No subsystem
   is finished before something uses it.
 - Every rule we rely on is a type or a test, not a paragraph.
