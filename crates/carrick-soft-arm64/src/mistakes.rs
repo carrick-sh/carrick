@@ -32,5 +32,7 @@ carrick_wire::mistakes! {
     OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A block goes, and a link to it still holds its memory.
     LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
+    /// The same, for the address spaces that aren't running.
+    LinksKeepBlocksElsewhere => ["carrick-soft-arm64 a_block_goes_from_every_address_space" says "links hold what has gone"] only_on "aarch64-linux";
     KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";
 }
