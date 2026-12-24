@@ -3,9 +3,9 @@
 
 //! What waits for a program, and which signal it dies of, when signals come in any order.
 //!
-//! Each line is a child that does random things to itself, and says after each what waits for it: sigpending(2). It says what it
-//! does before it does it, because that may be its end. All numbers of signals are decimal, and all sets are hexadecimal with
-//! signal 1 as the lowest bit, as the kernel has them.
+//! On each line process 1 does one random thing to itself, and then a child does many. Both say what they do before they do it,
+//! because that may be their end, and after it what waits for them: sigpending(2). All numbers of signals are decimal, and all sets
+//! are hexadecimal with signal 1 as the lowest bit, as the kernel has them.
 //!
 //! | | |
 //! |---|---|
@@ -13,11 +13,11 @@
 //! | `i15`, `d15` | it ignores this signal, or wants the default |
 //! | `k15`, `t15` | it sends this signal to its process, or to its thread |
 //! | `:SET` | what waits after that |
-//! | `!15` | its parent hears that this signal ended it. `.` is its own end |
+//! | <code>\|</code> | from here on it's the child. First it says what waits already |
+//! | `!15` | process 1 hears that this signal ended the child. `.` is the child's own end |
 //!
-//! The last line is process 1 itself, to which none of that can do anything.
-//!
-//! SIGTSTP is always ignored, because nothing here can go on once it has stopped.
+//! SIGTSTP is always ignored, because nothing here can go on once it has stopped. And process 1 doesn't ignore SIGCHLD, because
+//! then no child would wait for it: wait(2).
 
 use core::{arch::asm, panic::PanicInfo};
 #[panic_handler]
@@ -96,6 +96,8 @@ fn must(answer: i64) -> u64 {
 const SIGNALS: [u64; 12] = [1, 13, 15, 40, 3, 6, 11, 31, 17, 18, 28, SIGTSTP];
 const SIGTSTP: u64 = 20;
 const SIGCHLD: u64 = 17;
+const DEFAULT: u64 = 0;
+const IGNORE: u64 = 1;
 const LINES: u64 = 400;
 
 /// The same row of numbers each time: a linear congruential generator, with a multiplier and an increment from Knuth.
@@ -150,71 +152,72 @@ fn wants(signal: u64, action: u64) {
     let action = [action, 0, 0, 0];
     must(call(RT_SIGACTION, [signal, action.as_ptr() as u64, 0, 8]));
 }
-/// So many random things, and what waits after each.
-fn acts(chance: &mut Chance, steps: usize) {
-    const DEFAULT: u64 = 0;
-    const IGNORE: u64 = 1;
-    let me = must(call(GETPID, []));
-    wants(SIGTSTP, IGNORE);
-    let first = chance.set(2);
-    for step in 0..steps {
-        let mask = |letter, how: u64, set: u64| {
-            says(letter, set, 16);
-            must(call(RT_SIGPROCMASK, [how, &raw const set as u64, 0, 8]));
-        };
-        match chance.next(12) {
-            // Something is held back from the start, or most lines would be short.
-            _ if step == 0 => mask(b'=', 2, first),
-            0 => mask(b'=', 2, chance.set(2)),
-            1 | 2 => mask(b'+', 0, chance.set(4)),
-            3 => mask(b'-', 1, chance.set(6)),
-            4 => {
-                let signal = chance.signal();
-                says(b'i', signal, 10);
-                wants(signal, IGNORE)
-            }
-            5 => {
-                let signal = chance.signal();
-                if signal != SIGTSTP {
-                    says(b'd', signal, 10);
-                    wants(signal, DEFAULT)
-                }
-            }
-            6..=8 => {
-                let signal = chance.signal();
-                says(b'k', signal, 10);
-                must(call(KILL, [me, signal]));
-            }
-            _ => {
-                let signal = chance.signal();
-                says(b't', signal, 10);
-                must(call(TKILL, [me, signal]));
-            }
+/// What waits for it now.
+fn waits() {
+    let mut set = 0u64;
+    must(call(RT_SIGPENDING, [&raw mut set as u64, 8]));
+    says(b':', set, 16);
+    say(b" ")
+}
+/// One random thing.
+fn acts(chance: &mut Chance, me: u64) {
+    let mask = |letter, how: u64, set: u64| {
+        says(letter, set, 16);
+        must(call(RT_SIGPROCMASK, [how, &raw const set as u64, 0, 8]));
+    };
+    let signal = chance.signal();
+    match chance.next(12) {
+        0 => mask(b'=', 2, chance.set(2)),
+        1 | 2 => mask(b'+', 0, chance.set(4)),
+        3 => mask(b'-', 1, chance.set(6)),
+        4 if me != 1 || signal != SIGCHLD => {
+            says(b'i', signal, 10);
+            wants(signal, IGNORE)
         }
-        let mut waits = 0u64;
-        must(call(RT_SIGPENDING, [&raw mut waits as u64, 8]));
-        says(b':', waits, 16);
-        say(b" ")
+        5 if signal != SIGTSTP => {
+            says(b'd', signal, 10);
+            wants(signal, DEFAULT)
+        }
+        6..=8 => {
+            says(b'k', signal, 10);
+            must(call(KILL, [me, signal]));
+        }
+        _ => {
+            says(b't', signal, 10);
+            must(call(TKILL, [me, signal]));
+        }
     }
+    waits()
 }
 
 extern "C" fn main(_: *const u64) -> ! {
+    wants(SIGTSTP, IGNORE);
     let mut chance = Chance(1);
-    for line in 0..LINES {
+    for line in 1..=LINES {
+        acts(&mut chance, 1);
+        say(b"| ");
         if must(call(CLONE, [SIGCHLD])) == 0 {
-            acts(&mut Chance(1 + line), 24);
+            let me = must(call(GETPID, []));
+            waits();
+            let mut chance = Chance(line);
+            for _ in 0..24 {
+                acts(&mut chance, me)
+            }
             exit(0)
         }
         let mut status = 0u32;
         must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
         // Without the bit for a core file, which depends on the machine: core(5).
         match status & 0x7f {
-            0 => say(b"."),
-            by => says(b'!', by.into(), 10),
+            0 => say(b". "),
+            by => {
+                say(b" ");
+                says(b'!', by.into(), 10);
+                say(b" ")
+            }
         }
+        waits();
         say(b"\n")
     }
-    acts(&mut chance, 400);
-    say(b"\n");
     exit(0)
 }

@@ -26,7 +26,7 @@ pub(crate) struct OfProcess<S: Sys> {
     all: Locked<Signals<S>, SignalsL, S>,
 }
 /// Until slice 4 a process has one thread, so what is a thread's is in here once.
-pub(super) struct Signals<S: Sys> {
+struct Signals<S: Sys> {
     actions: Actions<S>,
     /// It's process 1 of its container. No signal from in there does anything to that one unless it has a handler for it, not even
     /// SIGKILL: pid_namespaces(7).
@@ -79,7 +79,7 @@ pub(crate) enum To {
 }
 /// What becomes of a signal at the moment when it's sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Now {
+enum Now {
     /// It waits, or nobody will ever hear of it.
     Nothing,
     /// The process ends of it, whatever comes later.
@@ -90,7 +90,7 @@ pub(super) enum Now {
     Stops,
 }
 impl<S: Sys> Signals<S> {
-    pub(super) fn new(at: &mut At<'_, Top>, is_first: bool) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>, is_first: bool) -> Result<Self, NoMemory> {
         Ok(Signals {
             actions: Actions::new(at)?,
             is_first,
@@ -116,7 +116,7 @@ impl<S: Sys> Signals<S> {
     }
     /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one
     /// waits too, because by the time it is let through, the process may want something else.
-    pub(super) fn gets(&mut self, signal: Signal, to: To) -> Now {
+    fn gets(&mut self, signal: Signal, to: To) -> Now {
         self.takes_back(signal);
         let now = if self.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
             Now::Nothing
@@ -140,23 +140,49 @@ impl<S: Sys> Signals<S> {
     fn takes_back(&mut self, signal: Signal) {
         let gone = match signal {
             Signal::SIGCONT => SignalSet::that_stop(),
+            _ if wrong!(AStopKeepsTheContinue) => return,
             _ if signal.does() == Does::Stops => Signal::SIGCONT.into(),
             _ => return,
         };
         self.for_thread = self.for_thread.without(gone);
         self.for_process = self.for_process.without(gone)
     }
+    /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
+    fn child_has_ended(&mut self) {
+        if self.actions.of(Signal::SIGCHLD).handler == SigAction::IGNORE
+            && !wrong!(IgnoredSigchldWaits)
+        {
+            return;
+        }
+        let now = self.gets(Signal::SIGCHLD, To::Process);
+        check(now == Now::Nothing, "SIGCHLD does something")
+    }
+    /// What the thread holds back from now on. What it no longer does, it takes before it goes on.
+    fn changes_mask(&mut self, how: MaskChange, these: SignalSet) -> Now {
+        self.held_back = how.of(self.held_back, these);
+        if self.has_any() && !wrong!(UnblockDoesntLook) {
+            Now::TakeIt
+        } else {
+            Now::Nothing
+        }
+    }
     /// The next one that ends the process. Whatever would come before it and does nothing is gone.
-    pub(super) fn takes(&mut self) -> Option<Signal> {
+    fn takes(&mut self) -> Option<Signal> {
         loop {
             let own = self.for_thread.without(self.held_back);
-            let waits = if own.is_empty() {
+            let shared = self.for_process.without(self.held_back);
+            let last = wrong!(ProcessBeforeThread) && !shared.is_empty();
+            let waits = if own.is_empty() || last {
                 &mut self.for_process
             } else {
                 &mut self.for_thread
             };
             let all = waits.without(self.held_back);
-            let mistakes = all.and(SignalSet::of_mistakes());
+            let mistakes = if wrong!(TheLowestIsAlwaysFirst) {
+                SignalSet::EMPTY
+            } else {
+                all.and(SignalSet::of_mistakes())
+            };
             let next = mistakes.lowest().or_else(|| all.lowest())?;
             *waits = waits.without(next.into());
             match self.does(next) {
@@ -167,17 +193,17 @@ impl<S: Sys> Signals<S> {
         }
     }
     /// Whether the thread has any to take.
-    pub(super) fn has_any(&self) -> bool {
+    fn has_any(&self) -> bool {
         let all = self.for_thread.with(self.for_process);
         !all.without(self.held_back).is_empty()
     }
     /// sigpending(2)
-    pub(super) fn waiting(&self) -> SignalSet {
+    fn waiting(&self) -> SignalSet {
         self.for_thread.with(self.for_process).and(self.held_back)
     }
     /// If the signal does nothing from now on, one that waits is gone, also one that is held back: sigaction(2), "POSIX.1-2001
     /// specifies", and #4698, fact 5.
-    pub(super) fn wants(&mut self, signal: Signal, new: SigAction) -> SigAction {
+    fn wants(&mut self, signal: Signal, new: SigAction) -> SigAction {
         let old = mem::replace(self.actions.of(signal), new);
         let nothing = match new.handler {
             SigAction::IGNORE => true,
@@ -211,6 +237,10 @@ impl<S: Sys> OfProcess<S> {
         });
         let all = Locked::new(copy);
         Ok(OfProcess { all })
+    }
+    /// Its child sends it SIGCHLD. By default that does nothing, and so it disturbs nobody.
+    pub(crate) fn child_has_ended(&self, at: &mut At<'_, FamilyL>) {
+        self.all.with(at, |all, _| all.child_has_ended())
     }
     /// One of its container's programs sends it a signal, and `it` is what it runs on.
     pub(crate) fn gets(
@@ -437,11 +467,9 @@ pub(crate) fn rt_sigprocmask<S: Sys>(
     let thread = cx.thread();
     let old = me.signals().all.with(&mut cx.at, |all, at| {
         let old = all.held_back;
-        if let Some((how, these)) = change {
-            all.held_back = how.of(old, these)
-        }
-        // What it no longer holds back, it takes before it goes on.
-        if all.has_any() && !wrong!(UnblockDoesntLook) {
+        if let Some((how, these)) = change
+            && all.changes_mask(how, these) == Now::TakeIt
+        {
             thread.post(at, SIGNAL)
         }
         old
@@ -506,3 +534,6 @@ where
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

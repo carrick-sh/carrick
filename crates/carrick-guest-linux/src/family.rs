@@ -151,7 +151,11 @@ impl<S: Sys> Known<S> {
             Person::Comes | Person::Left => stop("a process leaves that isn't there"),
         };
         match parent.and_then(|parent| self.living(parent)) {
-            Some(parent) => parent.children.with(at, |all, _| all.ends(pid, how)),
+            // The signal first: whoever has got the status finds it there (#4694, fact 12).
+            Some(parent) => {
+                parent.signals.child_has_ended(at);
+                parent.children.with(at, |all, _| all.ends(pid, how))
+            }
             None => drop(self.people.remove(&pid)),
         }
         gone
@@ -218,7 +222,12 @@ impl<'a, S: Sys> Leaving<'a, S> {
                     *parent = first.as_ref().map(|first| first.pid);
                 }
                 Some(Person::Left) if first.is_none() => drop(known.people.remove(&pid)),
-                Some(Person::Left) => {}
+                // Its new parent hears of it, though it ended before (#4694, fact 13).
+                Some(Person::Left) => {
+                    if let Some(first) = &first {
+                        first.signals.child_has_ended(at)
+                    }
+                }
                 Some(Person::Comes) | None => stop("a child that nobody knows"),
             }
             if let Some(first) = &first {
