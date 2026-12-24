@@ -82,7 +82,15 @@ pub fn not_asked_yet(list: &[&str], lacking: &BTreeMap<&str, Vec<&str>>) -> Vec<
 }
 
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
-pub const NEED_NOTHING: &[&str] = &["calls", "fault"];
+const NEED_NOTHING: &[&str] = &["calls", "fault"];
+/// This case does its work there without each of its calls. It's `/bin/true` of an official image, which only has to end. On x86-64 its
+/// C library can't begin without `arch_prctl`. On arm64 a program sets its thread register itself.
+const NEED_NOTHING_ON_ARM64: &[&str] = &["alpine-true"];
+/// Whether a case does the same on this CPU, whichever of its calls is refused.
+pub fn needs_nothing(name: &str, arch: TargetArch) -> bool {
+    NEED_NOTHING.contains(&name)
+        || arch == TargetArch::Aarch64 && NEED_NOTHING_ON_ARM64.contains(&name)
+}
 
 /// The cases that make millions of calls, too many for `refuses` to hear them all. Their source is one loop with one call, so
 /// what it does hear is all there is.

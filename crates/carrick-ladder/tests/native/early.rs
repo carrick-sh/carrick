@@ -8,7 +8,7 @@ use carrick_ladder::{
         refuses_sha256,
     },
     programs::{Case, ProgramKind, Spec, TargetArch, slice_2},
-    refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
+    refused::{NOT_ASKED_YET, lost_the_last, needs_no_notice, needs_nothing, not_asked_yet},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -200,7 +200,7 @@ fn a_program_without_its_calls_says_so() {
             };
             assert_eq!(refused.by_sha256, refuses, "{name}: `refuses` is another");
             let nothing = refused.noticed.is_empty();
-            if nothing != NEED_NOTHING.contains(&name) {
+            if nothing != needs_nothing(name, arch) {
                 wrong.push(format!("{name} on {on} notices {:?}", refused.noticed))
             }
             let calls = [&refused.noticed[..], &refused.unnoticed].concat();
