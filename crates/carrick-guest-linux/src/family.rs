@@ -942,6 +942,8 @@ struct Children<S: Sys> {
     /// [`Member::what_remains`] asks for it when a child ends, because that is when it counts (#4694). It's what the program wants
     /// done with SIGCHLD, so it goes from here to the signals as soon as they are there (2.7).
     remains: Remains,
+    #[cfg(carrick_planted)]
+    planted: planted::Unseen,
 }
 /// Children that are still their first parent's: see [`Leaving`].
 #[derive(Clone, Copy)]
@@ -1088,6 +1090,8 @@ impl<S: Sys> Children<S> {
             ended: None,
             came_in: None,
             remains: Remains::Status,
+            #[cfg(carrick_planted)]
+            planted: planted::Unseen::new(),
         }
     }
     /// Another parent is leaving, and this child was its. All of them make up one batch, in which each keeps its turn. Whoever comes
@@ -1230,6 +1234,10 @@ impl<S: Sys> Children<S> {
     /// sleeps in a wait for it looks again now: see [`ended`](Children::ended).
     #[must_use]
     fn ends(&mut self, pid: Pid, how: Status, remains: Remains) -> bool {
+        #[cfg(carrick_planted)]
+        if wrong!(AnEndIsntSeen) {
+            self.planted.one_more_ends()
+        }
         const NOT_ITS: &str = "a child ends that isn't its parent's";
         let (place, child) = must(self.loses(pid), NOT_ITS);
         let ended = AnEnd {
@@ -1338,6 +1346,10 @@ impl<S: Sys> State for Children<S> {
     /// sleeps on: that one may come back, or another one may come (Linux 6.12, x86-64). A new wait hears at once that nobody is
     /// there: see [`Children::can_sleep`].
     fn ready(&self, wants: &Wants<Means>) -> bool {
+        #[cfg(carrick_planted)]
+        if self.planted.looks_away() {
+            return false;
+        }
         let one_of = |orphans| match wants.whom {
             // Whoever sleeps in a wait for one child has it already.
             Means::One(_) => None,
@@ -1361,6 +1373,8 @@ impl<S: Sys> State for Children<S> {
         if !wants.how.only_looks() || wrong!(ALookTakes) {
             drop(self.loses(pid))
         }
+        #[cfg(carrick_planted)]
+        let how = planted::may_swap(self, how);
         Got::Child(pid, how)
     }
 }
@@ -1383,6 +1397,46 @@ impl<S: Sys> Children<S> {
             Ok(()) => self.over(wants).is_some().then(|| self.take(wants)),
             Err(CantSleep) if self.has_nobody(wants) => Some(Got::Nobody),
             Err(CantSleep) => Some(Got::NotYet),
+        }
+    }
+}
+/// What only planted mistakes need.
+#[cfg(carrick_planted)]
+mod planted {
+    use super::*;
+    use core::cell::Cell;
+
+    /// Whoever looks next after every eighth end doesn't see it.
+    pub(super) struct Unseen {
+        /// Bare: a count of ends.
+        ends: u32,
+        now: Cell<bool>,
+    }
+    impl Unseen {
+        pub(super) const fn new() -> Self {
+            Unseen {
+                ends: 0,
+                now: Cell::new(false),
+            }
+        }
+        pub(super) fn one_more_ends(&mut self) {
+            self.ends = self.ends.wrapping_add(1) % 8;
+            self.now.set(self.ends == 0)
+        }
+        pub(super) fn looks_away(&self) -> bool {
+            self.now.replace(false)
+        }
+    }
+    /// This one's end goes to the next one that is over too, and that one's comes back.
+    pub(super) fn may_swap<S: Sys>(all: &mut Children<S>, how: Status) -> Status {
+        let next = all.first(None, Half::Over, Sees::All);
+        let next = next.filter(|_| wrong!(TwoSwapTheirEnds));
+        let Some(next) = next.and_then(|next| all.all.get_mut(&next)) else {
+            return how;
+        };
+        match mem::replace(&mut next.life, Life::Over(how)) {
+            Life::Over(its) => its,
+            Life::Lives => stop("it is over"),
         }
     }
 }

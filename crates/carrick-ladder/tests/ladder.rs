@@ -2,6 +2,7 @@
 //! costs, as counts that must be exact.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Machine, Output, Running, System};
@@ -515,12 +516,12 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
+        Call::SchedYield => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
         // Nobody has written these.
-        Call::SchedYield
-        | Call::Umask
+        Call::Umask
         | Call::Brk
         | Call::Mmap
         | Call::Munmap

@@ -5,10 +5,19 @@ carrick_wire::mistakes! {
     FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
         says "are out after a fork has failed"];
     /// A parent's place for the status is bad, and the wait says all the same that it has written it.
-    ABadPlaceIsForgotten => ["carrick-ladder a_status_without_a_place" says "how the parent ended"];
+    ABadPlaceIsForgotten => [
+        "carrick-ladder a_status_without_a_place" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "wait4: not as on Linux"];
+    /// Whoever has ended, its parent hears that it was process 1.
+    EveryWaitSays1 => [
+        "carrick-ladder storm" says "not how this one ended: 1",
+        "carrick-ladder thousand" says "children that ended with their own code: 0"];
     /// A child asks for its parent's number, and hears that this is outside its container.
-    NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
-        says "what two processes hear"];
+    NobodyHasAParent => [
+        "carrick-ladder a_process_knows_who_it_is" says "what two processes hear",
+        "carrick-ladder programs_from_the_manuals" says "getppid: not as on Linux"];
+    /// A program lets others go first, and none of them does.
+    AYieldKeepsTheCpu => ["carrick-ladder a_yield_costs_exactly_this" says "100 rounds of yield on 1 CPUs"];
     /// `clone` makes a child that sends nothing when it ends. Its parent's plain wait gets it all the same.
     EveryCloneIsAFork => [
         "carrick-ladder a_child_that_sends_nothing_is_as_on_linux" says "what carrick says",

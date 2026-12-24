@@ -1,0 +1,32 @@
+{
+  "program": "prctl",
+  "arch": "x86_64",
+  "program_sha256": "3e646b06485dfdfbc37ce585678b851767f53f88f630f5e2234e7f9187508d63",
+  "args": [
+    "capabilities"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1272,
+  "stdout_sha256": "a5a0c64347b03c672b35071153e532399894bfe4e8c43daae2c7e87ab2c11cdc",
+  "stdout": "whether it keeps its capabilities as another user\n  0 0\n    now 0\n    its bit of the securebits 0\n  1 0\n    now 1\n    its bit of the securebits 16\n  2 -22\n    now 1\n    its bit of the securebits 16\n  the largest number -22\n    now 1\n    its bit of the securebits 16\n  0 in the low half, and more above it -22\n    now 1\n    its bit of the securebits 16\n  a child of one that does 1\n  its parent, after the child has changed that 1\nno new privileges\n  1 0\n    now 1\n  1 again 0\n    now 1\n  0 -22\n    now 1\n  2 -22\n    now 1\n  the largest number -22\n    now 1\n  a child of this one 1\n  its parent's is as before 1\ncapabilities, and there are 41\n  the bounding set says yes or no to 41\n  the ambient set says yes or no to 41\n  no such capability, 64 0\n    PR_CAPBSET_READ -22\n    PR_CAP_AMBIENT_IS_SET -22\n    PR_CAP_AMBIENT_RAISE -22\n    PR_CAP_AMBIENT_LOWER -22\n    PR_CAP_AMBIENT_CLEAR_ALL -22\n  the largest number 0\n    PR_CAPBSET_READ -22\n    PR_CAP_AMBIENT_IS_SET -22\n    PR_CAP_AMBIENT_RAISE -22\n    PR_CAP_AMBIENT_LOWER -22\n    PR_CAP_AMBIENT_CLEAR_ALL -22\n  PR_CAP_AMBIENT_CLEAR_ALL 0\n    what is left 0\n  PR_CAP_AMBIENT_LOWER, and it isn't there 0\n  no such operation, 0 -22\n  no such operation, 5 -22\n  something in the last argument -22\n  in the one before it -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      56,
+      61,
+      157
+    ],
+    "unnoticed": []
+  }
+}

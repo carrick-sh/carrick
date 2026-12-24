@@ -1,0 +1,37 @@
+{
+  "program": "prctl",
+  "arch": "aarch64",
+  "program_sha256": "9c07a0f337a67348a90f5f081cc17804aaf49a23228d535cf6221c773c181823",
+  "args": [
+    "family"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1014,
+  "stdout_sha256": "c2d228b2a6891214dece4737773bbbf1cb379705e3fd14c039edf991d4c869dd",
+  "stdout": "the signal at a parent's death\n  0 0\n    now 0\n  1 0\n    now 1\n  64 0\n    now 64\n  65 -22\n    now 64\n  the largest number -22\n    now 64\n  1 in the low half, and more above it -22\n    now 64\n  a child's 0\n  its parent's 9\n  a place for it\n    address 0 -14\n    nowhere -14\n    before a hole, with room for 3 bytes -14\n    in the kernel's memory -14\n    where one may only read -14\nwhether orphans come to this process\n  0 0\n    now 0\n  1 0\n    now 1\n  0 again 0\n    now 0\n  5 0\n    now 1\n  0 in the low half, and more above it 0\n    now 1\n  the largest number 0\n    now 1\n  a child of one that says yes 0\n  a place for it\n    address 0 -14\n    nowhere -14\n    before a hole, with room for 3 bytes -14\n    in the kernel's memory -14\n    where one may only read -14\na parent dies, and its child\n  wants SIGKILL then, its status 9\n  wants nothing, and ends with 3 768\n  has taken that back 768\nan orphan comes to the nearest process that wants it 1\n  and when that dies, to the next one 1\n  which can wait for it 768\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      167,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
