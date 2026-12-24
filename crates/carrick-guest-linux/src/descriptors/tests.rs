@@ -1094,6 +1094,66 @@ fn a_child_gets_both_files_or_none() {
     )
 }
 
+/// All of the kernel's spinlocks are one lock for now, so whoever holds one keeps every CPU waiting. However many files are
+/// open, none of these holds takes longer than this. A step is an entry of a map that somebody looks at, and
+/// `how_long_the_lock_is_held` has the times. One is still missing here: the search for a free number. It goes past every
+/// number that is taken, if it begins at another one than 0, or if a low one was free just before.
+#[test]
+fn no_hold_is_long() {
+    const MANY: u32 = if cfg!(miri) { 200 } else { 30_000 };
+    alone("descriptors::tests::no_hold_is_long", || {
+        let setup = Setup {
+            cpus: 1,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |_, at, _| {
+            let (files, _all) = with_files(at, 1);
+            let below = Limit(u64::from(MANY) + 2);
+            let any = Numbers { from: fd(0), below };
+            for n in 1..=MANY {
+                assert_eq!(files.dup(at, fd(0), any, KEEPS), Ok(fd(n)));
+            }
+            assert_eq!(files.close(at, fd(1)), Ok(()));
+            short(at, "dup into a gap", |at| {
+                assert_eq!(files.dup(at, fd(0), any, KEEPS), Ok(fd(1)))
+            });
+            short(at, "dup2", |at| {
+                let done = files.dup_over(at, fd(0), fd(MANY / 2), below, CLOSES);
+                assert_eq!(done, Ok(fd(MANY / 2)))
+            });
+            let child = short(at, "a fork", |at| {
+                files.copy_for_a_child(at).expect("memory")
+            });
+            short(at, "an exec", |at| child.close_for_exec(at));
+            assert!(child.get(at, fd(MANY / 2)).is_err() && files.get(at, fd(MANY / 2)).is_ok());
+            short(at, "close_range", |at| {
+                let (first, last) = (fd(0), fd(MANY / 2));
+                let only_on_exec = false;
+                files.close_range(
+                    at,
+                    FdRange { first, last },
+                    CloseRangeFlags { only_on_exec },
+                )
+            });
+            short(at, "an end", |at| {
+                files.close_all(at);
+                child.close_all(at)
+            });
+        });
+    })
+}
+fn short<R>(at: &mut At<'_, Top>, what: &str, does: impl FnOnce(&mut At<'_, Top>) -> R) -> R {
+    const MOST: u64 = 20_000;
+    let (done, steps) = Fake::longest_hold(|| {
+        let done = does(at);
+        drain(at);
+        done
+    });
+    println!("{what}: {steps} steps");
+    assert!(steps <= MOST, "too many steps in one hold: {what}, {steps}");
+    done
+}
 /// How long the lock of a table is held. It prints numbers, and proves nothing:
 /// `cargo test --release -p carrick-guest-linux --lib how_long_the_lock_is_held -- --ignored --nocapture`
 #[test]

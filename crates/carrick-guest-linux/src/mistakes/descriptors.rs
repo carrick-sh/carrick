@@ -31,8 +31,9 @@ carrick_wire::mistakes! {
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
     /// A child's copy looks at some descriptors after the others, and hears nothing of what has changed in between.
-    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
-        says "a child has lost a file"];
+    CopyInSteps => [
+        "carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy" says "a child has lost a file",
+        "carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment" says "the child's"];
     /// While a fork copies the table, somebody closes a descriptor that it already has. The child has it all the same.
     ACopyKeepsWhatWasClosed => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
@@ -43,8 +44,9 @@ carrick_wire::mistakes! {
     ACopyPassesOverWhatIsReserved => ["carrick-guest-linux descriptors::tests::a_file_comes_beside_a_fork"
         says "a reserved number stays"];
     /// However many there are, a fork copies all of them in one hold of the lock.
-    CopyInOneHold => ["carrick-guest-linux descriptors::tests::a_copy_of_very_many"
-        says "in one hold"];
+    CopyInOneHold => [
+        "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];

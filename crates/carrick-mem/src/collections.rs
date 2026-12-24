@@ -509,6 +509,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
     fn drop(&mut self) {
         let mut tree = self.top.take();
         while let Some(mut entry) = tree {
+            S::step();
             tree = match entry.left.take() {
                 Some(mut left) => {
                     entry.left = left.right.take();
