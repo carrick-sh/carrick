@@ -190,19 +190,21 @@ impl WaitsFor {
         children.map(WaitsFor::Children)
     }
 }
-/// What clone(2) is to make. Nobody reads more of it yet than whether it's what `fork` does.
+/// What clone(2) is to make. Linux doesn't look at the upper half of the register: it made a child with bit 32 set, and with bit
+/// 63 (6.12, x86-64). Nobody reads more of it yet than whether it's what `fork` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CloneFlags(u64);
+pub struct CloneFlags(u32);
 impl CloneFlags {
     /// A process of its own, and SIGCHLD for its parent when it ends.
     pub fn is_a_fork(self) -> bool {
-        self.0 == u64::from(Signal::SIGCHLD.get())
+        self.0 == u32::from(Signal::SIGCHLD.get())
     }
 }
 impl OnlyHere for CloneFlags {}
 impl FromAnyArg for CloneFlags {
     fn from_any_arg(raw: u64) -> CloneFlags {
-        CloneFlags(raw)
+        let none = raw != low_half(raw).into() && wrong!(UpperHalfOfTheFlags);
+        CloneFlags(if none { 0 } else { low_half(raw) })
     }
 }
 /// Where the stack of a new process or thread is: clone(2). It grows down from there.
