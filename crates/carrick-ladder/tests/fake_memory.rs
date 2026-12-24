@@ -112,8 +112,14 @@ mod rows {
         a_change_costs_one_flush: 2;
         a_right_that_is_added_works_at_once: 1_000;
         a_space_gives_back_every_frame: 3;
+        a_page_comes_at_the_first_touch: 5;
+        two_cpus_touch_one_new_page: 100;
+        a_large_mapping_costs_nothing: 5;
+        memory_runs_out_at_a_touch: 2;
         a_transfer_stops_at_a_hole: 200;
         a_copy_carries_on_where_it_stopped: 200;
+        a_copy_into_another_space: 200;
+        a_copy_in_pieces_into_another_space: 200;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         a_mapping_is_cut_anywhere: 10;
@@ -138,6 +144,10 @@ mod rows {
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;
         a_copy_finds_what_another_cpu_has_mapped: 100;
+        a_child_touches_what_its_parent_never_had: 20;
+        parent_and_child_touch_a_new_page_at_once: 100;
+        a_fork_in_the_middle_of_a_touch: 100;
+        a_touch_waits_for_a_fork: 100;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -173,7 +183,6 @@ mod rows {
         control_piece_written_after_it_was_freed: WRITTEN;
         control_frame_given_back_twice: "came back that wasn't out";
         control_a_walk_after_a_stranger: "a walk goes on after an object of another pool";
-        control_copy_into_another_space: "slice 2: another program's memory";
     }
 }
 
@@ -780,12 +789,15 @@ fn a_map_that_fails_changes_nothing() {
         once(16 << 20, |cx| {
             let mut hoard = Hoard(Default::default());
             let mut refused = 0;
-            for short in iter::once(None).chain((0..7).map(|size| Some((size, 0)))) {
+            // In the middle of the other, or in all its place. Only the first needs room for what is left of it.
+            let shorts = || iter::once(None).chain((0..7).map(|size| Some((size, 0))));
+            let all = [(4, 2), (0, 10)].map(|part| shorts().map(move |short| (part, short)));
+            for ((first, len), short) in all.into_iter().flatten() {
                 for n in 0.. {
                     let space = ten_pages(cx);
                     hoard.leave(&mut cx.at, short);
-                    let new = Some(va(SOMEWHERE + 4 * PAGE as u64));
-                    let (made, no) = Refuse::Only(n).during(|| map(cx, &space, new, 2, WRITE));
+                    let new = Some(pages(first, len).start);
+                    let (made, no) = Refuse::Only(n).during(|| map(cx, &space, new, len, WRITE));
                     if !no {
                         assert!(made.is_ok());
                         break;
@@ -1053,6 +1065,37 @@ fn a_repair_without_memory_changes_nothing() {
                 [[1, 0], [4, 1]],
                 "frames and pieces that were refused"
             );
+        })
+    })
+}
+/// A program ran code in a page that has gone since. Its frame is another page now, which nobody has written to, and may
+/// be run from the start. Whoever runs that finds zeros.
+#[test]
+fn a_new_page_runs_no_old_code() {
+    alone("a_new_page_runs_no_old_code", || {
+        once(SMALL, |cx| {
+            let at = pages(0, 1).start;
+            let space = Active::own(cx);
+            for n in 1..=20 {
+                map(cx, &space, Some(at), 1, WRITE).expect("room");
+                let mut code = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+                space_tests::put(cx, &space, at.get(), &mut code).expect("it may be written");
+                protect(cx, &space, pages(0, 1), Some(RUN)).expect("it's mapped");
+                let (trap, regs) = space_tests::run(at);
+                assert_eq!((trap, regs.call[0]), (Trap::Syscall { imm: 0 }, n));
+                unmap(cx, &space, pages(0, 1)).expect("it's mapped");
+                cx.drain();
+
+                map(cx, &space, Some(at), 1, RUN).expect("room");
+                space
+                    .resolve(&mut cx.at, &cx.me, at, Access::Execute)
+                    .expect("it may be run");
+                let (trap, regs) = space_tests::run(at);
+                let old = matches!(trap, Trap::Syscall { .. }) && regs.call[0] != 0;
+                assert!(!old, "it runs what was in the frame before: {trap:?}");
+                unmap(cx, &space, pages(0, 1)).expect("it's mapped");
+                cx.drain()
+            }
         })
     })
 }

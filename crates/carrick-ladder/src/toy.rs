@@ -301,7 +301,11 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
     let to = range_of(start.get(), copy.len()).ok_or(StartError::BadProgram)?;
     Transfer::new(space, to)
         .put(&mut cx.at, &cx.me, &Racy::of(copy))
-        .or(Err(StartError::Killed))?;
+        .map_err(|e| match e {
+            AccessError::Killed(_) => StartError::Killed,
+            AccessError::NoMemory => StartError::NoMemory,
+            AccessError::Fault { .. } => StartError::BadProgram,
+        })?;
     let run = Some(Rights {
         write: false,
         execute: true,
