@@ -201,11 +201,9 @@ fn everywhere(cases: impl IntoIterator<Item = Case>) {
     assert!(!cases.is_empty());
     #[cfg(target_os = "linux")]
     cases.iter().for_each(natively::check);
-    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
     carrick::check(cases);
 }
 
-#[cfg(any(target_os = "macos", target_arch = "x86_64"))]
 mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
@@ -558,7 +556,6 @@ fn linux_looks_for_a_reader_before_the_bytes() {
     assert_eq!(child.wait().expect("it ends").code(), Some(0));
 }
 
-#[cfg(any(target_os = "macos", target_arch = "x86_64"))]
 mod on_carrick {
     use super::{carrick::*, *};
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};

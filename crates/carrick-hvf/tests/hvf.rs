@@ -1,11 +1,19 @@
 //! The adapter, against this Mac's hypervisor. The guest is a few instructions for each test, and
 //! writes its numbers out, so it also checks the ones in `carrick_wire::arm64`.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//!
+//! `carrick-soft-arm64` has these tests too, for its own CPU on Linux. So both show a kernel the same machine.
+#![cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
 use carrick_elf::{
     Address, FileHeader, FileKind, FileOffset, Ident, Segment, SegmentFlags, SegmentKind,
 };
-use carrick_hvf::{Hvf, HvfCpu};
+#[cfg(target_os = "macos")]
+use carrick_hvf::Hvf as Vm;
 use carrick_machine::*;
+#[cfg(target_os = "linux")]
+use carrick_soft_arm64::Soft as Vm;
 use carrick_wire::{
     Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, REACH, arm64, bytes_of,
 };
@@ -211,6 +219,8 @@ global_asm!(
     ".balign 4096",
 );
 unsafe extern "C" {
+    // A Mac's linker expects the underscore, and nobody writes it.
+    #[cfg_attr(target_os = "linux", link_name = "_guest")]
     static guest: [u64; GUEST_LEN / 8];
 }
 const GUEST_LEN: usize = 8192;
@@ -256,7 +266,7 @@ fn alone() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|failed| failed.into_inner())
 }
 struct Machine {
-    hvf: Arc<Hvf>,
+    vm: Arc<Vm>,
     facts: HostFacts,
     rings: Arc<Rings>,
     cpus: CpuCount,
@@ -266,8 +276,8 @@ fn config(cpus: u32) -> VmConfig {
     let cpus = CpuCount::new(cpus).unwrap();
     VmConfig { cpus, ram: RAM }
 }
-fn create(cfg: &VmConfig) -> Result<(Hvf, HostFacts), CreateError> {
-    Hvf::create(cfg, (), Arc::new(Rings::default()))
+fn create(cfg: &VmConfig) -> Result<(Vm, HostFacts), CreateError> {
+    Vm::create(cfg, (), Arc::new(Rings::default()))
 }
 impl Machine {
     /// With the programs loaded. The guest sees the first GiB, where the interrupt controller is,
@@ -278,9 +288,9 @@ impl Machine {
     }
     fn with_bell(cpus: u32, bell: Arc<dyn Bell>, rings: Arc<Rings>) -> Machine {
         let alone = alone();
-        let (hvf, facts) = Hvf::create(&config(cpus), (), bell).unwrap();
+        let (vm, facts) = Vm::create(&config(cpus), (), bell).unwrap();
         let m = Machine {
-            hvf: Arc::new(hvf),
+            vm: Arc::new(vm),
             facts,
             rings,
             cpus: config(cpus).cpus,
@@ -296,7 +306,7 @@ impl Machine {
         m
     }
     fn bytes(&self, at: u64, len: u64) -> carrick_wire::Racy<'_> {
-        self.hvf.ram().bytes(Gpa(at), len).unwrap()
+        self.vm.ram().bytes(Gpa(at), len).unwrap()
     }
     fn set(&self, at: u64, word: u64) {
         self.bytes(at, 8).write(0, &word).unwrap();
@@ -325,10 +335,10 @@ impl Machine {
         }
     }
     /// For a machine with one CPU, on this thread.
-    fn bind(&self, start: u64) -> (HvfCpu, Sealed) {
+    fn bind(&self, start: u64) -> (<Vm as Backend>::Cpu, Sealed) {
         let (roster, mut seats) = Roster::new(self.cpus);
         let entry = self.entry(start);
-        let cpu = self.hvf.bind(seats.pop().unwrap(), &entry).unwrap();
+        let cpu = self.vm.bind(seats.pop().unwrap(), &entry).unwrap();
         (cpu, roster.all_bound().unwrap())
     }
     /// Runs every CPU on a thread of its own while `f` runs here. Each kick is counted, and the
@@ -340,7 +350,7 @@ impl Machine {
         let entry = self.entry(program.start());
         let (done, news) = channel::<()>();
         for seat in seats {
-            let (vm, roster, entry) = (self.hvf.clone(), roster.clone(), entry.clone());
+            let (vm, roster, entry) = (self.vm.clone(), roster.clone(), entry.clone());
             let (stops, over, done) = (stops.clone(), over.clone(), done.clone());
             thread::spawn(move || {
                 let _done = done;
@@ -359,7 +369,7 @@ impl Machine {
         drop(done);
         f(&stops);
         over.store(true, SeqCst);
-        (0..self.cpus.get()).for_each(|cpu| self.hvf.kick(CpuId(cpu)));
+        (0..self.cpus.get()).for_each(|cpu| self.vm.kick(CpuId(cpu)));
         let end = news.recv_timeout(STUCK);
         assert_eq!(end, Err(RecvTimeoutError::Disconnected));
     }
@@ -379,10 +389,22 @@ fn pause(round: u64) {
     let start = now();
     while now() - start < ticks {}
 }
-#[expect(deprecated, reason = "the replacement is one more crate, for one call")]
+#[cfg_attr(
+    target_os = "macos",
+    expect(deprecated, reason = "the replacement is one more crate, for one call")
+)]
+/// The host's own clock, which the guest's counter has to be.
 fn now() -> u64 {
+    #[cfg(target_os = "macos")]
     // SAFETY: always allowed.
-    unsafe { libc::mach_absolute_time() }
+    return unsafe { libc::mach_absolute_time() };
+    #[cfg(target_os = "linux")]
+    {
+        let now;
+        // SAFETY: Linux lets every program read it.
+        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) now, options(nostack)) };
+        now
+    }
 }
 
 #[test]
@@ -396,7 +418,7 @@ fn the_guest_rings_and_stops() {
     );
     let here = thread::current().id();
     assert_eq!(*m.rings.0.lock().unwrap(), [(CpuId(0), here); 3]);
-    assert_eq!(m.hvf.exits(), 3 + 1, "each ring, and the end");
+    assert_eq!(m.vm.exits(), 3 + 1, "each ring, and the end");
     let RegisterFile(registers) = cpu.registers().unwrap();
     let value = |name| registers.iter().find(|r| r.0 == name).unwrap().1;
     let some = ["X0", "X1", "X3", "X19"].map(value);
@@ -439,15 +461,15 @@ fn a_dead_cpu_shows_its_registers() {
 #[test]
 fn a_kick_before_entry_runs_nothing() {
     let m = Machine::new(1);
-    m.hvf.kick(CpuId(0));
+    m.vm.kick(CpuId(0));
     // `Program::Halt` ends by itself after ringing three times, so a missed kick fails at once
     // instead of spinning for ever.
     let (mut cpu, all) = m.bind(Program::Halt.start());
     assert!(matches!(cpu.run(&all), Stop::Kicked), "before `bind`");
     for _ in 0..3 {
         // Two merge, and none is left over.
-        m.hvf.kick(CpuId(0));
-        m.hvf.kick(CpuId(0));
+        m.vm.kick(CpuId(0));
+        m.vm.kick(CpuId(0));
         assert!(matches!(cpu.run(&all), Stop::Kicked), "before `run`");
         assert_eq!(m.rings.1.load(SeqCst), 0, "the guest ran");
     }
@@ -456,7 +478,7 @@ fn a_kick_before_entry_runs_nothing() {
     assert_eq!(m.rings.1.load(SeqCst), 3);
     // Nobody is there any more, and that is no error.
     drop(cpu);
-    m.hvf.kick(CpuId(0));
+    m.vm.kick(CpuId(0));
 }
 
 /// Kicks every CPU at odd moments, and waits for each kick to arrive before the next.
@@ -467,7 +489,7 @@ fn no_kick_is_lost(program: Program, cpus: u32, rounds: u64) {
             for (cpu, stops) in stops.iter().enumerate() {
                 pause(round * 4 + cpu as u64);
                 let before = stops.load(SeqCst);
-                m.hvf.kick(CpuId(cpu as u32));
+                m.vm.kick(CpuId(cpu as u32));
                 until("a kick was lost", || stops.load(SeqCst) > before);
             }
         }
@@ -493,7 +515,7 @@ fn no_kick_is_lost_on_more_than_sixteen_cpus() {
 fn interrupt_wakes_sleeping_cpus(cpus: u32, rounds: u64) {
     let m = Machine::new(cpus);
     // Too early: dropped before the guest turns its controller on, and no error.
-    m.hvf.interrupt(CpuId(0));
+    m.vm.interrupt(CpuId(0));
     m.while_running(Program::Idle, |stops| {
         let word = |cpu: usize| DATA + cpu as u64 * 8;
         for cpu in 0..stops.len() {
@@ -503,7 +525,7 @@ fn interrupt_wakes_sleeping_cpus(cpus: u32, rounds: u64) {
         for round in 1..=rounds {
             for cpu in 0..stops.len() {
                 pause(round * 4 + cpu as u64);
-                m.hvf.interrupt(CpuId(cpu as u32));
+                m.vm.interrupt(CpuId(cpu as u32));
                 until("an interrupt was lost", || m.get(word(cpu)) > seen[cpu]);
                 for (other, &before) in seen.iter().enumerate() {
                     if other != cpu {
@@ -556,8 +578,8 @@ fn a_mapped_image_runs_code_and_a_write_to_it_stops_the_machine() {
     let m = Machine::new(1);
     let (first, _) = image(1);
     let (second, file) = image(0x5555_6666_7777_8888);
-    assert_eq!(m.hvf.map_image(first).unwrap(), m.facts.images_base);
-    let at = m.hvf.map_image(second).unwrap();
+    assert_eq!(m.vm.map_image(first).unwrap(), m.facts.images_base);
+    let at = m.vm.map_image(second).unwrap();
     assert_eq!(at.0, m.facts.images_base.0 + BLOCK);
 
     m.set(DATA, at.0);
@@ -580,7 +602,7 @@ fn a_mapped_image_runs_code_and_a_write_to_it_stops_the_machine() {
 fn kernel(at: u64, text: &[u8]) -> KernelFile {
     let note = ElfNote::new(KernelNote {
         protocol: PROTOCOL,
-        machine: Hvf::MACHINE.0.into(),
+        machine: Vm::MACHINE.0.into(),
         personalities: [PersonalityName::of(b"toy"); 4],
         registers: [RegisterValue {
             register: 0,
@@ -591,7 +613,7 @@ fn kernel(at: u64, text: &[u8]) -> KernelFile {
     let header = FileHeader {
         ident: Ident::ELF64,
         kind: FileKind::FIXED,
-        machine: Hvf::MACHINE,
+        machine: Vm::MACHINE,
         version: 1,
         entry: Address(at),
         segments: FileOffset(size_of::<FileHeader>() as u64),
@@ -624,7 +646,7 @@ fn kernel(at: u64, text: &[u8]) -> KernelFile {
         text,
     ]
     .concat();
-    KernelFile::parse(&elf, Hvf::MACHINE).unwrap()
+    KernelFile::parse(&elf, Vm::MACHINE).unwrap()
 }
 
 /// Loading a kernel writes code through this process's data cache. The guest's CPU fetches from
@@ -641,7 +663,7 @@ fn a_freshly_loaded_kernel_runs() {
     let load = |n: u32| {
         // mov x2, #n; str x2, [x0]; hvc #1; and back to the start.
         let text = code(&[0xd280_0002 | n << 5, 0xf900_0002, 0xd400_0022, 0x17ff_fffd]);
-        let loaded = kernel(KERNEL, &text).load(m.hvf.ram(), &start);
+        let loaded = kernel(KERNEL, &text).load(m.vm.ram(), &start);
         loaded.unwrap().entry
     };
     let (mut cpu, all) = m.bind(load(1).pc);
@@ -675,6 +697,8 @@ fn guest_and_host_read_one_clock() {
     assert!((0.99..1.01).contains(&ratio), "{ratio}");
 }
 
+/// Only a Mac refuses it.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_second_machine_is_refused_by_name() {
     let m = Machine::new(1);
@@ -698,7 +722,7 @@ fn what_cannot_work_is_refused_at_once() {
     let mut entry = m.entry(Program::Spin.start());
     entry.registers[0].register = 0x7777;
     let (_, mut seats) = Roster::new(m.cpus);
-    let Err(CpuError(why)) = m.hvf.bind(seats.pop().unwrap(), &entry) else {
+    let Err(CpuError(why)) = m.vm.bind(seats.pop().unwrap(), &entry) else {
         panic!("it was accepted")
     };
     assert!(why.to_string().contains("0x7777"), "{why}");
@@ -707,11 +731,11 @@ fn what_cannot_work_is_refused_at_once() {
     for (name, call) in [
         (
             "kick",
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.hvf.kick(CpuId(99)))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.vm.kick(CpuId(99)))),
         ),
         (
             "interrupt",
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.hvf.interrupt(CpuId(99)))),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.vm.interrupt(CpuId(99)))),
         ),
     ] {
         let err = call.unwrap_err();
@@ -736,8 +760,8 @@ fn more_than_the_window_is_refused() {
     let all = most(1 << 52);
     assert!(all >= 32 << 30, "{all:#x}");
     assert_eq!(most(all + BLOCK), all);
-    let (hvf, facts) = with(all).unwrap();
-    assert_eq!((facts.max_ram, hvf.ram().len()), (all, all));
+    let (vm, facts) = with(all).unwrap();
+    assert_eq!((facts.max_ram, vm.ram().len()), (all, all));
     let end = facts.images_base.0 + facts.images_len;
     assert!(end <= REACH, "images end at {end:#x}");
 }
@@ -748,18 +772,21 @@ fn two_cpus_cannot_share_one_thread() {
     let (_, mut seats) = Roster::new(m.cpus);
     let second = seats.pop().unwrap();
     let first = seats.pop().unwrap();
-    let cpu0 = m.hvf.bind(first, &m.entry(Program::Halt.start())).unwrap();
-    let Err(CpuError(why)) = m.hvf.bind(second, &m.entry(Program::Halt.start())) else {
+    let cpu0 = m.vm.bind(first, &m.entry(Program::Halt.start())).unwrap();
+    let Err(CpuError(why)) = m.vm.bind(second, &m.entry(Program::Halt.start())) else {
         panic!("second CPU was allowed on the same thread");
     };
     // HVF itself may refuse the second `hv_vcpu_create` (`HV_BUSY`, `Other`) before `Kick::listen`
     // returns `AlreadyExists`; either way the second bind must be refused.
+    #[cfg(target_os = "macos")]
+    let is_busy = why.to_string().contains(&format!(
+        "{:#x}",
+        applevisor_sys::hv_error_t::HV_BUSY as applevisor_sys::hv_return_t
+    ));
+    #[cfg(target_os = "linux")]
+    let is_busy = false;
     assert!(
-        why.kind() == std::io::ErrorKind::AlreadyExists
-            || why.to_string().contains(&format!(
-                "{:#x}",
-                applevisor_sys::hv_error_t::HV_BUSY as applevisor_sys::hv_return_t
-            )),
+        is_busy || why.kind() == std::io::ErrorKind::AlreadyExists,
         "{why}"
     );
     drop(cpu0);
@@ -768,9 +795,9 @@ fn two_cpus_cannot_share_one_thread() {
 #[test]
 fn odd_drop_orders_free_the_machine() {
     let alone = alone();
-    let (hvf, _) = create(&config(1)).unwrap();
-    let hvf = Arc::new(hvf);
-    let ram = hvf.ram().clone();
+    let (vm, _) = create(&config(1)).unwrap();
+    let vm = Arc::new(vm);
+    let ram = vm.ram().clone();
     // Bound, never run, and outlives the caller's handle to the machine.
     let (_, mut seats) = Roster::new(config(1).cpus);
     let entry = EntryState {
@@ -778,9 +805,9 @@ fn odd_drop_orders_free_the_machine() {
         record: DATA,
         registers: vec![],
     };
-    let cpu = hvf.bind(seats.pop().unwrap(), &entry).unwrap();
-    let kick_target = hvf.clone();
-    drop(hvf);
+    let cpu = vm.bind(seats.pop().unwrap(), &entry).unwrap();
+    let kick_target = vm.clone();
+    drop(vm);
     drop(cpu);
     kick_target.kick(CpuId(0));
     drop(kick_target);
@@ -804,7 +831,7 @@ fn a_seat_past_the_machine_is_refused() {
     let (_, mut seats) = Roster::new(CpuCount::new(2).unwrap());
     let seat1 = seats.remove(1);
     let entry = m.entry(Program::Halt.start());
-    let Err(CpuError(why)) = m.hvf.bind(seat1, &entry) else {
+    let Err(CpuError(why)) = m.vm.bind(seat1, &entry) else {
         panic!("a seat past the machine size was accepted");
     };
     assert!(why.to_string().contains("exceeds machine size"), "{why}");
@@ -824,7 +851,7 @@ fn images_mapped_while_a_cpu_runs_work() {
     let (tx1, rx1) = channel::<Stop>();
 
     let h0 = {
-        let (vm, roster, over) = (m.hvf.clone(), roster.clone(), over.clone());
+        let (vm, roster, over) = (m.vm.clone(), roster.clone(), over.clone());
         thread::spawn(move || {
             run_cpu(vm, roster, seat0, &entry0, &|_, stop| {
                 assert!(matches!(stop, Stop::Kicked), "{stop:?}");
@@ -837,7 +864,7 @@ fn images_mapped_while_a_cpu_runs_work() {
         })
     };
     let h1 = {
-        let (vm, roster) = (m.hvf.clone(), roster.clone());
+        let (vm, roster) = (m.vm.clone(), roster.clone());
         thread::spawn(move || {
             run_cpu(vm, roster, seat1, &entry1, &|_, stop| {
                 let _ = tx1.send(stop);
@@ -850,7 +877,7 @@ fn images_mapped_while_a_cpu_runs_work() {
     let mut last_at = Gpa(0);
     for n in 1..=50u64 {
         let (img, _) = image(n);
-        last_at = m.hvf.map_image(img).unwrap();
+        last_at = m.vm.map_image(img).unwrap();
     }
     let before = m.get(DATA);
     m.set(slot, last_at.0);
@@ -865,7 +892,7 @@ fn images_mapped_while_a_cpu_runs_work() {
     assert_eq!(m.get(slot + 24), 0, "it went on after the write");
     until("cpu 0 stopped advancing", || m.get(DATA) > before);
     over.store(true, SeqCst);
-    m.hvf.kick(CpuId(0));
+    m.vm.kick(CpuId(0));
     h0.join().unwrap();
     h1.join().unwrap();
 }
@@ -891,7 +918,7 @@ fn a_panicking_cpu_ends_the_machine() {
     let (done1, rx1) = channel::<()>();
 
     let h0 = {
-        let (vm, roster) = (m.hvf.clone(), roster.clone());
+        let (vm, roster) = (m.vm.clone(), roster.clone());
         thread::spawn(move || {
             run_cpu(vm, roster, seat0, &entry0, &|_, stop| {
                 panic!("unexpected stop on cpu 0: {stop:?}");
@@ -899,7 +926,7 @@ fn a_panicking_cpu_ends_the_machine() {
         })
     };
     let h1 = {
-        let (vm, roster) = (m.hvf.clone(), roster.clone());
+        let (vm, roster) = (m.vm.clone(), roster.clone());
         thread::spawn(move || {
             run_cpu(vm, roster, seat1, &entry1, &|_, stop| {
                 panic!("run_cpu must exit after a peer panics instead of delivering {stop:?}");

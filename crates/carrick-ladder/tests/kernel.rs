@@ -1,6 +1,7 @@
 //! How a kernel starts on this machine's real CPUs, and what it says when it can't go on.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 #[expect(dead_code, reason = "none of these comes to an end by itself")]
