@@ -16,7 +16,7 @@ use crate::mmu::{self, AccessClass, Stage1Error, Stage1MemoryType};
 use crate::stage1_walk::Aarch64Fault;
 use crate::state::{
     CpuState, DC_ZVA_BYTES, ExceptionLevel, InterruptMasks, ProgramCounter, RegisterValue,
-    StackSelect, SystemAccessException, SystemValue, VirtualAddress,
+    StackSelect, SystemAccessException, SystemValue, VirtualAddress, is_physical_count,
 };
 use crate::translate::{GuestInstruction, STACK_ALIGNMENT};
 use crate::{
@@ -26,6 +26,7 @@ use crate::{
     PstateField, RegisterBranch, StructureLayout, StructureMemory, StructureWriteback,
     SystemDirection, SystemRegister, TlbiOperation, Width,
 };
+use alloc::vec::Vec;
 use carrick_soft::{FrameGpa, GuestVa, InlineRamPage, LeafAccess, Stage1Leaf};
 use carrick_wire::Gpa;
 /// A guest access guest memory cannot serve (an unbacked physical address,
@@ -33,6 +34,7 @@ use carrick_wire::Gpa;
 /// as aborts through `mmu`; this is the provider's boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryFault {
+    pub access: LeafAccess,
     pub address: VirtualAddress,
 }
 
@@ -216,6 +218,26 @@ pub enum ExclusiveValue {
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
 /// physical: with SCTLR_EL1.M clear they equal the virtual address, with M
 /// set they are the stage-1 output.
+/// What a `TLBI` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    /// The page of `va`, in one address space or in all of them. In both cases also if it is global.
+    Page {
+        va: GuestVa,
+        asid: Option<u16>,
+    },
+    /// All pages of an address space that aren't global.
+    Space(u16),
+    All,
+}
+/// When the others can see a flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    Now,
+    /// As soon as this CPU has left its run. It has to do that before it runs another block.
+    WhenOut,
+}
+
 pub trait GuestMemory {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
@@ -351,6 +373,11 @@ pub trait GuestMemory {
         0
     }
 
+    /// Where that count is, if translated code may look at it.
+    fn code_epoch_place(&self) -> Option<&core::sync::atomic::AtomicU64> {
+        None
+    }
+
     /// Monotonic non-zero stage-1/stage-2 TLB invalidation epoch (`0` when
     /// untracked or exhausted, failing closed so `PhysicalTlb` and chain links
     /// do not persist across dispatcher calls). Must advance on every stage-2
@@ -361,7 +388,13 @@ pub trait GuestMemory {
 
     /// Record a guest `TLBI` against a shared memory owner so peer vCPUs
     /// observe the bumped [`Self::tlb_generation`].
-    fn record_tlbi(&mut self) {}
+    fn record_tlbi(&mut self, _flush: Flush) -> Recorded {
+        Recorded::Now
+    }
+    /// Every flush since the generation was `seen`, the oldest first. `None` if nobody knows them all any more.
+    fn flushes_since(&self, _seen: u64) -> Option<Vec<Flush>> {
+        None
+    }
 
     /// A generation is supplied only for a fully readable code frame whose
     /// memory owner tracks all guest and host writes and backing changes.
@@ -370,6 +403,11 @@ pub trait GuestMemory {
     /// Untracked memory is translated afresh.
     fn code_generation(&self, _frame: FrameGpa) -> Option<CodeGeneration> {
         None
+    }
+    /// The same, for somebody who has a block and only asks whether it is still right. It never makes the frame one with
+    /// code, so `None` can also mean that nobody has asked for it before.
+    fn known_code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+        self.code_generation(frame)
     }
 
     /// Invalidate all resident translations for this frame, including aliases.
@@ -567,14 +605,7 @@ fn read_system_register(
     }
     // D13.8 CNTPCT_EL0 and CNTKCTL_EL1. Without an EL2 counter offset,
     // physical and virtual views read the same provider-owned count.
-    if (
-        register.op0,
-        register.op1,
-        register.crn,
-        register.crm,
-        register.op2,
-    ) == (3, 3, 14, 0, 1)
-    {
+    if is_physical_count(register) {
         if cpu.pstate.el == ExceptionLevel::El0 && cpu.el1.cntkctl.0 & 1 == 0 {
             return Err(SystemAccessException::sys64(register, rt, true));
         }
@@ -632,6 +663,12 @@ pub fn execute(
             execute_crc32(cpu, crc);
             next(cpu);
             Outcome::Continue
+        }
+        // A kernel that needs a register which we don't have.
+        Instruction::SystemAccess(a)
+            if cpu.pstate.el == ExceptionLevel::El1 && !cpu.can(a.encoding, a.direction, a.rt) =>
+        {
+            Outcome::Event(Event::Unsupported)
         }
         Instruction::SystemAccess(a) => match a.direction {
             SystemDirection::Read => match read_system_register(cpu, a.encoding, a.rt) {
@@ -804,6 +841,12 @@ pub fn execute(
             }
             next(cpu);
             Outcome::Event(Event::Hint(h))
+        }
+        // The kernel needs an instruction that we don't have. Only `UDF` is there to be undefined.
+        Instruction::Unallocated
+            if cpu.pstate.el == ExceptionLevel::El1 && i.word() > u32::from(u16::MAX) =>
+        {
+            Outcome::Event(Event::Unsupported)
         }
         Instruction::Unallocated => undefined(cpu),
         Instruction::Branch(Branch::Register { op, rn }) => {

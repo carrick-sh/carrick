@@ -205,7 +205,7 @@ pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub
 
 **Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU, the seed. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
 
-**Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive.
+**Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive. A checked build also notes there when a CPU finds the kernel's lock taken, and by whom: so a test can know that two CPUs were at it together (SLICE2.md, 2.10).
 
 ### 4.2 The backend (`carrick-machine`)
 
@@ -253,7 +253,15 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
-**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So `GuestRam::wrote` tells whoever asked with `GuestRam::tell`: the soft engine, once, from its `create`. On hardware nobody asks. *(1.7b)*
+**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`. `GuestRam::write` copies the host's bytes and then calls it, on the thread that wrote. For bytes that come in another way, as with `read`, `GuestRam::wrote` calls it. On hardware nobody listens. *(1.7b)*
+
+- **Before the listener returns,** no CPU finds an old translation any more, and each CPU that was running one has left it. So the listener needs two things of the engine: which pages hold code, and what each CPU is doing.
+- **It doesn't hold the memory,** because the memory holds the listener. So a function is enough. This was to be a trait, with a weak reference to the whole engine.
+- **A CPU that rings the doorbell counts as out** until `Bell::ring` is back. That runs on the CPU's own thread. If somebody wrote there, and the listener waited for this CPU, it would wait for ever.
+- **Nobody calls `write` or `wrote` while holding a lock** that a CPU's thread may want, because the listener waits for the CPUs.
+- **The slot table and the rings do without it.** No code is ever there.
+
+A soft CPU also looks into the images by itself, with `Images::bytes`.
 
 **A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
 
@@ -316,7 +324,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
 | `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
 | `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
-| `GuestRam::wrote` | Called before the answer goes out. When it returns, no soft CPU still runs what was there before |
+| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -517,7 +525,7 @@ pub trait Personality<A: Arch>: Send + Sync {
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
-pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
+pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3] }
 ```
 
 | | Linux | NT, on paper |
@@ -595,7 +603,7 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 
 **Commands.** The host answers `NextCommand` with a `Command` and its payload, in the buffer that came with the request: launch a job, kill it, or stop the machine. `Report` says what became of a job. A launch offers the host's streams by number, and the kernel names each one when it opens it. The same number twice in one launch is one stream, so stdout and stderr keep their order.
 
-**Host bytes.** The host's own `read` and `write` calls move a stream's bytes straight to and from guest RAM. Rust code copies only commands and captured output. So two host threads can touch the same bytes in two sizes (#4421) only if a captured kernel arranges it. That is a recorded limit until slice 8, when strangers' bytes come in and the copies move to assembly. Every write into a program's or a stream's memory ends with `GuestRam::wrote`. The slot table needs no such call, because no code is ever there.
+**Host bytes.** The host's own `read` and `write` calls move a stream's bytes straight to and from guest RAM. Rust code copies only commands and captured output. So two host threads can touch the same bytes in two sizes (#4421) only if a captured kernel arranges it. That is a recorded limit until slice 8, when strangers' bytes come in and the copies move to assembly. Every write into a program's or a stream's memory goes through `GuestRam::write`, or ends with `GuestRam::wrote`. The slot table needs no such call, because no code is ever there.
 
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
@@ -753,8 +761,8 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 | Slice | |
 |---|---|
-| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` |
-| **3** | `execve` `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
+| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` `execve` |
+| **3** | `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
 | **4** | `futex` `rseq` `clone3` `vfork` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
 | **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal` |
 | **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `fchdir` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |

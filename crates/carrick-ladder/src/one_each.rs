@@ -35,8 +35,8 @@ pub enum Place {
     HasToWait,
     /// The same, and it goes to sleep now. It is in its queue already.
     FallsAsleep,
-    /// Another CPU holds a spinlock that this one wants.
-    Spins,
+    /// This CPU has just opened a spinlock. It may still hold another one.
+    Opens,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -45,7 +45,7 @@ struct Then {
     place: Place,
     /// A closure, and how to call it.
     what: *mut (),
-    call: unsafe fn(*mut ()),
+    call: unsafe fn(*mut ()) -> bool,
 }
 struct OneCpu {
     list: DrainList,
@@ -107,10 +107,22 @@ impl OneEach {
         }
     }
     /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`.
-    pub fn during<F: FnMut(), R>(place: Place, mut then: F, body: impl FnOnce() -> R) -> R {
+    pub fn during<R>(place: Place, mut then: impl FnMut(), body: impl FnOnce() -> R) -> R {
+        let first = || {
+            then();
+            true
+        };
+        OneEach::during_if(place, first, body)
+    }
+    /// The same, but `then` may say `false`: this wasn't the time that it wants. Then the next time is its turn again.
+    pub fn during_if<F: FnMut() -> bool, R>(
+        place: Place,
+        mut then: F,
+        body: impl FnOnce() -> R,
+    ) -> R {
         /// # Safety
         /// `what` is an `F` that nobody else uses meanwhile.
-        unsafe fn call<F: FnMut()>(what: *mut ()) {
+        unsafe fn call<F: FnMut() -> bool>(what: *mut ()) -> bool {
             // SAFETY: the caller's.
             unsafe { (*what.cast::<F>())() }
         }
@@ -137,9 +149,13 @@ impl OneEach {
     fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
         let then = unsafe { (*here().then.get()).take_if(|then| then.place == place) };
-        if let Some(Then { what, call, .. }) = then {
-            // SAFETY: `during` takes it away before the closure goes, and nobody else calls it.
-            unsafe { call(what) }
+        if let Some(then) = then {
+            // SAFETY: `during_if` takes it away before the closure goes, and nobody else calls it.
+            let done = unsafe { (then.call)(then.what) };
+            if !done {
+                // SAFETY: as above, and the closure is over.
+                unsafe { *here().then.get() = Some(then) }
+            }
         }
     }
     /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
@@ -276,22 +292,21 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        let steps = || here().steps.load(Relaxed);
         // SAFETY: the caller's.
-        unsafe {
+        let done = unsafe {
             self.0.hold_with(
-                |_| {
-                    OneEach::here_is(Place::Spins);
-                    spin_loop()
-                },
+                |_| spin_loop(),
                 || {
-                    let steps = || here().steps.load(Relaxed);
                     let before = steps();
                     let done = f();
                     here().longest_hold.fetch_max(steps() - before, Relaxed);
                     done
                 },
             )
-        }
+        };
+        OneEach::here_is(Place::Opens);
+        done
     }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.

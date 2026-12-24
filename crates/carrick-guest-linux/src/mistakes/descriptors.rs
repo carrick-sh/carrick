@@ -49,9 +49,18 @@ carrick_wire::mistakes! {
         "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
         "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
         "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
+    /// A new program has the old one's input and outputs, and nothing else. Nobody could give it a pipe.
+    OnlyThreeSurviveAnExec => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
     /// What has close-on-exec stays open.
-    ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
-        says "open after an exec"];
+    ExecClosesNothing => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_child_becomes_another_beside_its_parent" says "the new program can't have the output",
+        "carrick-ladder a_pipe_says_that_a_child_is_another_program" says "the new program and its parent"];
+    /// An `execve` closes a descriptor that a fork has already copied. The child has it all the same.
+    NoCopyHearsOfAnExec => ["carrick-guest-linux descriptors::tests::two_copies_beside_any_change"
+        says "the child's, step"];
     /// `close_range` goes on behind its last number.
     RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
         says "on exec"];
@@ -84,9 +93,16 @@ carrick_wire::mistakes! {
     /// `execve`.
     NobodyMarksAReservedNumber => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
         says "marked before its file was there"];
+    /// A call makes its files although there are too few numbers for them, and says EMFILE only then.
+    NoNumberIsHeardOfLate => ["carrick-guest-linux descriptors::tests::two_numbers_or_none"
+        says "a file without a number"];
     /// The files are made, and only then is there memory for their numbers, or not.
     FillNeedsMemory => ["carrick-guest-linux descriptors::tests::a_reserved_number_needs_no_more_memory"
         says "there is memory for a file"];
+    /// A new file is there before it is marked as close-on-exec, and a fork comes in between. The child hands it on to the
+    /// program that it starts.
+    AMarkComesAfterItsFile => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
+        says "a file without its mark"];
     /// One end of a pipe is there before the other, and a fork comes in between.
     FillsOneByOne => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
         says "a child has one of two files"];

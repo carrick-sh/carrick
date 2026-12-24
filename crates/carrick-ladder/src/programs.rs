@@ -41,12 +41,14 @@ pub const WRITTEN: &[Call] = &[
     Call::Prlimit64,
     Call::Umask,
     Call::Uname,
+    Call::Execve,
     Call::Clone,
     Call::Fork,
     Call::Wait4,
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
+    Call::SchedYield,
     Call::SetTidAddress,
     Call::Exit,
     Call::ExitGroup,
@@ -227,6 +229,10 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_child"),
     linux("first_program"),
     linux("second_program"),
+    linux("becomes"),
+    linux("execs"),
+    linux("fresh"),
+    linux("often"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -244,13 +250,37 @@ pub const CHILDREN: &[Spec] = &[
     linux("clones"),
     linux("null"),
     linux("descriptors"),
+    linux("manyfiles"),
     linux("pages"),
     linux("sleepers"),
     linux("ends"),
     linux("costs"),
 ];
 
-const fn linux(name: &'static str) -> Spec {
+/// Written from the manual pages alone: one for each call or family of calls, and named after it. Each asks its call what the page
+/// promises, and what real Linux says where the page leaves something open. Those for calls of a later slice are in [`early`] until
+/// it begins.
+///
+/// What they say doesn't depend on who runs them as the first process of a container. Elsewhere `getppid` could say something else
+/// in two lines: if its own parent ends meanwhile, or if it runs in a process that asks for orphans.
+///
+/// **To add one:**
+/// 1. Write `programs/NAME.rs`, on top of `programs/shared.rs`. It has a line for each question, with what came back.
+/// 2. Put it here, and each way to run it in `SLICE_2`, or both in [`early`].
+/// 3. Build it for both CPUs, as [`build`] does. The test `the_programs_are_built_from_their_source` says if the committed files are
+///    others.
+/// 4. The test `native_linux_agrees_with_the_record` prints a missing record. On x86-64 it runs here, and for arm64 CI's log has it.
+///    For a later slice that is `early::the_records_are_what_linux_says`.
+/// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
+pub const MANUALS: &[Spec] = &[
+    linux("getppid"),
+    linux("getrandom"),
+    linux("prlimit64"),
+    linux("robust_list"),
+    linux("wait4"),
+];
+
+pub(crate) const fn linux(name: &'static str) -> Spec {
     Spec {
         name,
         kind: ProgramKind::Linux,
@@ -276,7 +306,6 @@ pub const STD: &[Spec] = &[
     with_std("forkheapalloc"),
     with_std("forkhighva"),
     with_std("forksnapshot"),
-    with_std("getrandomflags"),
     with_std("mailboxregs"),
     with_std("mmapanonreuse"),
     with_std("mmapcage"),
@@ -288,13 +317,9 @@ pub const STD: &[Spec] = &[
     with_std("pagetablegrow"),
     with_std("pidnsroot"),
     with_std("pipeszcrossend"),
-    with_std("ppid"),
-    with_std("rlimitresource"),
     with_std("rlimitroundtrip"),
-    with_std("robustlist"),
     with_std("syscallregpreserve"),
     with_std("waitexitstorm"),
-    with_std("waitpgid"),
 ];
 /// These ask about registers that no other CPU has.
 const ARM64_ONLY: [&str; 4] = ["ctrel0", "mailboxregs", "nativex18", "syscallregpreserve"];
@@ -312,7 +337,7 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 /// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
-    let linux = LINUX.iter().chain(CHILDREN).chain(STD);
+    let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
     linux.chain(TOY).chain(others)
 }
 
@@ -329,8 +354,8 @@ pub struct Case {
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
     pub env: &'static [&'static str],
-    /// Another program that it runs, so that one has to be there too.
-    pub brings: Option<&'static str>,
+    /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
+    pub brings: &'static [&'static str],
 }
 impl Case {
     /// Without arguments or an environment.
@@ -340,11 +365,41 @@ impl Case {
             program,
             args: &[],
             env: &[],
-            brings: None,
+            brings: &[],
         }
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+}
+/// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
+#[derive(Clone, Copy, Debug)]
+pub struct Plain {
+    pub name: &'static str,
+    /// May anybody run it?
+    pub runs: bool,
+    pub bytes: &'static [u8],
+}
+pub const PLAIN: &[Plain] = &[
+    Plain {
+        name: "no_program",
+        runs: true,
+        bytes: b"neither a program nor a script\n",
+    },
+    // It is no program either. So whoever says EACCES hasn't looked into it.
+    Plain {
+        name: "not_executable",
+        runs: false,
+        bytes: b"nobody may run this\n",
+    },
+];
+/// What a case [`brings`](Case::brings) by this name: may it be run, and its bytes.
+///
+/// Bare: a whole file.
+pub fn brought(name: &str, arch: TargetArch) -> io::Result<(bool, Vec<u8>)> {
+    match PLAIN.iter().find(|plain| plain.name == name) {
+        Some(plain) => Ok((plain.runs, plain.bytes.to_vec())),
+        None => Ok((true, committed_bytes(named(name), arch)?)),
     }
 }
 /// The committed program with this name.
@@ -355,7 +410,7 @@ pub fn named(name: &str) -> &'static Spec {
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "ppid";
+    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "pidnsroot";
     let cases = SLICE_2.iter().filter(move |case| !forgotten(case));
     cases.filter(move |case| case.spec().is_for(arch))
 }
@@ -367,8 +422,25 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("first_child")
     },
     Case {
-        brings: Some("second_program"),
+        brings: &["second_program"],
         ..Case::plain("first_program")
+    },
+    Case {
+        brings: &["second_program"],
+        ..Case::plain("becomes")
+    },
+    Case {
+        brings: &["no_program", "not_executable"],
+        ..Case::plain("execs")
+    },
+    Case {
+        brings: &["fresh"],
+        ..Case::plain("fresh")
+    },
+    Case {
+        args: &["2000"],
+        brings: &["often"],
+        ..Case::plain("often")
     },
     Case::plain("kills"),
     Case {
@@ -394,7 +466,16 @@ const SLICE_2: &[Case] = &[
     Case::plain("untouched"),
     Case::plain("pipes"),
     Case::plain("thousand"),
-    Case::plain("storm"),
+    Case {
+        brings: &["storm"],
+        ..Case::plain("storm")
+    },
+    // Without what still needs `kill` or `execve`.
+    Case {
+        name: "storm-exit-orphan",
+        args: &["exit", "orphan"],
+        ..Case::plain("storm")
+    },
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),
@@ -404,6 +485,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
+    Case::plain("manyfiles"),
     Case::plain("pages"),
     Case::plain("sleepers"),
     Case {
@@ -421,6 +503,57 @@ const SLICE_2: &[Case] = &[
         name: "costs-pipe",
         args: &["pipe", "100"],
         ..Case::plain("costs")
+    },
+    Case {
+        name: "costs-yield",
+        args: &["yield", "100"],
+        ..Case::plain("costs")
+    },
+    // What the manuals promise: `MANUALS`.
+    Case::plain("getppid"),
+    Case::plain("getrandom"),
+    Case::plain("prlimit64"),
+    Case {
+        name: "prlimit64-each",
+        args: &["each"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
+        name: "prlimit64-others",
+        args: &["others"],
+        ..Case::plain("prlimit64")
+    },
+    Case::plain("robust_list"),
+    Case {
+        name: "robust_list-others",
+        args: &["others"],
+        ..Case::plain("robust_list")
+    },
+    Case::plain("wait4"),
+    Case {
+        name: "wait4-clones",
+        args: &["clones"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-groups",
+        args: &["groups"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-ignored",
+        args: &["ignored"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-options",
+        args: &["options"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-usage",
+        args: &["usage"],
+        ..Case::plain("wait4")
     },
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
@@ -446,7 +579,6 @@ const SLICE_2: &[Case] = &[
     Case::plain("forkheapalloc"),
     Case::plain("forkhighva"),
     Case::plain("forksnapshot"),
-    Case::plain("getrandomflags"),
     Case::plain("mailboxregs"),
     Case::plain("mmapanonreuse"),
     Case::plain("mmapcage"),
@@ -458,13 +590,9 @@ const SLICE_2: &[Case] = &[
     Case::plain("pagetablegrow"),
     Case::plain("pidnsroot"),
     Case::plain("pipeszcrossend"),
-    Case::plain("ppid"),
-    Case::plain("rlimitresource"),
     Case::plain("rlimitroundtrip"),
-    Case::plain("robustlist"),
     Case::plain("syscallregpreserve"),
     Case::plain("waitexitstorm"),
-    Case::plain("waitpgid"),
 ];
 
 #[derive(Debug)]
@@ -492,6 +620,8 @@ pub fn programs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("programs")
 }
 
+/// What the programs from the manual pages have in common.
+const SHARED: &str = "shared.rs";
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
@@ -533,17 +663,21 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
 pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, BuildError> {
-    let copied = || {
-        let file_name = format!("{}.rs", spec.name);
-        fs::copy(source_path(spec), work_dir.join(&file_name)).map(|_| file_name)
-    };
     match spec.kind {
-        ProgramKind::Linux => compile(spec, arch, work_dir, &copied()?, "0x400000", false),
+        ProgramKind::Linux => {
+            let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
+            fs::create_dir_all(&folder)?;
+            let source = format!("{}.rs", spec.name);
+            for file in [SHARED, &source] {
+                fs::copy(programs_dir().join(file), folder.join(file))?;
+            }
+            compile(spec, arch, &folder, &source, "0x400000", false)
+        }
         ProgramKind::Std(_) => {
             let target = work_dir.join("std");
             let rustc = rustc_program();
@@ -575,7 +709,8 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             )?)
         }
         ProgramKind::Toy => {
-            let file_name = copied()?;
+            let file_name = format!("{}.rs", spec.name);
+            fs::copy(source_path(spec), work_dir.join(&file_name))?;
             let at_4m = compile(spec, arch, work_dir, &file_name, "0x400000", true)?;
             if at_4m.len() > MAX_CODE {
                 return Err(BuildError::BadFlatCode {

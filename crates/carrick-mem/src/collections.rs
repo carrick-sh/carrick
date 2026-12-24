@@ -7,11 +7,11 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    NoMemory, Sys,
+    NoMemory, Pooled, Ref, Sys,
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, MaySleep};
+use carrick_sync::{At, Drain, MaySleep};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -592,6 +592,9 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Default for Map<K, V, S, A> {
 pub struct Bytes<S: Sys> {
     bytes: Array<u8, S>,
 }
+impl<S: Sys> Pooled for Bytes<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
 impl<S: Sys> Bytes<S> {
     /// Bare: bytes that mean something only to whoever wants them kept.
     pub fn new<H: MaySleep>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
@@ -614,6 +617,10 @@ impl<S: Sys> Bytes<S> {
         from.move_to(&unsafe { Racy::new(bytes.first, from.len()) });
         bytes.len = from.len();
         Ok(Bytes { bytes })
+    }
+    /// For more than one owner. They never change, so nobody needs a copy.
+    pub fn share<H: MaySleep>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
+        Ref::new(at, &S::memory().bytes, self)
     }
 }
 impl<S: Sys> Deref for Bytes<S> {

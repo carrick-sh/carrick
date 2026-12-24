@@ -2,12 +2,12 @@
 //! guest right all the same. It's a test program of its own, because it asks the host how much memory this process has.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
-use carrick_machine::GuestRam;
+use carrick_machine::{CpuCount, CpuId, GuestRam, Images};
 use carrick_soft::budget::{CpuBudget, HostBytes, TranslationBudget};
 use carrick_soft_arm64::{
     Gpr, OperandRegister,
     cpu::Cpu,
-    dispatch::{RunControl, Stop},
+    dispatch::Stop,
     memory::Shared,
     state::{
         CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect, SystemValue,
@@ -15,7 +15,10 @@ use carrick_soft_arm64::{
 };
 use carrick_wire::Gpa;
 use host_memory::{alone, resident, trim, used};
-use std::{num::NonZeroUsize, sync::Barrier, thread};
+use std::{
+    sync::{Arc, Barrier},
+    thread,
+};
 
 #[path = "../../carrick-soft/tests/host_memory/mod.rs"]
 mod host_memory;
@@ -41,7 +44,7 @@ const TABLE: u64 = 3;
 /// A page that EL1 may write and run.
 const PAGE: u64 = (1 << 10) | (0b11 << 8) | 3;
 
-fn memory() -> GuestRam {
+fn memory() -> Arc<GuestRam> {
     let ram = GuestRam::new(Gpa(0), RAM).unwrap();
     let put = |at: u64, value: u64| {
         ram.bytes(Gpa(at), 8).unwrap().write(0, &value).unwrap();
@@ -72,23 +75,24 @@ fn memory() -> GuestRam {
             place.write(0, word).unwrap();
         }
     }
-    ram
+    Arc::new(ram)
 }
 
-fn shared(ram: &GuestRam, cpus: usize, machine: HostBytes) -> Shared<'_> {
-    let cpus = NonZeroUsize::new(cpus).unwrap();
+fn shared(ram: &Arc<GuestRam>, cpus: usize, machine: HostBytes) -> Option<Arc<Shared>> {
+    let cpus = CpuCount::new(cpus as u32).unwrap();
+    let no_images = Images::after(RAM, 1 << 40).unwrap();
     let budget = TranslationBudget {
         machine,
         ..TranslationBudget::DEFAULT
     };
-    Shared::new(ram, cpus, budget).unwrap()
+    Shared::new(ram.clone(), no_images, cpus, budget).map(Arc::new)
 }
 
 fn register(number: u8) -> OperandRegister {
     OperandRegister::Gpr(Gpr::new(number).unwrap())
 }
 
-fn cpu<'m>(shared: &'m Shared<'m>, number: usize, control: &'m RunControl) -> Cpu<'m> {
+fn cpu(shared: &Arc<Shared>, number: usize) -> Cpu {
     let mut state = CpuState::default();
     state.pstate.el = ExceptionLevel::El1;
     state.pstate.sp = StackSelect::El1;
@@ -97,16 +101,16 @@ fn cpu<'m>(shared: &'m Shared<'m>, number: usize, control: &'m RunControl) -> Cp
     // MMU and caches.
     state.el1.sctlr = Sctlr(1 | (1 << 2) | (1 << 12));
     state.write_operand(register(2), RegisterValue(0x9000));
-    Cpu::new(shared, number, control, state).unwrap()
+    Cpu::new(shared.clone(), CpuId(number as u32), state).unwrap()
 }
 
 /// Runs the code in the first `pages` pages of `kind`, one after the other, and comes back after `part` blocks at the latest.
 /// Each page has to add its one. Returns the most that the CPU counted.
-fn run(cpu: &mut Cpu<'_>, kind: Kind, pages: u64, part: u64) -> HostBytes {
+fn run(cpu: &mut Cpu, kind: Kind, pages: u64, part: u64) -> HostBytes {
     let start = kind as u64 * PAGES * 4096;
     let end = start + pages * 4096;
     cpu.state.pc = ProgramCounter(start);
-    let sum = |cpu: &Cpu<'_>| cpu.state.read_operand(register(1)).0;
+    let sum = |cpu: &Cpu| cpu.state.read_operand(register(1)).0;
     let before = sum(cpu);
     let mut most = HostBytes::default();
     while cpu.state.pc.0 != end {
@@ -130,12 +134,11 @@ const EVERY: [(Kind, u64); 3] = [(Short, 20_000), (Copied, 12_000), (Checked, 1_
 fn translated_code_stays_within_its_budget() {
     let _alone = alone();
     let most = CpuBudget::LEAST.get();
-    let ram = memory();
-    let control = RunControl::default();
     {
         // The first blocks bring what a process has once.
-        let shared = shared(&ram, 1, CpuBudget::LEAST);
-        let mut first = cpu(&shared, 0, &control);
+        let ram = memory();
+        let shared = shared(&ram, 1, CpuBudget::LEAST).unwrap();
+        let mut first = cpu(&shared, 0);
         for kind in [Short, Copied, Checked] {
             run(&mut first, kind, 10, 1);
         }
@@ -145,11 +148,13 @@ fn translated_code_stays_within_its_budget() {
     let after = [Short, Checked, Copied, Short, Copied, Checked, Short];
     let after = after.map(|kind| EVERY[kind as usize]);
     for kinds in [&EVERY[..1], &EVERY[1..2], &EVERY[2..], &after] {
+        // Only one machine may use a RAM.
+        let ram = memory();
         trim();
         let had = resident();
-        let shared = shared(&ram, 1, CpuBudget::LEAST);
+        let shared = shared(&ram, 1, CpuBudget::LEAST).unwrap();
         let heap = used();
-        let mut cpu = cpu(&shared, 0, &control);
+        let mut cpu = cpu(&shared, 0);
         // A CPU has a TLB and other things in any case, and they aren't for translated code.
         let anyway = used() - heap;
         println!("A new CPU has {anyway} bytes of the heap.");
@@ -188,9 +193,8 @@ fn translated_code_stays_within_its_budget() {
 fn a_block_goes_from_every_address_space() {
     let _alone = alone();
     let ram = memory();
-    let control = RunControl::default();
-    let shared = shared(&ram, 1, CpuBudget::LEAST);
-    let mut cpu = cpu(&shared, 0, &control);
+    let shared = shared(&ram, 1, CpuBudget::LEAST).unwrap();
+    let mut cpu = cpu(&shared, 0);
     let mut alone = None;
     for turn in 0..3 {
         for (space, kind) in (1..).zip([Copied, Checked, Copied, Checked]) {
@@ -219,21 +223,20 @@ fn every_cpu_keeps_to_its_share() {
     let _alone = alone();
     let machine = CpuBudget::LEAST.times(CPUS);
     let ram = memory();
-    let shared = shared(&ram, CPUS, machine);
-    let controls: [RunControl; CPUS] = Default::default();
+    let shared = shared(&ram, CPUS, machine).unwrap();
     let heap = used();
-    let one = cpu(&shared, 0, &controls[0]);
+    let one = cpu(&shared, 0);
     // As above: what a CPU has in any case.
     let may = machine.get() + CPUS * (used() - heap);
     drop(one);
     trim();
     let had = resident();
     let ready = Barrier::new(CPUS);
-    let cpus: Vec<Cpu<'_>> = thread::scope(|s| {
-        let running = controls.iter().enumerate().map(|(number, control)| {
+    let cpus: Vec<Cpu> = thread::scope(|s| {
+        let running = (0..CPUS).map(|number| {
             let (shared, ready) = (&shared, &ready);
             s.spawn(move || {
-                let mut cpu = cpu(shared, number, control);
+                let mut cpu = cpu(shared, number);
                 ready.wait();
                 for turn in 0..6 {
                     let (kind, pages) = EVERY[(number + turn) % 3];
@@ -258,11 +261,7 @@ fn every_cpu_keeps_to_its_share() {
 #[test]
 fn a_share_that_is_too_small_is_refused() {
     let ram = memory();
-    let budget = TranslationBudget {
-        machine: CpuBudget::LEAST.times(4),
-        ..TranslationBudget::DEFAULT
-    };
-    let with = |cpus| Shared::new(&ram, NonZeroUsize::new(cpus).unwrap(), budget);
+    let with = |cpus| shared(&ram, cpus, CpuBudget::LEAST.times(4));
     assert_eq!(with(4).unwrap().budget().bytes(), CpuBudget::LEAST);
     assert!(with(5).is_none());
 }
