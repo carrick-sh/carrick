@@ -298,6 +298,8 @@ const MARK_FOR_ALL: &[u8] = b".wh..wh..opq";
 pub(crate) struct Budget {
     left: u64,
     most: u64,
+    /// How much was left when somebody was last asked for the sake of this.
+    asked: u64,
 }
 pub(crate) struct TooMany;
 impl Budget {
@@ -313,6 +315,15 @@ impl Budget {
             None => return Err(TooMany),
         }
         Ok(())
+    }
+    /// Was there so much work with the names that whoever waits should be asked again? That's several
+    /// hundred files.
+    fn is_long(&mut self) -> bool {
+        let long = self.asked.saturating_sub(self.left) >= 1 << 20;
+        if long {
+            self.asked = self.left;
+        }
+        long
     }
     pub(crate) fn too_many(&self) -> Error {
         Error::TooBig {
@@ -370,6 +381,7 @@ impl<'image> Tree<'image> {
             names: Budget {
                 left: limits.names,
                 most: limits.names,
+                asked: limits.names,
             },
             #[cfg(carrick_planted)]
             gone: BTreeSet::new(),
@@ -394,6 +406,10 @@ impl<'image> Tree<'image> {
                     Ok(()) => {}
                     Err(Why::Bad(why)) => return Err(archive.bad(&name, why)),
                     Err(Why::TooMany) => return Err(tree.names.too_many()),
+                }
+                // One piece of a layer has many heads, and nobody says how much there is to do for each.
+                if tree.names.is_long() && !wrong!(NobodyAsksForNames) {
+                    archive.ask()?;
                 }
             }
             allowed = archive.finish()?;

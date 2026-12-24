@@ -656,6 +656,40 @@ fn a_long_file_with_nothing_in_it_can_be_stopped() {
     }
 }
 
+/// All of these names are in one piece, and each stands for many folders.
+#[test]
+fn whoever_waits_is_asked_between_names() {
+    let deep: Vec<_> = (0..10)
+        .map(|n| folder(&format!("{n}/{}", "a/".repeat(2000))))
+        .collect();
+    let tar = tar(&deep);
+    assert!(tar.len() <= 128 << 10, "{}", tar.len());
+    with(&image_with(&[tar]), |image, _| {
+        let limits = TreeLimits::default();
+        let mut heard = 0;
+        let mut counts = |_: Step<'_>| {
+            heard += 1;
+            ControlFlow::Continue(())
+        };
+        let tree = image.tree(&limits, &mut counts).unwrap();
+        assert_eq!(tree.walk().count(), 1 + 10 * 2001);
+        assert!(heard >= 10, "nobody was asked: {heard}");
+        // Each of these questions can end it.
+        for stop in 1..=heard {
+            let mut left = stop;
+            let mut watch = |_: Step<'_>| {
+                left -= 1;
+                match left {
+                    0 => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            };
+            let done = image.tree(&limits, &mut watch);
+            assert!(matches!(done, Err(Error::Stopped)), "nobody could stop it");
+        }
+    });
+}
+
 /// The store keeps such a layer, and nobody can read its files yet.
 #[test]
 fn a_layer_in_zstd_is_refused() {

@@ -145,7 +145,8 @@ What else is refused, with an error that names the layer:
   ([#4817](https://github.com/carrick-sh/carrick/issues/4817)).
 - **Sparse files,** which leave out their holes. Docker refuses them too.
 - **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
-  than 1 GiB of memory, is refused, unless you say otherwise in `TreeLimits`.
+  than 1 GiB, is refused, unless you say otherwise in `TreeLimits`. The work with the names
+  counts there, and not only their memory.
 
 ## Features that you can switch off
 

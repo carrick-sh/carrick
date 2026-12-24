@@ -129,6 +129,11 @@ impl<'a> Archive<'a> {
         self.from.bad(Some(name), why)
     }
 
+    /// May it go on? For work that needs no new piece.
+    pub(crate) fn ask(&mut self) -> Result<(), Error> {
+        self.from.ask()
+    }
+
     /// The next file. It goes past what is in the last one. Each extended head counts as a name, because reading one takes
     /// memory and time, and nobody says that a file comes behind it.
     pub(crate) fn next(&mut self, names: &mut Budget) -> Result<Option<Head>, Error> {

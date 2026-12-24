@@ -77,9 +77,11 @@ carrick_wire::mistakes! {
     ];
     /// Whoever reads the files of an image can't be stopped before the end.
     NobodyAsksHere => ["carrick-oci tree::whoever_reads_can_be_stopped" says "of 18"];
-    /// A file has nothing in it for hours, and whoever waits isn't asked.
+    /// Nothing comes out of a long file, and whoever waits isn't asked.
     NobodyAsksForNothing => ["carrick-oci tree::a_long_file_with_nothing_in_it_can_be_stopped"
         says "nobody was asked"];
+    /// A piece of a layer has many names in it, and whoever waits isn't asked before the next piece.
+    NobodyAsksForNames => ["carrick-oci tree::whoever_waits_is_asked_between_names" says "nobody was asked"];
     /// After an error in the middle of a file, the next one is read from the wrong place.
     GoesOnAfterAnError => ["carrick-oci tree::whoever_reads_can_be_stopped" says "it goes on after an error"];
     /// A small layer can become as many bytes as its maker likes.

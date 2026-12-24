@@ -111,6 +111,11 @@ impl<'a> Unpacked<'a> {
         }
     }
 
+    /// May it go on?
+    pub(crate) fn ask(&mut self) -> Result<(), Error> {
+        self.from.source().ask()
+    }
+
     /// The bytes that come next. There are none only at the end, and a whole number of a tar's blocks if the tar has so
     /// many.
     pub(crate) fn some(&mut self) -> Result<&[u8], Error> {
