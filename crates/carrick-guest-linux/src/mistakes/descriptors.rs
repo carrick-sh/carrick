@@ -38,6 +38,10 @@ carrick_wire::mistakes! {
     /// The same, but it has got all its memory before it looks at the first one.
     CopyInManyHolds => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
         says "a child has lost a file"];
+    /// A new program has the old one's input and outputs, and nothing else. Nobody could give it a pipe.
+    OnlyThreeSurviveAnExec => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",

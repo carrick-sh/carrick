@@ -744,6 +744,18 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         ..Case::plain("kills").as_a(Form::Child)
     },
     Case {
+        name: "signals-in-a-child",
+        ..Case::plain("signals").as_a(Form::Child)
+    },
+    Case {
+        name: "targets-in-a-child",
+        ..Case::plain("targets").as_a(Form::Child)
+    },
+    Case {
+        name: "strikes-in-a-child",
+        ..Case::plain("strikes").as_a(Form::Child)
+    },
+    Case {
         name: "subshell-in-a-child",
         ..Case::plain("subshell").as_a(Form::Child)
     },

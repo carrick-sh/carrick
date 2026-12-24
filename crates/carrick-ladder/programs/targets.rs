@@ -45,6 +45,7 @@ const WRITE: u64 = number(1, 64);
 const RT_SIGACTION: u64 = number(13, 134);
 const RT_SIGPROCMASK: u64 = number(14, 135);
 const RT_SIGPENDING: u64 = number(127, 136);
+const GETPID: u64 = number(39, 172);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const KILL: u64 = number(62, 129);
@@ -393,7 +394,16 @@ fn leaves_no_core() {
     call(PRCTL, [PR_SET_DUMPABLE, 0]);
 }
 
+/// All of this is about process 1. A program that isn't would wait for ever, because the signals go to that one.
+fn has_to_be_process_1() {
+    if call(GETPID, []) != 1 {
+        say(b"this has to be process ", 1);
+        exit(2)
+    }
+}
+
 extern "C" fn main(_: *const u64) -> ! {
+    has_to_be_process_1();
     leaves_no_core();
     mask(BLOCK, SIGUSR1);
     alone();

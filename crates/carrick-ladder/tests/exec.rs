@@ -142,11 +142,14 @@ fn nothing_is_left_of_two_thousand_old_programs() {
 }
 /// It would become itself for hours, and is killed somewhere in the middle, later each time. Nothing stays of the old program,
 /// and nothing of the one that isn't finished yet.
+///
+/// Nobody holds it at a place, but nearly every kill comes in an `execve`: with `AKilledExecKeepsItsNewSpace` planted, about
+/// 376 of the 400 leave 15 frames each. All of them together have room here, so the test always comes to its last line.
 #[test]
 fn a_kill_ends_an_exec_anywhere() {
     const ROUNDS: u32 = 400;
     alone(|| {
-        let machine = with_memory(2, SMALL);
+        let machine = machine(2);
         for n in 0..ROUNDS {
             let endless = Case {
                 args: &["1000000000"],
