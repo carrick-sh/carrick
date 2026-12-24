@@ -463,7 +463,7 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
                 at
             }
             None => {
-                while self.census.blocks >= self.budget.blocks.get() && self.evict_one() {}
+                while self.evict_for(&key).is_some() {}
                 let at = self.vacant.pop().unwrap_or_else(|| {
                     self.slots.push(None);
                     self.slots.len() - 1
@@ -490,10 +490,10 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
     }
 
     /// Evict the next unreferenced entry, clearing the
-    /// reference bits the hand passes. False when nothing is resident.
-    pub fn evict_one(&mut self) -> bool {
+    /// reference bits the hand passes. `None` when nothing is resident.
+    pub fn evict_one(&mut self) -> Option<V> {
         if self.census.blocks == 0 {
-            return false;
+            return None;
         }
         loop {
             if self.hand >= self.slots.len() {
@@ -521,15 +521,23 @@ impl<K: Copy + Eq + Hash, V> BlockCache<K, V> {
                     self.buckets[bucket] = next;
                 }
             }
-            if let Some(victim) = self.slots[at].take() {
+            let victim = self.slots[at].take();
+            if let Some(victim) = &victim {
                 self.census.blocks -= 1;
                 self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - victim.kept.code.0);
                 self.census.beside -= victim.kept.beside;
                 self.census.evictions += 1;
             }
             self.vacant.push(at);
-            return true;
+            return victim.map(|victim| victim.value);
         }
+    }
+
+    /// Evicts a block, if there is no place for a new one with this key. Inserting it does the same. This is for whoever has
+    /// something to do when a block goes.
+    pub fn evict_for(&mut self, key: &K) -> Option<V> {
+        let is_full = self.census.blocks >= self.budget.blocks.get() && self.find(key).is_none();
+        is_full.then(|| self.evict_one()).flatten()
     }
 
     pub fn clear(&mut self) {
@@ -911,9 +919,9 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Tagged, direct-mapped per-vCPU branch target table shared by soft AArch64
 /// and soft x86 (#3863, seam C2).
 ///
-/// Holds `1 << BITS` contiguous [`TargetRecord`] entries for emitted code to
+/// Holds at most `1 << BITS` contiguous [`TargetRecord`] entries for emitted code to
 /// probe, a parallel `owners` slice pinning resident code (for AArch64
-/// `Arc<ResidentBlock<HostCode>>`, or `()` for x86), and an occupied-slot list
+/// `Held<ResidentBlock<HostCode>>`, or `()` for x86), and an occupied-slot list
 /// so [`Self::unlink_all`] and [`Self::unlink_where`] walk only the slots
 /// linked since the last unlink.
 ///
@@ -1043,7 +1051,8 @@ const NO_OCCUPIED_POS: u32 = 0;
 pub struct TargetTable<B: TargetTableBrand, O, const BITS: u32> {
     records: Box<[TargetRecord]>,
     owners: Box<[Option<O>]>,
-    occupied: Vec<usize>,
+    /// It has room for all of them from the start.
+    occupied: Vec<u32>,
     occupied_pos: Box<[u32]>,
     _brand: PhantomData<fn(B) -> B>,
 }
@@ -1053,7 +1062,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         assert!(BITS > 0 && BITS <= 24);
     };
 
-    /// Number of record slots in this table (`1 << BITS`).
+    /// Number of record slots in the largest table (`1 << BITS`).
     pub const SLOTS: usize = {
         let () = Self::_VALID_BITS;
         1usize << BITS
@@ -1064,25 +1073,40 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
 
     /// Allocate an empty table of `1 << BITS` records and parallel owner slots.
     #[must_use]
-    pub fn new(_seal: &B::Seal) -> Self {
-        let slots = Self::SLOTS;
+    pub fn new(seal: &B::Seal) -> Self {
+        Self::with_bits(seal, BITS)
+    }
+
+    /// The same with `1 << bits` records, for a CPU that has less room. There are never more than [`SLOTS`](Self::SLOTS).
+    #[must_use]
+    pub fn with_bits(_seal: &B::Seal, bits: u32) -> Self {
+        let slots = 1 << bits.min(BITS);
         Self {
             records: vec![TargetRecord::EMPTY; slots].into_boxed_slice(),
             owners: (0..slots).map(|_| None).collect(),
-            occupied: Vec::new(),
+            occupied: Vec::with_capacity(slots),
             occupied_pos: vec![NO_OCCUPIED_POS; slots].into_boxed_slice(),
             _brand: PhantomData,
         }
     }
 
-    /// Read-only base pointer to the contiguous `[TargetRecord; 1 << BITS]`
+    /// What a table with `1 << bits` records takes of the host's memory. It never changes. What the owners hold isn't in it.
+    #[must_use]
+    pub const fn bytes(bits: u32) -> HostBytes {
+        let slots = 1 << if bits < BITS { bits } else { BITS };
+        HostBytes::piece(slots * size_of::<TargetRecord>())
+            .plus(HostBytes::piece(slots * size_of::<Option<O>>()))
+            .plus(HostBytes::piece(slots * size_of::<u32>()).times(2))
+    }
+
+    /// Read-only base pointer to the contiguous `[TargetRecord]`
     /// storage, lent to emitted code during a guarded launch.
     #[must_use]
     pub fn records_ptr(&self, _seal: &B::Seal) -> *const TargetRecord {
         self.records.as_ptr()
     }
 
-    /// Read the record at `index`, or `None` if `index >= Self::SLOTS`.
+    /// Read the record at `index`, or `None` if the table has no such slot.
     #[must_use]
     pub fn record_at(&self, _seal: &B::Seal, index: usize) -> Option<TargetRecord> {
         self.records.get(index).copied()
@@ -1104,7 +1128,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
 
     /// Publish `(tag, entry)` and its parallel `owner` into slot `index`.
     ///
-    /// Returns `false` without mutating the table if `index >= Self::SLOTS`.
+    /// Returns `false` without mutating the table if it has no slot `index`.
     pub fn link(
         &mut self,
         _seal: &B::Seal,
@@ -1113,7 +1137,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         entry: NonZeroU64,
         owner: O,
     ) -> bool {
-        if index >= Self::SLOTS {
+        if index >= self.records.len() {
             return false;
         }
         self.owners[index] = Some(owner);
@@ -1123,7 +1147,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         };
         if self.occupied_pos[index] == NO_OCCUPIED_POS {
             self.occupied_pos[index] = (self.occupied.len() + 1) as u32;
-            self.occupied.push(index);
+            self.occupied.push(index as u32);
         }
         true
     }
@@ -1160,14 +1184,14 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         let mut cleared = 0;
         let mut pos = 0;
         while pos < self.occupied.len() {
-            let index = self.occupied[pos];
+            let index = self.occupied[pos] as usize;
             if self.owners[index].as_ref().is_some_and(&mut predicate) {
                 self.records[index] = TargetRecord::EMPTY;
                 self.owners[index] = None;
                 self.occupied_pos[index] = NO_OCCUPIED_POS;
                 self.occupied.swap_remove(pos);
                 if let Some(&moved) = self.occupied.get(pos) {
-                    self.occupied_pos[moved] = (pos + 1) as u32;
+                    self.occupied_pos[moved as usize] = (pos + 1) as u32;
                 }
                 cleared += 1;
             } else {
@@ -1183,6 +1207,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
     pub fn unlink_all(&mut self, _seal: &B::Seal) -> usize {
         let mut cleared = 0;
         for index in self.occupied.drain(..) {
+            let index = index as usize;
             self.records[index] = TargetRecord::EMPTY;
             self.owners[index] = None;
             self.occupied_pos[index] = NO_OCCUPIED_POS;
@@ -1200,7 +1225,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
             self.occupied_pos[index] = NO_OCCUPIED_POS;
             self.occupied.swap_remove(pos);
             if let Some(&moved) = self.occupied.get(pos) {
-                self.occupied_pos[moved] = (pos + 1) as u32;
+                self.occupied_pos[moved as usize] = (pos + 1) as u32;
             }
         }
     }
@@ -2756,14 +2781,14 @@ mod tests {
         }
         assert!(cache.get(&0).is_some());
         for left in (0..20).rev() {
-            assert!(cache.evict_one());
+            assert!(cache.evict_one().is_some());
             let census = cache.census();
             assert_eq!((census.blocks, census.evictions), (left, 20 - left as u64));
             assert_eq!(census.code_bytes, CodeBytes::new(4096 * left));
             assert_eq!(Rc::strong_count(&live), 1 + left);
             assert_eq!(cache.find(&0).is_some(), left > 0);
         }
-        assert!(!cache.evict_one());
+        assert!(cache.evict_one().is_none());
         cache.insert(19, Rc::clone(&live), CodeBytes::new(4096));
         cache.clear();
         assert_eq!(Rc::strong_count(&live), 1);
@@ -2791,7 +2816,7 @@ mod tests {
                 }
                 1..20 => {
                     let before = cache.census().blocks;
-                    assert_eq!(cache.evict_one(), before > 0);
+                    assert_eq!(cache.evict_one().is_some(), before > 0);
                 }
                 _ => {
                     let key = (random >> 50) % 40;

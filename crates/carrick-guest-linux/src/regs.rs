@@ -5,7 +5,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, UserRegs, UserVa};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu, Feature, SegmentBase, Word};
+use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, Errno, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -26,6 +26,9 @@ pub trait LinuxRegs: UserRegs {
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
+    /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
+    /// clone(2).
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
     /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
 }
@@ -61,6 +64,12 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.rsp = top
+        }
+        Ok(())
+    }
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
         let swapped = carrick_wire::wrong!(FsAndGsAreSwapped);
         Some(Base(match which {
@@ -90,6 +99,15 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     fn answer(&mut self, a: Answer) {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
+    }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            if !top.is_multiple_of(16) {
+                return Err(Errno::EINVAL);
+            }
+            self.sp = top
+        }
+        Ok(())
     }
     fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
         None

@@ -23,8 +23,9 @@ pub enum Free {
 }
 /// How many sizes a piece of the heap can have.
 pub const SIZES: usize = 7;
-/// More pieces than a launch needs of any size.
-pub const ENOUGH: usize = 16;
+/// More pieces than a launch or a fork needs of any size. If there were too few, a test could never take away the last ones that
+/// somebody asks for.
+pub const ENOUGH: usize = 32;
 impl<S: Sys> Hoard<S> {
     /// Of a machine that has so many bytes.
     pub fn new(at: &mut At<'_, Top>, ram: u64) -> Hoard<S> {
@@ -39,8 +40,11 @@ impl<S: Sys> Hoard<S> {
             all.reserve(at, frames).expect("room for the frames")
         }
         all.stacks.reserve(at, 64).expect("room for the stacks");
+        // Each time that somebody runs short of one size, the heap may cut one more page for it, and that stays cut. So a test
+        // that goes on for long needs a larger machine.
         for pieces in &mut all.pieces {
-            pieces.reserve(at, 8_192).expect("room for the pieces")
+            let room = pieces.reserve(at, frames.max(8_192));
+            room.expect("room for the pieces")
         }
         all
     }

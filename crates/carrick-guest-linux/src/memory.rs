@@ -10,9 +10,9 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::Fd;
 use carrick_mem::Sys;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfProcess {}
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {

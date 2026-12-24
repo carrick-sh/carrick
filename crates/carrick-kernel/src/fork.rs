@@ -52,7 +52,12 @@ impl<'a, S: Sys> Cx<'a, S> {
         let copied = Copied::new(&mut self.at, kernel)?;
         let space = self.space.duplicate(&mut self.at, &self.me)?;
         let container = self.process().container().clone();
-        let process = Process::new(child.process, space, container, Some(Ok(())));
+        let loaded = if wrong!(CopyNeverLoads) {
+            None
+        } else {
+            Some(Ok(()))
+        };
+        let process = Process::new(child.process, space, container, loaded);
         let program = Program {
             process: Ref::new(&mut self.at, kernel.processes, process)?,
             role: child.thread,
@@ -95,7 +100,10 @@ impl<S: Sys> ForkReady<'_, S> {
             child,
             place,
         } = self;
-        look(at)?;
+        match look(at) {
+            Err(_) if wrong!(RefusalIsIgnored) => {}
+            looked => looked?,
+        }
         let program = must(child.program.as_ref(), "a copy of a program is one");
         let process = program.process.clone();
         process.container().census.with(at, |census, at| {
