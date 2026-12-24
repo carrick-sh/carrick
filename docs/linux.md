@@ -176,6 +176,10 @@ that breaks this way breaks on a new Docker too. The owner and the mode are cont
 that nothing from a private folder is open to everybody. If the link led to no folder, the new
 one is root's, with mode 755.
 
+The same happens if a link of the layer's own leads there. Say the layer brings `m`, a link to
+`lib`, and the file `m/x`. Then `lib` becomes a real folder too, and what was in `usr/lib` can't
+be reached through `lib` or `m` any more. Docker with containerd's store does the same.
+
 What else is refused, with an error that names the layer:
 
 - **Layers packed with zstd.** Most images have gzip. This will come
