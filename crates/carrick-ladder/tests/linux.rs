@@ -1757,20 +1757,23 @@ mod on_carrick {
             runs(&hears, &limits.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
             assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
-            // Another process, and the caller keeps what it has.
+            // Nobody has this number. That comes before a wrong resource and a bad place, and after a bad new limit.
             let mut other = Steps::default();
             let (new, old, who) = (*TAKES, *GIVES, 999);
             other.put(new, &[5, 5]);
             other.put(old, &[JUNK; 2]);
-            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ENOSYS);
-            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ENOSYS);
+            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ESRCH);
+            other.call(host::SYS_PRLIMIT64, [who, 99, new, old], ESRCH);
+            other.call(host::SYS_PRLIMIT64, [who, 4, 8, old], EFAULT);
+            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ESRCH);
+            other.call(host::SYS_GET_ROBUST_LIST, [who, 8, 8], ESRCH);
             other.finds(old, &[JUNK; 2]);
             other.call(host::SYS_PRLIMIT64, [0, 4, 0, old], 0);
             other.finds(old, &[0, MINUS]);
             let hears = machine();
             runs(&hears, &other.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
-            assert_eq!(counted, 2, "calls about others were counted");
+            assert_eq!(counted, 0, "calls about nobody aren't unwritten");
             // The first process is number 1, and it may say so.
             let mut own = Steps::default();
             own.call(host::SYS_PRLIMIT64, [1, 4, 0, old], 0);

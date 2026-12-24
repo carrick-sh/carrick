@@ -338,6 +338,20 @@ mod linux {
             }
         }
     }
+    /// Nobody there comes before a resource that is none, and before a bad place. Only a bad new limit comes first.
+    #[test]
+    fn linux_looks_for_the_process_first() {
+        let (nobody, bad) = (0x7fff_ffff, 8);
+        let mut old = [0u64; 2];
+        let old = (&raw mut old).addr() as u64;
+        let files = libc::RLIMIT_NOFILE as u64;
+        let limits = host::SYS_PRLIMIT64;
+        assert_eq!(ask(limits, [nobody, 999, 0, old]), libc::ESRCH);
+        assert_eq!(ask(limits, [nobody, files, 0, bad]), libc::ESRCH);
+        assert_eq!(ask(limits, [nobody, files, bad, old]), libc::EFAULT);
+        let list = host::SYS_GET_ROBUST_LIST;
+        assert_eq!(ask(list, [nobody, bad, bad, 0]), libc::ESRCH);
+    }
     /// Nobody there comes before a signal that is none.
     #[test]
     fn linux_looks_for_the_target_first() {

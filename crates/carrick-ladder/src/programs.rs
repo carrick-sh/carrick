@@ -716,8 +716,6 @@ const UNFINISHED: &[&str] = &[
     "ctrel0",
     "mailboxregs",
     "nativex18",
-    "rlimitresource",
-    "robustlist",
     "syscallregpreserve",
 ];
 

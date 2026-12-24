@@ -6,6 +6,9 @@ carrick_wire::mistakes! {
     /// A program lowers another one's limit, and gets it itself.
     EverybodyIsTheCaller => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "carrick's answers to"];
+    /// A program asks about a number that nobody has, and hears that carrick can't say.
+    NobodyIsSomebody => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
+        says "carrick's answers to"];
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
         says "carrick's answers to"];

@@ -5,6 +5,7 @@ use crate::{
     Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
     args::not_copied,
     arguments,
+    family::process_of,
     linux::{Early, LinuxThread},
     process, signal,
     write::split,
@@ -13,7 +14,7 @@ use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     ArchPrctl, ByteCount, Errno, GetrandomFlags, Limit, Limits, Resource, Rlimit, RobustList, Tid,
-    UtsText, Utsname, Word,
+    UtsText, Utsname, Whom, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -228,7 +229,7 @@ pub(crate) fn get_robust_list<S: Sys>(
     me: &LinuxThread<S>,
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    is_the_caller(me, args.who.read()?)?;
+    is_the_caller(cx, me, args.who.read()?)?;
     let head = me.start.robust.with(&mut cx.at, |now, _| now.0);
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
@@ -275,7 +276,7 @@ pub(crate) fn prlimit64<S: Sys>(
     args: Prlimit64Args,
 ) -> Result<(), Early> {
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
-    is_the_caller(me, args.who.read()?)?;
+    is_the_caller(cx, me, args.who.read()?)?;
     let what = args.what.read()?;
     let old = me.process.start.limits.with(&mut cx.at, |all, _| {
         let old = all.0.of(what);
@@ -293,14 +294,25 @@ pub(crate) fn prlimit64<S: Sys>(
     }
     Ok(())
 }
-/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all. On Linux
-/// it's ESRCH only for nobody, and a child that has ended is somebody until its parent has waited for it.
-fn is_the_caller<S: Sys>(me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Early> {
-    let own = Tid::first_of(me.process.family.member.pid());
-    match who {
-        Some(other) if other != own && !wrong!(EverybodyIsTheCaller) => Err(Early::Unwritten),
-        _ => Ok(()),
+/// It may name itself. If nobody has the number, it's ESRCH. A call about anybody else isn't written, whether that is its child or
+/// its parent. A child that has ended is somebody until its parent has waited for it, as on Linux.
+fn is_the_caller<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+) -> Result<(), Early> {
+    let member = &me.process.family.member;
+    let other = match who {
+        Some(other) if other != Tid::first_of(member.pid()) && !wrong!(EverybodyIsTheCaller) => {
+            other
+        }
+        _ => return Ok(()),
+    };
+    let process = process_of(other).ok_or(Errno::ESRCH)?;
+    if !member.means(&mut cx.at, Whom::One(process), |_, _, _| ()) && !wrong!(NobodyIsSomebody) {
+        return Err(Errno::ESRCH.into());
     }
+    Err(Early::Unwritten)
 }
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.

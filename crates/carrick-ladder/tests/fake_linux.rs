@@ -993,8 +993,9 @@ fn a_core_that_nobody_writes_is_counted() {
         stop(one.host)
     })
 }
-/// `prlimit64` and `get_robust_list` take the caller's own number for the caller. Its parent and its child, dead or alive, are
-/// somebody else. Asking about those is an unwritten case, and nobody gets anything, the caller least of all.
+/// `prlimit64` and `get_robust_list` take the caller's own number for the caller. Its parent and its child are somebody else.
+/// Asking about those is an unwritten case, and nobody gets anything, the caller least of all. A child that has been waited for is
+/// nobody.
 #[test]
 fn a_call_about_a_relative_is_unwritten() {
     let who = |who, new| {
@@ -1007,11 +1008,11 @@ fn a_call_about_a_relative_is_unwritten() {
     let list = |who| [GET_ROBUST_LIST, with_a_third(who, GIVES + 8), GIVES.into()];
     let first = [0, u64::MAX];
     let unwritten: Answer = Errno::ENOSYS.into();
-    let asks_both = |all: &mut Family, own: u32, relative: u32| {
+    let asks_both = |all: &mut Family, own: u32, relative: u32, says: Answer| {
         all.puts(&[0, 0]);
         all.0.push(Step::Store(GIVES.into(), 7));
-        all.asks(who(relative, TAKES), unwritten);
-        all.asks(list(relative), unwritten);
+        all.asks(who(relative, TAKES), says);
+        all.asks(list(relative), says);
         all.finds(&[7]);
         all.does(who(own, 0));
         all.finds(&first);
@@ -1020,16 +1021,16 @@ fn a_call_about_a_relative_is_unwritten() {
     };
     let mut all = Family::new();
     let child = all.here();
-    asks_both(&mut all, 2, 1);
+    asks_both(&mut all, 2, 1, unwritten);
     all.ends();
     let begins = all.here();
     all.forks(child, 2);
-    asks_both(&mut all, 1, 2);
+    asks_both(&mut all, 1, 2, unwritten);
     all.waits_for_a_good_one(2);
-    asks_both(&mut all, 1, 2);
+    asks_both(&mut all, 1, 2, Errno::ESRCH.into());
     all.ends();
     alone("a_call_about_a_relative_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 6, "calls about others were counted")
+        assert_eq!(gaps_of(&all, begins), 4, "calls about others were counted")
     })
 }
 /// A child is the last one that has an output, and it ends while its parent sleeps in a wait. The host hears that the output is
