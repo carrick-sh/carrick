@@ -11,7 +11,10 @@ use std::{
 
 /// Hosts can back this much with one large page, if it is aligned.
 pub(crate) const BLOCK: usize = 2 << 20;
-const _: () = check(BLOCK as u64 == image::BLOCK, "a packed image is whole blocks");
+const _: () = check(
+    BLOCK as u64 == image::BLOCK,
+    "a packed image is whole blocks",
+);
 fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
