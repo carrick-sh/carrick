@@ -545,7 +545,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, p
 | Fork, exec | `duplicate`, `narrow`, `commit_space` | none. It creates an empty process, then adds a thread |
 | Killed by the other kind | parent sees SIGKILL | its own choice |
 
-**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699).
+**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699). One thing is there already: each mapping has a `Mark`, a byte that the space compares and never reads, and if NT wants a number of its own for each reservation, so that two that touch stay apart, only `Mark` has to become wider.
 
 ### 4.8 Host requests (`carrick-wire`, `carrick-kernel::host`, `carrick`)
 
