@@ -1,7 +1,7 @@
 //! Which two CPUs each side gets, when `against-docker` times them. carrick's machine has two, so Docker's Linux mustn't choose
 //! among all that a host has. And if only Docker were tied to two, whatever else runs there would slow only Docker down.
 use carrick_wire::wrong;
-use std::{fmt, fs, io, path::Path};
+use std::{fmt, fs, io, path::Path, time::Duration};
 
 /// The number of a CPU, as Linux counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,12 +86,85 @@ impl TwoCpus {
         #[cfg(target_os = "linux")]
         Ok(())
     }
+    /// Are these threads on no others? [`of_our_threads`] says where they may run. One that the host has refused to run may have
+    /// only one of the two for a moment: `carrick_kvm`'s `leave`.
+    pub fn have(&self, threads: &[Vec<CpuNumber>]) -> bool {
+        let is_ours = |may: &Vec<CpuNumber>| {
+            if wrong!(ANarrowOneIsntTied) {
+                *may == self.numbers
+            } else {
+                may.iter().all(|number| self.numbers.contains(number))
+            }
+        };
+        !threads.is_empty() && threads.iter().all(is_ours)
+    }
+    /// What was taken from somebody who had a CPU for `own` between these two looks. `None` if Linux didn't count one of the
+    /// two CPUs.
+    pub fn taken(&self, before: &[Counted], after: &[Counted], own: Duration) -> Option<Taken> {
+        let (mut busy, mut stolen) = (Duration::ZERO, Duration::ZERO);
+        for number in self.numbers {
+            let find = |all: &[Counted]| all.iter().copied().find(|cpu| cpu.number == number);
+            let (before, after) = (find(before)?, find(after)?);
+            busy += after.busy.saturating_sub(before.busy);
+            stolen += after.stolen.saturating_sub(before.stolen);
+        }
+        let own = if wrong!(NobodyElseWasBusy) { busy } else { own };
+        Some(Taken {
+            others: busy.saturating_sub(own),
+            stolen,
+        })
+    }
     /// The first two of a Linux that isn't this host.
     pub fn of_a_virtual_machine() -> TwoCpus {
         TwoCpus {
             numbers: [0, 1].map(CpuNumber),
             known: Known::Virtual,
         }
+    }
+}
+
+/// What Linux has counted for one CPU since it started: proc_stat(5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub number: CpuNumber,
+    /// It did something, for whomever.
+    pub busy: Duration,
+    /// It had something to do, and the host of this virtual machine ran somebody else.
+    pub stolen: Duration,
+}
+/// From the lines of `/proc/stat`. The first is for all CPUs together, and others may come after theirs.
+pub fn counted(text: &str) -> Option<Vec<Counted>> {
+    let of_one = |line: &str| {
+        let mut words = line.split_ascii_whitespace();
+        let number = CpuNumber(words.next()?.parse().ok()?);
+        let times: Result<Vec<u64>, _> = words.map(str::parse).collect();
+        // What a guest had is in `user` and `nice` too.
+        let [user, nice, system, _idle, _wait, irq, soft, steal, ..] = times.ok()?[..] else {
+            return None;
+        };
+        // For programs a tick is a hundredth of a second, on both of our CPUs.
+        let time = |ticks: u64| Duration::from_millis(10 * ticks);
+        Some(Counted {
+            number,
+            busy: time(user + nice + system + irq + soft),
+            stolen: time(steal),
+        })
+    };
+    let lines = text.lines().filter_map(|line| line.strip_prefix("cpu"));
+    let lines = lines.filter(|line| !line.starts_with(' '));
+    lines.map(of_one).collect()
+}
+/// The time of two CPUs that somebody didn't get while they ran there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    /// Others on this Linux had it, or Linux itself for others.
+    pub others: Duration,
+    pub stolen: Duration,
+}
+impl Taken {
+    /// Nobody was slowed down by more than that because others had the CPUs, even if each bit of it was waited for.
+    pub fn all(&self) -> Duration {
+        self.others + self.stolen
     }
 }
 
@@ -181,6 +254,60 @@ mod tests {
             assert_eq!(list(wrong), None, "{wrong:?}")
         }
     }
+    /// Two looks at three CPUs, a second apart. Between them, 0 is busy for 0.5 s and 2 for 0.9 s, of which 0.7 s are a guest's.
+    /// 0.05 s are stolen from 2. CPU 1 isn't ours.
+    #[test]
+    fn whatever_isnt_ours_was_taken() {
+        let before = "cpu  600 60 90 9000 30 3 6 9 200 0
+cpu0 200 20 30 3000 10 1 2 3 0 0
+cpu1 200 20 30 3000 10 1 2 3 0 0
+cpu2 200 20 30 3000 10 1 2 3 200 0
+intr 12345 0 0
+";
+        let after = "cpu  1000 60 90 9000 30 3 6 9 200 0
+cpu0 220 25 45 3050 10 6 7 3 0 0
+cpu1 300 20 30 3000 10 1 2 3 0 0
+cpu2 280 20 40 3005 10 1 2 8 270 0
+";
+        let [before, after] = [before, after].map(|text| counted(text).expect("Linux's words"));
+        assert_eq!(before.len(), 3);
+        let two = |numbers: [u32; 2]| TwoCpus {
+            numbers: numbers.map(CpuNumber),
+            known: Known::ShareACache,
+        };
+        let taken = |own| {
+            let taken = two([0, 2]).taken(&before, &after, Duration::from_millis(own));
+            let taken = taken.expect("both are there");
+            (taken.others.as_millis(), taken.stolen.as_millis())
+        };
+        assert_eq!(taken(1100), (300, 50), "others were busy too");
+        // Ticks aren't exact.
+        assert_eq!(taken(1410), (0, 50));
+        assert_eq!(two([0, 3]).taken(&before, &after, Duration::ZERO), None);
+        for wrong in [
+            "cpu0 1 2 3\n",
+            "cpux 1 2 3 4 5 6 7 8\n",
+            "cpu0 1 2 3 4 5 6 7 x\n",
+        ] {
+            assert_eq!(counted(wrong), None, "{wrong:?}")
+        }
+    }
+    #[test]
+    fn a_thread_that_leaves_a_cpu_is_still_tied() {
+        let two = TwoCpus {
+            numbers: [1, 3].map(CpuNumber),
+            known: Known::ShareACache,
+        };
+        let have = |threads: &[&[u32]]| {
+            let may = |may: &&[u32]| may.iter().copied().map(CpuNumber).collect();
+            two.have(&threads.iter().map(may).collect::<Vec<_>>())
+        };
+        assert!(have(&[&[1, 3]]));
+        assert!(have(&[&[1, 3], &[3]]), "it is on one of the two");
+        assert!(!have(&[&[1, 3], &[1, 2, 3]]));
+        assert!(!have(&[&[2]]));
+        assert!(!have(&[]));
+    }
     #[test]
     fn two_cores_with_one_cache() {
         let near = |two: &str| Some((two.to_owned(), Known::ShareACache));
@@ -253,7 +380,10 @@ mod tests {
     #[test]
     fn this_host_has_cpus() {
         let all = of_this_linux().expect("Linux says what its CPUs are");
+        let text = fs::read_to_string("/proc/stat").expect("Linux says what it has counted");
+        let counted = counted(&text).expect("Linux's words");
         for cpu in &all {
+            assert!(counted.iter().any(|one| one.number == cpu.number));
             assert!(cpu.core.contains(&cpu.number), "{cpu:?}");
             assert!(cpu.cache.contains(&cpu.number), "{cpu:?}")
         }

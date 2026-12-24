@@ -487,6 +487,7 @@ fn times_says_what_a_program_did() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
+            cpus::{CpuNumber, Known, TwoCpus},
             programs::{self, TIMES, TargetArch, committed_path},
             times::Run,
         };
@@ -499,6 +500,11 @@ fn times_says_what_a_program_did() {
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
+        // Nobody is tied here. It only has to find two that Linux counts for.
+        let two = TwoCpus {
+            numbers: [0, 1].map(CpuNumber),
+            known: Known::ShareNothing,
+        };
         let time = |program: &Path| {
             let mut times = Command::new(committed_path(&TIMES, arch));
             times.arg(program);
@@ -507,7 +513,7 @@ fn times_says_what_a_program_did() {
         let read = |ran: Output| {
             assert!(ran.status.success(), "{ran:?}");
             let words = String::from_utf8(ran.stdout).expect("text");
-            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+            Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"))
         };
         // `forks` wants a number, and says it. Without one it ends with 2.
         let said = "children that came and went: 3\n".len() as u64;
@@ -550,7 +556,7 @@ fn times_says_what_a_program_did() {
         let mut words = String::new();
         let output = cat.stdout.as_mut().expect("its output");
         output.read_to_string(&mut words).expect("text");
-        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let run = Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"));
         let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));

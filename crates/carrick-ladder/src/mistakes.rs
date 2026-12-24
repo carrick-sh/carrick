@@ -180,6 +180,15 @@ carrick_wire::mistakes! {
     /// Docker is tied to two CPUs, and carrick runs on whichever is free.
     CarrickRunsAnywhere => ["carrick-ladder cpus::tests::a_tied_thread_ties_those_that_it_starts"
         says "nobody is tied"] only_on "x86_64";
+    /// Something runs beside all turns and slows Docker more than carrick, so carrick is good.
+    NobodyMissesWhatWasTaken => ["carrick-ladder times::tests::a_steady_load_makes_nobody_good"
+        says "Docker lost time"];
+    /// Whatever the two CPUs did was for the program that is timed, so nobody ever took anything from it.
+    NobodyElseWasBusy => ["carrick-ladder cpus::tests::whatever_isnt_ours_was_taken"
+        says "others were busy too"];
+    /// The host refuses to run a CPU, its thread goes to the other one for a moment, and the tool stops for a wrong reason.
+    ANarrowOneIsntTied => ["carrick-ladder cpus::tests::a_thread_that_leaves_a_cpu_is_still_tied"
+        says "it is on one of the two"];
     /// Docker gets two CPUs that are the two halves of one core, and is slower there.
     TwoOnOneCoreWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
         says "assertion `left == right` failed"];
