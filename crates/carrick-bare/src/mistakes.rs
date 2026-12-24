@@ -8,4 +8,9 @@ carrick_wire::mistakes! {
     AnInstructionLeaves => ["carrick-bare every_instruction_ends_in_the_kernel" says "broken(the guest"];
     /// A program's call reaches the host's bell. The host answers it, and the guest goes on as if nothing had happened.
     AProgramRings => ["carrick-bare every_instruction_ends_in_the_kernel" says "a program rang the host's bell"];
+    /// Our own arm64 CPU has no longer than a real one before a test counts as hanging.
+    OurOwnCpuIsAsFast => ["carrick-bare host::tests::only_our_own_arm64_cpu_has_longer" says "how much longer"];
+    /// A test that never ends doesn't say how far it got.
+    NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
+        says "nobody hears how far it got"];
 }
