@@ -36,6 +36,8 @@ carrick_wire::mistakes! {
     LargeCodeIsSmall => ["carrick-soft-arm64 dispatch::tests::narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage" says "must drop links"] only_on "x86_64";
     /// A block runs with another `SCTLR` than it was made for.
     BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
+    /// Translated code gets an image's pages to write to, as if they were RAM.
+    CodeWritesIntoImages => ["carrick-soft-arm64 memory::tests::nobody_writes_into_an_image" says "code may write to page 0 of an image"] only_on "x86_64";
     /// A CPU that gives up in the middle of its blocks counts as running for ever.
     PanicStaysInside => ["carrick-soft-arm64 memory::tests::whoever_gives_up_holds_up_nobody" says "it still waits for a CPU that is gone"] only_on "x86_64";
     /// A CPU that waits for another one keeps its core until the host takes it away.

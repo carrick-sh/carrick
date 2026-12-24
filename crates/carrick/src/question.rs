@@ -57,6 +57,8 @@ impl Question {
             personality: PersonalityName::of(b""),
             stdio: [Offer::NONE; 3],
             payload: 0,
+            image: 0,
+            image_len: 0,
         };
         self.launch(&command, &[])
     }

@@ -327,7 +327,7 @@ impl<A: Arch> Home<A> {
         let free = Gpa(behind.next_multiple_of(PAGE as u64))..Gpa(end - end % PAGE as u64);
         // SAFETY: the caller's. RAM that nobody has used is zero.
         unsafe {
-            (&raw mut (*home).memory).write(Memory::new(free));
+            (&raw mut (*home).memory).write(Memory::new(free, record.images()));
             (&raw mut (*home).lock).write(SpinLock::new());
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));

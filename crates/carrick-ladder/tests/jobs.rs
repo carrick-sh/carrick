@@ -1230,6 +1230,7 @@ where
             personality: TOY,
             payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
             stdio: [None, None, None],
+            image: None,
         };
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
         all.leave(&mut cx.at, frames, None, Some((size, few)));

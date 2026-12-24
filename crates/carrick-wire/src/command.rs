@@ -53,13 +53,18 @@ record! {
         pub stdio: [Offer; 3],
         /// How many bytes follow. Only the personality reads them.
         pub payload: u32,
+        /// Where the job's image is in the guest's memory, and how long it is. Both are 0 if it has none. It's there
+        /// before the host sends this, and stays for as long as the machine.
+        pub image: u64,
+        pub image_len: u64,
     }
 }
 const _: () = {
-    laid_out(size_of::<Command>() == 40);
+    laid_out(size_of::<Command>() == 56);
     laid_out(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
     laid_out(offset_of!(Command, personality) == 8);
     laid_out(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
+    laid_out(offset_of!(Command, image) == 40 && offset_of!(Command, image_len) == 48);
 };
 
 /// What became of a job.

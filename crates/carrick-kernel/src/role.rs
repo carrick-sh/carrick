@@ -2,7 +2,7 @@
 //! run side by side, and there is no "which kind" to ask.
 use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream};
 use carrick_arch::{Access, UserFault, UserVa};
-use carrick_mem::{Bytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
@@ -88,6 +88,8 @@ pub struct Launch<S: Sys> {
     /// Standard input, output and error. `None` is an output that nobody wants. A program that writes there
     /// hears that all of it has gone.
     pub stdio: [Option<Ref<Stream<S>>>; 3],
+    /// The files that the program starts with, if it comes with an image.
+    pub image: Option<ImageBytes>,
 }
 /// A new process, and its first thread.
 pub struct Roles<S: Sys> {

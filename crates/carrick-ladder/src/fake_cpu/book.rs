@@ -174,6 +174,8 @@ mod tests {
             personality: PersonalityName::of(b"toy"),
             stdio: [Offer::NONE, Offer(1), Offer::NONE],
             payload: 0,
+            image: 0,
+            image_len: 0,
         });
         let open = Request::Open {
             stream: STREAM,

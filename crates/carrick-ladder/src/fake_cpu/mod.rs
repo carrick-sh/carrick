@@ -25,14 +25,15 @@ use crate::{
     one_each::{Errands, OwnSeat, errands},
 };
 use carrick_arch::*;
-use carrick_machine::{GuestRam, RAM_BASE};
+use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
 use carrick_mem::{Mapped, NewMapping, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
-use carrick_wire::{BootRecord, MAX_CPUS, index, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, REACH, index, wrong};
 use std::{
     cell::Cell,
+    fs::File,
     ops::Range,
     panic, process,
     ptr::{self, NonNull},
@@ -63,6 +64,8 @@ impl Setup {
 
 pub struct Machine {
     ram: GuestRam,
+    /// Behind RAM, as on every machine. This process can't write there, so neither can a CPU.
+    images: Images,
     /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
     stacks: OnceLock<GuestRam>,
     /// For each frame, whether [`Arch::map_stack`] has kept it.
@@ -164,6 +167,7 @@ impl Machine {
         assert!((1..=MAX_CPUS as u32).contains(&setup.cpus));
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
+            images: Images::after(setup.ram, REACH).expect("room behind RAM"),
             stacks: OnceLock::new(),
             kept: (0..setup.ram / PAGE as u64)
                 .map(|_| AtomicBool::new(false))
@@ -224,6 +228,20 @@ impl Machine {
     /// For a test's host side.
     pub fn ram(&self) -> &GuestRam {
         &self.ram
+    }
+    /// Where the kernel finds images.
+    fn image_area(&self) -> Range<Gpa> {
+        let first = self.images.base();
+        first..Gpa(first.0 + self.images.room())
+    }
+    /// The kernel may look at it from now on. As on a real machine, all that is left of the file here is its mapping. Miri has
+    /// none.
+    pub fn map_image(&self, file: &File) -> Range<Gpa> {
+        let image = ImageFile::open(file).expect("a file of whole blocks");
+        let len = image.mapping().1;
+        let first = self.images.add(image, |_, _, _| Ok(()));
+        let first = first.expect("room for it");
+        first..Gpa(first.0 + len)
     }
     /// Which of RAM's frames it is, counted from 0.
     fn number(&self, frame: Frame) -> usize {
@@ -493,11 +511,11 @@ impl Fake {
         let machine = Machine::new(&setup);
         let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
-            let free = setup.free();
+            let (free, images) = (setup.free(), machine.image_area());
             let run = move || {
                 HERE.set(Some(id));
                 // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
-                let mut at = unsafe { Fake::enter(id, free, setup.drain) };
+                let mut at = unsafe { Fake::enter(id, free, images, setup.drain) };
                 let word = Word::new(OwnSeat::default());
                 WORDS[index(id.0.into())].store((&raw const word).cast_mut(), Release);
                 // SAFETY: it's this thread's, which never ends.
@@ -688,6 +706,10 @@ impl FakeCpu {
             }
         }
     }
+    /// [`Machine::map_image`], for a test that is itself in the machine.
+    pub fn map_image(file: &File) -> Range<Gpa> {
+        machine().map_image(file)
+    }
     /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
     pub fn sleeps(cpu: CpuId) -> bool {
         machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
@@ -844,6 +866,10 @@ unsafe impl Arch for FakeCpu {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         looks();
+        if machine().image_area().contains(&frame.start()) {
+            let there = machine().images.rest(frame.start());
+            return NonNull::from(there.expect("nobody has mapped an image there")).cast();
+        }
         let kept = &machine().kept[machine().number(frame)];
         assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");
         place(frame)

@@ -2,6 +2,13 @@
 carrick_wire::mistakes! {
     /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
     WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
+    /// The host names a place where no image can be, and the kernel reads there. That may be another program's memory.
+    AnImageLiesAnywhere => ["carrick-ladder an_image_is_in_its_area" says "an image that is in RAM",
+        "carrick-ladder a_launch_with_an_image_in_ram_stops_the_kernel" says "passes, and should stop"];
+    /// A damaged image says that a file is longer than it is, and a program reads what comes after that.
+    APieceEndsAnywhere => ["carrick-ladder a_piece_ends_with_its_image" says "the file's bytes"];
+    /// A program maps more pages than its file has, and gets those of the next file.
+    AFileGoesOnForEver => ["carrick-ladder a_piece_ends_with_its_image" says "page 514 of 514"];
     /// Whoever walks from object to object goes on after one of another pool, on that one's list.
     WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
         says "it went on from there"];

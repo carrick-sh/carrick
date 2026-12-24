@@ -1,6 +1,6 @@
-//! A second personality, with thirteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
-//! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, and count what the whole kernel
-//! has in use. It shows that nothing in the core belongs to Linux.
+//! A second personality, with fourteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
+//! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
+//! has in use, and read a file of its image. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -9,7 +9,11 @@ use carrick_mem::*;
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
+use carrick_wire::{
+    Cursor, End, How, Out, PersonalityName, Racy, Record, StartError,
+    image::{NodeNr, PackedHead, PackedName, Piece, What},
+    sent,
+};
 use core::{
     convert::Infallible,
     fmt::Write,
@@ -53,6 +57,9 @@ pub const WRITE_NOW: u64 = 12;
 /// thread waits for one. So a program that computes for ever makes it wait for ever, and so do two programs that ask at once.
 /// [What it can't see](Cx::out_if_alone).
 pub const COUNT: u64 = 13;
+/// Reads the first file that lies in the root folder of the program's image, from its beginning, until the range is full or
+/// the file ends. Answers with how long the file is.
+pub const READ_FIRST: u64 = 14;
 carrick_wire::record! {
     /// What [`COUNT`] finds.
     ///
@@ -111,6 +118,8 @@ pub enum Refusal {
     NoStart = u64::MAX - 4,
     /// `WRITE_NOW` found no room.
     NoRoom = u64::MAX - 5,
+    /// The program has no image, or there is no file in the root folder, or the image is damaged.
+    NoFile = u64::MAX - 6,
 }
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
 enum Early {
@@ -189,11 +198,12 @@ impl<S: Sys> Toy<S> {
         &'static self,
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
+        image: Option<ImageBytes>,
     ) -> Result<Roles<S>, NoMemory>
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
-        let process = Ref::new(at, &self.processes, ToyProcess { stdio })?;
+        let process = Ref::new(at, &self.processes, ToyProcess { stdio, image })?;
         let number = self.token.with(at, |token, _| {
             token.threads += 1;
             token.threads
@@ -274,7 +284,7 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        Ok(self.roles(at, what.stdio.clone())?)
+        Ok(self.roles(at, what.stdio.clone(), what.image)?)
     }
     /// Without any code it waits for ever, as a load does whose file never comes.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
@@ -412,6 +422,15 @@ impl<S: Sys> ToyThread<S> {
             .map_err(StreamEnd::from)?;
         Ok(0)
     }
+    fn read_first(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
+        let file = self.process.image.as_ref().and_then(first_file);
+        let file = file.ok_or(Refusal::NoFile)?;
+        let some = file.get(..into.len()).unwrap_or(file);
+        let mut to = Transfer::new(&cx.space, into);
+        to.put_bytes(&mut cx.at, &cx.me, some)
+            .map_err(StreamEnd::from)?;
+        Ok(file.len() as u64)
+    }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
         let handed = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
@@ -471,6 +490,7 @@ impl<S: Sys> ToyThread<S> {
                     personality: TOY,
                     payload,
                     stdio,
+                    image: self.process.image,
                 },
             )
             .or(Err(Refusal::NoStart))?;
@@ -482,7 +502,8 @@ impl<S: Sys> ToyThread<S> {
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
-        let roles = self.toy.roles(&mut cx.at, self.process.stdio.clone())?;
+        let ToyProcess { stdio, image } = &*self.process;
+        let roles = self.toy.roles(&mut cx.at, stdio.clone(), *image)?;
         let ready = cx.fork(roles, |regs| regs.answer(0))?;
         let family = &self.toy.family;
         let child = family.with(&mut cx.at, |_, at| {
@@ -497,6 +518,26 @@ impl<S: Sys> ToyThread<S> {
             child.end(&mut cx.at, Kill::Asked)
         }
     }
+}
+/// What lies in the image, looked up with nothing but the format. `carrick-files` does that for all others, once it's
+/// written (3.3), and for the toy too.
+fn first_file(image: &ImageBytes) -> Option<&'static [u8]> {
+    fn record<T: Record>(image: &ImageBytes, at: Piece) -> Option<T> {
+        Cursor::new(image.piece(at)?).take()
+    }
+    let head: PackedHead = record(image, Piece::HEAD)?;
+    let tables = head.tables(image.file_len()).ok()?;
+    let what = |node| tables.what(node, &record(image, tables.node(node)?)?);
+    let What::Folder(root) = what(NodeNr::ROOT)? else {
+        return None;
+    };
+    (0..root.len()).find_map(|place| {
+        let name: PackedName = record(image, tables.name(root.name(place)?)?)?;
+        match what(name.node())? {
+            What::File(bytes) => image.piece(bytes),
+            What::Folder(_) | What::Link(_) | What::Special => None,
+        }
+    })
 }
 /// The toy's calls have numbers, and no declaration.
 #[expect(clippy::disallowed_methods, reason = "no call of Linux comes this way")]
@@ -536,6 +577,7 @@ where
             PASS => self.pass(cx),
             MEET => self.meet(cx),
             COUNT => range.and_then(|into| self.count(cx, into)),
+            READ_FIRST => range.and_then(|into| self.read_first(cx, into)),
             FORK => self.fork(cx),
             KILL => {
                 self.kill(cx);
@@ -564,6 +606,7 @@ where
 
 struct ToyProcess<S: Sys> {
     stdio: [Option<Ref<Stream<S>>>; 3],
+    image: Option<ImageBytes>,
 }
 impl<S: Sys> Pooled for ToyProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

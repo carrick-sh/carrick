@@ -15,10 +15,10 @@ use carrick_linux_abi::{
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
-    BootRecord, Command, Count, End, HostError, How, JobId, MOST_BYTES, News, Offer,
+    BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
     PersonalityName, Reply, Request, StreamId, Verb, bytes_of, index,
 };
-use std::{collections::BTreeMap, ffi::CStr, mem};
+use std::{collections::BTreeMap, ffi::CStr, mem, ops::Range};
 
 pub const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
@@ -303,12 +303,24 @@ pub fn launch_as(
     stdio: [u32; 3],
     code: &[u8],
 ) {
+    launch_in(host, personality, None, job, stdio, code)
+}
+/// With an image that is [mapped](Host::map_image).
+pub fn launch_in(
+    host: &mut Host,
+    personality: PersonalityName,
+    image: Option<&Range<Gpa>>,
+    job: u32,
+    stdio: [u32; 3],
+    code: &[u8],
+) {
     let command = Command {
-        verb: Verb::Launch as u32,
-        job: JobId(job),
         personality,
         stdio: stdio.map(Offer),
         payload: code.len() as u32,
+        image: image.map_or(0, |image| image.start.0),
+        image_len: image.map_or(0, |image| image.end.0 - image.start.0),
+        ..short(Verb::Launch, job)
     };
     let wanted = host.command(&command, code);
     assert!(wanted, "{NOT_WANTED}")
@@ -344,6 +356,8 @@ pub fn short(verb: Verb, job: u32) -> Command {
         personality: PersonalityName::of(b""),
         stdio: [Offer::NONE; 3],
         payload: 0,
+        image: 0,
+        image_len: 0,
     }
 }
 

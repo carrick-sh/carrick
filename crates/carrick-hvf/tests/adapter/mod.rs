@@ -563,7 +563,7 @@ fn image(word: u64) -> (ImageFile, File) {
     let files = [(); 2].map(|_| File::open(&path).unwrap());
     std::fs::remove_file(&path).unwrap();
     let [mapped, kept] = files;
-    (ImageFile::open(mapped).unwrap(), kept)
+    (ImageFile::open(&mapped).unwrap(), kept)
 }
 fn code(instructions: &[u32]) -> Vec<u8> {
     let bytes = instructions.iter().flat_map(bytes_of);

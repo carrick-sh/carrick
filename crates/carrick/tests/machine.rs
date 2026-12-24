@@ -415,7 +415,7 @@ fn an_error_of_a_program_is_only_its_own() {
         assert_eq!(program.wait().unwrap(), DONE);
 
         // As much as fits, and one byte more.
-        let most = COMMAND_LEN as usize - 40;
+        let most = COMMAND_LEN as usize - size_of::<carrick_wire::Command>();
         let of_length = |len, script: Script| {
             let mut spec = script.end();
             spec.payload.resize(len, 0);

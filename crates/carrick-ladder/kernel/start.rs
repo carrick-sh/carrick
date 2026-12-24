@@ -38,7 +38,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     // SAFETY: the runner put it there before any CPU ran, and all its uses are atomic.
     let shared: &'static Shared = unsafe { Cpu::window(page).cast().as_ref() };
     // SAFETY: the first thing that every CPU does. Nobody has used what is free.
-    let at = unsafe { OneEach::enter(cpu, free.clone(), own_errands) };
+    let at = unsafe { OneEach::enter(cpu, free.clone(), record.images(), own_errands) };
     let word = Word::new(OwnSeat::default());
     let word = &raw const word;
     // SAFETY: it's this thread's, and stays where it is, because this function never returns.

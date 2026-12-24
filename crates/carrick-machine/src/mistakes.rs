@@ -30,6 +30,8 @@ carrick_wire::mistakes! {
     /// Somebody listens already. A second one comes, is told that all is well, and never hears anything.
     ASecondOneHearsNothing => ["carrick-machine only_one_may_listen"
         says "a second one isn't told that nobody calls it"];
+    /// This process may write into an image, and then all containers of that image see it.
+    AnImageTakesWrites => ["carrick-machine an_image_takes_no_write" says "somebody wrote into it"];
     /// A soft CPU finds only what lies in the first image.
     OnlyTheFirstImage => ["carrick-machine a_soft_cpu_looks_into_the_images" says "in the second image"];
 }

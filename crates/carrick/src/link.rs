@@ -12,8 +12,8 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Noted,
-    Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -22,6 +22,7 @@ use carrick_wire::{
 use std::{
     collections::TryReserveError,
     hint, io,
+    ops::Range,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -137,6 +138,14 @@ impl Link {
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         let wire = self.wire.get();
         wire.map_or(Vec::new(), |wire| trace(&wire.ram, &wire.record))
+    }
+    /// When it returns, every CPU sees the image. `None` once they have all left.
+    pub fn map_image(&self, image: ImageFile) -> Option<Result<Gpa, MapError>> {
+        self.wire.get()?.with_vm(|vm| vm.map_image(image))
+    }
+    /// Where all images go. `None` before the kernel is there.
+    pub fn image_area(&self) -> Option<Range<Gpa>> {
+        Some(self.wire.get()?.record.images())
     }
     /// All of the guest's RAM, as it is now.
     pub fn memory(&self) -> Option<Vec<u8>> {
@@ -336,9 +345,10 @@ impl Wire {
         }
     }
     /// Nothing, once every CPU has left.
-    fn with_vm(&self, f: impl FnOnce(&Vm)) {
-        if let Hypervisor::Here(vm) = &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
-            f(vm);
+    fn with_vm<R>(&self, f: impl FnOnce(&Vm) -> R) -> Option<R> {
+        match &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
+            Hypervisor::Here(vm) => Some(f(vm)),
+            Hypervisor::Gone(_) => None,
         }
     }
     fn entries(&self) -> Entries {

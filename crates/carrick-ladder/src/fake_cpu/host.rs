@@ -14,6 +14,8 @@ use carrick_wire::{
 };
 use std::{
     collections::VecDeque,
+    fs::File,
+    ops::Range,
     sync::{
         MutexGuard,
         atomic::Ordering::{Acquire, Relaxed, Release},
@@ -192,6 +194,10 @@ impl Host {
         }
         let count = len as u64;
         Some((asked, Reply { count, error: None }))
+    }
+    /// Maps a packed file, as `carrick` does before it sends the launch. This is where.
+    pub fn map_image(&mut self, file: &File) -> Range<Gpa> {
+        self.machine.map_image(file)
     }
     /// Nobody will ever answer the kernel's question for a command, and it hears that.
     pub fn drop_the_question(&mut self) {

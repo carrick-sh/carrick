@@ -211,6 +211,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_counts",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_image",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.

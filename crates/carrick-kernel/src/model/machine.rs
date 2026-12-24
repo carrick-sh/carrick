@@ -123,7 +123,12 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
     let new = Box::new(ManuallyDrop::new(Home::<Loom<ONE>> {
         // SAFETY: once in this order. Frame 0 is nobody's.
-        memory: unsafe { Memory::new(Frame(1).start()..Frame(FRAMES as u64).start()) },
+        memory: unsafe {
+            Memory::new(
+                Frame(1).start()..Frame(FRAMES as u64).start(),
+                Gpa(0)..Gpa(0),
+            )
+        },
         lock: SpinLock::new(),
         // SAFETY: zeros are what `Owners` begins with.
         requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),

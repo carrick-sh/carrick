@@ -31,6 +31,7 @@
 
 mod api;
 mod backend;
+mod images;
 mod jobs;
 mod link;
 #[cfg(carrick_planted)]

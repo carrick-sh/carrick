@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io,
     io::Write,
+    os::fd::AsRawFd,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering::SeqCst},
 };
@@ -116,9 +117,10 @@ fn file_of(byte: u8, len: usize) -> File {
     static MADE: AtomicU32 = AtomicU32::new(0);
     let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
     let path = std::env::temp_dir().join(format!("carrick-image-{}", name.join("-")));
-    let mut file = File::create_new(&path).unwrap();
+    let mut open = File::options();
+    let open = open.read(true).write(true).create_new(true);
+    let mut file = open.open(&path).unwrap();
     file.write_all(&vec![byte; len]).unwrap();
-    let file = File::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     file
 }
@@ -135,19 +137,22 @@ fn byte(host: NonNull<u8>, at: usize) -> u8 {
 
 #[test]
 fn an_image_is_mapped_whole() {
-    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     assert_eq!(len, BLOCK);
     assert_eq!(byte(host, len as usize - 1), 7);
     for len in [0, 4096] {
-        assert!(matches!(ImageFile::open(file(len)), Err(MapError::Host(_))));
+        assert!(matches!(
+            ImageFile::open(&file(len)),
+            Err(MapError::NotWhole)
+        ));
     }
 }
 
 /// HVF takes only memory that could be made writable, although nobody ever does.
 #[test]
 fn an_image_is_memory_that_hvf_accepts() {
-    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     let protect = |how| {
         // SAFETY: the mapping is ours, and nothing writes it meanwhile.
@@ -158,11 +163,57 @@ fn an_image_is_memory_that_hvf_accepts() {
     assert_eq!(protect(libc::PROT_READ), 0, "{}", why());
 }
 
+/// All programs of an image have the same pages. So nobody may write there, and this process can't by mistake either.
+#[test]
+fn an_image_takes_no_write() {
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
+    let (host, _) = image.mapping();
+    let zeros = File::open("/dev/zero").unwrap();
+    // SAFETY: the system writes there or refuses, and it's all ours.
+    let wrote = unsafe { libc::read(zeros.as_raw_fd(), host.as_ptr().cast(), 1) };
+    let why = io::Error::last_os_error();
+    assert_eq!((wrote, byte(host, 0)), (-1, 7), "somebody wrote into it");
+    assert_eq!(why.raw_os_error(), Some(libc::EFAULT));
+}
+
+/// It's why nobody may shorten the file while it's mapped: the next one who reads what has gone is ended, whoever that is.
+/// Deleting it does nothing.
+#[test]
+fn whoever_reads_an_image_that_was_cut_short_is_ended() {
+    let all = file_of(7, BLOCK as usize);
+    let image = ImageFile::open(&all).unwrap();
+    let (host, _) = image.mapping();
+    let read = || {
+        // SAFETY: the child reads one byte and leaves, which is allowed after a fork from a process with several threads.
+        let child = unsafe {
+            match libc::fork() {
+                0 => libc::_exit(byte(host, 0).into()),
+                child => child,
+            }
+        };
+        assert!(child > 0, "{}", io::Error::last_os_error());
+        let mut status = 0;
+        // SAFETY: waits for the child just made.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        status
+    };
+    let status = read();
+    assert!(libc::WIFEXITED(status), "the file has lost only its name");
+    assert_eq!(libc::WEXITSTATUS(status), 7);
+    all.set_len(0).unwrap();
+    let status = read();
+    assert!(
+        libc::WIFSIGNALED(status),
+        "the image was a copy of the file"
+    );
+    assert_eq!(libc::WTERMSIG(status), libc::SIGBUS);
+}
+
 /// However many machines map an image, the host holds it once.
 #[cfg(target_os = "linux")]
 #[test]
 fn reading_an_image_copies_nothing() {
-    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     for at in (0..len as usize).step_by(4096) {
         assert_eq!(byte(host, at), 7);
@@ -184,7 +235,7 @@ fn images_follow_ram_without_gaps() {
     let images = Images::after(3 * BLOCK, 1 << 48).unwrap();
     let end = BASE + 3 * BLOCK;
     assert_eq!((images.base(), images.room()), (Gpa(end), 16 << 30));
-    let open = |blocks: u64| ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+    let open = |blocks: u64| ImageFile::open(&file((blocks * BLOCK) as usize)).unwrap();
     let add = |blocks, want| {
         images.add(open(blocks), |at, image, before| {
             assert_eq!((at, before), want);
@@ -207,7 +258,7 @@ fn a_soft_cpu_looks_into_the_images() {
     let start = BASE + 2 * BLOCK;
     let look = |at, len| images.bytes(Gpa(at), len);
     let add = |byte, blocks: u64| {
-        let image = ImageFile::open(file_of(byte, (blocks * BLOCK) as usize)).unwrap();
+        let image = ImageFile::open(&file_of(byte, (blocks * BLOCK) as usize)).unwrap();
         images.add(image, |_, _, _| Ok(())).unwrap()
     };
     assert_eq!(look(start, 1), None, "nothing is mapped yet");
@@ -279,14 +330,14 @@ fn ram_and_images_stay_within_reach() {
 
     let images = Images::after(2 * BLOCK, end + 3 * BLOCK).unwrap();
     let add = |blocks: u64| {
-        let image = ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+        let image = ImageFile::open(&file((blocks * BLOCK) as usize)).unwrap();
         images.add(image, |_, _, _| Ok(()))
     };
-    assert!(matches!(add(4), Err(MapError::NoRoom)));
+    assert!(matches!(add(4), Err(MapError::NoRoom { .. })));
     assert_eq!(add(2).unwrap(), Gpa(end));
-    assert!(matches!(add(2), Err(MapError::NoRoom)));
+    assert!(matches!(add(2), Err(MapError::NoRoom { .. })));
     assert_eq!(add(1).unwrap(), Gpa(end + 2 * BLOCK));
-    assert!(matches!(add(1), Err(MapError::NoRoom)));
+    assert!(matches!(add(1), Err(MapError::NoRoom { .. })));
 }
 
 #[cfg(unix)]
@@ -303,7 +354,7 @@ fn ram_and_image_are_unmapped_on_drop() {
                     libc::_exit(4);
                 };
                 let (ram_host, _) = ram.mapping();
-                let Ok(image) = ImageFile::open(image_file) else {
+                let Ok(image) = ImageFile::open(&image_file) else {
                     libc::_exit(5);
                 };
                 let (img_host, _) = image.mapping();

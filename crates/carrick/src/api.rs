@@ -1,6 +1,7 @@
 //! What an embedder sees.
 use crate::{
     backend::{self, Vm},
+    images::{Images, Place},
     jobs::{Board, Theirs},
     link::Link,
     lock,
@@ -9,12 +10,13 @@ use crate::{
     threads,
 };
 use carrick_machine::{
-    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Noted,
-    Roster, Start, VmConfig, Wreck,
+    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, MapError,
+    Noted, Roster, Start, VmConfig, Wreck,
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
 use std::{
     fmt,
+    fs::File,
     io::{self, PipeReader},
     mem::take,
     sync::{Arc, Mutex},
@@ -47,6 +49,7 @@ pub struct Machine(Arc<Up>);
 struct Up {
     board: Arc<Board>,
     link: Arc<Link>,
+    images: Images,
     /// One for each CPU.
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -70,12 +73,21 @@ impl Machine {
     ///
     /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] on another thread ends that.
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error> {
-        let (job, output) = self.0.board.launch(&what.into())?;
+        let what = what.into();
+        let image = what.image.as_deref();
+        let image = image.map(|file| self.image_at(file)).transpose()?;
+        let (job, output) = self.0.board.launch(&what, image)?;
         Ok(Running {
             board: self.0.board.clone(),
             job,
             output,
         })
+    }
+    /// Every program of an image uses the same one.
+    fn image_at(&self, file: &File) -> Result<Place, Error> {
+        let place = self.0.images.place(file, &self.0.link);
+        // Without a machine there's nothing to map it into, and the board knows why.
+        place.unwrap_or_else(|| Err(self.0.board.over()))
     }
     /// How often the host refused to run a CPU for a moment, and it was tried again. A few aren't a problem.
     pub fn entry_refusals(&self) -> u64 {
@@ -258,6 +270,7 @@ impl Builder {
         let up = Up {
             board,
             link,
+            images: Images::default(),
             threads,
         };
         if up.board.is_up(within.saturating_sub(start.elapsed()))? {
@@ -286,6 +299,15 @@ pub struct LaunchSpec {
     pub stdout: Stdio,
     /// Its descriptor 2.
     pub stderr: Stdio,
+    /// The files that it starts with: a packed image, as `carrick-linux` makes them. Programs of the same file share it, and
+    /// none of them can change it.
+    ///
+    /// The machine maps the file, and keeps it mapped until it stops, also after the last program of the image. All images of
+    /// a machine have 16 GiB together.
+    ///
+    /// **Nobody may write to the file or shorten it in all that time.** That can end this whole process. The file may be
+    /// deleted.
+    pub image: Option<Arc<File>>,
 }
 impl LaunchSpec {
     /// Nobody hears what it says.
@@ -295,6 +317,7 @@ impl LaunchSpec {
             payload,
             stdout: Stdio::Null,
             stderr: Stdio::Null,
+            image: None,
         }
     }
 }
@@ -495,6 +518,13 @@ pub enum Error {
         /// In bytes. For a Linux program, that is its file, its arguments and its environment together.
         most: usize,
     },
+    /// The file isn't a packed image: those are whole blocks of 2 MiB.
+    BadImage,
+    /// This image doesn't fit into the machine beside the others that it has. Together they can have so much.
+    ImagesTooBig {
+        /// In bytes.
+        most: u64,
+    },
     /// The program never ran.
     NotStarted(StartError),
     /// The machine is broken, and everything in it is gone. This is all that is left of it.
@@ -526,6 +556,15 @@ impl From<CreateError> for Error {
         }
     }
 }
+impl From<MapError> for Error {
+    fn from(why: MapError) -> Error {
+        match why {
+            MapError::NotWhole => Error::BadImage,
+            MapError::NoRoom { most } => Error::ImagesTooBig { most },
+            MapError::Host(why) => Error::Host(why),
+        }
+    }
+}
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -548,6 +587,15 @@ impl fmt::Display for Error {
             Error::HostLacks(what) => write!(f, "this host's hypervisor lacks {what}"),
             Error::BadKernel(why) => write!(f, "the kernel file is no good: {why:?}"),
             Error::TooBig { most } => write!(f, "the payload has more than {most} bytes"),
+            Error::BadImage => {
+                f.write_str("the image is no packed file: it isn't whole blocks of 2 MiB")
+            }
+            Error::ImagesTooBig { most } => {
+                write!(
+                    f,
+                    "all images of this machine can have {most} bytes together"
+                )
+            }
             Error::NotStarted(why) => write!(f, "the program didn't start: {why:?}"),
             Error::Kernel(wreck) => write!(f, "the machine broke down: {wreck}"),
             Error::Stopped => f.write_str("the machine has been stopped"),
@@ -569,6 +617,8 @@ impl std::error::Error for Error {
             | Error::HostLacks(_)
             | Error::BadKernel(_)
             | Error::TooBig { .. }
+            | Error::BadImage
+            | Error::ImagesTooBig { .. }
             | Error::NotStarted(_)
             | Error::Kernel(_)
             | Error::Stopped => None,
@@ -621,7 +671,10 @@ impl std::error::Error for ShutdownError {
 mod tests {
     use super::*;
     use crate::jobs::Pipe;
-    use carrick_bare::peer::{COMMAND_LEN, Step, data};
+    use carrick_bare::{
+        peer::{COMMAND_LEN, Step, data},
+        zeros,
+    };
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
     use std::sync::LazyLock;
@@ -897,6 +950,57 @@ mod tests {
                 assert!(!kept.cut);
                 drop(gone.join().expect("it stops"));
             }
+        });
+    }
+
+    /// However many programs an image has, the host maps it once. Another file has a place of its own.
+    #[test]
+    fn one_image_is_mapped_once() {
+        alone(|| {
+            let machine = machine();
+            let [one, again] = zeros(2 << 20);
+            let [other, another] = zeros(4 << 20);
+            let at = |file| machine.image_at(file).expect("there's room").at;
+            let first = at(&one);
+            assert_eq!(at(&one), first, "the same image is there twice");
+            assert_eq!(at(&again), first, "the same image is there twice");
+            let second = at(&other);
+            assert_ne!(second, first, "two images are in one place");
+            assert_eq!([at(&one), at(&another)], [first, second]);
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+    /// Nothing starts then. The machine goes on, and has room for a good one.
+    #[test]
+    fn a_file_that_is_no_image_is_an_error() {
+        alone(|| {
+            let machine = machine();
+            let with = |len| {
+                let [file, _] = zeros(len);
+                let image = Some(Arc::new(file));
+                machine.run(LaunchSpec { image, ..nothing() })
+            };
+            for len in [0, 1 << 20, (2 << 20) + 1] {
+                let why = with(len).err();
+                assert!(matches!(why, Some(Error::BadImage)), "{len:#x}: {why:?}");
+            }
+            let Some(Error::ImagesTooBig { most }) = with(32 << 30).err() else {
+                panic!("a machine has room for 32 GiB of images")
+            };
+            assert!(most <= 16 << 30, "{most:#x}");
+            with(2 << 20).expect("it was launched");
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+    /// And not a wait, or a file that stays mapped with nobody to unmap it.
+    #[test]
+    fn a_stopped_machine_takes_no_image() {
+        alone(|| {
+            let machine = machine();
+            let other = machine.clone();
+            machine.shutdown(Duration::ZERO).expect("it stops");
+            let why = other.image_at(&zeros(2 << 20)[0]).err();
+            assert!(matches!(why, Some(Error::Stopped)), "{why:?}");
         });
     }
 
