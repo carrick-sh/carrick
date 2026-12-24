@@ -293,6 +293,7 @@ const SLICE_5: Early = Early {
     programs: &[
         linux("abort"),
         linux("epoll"),
+        linux("epoll_sets"),
         linux("eventfd2"),
         linux("fork_signals"),
         linux("getitimer"),
@@ -332,6 +333,12 @@ const SLICE_5: Early = Early {
             name: "epoll-wait",
             args: &["wait"],
             ..Case::plain("epoll")
+        },
+        Case::plain("epoll_sets"),
+        Case {
+            name: "epoll_sets-others",
+            args: &["others"],
+            ..Case::plain("epoll_sets")
         },
         Case::plain("eventfd2"),
         Case {

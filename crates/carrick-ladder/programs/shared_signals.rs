@@ -660,3 +660,79 @@ impl Counts {
         self.0.get()
     }
 }
+
+// epoll(7), for the programs that ask about it.
+pub const EPOLL_CREATE1: u64 = number(291, 20);
+pub const EPOLL_CTL: u64 = number(233, 21);
+pub const EPOLL_PWAIT: u64 = number(281, 22);
+pub const ADD: u64 = 1;
+pub const DEL: u64 = 2;
+pub const MOD: u64 = 3;
+pub const EPOLLIN: u32 = 1;
+pub const EPOLLPRI: u32 = 2;
+pub const EPOLLOUT: u32 = 4;
+pub const EPOLLRDHUP: u32 = 0x2000;
+pub const EPOLLEXCLUSIVE: u32 = 1 << 28;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
+
+/// `struct epoll_event`. On x86-64 there is no gap in it.
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub events: u32,
+    pub data: u64,
+}
+/// What the program puts there before a call.
+pub const OLD_EVENT: Event = Event {
+    events: 0xa5a5_a5a5,
+    data: 0xa5a5,
+};
+pub const AT_ONCE: u64 = 0;
+pub const FOR_EVER: u64 = -1i64 as u64;
+
+pub struct Epoll(pub u64);
+impl Epoll {
+    #[track_caller]
+    pub fn new() -> Epoll {
+        Epoll(must(call(EPOLL_CREATE1, [])))
+    }
+    pub fn control(&self, does: u64, descriptor: u64, events: u32, data: u64) -> i64 {
+        let event = Event { events, data };
+        call(
+            EPOLL_CTL,
+            [self.0, does, descriptor, &raw const event as u64],
+        )
+    }
+    #[track_caller]
+    pub fn add(&self, descriptor: u64, events: u32, data: u64) {
+        must(self.control(ADD, descriptor, events, data));
+    }
+    #[track_caller]
+    pub fn remove(&self, descriptor: u64) {
+        must(self.control(DEL, descriptor, 0, 0));
+    }
+    pub fn wait_raw(&self, events: u64, count: u64, time: u64) -> i64 {
+        call(EPOLL_PWAIT, [self.0, events, count, time])
+    }
+    /// How many there are, and then each of them. The page doesn't say in which order they come, so they are sorted by their data.
+    pub fn say(&self, words: &[u8], count: usize, time: u64) {
+        let mut events = [OLD_EVENT; 8];
+        let answer = self.wait_raw(events.as_mut_ptr() as u64, count as u64, time);
+        say(words, answer);
+        let (come, rest) = events.split_at_mut(answer.max(0) as usize);
+        come.sort_unstable_by_key(|event| event.data);
+        for event in come {
+            say(b"      for ", { event.data } as i64);
+            say(b"        events ", { event.events }.into());
+        }
+        if rest.iter().any(|event| { event.data } != { OLD_EVENT.data } || { event.events } != { OLD_EVENT.events }) {
+            title(b"      and there is something behind them");
+        }
+    }
+    #[track_caller]
+    pub fn close(self) {
+        must(call(CLOSE, [self.0]));
+    }
+}
