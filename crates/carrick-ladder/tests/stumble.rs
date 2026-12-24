@@ -181,6 +181,8 @@ struct Ran {
     ended: u64,
     /// How often a thread queued for what was there.
     queued: u64,
+    /// How many frames were taken for a page that a program needed, and went back unused.
+    unused: u64,
 }
 impl Stumbles {
     fn new(cpus: u32) -> Stumbles {
@@ -207,6 +209,9 @@ impl Stumbles {
         let counts = self.machine.counts();
         counts[Count::Call as usize] + counts[Count::Fault as usize]
     }
+    fn unused(&self) -> u64 {
+        self.machine.counts()[Count::FrameUnused as usize]
+    }
     /// The next program does what it always does.
     fn greets(&mut self, what: Stumble) -> Result<(), String> {
         self.test().begin(what, Where::Nowhere { seed: 0 });
@@ -216,8 +221,13 @@ impl Stumbles {
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Where) -> Result<Ran, String> {
         self.test().begin(what, place);
+        let before = self.unused();
         let never_ends = NEVER_END.contains(&program.name);
-        self.ends(program.runs_in(&self.machine), never_ends)
+        let ran = self.ends(program.runs_in(&self.machine), never_ends)?;
+        Ok(Ran {
+            unused: self.unused() - before,
+            ..ran
+        })
     }
     /// A process that isn't the first one has lost its life or a call.
     fn lost_a_child(&self) -> bool {
@@ -281,6 +291,7 @@ impl Stumbles {
             no_page: test.noted(Noted::NoPage),
             ended: test.noted(Noted::Ended),
             queued: test.noted(Noted::Queued),
+            unused: 0,
         })
     }
     /// The program does what it does on Linux, and nothing is left of it.
@@ -475,6 +486,14 @@ impl Ran {
                 return Err(format!("nobody has said that this may come of it: {self}"));
             }
         };
+        // A page can need more than its own frame: up to three tables, a block of its set, and two pieces of the heap for these.
+        // What had come before the missing one has gone back. The kernel counts the frames among that.
+        if doing == Doing::Fault && self.unused + 2 < place.step.into() {
+            let (step, unused) = (place.step, self.unused);
+            return Err(format!(
+                "{step} things had come for a page, and {unused} frames went back unused: {self}"
+            ));
+        }
         self.ends_after(program, who, came)
             .map_err(|why| format!("{why}: {self}"))?;
         Ok(came)

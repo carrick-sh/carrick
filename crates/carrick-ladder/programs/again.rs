@@ -6,8 +6,9 @@
 //!
 //! If a call still has none after a few tries, this ends with 2, so it always ends.
 //!
-//! Each child reads into pages that nobody has touched, and writes from one. So it may need a page in the middle of a call, when
-//! it has the pipe's turn or that of the output. If it's killed then, its parent uses both after it.
+//! Each child reads into pages that nobody has touched, and writes from others. So it may need a page in the middle of a call,
+//! when some bytes have gone already and it has the pipe's turn or that of the output. If it's killed then, its parent uses
+//! both after it.
 
 use core::{arch::asm, cell::UnsafeCell, panic::PanicInfo};
 
@@ -181,28 +182,34 @@ fn take(from: u64, into: *mut u8, len: u64) -> u64 {
 const ROUNDS: u64 = 3;
 /// For each call, and for each round.
 const TRIES: u64 = 4;
-/// More than a page, and less than two.
+const PAGE: u64 = 4096;
+/// What goes to a child: more than a page, and less than two.
 const LEN: u64 = 5000;
+/// What comes back: the same, zeros up to the end of that page, and then a page of zeros that nobody has touched.
+const BACK: u64 = 3 * PAGE;
 /// Pages that nobody touches before a child does.
 #[repr(C, align(4096))]
-struct Untouched(UnsafeCell<[u8; 4 * 4096]>);
+struct Untouched(UnsafeCell<[u8; 4 * PAGE as usize]>);
 // SAFETY: this program has no threads.
 unsafe impl Sync for Untouched {}
-static UNTOUCHED: Untouched = Untouched(UnsafeCell::new([0; 4 * 4096]));
+static UNTOUCHED: Untouched = Untouched(UnsafeCell::new([0; 4 * PAGE as usize]));
 
-/// Sends back what it reads. Its very last act is a byte of its own, 0, from another page. So if that has gone out, nothing
-/// can come between.
+/// Sends back what it reads, and more. Its very last act is a byte of its own, 0, from yet another page. So if that has gone out,
+/// nothing can come between.
 fn child(from: u64, to: u64) -> ! {
     let pages = UNTOUCHED.0.get().cast::<u8>();
-    let len = take(from, pages, LEN + 1);
-    give(to, pages, len);
-    give(1, pages.wrapping_add(3 * 4096), 1);
+    if take(from, pages, LEN + 1) != LEN {
+        exit(6)
+    }
+    give(to, pages, BACK);
+    give(1, pages.wrapping_add(BACK as usize), 1);
     exit(7)
 }
 /// Did all go as it should? If not, its child was killed.
 fn goes_well(round: u64) -> bool {
     let (there, back) = (pipe(), pipe());
-    let mut bytes = [round as u8 + 1; LEN as usize + 1];
+    let sent = round as u8 + 1;
+    let mut bytes = [sent; BACK as usize + 1];
     give(there[1], bytes.as_ptr(), LEN);
     // So a child waits for nobody. If there is one that this process hasn't heard of, it ends all the same.
     close(there[1]);
@@ -212,7 +219,7 @@ fn goes_well(round: u64) -> bool {
     }
     close(back[1]);
     bytes.fill(0);
-    let came = take(back[0], bytes.as_mut_ptr(), LEN + 1);
+    let came = take(back[0], bytes.as_mut_ptr(), BACK + 1);
     let end = end_of(child_is);
     // Whatever the child has left in there. That is nothing, if all went well.
     let mut rest = [0; 1000];
@@ -228,11 +235,10 @@ fn goes_well(round: u64) -> bool {
     if end == KILLED {
         return false;
     }
-    let all_came = came == LEN
-        && bytes
-            .iter()
-            .take(LEN as usize)
-            .all(|&byte| byte == round as u8 + 1);
+    let (first, rest) = bytes.split_at(LEN as usize);
+    let all_came = came == BACK
+        && first.iter().all(|&byte| byte == sent)
+        && rest.iter().all(|&byte| byte == 0);
     if end != 7 << 8 || !all_came || left != 0 {
         say(b"bytes that came back: ", came as i64);
         say(b"the child ended with ", end.into());
