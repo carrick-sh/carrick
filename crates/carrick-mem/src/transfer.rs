@@ -207,6 +207,9 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
         self.left -= copied;
         self.done += copied;
         end.map_err(|why| match why {
+            AccessError::Fault { .. } if wrong!(OnlyTheLastPieceCounts) => {
+                AccessError::Fault { done: copied }
+            }
             AccessError::Fault { .. } => AccessError::Fault { done: self.done },
             AccessError::Killed(_) | AccessError::NoMemory => why,
         })

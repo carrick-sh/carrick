@@ -14,6 +14,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_transfer_stops_at_a_hole"),
     each_cpu("a_copy_carries_on_where_it_stopped"),
     each_cpu("a_copy_into_another_space"),
+    each_cpu("a_copy_in_pieces_into_another_space"),
     each_cpu("what_a_space_refuses"),
     each_cpu("an_unmapped_page_is_gone_everywhere"),
     each_cpu("the_heap_grows_and_shrinks"),
