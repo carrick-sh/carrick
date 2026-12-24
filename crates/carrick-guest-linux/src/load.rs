@@ -44,8 +44,9 @@ pub(crate) struct Steps<'a, 'b, S: Sys> {
     done: usize,
 }
 impl<'a, 'b, S: Sys> Steps<'a, 'b, S> {
-    /// At most 128 KiB of strings or of a program. So whoever is killed copies no more than that.
-    pub(crate) const IN_ONE_STRETCH: usize = 256;
+    /// At most 64 KiB of strings or of a program. A string takes a step however short it is, and to copy an empty one takes
+    /// about 0.35 µs. So a stretch is less than 50 µs (`core.md`, 4).
+    pub(crate) const IN_ONE_STRETCH: usize = 128;
     pub(crate) fn new(cx: &'a mut Cx<'b, S>) -> Self {
         Steps { cx, done: 0 }
     }
