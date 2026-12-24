@@ -1,7 +1,7 @@
 {
   "program": "untouched",
   "arch": "aarch64",
-  "program_sha256": "00ed758add10636c006fbb4fba98f4e0deeae287a50d7da62f86b08f4408120a",
+  "program_sha256": "262c956a099a684054f78fb5243a26413131615766ee15ff4826ded75cb3dc5c",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,20 @@
   "stdout": "nobody touched it, and only the child writes: 1\n  child reads 2\n  parent reads 0\nboth write, the child first: 2\n  parent reads 0\n  child reads 2\n  parent reads 1\nboth write, the parent first: 3\n  child reads 0\n  parent reads 1\n  child reads 2\none of four pages was written before the fork: 4\n  child reads 9\n  parent reads 0\n  parent reads 9\n  parent reads 0\n  parent reads 0\nthe kernel wrote it before the fork: 5\n  child reads 76\n  parent reads 76\nnobody may touch it: 6\n  child reads 0\n  parent reads 0\n  child reads 2\n  parent reads 1\nnobody may touch it any more, and nobody had: 7\n  child reads 0\n  parent reads 0\n  child reads 2\n  parent reads 1\nnobody may touch it any more, and it has 9: 8\n  child reads 9\n  parent reads 9\n  child reads 2\n  parent reads 1\nthe same, opened and closed once more: 9\n  child reads 9\n  parent reads 9\n  child reads 2\n  parent reads 1\nthe same, and it came with the program: 10\n  child reads 9\n  parent reads 9\n  child reads 2\n  parent reads 1\none page inside of 4 MiB that nobody may touch: 11\n  child reads 9\n  child reads 0\n  parent reads 9\nthe child writes what its parent never touched, and forks: 12\n  child reads 9\n  parent reads 9\n  child reads 2\n  parent reads 1\n  parent reads 0\n  child reads 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      160,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
 }

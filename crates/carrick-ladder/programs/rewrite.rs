@@ -171,7 +171,7 @@ extern "C" fn main(_: *const u64) -> ! {
         let child = fork();
         if child == 0 {
             close(written[1]);
-            take(written[0]);
+            must(take(written[0]));
             say(
                 b"child: pages as they were at the fork: ",
                 pages_with(round - 1),

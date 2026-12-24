@@ -1,0 +1,41 @@
+{
+  "program": "pidnsorphanreap",
+  "arch": "x86_64",
+  "program_sha256": "4229b73be0485fe0c799bd3645cc38ca3ab690718877a7d28633091fdc156654",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 71,
+  "stdout_sha256": "4931856265f2e0e7ea51f5924bb9afcb0eb5c64b29cea66997825370046f3266",
+  "stdout": "reaped_two=true\nreaped_direct_child=true\nreaped_orphan_grandchild=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      35,
+      131,
+      218
+    ]
+  }
+}

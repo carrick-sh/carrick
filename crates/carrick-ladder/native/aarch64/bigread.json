@@ -1,7 +1,7 @@
 {
   "program": "bigread",
   "arch": "aarch64",
-  "program_sha256": "a947d259d2553e69563e989246792a17382070d1465f7c8876c34807a3ddff6b",
+  "program_sha256": "6ec1c7d23d86f25345fd60730d3e371da0cd63510a44ae4da35b450e6ffe23e5",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,27 @@
   "stdout": "runtime_survived_huge_read=true\nchild_not_killed=true\nchild_handled_cleanly=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }

@@ -1,7 +1,7 @@
 {
   "program": "kills",
   "arch": "aarch64",
-  "program_sha256": "a66158f26fb33c451453c4bda22ce014e398e24b59853c1a85d5fc5a00b2e00e",
+  "program_sha256": "7604384577cf7fce5a8cf7032ad89de7133327f894d72681a56e0b60e66d47ce",
   "args": [
     "fault"
   ],
@@ -15,5 +15,14 @@
   "stdout": "a child does it to itself, signal 11\n  it was ended by signal 11\nprocess 1 does it to itself, signal 11\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }

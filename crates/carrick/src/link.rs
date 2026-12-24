@@ -17,7 +17,7 @@ use carrick_machine::{
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
-    SlotId, SlotTable, Span, index, wrong,
+    SlotId, SlotTable, Span, Stumbling, index, wrong,
 };
 use std::{
     collections::TryReserveError,
@@ -132,6 +132,16 @@ impl Link {
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
+    }
+    /// What a test tells the kernel, and hears from it. `None` until the machine is there, and for ever in a build that
+    /// has none.
+    pub fn stumbling(&self) -> Option<&Stumbling> {
+        let Wire { ram, record, .. } = &**self.wire.get()?;
+        if record.stumbling == 0 {
+            return None;
+        }
+        let len = size_of::<Stumbling>() as u64;
+        ram.bytes(Gpa(record.stumbling), len).ok()?.view(0)
     }
     /// What each CPU has noted last.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
@@ -597,6 +607,7 @@ pub(crate) mod fake {
             crash: 0,
             platform: [0; 4],
             seed: 0,
+            stumbling: 0,
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone(Entries::default())),

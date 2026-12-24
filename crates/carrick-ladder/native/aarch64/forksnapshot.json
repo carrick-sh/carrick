@@ -1,7 +1,7 @@
 {
   "program": "forksnapshot",
   "arch": "aarch64",
-  "program_sha256": "59edab3270fa07cf3a7ae4fa97d5d8a2f097a5b6707ba631b9bc2cfa2ba0666f",
+  "program_sha256": "31b70ce7d968a2f445184896e7cf266d8335b6c8e20b833e06628a54d13505a0",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,27 @@
   "stdout": "fork_private_stack_snapshot=true\nfork_private_mmap_snapshot=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
 }

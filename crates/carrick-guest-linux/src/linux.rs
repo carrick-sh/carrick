@@ -15,7 +15,7 @@ use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, PersonalityName, StartError, must, stop, wrong};
+use carrick_wire::{Count, Doing, End, PersonalityName, StartError, must, stop, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
@@ -81,6 +81,14 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             *features
         };
+        let files = if wrong!(AChildStartsWithThree) {
+            files::OfProcess::first(at, &linux.files, &[None, None, None])?
+        } else {
+            files.copy(at)?
+        };
+        if wrong!(AChildOpensItsOwn) {
+            files.opens_its_own_input(at, &linux.files)?
+        }
         let process = LinuxProcess {
             linux,
             features,
@@ -88,11 +96,7 @@ impl<S: Sys> LinuxThread<S> {
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files: if wrong!(AChildStartsWithThree) {
-                files::OfProcess::first(at, &linux.files, &[None, None, None])?
-            } else {
-                files.copy(at)?
-            },
+            files,
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.copy(at)?,
@@ -235,8 +239,14 @@ impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    fn begins(&self, cx: &mut Cx<'_, S>) {
+        let (process, thread) = (cx.process().clone(), cx.thread().clone());
+        let member = &self.process.family.member;
+        member.runs_on(&mut cx.at, Forked { process, thread })
+    }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
     /// Each of these signals ends the program: signal(7). It doesn't help to ignore one that comes from a fault, or to hold
@@ -295,7 +305,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         let (member, mut at) = (&self.family.member, last.at());
         let somebody_hears = member.parent(&mut at).is_some();
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
         if !wrong!(AnEndLeavesFilesOpen) {
             self.files.open.close_all(&mut at)
@@ -306,7 +316,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             drain_here::<S>(&mut at)
         }
         if !wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]

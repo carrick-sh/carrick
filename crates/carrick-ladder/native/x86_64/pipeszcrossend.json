@@ -1,7 +1,7 @@
 {
   "program": "pipeszcrossend",
   "arch": "x86_64",
-  "program_sha256": "2a645586d9d1ddfe7f3dd02427d703bb6710f5b1de9b9cfc3943fb831d029946",
+  "program_sha256": "eb13f861521504e77dc4eaebacbd6c06e7f89d5000348fd8766cb185472417c1",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -12,5 +12,26 @@
   "stdout": "crossend_eq=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      72,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }

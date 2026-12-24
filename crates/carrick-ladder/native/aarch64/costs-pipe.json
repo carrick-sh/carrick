@@ -1,7 +1,7 @@
 {
   "program": "costs",
   "arch": "aarch64",
-  "program_sha256": "f56ef7bd26003cef46221155eab4818114c954b74944910b57b498676c71d304",
+  "program_sha256": "3bb6ab4f958eda514ba919f1f5755a48c82c5f3d92207833a094be16248311e6",
   "args": [
     "pipe",
     "100"
@@ -16,5 +16,17 @@
   "stdout": "every round went well\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }

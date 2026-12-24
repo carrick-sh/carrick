@@ -7,7 +7,11 @@
 
 fn main() {
     let observed = unsafe { observed_after_getpid() };
-    println!("getpid_returned_positive={}", observed.pid > 0);
+    // An error is a small number below zero.
+    println!(
+        "getpid_returned_positive={}",
+        observed.pid.cast_signed() > 0
+    );
     println!(
         "getpid_preserved_x10={}",
         observed.x10_after == SENTINEL_X10

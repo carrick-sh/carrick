@@ -1,5 +1,5 @@
-//! Default RLIMIT_NOFILE shape. LTP fcntl12 is sensitive to Docker's large
-//! default soft limit; Carrick must expose the same initial cap.
+//! How many files a program may have open if nobody has changed that: getrlimit(2). Docker sets it, and carrick has to
+//! begin with the same.
 
 use conformance_probes::report;
 
