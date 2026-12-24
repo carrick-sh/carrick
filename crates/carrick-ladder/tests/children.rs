@@ -231,11 +231,17 @@ const NOT_YET: [(&str, &str); 8] = [
     ("prlimit64-each", "four limits that nobody holds"),
     ("prlimit64-others", "another process's limits, in 2.7"),
     ("robust_list-others", "another process's list, in 2.7"),
-    ("wait4-clones", "`rt_sigaction`, and the options in 2.6"),
-    ("wait4-groups", "process groups, in 2.6"),
-    ("wait4-ignored", "`rt_sigaction` and `waitid`"),
+    (
+        "wait4-clones",
+        "the options, in 2.6, and a child that ends with another signal",
+    ),
+    ("wait4-groups", "process groups and the options, in 2.6"),
+    (
+        "wait4-ignored",
+        "`waitid`, and a parent that ignores SIGCHLD",
+    ),
     ("wait4-options", "the options, in 2.6"),
-    ("wait4-usage", "what a child has used, in 2.6"),
+    ("wait4-usage", "the usage and the options, in 2.6"),
 ];
 /// Each asks one call, or a family of them, what its manual page promises. Every case is run, so none has only a record.
 /// `getrandom` has a buffer of 32 MiB.
