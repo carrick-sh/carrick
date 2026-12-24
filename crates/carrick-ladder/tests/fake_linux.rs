@@ -62,9 +62,6 @@ where
         let thread = as_dyn!(thread, dyn ThreadRole<S>);
         Ok(Roles { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        load_code(cx, &what.payload)
-    }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
@@ -73,6 +70,9 @@ impl<S: Sys> ThreadRole<S> for Thread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        load_code(cx, &what.payload)
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
@@ -2341,13 +2341,6 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         let thread = as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
         Ok(Roles { process, thread })
     }
-    fn load(
-        &self,
-        cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
-    ) -> Result<(), StartError> {
-        self.linux.load(cx, what)
-    }
     fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
         self.linux.audit(idle)
     }
@@ -2406,6 +2399,13 @@ fn each_place(
     places
 }
 impl ThreadRole<Real<FakeCpu>> for ShortThread {
+    fn load(
+        &self,
+        cx: &mut Cx<'_, Real<FakeCpu>>,
+        what: &Launch<Real<FakeCpu>>,
+    ) -> Result<(), StartError> {
+        self.0.load(cx, what)
+    }
     /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let before = cx.regs().clone();
