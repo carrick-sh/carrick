@@ -12,10 +12,13 @@
 //!   turns: a turn may end between its load and its store.
 //! - **If the host has too few CPUs there is no race.** The row only checks its answers then, and says "NO RACE TRIED". In
 //!   CI, where `CI` is set, such a row fails.
+//! - **Most rows run on the host's own CPU too,** under `natively`. If one is right here and wrong there, the row asks for
+//!   something that Arm doesn't promise. If it's the other way round, the engine is wrong.
 //! - **A row that hangs is over in seconds,** and says how far each CPU got.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 mod machine;
+mod native;
 
 use machine::{BASE, Machine, NODES, SH};
 use std::{
@@ -65,7 +68,17 @@ enum Check {
 }
 use Check::*;
 
+/// Who runs the guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum On {
+    Engine,
+    /// The same, beside a load.
+    LoadedEngine,
+    Host,
+}
+
 struct Row {
+    on: On,
     name: &'static str,
     cpus: Vec<u64>,
     /// How many rounds one machine runs, and how often its CPUs must meet, in as many machines as it takes.
@@ -86,8 +99,10 @@ const LOSES_WITHIN: Duration = Duration::from_secs(30);
 const COUNT: u64 = 8;
 
 impl Row {
-    fn run(self, loaded: bool) {
+    fn run(mut self, on: On) {
         let _one = one();
+        self.on = on;
+        let loaded = on == On::LoadedEngine;
         let host = thread::available_parallelism().unwrap().get();
         let busy = if loaded { 2 * host } else { 0 };
         // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
@@ -98,7 +113,12 @@ impl Row {
         };
         let races = host >= self.cpus.len().max(2);
         if !races {
-            let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
+            let way = match on {
+                On::Engine => "",
+                On::LoadedEngine => "loaded::",
+                On::Host => "natively::",
+            };
+            let name = way.to_owned() + self.name;
             // Past the test harness, which would show it only for a row that fails.
             writeln!(
                 std::io::stderr(),
@@ -173,15 +193,21 @@ impl Row {
 
     /// One machine, from its start to its end: how often its CPUs met, and how much was wrong.
     fn once(&self, rounds: u64) -> Result<(u64, u64), String> {
-        let machine = Machine::new();
-        let node = |i: u64| NODES + 128 * i;
+        let machine = match self.on {
+            On::Engine | On::LoadedEngine => Machine::new(),
+            On::Host => Machine::native(),
+        };
+        let place = |i: u64| NODES + 128 * i;
+        let node = |i: u64| machine.seen(place(i));
         if self.check == Nodes {
             machine.put(SH, node(0));
-            (1..COUNT).for_each(|i| machine.put(node(i - 1), node(i)));
+            (1..COUNT).for_each(|i| machine.put(place(i - 1), node(i)));
         }
-        let said = machine
-            .run(&self.cpus, rounds)
-            .map_err(|why| format!("{}: {why}", self.says))?;
+        let said = match self.on {
+            On::Engine | On::LoadedEngine => machine.run(&self.cpus, rounds),
+            On::Host => machine.run_natively(&self.cpus, rounds),
+        };
+        let said = said.map_err(|why| format!("{}: {why}", self.says))?;
         let wrong: u64 = said.iter().map(|cpu| cpu.wrong).sum();
         let met = said.iter().map(|cpu| {
             if self.check == CutShort {
@@ -200,7 +226,7 @@ impl Row {
                     let i = (0..COUNT).find(|&i| node(i) == at);
                     let Some(i) = i else { break };
                     left[i as usize] -= 1;
-                    at = machine.get(at);
+                    at = machine.get(place(i));
                 }
                 left.iter().filter(|&&left: &&i32| left != 0).count() as u64
             }
@@ -217,6 +243,7 @@ macro_rules! rows {
             use super::*;
             $($(#[$about])* pub fn $name() -> Row {
                 Row {
+                    on: On::Engine,
                     name: stringify!($name),
                     cpus: vec![$(at!($label)),+],
                     rounds: $rounds,
@@ -226,11 +253,24 @@ macro_rules! rows {
                 }
             })+
         }
-        $(#[test] fn $name() { row::$name().run(false) })+
+        $(#[test] fn $name() { row::$name().run(On::Engine) })+
         mod loaded {
-            $(#[test] fn $name() { super::row::$name().run(true) })+
+            $(#[test] fn $name() { super::row::$name().run(super::On::LoadedEngine) })+
         }
     };
+}
+
+/// The rows that a program could run too. The others need EL1, but for `first_run`: it asks how the engine makes a block.
+macro_rules! natively {
+    ($($name:ident)+) => {
+        mod natively {
+            $(#[test] fn $name() { super::row::$name().run(super::On::Host) })+
+        }
+    };
+}
+natively! {
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long long_lse store_vs_ldxr store_vs_long stack held
+    rewrite rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
 
 /// Rounds of the rows whose CPUs wait for each other in each one.
@@ -262,6 +302,8 @@ rows! {
     // Code that changes. B2.4.4.
     rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
     rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
+    /// The caller stores beside its own code while the other one changes the page that it calls.
+    rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
     first_run: [rewrite_page call_latest call_latest], N, CUT, CutShort, "it called code that was gone";
 
     // One store is one store. B2.2.1, "Single-copy atomicity".
@@ -317,6 +359,16 @@ fn a_clean_faults_like_a_load() {
         (0, 1),
         "faults with a page, and without one"
     );
+}
+
+/// The wall in front of pages that several share: an atomic stores, so it needs a page that may be written, though it
+/// loads too.
+#[test]
+fn a_page_that_may_only_be_read() {
+    let _one = one();
+    let said = Machine::new().run(&[at!(read_only)], 1000).unwrap();
+    assert_eq!(said[0].met, 0, "an atomic wrote to it");
+    assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
 }
 
 /// A kick that is there already when somebody enters the CPU.

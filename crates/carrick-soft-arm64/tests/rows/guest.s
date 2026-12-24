@@ -357,9 +357,10 @@ rewrite_page:
         .globl  rewrite_all
 rewrite_all:
         rewrite ic ialluis
-        .globl  call_latest
-call_latest:
+// \store may come between the two looks at the number.
+        .macro  call, store:vararg
 1:      ldar    x9, [x0]
+        \store
         isb
         blr     x8
         ldar    x11, [x0]
@@ -377,6 +378,17 @@ call_latest:
         cmp     x9, x28
         b.lo    1b
         through
+        .endm
+        .globl  call_latest
+call_latest:
+        call
+// It also stores into the page that its own code is in. The engine does such a store in Rust.
+        .balign 64
+beside: .skip   16
+        .globl  call_and_store
+call_and_store:
+        adr     x22, beside
+        call    str q0, [x22]
 
 // One stores a number at 0 and then at 64. The other reads them the other way round. It must not find the second newer.
         .macro  writes, store, fence:vararg
@@ -520,6 +532,33 @@ clean:
         dc      cvau, x3
         sub     x21, x16, #1
         through
+
+// Atomics and exclusives on a page that may only be read, after a load has found it. Each has to fault, and the word
+// stays as it is. x20 and x21 say how many of each kind wrote.
+        .globl  read_only
+read_only:
+        orr     x9, x5, #0x80
+        str     x9, [x4]
+        dsb     ish
+        isb
+1:      mov     x16, #1
+        ldr     x10, [x3]
+        mov     x9, #1
+        ldadd   x9, x11, [x3]
+        swp     x9, x11, [x3]
+        cas     x10, x9, [x3]
+        add     x20, x20, #4
+        sub     x20, x20, x16
+        mov     x16, #1
+        ldr     x10, [x3]
+        mov     w12, #0
+        ldxr    x11, [x3]
+        add     x11, x11, #1
+        stxr    w12, x11, [x3]
+        cbnz    w12, 2f
+        add     x21, x21, #2
+        sub     x21, x21, x16
+2:      again   1b
 
         .globl  spin
 spin:

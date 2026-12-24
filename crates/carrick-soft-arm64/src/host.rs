@@ -16,6 +16,8 @@ use std::sync::Arc;
 /// Why a block could not be launched on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostError {
+    /// The host has no atomic instructions of its own (FEAT_LSE), and the guest's run as they are.
+    NoAtomics,
     /// The executable code buffer could not be mapped.
     Allocate,
     /// The block's words could not be published executable.
@@ -84,6 +86,9 @@ pub struct HostBlockRunner {
 
 impl HostBlockRunner {
     pub fn new() -> Result<Self, HostError> {
+        if !std::arch::is_aarch64_feature_detected!("lse") {
+            return Err(HostError::NoAtomics);
+        }
         let frames = FRAME_REGION_BYTES / core::mem::size_of::<BlockFrame>();
         Ok(Self {
             arena: CodeArena::new(),
