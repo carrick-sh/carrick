@@ -20,6 +20,7 @@
     clippy::unimplemented
 )]
 
+mod arm64_cpu;
 mod call;
 mod errno;
 mod fd;
@@ -40,6 +41,7 @@ mod signal;
 mod stack;
 mod status;
 
+pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
 };
@@ -54,7 +56,7 @@ pub use mapping::{
     Stretch,
 };
 pub use owner::{FileKind, Owner};
-pub use payload::{File, Payload, Told};
+pub use payload::{File, First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
@@ -62,7 +64,7 @@ pub use pid::{
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
-pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
+pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.

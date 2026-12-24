@@ -222,6 +222,8 @@ fn launch(job: JobId, terminal: Offer, payload: &[u8]) -> Command {
         personality: carrick_ladder::toy::TOY,
         stdio: [terminal; 3],
         payload: payload.len() as u32,
+        image: 0,
+        image_len: 0,
     }
 }
 
