@@ -441,7 +441,7 @@ impl<S: Sys> Known<S> {
     /// The same process as `who`, and it lives. Its number may be somebody else's by now.
     fn knows(&self, who: &Member<S>) -> bool {
         let its = self.living(who.pid);
-        its.is_some_and(|its| ptr::eq(&raw const **its, who))
+        its.is_some_and(|its| ptr::eq(&raw const **its, who) || wrong!(ANumberIsEnough))
     }
 }
 
@@ -992,6 +992,8 @@ struct Child {
     life: Life,
     /// The signal that its parent gets when it ends.
     at_its_end: Option<Signal>,
+    /// The one that its first parent gets, for as long as that one is only [`Leaving`].
+    at_first: Option<Signal>,
     /// The same as in [`Belongs`]. A wait looks only at what is in its own gate, so it's here too.
     group: Group,
 }
@@ -1049,6 +1051,7 @@ impl Child {
         }
         Child {
             at_its_end: Some(Signal::SIGCHLD),
+            at_first: self.at_its_end,
             ..self
         }
     }
@@ -1139,7 +1142,17 @@ impl<S: Sys> Children<S> {
             batch: Turn::FIRST.batch,
             ..child.turn
         };
-        Some((place, Child { turn, ..child }))
+        let at_its_end = if wrong!(WhoGoesBackIsAnother) {
+            child.at_its_end
+        } else {
+            child.at_first
+        };
+        let child = Child {
+            turn,
+            at_its_end,
+            ..child
+        };
+        Some((place, child))
     }
     /// The same with one that has ended, if there is one.
     fn gives_a_dead_one_back(&mut self) -> Option<(Pid, Place<S>, Child)> {
@@ -1179,6 +1192,7 @@ impl<S: Sys> Children<S> {
             turn: self.next_turn(),
             life: Life::Lives,
             at_its_end,
+            at_first: at_its_end,
             group,
         };
         self.puts(place, pid, child)
