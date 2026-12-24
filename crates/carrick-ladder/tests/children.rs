@@ -156,12 +156,16 @@ fn programs_that_only_need_children() {
 }
 /// The first ones that talk to their children. In `pingpong` a byte goes to a child and back 120,000 times, and the child ends when
 /// its parent closes the pipe. In `thousand` as many children sleep in a `read` at once, until their parent lets them go.
+///
+/// On KVM (x86-64) `thousand` needs 84 MiB, with one CPU or two, and `pingpong` 20. With less, some children are killed, and on
+/// one CPU the parent of a thousand then waits for their byte for ever: it has a writing
+/// end of that pipe too.
 #[test]
 fn programs_that_talk_through_pipes() {
     alone(|| {
         for name in ["pingpong", "thousand"] {
             for cpus in [1, 2] {
-                let counts = as_on_linux_with(cpus, 512 << 20, case(name));
+                let counts = as_on_linux_with(cpus, 128 << 20, case(name));
                 let unknown = counts.kernel[Count::UnknownCall as usize];
                 assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
             }
