@@ -597,9 +597,10 @@ fn run_inner<B: Backend>(
     );
     if end.entry_refusals > 0 {
         println!(
-            "{test} on {} CPUs: host refused entry {} time(s)",
+            "{test} on {} CPUs: host refused entry {} time(s), and threads went to another host CPU {} time(s)",
             cpus.get(),
-            end.entry_refusals
+            end.entry_refusals,
+            vm.entry_moves(),
         );
     }
     let details = end.details();

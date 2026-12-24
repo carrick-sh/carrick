@@ -2,6 +2,7 @@
 use crate::{
     Kvm,
     calls::{ioctl, request},
+    leave::{HostCpu, Stays, leave},
 };
 use carrick_machine::{
     BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated,
@@ -27,8 +28,8 @@ use std::{
 /// On AWS nested KVM a host CPU can temporarily fail every VM entry with this reason without
 /// running any guest instruction (#4436).
 const INVALID_CONTROL_FIELDS: u64 = 7;
-/// Consecutive reason-7 refusals before yielding the host CPU so the thread can migrate.
-const YIELD_AFTER: u32 = 4;
+/// After so many refusals in a row the thread goes to another host CPU.
+const LEAVE_AFTER: u32 = 4;
 /// How long one CPU may keep getting refused before giving up.
 const REFUSAL_LIMIT: Duration = Duration::from_secs(1);
 /// If the refused `KVM_RUN` took longer than this, the guest ran or the thread was off its CPU,
@@ -43,7 +44,7 @@ enum KickState {
 
 #[derive(Debug, PartialEq, Eq)]
 enum EntryAction {
-    EnterAgain { yield_cpu: bool },
+    EnterAgain { elsewhere: bool },
     Kicked,
     Broken(String),
 }
@@ -53,18 +54,20 @@ enum EntryAction {
 struct EntryRefusals {
     started: Option<Instant>,
     count: u64,
-    host_cpus: Vec<u32>,
+    host_cpus: Vec<HostCpu>,
+    /// How often the thread went to another host CPU.
+    moves: u64,
+    /// Why it couldn't, the last time that it tried.
+    stays: Option<Stays>,
 }
 impl EntryRefusals {
     fn reset(&mut self) {
-        self.started = None;
-        self.count = 0;
-        self.host_cpus.clear();
+        *self = EntryRefusals::default();
     }
     fn decide(
         &mut self,
         reason: u64,
-        host_cpu: u32,
+        host_cpu: HostCpu,
         kicked: KickState,
         try_started: Instant,
         now: Instant,
@@ -87,15 +90,30 @@ impl EntryRefusals {
         if elapsed >= REFUSAL_LIMIT {
             self.host_cpus.sort_unstable();
             return EntryAction::Broken(format!(
-                "{}; refused {} times over {:?} on host CPUs {:?}",
+                "{}; refused {} times over {:?} on host CPUs {:?}; its thread went to another one {} times{}",
                 format_fail_entry(reason, host_cpu),
                 self.count,
                 elapsed,
-                self.host_cpus,
+                self.host_cpus.iter().map(|cpu| cpu.0).collect::<Vec<_>>(),
+                self.moves,
+                self.stays
+                    .as_ref()
+                    .map(|why| format!(", because {why}"))
+                    .unwrap_or_default(),
             ));
         }
         EntryAction::EnterAgain {
-            yield_cpu: self.count >= u64::from(YIELD_AFTER),
+            elsewhere: self.count >= u64::from(LEAVE_AFTER),
+        }
+    }
+    /// What came of it when the thread was to go.
+    fn went(&mut self, to: Result<HostCpu, Stays>) {
+        match to {
+            Ok(_) => {
+                self.moves += 1;
+                self.stays = None;
+            }
+            Err(why) => self.stays = Some(why),
         }
     }
 }
@@ -194,6 +212,7 @@ impl Cpu for KvmCpu {
                     format!("the guest read {at:#x}, where there is nothing")
                 }
                 Ok(VcpuExit::FailEntry(reason, cpu)) => {
+                    let cpu = HostCpu(cpu);
                     if reason == INVALID_CONTROL_FIELDS {
                         self.vm.entry_refusals.fetch_add(1, Relaxed);
                     }
@@ -203,9 +222,15 @@ impl Cpu for KvmCpu {
                         KickState::None
                     };
                     match refusals.decide(reason, cpu, kicked, try_started, Instant::now()) {
-                        EntryAction::EnterAgain { yield_cpu } => {
-                            if yield_cpu {
-                                std::thread::yield_now();
+                        EntryAction::EnterAgain { elsewhere } => {
+                            if elsewhere {
+                                let to = leave(cpu, &refusals.host_cpus);
+                                if to.is_ok() {
+                                    self.vm.entry_moves.fetch_add(1, Relaxed);
+                                } else {
+                                    std::thread::yield_now();
+                                }
+                                refusals.went(to);
                             }
                             if kick.wanted() {
                                 return Stop::Kicked;
@@ -337,7 +362,7 @@ fn set_registers(cpu: &VcpuFd, id: CpuId, entry: &EntryState) -> io::Result<()> 
 ///
 /// The CPU number reported by `KVM_EXIT_FAIL_ENTRY` is the host CPU (`fail_entry.cpu`), not the
 /// guest vCPU index.
-fn format_fail_entry(reason: u64, host_cpu: u32) -> String {
+fn format_fail_entry(reason: u64, HostCpu(host_cpu): HostCpu) -> String {
     let text = match reason {
         4 => Some("VMLAUNCH with non-clear VMCS"),
         5 => Some("VMRESUME with non-launched VMCS"),
@@ -364,22 +389,24 @@ fn format_fail_entry(reason: u64, host_cpu: u32) -> String {
 mod tests {
     use super::*;
 
+    const SEVEN: u64 = INVALID_CONTROL_FIELDS;
+
     #[test]
     fn non_seven_fail_entry_breaks_immediately() {
         let now = Instant::now();
         let mut r = EntryRefusals::default();
         assert_eq!(
-            r.decide(INVALID_CONTROL_FIELDS, 3, KickState::None, now, now),
-            EntryAction::EnterAgain { yield_cpu: false }
+            r.decide(SEVEN, HostCpu(3), KickState::None, now, now),
+            EntryAction::EnterAgain { elsewhere: false }
         );
         assert_eq!(
-            r.decide(8, 1, KickState::Pending, now, now),
+            r.decide(8, HostCpu(1), KickState::Pending, now, now),
             EntryAction::Broken(
                 "KVM failed to enter the guest on host CPU 1: VM entry with invalid host-state field(s) (reason 0x8)".to_owned()
             )
         );
         assert_eq!(
-            r.decide(0x8000_0021, 3, KickState::None, now, now),
+            r.decide(0x8000_0021, HostCpu(3), KickState::None, now, now),
             EntryAction::Broken(
                 "KVM failed to enter the guest on host CPU 3: VM-entry failure due to invalid guest state (reason 0x80000021)".to_owned()
             )
@@ -387,35 +414,62 @@ mod tests {
     }
 
     #[test]
-    fn reason_seven_retries_yields_and_gives_up_after_one_second() {
+    fn reason_seven_retries_leaves_and_gives_up_after_one_second() {
         let start = Instant::now();
         let mut r = EntryRefusals::default();
-        for i in 1..YIELD_AFTER {
+        for i in 1..LEAVE_AFTER {
             let at = start + Duration::from_millis(u64::from(i));
             assert_eq!(
-                r.decide(INVALID_CONTROL_FIELDS, 3, KickState::None, at, at),
-                EntryAction::EnterAgain { yield_cpu: false }
+                r.decide(SEVEN, HostCpu(3), KickState::None, at, at),
+                EntryAction::EnterAgain { elsewhere: false }
             );
         }
         let at_100 = start + Duration::from_millis(100);
         assert_eq!(
-            r.decide(INVALID_CONTROL_FIELDS, 3, KickState::None, at_100, at_100),
-            EntryAction::EnterAgain { yield_cpu: true }
+            r.decide(SEVEN, HostCpu(3), KickState::None, at_100, at_100),
+            EntryAction::EnterAgain { elsewhere: true }
         );
         let at_999 = start + Duration::from_millis(999);
         assert_eq!(
-            r.decide(INVALID_CONTROL_FIELDS, 1, KickState::None, at_999, at_999),
-            EntryAction::EnterAgain { yield_cpu: true }
+            r.decide(SEVEN, HostCpu(1), KickState::None, at_999, at_999),
+            EntryAction::EnterAgain { elsewhere: true }
         );
         let at_1001 = start + Duration::from_millis(1001);
         let EntryAction::Broken(msg) =
-            r.decide(INVALID_CONTROL_FIELDS, 3, KickState::None, at_1001, at_1001)
+            r.decide(SEVEN, HostCpu(3), KickState::None, at_1001, at_1001)
         else {
             panic!("expected Broken after one second");
         };
         assert!(msg.contains("reason 0x7"), "{msg}");
         assert!(msg.contains("refused 6 times"), "{msg}");
         assert!(msg.contains("host CPUs [1, 3]"), "{msg}");
+        assert!(msg.ends_with("went to another one 0 times"), "{msg}");
+    }
+
+    #[test]
+    fn a_cpu_that_gives_up_says_whether_its_thread_went() {
+        let start = Instant::now();
+        let end = |went: &mut dyn FnMut(&mut EntryRefusals)| {
+            let mut r = EntryRefusals::default();
+            r.decide(SEVEN, HostCpu(3), KickState::None, start, start);
+            went(&mut r);
+            let late = start + REFUSAL_LIMIT;
+            match r.decide(SEVEN, HostCpu(3), KickState::None, late, late) {
+                EntryAction::Broken(why) => why,
+                other => panic!("{other:?}"),
+            }
+        };
+        let why = end(&mut |r| r.went(Err(Stays::NoOther)));
+        assert!(
+            why.ends_with("0 times, because it may run on no other"),
+            "{why}"
+        );
+        let why = end(&mut |r| {
+            r.went(Err(Stays::NoOther));
+            r.went(Ok(HostCpu(1)));
+            r.went(Ok(HostCpu(3)));
+        });
+        assert!(why.ends_with("went to another one 2 times"), "{why}");
     }
 
     #[test]
@@ -423,12 +477,12 @@ mod tests {
         let start = Instant::now();
         let mut r = EntryRefusals::default();
         assert_eq!(
-            r.decide(INVALID_CONTROL_FIELDS, 3, KickState::Pending, start, start),
+            r.decide(SEVEN, HostCpu(3), KickState::Pending, start, start),
             EntryAction::Kicked
         );
         let later = start + Duration::from_secs(2);
         assert_eq!(
-            r.decide(INVALID_CONTROL_FIELDS, 3, KickState::Pending, later, later),
+            r.decide(SEVEN, HostCpu(3), KickState::Pending, later, later),
             EntryAction::Kicked
         );
     }
@@ -439,15 +493,15 @@ mod tests {
         let mut r = EntryRefusals::default();
         for _ in 0..3 {
             assert_eq!(
-                r.decide(INVALID_CONTROL_FIELDS, 3, KickState::None, start, start),
-                EntryAction::EnterAgain { yield_cpu: false }
+                r.decide(SEVEN, HostCpu(3), KickState::None, start, start),
+                EntryAction::EnterAgain { elsewhere: false }
             );
         }
         r.reset();
         let later = start + Duration::from_secs(5);
         assert_eq!(
-            r.decide(INVALID_CONTROL_FIELDS, 2, KickState::None, later, later),
-            EntryAction::EnterAgain { yield_cpu: false }
+            r.decide(SEVEN, HostCpu(2), KickState::None, later, later),
+            EntryAction::EnterAgain { elsewhere: false }
         );
     }
 
@@ -455,37 +509,25 @@ mod tests {
     fn refusal_after_a_long_run_starts_a_new_stretch() {
         let start = Instant::now();
         let mut r = EntryRefusals::default();
-        for i in 1..=YIELD_AFTER {
+        for i in 1..=LEAVE_AFTER {
             assert_eq!(
-                r.decide(INVALID_CONTROL_FIELDS, 3, KickState::None, start, start),
+                r.decide(SEVEN, HostCpu(3), KickState::None, start, start),
                 EntryAction::EnterAgain {
-                    yield_cpu: i >= YIELD_AFTER,
+                    elsewhere: i >= LEAVE_AFTER,
                 }
             );
         }
         // Guest ran for an hour inside one KVM_RUN before the next refusal.
         let hour_later = start + Duration::from_secs(3600);
         assert_eq!(
-            r.decide(
-                INVALID_CONTROL_FIELDS,
-                3,
-                KickState::None,
-                start,
-                hour_later,
-            ),
-            EntryAction::EnterAgain { yield_cpu: false }
+            r.decide(SEVEN, HostCpu(3), KickState::None, start, hour_later),
+            EntryAction::EnterAgain { elsewhere: false }
         );
         // A try taking exactly 1 ms stays in the new stretch rather than resetting.
         let plus_ms = hour_later + STRETCH_GAP;
         assert_eq!(
-            r.decide(
-                INVALID_CONTROL_FIELDS,
-                3,
-                KickState::None,
-                hour_later,
-                plus_ms,
-            ),
-            EntryAction::EnterAgain { yield_cpu: false }
+            r.decide(SEVEN, HostCpu(3), KickState::None, hour_later, plus_ms),
+            EntryAction::EnterAgain { elsewhere: false }
         );
         assert_eq!(r.count, 2);
     }
@@ -493,27 +535,27 @@ mod tests {
     #[test]
     fn fail_entry_is_explained_with_cpu_number() {
         assert_eq!(
-            format_fail_entry(7, 2),
+            format_fail_entry(7, HostCpu(2)),
             "KVM failed to enter the guest on host CPU 2: VM entry with invalid control field(s) (reason 0x7)"
         );
         assert_eq!(
-            format_fail_entry(8, 1),
+            format_fail_entry(8, HostCpu(1)),
             "KVM failed to enter the guest on host CPU 1: VM entry with invalid host-state field(s) (reason 0x8)"
         );
         assert_eq!(
-            format_fail_entry(0x8000_0021, 3),
+            format_fail_entry(0x8000_0021, HostCpu(3)),
             "KVM failed to enter the guest on host CPU 3: VM-entry failure due to invalid guest state (reason 0x80000021)"
         );
         assert_eq!(
-            format_fail_entry(0x8000_0022, 0),
+            format_fail_entry(0x8000_0022, HostCpu(0)),
             "KVM failed to enter the guest on host CPU 0: VM-entry failure due to MSR loading (reason 0x80000022)"
         );
         assert_eq!(
-            format_fail_entry(0x8000_0029, 0),
+            format_fail_entry(0x8000_0029, HostCpu(0)),
             "KVM failed to enter the guest on host CPU 0: VM-entry failure due to machine-check event (reason 0x80000029)"
         );
         assert_eq!(
-            format_fail_entry(0x1234, 5),
+            format_fail_entry(0x1234, HostCpu(5)),
             "KVM failed to enter the guest on host CPU 5 (reason 0x1234)"
         );
     }
