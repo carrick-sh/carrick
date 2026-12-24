@@ -45,10 +45,8 @@ fn child_main(ready_fd: i32) -> ! {
     unsafe {
         // Block the three probe signals BEFORE reporting ready: from here on
         // they can only be delivered inside `sigsuspend`, which closes the
-        // classic pause() lost-wakeup race (a signal landing between the
-        // counter check and pause() would otherwise strand the child until
-        // the alarm kills it — observed as a load-flaky child_exited_zero
-        // divergence under the closure gate's parallelism).
+        // classic pause() lost-wakeup race: a signal between the check of the
+        // counters and pause() would leave the child waiting for ever.
         let mut block: libc::sigset_t = core::mem::zeroed();
         libc::sigemptyset(&mut block);
         libc::sigaddset(&mut block, SIGSTKFLT);

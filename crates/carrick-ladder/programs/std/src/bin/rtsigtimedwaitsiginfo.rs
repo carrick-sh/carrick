@@ -9,6 +9,7 @@
 //!   - sigtimedwait returns the waited signal number (SIGUSR1).
 //!   - si_signo == SIGUSR1, si_code == SI_QUEUE.
 //!   - si_pid is the sender (our own pid, since we sigqueue to ourselves).
+//!   - si_value is what was queued with it.
 
 use conformance_probes::report;
 use slice5::{first, must};
@@ -43,5 +44,6 @@ fn main() {
         report!(si_signo_is_sigusr1 = info.si_signo == libc::SIGUSR1);
         report!(si_code_is_si_queue = info.si_code == libc::SI_QUEUE);
         report!(si_pid_is_self = info.si_pid() == libc::getpid());
+        report!(si_value_is_the_queued = info.si_value().sival_ptr == value.sival_ptr);
     }
 }

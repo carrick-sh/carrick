@@ -1,6 +1,6 @@
 //! Interrupted nanosleep writes a sane `rem` timespec.
 //!
-//! Invariant: a caught SIGALRM interrupts a 1s nanosleep, the syscall returns
+//! Invariant: a caught SIGALRM interrupts a nanosleep of an hour, the syscall returns
 //! EINTR, the handler ran, and the non-null `rem` output is positive but less
 //! than the original request. This catches runtimes that surface EINTR without
 //! copying out remaining time, which makes restart loops sleep the full request
@@ -29,8 +29,9 @@ fn main() {
     unsafe {
         ALRM_HITS.store(0, Ordering::SeqCst);
         let installed = install_handler(libc::SIGALRM, on_alrm, 0);
+        // Longer than any machine stands still: only the alarm can end it.
         let req = libc::timespec {
-            tv_sec: 1,
+            tv_sec: 3600,
             tv_nsec: 0,
         };
         let mut rem = MaybeUninit::<libc::timespec>::zeroed().assume_init();

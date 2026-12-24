@@ -8,6 +8,7 @@
 //!  * delivered_to_unblocked_thread: with SIGUSR1 blocked in the main thread
 //!    and unblocked in a worker thread, kill(getpid(),SIGUSR1) causes the
 //!    handler to run (the worker observes the handler's pipe write).
+//!  * handler_ran_in_the_worker: the handler asks which thread it runs in, and that is the worker.
 
 use conformance_probes::report;
 use slice5::must;
@@ -19,10 +20,14 @@ use std::time::Duration;
 mod slice5;
 
 static PIPE_W: AtomicI32 = AtomicI32::new(-1);
+/// The worker, and the thread that the handler ran in.
+static WORKER: AtomicI32 = AtomicI32::new(0);
+static HANDLED_BY: AtomicI32 = AtomicI32::new(-1);
 static DELIVERED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handler(_sig: libc::c_int) {
-    // async-signal-safe: a single raw write to the self-pipe.
+    // Both calls are allowed in a handler.
+    HANDLED_BY.store(unsafe { must(libc::gettid()) }, Ordering::SeqCst);
     let w = PIPE_W.load(Ordering::Relaxed);
     if w >= 0 {
         let c: u8 = b'x';
@@ -56,6 +61,7 @@ fn main() {
         // SIGUSR1. It blocks in read() until the handler (which must run on
         // THIS thread, the only unblocked one) writes the self-pipe byte.
         let worker = thread::spawn(move || {
+            WORKER.store(must(libc::gettid()), Ordering::SeqCst);
             let mut buf = [0u8; 1];
             loop {
                 let n = libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, 1);
@@ -93,7 +99,11 @@ fn main() {
 
         let _ = worker.join();
 
-        report!(delivered_to_unblocked_thread = DELIVERED.load(Ordering::Acquire));
+        report!(
+            delivered_to_unblocked_thread = DELIVERED.load(Ordering::Acquire),
+            handler_ran_in_the_worker =
+                HANDLED_BY.load(Ordering::SeqCst) == WORKER.load(Ordering::SeqCst),
+        );
 
         std::process::exit(0);
     }

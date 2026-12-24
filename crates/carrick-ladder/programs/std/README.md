@@ -39,9 +39,11 @@ Slice 5 has 118. 40 are left out, to be written anew from the manual pages. The 
 - **`xprocsigign` knows that it is process 1.** For that one, a signal without a handler does nothing. So a child asks, and it shows that the same signal ends a process that doesn't ignore it. `pidnsinitsig` is about process 1, and says whether it is.
 - **`sigchld` wants ECHILD if SIGCHLD is ignored.** It took a child that somebody could still wait for as well.
 - **`sigreenter` has a larger stack for its handler.** Two frames didn't fit on a CPU with AVX-512.
-- **`itimerprofidle` says whether it has slept.** Without the sleep it had nothing to show.
+- **`itimerprofidle` says whether it has slept.** Without the sleep it had nothing to show. Afterwards it uses CPU time until the timer rings, so a timer that never does isn't right either.
+- **`sigwaitmatrix` prints each answer by itself.** It compared each with what it expected and printed one verdict, so two mistakes could look like one, and it expected more than the manual pages say.
+- **`procsignalmask` says which thread the handler ran in,** and `rtsigtimedwaitsiginfo` whether the value that was sent arrives.
 - **How a child ends is seen in all of them,** and so is each call that fails. `first` in `src/slice5/first.rs` makes a call once in `main`, in a way that changes nothing, before another process waits for what it does.
-- **A signal that gets lost** now makes the program wait for ever, and whoever runs it sees that. The old ones gave up after 1 to 12 seconds, so a slow machine gave another answer. The signal comes again and again in `nanosleeprem`.
+- **A signal that gets lost** now makes the program wait for ever, and whoever runs it sees that. The old ones gave up after 1 to 12 seconds, so a slow machine gave another answer. The signal comes again and again in `nanosleeprem`, which sleeps for an hour: it never ends by itself.
 - **`preemptsigstorm` counts.** It ran for 2.5 seconds. Now it ends once each thread has made 1000 rounds and 200 signals of each kind have come.
 - **`mtsigrelease` sleeps for 1 second, not 3.**
 

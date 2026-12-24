@@ -83,8 +83,6 @@ fn main() {
         }
         let forked = pids.len();
         libc::usleep(1_000_000);
-        // A little past the 2 s release + into the stretched slice (~3.2 s).
-        libc::usleep(200_000);
         for &pid in &pids {
             must(libc::kill(pid, libc::SIGUSR1));
         }

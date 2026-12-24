@@ -28,9 +28,7 @@ fn install_sigchld_handler() {
     }
 }
 
-/// Spin (no blocking syscall) until the handler has run `target` times or a
-/// generous wall-clock bound elapses. Returns whether the target was reached;
-/// the bound keeps a broken delivery path from hanging the harness.
+/// Until the handler has run this often. It never sleeps meanwhile, and if the signal is lost, it lasts for ever.
 fn wait_for_handler(target: u32) {
     while HANDLER_RAN.load(Ordering::SeqCst) < target {
         std::thread::yield_now();

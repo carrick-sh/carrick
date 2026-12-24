@@ -7,7 +7,7 @@
 //! signal is later unblocked.
 
 use conformance_probes::Child;
-use slice5::{alarm_every_ms, disarm_alarm, must};
+use slice5::must;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "../slice5/mod.rs"]
@@ -36,14 +36,20 @@ unsafe fn child_sigwait_alarm() -> i32 {
     }
 
     HANDLER_COUNT.store(0, Ordering::SeqCst);
-    alarm_every_ms(1000);
+    // Once is enough: the signal is blocked, so it can't get lost. A second one could run the handler below.
+    let mut in_a_second: libc::itimerval = std::mem::zeroed();
+    in_a_second.it_value.tv_sec = 1;
+    must(libc::setitimer(
+        libc::ITIMER_REAL,
+        &in_a_second,
+        std::ptr::null_mut(),
+    ));
 
     let mut received = 0;
     let sigwait_rc = libc::sigwait(&set, &mut received);
     let handler_count_before_unblock = HANDLER_COUNT.load(Ordering::SeqCst);
     let unblock_rc = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
     let handler_count_after_unblock = HANDLER_COUNT.load(Ordering::SeqCst);
-    disarm_alarm();
 
     if sigwait_rc != 0 {
         return 20 + sigwait_rc.min(99);

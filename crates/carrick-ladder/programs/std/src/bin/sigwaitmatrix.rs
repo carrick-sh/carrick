@@ -1,450 +1,252 @@
-//! Signal wait, timed wait, queue info, and mask restoration conformance matrix probe.
+//! What `rt_sigtimedwait`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and the calls about the mask answer, right and wrong.
 //!
-//! Exercises Linux flag validation, siginfo payload propagation, queue priority ordering,
-//! permission constraints, and synchronous dequeue semantics across:
-//! 1. `rt_sigtimedwait` Argument & Timespec Validation: invalid `tv_nsec`, bad `sigsetsize`,
-//!    null pointers, and zero-timeout non-blocking `EAGAIN` returns.
-//! 2. Synchronous Signal Dequeue & Delivery: pending signal consumption without handler
-//!    execution, numerical priority ordering (lowest standard signal first), and mask preservation.
-//! 3. `rt_sigqueueinfo` and `rt_tgsigqueueinfo` Error & Security Validation: invalid signal
-//!    numbers, non-existent PID/TID (`ESRCH`), `si_code >= 0` unprivileged spoofing rejection (`EPERM`),
-//!    `si_signo` matching constraint, and valid `SI_QUEUE` payload delivery.
-//! 4. Signal Mask Constraints: `SIGKILL`/`SIGSTOP` unblockability, invalid `how` argument in
-//!    `sigprocmask`, and fault handling on invalid sigset pointers.
+//! Each answer has a line of its own, as it came: what the call gave, or its error below zero. So a wrong kernel can't hide one
+//! mistake behind another. What rt_sigqueueinfo(2) says about it:
+//! - The null signal only asks whether the process is there.
+//! - The kernel sets `si_signo` itself, whatever the caller had there.
+//! - Nobody can pretend to another process that a signal is from `kill` or `tgkill`. To itself, a process can.
 //!
-//! Output format: deterministic `key=value` lines diffed against the Linux oracle.
-//! Uses non-blocking zero-timeout calls and pre-raised signals to avoid timing races or lane hangs.
+//! Every signal is there before somebody asks for it, so nothing here waits.
 
 use conformance_probes::{errno, report};
 use slice5::{block_signal, install_handler, is_blocked, is_pending, must, unblock_signal};
-use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 #[path = "../slice5/mod.rs"]
 mod slice5;
 
-const SYS_RT_SIGTIMEDWAIT: libc::c_long = libc::SYS_rt_sigtimedwait;
-const SYS_RT_SIGQUEUEINFO: libc::c_long = libc::SYS_rt_sigqueueinfo;
-const SYS_RT_TGSIGQUEUEINFO: libc::c_long = libc::SYS_rt_tgsigqueueinfo;
-const SYS_RT_SIGSUSPEND: libc::c_long = libc::SYS_rt_sigsuspend;
-const SYS_GETTID: libc::c_long = libc::SYS_gettid;
+/// How long a set of signals is for the kernel.
+const SET: usize = 8;
+/// No process and no thread of a container has it.
+const NOBODY: i32 = 999_999;
 
-static HANDLER_COUNT: AtomicU32 = AtomicU32::new(0);
-
+static HANDLED: AtomicU32 = AtomicU32::new(0);
 extern "C" fn on_signal(_: i32) {
-    HANDLER_COUNT.fetch_add(1, Ordering::SeqCst);
+    HANDLED.fetch_add(1, SeqCst);
 }
 
-// -----------------------------------------------------------------------------
-// 1. rt_sigtimedwait Argument & Timespec Validation Matrix
-// -----------------------------------------------------------------------------
-
-unsafe fn test_sigtimedwait_validation_matrix() {
-    let mut set: libc::sigset_t = MaybeUninit::zeroed().assume_init();
+/// What a call gave, or its error below zero.
+fn said(answer: libc::c_long) -> i64 {
+    if answer == -1 {
+        -i64::from(errno())
+    } else {
+        answer as i64
+    }
+}
+unsafe fn set_of(signals: &[i32]) -> libc::sigset_t {
+    let mut set = zeroed();
     libc::sigemptyset(&mut set);
-    libc::sigaddset(&mut set, libc::SIGUSR1);
+    for &signal in signals {
+        libc::sigaddset(&mut set, signal);
+    }
+    set
+}
+/// Takes what is pending of these signals.
+unsafe fn take(signals: &[i32], info: &mut libc::siginfo_t) -> i64 {
+    let (set, time) = (set_of(signals), time(0));
+    take_with(&set, info, &time, SET)
+}
+unsafe fn take_with(
+    set: *const libc::sigset_t,
+    info: &mut libc::siginfo_t,
+    time: &libc::timespec,
+    len: usize,
+) -> i64 {
+    said(libc::syscall(
+        libc::SYS_rt_sigtimedwait,
+        set,
+        info as *mut libc::siginfo_t,
+        time as *const libc::timespec,
+        len,
+    ))
+}
+fn time(tv_nsec: libc::c_long) -> libc::timespec {
+    libc::timespec { tv_sec: 0, tv_nsec }
+}
+/// To a process.
+unsafe fn queue(pid: i32, signal: i32, info: &libc::siginfo_t) -> i64 {
+    let info: *const libc::siginfo_t = info;
+    said(libc::syscall(libc::SYS_rt_sigqueueinfo, pid, signal, info))
+}
+/// To one thread.
+unsafe fn queue_to(pid: i32, thread: i32, signal: i32, info: &libc::siginfo_t) -> i64 {
+    let info: *const libc::siginfo_t = info;
+    let call = libc::SYS_rt_tgsigqueueinfo;
+    said(libc::syscall(call, pid, thread, signal, info))
+}
+unsafe fn info(si_signo: i32, si_code: i32) -> libc::siginfo_t {
+    let mut info: libc::siginfo_t = zeroed();
+    (info.si_signo, info.si_code) = (si_signo, si_code);
+    info
+}
 
-    let mut info: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-
-    let bad_ts_neg = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: -1,
-    };
-    let bad_ts_over = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000_000,
-    };
-    let zero_ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-
-    // 1.1 Timespec validation -> EINVAL
-    let rc_neg = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set as *const _,
-        &mut info as *mut _,
-        &bad_ts_neg as *const _,
-        8usize,
-    );
-    let ts_neg_einval = rc_neg == -1 && errno() == libc::EINVAL;
-
-    let rc_over = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set as *const _,
-        &mut info as *mut _,
-        &bad_ts_over as *const _,
-        8usize,
-    );
-    let ts_over_einval = rc_over == -1 && errno() == libc::EINVAL;
-
-    // 1.2 Invalid sigsetsize (must be 8 on aarch64 Linux) -> EINVAL
-    let rc_sz_small = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set as *const _,
-        &mut info as *mut _,
-        &zero_ts as *const _,
-        4usize,
-    );
-    let sz_small_einval = rc_sz_small == -1 && errno() == libc::EINVAL;
-
-    let rc_sz_large = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set as *const _,
-        &mut info as *mut _,
-        &zero_ts as *const _,
-        16usize,
-    );
-    let sz_large_einval = rc_sz_large == -1 && errno() == libc::EINVAL;
-
-    let rc_sz_zero = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set as *const _,
-        &mut info as *mut _,
-        &zero_ts as *const _,
-        0usize,
-    );
-    let sz_zero_einval = rc_sz_zero == -1 && errno() == libc::EINVAL;
-
-    // 1.3 Zero-timeout with nothing pending -> EAGAIN immediately
-    let rc_empty = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set as *const _,
-        &mut info as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    );
-    let empty_eagain = rc_empty == -1 && errno() == libc::EAGAIN;
-
-    // 1.4 Bad set pointer -> EFAULT
-    let rc_null_set = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        std::ptr::null::<libc::sigset_t>(),
-        &mut info as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    );
-    let null_set_efault = rc_null_set == -1 && errno() == libc::EFAULT;
-
+unsafe fn wrong_waits() {
+    let set = set_of(&[libc::SIGUSR1]);
+    let mut info = zeroed();
+    let mut ask = |ns, len| take_with(&set, &mut info, &time(ns), len);
     report!(
-        sigtimedwait_timespec_validation = ts_neg_einval && ts_over_einval,
-        sigtimedwait_sigsetsize_validation = sz_small_einval && sz_large_einval && sz_zero_einval,
-        sigtimedwait_zero_timeout_eagain = empty_eagain,
-        sigtimedwait_null_set_efault = null_set_efault,
+        wait_less_than_no_nanoseconds = ask(-1, SET),
+        wait_a_second_of_nanoseconds = ask(1_000_000_000, SET),
+        wait_set_of_4 = ask(0, 4),
+        wait_set_of_16 = ask(0, 16),
+        wait_set_of_0 = ask(0, 0),
+        wait_nothing_is_there = ask(0, SET),
+        wait_no_set = take_with(null(), &mut info, &time(0), SET),
     );
 }
 
-// -----------------------------------------------------------------------------
-// 2. Synchronous Signal Dequeue & Delivery Matrix
-// -----------------------------------------------------------------------------
-
-unsafe fn test_synchronous_dequeue_matrix() {
-    let pid = libc::getpid();
-    let zero_ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-
-    // 2.1 Single signal dequeue: pending bit consumed, mask intact, siginfo populated
+unsafe fn waits() {
+    let mut info: libc::siginfo_t = zeroed();
     block_signal(libc::SIGUSR1);
-    must(libc::raise(libc::SIGUSR1));
-    let pending_before = is_pending(libc::SIGUSR1);
+    // Not `raise`: that's `tkill` in one C library, and `tgkill` in another.
+    must(libc::kill(libc::getpid(), libc::SIGUSR1));
+    report!(
+        one_is_pending = is_pending(libc::SIGUSR1),
+        one_is_taken = take(&[libc::SIGUSR1], &mut info),
+        one_has_the_number = info.si_signo,
+        one_has_the_code = info.si_code,
+        one_is_from_here = info.si_pid() == libc::getpid(),
+        one_is_still_pending = is_pending(libc::SIGUSR1),
+        one_is_still_blocked = is_blocked(libc::SIGUSR1),
+    );
 
-    let mut set1: libc::sigset_t = MaybeUninit::zeroed().assume_init();
-    libc::sigemptyset(&mut set1);
-    libc::sigaddset(&mut set1, libc::SIGUSR1);
-
-    let mut info1: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    let rc1 = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set1 as *const _,
-        &mut info1 as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    ) as i32;
-
-    let dequeue_ok = rc1 == libc::SIGUSR1
-        && info1.si_signo == libc::SIGUSR1
-        && info1.si_code == 0 // SI_USER
-        && info1.si_pid() == pid;
-    let pending_after = is_pending(libc::SIGUSR1);
-    let mask_intact = is_blocked(libc::SIGUSR1);
-    unblock_signal(libc::SIGUSR1);
-
-    // 2.2 Multiple signals: lowest standard signal dequeued first
-    block_signal(libc::SIGUSR1);
+    // The one with the lower number is sent last.
+    let both = [libc::SIGUSR1, libc::SIGUSR2];
     block_signal(libc::SIGUSR2);
-    // Raise in reverse order: SIGUSR2 first, then SIGUSR1
     must(libc::raise(libc::SIGUSR2));
     must(libc::raise(libc::SIGUSR1));
-
-    let mut set_both: libc::sigset_t = MaybeUninit::zeroed().assume_init();
-    libc::sigemptyset(&mut set_both);
-    libc::sigaddset(&mut set_both, libc::SIGUSR1);
-    libc::sigaddset(&mut set_both, libc::SIGUSR2);
-
-    let mut info_a: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    let first_rc = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set_both as *const _,
-        &mut info_a as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    ) as i32;
-
-    let mut info_b: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    let second_rc = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set_both as *const _,
-        &mut info_b as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    ) as i32;
-
-    let priority_ok = first_rc == libc::SIGUSR1 && second_rc == libc::SIGUSR2;
-    let both_cleared = !is_pending(libc::SIGUSR1) && !is_pending(libc::SIGUSR2);
-    unblock_signal(libc::SIGUSR1);
+    report!(
+        two_first = take(&both, &mut info),
+        two_second = take(&both, &mut info),
+        two_third = take(&both, &mut info),
+    );
     unblock_signal(libc::SIGUSR2);
 
-    // 2.3 Handler suppression: dequeuing consumes signal without executing handler
-    HANDLER_COUNT.store(0, Ordering::SeqCst);
     install_handler(libc::SIGUSR1, on_signal, 0);
-    block_signal(libc::SIGUSR1);
     must(libc::raise(libc::SIGUSR1));
-
-    let mut info_h: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    let rc_h = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set1 as *const _,
-        &mut info_h as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    ) as i32;
-    let dequeued_h = rc_h == libc::SIGUSR1;
-
-    // Unblock: since it was dequeued, no handler should run
+    let taken = take(&[libc::SIGUSR1], &mut info);
     unblock_signal(libc::SIGUSR1);
-    let handler_stayed_zero = HANDLER_COUNT.load(Ordering::SeqCst) == 0;
-
     report!(
-        sigtimedwait_single_dequeue_semantics =
-            pending_before && dequeue_ok && !pending_after && mask_intact,
-        sigtimedwait_numerical_priority_order = priority_ok && both_cleared,
-        sigtimedwait_suppresses_handler_execution = dequeued_h && handler_stayed_zero,
+        handler_signal_is_taken = taken,
+        handler_ran = HANDLED.load(SeqCst),
     );
 }
 
-// -----------------------------------------------------------------------------
-// 3. rt_sigqueueinfo & rt_tgsigqueueinfo Error and Security Matrix
-// -----------------------------------------------------------------------------
-
-unsafe fn test_sigqueueinfo_matrix() {
-    let pid = libc::getpid();
-    let tid = libc::syscall(SYS_GETTID) as i32;
-
-    let mut info: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    info.si_signo = libc::SIGUSR1;
-    info.si_code = -1; // SI_QUEUE
-
-    // 3.1 Invalid signal numbers -> EINVAL
-    let q_neg = libc::syscall(SYS_RT_SIGQUEUEINFO, pid as i64, -1i64, &info as *const _);
-    let q_neg_einval = q_neg == -1 && errno() == libc::EINVAL;
-
-    let q_zero = libc::syscall(SYS_RT_SIGQUEUEINFO, pid as i64, 0i64, &info as *const _);
-    let q_zero_einval = q_zero == -1 && errno() == libc::EINVAL;
-
-    let q_large = libc::syscall(SYS_RT_SIGQUEUEINFO, pid as i64, 65i64, &info as *const _);
-    let q_large_einval = q_large == -1 && errno() == libc::EINVAL;
-
-    let tg_neg = libc::syscall(
-        SYS_RT_TGSIGQUEUEINFO,
-        pid as i64,
-        tid as i64,
-        -1i64,
-        &info as *const _,
-    );
-    let tg_neg_einval = tg_neg == -1 && errno() == libc::EINVAL;
-
-    let tg_large = libc::syscall(
-        SYS_RT_TGSIGQUEUEINFO,
-        pid as i64,
-        tid as i64,
-        65i64,
-        &info as *const _,
-    );
-    let tg_large_einval = tg_large == -1 && errno() == libc::EINVAL;
-
-    // 3.2 Non-existent PID/TID -> ESRCH
-    let q_bad_pid = libc::syscall(
-        SYS_RT_SIGQUEUEINFO,
-        999999i64,
-        libc::SIGUSR1 as i64,
-        &info as *const _,
-    );
-    let q_bad_pid_esrch = q_bad_pid == -1 && errno() == libc::ESRCH;
-
-    let tg_bad_tid = libc::syscall(
-        SYS_RT_TGSIGQUEUEINFO,
-        pid as i64,
-        999999i64,
-        libc::SIGUSR1 as i64,
-        &info as *const _,
-    );
-    let tg_bad_tid_esrch = tg_bad_tid == -1 && errno() == libc::ESRCH;
-
-    let tg_bad_tgid = libc::syscall(
-        SYS_RT_TGSIGQUEUEINFO,
-        999999i64,
-        tid as i64,
-        libc::SIGUSR1 as i64,
-        &info as *const _,
-    );
-    let tg_bad_tgid_esrch = tg_bad_tgid == -1 && errno() == libc::ESRCH;
-
-    // 3.3 Security check: si_code >= 0 (e.g. SI_USER = 0) without privileges -> EPERM
-    let mut info_user: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    info_user.si_signo = libc::SIGUSR1;
-    info_user.si_code = 0; // SI_USER
-
-    let q_user = libc::syscall(
-        SYS_RT_SIGQUEUEINFO,
-        pid as i64,
-        libc::SIGUSR1 as i64,
-        &info_user as *const _,
-    );
-    let q_user_eperm = q_user == -1 && errno() == libc::EPERM;
-
-    let tg_user = libc::syscall(
-        SYS_RT_TGSIGQUEUEINFO,
-        pid as i64,
-        tid as i64,
-        libc::SIGUSR1 as i64,
-        &info_user as *const _,
-    );
-    let tg_user_eperm = tg_user == -1 && errno() == libc::EPERM;
-
-    // 3.4 si_signo mismatch between argument and siginfo_t -> EINVAL
-    let mut info_mismatch: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    info_mismatch.si_signo = libc::SIGUSR2; // Mismatch with SIGUSR1
-    info_mismatch.si_code = -1; // SI_QUEUE
-
-    let q_mismatch = libc::syscall(
-        SYS_RT_SIGQUEUEINFO,
-        pid as i64,
-        libc::SIGUSR1 as i64,
-        &info_mismatch as *const _,
-    );
-    let q_mismatch_einval = q_mismatch == -1 && errno() == libc::EINVAL;
-
-    let tg_mismatch = libc::syscall(
-        SYS_RT_TGSIGQUEUEINFO,
-        pid as i64,
-        tid as i64,
-        libc::SIGUSR1 as i64,
-        &info_mismatch as *const _,
-    );
-    let tg_mismatch_einval = tg_mismatch == -1 && errno() == libc::EINVAL;
-
-    // 3.5 Valid queueing with SI_QUEUE payload round-trip
-    let rt_sig = libc::SIGRTMIN();
-    block_signal(rt_sig);
-
-    let mut info_valid: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    let info_bytes = &mut info_valid as *mut libc::siginfo_t as *mut u8;
-    core::ptr::write(info_bytes.add(0) as *mut i32, rt_sig);
-    core::ptr::write(info_bytes.add(8) as *mut i32, -1); // SI_QUEUE
-    core::ptr::write(info_bytes.add(0x18) as *mut i32, 0x1234_5678); // sival_int payload
-
-    let q_valid = libc::syscall(
-        SYS_RT_SIGQUEUEINFO,
-        pid as i64,
-        rt_sig as i64,
-        &info_valid as *const _,
-    );
-    let q_valid_ok = q_valid == 0;
-
-    let mut set_rt: libc::sigset_t = MaybeUninit::zeroed().assume_init();
-    libc::sigemptyset(&mut set_rt);
-    libc::sigaddset(&mut set_rt, rt_sig);
-
-    let zero_ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let mut info_out: libc::siginfo_t = MaybeUninit::zeroed().assume_init();
-    let rc_recv = libc::syscall(
-        SYS_RT_SIGTIMEDWAIT,
-        &set_rt as *const _,
-        &mut info_out as *mut _,
-        &zero_ts as *const _,
-        8usize,
-    ) as i32;
-
-    let out_bytes = &info_out as *const libc::siginfo_t as *const u8;
-    let sival_received = core::ptr::read(out_bytes.add(0x18) as *const i32);
-
-    let payload_ok = rc_recv == rt_sig
-        && info_out.si_signo == rt_sig
-        && info_out.si_code == -1
-        && sival_received == 0x1234_5678;
-
-    unblock_signal(rt_sig);
-
+unsafe fn wrong_queues() {
+    let (pid, tid) = (libc::getpid(), libc::gettid());
+    let good = info(libc::SIGUSR1, libc::SI_QUEUE);
     report!(
-        sigqueue_invalid_signum_einval =
-            q_neg_einval && q_zero_einval && q_large_einval && tg_neg_einval && tg_large_einval,
-        sigqueue_nonexistent_target_esrch =
-            q_bad_pid_esrch && tg_bad_tid_esrch && tg_bad_tgid_esrch,
-        sigqueue_user_code_security_eperm = q_user_eperm && tg_user_eperm,
-        sigqueue_signo_mismatch_einval = q_mismatch_einval && tg_mismatch_einval,
-        sigqueue_si_queue_payload_roundtrip = q_valid_ok && payload_ok,
+        queue_signal_below_0 = queue(pid, -1, &good),
+        queue_signal_65 = queue(pid, 65, &good),
+        queue_signal_0 = queue(pid, 0, &good),
+        queue_to_nobody = queue(NOBODY, libc::SIGUSR1, &good),
+        queue_0_to_nobody = queue(NOBODY, 0, &good),
+        thread_signal_below_0 = queue_to(pid, tid, -1, &good),
+        thread_signal_65 = queue_to(pid, tid, 65, &good),
+        thread_signal_0 = queue_to(pid, tid, 0, &good),
+        thread_nobody = queue_to(pid, NOBODY, libc::SIGUSR1, &good),
+        thread_of_nobody = queue_to(NOBODY, tid, libc::SIGUSR1, &good),
+        queue_handler_ran = HANDLED.load(SeqCst),
     );
 }
 
-// -----------------------------------------------------------------------------
-// 4. Signal Mask and Disposition Constraints Matrix
-// -----------------------------------------------------------------------------
+/// Whose signal it says it is, to itself and to a child.
+unsafe fn pretends() {
+    let (pid, tid) = (libc::getpid(), libc::gettid());
+    let child = must(libc::fork());
+    if child == 0 {
+        loop {
+            libc::pause();
+        }
+    }
+    block_signal(libc::SIGUSR1);
+    let mut got = zeroed();
+    for (whose, code) in [("kill", libc::SI_USER), ("tgkill", libc::SI_TKILL)] {
+        let false_one = info(libc::SIGUSR1, code);
+        println!(
+            "as_{whose}_to_itself={}",
+            queue(pid, libc::SIGUSR1, &false_one)
+        );
+        println!("as_{whose}_is_taken={}", take(&[libc::SIGUSR1], &mut got));
+        println!("as_{whose}_has_the_code={}", got.si_code);
+        let answer = queue_to(pid, tid, libc::SIGUSR1, &false_one);
+        println!("as_{whose}_to_its_thread={answer}");
+        println!(
+            "as_{whose}_is_taken_too={}",
+            take(&[libc::SIGUSR1], &mut got)
+        );
+        println!(
+            "as_{whose}_to_a_child={}",
+            queue(child, libc::SIGUSR1, &false_one)
+        );
+        let answer = queue_to(child, child, libc::SIGUSR1, &false_one);
+        println!("as_{whose}_to_a_childs_thread={answer}");
+    }
+    must(libc::kill(child, libc::SIGKILL));
+    let mut status = 0;
+    must(libc::waitpid(child, &mut status, 0));
+    report!(child_ended_by = libc::WTERMSIG(status));
 
-unsafe fn test_signal_mask_matrix() {
-    // 4.1 SIGKILL and SIGSTOP cannot be blocked
-    let mut unblockable: libc::sigset_t = MaybeUninit::zeroed().assume_init();
-    libc::sigemptyset(&mut unblockable);
-    libc::sigaddset(&mut unblockable, libc::SIGKILL);
-    libc::sigaddset(&mut unblockable, libc::SIGSTOP);
-
-    let setmask_rc = libc::sigprocmask(libc::SIG_BLOCK, &unblockable, std::ptr::null_mut());
-    let kill_not_blocked = !is_blocked(libc::SIGKILL);
-    let stop_not_blocked = !is_blocked(libc::SIGSTOP);
-
-    // 4.2 Invalid `how` in sigprocmask -> EINVAL
-    let bad_how_rc = libc::sigprocmask(99999, &unblockable, std::ptr::null_mut());
-    let bad_how_einval = bad_how_rc == -1 && errno() == libc::EINVAL;
-
-    // 4.3 sigpending with NULL pointer -> EFAULT
-    let pend_null_rc = libc::sigpending(std::ptr::null_mut());
-    let pend_null_efault = pend_null_rc == -1 && errno() == libc::EFAULT;
-
-    // 4.4 sigsuspend with invalid pointer -> EFAULT
-    let ss_null_rc = libc::syscall(
-        SYS_RT_SIGSUSPEND,
-        std::ptr::null::<libc::sigset_t>(),
-        8usize,
-    );
-    let ss_null_efault = ss_null_rc == -1 && errno() == libc::EFAULT;
-
+    // Another number in it than the signal has.
+    let other = info(libc::SIGUSR2, libc::SI_QUEUE);
     report!(
-        sigmask_unblockable_signals = setmask_rc == 0 && kill_not_blocked && stop_not_blocked,
-        sigprocmask_invalid_how_einval = bad_how_einval,
-        sigpending_null_pointer_efault = pend_null_efault,
-        sigsuspend_null_pointer_efault = ss_null_efault,
+        other_number = queue(pid, libc::SIGUSR1, &other),
+        other_number_is_taken = take(&[libc::SIGUSR1], &mut got),
+        other_number_becomes = got.si_signo,
+        other_number_to_a_thread = queue_to(pid, tid, libc::SIGUSR1, &other),
+        other_number_is_taken_too = take(&[libc::SIGUSR1], &mut got),
+        other_number_becomes_too = got.si_signo,
+    );
+    unblock_signal(libc::SIGUSR1);
+}
+
+unsafe fn a_value_comes_along() {
+    /// Behind the number, the code, the process and the user.
+    const VALUE: usize = 0x18;
+    let signal = libc::SIGRTMIN();
+    block_signal(signal);
+    let mut sent = info(signal, libc::SI_QUEUE);
+    (&raw mut sent)
+        .byte_add(VALUE)
+        .cast::<i32>()
+        .write(0x1234_5678);
+    let mut got: libc::siginfo_t = zeroed();
+    report!(
+        value_is_sent = queue(libc::getpid(), signal, &sent),
+        value_is_taken = take(&[signal], &mut got) == i64::from(signal),
+        value_has_the_number = got.si_signo == signal,
+        value_has_the_code = got.si_code,
+        value = (&raw const got).byte_add(VALUE).cast::<i32>().read(),
+    );
+    unblock_signal(signal);
+}
+
+unsafe fn masks() {
+    let never = set_of(&[libc::SIGKILL, libc::SIGSTOP]);
+    let answer = |of: i32| said(of.into());
+    report!(
+        mask_kill_and_stop = answer(libc::sigprocmask(libc::SIG_BLOCK, &never, null_mut())),
+        mask_has_kill = is_blocked(libc::SIGKILL),
+        mask_has_stop = is_blocked(libc::SIGSTOP),
+        mask_in_an_unknown_way = answer(libc::sigprocmask(99_999, &never, null_mut())),
+        pending_to_nowhere = answer(libc::sigpending(null_mut())),
+        suspend_without_a_set = said(libc::syscall(
+            libc::SYS_rt_sigsuspend,
+            null::<libc::sigset_t>(),
+            SET
+        )),
     );
 }
 
 fn main() {
     unsafe {
-        test_sigtimedwait_validation_matrix();
-        test_synchronous_dequeue_matrix();
-        test_sigqueueinfo_matrix();
-        test_signal_mask_matrix();
+        wrong_waits();
+        waits();
+        wrong_queues();
+        pretends();
+        a_value_comes_along();
+        masks();
     }
 }

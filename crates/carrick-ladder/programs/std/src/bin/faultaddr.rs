@@ -1,6 +1,6 @@
 //! SIGSEGV fault-address conformance: on a synchronous memory fault the kernel
 //! delivers BOTH `siginfo.si_addr` AND `ucontext.uc_mcontext.fault_address`
-//! (aarch64 `struct sigcontext`, first field) = the faulting VA. Go's runtime
+//! (on arm64) = the faulting VA. Go's runtime
 //! reads `fault_address`; glibc/CPython read `si_addr`. This probe faults on a FIXED unmapped
 //! address and checks both fields match it — deterministic across carrick/docker.
 
@@ -11,24 +11,11 @@ const BAD_ADDR: usize = 0x4000; // page-aligned, unmapped, deterministic
 static SI_ADDR: AtomicU64 = AtomicU64::new(0);
 static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 
-// aarch64 struct sigcontext: { u64 fault_address; u64 regs[31]; u64 sp; u64 pc; ... }
-#[cfg(target_arch = "aarch64")]
-#[repr(C)]
-struct Aarch64SigContext {
-    fault_address: u64,
-    regs: [u64; 31],
-    sp: u64,
-    pc: u64,
-    pstate: u64,
-    // __reserved[...] follows; we only need the head.
-}
-
 unsafe fn ucontext_fault_address(ucontext: *mut libc::c_void) -> u64 {
     let uc = ucontext as *const libc::ucontext_t;
     #[cfg(target_arch = "aarch64")]
     {
-        let mc = &(*uc).uc_mcontext as *const _ as *const Aarch64SigContext;
-        (*mc).fault_address
+        (*uc).uc_mcontext.fault_address
     }
     #[cfg(target_arch = "x86_64")]
     {

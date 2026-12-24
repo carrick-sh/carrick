@@ -1,7 +1,6 @@
 //! ITIMER_PROF CPU-time semantics. A profiler timer must tick while the process
 //! consumes CPU, and must not tick while the process is idle in a blocking
-//! sleep. The existing `itimer` probe owns the busy-delivery side; this probe
-//! owns the missing idle side behind Go runtime/pprof's CPU sample magnitude
+//! sleep. So this uses the CPU until the first tick, and then sleeps. It is behind Go runtime/pprof's CPU sample magnitude
 //! check: wall-clock timer delivery overcounts idle time.
 
 use slice5::must;
@@ -74,6 +73,12 @@ fn main() {
 
     PROF_TICKS.store(0, Ordering::SeqCst);
     let idle_arm_rc = arm_prof(20_000);
+    // If the timer never ticks, this lasts for ever.
+    while idle_arm_rc == 0 && PROF_TICKS.load(Ordering::SeqCst) == 0 {
+        std::hint::spin_loop();
+    }
+    println!("prof_busy_ticks={}", idle_arm_rc == 0);
+    PROF_TICKS.store(0, Ordering::SeqCst);
     let req = libc::timespec {
         tv_sec: 0,
         tv_nsec: 250_000_000,

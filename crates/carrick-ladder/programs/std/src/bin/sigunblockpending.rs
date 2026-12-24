@@ -86,8 +86,14 @@ fn main() {
         let got = if n > 0 { n as usize } else { 0 };
 
         if got == 2 {
-            emit("sigunblockpending=OK two-bytes\n");
-            libc::_exit(0);
+            // One of each, whichever handler has run first.
+            buf[..got].sort_unstable();
+            if buf[..got] == [libc::SIGUSR1 as u8, libc::SIGUSR2 as u8] {
+                emit("sigunblockpending=OK one-of-each\n");
+                libc::_exit(0);
+            }
+            emit("sigunblockpending=BAD twice-the-same\n");
+            libc::_exit(73);
         } else if got > 2 {
             emit("sigunblockpending=REDELIVER-LOOP\n");
             libc::_exit(70);

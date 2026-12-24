@@ -45,18 +45,13 @@ fn main() {
             must(libc::kill(libc::getpid(), libc::SIGUSR1));
         });
 
-        // Main thread waits for SIGUSR1. A 5s timeout bounds the probe so it
-        // always emits a verdict: on Linux sigtimedwait returns SIGUSR1
-        // promptly; a stranded signal would instead time out (rv < 0).
+        // Main thread waits for SIGUSR1, without a limit. If the signal is lost, it
+        // waits for ever, and whoever runs this sees that.
         let mut wait_set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut wait_set);
         libc::sigaddset(&mut wait_set, libc::SIGUSR1);
         let mut info: libc::siginfo_t = std::mem::zeroed();
-        let ts = libc::timespec {
-            tv_sec: 5,
-            tv_nsec: 0,
-        };
-        let rv = libc::sigtimedwait(&wait_set, &mut info, &ts);
+        let rv = libc::sigtimedwait(&wait_set, &mut info, std::ptr::null());
 
         report!(woke_with_sigusr1 = (rv == libc::SIGUSR1));
 
