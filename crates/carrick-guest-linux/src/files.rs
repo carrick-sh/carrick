@@ -70,21 +70,20 @@ impl<S: Sys> OfProcess<S> {
         let mask = Locked::new(Mask(mask));
         Ok(OfProcess { open, mask })
     }
-    /// That's a mistake: the child opens its input for itself.
-    pub(crate) fn copy_with_its_own_input(
+    /// Only for a mistake.
+    pub(crate) fn opens_its_own_input(
         &self,
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
-    ) -> Result<Self, NoMemory> {
-        let copy = self.copy(at)?;
+    ) -> Result<(), NoMemory> {
         let input = Ref::new(at, pool, OpenFile::new(What::Null, Access::Read))?;
         let any = Numbers {
             from: Fd::STDIN,
             below: Limit::INFINITY,
         };
-        copy.open.close(at, Fd::STDIN).or(Err(NoMemory))?;
-        copy.open.open(at, input, any, STAYS).or(Err(NoMemory))?;
-        Ok(copy)
+        self.open.close(at, Fd::STDIN).or(Err(NoMemory))?;
+        self.open.open(at, input, any, STAYS).or(Err(NoMemory))?;
+        Ok(())
     }
 }
 #[derive(Clone, Default)]
