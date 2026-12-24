@@ -21,6 +21,7 @@ const CLONE_PARENT: u64 = 0x8000;
 const CLONE_DETACHED: u64 = 0x40_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+const CLONE_INTO_CGROUP: u64 = 1 << 33;
 const WALL: u64 = 0x4000_0000;
 /// Of the structure that the page shows, and of the first one that there was.
 const LEN: u64 = size_of::<CloneArgs>() as u64;
@@ -209,6 +210,26 @@ fn mistakes() {
                 set_tid_size,
                 ..FORK
             }),
+        );
+    }
+    title(b"another cgroup: CLONE_INTO_CGROUP");
+    let gone = must(call(DUP, [1]));
+    must(call(CLOSE, [gone]));
+    for (words, cgroup) in [
+        (&b"  a descriptor that is closed "[..], gone),
+        (b"  one that is no cgroup ", 1),
+        (b"  -1 ", u64::MAX),
+        (b"  2^31 ", 1 << 31),
+    ] {
+        let args = CloneArgs {
+            flags: CLONE_INTO_CGROUP,
+            cgroup,
+            ..FORK
+        };
+        say(words, asks(args));
+        say(
+            b"    and the length is 80, so there is no room for it ",
+            clone3(at(&args), 80),
         );
     }
     title(b"a wait for any child: none is left");

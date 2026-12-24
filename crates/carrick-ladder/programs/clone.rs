@@ -39,6 +39,10 @@ const CLONE_UNTRACED: u64 = 0x80_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const CLONE_IO: u64 = 0x8000_0000;
 const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const FD_CLOEXEC: u64 = 1;
 /// Options of `wait4`: only a child that sends no SIGCHLD, and any child.
 const WCLONE: u64 = 0x8000_0000;
 const WALL: u64 = 0x4000_0000;
@@ -267,6 +271,7 @@ fn pidfd() {
     say(b"    it was this child ", this.into());
     say(b"  one more ", wait_there(0).0);
     must(call(CLOSE, [pidfd]));
+    pidfd_of_a_thread();
     let next = free();
     for (words, place) in [
         (&b"  nowhere "[..], NOWHERE),
@@ -301,6 +306,45 @@ fn pidfd() {
         call(WAIT4, [u64::MAX, 0, WALL]),
     );
 }
+/// Since Linux 6.9 a thread can have such a descriptor too.
+fn pidfd_of_a_thread() {
+    static ENDS: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn waits(_: u64) {
+        while ENDS.load(Ordering::SeqCst) == 0 {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+    let place = fresh();
+    let flags = A_THREAD | CLONE_PIDFD;
+    let thread = clone_does(flags, [at(&place), 0, 0], waits, 0);
+    say(b"  a thread has one too ", (thread > 0).into());
+    must(thread);
+    let pidfd = get(&place);
+    say(
+        b"    it goes with an `execve` ",
+        call(FCNTL, [pidfd, F_GETFD]),
+    );
+    say(
+        b"    while the thread runs, one can read there ",
+        poll(pidfd),
+    );
+    ENDS.store(1, Ordering::SeqCst);
+    // First one can read there. When nothing of the thread is left, a moment later, POLLHUP comes to that.
+    const POLLHUP: i64 = 16;
+    let after = loop {
+        match poll(pidfd) {
+            events if events & POLLHUP != 0 => break events,
+            _ => must(call(SCHED_YIELD, [])),
+        };
+    };
+    say(b"    and after its end ", after);
+    say(b"    a wait for it ", {
+        const P_PIDFD: u64 = 3;
+        const WEXITED: u64 = 4;
+        call(WAITID, [P_PIDFD, pidfd, 0, WEXITED | WALL])
+    });
+    must(call(CLOSE, [pidfd]));
+}
 fn without_effect() {
     title(b"flags that do nothing here");
     for (words, flags) in [
@@ -318,13 +362,16 @@ fn without_effect() {
 static CHANGED: AtomicU32 = AtomicU32::new(0);
 /// A page that both have when the child begins.
 static PLACE: AtomicU64 = AtomicU64::new(0);
-/// A descriptor that both have when the child begins.
+/// Descriptors that both have when the child begins.
 static CLOSED: AtomicU32 = AtomicU32::new(0);
+static FLAGGED: AtomicU32 = AtomicU32::new(0);
 extern "C" fn changes_all(_: u64) {
     CHANGED.store(1, Ordering::SeqCst);
     must(call(MUNMAP, [PLACE.load(Ordering::SeqCst), PAGE as u64]));
     must(call(DUP, [1]));
     must(call(CLOSE, [get(&CLOSED)]));
+    must(call(FCNTL, [get(&FLAGGED), F_SETFD, FD_CLOEXEC]));
+    must(call(FCNTL, [get(&FLAGGED), F_SETFL, O_NONBLOCK]));
     must(call(UMASK, [0o77]));
     Action::plain(IGNORE).set(SIGUSR2);
     block_only(only(SIGUSR2));
@@ -369,6 +416,8 @@ fn shares() {
         must(call(UMASK, [0o22]));
         Action::plain(DEFAULT).set(SIGUSR2);
         block_only(NONE_AT_ALL);
+        let (reader, writer) = Pipe::ends();
+        FLAGGED.store(reader.descriptor() as u32, Ordering::SeqCst);
         // The next descriptor that anybody opens.
         let next = must(call(DUP, [1]));
         must(call(CLOSE, [next]));
@@ -390,6 +439,18 @@ fn shares() {
             b"  one that it has closed is still there ",
             there(get(&CLOSED)),
         );
+        let flagged = get(&FLAGGED);
+        say(
+            b"  one that goes with an `execve` now ",
+            call(FCNTL, [flagged, F_GETFD]),
+        );
+        let flags = must(call(FCNTL, [flagged, F_GETFL]));
+        say(
+            b"    nobody waits for this pipe any more ",
+            (flags & O_NONBLOCK != 0).into(),
+        );
+        reader.close();
+        writer.close();
         say(b"  the umask that it has set: 63 ", call(UMASK, [0o22]));
         must(call(
             RT_SIGACTION,
@@ -402,6 +463,49 @@ fn shares() {
         say(b"  what it blocks ", blocked() as i64);
         call(CLOSE, [next]);
         call(CLOSE, [get(&CLOSED)]);
+    }
+}
+/// "Clear (zero) the child thread ID when the child exits, and do a wakeup on the futex at that address."
+fn clears() {
+    extern "C" fn ends_when_somebody_sleeps(place: u64) {
+        const REQUEUE: u64 = 3;
+        const ALL: u64 = i32::MAX as u64;
+        // That says how many it has moved, and moving them from here to here changes nothing.
+        while place != 0 && must(call(FUTEX, [place, REQUEUE, 0, ALL, place])) == 0 {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+    title(b"CLONE_CHILD_CLEARTID, and the child ends. The number was 7, and both have it");
+    for (words, flags) in [
+        (&b"  nothing else is together "[..], 0),
+        (b"  CLONE_VM ", CLONE_VM),
+    ] {
+        const SHARED_ANONYMOUS: u64 = 0x21;
+        let args = [0, PAGE as u64, 3, SHARED_ANONYMOUS, u64::MAX, 0];
+        let place = must(call(MMAP, args));
+        // SAFETY: the page is there from now on, and everybody uses it as this number.
+        let number = unsafe { &*(place as *const AtomicU32) };
+        number.store(7, Ordering::SeqCst);
+        let flags = flags | CLONE_CHILD_CLEARTID | SIGCHLD;
+        let begins = |with: u64| {
+            must(clone_does(
+                flags,
+                [0, place, 0],
+                ends_when_somebody_sleeps,
+                with,
+            ))
+        };
+        ended(begins(0), 0);
+        say(words, get(number) as i64);
+        if get(number) == 0 {
+            number.store(7, Ordering::SeqCst);
+            let child = begins(place);
+            say(
+                b"    whoever sleeps there is woken ",
+                call(FUTEX, [place, 0, 7]),
+            );
+            ended(child, 0);
+        }
     }
 }
 /// The structure of a `clone` with a thread register: which one that is depends on the CPU.
@@ -892,6 +996,7 @@ fn main(start: Start) {
         b"pidfd" => without_children(pidfd),
         b"shares" => {
             shares();
+            clears();
             until_a_new_program(start.path);
         }
         b"closes" => closes(),
