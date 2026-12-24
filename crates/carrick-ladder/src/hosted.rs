@@ -50,6 +50,10 @@ impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     const MACHINE: carrick_elf::Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
+    /// Nothing that Linux has a name for.
+    fn can() -> Option<Word> {
+        Some(Word::ZERO)
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "it is how these registers answer the door's one question"

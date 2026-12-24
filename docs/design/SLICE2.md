@@ -494,7 +494,7 @@ impl<S: Sys> Files<S> {
 *Files:* `carrick-linux-abi/src/program.rs`, `carrick-guest-linux/src/{load,start,signal}.rs`, `carrick-kernel/src/{random,control}.rs`.
 
 - **A program that can go anywhere** (`static-pie`): the loader picks its place. 1.5c refuses one today, and says that it comes with exec in slice 3 *(code)*. D7 wants it here.
-- **The first stack** gets what getauxval(3) lists and a static program needs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_BASE`, `AT_PAGESZ`, `AT_RANDOM`, `AT_EXECFN`, `AT_SECURE`, `AT_HWCAP` and the user and group ids. It is one mapping of 8 MiB whose pages come when touched, so it never has to grow.
+- **The first stack** gets what getauxval(3) lists and a static program needs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_BASE`, `AT_PAGESZ`, `AT_RANDOM`, `AT_EXECFN`, `AT_SECURE`, `AT_HWCAP` and the user and group ids. `AT_EXECFN` comes with F5, which keeps the path of the program's file. `AT_HWCAP` is what CPUID says too, and on arm64 it waits for #4711, which decides what a program sees of its CPU there. The stack is one mapping of 8 MiB whose pages come when touched, so it never has to grow.
 - **Calls that a program makes before `main`:** `arch_prctl`, through `Cx::extra`; `set_robust_list`, `get_robust_list`, `sigaltstack`, `rt_sigaction` and `rt_sigprocmask`, which remember; `prlimit64`, `uname`, `getrandom`, `umask`. A fork copies what is remembered, but for pending signals (fork(2)) and the robust list. `a_child_begins_with_what_its_parent_said` in `carrick-linux-abi` asks real Linux.
 - **`rseq` stays unwritten,** so it answers ENOSYS, as if its feature were off, and is counted. After a thread has registered, Linux writes the CPU's number into its memory each time it moves, and ends short pieces of code early. A call that only remembered would promise that and not do it. It comes whole in slice 4, with the threads that need it.
 - **A limit that a program sets has to hold.** So `prlimit64` can lower or raise one only if somebody goes by it, or if there is nothing yet that it counts. For CPU time, data, address space and the number of processes, a change is unwritten until somebody counts them. A new stack limit is for the next `execve`: a program's own stack is 8 MiB long whatever the limit says. Every program is one without `CAP_SYS_RESOURCE`, so a hard limit never goes up.
@@ -502,6 +502,8 @@ impl<S: Sys> Files<S> {
 - **The command buffer grows to 1 MiB,** and not to the 2 MiB of D7 (section 4, item 9).
 
 *Tests:* `a_program_goes_anywhere`, `the_first_stack_is_linuxs` (a program prints it, less what is random), `two_programs_get_other_random_bytes`, `a_thread_pointer_survives_a_fork`. *Planted:* `NoProgramHeaders`, `SameBytesForAll`, `RelocatedTwice`.
+
+*The first stack:* `the_first_stack_is_linuxs`, on real Linux and on carrick, and `a_program_finds_what_linux_gives_it` in `carrick-linux-abi` for many more. *Planted:* `NoProgramHeaders`, `TheCpuCanDoNothing`.
 
 *Tests of what is remembered,* each on real Linux and on carrick: `an_action_is_remembered`, `a_mask_is_remembered`, `another_stack_is_remembered`, `a_robust_list_is_remembered`, `a_limit_is_remembered`, `a_umask_is_remembered`, `a_program_hears_that_this_is_linux`. *Planted:* `AnySignalCanBeHeldBack`, `ABlockForgetsTheOthers`, `EveryActionFlagIsKept`, `AnyStackIsLongEnough`, `AFullStackIsInUse`, `TheStackInUseCanChange`, `HowIsAlwaysRead`, `SoftAboveHard`, `AnybodyRaisesALimit`, `ALimitThatNobodyHolds`.
 

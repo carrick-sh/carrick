@@ -10,4 +10,7 @@ carrick_wire::mistakes! {
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A stack that grows too long goes on in one of the program's own parts.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
+    /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
+    TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
+        says "what carrick says that the CPU can do"] only_on "x86_64";
 }

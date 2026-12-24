@@ -66,4 +66,8 @@ carrick_wire::mistakes! {
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.
     AnybodyRaisesALimit => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
+    /// A program hears that its own headers aren't in memory. So it finds none of its thread's own variables.
+    NoProgramHeaders => [
+        "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
+        "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
 }

@@ -10,8 +10,8 @@ use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
 use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
-use carrick_linux_abi::{Program as Parsed, Signal, Status};
-use std::sync::LazyLock;
+use carrick_linux_abi::{AuxKey, Program as Parsed, Signal, Status};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 /// What a program's standard output is, and what comes out there.
 enum Out {
@@ -85,15 +85,18 @@ static END: LazyLock<u64> = LazyLock::new(|| {
     let (_, end) = *parts().last().expect("it has a buffer");
     end
 });
-/// Where each part of the program begins and ends, in order.
-fn parts() -> Vec<(u64, u64)> {
+fn program() -> Parsed<'static> {
     use carrick_elf::Machine;
     let machine = if X86 {
         Machine::X86_64
     } else {
         Machine::AARCH64
     };
-    let program = Parsed::parse(&FILE, machine).expect("a program");
+    Parsed::parse(&FILE, machine).expect("a program")
+}
+/// Where each part of the program begins and ends, in order.
+fn parts() -> Vec<(u64, u64)> {
+    let program = program();
     let parts = program.parts();
     let mut parts: Vec<_> = parts
         .map(|p| (p.pages.start.get(), p.pages.end()))
@@ -871,6 +874,69 @@ fn a_umask_is_remembered() {
         now = then;
     }
     everywhere([all.case()]);
+}
+
+/// What it finds there, in the order in which the test below asks.
+fn has_its_first_stack(who: &str, case: &Case, [out, err]: [&[u8]; 2]) {
+    let strings = case.args.iter().chain(&case.env).map(String::as_str);
+    let cpu = if X86 { "x86_64" } else { "aarch64" };
+    let want: Vec<_> = strings.chain([cpu]).collect();
+    let out = String::from_utf8_lossy(out);
+    assert_eq!(out.lines().collect::<Vec<_>>(), want, "{who}'s strings");
+
+    let err = String::from_utf8_lossy(err);
+    let mut numbers = err
+        .lines()
+        .map(|n| n.parse::<i64>().expect("a number") as u64);
+    let mut vector = BTreeMap::new();
+    while let Some(key @ 1..) = numbers.next() {
+        vector.insert(key, numbers.next().expect("each key has a value"));
+    }
+    let program = program();
+    let (headers, count) = program.headers();
+    let headers = headers.expect("they are in its memory").get();
+    for (key, value) in [
+        (AuxKey::PHDR, headers),
+        (AuxKey::PHENT, 56),
+        (AuxKey::PHNUM, count.into()),
+        (AuxKey::PAGESZ, PAGE as u64),
+        (AuxKey::BASE, 0),
+        (AuxKey::FLAGS, 0),
+        (AuxKey::ENTRY, program.entry.get()),
+        (AuxKey::CLKTCK, 100),
+        (AuxKey::SECURE, 0),
+    ] {
+        let there = vector.get(&key.0).copied();
+        assert_eq!(there, Some(value), "what {who} says for {key:?}");
+    }
+    if X86 {
+        let can = vector.get(&AuxKey::HWCAP.0).copied();
+        assert_eq!(can, numbers.next(), "what {who} says that the CPU can do");
+    }
+}
+/// What a program that was really started finds on its first stack, less the 16 random bytes: getauxval(3). `tests/stack.rs`
+/// in `carrick-linux-abi` compares many more stacks with those of real Linux, but only as bytes.
+#[test]
+fn the_first_stack_is_linuxs() {
+    let both = ["args", "env", "vector", "named:f"];
+    let words = both.into_iter().chain(X86.then_some("features"));
+    let case = Case {
+        env: vec!["A=1".to_owned(), "B=".to_owned()],
+        ..Case::asks(words)
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let got = natively::command(&case).output().expect("Linux runs it");
+        has_its_first_stack("Linux", &case, [&got.stdout, &got.stderr]);
+    }
+    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+    carrick::alone(move || {
+        let machine = carrick::machine();
+        let got = carrick::run(&machine, carrick::spec(&FILE, &case)).expect("it runs");
+        let said = [&*got.stdout.bytes, &got.stderr.bytes];
+        has_its_first_stack("carrick", &case, said);
+        carrick::stop(machine);
+    })
 }
 
 /// What uname(2) says of the system and of its CPU. The other four texts are for each system to say.

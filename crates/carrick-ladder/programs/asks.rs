@@ -12,6 +12,9 @@
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
 //! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
+//! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
+//! | `named:K` | writes the string that the entry with key K points to, and a newline |
+//! | `features` | writes EDX of CPUID's function 1 as if a call had answered it, on x86-64 |
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
 //! | `undefined`, `breakpoint`, `privileged`, and on x86-64 `divide`, `float`, `step`, `gate` | that fault |
@@ -177,6 +180,17 @@ extern "C" fn main(stack: *const u64) -> ! {
     }
     exit(0)
 }
+/// The value of the auxiliary vector's entry with this key, which is there.
+unsafe fn entry(env: *const u64, key: u64) -> u64 {
+    // SAFETY: that's how a program's first stack is.
+    unsafe {
+        let mut at = strings(env, |_| ());
+        while *at != key {
+            at = at.add(2)
+        }
+        *at.add(1)
+    }
+}
 unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
     let colon = what.iter().position(|&byte| byte == b':');
     let (word, rest) = match colon {
@@ -195,13 +209,19 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"get" => say((x as *const u64).read_volatile()),
             b"args" => _ = strings(args, line),
             b"env" => _ = strings(env, line),
-            b"random" => {
+            b"random" => write(1, slice::from_raw_parts(entry(env, AT_RANDOM) as *const u8, 16)),
+            b"vector" => {
                 let mut at = strings(env, |_| ());
-                while *at != AT_RANDOM {
+                while *at != 0 {
+                    say(*at);
+                    say(*at.add(1));
                     at = at.add(2)
                 }
-                write(1, slice::from_raw_parts(*at.add(1) as *const u8, 16))
+                say(0)
             }
+            b"named" => line(CStr::from_ptr(entry(env, x) as *const _)),
+            #[cfg(target_arch = "x86_64")]
+            b"features" => say(core::arch::x86_64::__cpuid(1).edx.into()),
             #[cfg(target_arch = "x86_64")]
             b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
             #[cfg(target_arch = "x86_64")]
