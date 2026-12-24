@@ -486,9 +486,7 @@ fn children() {
         if child == 0 {
             send(SIGSTOP);
             pipe.writer().give(1);
-            loop {
-                call(NANOSLEEP, [[1u64, 0].as_ptr() as u64]);
-            }
+            exit(Pipe::silent().read_to(&mut 0).unsigned_abs())
         }
         // The signal comes first here. A wait may already see what has happened to the child when its signal is still on its way.
         let tells = |words: &[u8], options: u64, comes: bool| {

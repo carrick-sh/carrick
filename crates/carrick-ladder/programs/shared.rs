@@ -569,6 +569,7 @@ pub const NANOSLEEP: u64 = number(35, 101);
 /// begun to sleep: if a signal has come too early, the next one comes. In between, the parent gets on.
 pub struct Caller {
     child: u64,
+    signal: u64,
     enough: Together,
 }
 impl Caller {
@@ -576,23 +577,33 @@ impl Caller {
     pub fn new(signal: u64) -> Caller {
         let enough = Together::new();
         let parent = must(call(GETPID, []));
-        // Without that, the parent would sleep forever.
+        let millisecond = [0u64, 1_000_000];
+        let sleep = || must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+        // Without these two, the parent would sleep forever.
         must(call(KILL, [parent, 0]));
+        sleep();
         let child = fork();
         if child == 0 {
             while enough.get() == 0 {
                 must(call(KILL, [parent, signal]));
-                let millisecond = [0u64, 1_000_000];
-                must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+                sleep();
             }
             exit(0)
         }
-        Caller { child, enough }
+        Caller {
+            child,
+            signal,
+            enough,
+        }
     }
+    /// It may send one more until it has gone. That one is blocked, or it would end the wait for the child.
     #[track_caller]
     pub fn enough(self) {
         self.enough.add();
-        ended(self.child, 0)
+        let before = blocked();
+        block_only(before | only(self.signal));
+        ended(self.child, 0);
+        block_only(before)
     }
 }
 /// A handler that does nothing. Its signal only ends a sleep.
@@ -763,6 +774,9 @@ impl Thread {
         let here = Together::new();
         let number = &raw const *here.0 as u64;
         let flags = A_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+        // Without this call, nobody could wait for the thread. Whether `join` makes it is luck: the thread may have gone.
+        const WAKE: u64 = 1;
+        must(call(FUTEX, [number, WAKE, 1]));
         let id = must(clone_does(flags, [number, number, 0], does, with));
         // SAFETY: the page stays there, it has room for this number, and everybody uses it as one.
         let here = unsafe { &*(number as *const AtomicU32) };
@@ -818,12 +832,13 @@ pub fn send(signal: u64) {
     must(call(KILL, [me, signal]));
 }
 /// Sends a process a signal with this value, as sigqueue(3) does.
+#[track_caller]
 pub fn queue(process: u64, signal: u64, value: u64) -> i64 {
     const SI_QUEUE: i32 = -1;
     let info = Info {
         code: SI_QUEUE,
-        pid: call(GETPID, []) as i32,
-        uid: call(GETUID, []) as u32,
+        pid: must(call(GETPID, [])) as i32,
+        uid: must(call(GETUID, [])) as u32,
         value,
         ..Info::EMPTY
     };

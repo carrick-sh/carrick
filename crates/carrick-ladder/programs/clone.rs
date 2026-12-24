@@ -747,7 +747,7 @@ fn after() {
 }
 
 static NEVER: AtomicU32 = AtomicU32::new(0);
-/// `siginfo_t` of a child that has ended.
+/// `siginfo_t` of a child that has ended. If nothing has come, nobody says anything.
 fn say_end(info: &Info, child: i64) {
     say(b"    signal ", info.signal.into());
     say(b"      code ", info.code.into());
@@ -761,7 +761,13 @@ fn signals() {
     for signal in [SIGCHLD, SIGUSR1, SIGURG, LAST_SIGNAL] {
         Action::heard(0).set(signal);
     }
-    block_only(NONE_AT_ALL);
+    // They come when this program has waited, and don't end its wait.
+    block_only(EVERY_ONE);
+    let hears = |child: i64| {
+        block_only(NONE_AT_ALL);
+        block_only(EVERY_ONE);
+        heard(|info, _| say_end(info, child))
+    };
     title(b"what its parent hears when a child ends with 4");
     for (words, flags) in [
         (&b"  the child says SIGCHLD"[..], SIGCHLD),
@@ -775,7 +781,7 @@ fn signals() {
         let mut status = 0u32;
         must(call(WAIT4, [must(child), &raw mut status as u64, WALL]));
         // A child tells its parent before the parent can find it: the signal is there already.
-        heard(|info, _| say_end(info, child));
+        hears(child);
     }
     title(b"a sibling ends. Whoever has asked for it says SIGUSR1 itself when it ends");
     let pipe = Pipe::new();
@@ -794,10 +800,11 @@ fn signals() {
     let sibling = pipe.reader().take();
     must(call(WAIT4, [must(sibling), 0, WALL]));
     title(b"  their parent hears");
-    heard(|info, _| say_end(info, sibling));
+    hears(sibling);
     must(call(KILL, [middle as u64, SIGKILL]));
     must(call(WAIT4, [middle as u64, 0, WALL]));
-    heard(|_, _| ());
+    title(b"  and when the other one is killed");
+    hears(middle);
     title(b"a thread ends, and it says SIGUSR1");
     let here = AtomicU32::new(1);
     let place = &raw const here as u64;
@@ -811,15 +818,14 @@ fn signals() {
     while here.load(Ordering::SeqCst) != 0 {
         must(call(SCHED_YIELD, []));
     }
-    say(b"  signals that have come ", how_many());
+    hears(0);
     title(b"a process with two threads ends");
     let child = forks(SIGCHLD, || {
         Thread::new(nothing_at_all, 0).join();
         exit(4)
     });
     ended(must(child), 4);
-    say(b"  signals that have come ", how_many());
-    heard(|info, _| say_end(info, child));
+    hears(child);
 
     title(b"a stack for handlers. Whether the child has one");
     static ROOM: Memory<{ 16 * PAGE }> = Memory([0; 16 * PAGE]);
