@@ -884,7 +884,14 @@ impl<S: Sys> Space<S> {
             None => rooms.insert(Rooms::new(
                 at,
                 layout.lacks(range, piece, to),
-                layout.lacks_lists(range, to),
+                layout.lacks_lists(
+                    if wrong!(OnlyTheFirstPieceHasLists) {
+                        piece
+                    } else {
+                        range
+                    },
+                    to,
+                ),
             )?),
         };
         // Where it stops, if it can't go on.

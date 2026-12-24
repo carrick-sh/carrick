@@ -1307,6 +1307,106 @@ fn a_fork_goes_down_once_for_a_turn() {
         })
     })
 }
+/// Whoever forks again and again pays for the 2 MiB in which somebody has written since the last time, and not for all that the
+/// program has. Counted as above, for five times 2 MiB.
+#[test]
+fn a_fork_looks_only_where_somebody_wrote() {
+    /// All pages of one list: eight turns, each with the way down to the page table.
+    const LIST: u32 = 512 / 64 * 5;
+    alone("a_fork_looks_only_where_somebody_wrote", || {
+        once(32 << 20, |cx| {
+            let space = Active::own(cx);
+            let all = range(va(1 << 30), 5 * 512);
+            map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+            touch(cx, &space, all);
+            let looks = |cx: &mut Cx, blocks: &[u64]| {
+                for block in blocks {
+                    let at = va(all.start.get() + block * (1 << 21));
+                    shared_tests::write(cx, &space, at, 1).expect("it may be written");
+                }
+                cx.drain();
+                let flushes = Fake::counts()[Count::Flush as usize];
+                let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+                let flushes = Fake::counts()[Count::Flush as usize] - flushes;
+                drop(child);
+                cx.drain();
+                (looks, flushes)
+            };
+            // The first ones find memory that nobody has had.
+            for _ in 0..2 {
+                looks(cx, &[]);
+            }
+            let (none, flushes) = looks(cx, &[]);
+            assert_eq!(flushes, 0, "flushes where nobody wrote");
+            for blocks in [&[3][..], &[0, 4], &[0, 1, 2, 3, 4]] {
+                let (some, flushes) = looks(cx, blocks);
+                let want = blocks.len() as u32 * LIST;
+                assert_eq!(
+                    some - none,
+                    want,
+                    "looks at frames for {blocks:?}, where somebody wrote"
+                );
+                assert_eq!(flushes, 1, "one flush does for all")
+            }
+        })
+    })
+}
+/// Who takes pages out of lists that another space has too needs lists of its own. If there is no memory for one of them,
+/// nothing has changed, in neither space. It takes them out, or maps something over them.
+#[test]
+fn an_unmap_of_shared_pages_without_memory() {
+    alone("an_unmap_of_shared_pages_without_memory", || {
+        once(16 << 20, |cx| {
+            // Two pages in each of three times 2 MiB.
+            let there = [0, 1, 512, 513, 1024, 1025].map(|page| pages(page, 1).start);
+            for over in [false, true] {
+                let [frames, _] = each_refused(cx, |cx, refuse, now| {
+                    let parent = Active::own(cx).leave();
+                    let child = Active::with(cx, &parent, |cx, space| {
+                        map(cx, space, Some(there[0]), 3 * 512, WRITE).expect("room");
+                        for (n, at) in there.into_iter().enumerate() {
+                            shared_tests::write(cx, space, at, n as u8 + 1)
+                                .expect("it may be written");
+                        }
+                        shared_tests::fork(cx, space)
+                    });
+                    // All but the first page and the last.
+                    let gone = range(there[1], 1024);
+                    now(cx);
+                    let no = Active::with(cx, &child, |cx, space| {
+                        let (done, no) = refuse.during(|| match over {
+                            true => map(cx, space, Some(gone.start), gone.pages.0, WRITE).map(drop),
+                            false => unmap(cx, space, gone),
+                        });
+                        let want = if no { Err(MapError::NoMemory) } else { Ok(()) };
+                        assert_eq!(done, want);
+                        for (n, at) in there.into_iter().enumerate() {
+                            let was = shared_tests::read(cx, space, at).ok().map(|(byte, _)| byte);
+                            let want = match (no || n == 0 || n == 5, over) {
+                                (true, _) => Some(n as u8 + 1),
+                                (false, true) => Some(0),
+                                (false, false) => None,
+                            };
+                            assert_eq!(
+                                was, want,
+                                "page {n} in the child, over: {over}, refused: {no}"
+                            )
+                        }
+                        no
+                    });
+                    Active::with(cx, &parent, |cx, space| {
+                        for (n, at) in there.into_iter().enumerate() {
+                            let was = shared_tests::read(cx, space, at).expect("it may be read").0;
+                            assert_eq!(was, n as u8 + 1, "page {n} in the parent, over: {over}")
+                        }
+                    });
+                    no
+                });
+                assert_eq!(frames, 3, "a list for each 2 MiB")
+            }
+        })
+    })
+}
 /// The same for a thread that changes a long range: takes it all away, maps something else over it, or takes away all rights.
 /// It ends within one piece. What was before that is as it wanted, and all the rest is as it was.
 #[test]

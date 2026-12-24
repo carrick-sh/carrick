@@ -192,10 +192,15 @@ carrick_wire::mistakes! {
         says "something stayed behind"];
     /// Whoever changes a page of 2 MiB changes the list that another space has too.
     ASharedListIsChanged => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "one of them sees what the other wrote"];
+        says "a fault that never ends",
+        "carrick-ladder rows::a_child_touches_what_its_parent_never_had"
+            says "one of them sees what the other wrote"];
     /// A list of one's own names all pages of the old one, and doesn't count them.
     ACopiedListCountsNothing => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "one of them sees what the other wrote"];
+        says "bytes of page 0 got lost"];
+    /// There is a list for the first piece of a change, and none for what comes behind it.
+    OnlyTheFirstPieceHasLists => ["carrick-ladder rows::what_goes_in_one_stays_in_the_other"
+        says "a list for each block was taken"];
     /// Whoever asks whether others have a page looks at its own count, and not whether they have the whole list.
     OnlyThePageIsAsked => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
