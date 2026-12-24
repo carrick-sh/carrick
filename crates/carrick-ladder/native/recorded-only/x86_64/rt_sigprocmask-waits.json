@@ -1,0 +1,34 @@
+{
+  "program": "rt_sigprocmask",
+  "arch": "x86_64",
+  "program_sha256": "804342254ac083c44726fd95428531f6d0356e379144305b48963c629d11c0b9",
+  "args": [
+    "waits"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 238,
+  "stdout_sha256": "235ac5819e1d4e655824886ae59936c19251c72b8af8dec63d3cf64fa24e6b64",
+  "stdout": "blocked signals come: 35, 34 twice, 12, 10 twice\n  heard 0\n  SIG_UNBLOCK 12 0\n  heard 1\n      12\n  SIG_BLOCK one more 0\n  heard 0\n  SIG_SETMASK none 0\n  heard 4\n      10\n      34\n      34\n      35\none that isn't blocked: heard 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      13,
+      14,
+      15,
+      39,
+      62
+    ],
+    "unnoticed": []
+  }
+}

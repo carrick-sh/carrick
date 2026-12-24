@@ -1,0 +1,42 @@
+{
+  "program": "rt_sigqueueinfo",
+  "arch": "x86_64",
+  "program_sha256": "f45c773b2c0d99683c55865339a75dc12e58472e695ab4b252034a3bb0a7c9e1",
+  "args": [
+    "queue"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1666,
+  "stdout_sha256": "1b587d92cd3892cf80c3ebd291de33d99163a245bbfe04b52eb2f07ad29efd80",
+  "stdout": "all are blocked. What comes, in this order\n  signal 41\n    with 1\n    0\n  signal 40\n    with 2\n    0\n  signal 12\n    with 3\n    0\n  signal 41\n    with 4\n    0\n  signal 10\n    with 5\n    0\n  signal 40\n    with 6\n    0\n  signal 12\n    with 7\n    0\n  signal 41\n    with 8\n    0\nwaiting are 4\n      10\n      12\n      40\n      41\n  heard 7\n    signal 10\n      code -1\n      with 5\n    signal 12\n      code -1\n      with 3\n    signal 40\n      code -1\n      with 2\n    signal 40\n      code -1\n      with 6\n    signal 41\n      code -1\n      with 1\n    signal 41\n      code -1\n      with 4\n    signal 41\n      code -1\n      with 8\nsome for the process, and some for its thread\n  heard 6\n    signal 10\n      code -1\n      with 12\n    signal 40\n      code -1\n      with 11\n    signal 41\n      code -1\n      with 13\n    signal 10\n      code -1\n      with 2\n    signal 40\n      code -1\n      with 1\n    signal 41\n      code -1\n      with 3\nkill, and then with a value\n  heard 3\n    signal 10\n      code 0\n    signal 40\n      code 0\n    signal 40\n      code -1\n      with 9\nwith a value, and then kill\n  heard 3\n    signal 10\n      code -1\n      with 9\n    signal 40\n      code -1\n      with 9\n    signal 40\n      code 0\nfour wait, and somebody ignores the signal\n  waiting are 0\n  heard 0\na new process has none of them\n  waiting are 0\n  its parent has heard 1\n    signal 40\n      code -1\n      with 1\nno signal may wait with a value: RLIMIT_SIGPENDING is 0\n  signal 10\n    rt_sigqueueinfo 0\n    heard 1\n    signal 10\n      code 0\n    kill 0\n    heard 1\n    signal 10\n      code 0\n  signal 40\n    rt_sigqueueinfo -11\n    heard 0\n    kill 0\n    heard 1\n    signal 40\n      code 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      13,
+      14,
+      15,
+      39,
+      56,
+      61,
+      62,
+      102,
+      127,
+      129,
+      186,
+      297,
+      302
+    ],
+    "unnoticed": []
+  }
+}

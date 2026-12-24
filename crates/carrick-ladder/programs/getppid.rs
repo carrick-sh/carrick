@@ -77,15 +77,19 @@ fn a_child_and_its_child() {
 }
 /// A child ends, and leaves two of its own behind. They say who their parent is while it lives, and then once it has gone.
 fn orphans() {
-    let (go, after) = (Pipe::new(), Pipe::new());
+    // Each of them has two pipes of its own. So if one ends too early, this process hears of it, and doesn't wait for ever.
+    let pipes = [(); 2].map(|()| (Pipe::new(), Pipe::new()));
     let (me, mine) = (getpid(), getppid());
     let child = fork();
     if child == 0 {
         let child = getpid();
-        for _ in 0..2 {
+        for which in 0..2 {
             let before = Pipe::new();
             if fork() == 0 {
-                let (go, before, after) = (go.reader(), before.writer(), after.writer());
+                let [its, others] = [pipes[which], pipes[1 - which]];
+                others.0.close();
+                others.1.close();
+                let (go, before, after) = (its.0.reader(), before.writer(), its.1.writer());
                 before.give(getppid());
                 before.close();
                 go.wait();
@@ -100,10 +104,10 @@ fn orphans() {
         }
         exit(5)
     }
-    let (go, after) = (go.writer(), after.reader());
+    let pipes = pipes.map(|(go, after)| (go.writer(), after.reader()));
     ended(child, 5);
     title(b"the child has ended, and its two children live");
-    let parents = [(); 2].map(|()| {
+    let parents = pipes.map(|(go, after)| {
         go.give(0);
         after.take()
     });

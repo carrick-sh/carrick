@@ -8,7 +8,7 @@
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
-use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
+use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
 use carrick_wire::wrong;
 
 /// What we have for one slice.
@@ -23,10 +23,18 @@ pub struct Early {
 }
 
 /// Each slice that has records, and hasn't begun.
-pub const SLICES: &[Early] = &[SLICE_3];
+pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
-/// The cases to which Linux says something else on arm64 than on x86-64.
-pub const CPUS_DIFFER: &[&str] = &[];
+/// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
+/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
+/// is no mistake.
+pub const CPUS_DIFFER: &[&str] = &[
+    "epoll-old",
+    "getitimer-alarm",
+    "rt_sigaction-traps",
+    "rt_sigsuspend-pause",
+    "select-old",
+];
 
 /// A call, and its number on each CPU that has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,16 +109,26 @@ pub fn needs_no_notice(case: &str, call: u32, arch: TargetArch) -> bool {
         || wrong!(NobodyNeedsItsCalls)
 }
 
-/// Every program that is only recorded.
+/// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    SLICES.iter().flat_map(|early| early.programs)
+    SLICES.iter().enumerate().flat_map(|(at, early)| {
+        let before = SLICES[..at].iter().flat_map(|early| early.programs);
+        let others: Vec<_> = before.chain(MANUALS).map(|spec| spec.name).collect();
+        early
+            .programs
+            .iter()
+            .filter(move |spec| !others.contains(&spec.name))
+    })
 }
 impl Early {
     /// All its cases on this CPU.
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
-        cases.filter(move |case| case.spec().is_for(arch))
+        let must_pass = slice_2(arch).take(usize::from(wrong!(ACaseIsOnBothLists)));
+        cases
+            .filter(move |case| case.spec().is_for(arch))
+            .chain(must_pass)
     }
 }
 
@@ -133,6 +151,8 @@ const SLICE_3: Early = Early {
         three("mapfixedfork"),
         three("mmaptrimprotect"),
         three("mmapv8align"),
+        linux("mprotect"),
+        linux("mremap"),
         three("mremapgrow"),
         linux("newfstatat"),
         three("openempty"),
@@ -142,6 +162,7 @@ const SLICE_3: Early = Early {
         three("rlimitnofile"),
         three("rosharedbus"),
         three("selfhostnameresolve"),
+        linux("sigaltstack"),
         linux("sysinfo"),
     ],
     cases: &[
@@ -163,6 +184,17 @@ const SLICE_3: Early = Early {
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
         Case::plain("mmapv8align"),
+        Case {
+            name: "mprotect-file",
+            args: &["file"],
+            ..Case::plain("mprotect")
+        },
+        Case {
+            name: "mprotect-kinds",
+            args: &["kinds"],
+            ..Case::plain("mprotect")
+        },
+        Case::plain("mremap"),
         Case::plain("mremapgrow"),
         Case::plain("newfstatat"),
         Case::plain("openempty"),
@@ -187,7 +219,194 @@ const SLICE_3: Early = Early {
         Case::plain("rlimitnofile"),
         Case::plain("rosharedbus"),
         Case::plain("selfhostnameresolve"),
+        Case {
+            name: "sigaltstack-exec",
+            args: &["exec"],
+            ..Case::plain("sigaltstack")
+        },
         Case::plain("sysinfo"),
+    ],
+    not_ready: &[],
+};
+const SLICE_4: Early = Early {
+    slice: 4,
+    programs: &[linux("rt_sigprocmask"), linux("wait4")],
+    cases: &[
+        Case {
+            name: "rt_sigprocmask-threads",
+            args: &["threads"],
+            ..Case::plain("rt_sigprocmask")
+        },
+        // Together with `getrusage`.
+        Case {
+            name: "wait4-usage",
+            args: &["usage"],
+            ..Case::plain("wait4")
+        },
+    ],
+    not_ready: &[],
+};
+const SLICE_5: Early = Early {
+    slice: 5,
+    programs: &[
+        linux("epoll"),
+        linux("getitimer"),
+        linux("kill"),
+        linux("rt_sigaction"),
+        linux("rt_sigprocmask"),
+        linux("rt_sigqueueinfo"),
+        linux("rt_sigsuspend"),
+        linux("rt_sigtimedwait"),
+        linux("select"),
+        linux("sigaltstack"),
+        linux("signalfd4"),
+        linux("tkill"),
+        linux("wait4"),
+    ],
+    cases: &[
+        Case::plain("epoll"),
+        Case {
+            name: "epoll-old",
+            args: &["old"],
+            ..Case::plain("epoll")
+        },
+        Case {
+            name: "epoll-signals",
+            args: &["signals"],
+            ..Case::plain("epoll")
+        },
+        Case {
+            name: "epoll-wait",
+            args: &["wait"],
+            ..Case::plain("epoll")
+        },
+        Case::plain("getitimer"),
+        Case {
+            name: "getitimer-alarm",
+            args: &["alarm"],
+            ..Case::plain("getitimer")
+        },
+        Case {
+            name: "getitimer-ends",
+            args: &["ends"],
+            ..Case::plain("getitimer")
+        },
+        Case {
+            name: "getitimer-exec",
+            args: &["exec"],
+            ..Case::plain("getitimer")
+        },
+        Case {
+            name: "kill-default",
+            args: &["default"],
+            ..Case::plain("kill")
+        },
+        Case {
+            name: "kill-groups",
+            args: &["groups"],
+            ..Case::plain("kill")
+        },
+        Case {
+            name: "kill-stopped",
+            args: &["stopped"],
+            ..Case::plain("kill")
+        },
+        Case {
+            name: "rt_sigaction-children",
+            args: &["children"],
+            ..Case::plain("rt_sigaction")
+        },
+        Case {
+            name: "rt_sigaction-exec",
+            args: &["exec"],
+            ..Case::plain("rt_sigaction")
+        },
+        Case {
+            name: "rt_sigaction-fault",
+            args: &["fault"],
+            ..Case::plain("rt_sigaction")
+        },
+        Case {
+            name: "rt_sigaction-handler",
+            args: &["handler"],
+            ..Case::plain("rt_sigaction")
+        },
+        Case {
+            name: "rt_sigaction-traps",
+            args: &["traps"],
+            ..Case::plain("rt_sigaction")
+        },
+        Case {
+            name: "rt_sigprocmask-fork",
+            args: &["fork"],
+            ..Case::plain("rt_sigprocmask")
+        },
+        Case {
+            name: "rt_sigprocmask-waits",
+            args: &["waits"],
+            ..Case::plain("rt_sigprocmask")
+        },
+        Case::plain("rt_sigqueueinfo"),
+        Case {
+            name: "rt_sigqueueinfo-queue",
+            args: &["queue"],
+            ..Case::plain("rt_sigqueueinfo")
+        },
+        Case::plain("rt_sigsuspend"),
+        Case {
+            name: "rt_sigsuspend-pause",
+            args: &["pause"],
+            ..Case::plain("rt_sigsuspend")
+        },
+        Case {
+            name: "rt_sigsuspend-sleeps",
+            args: &["sleeps"],
+            ..Case::plain("rt_sigsuspend")
+        },
+        Case::plain("rt_sigtimedwait"),
+        Case {
+            name: "rt_sigtimedwait-sleeps",
+            args: &["sleeps"],
+            ..Case::plain("rt_sigtimedwait")
+        },
+        Case::plain("select"),
+        Case {
+            name: "select-old",
+            args: &["old"],
+            ..Case::plain("select")
+        },
+        Case {
+            name: "select-signals",
+            args: &["signals"],
+            ..Case::plain("select")
+        },
+        Case {
+            name: "sigaltstack-handler",
+            args: &["handler"],
+            ..Case::plain("sigaltstack")
+        },
+        Case::plain("signalfd4"),
+        Case {
+            name: "signalfd4-others",
+            args: &["others"],
+            ..Case::plain("signalfd4")
+        },
+        Case {
+            name: "signalfd4-read",
+            args: &["read"],
+            ..Case::plain("signalfd4")
+        },
+        Case::plain("tkill"),
+        Case {
+            name: "tkill-threads",
+            args: &["threads"],
+            ..Case::plain("tkill")
+        },
+        Case {
+            name: "wait4-signals",
+            args: &["signals"],
+            ..Case::plain("wait4")
+        },
     ],
     not_ready: &[],
 };

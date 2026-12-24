@@ -65,7 +65,7 @@ pub fn no_such_part() -> ! {
 }
 
 /// The number of each call on x86-64 and on arm64, as the `libc` crate has them.
-const fn number(x86: u64, arm: u64) -> u64 {
+pub const fn number(x86: u64, arm: u64) -> u64 {
     if cfg!(target_arch = "x86_64") {
         x86
     } else {
@@ -124,7 +124,7 @@ pub fn exit(code: u64) -> ! {
 }
 /// The program can't go on. It says in which of its lines that was, and why.
 #[track_caller]
-fn stop(why: &[u8], answer: i64) -> ! {
+pub fn stop(why: &[u8], answer: i64) -> ! {
     say(
         b"this program can't go on. It has come to line ",
         Location::caller().line().into(),
@@ -270,7 +270,7 @@ impl Pipe {
         self.reader().close()
     }
 }
-pub struct Reader(u64);
+pub struct Reader(pub u64);
 impl Reader {
     /// What `read` has answered, and the number.
     fn read(&self) -> (i64, i64) {
@@ -296,7 +296,7 @@ impl Reader {
         must(call(CLOSE, [self.0]));
     }
 }
-pub struct Writer(u64);
+pub struct Writer(pub u64);
 impl Writer {
     #[track_caller]
     pub fn give(&self, number: i64) {

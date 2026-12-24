@@ -1,0 +1,28 @@
+{
+  "program": "getitimer",
+  "arch": "x86_64",
+  "program_sha256": "dd8c00fd35e76393ae4971631ae19458e0df8d44e5bf1a10ff8b39d595b520c0",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2423,
+  "stdout_sha256": "ff6a1c095eb1e928f1070f34cc716fa9bdb529cfefb0e5547d49dc4f7d5fd7e6",
+  "stdout": "there is no timer\n  ITIMER_REAL 0\n  ITIMER_VIRTUAL 0\n  ITIMER_PROF 0\nthere is one: 1000 seconds, and then every 500\n  ITIMER_REAL 0\n    before 0\n    now 1\n    once more 0\n      before 1\n  ITIMER_VIRTUAL 0\n    before 0\n    now 1\n    once more 0\n      before 1\n  ITIMER_PROF 0\n    before 0\n    now 1\n    once more 0\n      before 1\neach has its own\n  ITIMER_REAL 1\n  ITIMER_VIRTUAL 0\n  ITIMER_PROF 1\nthe time until the first one is 0, and then it's 500 seconds\n  ITIMER_REAL 0\n    until the first one 0\n    and then 0\n      microseconds 0\n  ITIMER_VIRTUAL 0\n    until the first one 0\n    and then 500\n      microseconds 7\n  ITIMER_PROF 0\n    until the first one 0\n    and then 500\n      microseconds 7\nonly once\n  ITIMER_REAL 1\n    and then 0\n  ITIMER_VIRTUAL 1\n    and then 0\n  ITIMER_PROF 1\n    and then 0\nno new one: it stops the old one\n  ITIMER_REAL 0\n    before 1\n    now 0\n  ITIMER_VIRTUAL 0\n    before 1\n    now 0\n  ITIMER_PROF 0\n    before 1\n    now 0\nboth in the same place\n  0\n    there is now 0\n    the timer 1\ntimers that there aren't\n  3 -22\n    set -22\n    get, to nowhere -22\n    set, from nowhere -14\n  -1 -22\n    set -22\n    get, to nowhere -22\n    set, from nowhere -14\n  2^32 0\n    set 0\n    get, to nowhere -14\n    set, from nowhere -14\ntimes that there aren't\n  -1 second -22\n    it has told of the old one 0\n    the old one is still there 1\n  -1 microsecond -22\n    it has told of the old one 0\n    the old one is still there 1\n  10^6 microseconds -22\n    it has told of the old one 0\n    the old one is still there 1\n  999999 microseconds 0\n    it has told of the old one 1\n    the old one is still there 2\n  -1 second, for those that follow -22\n    it has told of the old one 0\n    the old one is still there 1\n  -1 microsecond -22\n    it has told of the old one 0\n    the old one is still there 1\n  10^6 microseconds -22\n    it has told of the old one 0\n    the old one is still there 1\n  10^6 microseconds, and no first one -22\n    it has told of the old one 0\n    the old one is still there 1\nwrong addresses\n  get, to nowhere -14\n  no address -14\n  in the kernel -14\n  where one may only read -14\n  set, from nowhere -14\n    the timer is now 1\n  from the kernel -14\n    the timer is now 1\n  none, and the old one to nowhere -14\n    the timer is now 0\n  from nowhere to nowhere -14\n    the timer is now 1\n  none, and the old one where one may only read -14\n    the timer is now 0\n  written there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      36,
+      38
+    ],
+    "unnoticed": []
+  }
+}

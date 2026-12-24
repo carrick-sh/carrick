@@ -1,0 +1,16 @@
+{
+  "program": "kill",
+  "arch": "x86_64",
+  "program_sha256": "fb33cf00956aeb8865d1e951ce75a9dbf841123202268d2ccdc2bfe32a671f26",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 803,
+  "stdout_sha256": "bf3821d02b1b64e7fb35c884e212aa74736fd0094e6cb6ecc06fe57ed6e8f6a3",
+  "stdout": "nothing is sent, only asked\n  this process 0\n  its group 0\n  a child 0\n  a group that the child doesn't lead -3\n  nobody -3\n  nobody's group -3\n  the smallest number -3\na signal that there isn't\n  65 -22\n    to nobody -3\n    to nobody's group -3\n    to a child -22\n  -1 -22\n    to nobody -3\n    to nobody's group -3\n    to a child -22\n  2^31 -22\n    to nobody -3\n    to nobody's group -3\n    to a child -22\nboth are ints\n  signal 2^32 0\n  pid 2^32 and this process 0\na child gets SIGTERM 0\n  it has ended, and nobody has waited for it\n    nothing is sent 0\n    SIGTERM 0\n    SIGKILL 0\n    a signal that there isn't -22\n  its end 15\n  somebody has waited for it, and nothing is sent -3\n    SIGTERM -3\nSIGKILL, and a child that ignores and blocks all it can\n  SIGTERM 0\n  SIGINT 0\n  SIGKILL 0\n  its end 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

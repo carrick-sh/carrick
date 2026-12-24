@@ -1,0 +1,38 @@
+{
+  "program": "kill",
+  "arch": "x86_64",
+  "program_sha256": "fb33cf00956aeb8865d1e951ce75a9dbf841123202268d2ccdc2bfe32a671f26",
+  "args": [
+    "default"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1384,
+  "stdout_sha256": "26848b9d3109e0d03fbb6befeaa6067cdb23c5d7a3c5ebe3f52c89f750e44c2e",
+  "stdout": "what becomes of a child, as `wait4` says it\n  signal 1\n    1\n  signal 2\n    2\n  signal 3\n    3\n  signal 4\n    4\n  signal 5\n    5\n  signal 6\n    6\n  signal 7\n    7\n  signal 8\n    8\n  signal 9\n    9\n  signal 10\n    10\n  signal 11\n    11\n  signal 12\n    12\n  signal 13\n    13\n  signal 14\n    14\n  signal 15\n    15\n  signal 16\n    16\n  signal 17\n    0\n  signal 18\n    0\n  signal 19\n    4991\n  signal 20\n    5247\n  signal 21\n    5503\n  signal 22\n    5759\n  signal 23\n    0\n  signal 24\n    24\n  signal 25\n    25\n  signal 26\n    26\n  signal 27\n    27\n  signal 28\n    0\n  signal 29\n    29\n  signal 30\n    30\n  signal 31\n    31\n  signal 32\n    32\n  signal 33\n    33\n  signal 34\n    34\n  signal 35\n    35\n  signal 36\n    36\n  signal 37\n    37\n  signal 38\n    38\n  signal 39\n    39\n  signal 40\n    40\n  signal 41\n    41\n  signal 42\n    42\n  signal 43\n    43\n  signal 44\n    44\n  signal 45\n    45\n  signal 46\n    46\n  signal 47\n    47\n  signal 48\n    48\n  signal 49\n    49\n  signal 50\n    50\n  signal 51\n    51\n  signal 52\n    52\n  signal 53\n    53\n  signal 54\n    54\n  signal 55\n    55\n  signal 56\n    56\n  signal 57\n    57\n  signal 58\n    58\n  signal 59\n    59\n  signal 60\n    60\n  signal 61\n    61\n  signal 62\n    62\n  signal 63\n    63\n  signal 64\n    64\na child has a session of its own, so nobody could let it go on\n  signal 19\n    4991\n  signal 20\n    0\n  signal 21\n    0\n  signal 22\n    0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      109,
+      112,
+      302
+    ],
+    "unnoticed": []
+  }
+}

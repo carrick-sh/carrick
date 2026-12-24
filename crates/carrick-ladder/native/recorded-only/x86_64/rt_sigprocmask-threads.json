@@ -1,0 +1,33 @@
+{
+  "program": "rt_sigprocmask",
+  "arch": "x86_64",
+  "program_sha256": "804342254ac083c44726fd95428531f6d0356e379144305b48963c629d11c0b9",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 119,
+  "stdout_sha256": "a7b7cbc20b7c361c506ed1644fc12eead5526179df9a3c91c1b4bde03e911b1e",
+  "stdout": "a thread begins with the set of the one that has made it 1\n  it blocks others 1\n      1\nthe first one's is as before 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      14,
+      56,
+      202
+    ],
+    "unnoticed": []
+  }
+}

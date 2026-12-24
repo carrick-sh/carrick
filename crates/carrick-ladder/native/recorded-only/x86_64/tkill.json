@@ -1,0 +1,42 @@
+{
+  "program": "tkill",
+  "arch": "x86_64",
+  "program_sha256": "8eaf824b7e5c534b8e89aec884ad4c7c36c5664fd3f580465780826f0b6dce15",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1809,
+  "stdout_sha256": "a295b9c21bd3a4b149b97cf3a6c1a3ae49cd2428458e9aad7414245f15a3d630",
+  "stdout": "the first thread has the number of its process 1\ntkill, and no signal\n  this thread 0\n    and a signal that there isn't -22\n  nobody -3\n    and a signal that there isn't -3\n  0 -22\n    and a signal that there isn't -22\n  -1 -22\n    and a signal that there isn't -22\n  the smallest number -22\n    and a signal that there isn't -22\n  2^32 and this thread 0\n    and a signal that there isn't -22\nsignals\n  -1 -22\n  2^31 -22\n  2^32 0\ntgkill, and no signal\n  this process and this thread 0\n    and a signal that there isn't -22\n  this process and nobody -3\n    and a signal that there isn't -3\n  nobody and this thread -3\n    and a signal that there isn't -3\n  this process and 0 -22\n    and a signal that there isn't -22\n  this process and -1 -22\n    and a signal that there isn't -22\n  0 and this thread -22\n    and a signal that there isn't -22\n  -1 and this thread -22\n    and a signal that there isn't -22\n  2^32 more, both of them 0\n    and a signal that there isn't -22\nwhat a handler hears\n  tkill 0\n    signal 10\n      errno 0\n      code -6\n      from whom it should be 1\n      from the right user 1\n  tgkill 0\n    signal 10\n      errno 0\n      code -6\n      from whom it should be 1\n      from the right user 1\nanother process\n  its first thread, and no signal 0\n    with its process 0\n    with this process -3\n  SIGUSR1 0\n  it has ended, and nobody has waited for it\n    no signal 0\n    SIGUSR1 0\n    SIGUSR1 with its process 0\n  its end 10\n  somebody has waited for it, and no signal -3\n    with its process -3\nSIGUSR1 is blocked. It comes twice for the process, and twice for the thread\n  heard 2\n    code -6\n    code 0\nno signal may wait with what is told: RLIMIT_SIGPENDING is 0\n  signal 10\n    tkill 0\n    tgkill 0\n  heard 2\n    code 0\n    code 0\n  signal 40\n    tkill -11\n    tgkill -11\n  heard 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      15,
+      39,
+      56,
+      61,
+      62,
+      102,
+      186,
+      200,
+      234,
+      247,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

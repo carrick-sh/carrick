@@ -1,0 +1,40 @@
+{
+  "program": "rt_sigsuspend",
+  "arch": "x86_64",
+  "program_sha256": "b626732476673c443a78dbeb664200665802cd01e140ae0b9ca80971b7884ed0",
+  "args": [
+    "pause"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 271,
+  "stdout_sha256": "05d24326acffc4881e45f473669b0a64e2b841ce8d9990317020db08dc6f73b7",
+  "stdout": "a handler hears a signal -4\n    blocked afterwards 1\n      12\n  with SA_RESTART -4\n    blocked afterwards 1\n      12\nsignals that are ignored, one that is blocked, and one with a handler -4\n  the handler has run 1\n  waiting 1\n      12\nSIGTERM ends a child that sleeps 15\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      15,
+      34,
+      35,
+      39,
+      56,
+      61,
+      62,
+      127
+    ],
+    "unnoticed": []
+  }
+}

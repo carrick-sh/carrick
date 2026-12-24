@@ -1,0 +1,39 @@
+{
+  "program": "kill",
+  "arch": "x86_64",
+  "program_sha256": "fb33cf00956aeb8865d1e951ce75a9dbf841123202268d2ccdc2bfe32a671f26",
+  "args": [
+    "stopped"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 747,
+  "stdout_sha256": "c65593071e271ee219501832eb199f345a882d632a471b35895b73d41ca18494",
+  "stdout": "a child stops itself\n  its parent waits 4991\n  gets SIGUSR1, twice 0\n    its parent waits, and nothing has happened 0\n  gets SIGCONT\n  it goes on, and has heard 2\n      10\n      18\n  it stops, and SIGCONT is ignored 4991\n  gets SIGCONT\n  it goes on, and has heard 0\n  it stops, and SIGCONT is blocked 4991\n  gets SIGCONT\n  it goes on, and has heard 0\n  its end 0\na stopped child gets\nSIGTERM\n  its parent waits 4991\n  sends it 0\n    waits, and nothing has happened 0\n  sends SIGCONT 0\n  its end 15\na stopped child gets\nSIGKILL\n  its parent waits 4991\n  sends it 0\n  its end 9\nsignals that undo each other, for a child that blocks them\n  SIGTSTP, and then SIGCONT\n    it has heard 1\n      18\n  SIGCONT, and then SIGTSTP\n    it has heard 1\n      20\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      15,
+      39,
+      56,
+      61,
+      62,
+      293
+    ],
+    "unnoticed": []
+  }
+}

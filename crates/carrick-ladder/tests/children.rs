@@ -49,10 +49,12 @@ fn as_on_linux(cpus: u32, case: &Case) -> Counts {
     as_on_linux_with(cpus, 64 << 20, case)
 }
 fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
-    compared_with_linux(cpus, memory, case).unwrap_or_else(|why| panic!("{why}"))
+    let (same, counts) = compared_with_linux(cpus, memory, case);
+    same.unwrap_or_else(|why| panic!("{why}"));
+    counts
 }
 /// The same, but if it does something else, this is what.
-fn compared_with_linux(cpus: u32, memory: u64, case: &Case) -> Result<Counts, String> {
+fn compared_with_linux(cpus: u32, memory: u64, case: &Case) -> (Result<(), String>, Counts) {
     let machine = machine(cpus, memory);
     let running = machine
         .run(launch(case.spec(), case.args))
@@ -69,8 +71,7 @@ fn compared_with_linux(cpus: u32, memory: u64, case: &Case) -> Result<Counts, St
             String::from_utf8_lossy(err)
         )
     });
-    let counts = stop(machine);
-    same.map(|()| counts)
+    (same, stop(machine))
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -226,13 +227,20 @@ fn programs_that_talk_through_pipes() {
 }
 
 /// Cases that ask for something that carrick doesn't have yet, and what that is. It answers ENOSYS there, and `docs/linux.md` says
-/// so. The change that brings it takes the case from here.
-const NOT_YET: [(&str, &str); 8] = [
+/// so. The change that brings it takes the case from here. A case that differs from Linux, and has asked for nothing that is missing,
+/// has found a mistake and can't be here.
+const NOT_YET: [(&str, &str); 10] = [
+    ("kill", "`kill`, in 2.7"),
+    ("mprotect", "`mprotect`, in 2.2"),
     ("prlimit64-each", "four limits that nobody holds"),
     ("prlimit64-others", "another process's limits, in 2.7"),
     ("robust_list-others", "another process's list, in 2.7"),
     (
         "wait4-clones",
+        "the options and a child that ends without a signal, in 2.6",
+    ),
+    (
+        "wait4-clones-usr1",
         "the options, in 2.6, and a child that ends with another signal",
     ),
     ("wait4-groups", "process groups and the options, in 2.6"),
@@ -241,7 +249,6 @@ const NOT_YET: [(&str, &str); 8] = [
         "`waitid`, and a parent that ignores SIGCHLD",
     ),
     ("wait4-options", "the options, in 2.6"),
-    ("wait4-usage", "the usage and the options, in 2.6"),
 ];
 /// Each asks one call, or a family of them, what its manual page promises. Every case is run, so none has only a record.
 /// `getrandom` has a buffer of 32 MiB.
@@ -253,10 +260,13 @@ fn programs_from_the_manuals() {
         let mut not_yet = 0;
         for case in programs::slice_2(host()).filter(ours) {
             if let Some((name, what)) = NOT_YET.iter().find(|(name, _)| *name == case.name) {
-                let here = compared_with_linux(1, MEMORY, case);
+                let (same, counts) = compared_with_linux(1, MEMORY, case);
+                let Err(why) = same else {
+                    panic!("{name} is as on Linux, so NOT_YET is wrong: {what}")
+                };
                 assert!(
-                    here.is_err(),
-                    "{name} is as on Linux, so NOT_YET is wrong: {what}"
+                    counts.kernel[Count::UnknownCall as usize] > 0,
+                    "it has every call that it asks for, so NOT_YET is wrong: {what}. {why}"
                 );
                 not_yet += 1;
                 continue;

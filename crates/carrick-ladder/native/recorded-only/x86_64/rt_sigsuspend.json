@@ -1,0 +1,37 @@
+{
+  "program": "rt_sigsuspend",
+  "arch": "x86_64",
+  "program_sha256": "b626732476673c443a78dbeb664200665802cd01e140ae0b9ca80971b7884ed0",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2186,
+  "stdout_sha256": "26dd458d3a4f8aaf1fc9cfed08828073338de72bec66f3800ad9fb80c45bb4b6",
+  "stdout": "SIGUSR1, SIGUSR2 and 40 are blocked\n  10 has come, and none is blocked -4\n    heard 1\n      signal 10\n        blocked meanwhile 1\n      10\n    blocked afterwards 3\n      10\n      12\n      40\n    waiting 0\n  10 and 12 have come, and 10 and 1 are blocked -4\n    heard 1\n      signal 12\n        blocked meanwhile 3\n      1\n      10\n      12\n    blocked afterwards 3\n      10\n      12\n      40\n    waiting 1\n      10\n  every one is blocked but 10 -4\n    heard 1\n      signal 10\n        blocked meanwhile 62\n      without 9\n      without 19\n    blocked afterwards 3\n      10\n      12\n      40\n    waiting 0\n  10, 12, and 40 twice have come, and none is blocked -4\n    heard 4\n      signal 40\n        blocked meanwhile 3\n      10\n      12\n      40\n      signal 40\n        blocked meanwhile 3\n      10\n      12\n      40\n      signal 12\n        blocked meanwhile 2\n      10\n      12\n      signal 10\n        blocked meanwhile 1\n      10\n    blocked afterwards 3\n      10\n      12\n      40\n    waiting 0\n  with SA_RESTART -4\n    heard 1\n      signal 10\n        blocked meanwhile 1\n      10\n    blocked afterwards 3\n      10\n      12\n      40\n    waiting 0\na signal that is ignored doesn't end it\n  23 and 10 have come -4\n    heard 1\n      signal 10\n        blocked meanwhile 1\n      10\n    blocked afterwards 4\n      10\n      12\n      23\n      40\n    waiting 0\na child sleeps, and has no handler\n  SIGTERM has come, and none is blocked 15\n  its parent sends SIGKILL, and every one is blocked 9\na child is stopped while it sleeps, and goes on\n  its parent waits 4991\n  the child's -4\n    heard 1\n      signal 10\n        blocked meanwhile 62\n      without 9\n      without 19\n    blocked afterwards 62\n      without 9\n      without 19\n    waiting 1\n      18\n  its end 0\nwrong lengths and addresses\n  length 0 -22\n    blocked are 1\n      3\n  length 4 -22\n    blocked are 1\n      3\n  length 16 -22\n    blocked are 1\n      3\n  length 2^32 + 8 -22\n    blocked are 1\n      3\n  the largest number -22\n    blocked are 1\n      3\n  nowhere -14\n    blocked are 1\n      3\n  no set -14\n    blocked are 1\n      3\n  the kernel's -14\n    blocked are 1\n      3\n  nowhere, and length 4 -22\n    blocked are 1\n      3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      13,
+      14,
+      15,
+      39,
+      56,
+      61,
+      62,
+      102,
+      127,
+      129,
+      130
+    ],
+    "unnoticed": []
+  }
+}
