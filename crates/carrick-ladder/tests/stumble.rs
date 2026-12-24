@@ -489,8 +489,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
-        | Call::Open
-        | Call::Openat
         | Call::Stat
         | Call::Lstat
         | Call::Newfstatat
@@ -498,12 +496,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Access
         | Call::Faccessat
         | Call::Faccessat2
-        | Call::Readlink
-        | Call::Readlinkat
-        | Call::Getcwd
-        | Call::Chdir
-        | Call::Lseek
-        | Call::Pread64
         | Call::Getdents64
         | Call::Fadvise64
         | Call::Ioctl

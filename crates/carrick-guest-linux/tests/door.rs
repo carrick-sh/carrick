@@ -97,9 +97,9 @@ fn a_call_is_its_features_on_both_cpus() {
     assert_eq!(x86(on_x86, ARGS).feature(), None, "write on x86-64");
     assert_eq!(arm(on_arm, ARGS).feature(), None, "write on arm64");
 }
-/// The first two rows are those of slices 1 and 2 in DESIGN.md, section 7, and the fifth is slice 3's. The table hasn't got the first four of the third
+/// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4.
-const SLICE: [&str; 6] = [
+const SLICE: [&str; 5] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
@@ -107,23 +107,20 @@ const SLICE: [&str; 6] = [
     "fork pipe tkill get_robust_list rseq close_range readv",
     // The table has these in slice 5. They came with whole families: SLICE2.md, 2.6.
     "setpgid getpgid getpgrp setsid getsid",
-    "open openat newfstatat statx access faccessat2 readlink readlinkat getcwd chdir lseek pread64 getdents64 ioctl prctl \
-     getuid geteuid getgid getegid sysinfo clock_gettime fadvise64 madvise mremap",
-    // The programs of slice 3 make these too, and the table has some in later slices: SLICE3.md, 3.1.
-    "stat lstat faccessat clock_getres sched_getaffinity setuid setgid",
+    // The programs of slice 3 make these, and the table has some in later slices: SLICE3.md, 3.1.
+    "stat lstat newfstatat statx access faccessat faccessat2 getdents64 fadvise64 ioctl madvise mremap getuid geteuid \
+     getgid getegid setuid setgid clock_gettime clock_getres sched_getaffinity sysinfo prctl",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 11] = [
+const ONLY_X86: [&str; 9] = [
     "access",
     "arch_prctl",
     "dup2",
     "fork",
     "getpgrp",
     "lstat",
-    "open",
     "pipe",
     "poll",
-    "readlink",
     "stat",
 ];
 
@@ -143,7 +140,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (80, 69));
+    assert_eq!((slice.len(), on_arm.len()), (72, 63));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

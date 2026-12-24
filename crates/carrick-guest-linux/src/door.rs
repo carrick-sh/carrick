@@ -114,20 +114,12 @@ where
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: paths and files,
-        // what a file is, memory, and the small ones.
-        Call::Open
-        | Call::Openat
-        | Call::Access
+        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: what a file
+        // is, memory, and the small ones.
+        Call::Access
         | Call::Faccessat
         | Call::Faccessat2
-        | Call::Readlink
-        | Call::Readlinkat
-        | Call::Getcwd
-        | Call::Chdir
-        | Call::Lseek
-        | Call::Pread64 => Err(Early::Unwritten),
-        Call::Stat
+        | Call::Stat
         | Call::Lstat
         | Call::Newfstatat
         | Call::Statx

@@ -73,10 +73,14 @@ calls! {
     /// Only x86-64 has it.
     Pipe,
     Pipe2,
-    // Files and folders, by their paths.
-    /// Only x86-64 has it.
-    Open,
-    Openat,
+    // Memory.
+    Brk,
+    Mmap,
+    Munmap,
+    Mprotect,
+    Mremap,
+    Madvise,
+    // What a file is, and what a folder has in it.
     /// Only x86-64 has it.
     Stat,
     /// Only x86-64 has it.
@@ -87,24 +91,9 @@ calls! {
     Access,
     Faccessat,
     Faccessat2,
-    /// Only x86-64 has it.
-    Readlink,
-    Readlinkat,
-    Getcwd,
-    Chdir,
-    // What is in them.
-    Lseek,
-    Pread64,
     Getdents64,
     Fadvise64,
     Ioctl,
-    // Memory.
-    Brk,
-    Mmap,
-    Munmap,
-    Mprotect,
-    Mremap,
-    Madvise,
     // Signals.
     Kill,
     Tkill,
@@ -159,13 +148,11 @@ pub mod x86_64 {
     numbers! {
         SYS_READ = 0 => Read,
         SYS_WRITE = 1 => Write,
-        SYS_OPEN = 2 => Open,
         SYS_CLOSE = 3 => Close,
         SYS_STAT = 4 => Stat,
         SYS_FSTAT = 5 => Fstat,
         SYS_LSTAT = 6 => Lstat,
         SYS_POLL = 7 => Poll,
-        SYS_LSEEK = 8 => Lseek,
         SYS_MMAP = 9 => Mmap,
         SYS_MPROTECT = 10 => Mprotect,
         SYS_MUNMAP = 11 => Munmap,
@@ -173,7 +160,6 @@ pub mod x86_64 {
         SYS_RT_SIGACTION = 13 => RtSigaction,
         SYS_RT_SIGPROCMASK = 14 => RtSigprocmask,
         SYS_IOCTL = 16 => Ioctl,
-        SYS_PREAD64 = 17 => Pread64,
         SYS_READV = 19 => Readv,
         SYS_WRITEV = 20 => Writev,
         SYS_ACCESS = 21 => Access,
@@ -192,9 +178,6 @@ pub mod x86_64 {
         SYS_KILL = 62 => Kill,
         SYS_UNAME = 63 => Uname,
         SYS_FCNTL = 72 => Fcntl,
-        SYS_GETCWD = 79 => Getcwd,
-        SYS_CHDIR = 80 => Chdir,
-        SYS_READLINK = 89 => Readlink,
         SYS_UMASK = 95 => Umask,
         SYS_SYSINFO = 99 => Sysinfo,
         SYS_GETUID = 102 => Getuid,
@@ -222,9 +205,7 @@ pub mod x86_64 {
         SYS_CLOCK_GETRES = 229 => ClockGetres,
         SYS_EXIT_GROUP = 231 => ExitGroup,
         SYS_WAITID = 247 => Waitid,
-        SYS_OPENAT = 257 => Openat,
         SYS_NEWFSTATAT = 262 => Newfstatat,
-        SYS_READLINKAT = 267 => Readlinkat,
         SYS_FACCESSAT = 269 => Faccessat,
         SYS_PPOLL = 271 => Ppoll,
         SYS_SET_ROBUST_LIST = 273 => SetRobustList,
@@ -270,25 +251,19 @@ pub mod aarch64 {
     use carrick_wire::{low_half, wrong};
 
     numbers! {
-        SYS_GETCWD = 17 => Getcwd,
         SYS_DUP = 23 => Dup,
         SYS_DUP3 = 24 => Dup3,
         SYS_FCNTL = 25 => Fcntl,
         SYS_IOCTL = 29 => Ioctl,
         SYS_FACCESSAT = 48 => Faccessat,
-        SYS_CHDIR = 49 => Chdir,
-        SYS_OPENAT = 56 => Openat,
         SYS_CLOSE = 57 => Close,
         SYS_PIPE2 = 59 => Pipe2,
         SYS_GETDENTS64 = 61 => Getdents64,
-        SYS_LSEEK = 62 => Lseek,
         SYS_READ = 63 => Read,
         SYS_WRITE = 64 => Write,
         SYS_READV = 65 => Readv,
         SYS_WRITEV = 66 => Writev,
-        SYS_PREAD64 = 67 => Pread64,
         SYS_PPOLL = 73 => Ppoll,
-        SYS_READLINKAT = 78 => Readlinkat,
         SYS_NEWFSTATAT = 79 => Newfstatat,
         SYS_FSTAT = 80 => Fstat,
         SYS_EXIT = 93 => Exit,
