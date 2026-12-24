@@ -130,9 +130,18 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
-    /// Whoever builds carrick into a program of their own gets a kernel with their flags and their profile. `build.rs` of
-    /// `carrick-linux` makes it.
+    /// Whoever builds carrick into a program of their own gets a kernel with their flags. `build.rs` of `carrick-linux` makes
+    /// it, and has this mistake and the next five.
     TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    /// And one with the profile from their Cargo config file, where a number may wrap without a word.
+    TheirProfileGetsIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    /// Their config file has a folder for all builds, and the kernel's goes there too. A `cargo build --release` of theirs would
+    /// then wait for ever for the Cargo that it has started itself.
+    TheKernelIsBuiltInTheirFolder => ["carrick-ladder somebody_elses_crate" says "the kernel was built in their folder"];
+    /// The kernel's sources change, and whoever has built it once keeps the old one.
+    NobodyWatchesTheKernelsFiles => ["carrick-ladder a_changed_kernel_is_built_again" says "an old kernel"];
+    /// Cargo looks for every crate that our tests use before it builds the kernel, which needs none of them.
+    TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];

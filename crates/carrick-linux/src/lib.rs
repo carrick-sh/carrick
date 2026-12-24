@@ -40,7 +40,8 @@ use std::{
 /// The kernel for Linux programs. It comes with this crate, for the CPU that you build for, so you need no other file.
 ///
 /// Building it needs Rust's target `x86_64-unknown-none` or `aarch64-unknown-none-softfloat`. If that isn't there, the
-/// build says which command installs it.
+/// build says which command installs it. It needs nothing from the internet, and no flag, profile or Cargo config file of
+/// yours changes the kernel. Only on a nightly Rust, `[unstable]` in such a file still counts.
 #[cfg(not(miri))]
 pub fn linux() -> System {
     let file: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carrick-kernel-linux"));

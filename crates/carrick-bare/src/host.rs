@@ -89,6 +89,9 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")
         .arg(all)
+        // `build.rs` of `carrick-linux` switches off a wrapper of somebody else's in this way. It says why Cargo counts even
+        // that. So both make the same file, byte for byte.
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
         .output()
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
