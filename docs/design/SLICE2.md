@@ -710,7 +710,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 // Only in the build with planted mistakes, which nobody ships. In every other build nothing is left of it.
 pub enum Stumble { NoMemory, WaitOnce }
 pub struct Place { who: u32, errand: u32, step: u32 }       // which thread, the how-many-eth thing it is about, and how far that is
-pub enum Where { Nowhere { .. }, At(Place), From(Place), Often { .. } }
+pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 ```
 
 - **One machine runs a program again and again.** Each launch stumbles at another place.

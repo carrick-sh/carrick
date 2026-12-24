@@ -53,7 +53,8 @@ pub enum Noted {
     NoPage,
     /// This thread's process was ended because there was no memory.
     Ended,
-    /// This thread's call has answered that there is no memory.
+    /// This thread's call has answered that there is no memory, and it had [stumbled](Noted::Stumbled) over that. A call may
+    /// say ENOMEM about something else, and that is no note.
     Refused,
     /// This thread has queued for what was there. That is only counted, and never a [`Note`].
     Queued,
@@ -256,7 +257,7 @@ pub struct Turns {
 
 /// Where a thread stumbles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Where {
+pub enum Spots {
     /// Nowhere. The test only looks where it could be. The same seed gives the same [`Turns::any`].
     Nowhere {
         /// Bare: any number.
@@ -274,8 +275,8 @@ pub enum Where {
         seed: u64,
     },
 }
-impl Where {
-    /// Bare: a word of [`Stumbling`], for each of these. From [`OFTEN`](Where::OFTEN) on it's one place of so many.
+impl Spots {
+    /// Bare: a word of [`Stumbling`], for each of these. From [`OFTEN`](Spots::OFTEN) on it's one place of so many.
     const NOWHERE: u32 = 0;
     /// Bare: as above.
     const AT: u32 = 1;
@@ -288,10 +289,10 @@ impl Where {
     /// Bare: this makes them.
     fn words(self) -> (u32, u64) {
         match self {
-            Where::Nowhere { seed } => (Self::NOWHERE, seed),
-            Where::At(place) => (Self::AT, place.word()),
-            Where::From(place) => (Self::FROM, place.word()),
-            Where::Often { one_in, seed } => (Self::OFTEN.saturating_add(one_in), seed),
+            Spots::Nowhere { seed } => (Self::NOWHERE, seed),
+            Spots::At(place) => (Self::AT, place.word()),
+            Spots::From(place) => (Self::FROM, place.word()),
+            Spots::Often { one_in, seed } => (Self::OFTEN.saturating_add(one_in), seed),
         }
     }
 }
@@ -303,7 +304,7 @@ impl Where {
 pub struct Stumbling {
     /// The [word](Stumble::word) of what this is about.
     what: AtomicU32,
-    /// The [`Where`], and `at` is about it.
+    /// The [`Spots`], and `at` is about it.
     how: AtomicU32,
     at: AtomicU64,
     /// So many programs were launched since the machine began.
@@ -367,7 +368,7 @@ impl Stumbling {
     pub const LIST: usize = 4096;
     /// From now on this is about `what`, all counts begin at 0, and it happens there, if a program gets there. Nothing may
     /// run meanwhile.
-    pub fn begin(&self, what: Stumble, place: Where) {
+    pub fn begin(&self, what: Stumble, place: Spots) {
         let (how, at) = place.words();
         self.what.store(what.word(), Relaxed);
         self.how.store(how, Relaxed);
@@ -444,18 +445,18 @@ impl Stumbling {
             self.lost.fetch_add(1, Relaxed);
         }
         match self.how.load(Relaxed) {
-            Where::NOWHERE => false,
+            Spots::NOWHERE => false,
             // The control thread comes there again, for its next command.
-            Where::AT => word == at && self.now_it_is(Where::AT, Where::NOWHERE),
-            Where::FROM => {
-                word == at && self.now_it_is(Where::FROM, Where::OFTEN.saturating_add(1))
+            Spots::AT => word == at && self.now_it_is(Spots::AT, Spots::NOWHERE),
+            Spots::FROM => {
+                word == at && self.now_it_is(Spots::FROM, Spots::OFTEN.saturating_add(1))
             }
-            often => is_one_of(often.saturating_sub(Where::OFTEN).into(), word, at),
+            often => is_one_of(often.saturating_sub(Spots::OFTEN).into(), word, at),
         }
     }
     /// False if it was another CPU.
     ///
-    /// Bare: two [words](Where::words).
+    /// Bare: two [words](Spots::words).
     #[cfg(carrick_planted)]
     fn now_it_is(&self, was: u32, is: u32) -> bool {
         let done = self.how.compare_exchange(was, is, Relaxed, Relaxed);
@@ -526,7 +527,7 @@ mod build {
     use core::{
         ptr,
         sync::atomic::{
-            AtomicPtr, AtomicU32,
+            AtomicBool, AtomicPtr, AtomicU32,
             Ordering::{Acquire, Relaxed, Release},
         },
     };
@@ -543,6 +544,8 @@ mod build {
         before: AtomicU32,
         /// So many places it has come to since, of each sort.
         steps: [AtomicU32; Stumble::ALL],
+        /// It has stumbled since.
+        stumbled: AtomicBool,
     }
     impl Errand {
         /// For a new thread, which begins.
@@ -554,6 +557,7 @@ mod build {
                 doing: AtomicU32::new(Doing::Begins.word()),
                 before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
+                stumbled: AtomicBool::new(false),
             }
         }
         /// It's about something new.
@@ -563,6 +567,7 @@ mod build {
                 self.before.fetch_add(1, Relaxed);
             }
             self.doing.store(doing.word(), Relaxed);
+            self.stumbled.store(false, Relaxed);
             for steps in &self.steps {
                 steps.store(0, Relaxed)
             }
@@ -586,12 +591,16 @@ mod build {
             let errand = self.before.load(Relaxed);
             let stumbles = here.stumbles(Place { who, errand, step }, Kind { who, doing, step });
             if stumbles {
+                self.stumbled.store(true, Relaxed);
                 self.note(Noted::Stumbled)
             }
             stumbles
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {
+            if what == Noted::Refused && !self.stumbled.load(Relaxed) {
+                return;
+            }
             if let Some(here) = stumbling() {
                 let doing = Doing::of(self.doing.load(Relaxed));
                 let who = self.who(doing);

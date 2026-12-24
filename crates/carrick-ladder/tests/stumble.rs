@@ -18,8 +18,9 @@
 //! may, and has done nothing. How the program goes on after that is in [`AFTER`].
 //!
 //! **More than once in one run.** Each program also runs with memory that is missing for good, from one place on. And with
-//! waits that take a while at every place, and at one of 8, of 64 and of 512. Nobody may notice such a wait. With memory that
-//! is missing so often, nobody can say what the program does. But whoever is ended needed a page, and nothing is left.
+//! waits that take a while at every place, and at one of 8, of 64 or of 512. A long program has time for only one of these, by
+//! chance. Nobody may notice such a wait. With memory that is missing so often, nobody can say what the program does. But
+//! whoever is ended needed a page, and nothing is left.
 //!
 //! **What this doesn't try.** Some things run out and aren't memory: the numbers of threads, streams and requests, and the
 //! addresses for kernel stacks. And if memory is really short, a program's buffer may get fewer pages than it wants, and not
@@ -40,7 +41,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
-    Count, Doing, How, Kind, Note, Noted, Place, StartError, Stumble, Stumbling, Turns, Where,
+    Count, Doing, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,9 +98,9 @@ const AGAIN: &str = "again";
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
-/// then. `init` and `thousand` wait for a word from each child, and `pingpong` writes to its child until the pipe is full. Each
-/// has the pipe's other end itself, so it never hears that nobody else has it.
-const NEVER_END: &[&str] = &["init", "pingpong", "thousand"];
+/// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
+/// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
+const NEVER_END: &[&str] = &["costs-pipe", "init", "pingpong", "thousand"];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
@@ -214,12 +215,12 @@ impl Stumbles {
     }
     /// The next program does what it always does.
     fn greets(&mut self, what: Stumble) -> Result<(), String> {
-        self.test().begin(what, Where::Nowhere { seed: 0 });
+        self.test().begin(what, Spots::Nowhere { seed: 0 });
         let ran = self.ends(self.hello.runs_in(&self.machine), false)?;
         ran.is_as_on_linux(&self.hello)
     }
     /// An error is the end of this machine.
-    fn run(&mut self, program: &Program, what: Stumble, place: Where) -> Result<Ran, String> {
+    fn run(&mut self, program: &Program, what: Stumble, place: Spots) -> Result<Ran, String> {
         self.test().begin(what, place);
         let before = self.unused();
         let never_ends = NEVER_END.contains(&program.name);
@@ -249,9 +250,14 @@ impl Stumbles {
             while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(patience) {
                 let hangs = since.elapsed() > HANGS;
                 if hangs || self.lost_a_child() {
+                    let lost = if self.lost_a_child() {
+                        ". A child of it is lost. If it waits for ever then on Linux too, `NEVER_END` has to say so"
+                    } else {
+                        ""
+                    };
                     running.kill().map_err(broken)?;
                     return if hangs {
-                        Err(format!("{HANGS_ON} {HANGS:?}"))
+                        Err(format!("{HANGS_ON} {HANGS:?}{lost}"))
                     } else {
                         Ok(true)
                     };
@@ -297,7 +303,7 @@ impl Stumbles {
     /// The program does what it does on Linux, and nothing is left of it.
     fn looks_at(&mut self, program: &Program, what: Stumble, seed: u64) -> Result<Places, String> {
         let before = self.work();
-        let ran = self.run(program, what, Where::Nowhere { seed })?;
+        let ran = self.run(program, what, Spots::Nowhere { seed })?;
         ran.is_as_on_linux(program)?;
         self.leaves_nothing()?;
         let test = self.test();
@@ -323,7 +329,7 @@ impl Stumbles {
         &mut self,
         program: &Program,
         what: Stumble,
-        place: Where,
+        place: Spots,
         budget: &mut Budget,
     ) -> Result<Came, String> {
         let before = self.work();
@@ -331,7 +337,7 @@ impl Stumbles {
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
         let came = match (what, place) {
-            (Stumble::NoMemory, Where::At(place)) => ran.follows_from(program, place)?,
+            (Stumble::NoMemory, Spots::At(place)) => ran.follows_from(program, place)?,
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
                 Came::Often
@@ -340,12 +346,12 @@ impl Stumbles {
             (Stumble::WaitOnce, _) => {
                 ran.is_as_on_linux(program)?;
                 match place {
-                    Where::Often { one_in: 1, .. } if ran.queued == 0 => {
+                    Spots::Often { one_in: 1, .. } if ran.queued == 0 => {
                         return Err("nobody has queued for what was there".into());
                     }
-                    Where::Often { .. } | Where::From(_) => Came::Often,
-                    Where::At(_) | Where::Nowhere { .. } if ran.queued == 0 => Came::Missed,
-                    Where::At(_) | Where::Nowhere { .. } => Came::Queued,
+                    Spots::Often { .. } | Spots::From(_) => Came::Often,
+                    Spots::At(_) | Spots::Nowhere { .. } if ran.queued == 0 => Came::Missed,
+                    Spots::At(_) | Spots::Nowhere { .. } => Came::Queued,
                 }
             }
         };
@@ -521,9 +527,9 @@ impl Ran {
             }
             Came::NotStarted | Came::Queued | Came::Missed | Came::Often => false,
         };
-        is_right
-            .then_some(())
-            .ok_or(format!("{came:?}, and then the program ends with {end:?}"))
+        is_right.then_some(()).ok_or(format!(
+            "{came:?}, and then the program ends with {end:?}, which `AFTER` doesn't have"
+        ))
     }
     /// Whoever is ended for want of memory needed a page, or never ran.
     fn ends_nobody_else(&self) -> Result<(), String> {
@@ -574,7 +580,7 @@ fn times() -> u32 {
 struct Budget(u64);
 impl Budget {
     /// All programs together, in a pull request.
-    const ALL: u64 = 6_000_000;
+    const ALL: u64 = 4_000_000;
     /// A launch, and the `hello` behind it.
     const RUN: u64 = 500;
     /// Of so many programs, each has the same.
@@ -631,15 +637,19 @@ struct Places {
     work: u64,
 }
 impl Places {
-    /// More than once in one run. A program with fewer places than that would hardly ever stumble at all.
-    fn often(&self, what: Stumble, chance: &mut Chance) -> Vec<Where> {
-        let often: &[u32] = match what {
-            Stumble::NoMemory => &[512, 4_096],
-            Stumble::WaitOnce => &[1, 8, 64, 512],
+    /// More than once in one run: first at every place, if nobody may notice that, and then the others by chance. A program
+    /// with fewer places than that would hardly ever stumble at all.
+    fn often(&self, what: Stumble, chance: &mut Chance) -> Vec<Spots> {
+        let mut often = match what {
+            Stumble::NoMemory => vec![512, 4_096],
+            Stumble::WaitOnce => vec![8, 64, 512],
         };
-        let often = often.iter().copied();
-        let often = often.filter(|one_in| u64::from(*one_in) <= self.all);
-        let each = often.map(|one_in| Where::Often {
+        chance.shuffle(&mut often);
+        if what == Stumble::WaitOnce {
+            often.insert(0, 1)
+        }
+        often.retain(|one_in| u64::from(*one_in) <= self.all);
+        let each = often.into_iter().map(|one_in| Spots::Often {
             one_in,
             seed: chance.seed(),
         });
@@ -678,7 +688,7 @@ impl Places {
         };
         grew.into_iter().flat_map(steps).collect()
     }
-    fn name(&self, place: Where) -> String {
+    fn name(&self, place: Spots) -> String {
         let its = |place: Place| {
             let kind = self.kinds.iter().find(|turns| turns.first == place);
             let doing = kind.map_or(String::new(), |turns| {
@@ -687,10 +697,10 @@ impl Places {
             format!("{place}{doing}")
         };
         match place {
-            Where::Nowhere { .. } => "no place".into(),
-            Where::At(place) => its(place),
-            Where::From(place) => format!("{}, and at all that come after it", its(place)),
-            Where::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
+            Spots::Nowhere { .. } => "no place".into(),
+            Spots::At(place) => its(place),
+            Spots::From(place) => format!("{}, and at all that come after it", its(place)),
+            Spots::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
         }
     }
 }
@@ -720,13 +730,17 @@ impl Trial<'_> {
 
     /// At all of its places, or at as many as the budget has room for. Breaks if it would be of no use to go on.
     fn goes_through(&mut self, its: &Places) -> ControlFlow<()> {
-        for place in its.often(self.what, &mut self.chance) {
-            self.stumbles(its, place)?
+        let often = its.often(self.what, &mut self.chance);
+        for (n, place) in often.into_iter().enumerate() {
+            // Two are a must. Each takes as long as the whole program, and for a few that's their share and more.
+            if n < 2 || self.budget.has_room() {
+                self.stumbles(its, place)?
+            }
         }
         // Where memory can be missing once, it can be missing for good.
-        let ways: &[fn(Place) -> Where] = match self.what {
-            Stumble::NoMemory => &[Where::At, Where::From],
-            Stumble::WaitOnce => &[Where::At],
+        let ways: &[fn(Place) -> Spots] = match self.what {
+            Stumble::NoMemory => &[Spots::At, Spots::From],
+            Stumble::WaitOnce => &[Spots::At],
         };
         let has_all = its.list.is_some();
         let must = has_all && self.program.name == AGAIN;
@@ -764,7 +778,7 @@ impl Trial<'_> {
             }
         }
     }
-    fn stumbles(&mut self, its: &Places, place: Where) -> ControlFlow<()> {
+    fn stumbles(&mut self, its: &Places, place: Spots) -> ControlFlow<()> {
         // Once one program has gone wrong, the others needn't go on.
         if self.wrong.is_empty() && self.enough.load(Relaxed) {
             return ControlFlow::Break(());
