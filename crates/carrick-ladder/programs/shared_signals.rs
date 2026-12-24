@@ -306,8 +306,8 @@ impl Caller {
     #[track_caller]
     pub fn enough(self) {
         self.enough.add();
-        let before = blocked();
-        block_only(before | only(self.signal));
+        // Until this has blocked it, it still comes.
+        let before = block_too(self.signal);
         ended(self.child, 0);
         block_only(before)
     }
@@ -746,4 +746,15 @@ pub fn retried(mut ask: impl FnMut() -> i64) -> i64 {
             break answer;
         }
     }
+}
+/// Blocks this one too, and says what was blocked before. The signal may come meanwhile. Under `refuses calls` the call waits for whoever
+/// listens there, and then a signal ends it.
+#[track_caller]
+fn block_too(signal: u64) -> u64 {
+    let (its, mut before) = (only(signal), 0u64);
+    let [its, place] = [&raw const its as u64, &raw mut before as u64];
+    must(retried(|| {
+        call(RT_SIGPROCMASK, [BLOCK, its, place, SET_LEN])
+    }));
+    before
 }
