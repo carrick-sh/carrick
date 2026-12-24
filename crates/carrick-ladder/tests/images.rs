@@ -6,7 +6,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, FakeCpu, Host, Setup, Step},
     hosted::{CODE, LEAVE, PAGE, Slow, boot, code, launch_in, short, stop, write},
     one_each::own_errands,
-    toy::{FORK, READ_FIRST, START_BESIDE, TOY},
+    toy::{FORK, PASS, READ_FIRST, START, TOY},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_machine::RAM_BASE;
@@ -60,11 +60,14 @@ fn each_program_reads_its_own_image() {
         let none = says(&mut host, None, 4, &code(&reads));
         assert_eq!(none, [0; 24], "it has no image, and reads one");
 
-        let twice = [&[Step::Call([FORK, 0, 0])][..], &reads].concat();
+        // The container ends with the first of the two. It passes the token twice, so the other one has passed it once
+        // before that, and has written.
+        let pass = Step::Call([PASS, 0, 0]);
+        let twice = [Step::Call([FORK, 0, 0]), READ, reads[1], pass, pass, LEAVE];
         let both = says(&mut host, Some(&other), 5, &code(&twice));
         assert_eq!(both, second.repeat(2), "a copy has the same image");
         let child = code(&reads);
-        let start = |at: u64| Step::Call([START_BESIDE, at, child.len() as u64]);
+        let start = |at: u64| Step::Call([START, at, child.len() as u64]);
         let own = |at| code(&[start(at), LEAVE]);
         let at = CODE + own(0).len() as u64;
         let parent = [own(at), child.clone()].concat();
