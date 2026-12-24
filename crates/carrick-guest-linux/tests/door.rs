@@ -3,9 +3,9 @@
 use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, Argument, Dup3Fds, LinuxRegs, pieces_of};
 use carrick_linux_abi::{
-    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Feature, FromArg, Iovec, Limit, OpenFlag,
-    OpenFlags, Pid, PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64,
-    aarch64, x86_64,
+    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Feature, FromArg, Group, Iovec, Limit,
+    OpenFlag, OpenFlags, Pid, PollFd, ReadyCount, Rlimit, Session, Signal, SignalSet, Tid, Whom,
+    Word, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Record, bytes_of};
@@ -100,16 +100,18 @@ fn a_call_is_its_features_on_both_cpus() {
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4. The fourth row is
 /// #4698's.
-const SLICE: [&str; 4] = [
+const SLICE: [&str; 5] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
      rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack execve",
     "fork pipe tkill get_robust_list rseq close_range readv",
     "tgkill rt_sigpending",
+    // The table has these in slice 5. They came with whole families: SLICE2.md, 2.6.
+    "setpgid getpgid getpgrp setsid getsid",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];
+const ONLY_X86: [&str; 6] = ["arch_prctl", "dup2", "fork", "getpgrp", "pipe", "poll"];
 
 /// The names are ours, and the numbers are compared with the `libc` crate's in `carrick-linux-abi`.
 #[test]
@@ -127,7 +129,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (46, 41));
+    assert_eq!((slice.len(), on_arm.len()), (51, 45));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();
@@ -176,7 +178,7 @@ fn an_answer_changes_one_register() {
         UserVa::new(0x40_0000).unwrap(),
         UserVa::new(UserVa::END - 1).unwrap(),
     );
-    let answers: [(Answer, u64); 14] = [
+    let answers: [(Answer, u64); 16] = [
         (ByteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
         (().into(), 0),
@@ -184,6 +186,8 @@ fn an_answer_changes_one_register() {
         (Tid::new(1235).unwrap().into(), 1235),
         (Tid::first_of(Pid::new(1236).unwrap()).into(), 1236),
         (Some(Pid::FIRST).into(), 1),
+        (Group::made_by(Pid::new(1237).unwrap()).into(), 1237),
+        (Session::made_by(Pid::new(1238).unwrap()).into(), 1238),
         // `wait4` when nobody has ended yet, and `getppid` when nobody is there.
         (None::<Pid>.into(), 0),
         (Fd::new(3).unwrap().into(), 3),

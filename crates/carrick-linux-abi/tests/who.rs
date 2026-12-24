@@ -226,6 +226,33 @@ fn whom_waitid_means() {
     }
 }
 
+/// setpgid(2). Linux is asked below.
+#[test]
+fn whom_setpgid_means() {
+    let to = |who: u32, group: u32| {
+        Ok(ToGroup {
+            who: Tid::new(who),
+            group: Pid::new(group).map(Group::made_by),
+        })
+    };
+    for (who, group, want) in [
+        (0i64, 0i64, to(0, 0)),
+        (5, 0, to(5, 0)),
+        (0, 7, to(0, 7)),
+        (5, 7, to(5, 7)),
+        (5, -1, Err(Errno::EINVAL)),
+        (0, i32::MIN.into(), Err(Errno::EINVAL)),
+        (-1, 0, Err(Errno::EINVAL)),
+        (-1, -1, Err(Errno::EINVAL)),
+        (-1, 7, Err(Errno::ESRCH)),
+        // What is above says nothing.
+        (1 << 32 | 5, 1 << 32, to(5, 0)),
+    ] {
+        let got = ToGroup::new((who as u64).into(), (group as u64).into());
+        assert_eq!(got, want, "{who} to {group}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -299,6 +326,31 @@ mod linux {
             let [head, len] = [&mut head, &mut len].map(|to| (&raw mut *to).addr() as u64);
             let list = ask(host::SYS_GET_ROBUST_LIST, [who, head, len, 0]);
             assert_eq!(list, want, "{who:#x}");
+        }
+    }
+    /// Nobody has such a high number, so whatever means something is ESRCH. What isn't is EINVAL, and that comes first.
+    #[test]
+    fn linux_reads_setpgid_as_we_do() {
+        let nobody = 0x3fff_ffff;
+        for who in [nobody, u64::MAX, LOWEST, 1 << 32 | nobody] {
+            for group in [0, 1, u64::MAX, LOWEST, 1 << 32, 1 << 32 | 1] {
+                let want = match ToGroup::new(who.into(), group.into()) {
+                    Err(why) if why == Errno::EINVAL => libc::EINVAL,
+                    _ => libc::ESRCH,
+                };
+                let says = ask(host::SYS_SETPGID, [who, group, 0, 0]);
+                assert_eq!(says, want, "{who:#x} to {group:#x}");
+            }
+        }
+        for call in [host::SYS_GETPGID, host::SYS_GETSID] {
+            for (who, want) in [
+                (0, 0),
+                (1 << 32, 0),
+                (nobody, libc::ESRCH),
+                (u64::MAX, libc::ESRCH),
+            ] {
+                assert_eq!(ask(call, [who, 0, 0, 0]), want, "{who:#x}");
+            }
         }
     }
     /// This process has no children. So whatever means something is ECHILD, or EBADF for a descriptor.

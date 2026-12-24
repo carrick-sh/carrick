@@ -72,6 +72,27 @@ carrick_wire::mistakes! {
     EverybodyIsMeToo => [
         "carrick-guest-linux family::tests::whom_a_call_means" says "everybody",
         "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
+    /// A process is in a group of its own, and waits for its group, or kills it. It gets the first process's group.
+    EverybodyIsInTheFirstGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "who is in group"];
+    /// A child moves to another group, and its parent waits for that one and hears that nobody is in it.
+    AParentKnowsTheOldGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "has a child in group"];
+    /// A child moves to another group and stands at the end there, although it came to this parent before the others.
+    WhoeverMovesComesLast => ["carrick-guest-linux family::tests::what_each_wait_hears" says "whom it gets"];
+    /// Whoever made a group has ended, and a new process gets its number while others are still in that group.
+    AGroupLosesItsNumber => ["carrick-guest-linux family::tests::groups_and_sessions" says "whose number is taken"];
+    /// The same with a session.
+    ASessionLosesItsNumber => ["carrick-guest-linux family::tests::groups_and_sessions" says "whose number is taken"];
+    /// `setpgid` moves a process that isn't a child of the caller.
+    AnybodyMovesAnybody => ["carrick-guest-linux family::tests::groups_and_sessions"
+        says "a child moves that isn't its parent's"];
+    /// A child has begun a session, and its parent still moves it.
+    AChildIsFetchedFromItsSession => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// Whoever leads a session goes to another group.
+    ALeaderLeavesItsGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// `setpgid` puts somebody into a group of another session.
+    AGroupOfAnySessionWillDo => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// Whoever leads a group begins a session, and the rest of the group is in another one.
+    ALeaderBeginsASession => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setsid says"];
     /// `kill` with a group that nobody is in reaches all processes.
     AnyGroupIsOurs => [
         "carrick-guest-linux family::tests::whom_a_call_means" says "a group that nobody is in",

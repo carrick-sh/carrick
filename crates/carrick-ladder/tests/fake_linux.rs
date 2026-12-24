@@ -2233,7 +2233,7 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// five times for its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's
 /// half. That part grows with what the program has touched. Nobody has touched [`OWN`] yet: with that page there would be two
 /// more.
-const PLACES: u32 = 36;
+const PLACES: u32 = 37;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

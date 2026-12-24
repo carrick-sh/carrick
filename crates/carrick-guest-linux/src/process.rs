@@ -4,15 +4,16 @@
 //! order of its man page.
 use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, arguments,
-    family::{Got, Member, NoChild, NotNow, Wants},
+    family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
     signal,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, ParentTid, Pid, SigInfo, Signal,
-    Status, Tid, Uid, WaitOptions, WaitStatus, WaitidOptions, WaitsFor, Whom, Word,
+    ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, ParentTid, Pid, Session,
+    SigInfo, Signal, Status, Tid, ToGroup, Uid, WaitOptions, WaitStatus, WaitidOptions, WaitsFor,
+    Whom, Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
 use carrick_sync::Killed;
@@ -276,6 +277,66 @@ pub(crate) fn getppid<S: Sys>(
 pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Tid, Early> {
     // Each process has only its first thread before slice 4.
     getpid(cx, me).map(Tid::first_of)
+}
+impl From<Stays> for Early {
+    fn from(why: Stays) -> Self {
+        match why {
+            Stays::NotMine if wrong!(AStrangerIsForbidden) => Errno::EPERM.into(),
+            Stays::NotMine => Errno::ESRCH.into(),
+            Stays::NotAllowed => Errno::EPERM.into(),
+        }
+    }
+}
+arguments! {
+    pub(crate) struct SetpgidArgs { to(who, group): ToGroup }
+}
+/// setpgid(2)
+///
+/// Linux's order: a group below 0 (EINVAL), whether that is the caller or a child of its (ESRCH), and then whether it may go
+/// there (EPERM). [`Member::moves`] has the rules.
+pub(crate) fn setpgid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SetpgidArgs,
+) -> Result<(), Early> {
+    let to = args.to.read()?;
+    Ok(me.process.family.member.moves(&mut cx.at, to)?)
+}
+arguments! {
+    pub(crate) struct GetpgidArgs { who: Option<Tid> | ESRCH }
+    pub(crate) struct GetsidArgs { who: Option<Tid> | ESRCH }
+}
+/// getpgid(2). Anybody in the container may ask about anybody there, also about one that has ended.
+pub(crate) fn getpgid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: GetpgidArgs,
+) -> Result<Group, Early> {
+    Ok(belongs(cx, me, args.who.read()?)?.group)
+}
+/// getpgrp(2). Only x86-64 has it, and elsewhere the C library asks `getpgid`.
+pub(crate) fn getpgrp<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Group, Early> {
+    Ok(belongs(cx, me, None)?.group)
+}
+/// getsid(2)
+pub(crate) fn getsid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: GetsidArgs,
+) -> Result<Session, Early> {
+    Ok(belongs(cx, me, args.who.read()?)?.session)
+}
+fn belongs<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+) -> Result<Belongs, Errno> {
+    let belongs = me.process.family.member.belongs(&mut cx.at, who);
+    belongs.ok_or(Errno::ESRCH)
+}
+/// setsid(2)
+pub(crate) fn setsid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Session, Early> {
+    Ok(me.process.family.member.begins_a_session(&mut cx.at)?)
 }
 /// sched_yield(2)
 pub(crate) fn sched_yield<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {

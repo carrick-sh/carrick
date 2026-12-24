@@ -1,0 +1,16 @@
+{
+  "program": "packs",
+  "arch": "x86_64",
+  "program_sha256": "e88971c79a2cc8f8c1f23fe3a89a0e3a0e2a990baced846b4191980d0f4e53ff",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1120,
+  "stdout_sha256": "2c0a17ac34bb899c02c69033d13cfa186a24f79fb9be4548cce94b37ca12e53e",
+  "stdout": "a group, signal 0 0\n  signal 65 -22\n  a number in it that leads nobody -3\n  still there 3\n  signal 15 0\n  it was ended by signal 15\n  it was ended by signal 15\n  it was ended by signal 15\n  it's gone -3\n  signal 65 -3\n  still there 3\nthe other group, signal 9 0\n  it was ended by signal 9\n  it was ended by signal 9\n  it was ended by signal 9\na group's leader 0\n  it was ended by signal 2\n  the leader is gone -3\n  its group isn't 0\n  still there 2\n  signal 1 0\n  it was ended by signal 1\n  it was ended by signal 1\n  now it is -3\neverybody in a group has ended 0\n  signal 9 0\n  it was ended by signal 15\n  it was ended by signal 15\n  nobody is in it -3\nnobody is left in a group -3\n  still there 2\n  they are in the other one 0\n  it was ended by signal 15\n  it was ended by signal 15\nits own group, signal 0 0\n  it was ended by signal 15\n  it was ended by signal 15\n  still there 1\n  it was ended by signal 9\neverybody, from another session 1\n  it ended with 5\n  it was ended by signal 1\nanother session 0\n  everybody 0\n  it was ended by signal 2\n  nobody is left -3\nmissed as they forked 0\n  some were in the middle 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
