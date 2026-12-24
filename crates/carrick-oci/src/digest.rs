@@ -19,6 +19,7 @@ const DIGITS: usize = 64;
 pub struct Digest(Box<str>);
 
 impl Digest {
+    /// The one that a blob of these bytes has.
     pub fn of(bytes: &[u8]) -> Digest {
         let mut all = Hash::default();
         all.add(bytes);

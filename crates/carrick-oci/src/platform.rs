@@ -6,8 +6,10 @@ use std::fmt;
 /// The kind of machine that an image's programs run on. The system is always Linux.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Platform {
+    /// x86-64. Registries call it `amd64`.
     #[serde(rename = "linux/amd64")]
     Amd64,
+    /// AArch64, 64 bits.
     #[serde(rename = "linux/arm64")]
     Arm64,
 }

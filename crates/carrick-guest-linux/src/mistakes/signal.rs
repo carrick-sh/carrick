@@ -14,7 +14,7 @@ carrick_wire::mistakes! {
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
     UnblockDoesntLook => [
         "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
-        "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
+        "carrick-ladder random_signals_do_what_linux_says" says "a signal has ended a call, and the program goes on"];
     /// A thread takes what waits for its process before what waits for itself.
     ProcessBeforeThread => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what has ended it"];
     /// SIGSEGV and SIGHUP wait, and the thread takes SIGHUP first, because its number is lower.
