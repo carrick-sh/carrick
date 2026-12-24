@@ -2,8 +2,8 @@
 //! scenario takes all orders of what it lets meet, or those with a few forced switches: its line says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
-//! `carrick-mem`'s own memory and Linux's own `family.rs`, compiled in here by its path. Only the CPU, the scheduler and what
-//! is around the family are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
+//! `carrick-mem`'s own memory, and with Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Only the
+//! CPU, the scheduler and what is around those two are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
 //!
 //! **What it can't see:** memory's atomics, which aren't loom's, and an alert that is posted or read with a too weak order.
 //! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
@@ -12,10 +12,9 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
+//! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to a group beside a fork | `forks.rs` |
 //! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | `execs.rs` |
-//! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;
@@ -28,7 +27,7 @@ macro_rules! note {
     };
 }
 
-/// What `linux_family` takes from its own crate.
+/// What `linux_family` and `signal` take from their own crate.
 mod instead {
     /// As in `carrick_wire`, but its mistakes are in the list of `carrick-guest-linux`.
     macro_rules! wrong {
@@ -83,6 +82,9 @@ mod machine;
     reason = "`carrick-sync`'s own scenarios use more of it"
 )]
 mod platform;
+#[path = "../../../carrick-guest-linux/src/signal/state.rs"]
+mod signal;
+use linux_family::Remains;
 
 /// Whoever is queued sees what was done before it.
 fn queues() -> Ordering {

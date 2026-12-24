@@ -42,7 +42,7 @@ const MMAP: u64 = number(9, 222);
 const MPROTECT: u64 = number(10, 226);
 const MUNMAP: u64 = number(11, 215);
 const BRK: u64 = number(12, 214);
-const UNAME: u64 = number(63, 160);
+const FSTAT: u64 = number(5, 80);
 const EXIT_GROUP: u64 = number(231, 94);
 
 /// What isn't given is 0.
@@ -129,9 +129,9 @@ fn pages(count: u64) -> u64 {
     ];
     must(call(MMAP, ours))
 }
-/// 0 if the kernel can write there, or else its error. `uname` writes less than a page.
+/// 0 if the kernel can write there, or else its error. `fstat` writes less than a page.
 fn write_to(place: u64) -> i64 {
-    call(UNAME, [place])
+    call(FSTAT, [1, place])
 }
 
 /// One thing that is wrong with a call of `mmap`.
@@ -284,7 +284,7 @@ fn marked() {
     let place = pages(1);
     let marked = place | MARK;
     let fixed = PRIVATE | ANONYMOUS | FIXED;
-    say(b"marked, uname ", write_to(marked));
+    say(b"marked, fstat ", write_to(marked));
     let again = call(MMAP, [marked, PAGE, READ_WRITE, fixed, u64::MAX, 0]);
     say(b"marked, mmap ", again.min(0));
     say(b"marked, mprotect ", call(MPROTECT, [marked, PAGE, 1]));
