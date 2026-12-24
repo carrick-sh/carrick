@@ -14,7 +14,7 @@ use carrick_ladder::{
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, How, News, PersonalityName, StartError};
+use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
 use std::{string::String, sync::Mutex, vec, vec::Vec};
 
@@ -118,7 +118,7 @@ fn data(there: u32) -> Vec<u8> {
     put(PATH, b"/other\0");
     let words = |words: &[u32]| -> Vec<u8> {
         let words = words.iter().map(|word| u64::from(*word));
-        words.flat_map(u64::to_le_bytes).collect()
+        words.flat_map(|word| bytes_of(&word).to_vec()).collect()
     };
     put(ARGS, &words(&[TEXTS, there, 0]));
     put(ENV, &words(&[TEXTS + 0x20, 0]));
