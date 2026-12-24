@@ -18,4 +18,6 @@ carrick_wire::mistakes! {
     AHoleLosesTheCount => ["carrick-ladder random_bytes_stop_at_a_hole" says "carrick's answers to"];
     /// A long `getrandom` keeps its CPU to the end. So others wait, and it hears of a kill only then.
     RandomNeverBreathes => ["carrick-ladder a_kill_ends_a_long_getrandom" says "it went on to the end"];
+    /// A new program's locks would be looked for where the old one had its own.
+    TheOldLocksStay => ["carrick-ladder what_an_exec_resets" says "after: a list of locks: yes"];
 }

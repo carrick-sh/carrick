@@ -39,6 +39,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 }
 const WRITE: u64 = number(1, 64);
 const EXECVE: u64 = number(59, 221);
+const PRLIMIT64: u64 = number(302, 261);
 const EXIT_GROUP: u64 = number(231, 94);
 
 fn call(n: u64, [first, second, third]: [u64; 3]) -> i64 {
@@ -46,13 +47,13 @@ fn call(n: u64, [first, second, third]: [u64; 3]) -> i64 {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: none of these calls changes this program's memory.
     unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") first, in("rsi") second, in("rdx") third,
+        asm!("syscall", inlateout("rax") n => answer, in("rdi") first, in("rsi") second, in("rdx") third, in("r10") 0u64,
             lateout("rcx") _, lateout("r11") _)
     }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: none of these calls changes this program's memory.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") first => answer, in("x1") second, in("x2") third)
+        asm!("svc #0", in("x8") n, inlateout("x0") first => answer, in("x1") second, in("x2") third, in("x3") 0u64)
     }
     answer
 }
@@ -340,6 +341,51 @@ extern "C" fn main(_: *const u64) -> ! {
         NULL,
         list(env, times(most, NOWHERE)),
     );
+
+    // Another stack limit, and as much as there may be then. The strings and the path have to fit on a short stack besides.
+    let path = c"/no_program".to_bytes_with_nul().len();
+    let (kib, mib) = (1 << 10, 1 << 20);
+    for (stack, words, longest) in [
+        (mib, "1 MiB of stack, as much as there may be", mib / 4),
+        (mib, "1 MiB of stack, one more", mib / 4 + 1),
+        (
+            256 * kib,
+            "256 KiB of stack, as much as there may be",
+            128 * kib,
+        ),
+        (256 * kib, "256 KiB of stack, one more", 128 * kib + 1),
+        (
+            65 * kib,
+            "65 KiB of stack, as much as there may be",
+            64 * kib,
+        ),
+        (65 * kib, "65 KiB of stack, one more", 64 * kib + 1),
+        (
+            20 * mib,
+            "20 MiB of stack, as much as there may be",
+            5 * mib,
+        ),
+        (20 * mib, "20 MiB of stack, one more", 5 * mib + 1),
+        (
+            64 * mib,
+            "64 MiB of stack, as much as there may be",
+            6 * mib,
+        ),
+        (64 * mib, "64 MiB of stack, one more", 6 * mib + 1),
+    ] {
+        const RLIMIT_STACK: u64 = 3;
+        let limit = [stack as u64, u64::MAX];
+        if call(PRLIMIT64, [0, RLIMIT_STACK, limit.as_ptr() as u64]) != 0 {
+            exit(2)
+        }
+        // As many of 64 KiB as leave something for the last one, which is as long as all of them can still be.
+        const HALF: usize = STRING / 2;
+        let whole = (longest - path - 8) / (HALF + 8);
+        let whole = whole - usize::from((longest - path - 8) == whole * (HALF + 8));
+        let last = longest - path - 8 - whole * (HALF + 8);
+        let strings = times(whole, good(HALF)).chain([good(last)]);
+        ask(words, file, list(args, strings), NULL);
+    }
 
     exit(0)
 }

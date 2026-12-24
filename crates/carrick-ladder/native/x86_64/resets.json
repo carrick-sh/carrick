@@ -1,0 +1,19 @@
+{
+  "program": "resets",
+  "arch": "x86_64",
+  "program_sha256": "05c17a9433c9c9e1f898215e359c7a4f9f26ca154807f3f1a78558c89a4a5475",
+  "brings": {
+    "resets": "05c17a9433c9c9e1f898215e359c7a4f9f26ca154807f3f1a78558c89a4a5475"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 937,
+  "stdout_sha256": "a9d0385a9c740a7ae8f7f2eb28eda9010783d9d07e7c57d502c2274885d887ec",
+  "stdout": "at first: held back: 0\nat first: another stack: 0 bytes, flags 2, nowhere\nat first: a list of locks: no\nat first: umask: 18\nat first: open files: 1024\nat first: stack: 8388608\nbefore: signal 10: a handler, flags 335544324, mask 16384, and a place to return to\nbefore: signal 12: ignored, flags 335544320, mask 1, and a place to return to\nbefore: signal 15: as at a start, flags 268435456, mask 512\nbefore: signal 17: ignored, flags 2, mask 0\nbefore: signal 64: a handler, flags 0, mask 0\nbefore: held back: 9223372036854777857\nbefore: another stack: 65536 bytes, flags 0, somewhere\nbefore: a list of locks: yes\nbefore: umask: 23\nbefore: open files: 100\nbefore: stack: 4194304\nafter: signal 12: ignored, flags 0, mask 0\nafter: signal 17: ignored, flags 0, mask 0\nafter: held back: 9223372036854777857\nafter: another stack: 0 bytes, flags 2, nowhere\nafter: a list of locks: no\nafter: umask: 23\nafter: open files: 100\nafter: stack: 4194304\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

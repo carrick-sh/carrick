@@ -187,6 +187,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("execs"),
     linux("fresh"),
     linux("often"),
+    linux("resets"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -371,6 +372,10 @@ const SLICE_2: &[Case] = &[
         args: &["2000"],
         brings: &["often"],
         ..Case::plain("often")
+    },
+    Case {
+        brings: &["resets"],
+        ..Case::plain("resets")
     },
     Case::plain("kills"),
     Case {

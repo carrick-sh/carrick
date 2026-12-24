@@ -34,12 +34,12 @@ use crate::{
     linux::{Early, LinuxThread},
     load::{first_stack, parse, place},
 };
-use carrick_arch::{Arch, UserRegs};
+use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, File, Payload, Told};
+use carrick_linux_abi::{Errno, File, Limit, Payload, Told};
 use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
 use carrick_sync::{At, Current, Top};
-use carrick_wire::{StartError, must, stop, wrong};
+use carrick_wire::{StartError, index, must, stop, wrong};
 use core::ffi::CStr;
 
 /// The files that came with the launch, which the first program and all its children can run. Slice 3 has a container's
@@ -123,11 +123,12 @@ where
         args: args.args.read(),
         env: args.env.read(),
     };
+    let most = Most::on(me.process.start.stack(&mut cx.at).soft);
     if wrong!(ListsBeforeTheFile) {
-        lists.measure(cx, path)?;
+        lists.measure(cx, path, most)?;
     }
     let file = look_up(&files, path)?;
-    let told = lists.measure(cx, path)?;
+    let told = lists.measure(cx, path, most)?;
     if wrong!(ClosesTooEarly) {
         me.process.files.open.close_for_exec(&mut cx.at)
     }
@@ -186,28 +187,29 @@ const SHORT: &str = "at most as long as a piece";
 const LONGEST_PATH: usize = 4096;
 /// `MAX_ARG_STRLEN`: how long one string may be, with its zero.
 const LONGEST_STRING: usize = 128 << 10;
-/// How much a program may give to a new one if its stack may get so long.
+/// How much a program may give to a new one whose stack may get so long.
+#[derive(Clone, Copy)]
 struct Most {
     /// All strings, the path, and 8 bytes for each string.
     ///
     /// Bare: a count of bytes.
     all: usize,
-    /// The strings, the path and 8 bytes. Linux puts these on the new stack first, and that is no longer than it may be.
+    /// All strings, the path, and 8 bytes once. For a short stack this is less.
     ///
     /// Bare: a count of bytes.
     strings: usize,
 }
 impl Most {
     fn on(stack: Limit) -> Most {
-        let stack = usize::try_from(stack.0).unwrap_or(usize::MAX);
-        let quarter = stack / 4;
+        let stack = index(stack.0);
+        let quarter = if wrong!(TheFirstLimitHolds) {
+            2 << 20
+        } else {
+            stack / 4
+        };
         Most {
-            all: if wrong!(TheFirstLimitHolds) {
-                2 << 20
-            } else {
-                quarter.clamp(LONGEST_STRING, 6 << 20)
-            },
-            strings: (stack & !PAGE_MASK).max(PAGE),
+            all: quarter.clamp(LONGEST_STRING, 6 << 20),
+            strings: stack.saturating_sub(stack % PAGE).max(PAGE),
         }
     }
 }
@@ -247,37 +249,59 @@ struct Lists {
 }
 impl Lists {
     /// How much there is, if it isn't too much.
-    fn measure<S: Sys>(&self, cx: &mut Cx<'_, S>, path: &CStr) -> Result<Told, Early> {
+    fn measure<S: Sys>(&self, cx: &mut Cx<'_, S>, path: &CStr, most: Most) -> Result<Told, Early> {
         let args = count(cx, &self.args)?;
         let env = count(cx, &self.env)?;
         // A program without any argument gets an empty one, and that counts like the others.
-        let mut strings = args.max(1).saturating_add(env);
+        let mut pointers = args.max(1).saturating_add(env);
         if wrong!(NullsCount) {
-            strings = strings.saturating_add(2)
+            pointers = pointers.saturating_add(2)
         }
-        let mut all = Total(path.to_bytes_with_nul().len());
-        all.add(strings.saturating_mul(size_of::<u64>()))?;
-        let Total(before) = all;
+        let mut total = Total {
+            strings: 0,
+            others: path.to_bytes_with_nul().len(),
+            pointers: pointers.saturating_mul(size_of::<u64>()),
+            most,
+        };
+        total.add(0)?;
         // Of two mistakes Linux finds the one that comes later.
         if wrong!(ArgumentsBeforeTheRest) {
-            Total(before).add_strings(cx, &self.args, args)?
+            let mut first = total;
+            first.add_strings(cx, &self.args, args)?
         }
-        all.add_strings(cx, &self.env, env)?;
-        all.add_strings(cx, &self.args, args)?;
-        let bytes = all.0.saturating_sub(before);
+        total.add_strings(cx, &self.env, env)?;
+        total.add_strings(cx, &self.args, args)?;
+        let bytes = total.strings;
         if args == 0 && !wrong!(AnEmptyOneIsFree) {
-            all.add(1)?
+            total.add(1)?
         }
         Ok(Told { args, env, bytes })
     }
 }
-/// How many bytes there are so far, and never more than [`LONGEST`].
-struct Total(usize);
+/// How much there is so far, and never more than there may be.
+#[derive(Clone, Copy)]
+struct Total {
+    /// Bare: a count of bytes.
+    strings: usize,
+    /// The path.
+    ///
+    /// Bare: a count of bytes.
+    others: usize,
+    /// All of them.
+    ///
+    /// Bare: a count of bytes.
+    pointers: usize,
+    most: Most,
+}
 impl Total {
+    /// Another string.
+    ///
     /// Bare: a count of bytes.
     fn add(&mut self, more: usize) -> Result<(), Errno> {
-        self.0 = self.0.saturating_add(more);
-        let fits = self.0 <= LONGEST;
+        self.strings = self.strings.saturating_add(more);
+        let bytes = self.strings.saturating_add(self.others);
+        let fits = bytes.saturating_add(self.pointers) <= self.most.all
+            && bytes.saturating_add(size_of::<u64>()) <= self.most.strings;
         fits.then_some(()).ok_or(Errno::E2BIG)
     }
     /// The first `n` strings of `list`, from the last of them to the first.

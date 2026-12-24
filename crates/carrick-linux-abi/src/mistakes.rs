@@ -50,7 +50,7 @@ carrick_wire::mistakes! {
     /// `poll` says that whatever was asked for is ready.
     OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
     /// A new program has the old one's handlers, and nothing is where they were.
-    HandlersSurviveAnExec => ["carrick-ladder what_an_exec_resets" says "SIGUSR1: a handler"];
+    HandlersSurviveAnExec => ["carrick-ladder what_an_exec_resets" says "after: signal 10: a handler"];
     /// A stack for signals that is disabled and in use at the same time.
     DisabledAndOnIt => ["carrick-linux-abi a_stack_is_wanted_or_not" says "flags 0x3"];
     /// `waitid` for child 0 is taken for the caller's own group, as with `wait4`.

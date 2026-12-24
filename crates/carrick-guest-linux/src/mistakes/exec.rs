@@ -18,4 +18,6 @@ carrick_wire::mistakes! {
         "carrick-guest-linux exec::tests::whose_page_it_is_decides" says "and not with fewer"];
     /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
     OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
+    /// How much a program may give to a new one doesn't follow its stack limit.
+    TheFirstLimitHolds => ["carrick-ladder what_an_exec_refuses" says "1 MiB of stack, one more: -8"];
 }

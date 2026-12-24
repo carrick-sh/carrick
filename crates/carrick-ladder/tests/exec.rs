@@ -110,6 +110,15 @@ fn what_a_new_program_finds() {
         }
     })
 }
+/// Handlers, the other stack and the list of locks go. What is ignored or held back stays so, and so do the limits.
+#[test]
+fn what_an_exec_resets() {
+    alone(|| {
+        let machine = machine(1);
+        as_on_linux(&machine, case("resets"));
+        stop(machine);
+    })
+}
 /// The smallest machine that has room for a program, as in `tests/ladder.rs`. Less than 4 MiB are free, and that is 2 KiB for
 /// each of 2,000 programs.
 const SMALL: u64 = 20 << 20;
