@@ -72,7 +72,7 @@ const NOT_HERE: [(&str, &str); 2] = [
 ];
 
 /// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
-const SLICE_2: [&str; 2] = ["null", "descriptors"];
+const SLICE_2: [&str; 3] = ["null", "descriptors", "manyfiles"];
 
 #[test]
 fn every_listed_program_ran() {
@@ -513,6 +513,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
+        // It came without a path, so it can't become anything.
+        Call::Execve => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,

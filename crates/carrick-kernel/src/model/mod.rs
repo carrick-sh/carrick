@@ -1,5 +1,5 @@
-//! The model `families` of `SLICE2.md` section 5: processes that fork, end and are ended. Each scenario takes
-//! all orders of what it lets meet, or those with a few forced switches: its line says which.
+//! The model `families` of `SLICE2.md` section 5: processes that fork, become another program, end and are ended. Each
+//! scenario takes all orders of what it lets meet, or those with a few forced switches: its line says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
 //! `carrick-mem`'s own memory and Linux's own `family.rs`, compiled in here by its path. Only the CPU, the scheduler and what
@@ -14,7 +14,7 @@
 //! |---|---|
 //! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
 //! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
-//! | 16, `exec` beside a kill | comes with F5 |
+//! | 16, `exec` beside a kill | `execs.rs` |
 //! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -51,6 +51,23 @@ mod instead {
 }
 use instead::{fewer_in_the_model, tests_beside, wrong};
 
+/// Runs each with a lock for each gate, and with the one lock that the kernel has. One limit is for both, or each has its own.
+macro_rules! scenarios {
+    ($($name:ident = $order:expr, $limit:expr;)*) => {
+        scenarios! { $($name = $order, $limit, $limit;)* }
+    };
+    ($($name:ident = $order:expr, $many:expr, $one:expr;)*) => {
+        /// One order of each.
+        struct Holds<const ONE: bool>;
+        impl<const ONE: bool> Holds<ONE> {
+            $(fn $name() { whole($order) })*
+        }
+        mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $many;)* } }
+        mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $one;)* } }
+    };
+}
+
+mod execs;
 mod exits;
 mod family;
 mod forks;

@@ -103,7 +103,7 @@ const SLICE: [&str; 4] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
-     rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
+     rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack execve",
     "fork pipe tkill get_robust_list rseq close_range readv",
     // The table has these in slice 5. They came with whole families: SLICE2.md, 2.6.
     "setpgid getpgid getpgrp setsid getsid",
@@ -127,7 +127,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (48, 42));
+    assert_eq!((slice.len(), on_arm.len()), (49, 43));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();
