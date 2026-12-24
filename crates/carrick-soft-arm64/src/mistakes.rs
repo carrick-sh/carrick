@@ -41,7 +41,7 @@ carrick_wire::mistakes! {
     /// A translated load or store doesn't look whether the stack pointer is a multiple of 16.
     OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A loop in one block looks for itself in the table each time.
-    LoopsLookForThemselves => ["carrick-soft-arm64 a_loop_in_one_block_goes_straight_back" says "it looked for itself"];
+    LoopsLookForThemselves => ["carrick-soft-arm64 translate::inline_pair_tests::a_loop_in_one_block_goes_straight_back" says "it looked for itself"];
     /// The same for an exclusive window, which has a check of its own.
     OddStackWindowIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A block goes, and a link to it still holds its memory.
