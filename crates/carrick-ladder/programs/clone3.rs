@@ -47,6 +47,15 @@ fn asks(args: CloneArgs) -> i64 {
     clone3(at(&args), LEN)
 }
 const FORK: CloneArgs = CloneArgs::FORK;
+/// A child does this. It has no children itself, whatever this program has, so that a wait for any child asks about its own.
+fn without_children(does: fn()) {
+    let child = fork();
+    if child == 0 {
+        does();
+        exit(0)
+    }
+    ended(child, 0)
+}
 
 /// As much as a program may give, and one byte more.
 #[repr(C, align(4096))]
@@ -343,7 +352,7 @@ fn main(start: Start) {
     match start.part {
         b"" => {
             lengths();
-            mistakes();
+            without_children(mistakes);
             places();
             stacks();
             handlers();

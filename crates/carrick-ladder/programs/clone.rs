@@ -65,6 +65,15 @@ fn wait(child: i64, options: u64) -> i64 {
     must(if status == 0 { 0 } else { -i64::from(status) });
     is(answer, child as u64)
 }
+/// A child does this. It has no children itself, whatever this program has, so that a wait for any child asks about its own.
+fn without_children(does: fn()) {
+    let child = fork();
+    if child == 0 {
+        does();
+        exit(0)
+    }
+    ended(child, 0)
+}
 fn number() -> AtomicU32 {
     AtomicU32::new(7)
 }
@@ -841,12 +850,12 @@ fn signals() {
 fn main(start: Start) {
     match start.part {
         b"" => {
-            mistakes();
+            without_children(mistakes);
             signal_at_the_end();
             numbers();
             without_effect();
         }
-        b"pidfd" => pidfd(),
+        b"pidfd" => without_children(pidfd),
         b"shares" => shares(),
         b"parent" => parent(),
         b"vfork" => vfork(start.path),
