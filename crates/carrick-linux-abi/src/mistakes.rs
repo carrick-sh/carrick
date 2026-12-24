@@ -14,6 +14,8 @@ carrick_wire::mistakes! {
         says "the rules say Err(OutOfReach"];
     /// `AT_PHDR` says where a program's headers would be if it hadn't been moved.
     HeadersStayBehind => ["carrick-linux-abi a_moved_program_hears_where_it_is" says "its headers"];
+    /// A program that only its group may run, or only everybody else, can be run by nobody.
+    OnlyItsOwnerRunsIt => ["carrick-linux whoever_may_run_it_counts" says "mode 1 runs: false"];
     /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
     /// the place where its number goes, and the other way round.
     ArmsArgumentsAsOnX86 => [
@@ -63,6 +65,25 @@ carrick_wire::mistakes! {
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
+    /// A program maps memory to run code in, and can't run it.
+    MappedCodeCantRun => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mmap takes 0x4"];
+    /// `mprotect` changes something although it doesn't know what it was asked for.
+    MprotectTakesAnyRight => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mprotect takes 0x10"];
+    /// The last bytes of a mapping that aren't a whole page aren't there.
+    AByteMoreIsNoPage => ["carrick-linux-abi a_length_is_in_whole_pages" says "1 bytes"];
+    /// A length that wraps around once it's in large pages is only too long.
+    ALargeLengthNeverWraps => ["carrick-linux-abi a_length_in_large_pages" says "0xffffffffffe00001 bytes",
+        "carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A file is mapped from another place than the program has said.
+    AnyOffsetWillDo => ["carrick-linux-abi an_offset_is_a_whole_page" says "offset 0x1"];
+    /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
+    AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
+    /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
+    NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
+    /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
+    ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
+    /// A program that waives the promise of memory gets the limit all the same.
+    NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.

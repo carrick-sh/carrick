@@ -1,7 +1,7 @@
 //! How many copies there are between a program and the kernel: one for a record, and whoever checks it checks that copy.
 //! One for each piece of a `write` too, from the program's memory to where the host takes them. A copy from one place in
 //! the kernel to another isn't counted.
-use carrick_arch::{Arch, Pages, Rights, UserVa};
+use carrick_arch::{Arch, Pages, Rights, UserVa, VaRange};
 use carrick_cpu_x86::Regs;
 use carrick_guest_linux::{Arguments, LinuxRegs, NotCopied, Place, PlaceOrNull, arguments};
 use carrick_kernel::{
@@ -12,10 +12,10 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step},
     hoard::{Free, Hoard},
     hosted::{CODE, EXITED, LEAVE, PAGE, Slow, boot_with, code, launch, stop},
-    toy::{EXIT, TOY, Toy, ToyRegs, load_code},
+    toy::{EXIT, TOY, Toy, ToyRegs, load_code, map_pages},
 };
 use carrick_linux_abi::{Limit, Rlimit, Word};
-use carrick_mem::{Mapped, NewMapping, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, News, PersonalityName, StartError, bytes_of};
 
@@ -64,16 +64,15 @@ where
         Ok(Roles { process, thread })
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let room = NewMapping {
-            at: UserVa::new(ROOM),
+        let room = VaRange {
+            start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
             pages: Pages(1),
-            rights: Rights {
-                write: true,
-                execute: false,
-            },
-            what: Mapped::Private(None),
         };
-        let mapped = cx.space.map(&mut cx.at, &cx.me, room);
+        let rights = Rights {
+            write: true,
+            execute: false,
+        };
+        let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
         mapped.or(Err(StartError::NoMemory))?;
         load_code(cx, &what.payload)
     }
@@ -223,7 +222,7 @@ fn a_record_is_copied_once() {
 mod on_carrick {
     use carrick::{Machine, System};
     use carrick_arch::PAGE;
-    use carrick_bare::{alone, build_kernel};
+    use carrick_bare::{HangLimit, alone, build_kernel};
     use carrick_elf::Machine as Cpu;
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
@@ -233,10 +232,13 @@ mod on_carrick {
     use carrick_wire::{Count, How};
     use std::time::Duration;
 
+    /// Far longer than it takes.
+    const LIMIT: HangLimit = HangLimit::secs(30);
+
     /// The stream takes a piece whole or not at all, so nobody has to look at it before.
     #[test]
     fn a_write_copies_each_piece_once() {
-        alone(Duration::from_secs(30), || {
+        alone(LIMIT, || {
             let host = TargetArch::host().expect("one of our two CPUs");
             let file = committed_bytes(&ASKS, host).expect("its file");
             let (cpu, write) = if cfg!(target_arch = "x86_64") {
@@ -252,7 +254,7 @@ mod on_carrick {
             let life = |len: usize| {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
-                let machine = machine.start(Duration::from_secs(15)).expect("a machine");
+                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
                 // As long in both, so that the program's stack is the same.
                 let call = format!("call:{write:x},1,{from:x},{len:04x}");
                 let running = machine.run(launch_file(file.clone(), "asks", &[&call]));

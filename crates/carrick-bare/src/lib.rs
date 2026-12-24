@@ -197,6 +197,14 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "x86_stacks_arent_global",
+        rule: TestRule::Done(CountRule::FirstCpu),
+    },
+    TestSpec {
+        name: "x86_every_cpu_starts_with_a_table",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
         name: "x86_unknown_interrupt",
         rule: TestRule::Fatal,
     },

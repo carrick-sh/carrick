@@ -8,6 +8,8 @@
 //!   what was there when the flush began, because it may have looked again at once.
 //! - *An entry that is new* counts once somebody has published it. Until then a CPU may have seen it or not. So
 //!   of those that it meets, the first isn't there, the second is, and so on.
+//! - *A table that is gone* is still there for a CPU, until somebody has waited for a flush of any page that it was for.
+//!   Until then its frame is nobody else's.
 //! - *A CPU that has found nothing* may have looked long before it says so. So it goes on finding nothing until it has
 //!   a barrier of its own, though another CPU has published the entry meanwhile: an Arm CPU without FEAT_ETS2 may
 //!   do that. Entering a program is a barrier, and so are a flush and `publish_entries`.
@@ -104,7 +106,12 @@ impl Drop for FakeRoot {
     fn drop(&mut self) {
         let mut spaces = spaces();
         // Its tables have to be there still, because a CPU could look until now.
-        each_page(self.table, |_, _, _| {});
+        let gone = each_page(self.table, |_, _, _| {});
+        let is_over = gone.is_empty() || !self.used.load(Relaxed);
+        assert!(
+            is_over,
+            "a space goes, and nobody has flushed since a table went"
+        );
         spaces.there.remove(&self.space);
         drop(spaces);
         for cpu in &machine().cpus {
@@ -141,7 +148,7 @@ impl Spaces {
     /// It can't tell which CPU wrote an entry, so it publishes them all.
     fn publish(&mut self) {
         for space in self.there.values_mut() {
-            each_page(space.first, |page, now, found| {
+            let gone = each_page(space.first, |page, now, found| {
                 if found.load(Relaxed) == 0 || !space.used {
                     found.store(now, Release);
                     // A flush that is still to end has only seen what was there before.
@@ -149,7 +156,10 @@ impl Spaces {
                         space.flushed.insert(page, self.flushes);
                     }
                 }
-            })
+            });
+            if !space.used {
+                gone.iter().rev().for_each(Gone::forget)
+            }
         }
     }
 }
@@ -170,9 +180,39 @@ fn beside(area: &GuestRam, frame: Frame) -> NonNull<u8> {
     // SAFETY: as long as RAM, where the frame is.
     unsafe { area.mapping().0.add(at) }
 }
+/// A table that no entry names any more, but a CPU may still go through it.
+struct Gone {
+    table: Frame,
+    /// Those that were found through it.
+    pages: Range<u64>,
+    /// Where CPUs still find its name.
+    name: &'static AtomicU64,
+}
+impl Gone {
+    fn is_nobody_elses(&self) {
+        let mut entries = in_ram(self.table).iter();
+        let empty = entries.all(|entry| entry.load(Acquire) == 0);
+        assert!(
+            empty,
+            "a CPU may still go through a table that is somebody else's"
+        );
+    }
+    /// Every CPU has flushed. What is in this one has to be gone before.
+    fn forget(&self) {
+        let mut found = as_found(self.table).iter();
+        let empty = found.all(|entry| entry.load(Relaxed) == 0);
+        assert!(
+            empty,
+            "a table went, and a CPU may still have one of its pages"
+        );
+        self.name.store(0, Release)
+    }
+}
 /// Gives `each` what the entry of every page says now, and what CPUs find instead, but for those where both say
-/// nothing. CPUs find every table that there is from now on. The caller has [`spaces`].
-fn each_page(first: Frame, mut each: impl FnMut(Page, u64, &AtomicU64)) {
+/// nothing. CPUs find every table that there is from now on. Returns those that are gone, each before the ones that it named.
+/// The caller has [`spaces`].
+fn each_page(first: Frame, mut each: impl FnMut(Page, u64, &AtomicU64)) -> Vec<Gone> {
+    let mut all_gone = Vec::new();
     let mut todo = vec![(3, 0, first)];
     while let Some((level, start, table)) = todo.pop() {
         let programs = if level == 3 { PROGRAMS } else { ENTRIES };
@@ -186,10 +226,24 @@ fn each_page(first: Frame, mut each: impl FnMut(Page, u64, &AtomicU64)) {
                 each(Page(n), now, found);
                 continue;
             }
-            let Entry::Table(next) = FakePte::decode(now) else {
-                panic!("a table is gone, and its space is still there")
+            let Entry::Table(next) = FakePte::decode(if now == 0 { old } else { now }) else {
+                panic!("a page is where a table should be")
             };
-            if old == 0 {
+            if now == 0 {
+                let each_has = (ENTRIES as u64).pow(level);
+                let gone = Gone {
+                    table: next,
+                    pages: n * each_has..(n + 1) * each_has,
+                    name: found,
+                };
+                gone.is_nobody_elses();
+                all_gone.push(gone)
+            } else if old != 0 {
+                assert_eq!(
+                    now, old,
+                    "a table takes the place of another, and nobody has flushed"
+                )
+            } else {
                 // It may be left from another space's table.
                 as_found(next)
                     .iter()
@@ -199,6 +253,7 @@ fn each_page(first: Frame, mut each: impl FnMut(Page, u64, &AtomicU64)) {
             todo.push((level - 1, n * ENTRIES as u64, next))
         }
     }
+    all_gone
 }
 /// The entry for `page` in tables that lie at `at`. `None` if a table is missing on the way.
 fn entry(
@@ -380,6 +435,7 @@ pub struct SpaceFlush {
     number: u64,
     /// What was there.
     seen: Vec<(Page, u64)>,
+    gone: Vec<Gone>,
 }
 pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
     let mut spaces = spaces();
@@ -391,6 +447,7 @@ pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
         pages: start..start + range.pages.0 as u64,
         number: spaces.flushes,
         seen: Vec::new(),
+        gone: Vec::new(),
     };
     flush.look(root.table);
     FakeFlush::Pages(flush)
@@ -398,11 +455,14 @@ pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
 impl SpaceFlush {
     fn look(&mut self, first: Frame) {
         self.seen.clear();
-        each_page(first, |page, now, _| {
+        self.gone = each_page(first, |page, now, _| {
             if self.pages.contains(&page.0) {
                 self.seen.push((page, now))
             }
-        })
+        });
+        let ours = &self.pages;
+        self.gone
+            .retain(|gone| gone.pages.start < ours.end && ours.start < gone.pages.end)
     }
     fn wait(mut self) {
         let mut spaces = spaces();
@@ -410,6 +470,7 @@ impl SpaceFlush {
             if wrong!(AFlushLooksWhenItIsOver) {
                 self.look(space.first)
             }
+            self.gone.iter().for_each(Gone::is_nobody_elses);
             for (page, was) in self.seen {
                 let last = space.flushed.entry(page).or_default();
                 // Whoever has waited for a later one has nothing from before that. And what is new since this
@@ -420,6 +481,7 @@ impl SpaceFlush {
                     found.expect("it had a table").store(was, Release)
                 }
             }
+            self.gone.iter().rev().for_each(Gone::forget)
         }
         drop(spaces);
         barrier();
@@ -440,9 +502,12 @@ impl SpaceFlush {
 /// # Safety
 /// As [`Arch::read_user`].
 pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
-    let read = |program: &Racy<'_>, ours: &Racy<'_>| program.move_to(ours);
     // SAFETY: the caller's.
-    unsafe { copy(from, to, len, Access::Read, read) }
+    let ours = unsafe { Racy::new(NonNull::new(to).expect("kernel memory"), len) };
+    copy(from, len, Access::Read, |program, done| {
+        let ours = ours.part(done, program.len());
+        program.move_to(&ours.expect("a part of the copy"))
+    })
 }
 /// Whoever looks after this sees what we did before. Two CPUs that publish hear of each other too, which is
 /// more than they may count on.
@@ -469,24 +534,25 @@ pub(super) fn publish_code(frame: Frame) {
 /// # Safety
 /// As [`Arch::write_user`].
 pub(super) unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
-    let write = |program: &Racy<'_>, ours: &Racy<'_>| ours.move_to(program);
+    let from = NonNull::new(from.cast_mut()).expect("kernel memory");
     // SAFETY: the caller's.
-    unsafe { copy(to, from.cast_mut(), len, Access::Write, write) }
+    let ours = unsafe { Racy::new(from, len) };
+    copy(to, len, Access::Write, |program, done| {
+        let ours = ours.part(done, program.len());
+        ours.expect("a part of the copy").move_to(program)
+    })
+}
+/// As [`Arch::write_user_bytes`]. It needs no promise, because it looks up each page itself.
+pub(super) fn write_user_bytes(to: UserVa, from: &[u8]) -> usize {
+    copy(to, from.len(), Access::Write, |program, done| {
+        program.copy_from(&from[done..][..program.len()])
+    })
 }
 /// How many bytes are left. As on arm64, it goes word by word where the program's address allows it, and else byte
-/// by byte. A flush may come between any two, so one copy may have parts of two pages.
-///
-/// # Safety
-/// `ours` has `len` bytes, as [`Racy::new`] wants them.
-unsafe fn copy(
-    program: UserVa,
-    ours: *mut u8,
-    len: usize,
-    access: Access,
-    piece: impl Fn(&Racy<'_>, &Racy<'_>),
-) -> usize {
+/// by byte. A flush may come between any two, so one copy may have parts of two pages. `piece` gets the program's side of
+/// each, and how many bytes came before.
+fn copy(program: UserVa, len: usize, access: Access, piece: impl Fn(&Racy<'_>, usize)) -> usize {
     const WORD: usize = size_of::<u64>();
-    let ours = NonNull::new(ours).expect("kernel memory");
     let mut done = 0;
     while done < len {
         let at = program.get() + done as u64;
@@ -498,9 +564,7 @@ unsafe fn copy(
         } else {
             1
         };
-        // SAFETY: inside what the caller gave us.
-        let ours = unsafe { Racy::new(ours.add(done), most) };
-        let refused = reach(at, most, access, |program| piece(&program, &ours)).is_err();
+        let refused = reach(at, most, access, |program| piece(&program, done)).is_err();
         if refused && !wrong!(ACopyJumpsOverAHole) {
             break;
         }
