@@ -256,6 +256,9 @@ fn every_source_is_on_a_list() {
 /// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
 /// times, and then once without each call that the program makes. Then it prints the new record and fails.
 /// With `CARRICK_RECORD=all` it does so for all of them.
+///
+/// GitHub stops a job at its limit, and then nobody sees the records that it had printed. So after five minutes it takes no more
+/// new ones, and names those that it left. They are still missing, so the test fails, and the next run takes them.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
@@ -267,9 +270,13 @@ fn the_records_are_what_linux_says() {
                 Mutex,
                 atomic::{AtomicUsize, Ordering::Relaxed},
             },
-            time::Duration,
+            time::{Duration, Instant},
         };
 
+        /// The job on arm64 has ten minutes, and it builds first.
+        const ASKS_FOR: Duration = Duration::from_secs(5 * 60);
+
+        let begun = Instant::now();
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
         let now = Linux::taken(arch).expect("the runner's files are committed");
@@ -294,6 +301,9 @@ fn the_records_are_what_linux_says() {
                         Err(why) => say(format!("{}: {why:?}", case.name)),
                     }
                     return;
+                }
+                if !again && begun.elapsed() > ASKS_FOR {
+                    return say(format!("{}: no time was left to ask", case.name));
                 }
                 let record = linux.run_often(case).and_then(|run| {
                     let record = NativeRecord {
