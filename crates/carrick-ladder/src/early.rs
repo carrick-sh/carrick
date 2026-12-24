@@ -2,7 +2,7 @@
 //! that we have is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
 //! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
-//! from `native/recorded-only` to the others.
+//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded.
 //!
 //! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
@@ -11,6 +11,7 @@
 use crate::images::Official;
 use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
 use carrick_wire::wrong;
+use std::collections::BTreeSet;
 
 /// What programs find beside themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub struct Early {
     pub cases: &'static [Case],
     /// The page gives them to this slice, and they aren't here. Each with the reason.
     pub not_ready: &'static [(&'static str, &'static str)],
+    /// The cases that ask for something that this slice doesn't bring, each with the reason. Its programs can pass without them, and then
+    /// this slice isn't early any more.
+    pub later: &'static [(&'static str, &'static str)],
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
@@ -61,6 +65,20 @@ impl Early {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
         cases.filter(move |case| case.ours().is_none_or(|spec| spec.is_for(arch)))
+    }
+    /// The calls that keep this slice early: `calls_of` says which ones each case makes, and `ours` which ones carrick has.
+    pub fn missing(
+        &self,
+        arch: TargetArch,
+        ours: &BTreeSet<u32>,
+        calls_of: impl Fn(&Case) -> Vec<u32>,
+    ) -> BTreeSet<u32> {
+        let is_later = |case: &Case| self.later.iter().any(|(name, _)| *name == case.name);
+        let its = self.cases(arch);
+        its.filter(|case| !is_later(case) || wrong!(ACaseForLaterCounts))
+            .flat_map(calls_of)
+            .filter(|call| !ours.contains(call))
+            .collect()
     }
 }
 
@@ -141,6 +159,7 @@ const SLICE_3: Early = Early {
         Case::plain("sysinfo"),
     ],
     not_ready: &[],
+    later: &[],
 };
 
 /// One part of a program: its argument.
@@ -195,6 +214,7 @@ const SLICE_3_FILES: Early = Early {
         part("whatfiles-others", "whatfiles", &["others"]),
     ],
     not_ready: &[],
+    later: &[],
 };
 
 /// A line for an image's own shell. It finds what Docker gives to a container's first program.
@@ -223,6 +243,7 @@ const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
 /// These need a handler for a signal. So they wait until there is one.
 const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
 const TRAPS: &[&str; 2] = &["-c", "trap 'echo hi' INT; kill -INT $$"];
+const HANDLERS: &str = "needs handlers, and even their thin version is a piece of its own";
 const SLICE_3_DEBIAN: Early = Early {
     slice: 3,
     image: Image::Official(Official::Debian),
@@ -236,6 +257,10 @@ const SLICE_3_DEBIAN: Early = Early {
         part("debian-lists", "lists", &[]),
     ],
     not_ready: &[],
+    later: &[
+        ("debian-waits_behind", HANDLERS),
+        ("debian-traps", HANDLERS),
+    ],
 };
 const SLICE_3_ALPINE: Early = Early {
     slice: 3,
@@ -249,6 +274,10 @@ const SLICE_3_ALPINE: Early = Early {
         part("alpine-lists", "lists", &[]),
     ],
     not_ready: &[],
+    later: &[
+        ("alpine-waits_behind", HANDLERS),
+        ("alpine-traps", HANDLERS),
+    ],
 };
 
 const fn four(name: &'static str) -> Spec {
@@ -329,6 +358,7 @@ const SLICE_4: Early = Early {
         ("futexrequeue", ANEW),
         ("futexwakeexact", ANEW),
     ],
+    later: &[],
 };
 
 /// The files of [`Image::Small`], beside the programs themselves. Docker also mounts `/dev`, `/proc` and `/sys`, in both images. Nobody

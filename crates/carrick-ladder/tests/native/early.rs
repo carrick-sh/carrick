@@ -2,7 +2,7 @@
 //! real Linux says to each: `src/early.rs`.
 
 use carrick_ladder::{
-    early::{self, Image, SLICES},
+    early::{self, Early, Image, SLICES},
     native::{
         Linux, RecordError, Taken, compare_run, early_record_of, early_record_path, record_of,
         refuses_sha256,
@@ -258,19 +258,52 @@ fn a_slice_whose_calls_are_here_isnt_early() {
         let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
         for early in SLICES {
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
-            let mut missing = BTreeSet::new();
-            for case in early.cases(arch) {
+            let missing = early.missing(arch, &ours, |case| {
                 let record = early_record_of(case, arch, &now).expect("its record");
                 let refused = record.refused.expect("nobody has refused it anything");
-                let its = refused.noticed.into_iter().chain(refused.unnoticed);
-                missing.extend(its.filter(|call| !ours.contains(call)));
-            }
+                match case.is_ours {
+                    true => [refused.noticed, refused.unnoticed].concat(),
+                    // It makes others too, and gets along without them.
+                    false => refused.noticed,
+                }
+            });
             assert!(
                 !missing.is_empty(),
                 "carrick has every call of slice {}'s programs. They have to pass now: move them to `programs::SLICE_{}`",
                 early.slice,
                 early.slice
             );
+        }
+    }
+}
+
+/// The check above looks at the calls of a slice's own cases, and never at those of a case that waits for a later one.
+#[test]
+fn a_case_for_later_keeps_no_slice_early() {
+    const CASES: &[Case] = &[Case::plain("accessx"), Case::plain("openempty")];
+    let slice = Early {
+        slice: 3,
+        image: Image::Small,
+        programs: &[],
+        cases: CASES,
+        not_ready: &[],
+        later: &[("openempty", "its second call is a later slice's")],
+    };
+    let calls_of = |case: &Case| match case.name {
+        "accessx" => vec![1],
+        _ => vec![1, 2],
+    };
+    let arch = TargetArch::X86_64;
+    let missing = slice.missing(arch, &BTreeSet::new(), calls_of);
+    assert_eq!(missing, BTreeSet::from([1]), "`accessx` can't pass yet");
+    let missing = slice.missing(arch, &BTreeSet::from([1]), calls_of);
+    assert_eq!(missing, BTreeSet::new(), "`openempty` is for later");
+
+    for early in SLICES {
+        for (name, why) in early.later {
+            let its = |arch| early.cases(arch).any(|case| case.name == *name);
+            let its = TargetArch::ALL.into_iter().any(its);
+            assert!(its, "slice {} has no case {name}, which {why}", early.slice)
         }
     }
 }
