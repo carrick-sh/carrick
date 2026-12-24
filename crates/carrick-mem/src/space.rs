@@ -1398,7 +1398,7 @@ impl<S: Sys> Space<S> {
         let nr = BlockNr::of(page);
         needs.list = needs.room || (needs.page && layout.front.is_shared(nr));
         if !has.enough(&needs) {
-            if wrong!(BreakTakesOutFirst) && !needs.list {
+            if wrong!(BreakTakesOutFirst) && !needs.room {
                 self.replace(at, &mut layout.front, page, None, None, has)
             }
             return Err(NotYet::Lacks(needs));
@@ -1543,10 +1543,6 @@ impl<S: Sys> Supplies<S> {
                 drop(S::memory().frames.take(at)?)
             }
             self.page = Some(S::memory().frames.take(at)?)
-        }
-        // The frame comes last. So if either is missing, none was taken for nothing.
-        if wrong!(ABlocksFrameComesFirst) && needs.list && self.list.is_none() {
-            self.list = Some(List::new(S::memory().frames.take(at)?))
         }
         if needs.room && self.room.is_none() {
             let room = Vacant::new(at);

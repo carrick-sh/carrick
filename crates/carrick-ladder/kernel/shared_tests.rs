@@ -265,6 +265,14 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
     assert_eq!(second, [0, 0, 0, 0], "a second fork");
     drop(other);
     cx.drain();
+    // Every entry stays as it is.
+    let same = Active::with(cx, &parent, |cx, space| {
+        cost(cx, |cx| {
+            protect(cx, space, range(place(0), MANY), Some(WRITE)).expect("it's mapped");
+            0
+        })
+    });
+    assert_eq!(same, [0, 0, 0, 0], "a right that it has");
 
     assert_eq!(on(cx, &parent, Read, 0), [0, 0, 0, 0], "the parent reads");
     // The first one that writes in these 2 MiB needs a list of its own for them, and then the child has the old one alone.
