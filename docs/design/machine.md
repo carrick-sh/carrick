@@ -398,7 +398,7 @@ seen.store(g); active.store(B); next.store(0);
 
 **Why it can't deadlock.** The waiter needs each target to take one interrupt. A target is in user mode, in the kernel, spinning on any lock, asleep, or itself waiting for a flush. In all five, interrupts are on. (`core.md` differs here; see section 12.) The only masked stretches are a few instructions inside the leaf, and none of them waits. Holding a lock across `wait()` is slow but safe. The old design masked interrupts while spinning, so two CPUs could wait for each other until a five-second limit killed the run (#3226; the patch in `carrick-el1/src/lock.rs:7-31`).
 
-An idle CPU first calls `activate_kernel()`, so it is never interrupted for a flush.
+An idle CPU first calls `activate_kernel()`, so no program's flush ever interrupts it. A flush of kernel stacks does, because every CPU may know where they were. It sleeps with interrupts on, so it answers and sleeps again.
 
 ### A context switch
 
@@ -741,7 +741,7 @@ The timer and another CPU's interrupt are known to end `WFI` without an exit (`e
 | K5 | A user copy that faults returns to you. You repair it in thread context and try again. | not stated: **please confirm** |
 | K6 | A space is destroyed only when no CPU has it active | agrees |
 | K7 | Registers for system calls, signal frames and the vDSO live in a personality-and-architecture crate, over `Regs` and `Extra` | fits (M7) |
-| K8 | Kernel mappings are fixed after boot, except for stack slots, which are only added | fits; their stacks also have guard pages |
+| K8 | Kernel mappings are fixed after boot, except for stack slots, which come and go | fits; a slot that goes is flushed on every CPU, and the stacks also have guard pages |
 
 **Host interface: fits**
 

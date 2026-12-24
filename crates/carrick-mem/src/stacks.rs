@@ -247,6 +247,12 @@ impl<S: Sys> Stacks<S> {
                 drop(unsafe { Run::<S>::from_first(page) })
             }
         };
+        let free_places =
+            |free: &mut FreeStacks| places.iter().for_each(|&place| free.places.give(place));
+        let too_early = wrong!(PlacesGoBeforeTheFlush);
+        if too_early {
+            self.free.with(at, |free, _| free_places(free))
+        }
         S::count(Count::Flush);
         let flush = S::A::flush_stacks(&places);
         if wrong!(StacksGoBeforeTheFlush) {
@@ -257,7 +263,9 @@ impl<S: Sys> Stacks<S> {
             back()
         }
         self.free.with(at, |free, _| {
-            places.into_iter().for_each(|place| free.places.give(place));
+            if !too_early {
+                free_places(free)
+            }
             if !wrong!(ADeepStackIsForgotten) {
                 free.deepest = depths.into_iter().fold(free.deepest, usize::max)
             }

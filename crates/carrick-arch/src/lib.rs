@@ -88,8 +88,8 @@ pub unsafe trait Arch: Sized + 'static {
     /// # Safety
     /// `root` and every table under it live until this CPU activates something else.
     unsafe fn activate(root: &Self::Root);
-    /// No user mappings at all, so nobody needs to interrupt this CPU for a flush. Only
-    /// `carrick-mem` calls it, as above.
+    /// No user mappings at all, so no program's flush needs to interrupt this CPU. One of
+    /// [stacks](Arch::flush_stacks) does. Only `carrick-mem` calls it, as above.
     fn activate_kernel();
     /// After writing entries that were absent. Every CPU's next look at a page table finds what this
     /// CPU wrote there before. A flush does this too.

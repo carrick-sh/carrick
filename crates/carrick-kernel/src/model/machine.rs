@@ -73,9 +73,9 @@ std::thread_local! {
     /// This order's [`Home`]. What is in it is never dropped, because loom has forgotten its locks by then.
     static KEPT: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
     static HOME: Cell<*const ()> = const { Cell::new(null()) };
-    /// Each new thread's stack, by its seat.
     /// The frames of each stack that is mapped, by its place.
     static PAGES_OF: RefCell<[Option<[Frame; KernelStack::PAGES]>; STACKS]> = const { RefCell::new([None; STACKS]) };
+    /// Each new thread's stack, by its seat.
     static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
     /// Threads that have started, the oldest first. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<NonNull<()>>> = const { RefCell::new(VecDeque::new()) };

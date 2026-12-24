@@ -897,7 +897,7 @@ impl<A: Arch> Desk<A> {
                 count::<Real<A>>(Count::Switch);
                 return Ok(seat);
             }
-            // Nobody interrupts a CPU for a flush that has no space. And its last one may end now.
+            // No program's flush interrupts a CPU that has no space. And its last one may end now.
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }

@@ -281,12 +281,21 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
         Some(cpu) if place % SLOT < TRAP_STACK_END => cpu,
         _ => here(),
     };
-    let overflow = matches!(frame.cause, trap::PAGE_FAULT | trap::DOUBLE_FAULT)
-        && address.wrapping_sub(STACKS as u64) < (ALL_PLACES * SLOT) as u64;
-    let why = if overflow {
-        "a kernel stack overflowed"
-    } else {
-        "a fault in the kernel"
+    let into = address.wrapping_sub(STACKS as u64);
+    // The lowest bit says that there is a page, and that it refuses.
+    let nothing_there = frame.error & 1 == 0;
+    let why = match frame.cause {
+        trap::PAGE_FAULT | trap::DOUBLE_FAULT
+            if into < (ALL_PLACES * SLOT) as u64 && nothing_there =>
+        {
+            // The lower half of a place is below its stack, and nothing is ever mapped there but a CPU's trap stack.
+            if into % (SLOT as u64) < (SLOT - KernelStack::LEN) as u64 {
+                "a kernel stack overflowed"
+            } else {
+                "a kernel stack was used that isn't there"
+            }
+        }
+        _ => "a fault in the kernel",
     };
     let cause = frame.cause << 32 | frame.error;
     crash::write(cpu.head.id, [frame.rip, frame.sp, rbp, cause, address], why);

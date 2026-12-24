@@ -151,6 +151,23 @@ fn stack_overflow_is_caught() {
 }
 
 #[test]
+fn a_stack_that_has_gone_is_named() {
+    for cpus in [1, 2, 4] {
+        let end = run_expecting_fatal("a_stack_that_has_gone_is_named", cpus, 1);
+        assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
+        assert_eq!(end.crashes.len(), 1, "{cpus} CPUs: {end}");
+        let crash = &end.crashes[0];
+        assert!(
+            crash
+                .why
+                .contains("a kernel stack was used that isn't there"),
+            "{cpus} CPUs: {end}"
+        );
+        assert_eq!(crash.site[4], end.out[1], "{cpus} CPUs: {end}");
+    }
+}
+
+#[test]
 fn user_access_before_any_space_is_refused() {
     for cpus in [1, 2, 4] {
         run("user_access_before_any_space_is_refused", cpus, 1_000);

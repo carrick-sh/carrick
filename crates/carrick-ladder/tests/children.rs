@@ -320,10 +320,14 @@ fn kernel_memory_comes_back() {
     const TABLES: u64 = 64;
     // The host may not have answered yet that the last output is closed. It has up to 16 pages, and a few pieces of the heap.
     const OUTPUT: u64 = 24;
+    // The second program finds what the first one left. The first may have left none of the heap's pages, and 8 stacks. The
+    // second has fewer children, because each has its pipes too, so it needs no new page table.
+    const MORE: u64 = HEAP + 7 * 4 + OUTPUT;
     alone(|| {
         for cpus in [1, 2] {
             let machine = machine(cpus, MEMORY);
             let before = count(&machine);
+            let mut first = None;
             for pipes in ["0", "1000"] {
                 let launch = LaunchSpec {
                     stdout: Stdio::Piped,
@@ -343,6 +347,11 @@ fn kernel_memory_comes_back() {
                 assert!(
                     missing <= HEAP + STACKS + TABLES + OUTPUT,
                     "{missing} frames didn't come back after {pipes} pipes on {cpus} CPUs"
+                );
+                let more = missing.saturating_sub(*first.get_or_insert(missing));
+                assert!(
+                    more <= MORE,
+                    "the second program on {cpus} CPUs cost {more} frames more than the first"
                 );
             }
             let large = machine.run(launch(programs::named("touches"), &[]));

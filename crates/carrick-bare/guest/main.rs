@@ -51,6 +51,7 @@ const TESTS: &[Test] = &[
         forged::cannot_raise_privilege,
     ),
     ("stack_overflow_is_caught", overflow::is_caught),
+    ("a_stack_that_has_gone_is_named", overflow::has_gone),
     (
         "user_access_before_any_space_is_refused",
         boot_guard::user_access_refused,
