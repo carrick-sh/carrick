@@ -1044,9 +1044,17 @@ fn a_repair_without_memory_changes_nothing() {
                     let no = Active::with(cx, writes, |cx, space| {
                         let there = shared_tests::glances(at);
                         assert_eq!(there.is_none(), in_child);
+                        let count = |what: Count| Fake::counts()[what as usize];
+                        let before = [Count::FrameOut, Count::FrameUnused].map(count);
                         let wrote = refuse.during(|| shared_tests::write(cx, space, at, 77));
                         let (wrote, no) = wrote;
+                        let after = [Count::FrameOut, Count::FrameUnused].map(count);
                         if no {
+                            assert_eq!(
+                                after[0] - before[0],
+                                after[1] - before[1],
+                                "all that was taken for it is unused"
+                            );
                             assert!(matches!(wrote, Err(AccessError::NoMemory)));
                             assert_eq!(shared_tests::glances(at), there, "a page went");
                             assert_eq!(self::there(cx, space).len(), 10);

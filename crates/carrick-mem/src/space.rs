@@ -402,8 +402,9 @@ impl BlockNr {
 struct NewBlock<S: Sys>(Vacant<BlockNr, Block<S>, S>, Block<S>);
 impl<S: Sys> NewBlock<S> {
     fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
-        let block = Block(S::memory().frames.take(at)?);
-        Ok(NewBlock(Vacant::new(at)?, block))
+        // The frame comes last. So if either is missing, no frame was taken for nothing.
+        let vacant = Vacant::new(at)?;
+        Ok(NewBlock(vacant, Block(S::memory().frames.take(at)?)))
     }
 }
 impl<S: Sys> Block<S> {
@@ -1195,7 +1196,7 @@ impl<S: Sys> Supplies<S> {
             self.block = Some(NewBlock::take(at)?)
         }
         if !self.tables.covers(needs.tables) {
-            self.tables = Spare::new(at, needs.tables)?
+            self.tables.fill(at, needs.tables)?
         }
         Ok(())
     }

@@ -51,8 +51,8 @@ pub enum Count {
     /// Between the kernel and a program's memory, in either direction, however long it is. One that is tried again
     /// after a page was missing is still one.
     Copy,
-    /// Taken to repair a page, and given back unused, because somebody else had done it meanwhile. It's in `FrameOut` and in
-    /// `FrameBack` too.
+    /// Taken to repair a page, and given back unused: somebody else had done it meanwhile, or the repair came to nothing. It's
+    /// in `FrameOut` and in `FrameBack` too.
     FrameUnused,
 }
 impl Count {
