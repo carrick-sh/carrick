@@ -1,7 +1,7 @@
 {
   "program": "advice",
   "arch": "x86_64",
-  "program_sha256": "449d6b0ba3e43d9fce09e6df644463d7e18695a4c5aa86bd81574a16446f25cb",
+  "program_sha256": "fb54cd1b7b0cb63d0704c65cc931dd30bc23188663a2bbf01871bc40ae60d044",
   "args": [
     "rare"
   ],
@@ -14,9 +14,9 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 272,
-  "stdout_sha256": "2654f4882e15aca45afd25cbe64349b6d84fb9f20b6790baac1a6f636c74122b",
-  "stdout": "DONTNEED for a page that has to stay in memory: mlock(2)\n  that one alone -22\n  there is abc\n  all three -22\n  there is 0bc\nPOPULATE_WRITE\n  one may only read there -22\n  POPULATE_READ there 0\n  POPULATE_READ, and nobody has any right -22\n  over a hole -12\n  there is a-c\n",
+  "stdout_bytes": 296,
+  "stdout_sha256": "477ec9f1e525ac98073ab33cfc0ac8fd350fe523e66f5db53eab987731ef0287",
+  "stdout": "DONTNEED for a page that has to stay in memory: mlock(2)\n  that one alone -22\n  there is abc\n  all three -22\n  there is 0bc\nPOPULATE_WRITE\n  a page 0\n  there is a\n  one may only read there -22\n  POPULATE_READ there 0\n  POPULATE_READ, and nobody has any right -22\n  over a hole -12\n  there is a-c\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
