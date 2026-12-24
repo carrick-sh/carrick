@@ -912,8 +912,14 @@ fn an_embedder_starts_children_while_an_image_is_mapped() {
                     images.push_front(Arc::new(new));
                     images.truncate(OPEN);
                 }
+                // Every second program has the newest, so that its image isn't mapped yet. The others share those that are open.
+                let which = if n % 2 == 1 {
+                    0
+                } else {
+                    n as usize % images.len()
+                };
                 let program = machine.run(LaunchSpec {
-                    image: Some(images[n as usize % images.len()].clone()),
+                    image: Some(images[which].clone()),
                     ..script().loaded(n).ended(n).end()
                 });
                 assert_eq!(program.unwrap().wait().unwrap(), DONE);
