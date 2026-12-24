@@ -6,7 +6,7 @@ use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, arguments,
     family::{Got, Member, NoChild, NotNow, Wants},
     linux::{Early, LinuxThread},
-    signal,
+    memory, signal,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -110,6 +110,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
+    memory::can_be_promised_twice(cx)?;
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end);
     let child = child.map_err(|why| no_child(cx, me, why))?;

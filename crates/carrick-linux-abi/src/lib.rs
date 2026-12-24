@@ -49,7 +49,8 @@ pub use fd::{
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use mapping::{
-    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, Stretch,
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
+    Stretch,
 };
 pub use payload::{File, Payload, Told};
 pub use pid::{

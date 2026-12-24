@@ -51,6 +51,10 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
         self.limits.with(at, |all, _| all.0.of(of))
     }
+    /// How much of its memory the program may lock.
+    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+        self.limit(at, Resource::LockedMemory).soft
+    }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, prctl(2), core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
         let says = self.core.with(at, |now, _| now.0);

@@ -1,7 +1,8 @@
 #![no_std]
 #![no_main]
 
-//! What `mmap` and `mprotect` answer to a call with two things wrong, or with one that shows only at the end. `maps` has every
+//! What `mmap` and `mprotect` answer to a call with two things wrong, or with one that shows only at the end, and to what only a
+//! locked page or the first stack can ask. `maps` has every
 //! single mistake of `mmap`, and the pairs that can be made without another mapping. The questions are those of the first
 //! review of #4710.
 
@@ -42,6 +43,8 @@ const MMAP: u64 = number(9, 222);
 const MPROTECT: u64 = number(10, 226);
 const MUNMAP: u64 = number(11, 215);
 const FSTAT: u64 = number(5, 80);
+
+const PRLIMIT64: u64 = number(302, 261);
 
 const EXIT_GROUP: u64 = number(231, 94);
 
@@ -116,6 +119,7 @@ const SHARED_VALIDATE: u64 = 3;
 const FIXED: u64 = 0x10;
 const ANONYMOUS: u64 = 0x20;
 const NORESERVE: u64 = 0x4000;
+const LOCKED: u64 = 0x2000;
 const HUGETLB: u64 = 0x4_0000;
 const FIXED_NOREPLACE: u64 = 0x10_0000;
 /// More than any machine has, and less than a program has addresses.
@@ -259,10 +263,52 @@ fn words_and_two(words: &[u8], place: u64, answer: i64) {
     say(b"  the first page ", write_to(place));
     say(b"  the second page ", write_to(place + PAGE));
 }
+/// How many bytes a program without privileges may lock: prlimit(2).
+fn may_lock(bytes: u64) {
+    const MEMLOCK: u64 = 8;
+    let new = [bytes, MOST];
+    must(call(PRLIMIT64, [0, MEMLOCK, new.as_ptr() as u64]));
+}
+/// What every program here may lock when it begins.
+const MOST: u64 = 8 << 20;
+/// Each asks for more than it may have.
+fn locked() {
+    let place = LOW;
+    must(map(place, 2 * PAGE, PRIVATE | FIXED));
+    let ours = |words: &[u8], length, flags| ask(words, map(place, length, LOCKED | flags));
+    const MORE: u64 = 4 * PAGE;
+    may_lock(MORE);
+    ours(b"locked, as much as may be ", MORE, PRIVATE);
+    ours(b"locked, and a byte more ", MORE + 1, PRIVATE);
+    ours(b"  taken ", MORE + 1, PRIVATE | FIXED_NOREPLACE);
+    ours(b"  neither private nor shared ", MORE + 1, 0);
+    ours(b"  more than there is ", MUCH, PRIVATE);
+    ours(b"  longer than any gap ", NO_GAP, PRIVATE);
+    may_lock(0);
+    ours(b"locked, and nothing may be ", PAGE, PRIVATE);
+    ours(b"  taken ", PAGE, PRIVATE | FIXED_NOREPLACE);
+    ours(b"  neither private nor shared ", PAGE, 0);
+    say(b"  what was there ", write_to(place));
+}
+/// The first stack grows down, and so do the rights that are given to a page of it.
+fn stack() {
+    let here = 0_u8;
+    let page = (&raw const here as u64 & !(PAGE - 1)) - 16 * PAGE;
+    // As far as this it has to be there.
+    let below = page - 4 * PAGE;
+    say(b"a stack, 20 pages down ", write_to(below));
+    say(b"  growing up ", protect(page, PAGE, READ | GROWS_UP));
+    say(b"  growing down ", protect(page, PAGE, READ | GROWS_DOWN));
+    say(b"  that page ", write_to(page));
+    say(b"  below it ", write_to(below));
+    say(b"  above it ", write_to(page + PAGE));
+}
 extern "C" fn main(_: *const u64) -> ! {
     taken();
     large();
     rights();
     too_far();
+    locked();
+    stack();
     exit(0)
 }

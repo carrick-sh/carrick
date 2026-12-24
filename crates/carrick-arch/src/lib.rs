@@ -9,6 +9,7 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 
+use carrick_wire::index;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
 
 pub const PAGE: usize = 4096;
@@ -16,6 +17,12 @@ pub const PAGE: usize = 4096;
 /// A number of pages. A number of bytes is a plain integer, and every other size has a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pages(pub usize);
+impl Pages {
+    /// The most that there can be, if they are too many for a number.
+    pub const fn bytes(self) -> u64 {
+        self.0.saturating_mul(PAGE) as u64
+    }
+}
 
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
 ///
@@ -283,10 +290,15 @@ pub struct VaRange {
     pub pages: Pages,
 }
 impl VaRange {
+    /// Every whole page from `start` up to this address. None if that is below.
+    pub fn up_to(start: UserVa, end: u64) -> VaRange {
+        let len = end.saturating_sub(start.get());
+        let pages = Pages(index(len / PAGE as u64));
+        VaRange { start, pages }
+    }
     /// The first address behind it.
     pub fn end(self) -> u64 {
-        let len = self.pages.0.saturating_mul(PAGE) as u64;
-        self.start.get().saturating_add(len)
+        self.start.get().saturating_add(self.pages.bytes())
     }
     /// Whether there is a page that both have.
     pub fn meets(self, other: VaRange) -> bool {

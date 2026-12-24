@@ -25,14 +25,14 @@ fn rights_as_mmap_and_mprotect_take_them() {
         let new = NewRights::from_any_arg(raw);
         assert_eq!(new, NewRights::These(want), "mprotect takes {raw:#x}");
     }
-    use NewRights::{AsItGrows, BothWays, Unknown};
+    use NewRights::{BothWays, GrowsDown, GrowsUp, Unknown};
     for (more, want) in [
         (0x10, Unknown),
         (0x100, Unknown),
         (1 << 32, Unknown),
         (1 << 63, Unknown),
-        (0x100_0000, AsItGrows),
-        (0x200_0000, AsItGrows),
+        (0x100_0000, GrowsDown(READ)),
+        (0x200_0000, GrowsUp),
         (0x100_0010, Unknown),
         (0x300_0000, BothWays),
         (0x300_0010, BothWays),
@@ -148,10 +148,13 @@ fn what_the_flags_of_mmap_say() {
         ] {
             assert_eq!(flags(raw).kind(), kind, "what {raw:#x} is");
             assert_eq!(
-                flags(raw | 0xffff_ffff_0010_4130).kind(),
+                flags(raw | 0xffff_ffff_0010_4110).kind(),
                 kind,
                 "{raw:#x} and more"
             );
+            // `MAP_SHARED_VALIDATE` refuses that.
+            let zeros = kind.filter(|_| raw != 3);
+            assert_eq!(flags(raw | 0x20).kind(), zeros, "{raw:#x} of zeros");
         }
         for (raw, place) in [
             (0x22, MapPlace::Hint),
@@ -175,14 +178,41 @@ fn what_the_flags_of_mmap_say() {
                 "whether {raw:#x} is of zeros"
             );
         }
-        assert!(flags(0x4_0022).is_from_the_pool() && !flags(0x22).is_from_the_pool());
+        for (raw, locked) in [(0x22, false), (0x2022, true)] {
+            assert_eq!(flags(raw).is_locked(), locked, "whether {raw:#x} is locked");
+        }
+        // Without a size it's the usual one, on both CPUs. The size counts only for a large page.
+        let large = |pages| PageSize::Large(Pages(pages));
+        for (raw, size) in [
+            (0x22, PageSize::Ordinary),
+            (0x5400_0022, PageSize::Ordinary),
+            (0x4_0022, large(512)),
+            (0x5404_0022, large(512)),
+            (0x7804_0022, large(1 << 18)),
+            (0x3404_0022, PageSize::Unknown),
+        ] {
+            assert_eq!(
+                flags(raw).page_size(),
+                size,
+                "how large a page of {raw:#x} is"
+            );
+        }
         // Growing down. And what changes nothing: a page that stays, one that comes at once, and one for a stack.
         assert!(flags(0x122).is_special() && !flags(0x2_a022).is_special());
     }
     on::<X86_64>();
     on::<Aarch64>();
     assert!(MapFlags::<X86_64>::from_any_arg(0x62).is_special());
+    // Low, but at a place that the program says itself.
+    assert!(!MapFlags::<X86_64>::from_any_arg(0x72).is_special());
     assert!(!MapFlags::<Aarch64>::from_any_arg(0x62).is_special());
+    // 64 KB and 32 MB.
+    for (raw, pages) in [(0x4004_0022, 16), (0x6404_0022, 8192)] {
+        let x86 = MapFlags::<X86_64>::from_any_arg(raw).page_size();
+        assert_eq!(x86, PageSize::Unknown, "{raw:#x} on x86-64");
+        let arm = MapFlags::<Aarch64>::from_any_arg(raw).page_size();
+        assert_eq!(arm, PageSize::Large(Pages(pages)), "{raw:#x} on arm64");
+    }
 }
 #[test]
 fn the_lowest_address_is_the_cpus_own() {

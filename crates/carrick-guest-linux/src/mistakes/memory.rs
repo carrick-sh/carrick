@@ -4,4 +4,28 @@ carrick_wire::mistakes! {
     ANullPointerIsAPlace => ["carrick-ladder every_listed_program_ran" says "maps: "];
     /// `mprotect` reaches behind the last page that a program can have, and says that all is well.
     TheEndIsNoHole => ["carrick-guest-linux calls::a_right_reaches_to_the_last_page" says "at a program's last page"];
+    /// Whoever wants a place only if it's free gets it anyway, and what was there is gone.
+    IfFreeGoesOver => ["carrick-ladder every_listed_program_ran" says "orders: "];
+    /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
+    TheHeapTouchesOthers => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it touches the other one",
+        "carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
+    /// A heap gives back pages that the program has taken out before, and its end goes down. On Linux it stays.
+    TheHeapGivesBackNothing => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
+    /// A heap ends inside a page now, and what it still has there is gone.
+    TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
+    /// A program gets more memory at once than the machine has.
+    PromisesWhatNeverFits => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "pages more of",
+        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
+    /// A mapping that nobody has written to counts for ever, and a program that has closed it can't fork.
+    APromiseStays => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// A child gets a copy of a mapping that is longer than all memory.
+    AForkPromisesNothing => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// A program locks more pages than it may.
+    LocksWithoutALimit => ["carrick-ladder every_listed_program_ran" says "orders: "];
+    /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
+    OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: "];
 }

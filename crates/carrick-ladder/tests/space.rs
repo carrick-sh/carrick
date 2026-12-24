@@ -88,6 +88,10 @@ fn alike_neighbours_are_one() {
     passes("alike_neighbours_are_one", 20);
 }
 #[test]
+fn a_long_change_is_one() {
+    passes("a_long_change_is_one", 100);
+}
+#[test]
 fn what_is_gone_costs_nothing() {
     passes("what_is_gone_costs_nothing", 20);
 }

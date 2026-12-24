@@ -34,9 +34,12 @@ impl FromAnyArg for MapRights {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewRights {
     These(Option<Rights>),
-    /// `PROT_GROWSDOWN` or `PROT_GROWSUP`: as far as the mapping goes in that direction. It's EINVAL for one that doesn't
-    /// grow, and none does here.
-    AsItGrows,
+    /// `PROT_GROWSDOWN`: these for everything below too, as far as the mapping goes. It's EINVAL for one that doesn't grow,
+    /// but first something has to be there.
+    GrowsDown(Option<Rights>),
+    /// `PROT_GROWSUP`: nothing grows that way on either CPU, so it's EINVAL. But first something has to be there, and it has
+    /// to have the first page.
+    GrowsUp,
     /// Both of them, which is EINVAL whatever else is wrong.
     BothWays,
     /// EINVAL.
@@ -51,8 +54,10 @@ impl FromAnyArg for NewRights {
             NewRights::BothWays
         } else if !known && !wrong!(MprotectTakesAnyRight) {
             NewRights::Unknown
-        } else if grows != 0 {
-            NewRights::AsItGrows
+        } else if grows == GROWS_DOWN {
+            NewRights::GrowsDown(MapRights::from_any_arg(raw).0)
+        } else if grows == GROWS_UP {
+            NewRights::GrowsUp
         } else {
             NewRights::These(MapRights::from_any_arg(raw).0)
         }
@@ -167,10 +172,31 @@ pub enum MapPlace {
     /// `MAP_FIXED_NOREPLACE`: this one or none. Linux takes it for that with `MAP_FIXED` too.
     FixedIfFree,
 }
-/// The flags of mmap(2). It doesn't mind those that it doesn't know.
-///
-/// Two that we know change nothing here. `MAP_POPULATE` only says what the program will do next. And with `MAP_LOCKED` no
-/// page is ever taken away, which we never do.
+/// Which pages a mapping is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageSize {
+    Ordinary,
+    /// Larger ones, from a pool that somebody has filled before.
+    Large(Pages),
+    /// This CPU has none of that size, which is EINVAL.
+    Unknown,
+}
+const KINDS: u32 = 0xf;
+const SHARED: u32 = 1;
+const PRIVATE: u32 = 2;
+const SHARED_VALIDATE: u32 = 3;
+const DROPPABLE: u32 = 8;
+const FIXED: u32 = 0x10;
+const ANONYMOUS: u32 = 0x20;
+const GROWSDOWN: u32 = 0x100;
+const LOCKED: u32 = 0x2000;
+const NORESERVE: u32 = 0x4000;
+const HUGETLB: u32 = 0x4_0000;
+const FIXED_NOREPLACE: u32 = 0x10_0000;
+/// `MAP_HUGE_SHIFT`. From this bit on there is the size of a large page, as a power of two. Without one it's the usual.
+const HUGE_SHIFT: u32 = 26;
+/// The flags of mmap(2). It doesn't mind those that it doesn't know. `MAP_POPULATE` changes nothing here, because it only says
+/// what the program will do next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapFlags<C: Cpu>(u32, PhantomData<C>);
 impl<C: Cpu> MapFlags<C> {
@@ -179,18 +205,22 @@ impl<C: Cpu> MapFlags<C> {
         self.0 & bit != 0
     }
     /// `None` is EINVAL.
-    pub const fn kind(self) -> Option<MapKind> {
-        match self.0 & 0xf {
-            1 | 3 => Some(MapKind::Shared),
-            2 => Some(MapKind::Private),
-            8 => Some(MapKind::Droppable),
+    pub fn kind(self) -> Option<MapKind> {
+        match self.0 & KINDS {
+            SHARED => Some(MapKind::Shared),
+            // It asks for flags that it doesn't know to be refused, and `MAP_ANONYMOUS` is one of those *(record)*.
+            SHARED_VALIDATE if !self.is_anonymous() || wrong!(ValidateKnowsAnonymous) => {
+                Some(MapKind::Shared)
+            }
+            PRIVATE => Some(MapKind::Private),
+            DROPPABLE => Some(MapKind::Droppable),
             _ => None,
         }
     }
     pub fn place(self) -> MapPlace {
-        if self.has(0x10_0000) && !wrong!(NoreplaceReplaces) {
+        if self.has(FIXED_NOREPLACE) && !wrong!(NoreplaceReplaces) {
             MapPlace::FixedIfFree
-        } else if self.has(0x10_0010) {
+        } else if self.has(FIXED_NOREPLACE | FIXED) {
             MapPlace::Fixed
         } else {
             MapPlace::Hint
@@ -198,19 +228,32 @@ impl<C: Cpu> MapFlags<C> {
     }
     /// `MAP_ANONYMOUS`: zeros, and no file. Then nobody looks at the descriptor.
     pub const fn is_anonymous(self) -> bool {
-        self.has(0x20)
+        self.has(ANONYMOUS)
     }
     /// `MAP_NORESERVE`: the program knows that there may be no memory for all of it.
     pub fn is_unreserved(self) -> bool {
-        self.has(0x4000) && !wrong!(NoreserveIsForgotten)
+        self.has(NORESERVE) && !wrong!(NoreserveIsForgotten)
     }
-    /// `MAP_HUGETLB`: from a pool of large pages that somebody has filled before.
-    pub const fn is_from_the_pool(self) -> bool {
-        self.has(0x4_0000)
+    /// `MAP_LOCKED`: no page is ever taken away, which we never do. But a program may have only so many of them.
+    pub const fn is_locked(self) -> bool {
+        self.has(LOCKED)
     }
-    /// Whether it asks for something that nobody has written yet: `MAP_GROWSDOWN`, or x86-64's `MAP_32BIT`.
-    pub const fn is_special(self) -> bool {
-        self.has(0x100 | C::MAP_32BIT)
+    /// `MAP_HUGETLB`, and `MAP_HUGE_2MB` or another size.
+    pub fn page_size(self) -> PageSize {
+        if !self.has(HUGETLB) {
+            return PageSize::Ordinary;
+        }
+        let asked = self.0 >> HUGE_SHIFT;
+        let mut sizes = C::LARGE_PAGES.iter();
+        let size = sizes.find(|size| asked == 0 || **size == asked);
+        size.map_or(PageSize::Unknown, |size| {
+            PageSize::Large(Pages((1 << size) / PAGE))
+        })
+    }
+    /// Whether it asks for something that nobody has written yet: `MAP_GROWSDOWN`, or x86-64's `MAP_32BIT`. But whoever says
+    /// where a mapping goes needn't say that it has to be low.
+    pub fn is_special(self) -> bool {
+        self.has(GROWSDOWN) || self.has(C::MAP_32BIT) && self.place() == MapPlace::Hint
     }
 }
 impl<C: Cpu> OnlyHere for MapFlags<C> {}

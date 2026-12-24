@@ -53,6 +53,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         }
         "a_fork_in_the_middle_of_a_touch" => a_fork_in_the_middle_of_a_touch(cx),
         "a_touch_waits_for_a_fork" => a_touch_waits_for_a_fork(cx),
+        "a_touch_comes_between_two_pieces" => a_touch_comes_between_two_pieces(cx),
         _ => return false,
     }
     true
@@ -1303,6 +1304,103 @@ fn a_touch_waits_for_a_fork(cx: &mut Cx) {
         cx.meet();
         let was = Active::with(cx, &space, |cx, space| see(cx, space, [0, new]));
         assert_eq!(was, [1, 2], "a write got lost");
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+
+/// How a long range changes, and which page another thread touches meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Long {
+    Unmapped,
+    /// Another mapping takes its place. The page is outside.
+    Replaced,
+    /// The same, and it's the first page of the new mapping.
+    ReplacedHere,
+}
+/// One thread changes ten pieces of a long range. When its first piece has changed, and before any CPU has flushed, another
+/// thread touches a page. It has to wait for that piece, and then it's next. Where one mapping takes the place of
+/// another it never finds a hole.
+///
+/// It touches a page that only needs its right back, because the child it was shared with is gone. That takes a flush of its own
+/// while it has the list. So nobody else goes on meanwhile, and the flushes until then say how many pieces it has waited for.
+fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
+    static FIRST: Meeting = Meeting::new("a touch comes in the first piece of a long change");
+    const PIECES: usize = 10;
+    const PAGES: usize = PIECES * 64;
+    /// Behind it, in a block of its own.
+    const BESIDE: usize = 1024;
+    let mut changes = (cx.cpu.0 == 0).then(|| FIRST.stays(cx.rounds()));
+    let mut touches = (cx.cpu.0 == 1).then(|| FIRST.comes(cx.rounds()));
+    let flushes = || OneEach::counts()[Count::Flush as usize];
+    let space = Active::shared(cx).leave();
+    for round in 0..cx.rounds() as usize {
+        let how = [Long::Unmapped, Long::Replaced, Long::ReplacedHere][round % 3];
+        let all = range(place(0), PAGES);
+        if changes.is_some() {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(all.start), PAGES, WRITE).expect("room");
+                touch(cx, space, all);
+                map(cx, space, Some(place(BESIDE)), 1, WRITE).expect("room");
+                write(cx, space, place(BESIDE), 1).expect("it may be written");
+                write(cx, space, place(0), 1).expect("it may be written")
+            });
+            drop(fork(cx, &space));
+            cx.drain()
+        }
+        cx.meet();
+        let before = flushes();
+        cx.meet();
+        if let Some(first) = &mut changes {
+            let there = Place::Counts(Count::Flush);
+            OneEach::during(
+                there,
+                || first.stay(),
+                || match how {
+                    Long::Unmapped => unmap(cx, &space, all),
+                    Long::Replaced | Long::ReplacedHere => {
+                        map(cx, &space, Some(all.start), PAGES, READ).map(drop)
+                    }
+                },
+            )
+            .expect("room")
+        } else if let Some(first) = &mut touches {
+            first.wait();
+            let mut waited = false;
+            let come = || {
+                waited = true;
+                first.come()
+            };
+            let mut pieces = None;
+            let mut has_it = || pieces = Some(flushes() - before - 1);
+            let (at, access) = match how {
+                Long::Unmapped | Long::Replaced => (place(BESIDE), Access::Write),
+                Long::ReplacedHere => (all.start, Access::Read),
+            };
+            // Not before it is in the line. Otherwise the second piece might come first.
+            let done = OneEach::during(Place::FallsAsleep, come, || {
+                OneEach::during(Place::Counts(Count::Flush), &mut has_it, || {
+                    space.resolve(&mut cx.at, &cx.me, at, access)
+                })
+            });
+            assert!(
+                done.is_ok(),
+                "a hole where one mapping takes the place of another: {done:?}"
+            );
+            assert!(waited, "a touch comes in the middle of a piece");
+            if how != Long::ReplacedHere {
+                assert_eq!(pieces, Some(1), "pieces that a touch has to wait for")
+            }
+        }
+        cx.meet();
+        if changes.is_some() {
+            let was = Active::with(cx, &space, |cx, space| {
+                [0, PAGES - 1].map(|page| read(cx, space, place(page)).ok().map(|(was, _)| was))
+            });
+            let new = (how != Long::Unmapped).then_some(0);
+            assert_eq!(was, [new; 2], "what is there once all has changed")
+        }
         cx.drain();
         cx.meet();
         cx.round_done()

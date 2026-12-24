@@ -39,6 +39,7 @@ pub use args::{
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{Brought, Loader, ROOM as STACK_ROOM, Start, Strings, parse, place};
+pub use memory::{begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{Base, LinuxRegs};
 pub use start::first_limit;

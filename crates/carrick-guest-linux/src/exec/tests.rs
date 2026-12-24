@@ -14,7 +14,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
 use carrick_mem::{
-    Array, Counted, Mapped, NewMapping, Pool, Pooled, Promise, Ref, Space, Sys, Where, as_dyn,
+    Array, Counted, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Space, Sys, as_dyn,
 };
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
@@ -74,23 +74,26 @@ fn takes_all_but(cx: &mut Cx<'_, Fakes>, left: usize) -> Frames {
 }
 fn changes_the_page(cx: &mut Cx<'_, Fakes>, new: bool) {
     let theirs = LENT.lock().unwrap().take().expect("somebody has lent it");
-    let (at, pages) = (UserVa::new(FAR.into()).unwrap(), Pages(1));
-    let done = if new {
-        let page = NewMapping {
-            at: Where::Over(at),
-            pages,
+    let start = UserVa::new(FAR.into()).unwrap();
+    let page = VaRange {
+        start,
+        pages: Pages(1),
+    };
+    let me = &cx.me;
+    let done = theirs.change(&mut cx.at, me, |all, at| {
+        if !new {
+            return all.unmap(at, me, page);
+        }
+        let new = NewMapping {
             rights: Some(Rights {
                 write: true,
                 execute: false,
             }),
-            promise: Promise::Waived,
+            mark: Mark(0),
             what: Mapped::Private(None),
         };
-        theirs.map(&mut cx.at, &cx.me, page).map(drop)
-    } else {
-        let page = VaRange { start: at, pages };
-        theirs.unmap(&mut cx.at, &cx.me, page)
-    };
+        all.map(at, me, page, new)
+    });
     done.expect("there is memory enough for that")
 }
 
