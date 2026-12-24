@@ -1,7 +1,7 @@
 {
   "program": "clocks",
   "arch": "x86_64",
-  "program_sha256": "825cce97e4df0111c1e4a5678b54f2b0d0d64a8887836ffef3124158aabc5943",
+  "program_sha256": "fce39e0ba018ac11ef0e50d7f70972b993cf6dc8ac4e37d0b78ff050182ab4c8",
   "args": [
     "cpu-time"
   ],

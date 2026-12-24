@@ -12,14 +12,6 @@
 mod shared;
 use shared::*;
 
-/// The number of each call on x86-64 and on arm64: syscalls(2).
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
 const GETTIMEOFDAY: u64 = number(96, 169);
 const CLOCK_GETTIME: u64 = number(228, 113);
 const CLOCK_GETRES: u64 = number(229, 114);
