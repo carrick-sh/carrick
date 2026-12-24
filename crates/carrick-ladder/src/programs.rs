@@ -8,9 +8,11 @@ use crate::{early, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, PoisonError},
 };
 
 /// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` and `tests/features.rs` ask a running
@@ -518,16 +520,40 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => fs::read(path),
         ProgramKind::Std(_) => {
-            let mut tar = Command::new("tar");
-            tar.args(["--extract", "--to-stdout", "--file"]);
-            let ran = tar.arg(path).arg(spec.name).output()?;
-            if !ran.status.success() {
-                let why = String::from_utf8_lossy(&ran.stderr);
-                return Err(io::Error::other(format!("{tar:?}: {}: {why}", ran.status)));
+            static UNPACKED: Mutex<BTreeMap<PathBuf, Vec<u8>>> = Mutex::new(BTreeMap::new());
+            // Some tests want every program of an archive, one after the other. So it is unpacked once.
+            let mut unpacked = UNPACKED.lock().unwrap_or_else(PoisonError::into_inner);
+            if !unpacked.contains_key(&path) {
+                let mut xz = Command::new("xz");
+                let ran = xz.args(["--decompress", "--stdout"]).arg(&path).output()?;
+                if !ran.status.success() {
+                    let why = String::from_utf8_lossy(&ran.stderr);
+                    return Err(io::Error::other(format!("{xz:?}: {}: {why}", ran.status)));
+                }
+                unpacked.insert(path.clone(), ran.stdout);
             }
-            Ok(ran.stdout)
+            in_tar(&unpacked[&path], spec.name).ok_or_else(|| {
+                io::Error::other(format!("{} isn't in {}", spec.name, path.display()))
+            })
         }
     }
+}
+
+/// A file of an archive in the format `ustar`, as POSIX's `pax` describes it: 512 bytes about each file, first its name and
+/// from byte 124 its length in octal digits, and then the file, filled up to 512 bytes.
+fn in_tar(mut archive: &[u8], name: &str) -> Option<Vec<u8>> {
+    let text = |bytes: &[u8]| {
+        let end = bytes.iter().position(|&byte| byte == 0);
+        String::from_utf8_lossy(&bytes[..end.unwrap_or(bytes.len())]).into_owned()
+    };
+    while let Some((about, behind)) = archive.split_at_checked(512) {
+        let len = usize::from_str_radix(text(&about[124..136]).trim(), 8).ok()?;
+        if text(&about[..100]) == name {
+            return behind.get(..len).map(<[u8]>::to_vec);
+        }
+        archive = behind.get(len.next_multiple_of(512)..)?;
+    }
+    None
 }
 
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.

@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slices-3-and-5). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
@@ -15,7 +15,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
 
-## Only recorded: slice 3's
+## Only recorded: slices 3 and 5
 
 **Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that the slice finds its yardstick ready. `../../src/early.rs` has the list. When the slice begins, its programs move from there to the list of what must pass, and their records move too.
 
@@ -32,6 +32,18 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 - **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`, `closedstdio` wants EBADF from `isatty`, and `selfhostnameresolve` wants 127.0.1.1.** They took every number that is no error, every error, and every address.
 - **`accessx` and `prctldumpable` have Linux's answers in their comments.** Their code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
+
+Slice 5 has 118. 40 are left out, to be written anew from the manual pages. The first 33 are here, in `../std-slice5a.x86_64.tar.xz` and `../std-slice5a.aarch64.tar.xz`: signals, for one process, for its threads and between processes. `../../src/early.rs` names the others, each with the reason. What we changed:
+
+- **No wait has a limit, and no sleep has to be long enough.** `killrt`, `procsignalmask`, `sigchld`, `sigqueueusr1` and `sigstopjobcontrol` slept or asked again and again, and gave up after some seconds. Now a child blocks the signal until it waits for it, or a pipe says that it is ready. Where a sleep is left, the answer is right without it too.
+- **`xprocsigign` knows that it is process 1.** For that one, a signal without a handler does nothing. So a child asks, and it shows that the same signal ends a process that doesn't ignore it. `pidnsinitsig` is about process 1, and says whether it is.
+- **`sigchld` wants ECHILD if SIGCHLD is ignored.** It took a child that somebody could still wait for as well.
+- **`sigreenter` has a larger stack for its handler.** Two frames didn't fit on a CPU with AVX-512.
+- **`itimerprofidle` says whether it has slept.** Without the sleep it had nothing to show.
+- **How a child ends is seen in all of them,** and so is each call that fails. `first` in `src/slice5/first.rs` makes a call once in `main`, in a way that changes nothing, before another process waits for what it does.
+- **A signal that gets lost** now makes the program wait for ever, and whoever runs it sees that. The old ones gave up after 1 to 12 seconds, so a slow machine gave another answer. The signal comes again and again in `nanosleeprem`.
+- **`preemptsigstorm` counts.** It ran for 2.5 seconds. Now it ends once each thread has made 1000 rounds and 200 signals of each kind have come.
+- **`mtsigrelease` sleeps for 1 second, not 3.**
 
 ## What a record is worth
 
