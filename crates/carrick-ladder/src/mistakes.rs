@@ -127,6 +127,9 @@ carrick_wire::mistakes! {
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// The parts in which GitHub asks Linux aren't all cases, so nobody asks about some.
+    ThePartsLeaveOneOut => ["carrick-ladder part::tests::the_parts_are_all_cases"
+        says "in 1 parts"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
