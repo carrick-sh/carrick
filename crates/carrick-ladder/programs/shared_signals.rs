@@ -654,3 +654,9 @@ pub fn stop_and_go(child: u64) {
     let millisecond = [0u64, 1_000_000];
     must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
 }
+impl Counts {
+    /// How many handlers have run since the beginning, in this process and its children.
+    pub fn so_far(self) -> usize {
+        self.0.get()
+    }
+}

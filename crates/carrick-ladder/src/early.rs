@@ -291,10 +291,13 @@ const SLICE_4: Early = Early {
 const SLICE_5: Early = Early {
     slice: 5,
     programs: &[
+        linux("abort"),
         linux("epoll"),
         linux("eventfd2"),
+        linux("fork_signals"),
         linux("getitimer"),
         linux("kill"),
+        linux("kill_everyone"),
         linux("pidfd_open"),
         linux("poll"),
         linux("rt_sigaction"),
@@ -306,10 +309,12 @@ const SLICE_5: Early = Early {
         linux("sigaltstack"),
         linux("signalfd4"),
         linux("timerfd_create"),
+        linux("sigpipe"),
         linux("tkill"),
         linux("wait4"),
     ],
     cases: &[
+        Case::plain("abort"),
         Case::plain("epoll"),
         Case {
             name: "epoll-old",
@@ -337,6 +342,7 @@ const SLICE_5: Early = Early {
             args: &["waits"],
             ..Case::plain("eventfd2")
         },
+        Case::plain("fork_signals"),
         Case::plain("getitimer"),
         Case {
             name: "getitimer-alarm",
@@ -367,6 +373,12 @@ const SLICE_5: Early = Early {
             name: "kill-stopped",
             args: &["stopped"],
             ..Case::plain("kill")
+        },
+        Case::plain("kill_everyone"),
+        Case {
+            name: "kill_everyone-init",
+            args: &["init"],
+            ..Case::plain("kill_everyone")
         },
         Case::plain("pidfd_open"),
         Case {
@@ -480,6 +492,7 @@ const SLICE_5: Early = Early {
             args: &["expires"],
             ..Case::plain("timerfd_create")
         },
+        Case::plain("sigpipe"),
         Case::plain("tkill"),
         Case {
             name: "tkill-threads",
