@@ -88,7 +88,7 @@ These work:
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
 | `rt_sigprocmask` | both | All of it |
 | `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
-| `kill` | both | To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Everybody is in the group of process 1, and nobody is refused with EPERM, because every program is root |
+| `kill` | both | To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root |
 | `tkill` | both | The same, for one thread. A process has only one |
 | `tgkill` | both | The same |
 | `sigaltstack` | both | It remembers the stack, and gives it back. No handler runs on it yet |
