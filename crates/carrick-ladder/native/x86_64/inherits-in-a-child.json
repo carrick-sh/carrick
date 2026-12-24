@@ -1,7 +1,7 @@
 {
   "program": "inherits",
   "arch": "x86_64",
-  "program_sha256": "a1acb1392fad1e335373da2a66d620f0ef526a9b630194b90872ab4a350527c5",
+  "program_sha256": "2501eb549264b849bf507515c1e12073b57e0193f1c78173defbfa49956ccb06",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

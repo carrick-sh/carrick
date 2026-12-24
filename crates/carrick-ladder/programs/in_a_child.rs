@@ -25,9 +25,10 @@ core::arch::global_asm!(
     "_start:",
     "jmp 2f",
     ".balign 8",
+    ".zero 3",
     "3:",
     ".byte 0xe9",
-    ".zero 7",
+    ".long 0",
     // getpid
     "2:",
     "mov eax, 39",

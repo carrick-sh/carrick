@@ -1,7 +1,7 @@
 {
   "program": "subshell",
   "arch": "x86_64",
-  "program_sha256": "4ba5468544ed4e68c9e26c1d17156a1155a05dd16e42115050be4acafeddc973",
+  "program_sha256": "192ff587a3c5d8f5abcddbd47be0471fc88038b770ee34cc89498faf8c3a1db7",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
