@@ -124,6 +124,7 @@ mod rows {
         a_mapping_is_cut_anywhere: 10;
         every_cpu_cuts_one_space: 180;
         unmap_beside_a_copy: 500;
+        a_copy_beside_an_unmap: 100;
         a_mapping_takes_anothers_place: 500;
         more_than_64_pages_go_in_turns: 3;
         ids_are_reused_safely: 1_000;

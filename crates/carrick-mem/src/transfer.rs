@@ -146,6 +146,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
                 piece
             };
             match self.space.with_page(at, me, place(copied), access, held) {
+                Ok(_) if wrong!(RepairForgetsTheRest) => copied = len,
                 Ok(done) => copied += done,
                 Err(why) => break Err(why),
             }

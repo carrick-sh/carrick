@@ -638,6 +638,11 @@ impl<S: Sys> Space<S> {
         } else {
             MapError::Refused
         })?;
+        if wrong!(AMappingPaysForItsLength) {
+            for _ in 0..m.pages.0 >> 18 {
+                drop(Front::<S>::new(at)?)
+            }
+        }
         if wrong!(MapTakesOutFirst) && m.at.is_some() {
             self.unmap(at, me, first)?
         }
@@ -987,6 +992,10 @@ impl<S: Sys> Space<S> {
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, AccessError> {
         let mut has = Supplies::none();
+        #[cfg(carrick_planted)]
+        if wrong!(TheBytesComeTooLate) && !self.is_active() {
+            return self.with_page_of_before(at, me, va, access, f);
+        }
         loop {
             let early = if wrong!(BreaksBesideAnother) {
                 self.layout.read(at, me, |layout, at| {
@@ -1009,6 +1018,34 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
             }
         }
+    }
+    /// As [`with_page`](Space::with_page), but the list is let go before `f`. Somebody takes the page out as soon as they
+    /// can, and `f` comes when its frame is free.
+    #[cfg(carrick_planted)]
+    fn with_page_of_before<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        f: impl Fn(&Racy<'_>) -> R,
+    ) -> Result<R, AccessError> {
+        let mut has = Supplies::none();
+        let frame = loop {
+            let found = self.layout.write(at, me, |layout, at| {
+                self.repair(at, layout, va, access, &mut has)
+            });
+            match found {
+                Ok(frame) => break frame,
+                Err(NotYet::Never(why)) => return Err(why),
+                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+            }
+        };
+        while !S::memory().frames.is_free(frame) {
+            core::hint::spin_loop()
+        }
+        // SAFETY: none. That's the mistake.
+        Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
     }
     /// Which frame it is. If it fails, nothing has changed.
     fn repair(
