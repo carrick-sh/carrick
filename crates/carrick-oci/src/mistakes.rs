@@ -76,7 +76,10 @@ carrick_wire::mistakes! {
         "carrick-oci tree::a_layer_that_changes_is_noticed" says "nobody noticed",
     ];
     /// Whoever reads the files of an image can't be stopped before the end.
-    NobodyAsksHere => ["carrick-oci tree::whoever_reads_can_be_stopped" says "nobody could stop it"];
+    NobodyAsksHere => ["carrick-oci tree::whoever_reads_can_be_stopped" says "of 18"];
+    /// A file has nothing in it for hours, and whoever waits isn't asked.
+    NobodyAsksForNothing => ["carrick-oci tree::a_long_file_with_nothing_in_it_can_be_stopped"
+        says "nobody was asked"];
     /// After an error in the middle of a file, the next one is read from the wrong place.
     GoesOnAfterAnError => ["carrick-oci tree::whoever_reads_can_be_stopped" says "it goes on after an error"];
     /// A small layer can become as many bytes as its maker likes.
@@ -106,6 +109,33 @@ carrick_wire::mistakes! {
     ];
     /// A layer may name the same folder as often as its maker likes, and each time somebody goes all the way there.
     NamesAgainAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// So does a layer that says something else about one folder again and again. Each time it brings more.
+    AttributesAgainAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// A name counts for 512 bytes, however long it is.
+    NamesAreShort => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// The folders on the way to a file cost nothing, however many there are.
+    WaysAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// Neither does it to follow a link.
+    LinksAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// Neither does an extended head, and there needn't be a file behind it.
+    HeadsAloneAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// An extended head stays in memory while the next one is read.
+    TheOldHeadStays => ["carrick-oci the_worst_archives_take_what_they_may" says "it took"];
+    /// `f` with the first part `p/q` is just `f`, unless there are two zeros behind `ustar`.
+    OnlyOneVersionHasAPrefix => ["carrick-oci tree::rules_are_dockers_or_said"
+        says "name-in-two-parts-of-another-version"];
+    /// GNU's long name is empty, and the file is taken for the root.
+    NoNameIsTheRoot => ["carrick-oci tree::rules_are_dockers_or_said" says "long-names-of-gnu-that-are-empty"];
+    /// The archives of `star` have two times behind the first part of a name, and it gets them too.
+    ATimeIsPartOfAName => ["carrick-oci tree::rules_are_dockers_or_said" says "name-in-two-parts-of-star"];
+    /// The head has no room for the length of a very large file, and what it says there counts.
+    TheHeadsOwnSizeCounts => ["carrick-oci tree::rules_are_dockers_or_said" says "length-in-an-extended-head"];
+    /// A link that begins with `/` leads to somewhere in its own folder.
+    TheRootOfALinkIsItsFolder => ["carrick-oci tree::rules_are_dockers_or_said"
+        says "in-its-own-link-to-the-root-from-further-down"];
+    /// A name that no archive may have gets into the tree through a link.
+    ALinksTextIsTrusted => ["carrick-oci tree::a_links_text_is_no_way_around_the_rules"
+        says "it should have been refused"];
     /// A name may lead upwards.
     DotsAreAName => [
         "carrick-oci tree::a_name_with_dots_is_refused" says "it should have been refused",
@@ -136,7 +166,7 @@ carrick_wire::mistakes! {
         "carrick-oci random::random_layers_are_as_the_model_says" says "it's another name for a file that isn't there",
     ];
     /// A way through links may have as many steps as its maker likes.
-    ALongWayWillDo => ["carrick-oci tree::a_way_through_links_has_an_end" says "it should have been refused"];
+    ALongWayWillDo => ["carrick-oci tree::rules_are_dockers_or_said" says "behind-41-links"];
     /// A file's bytes begin where somebody has stopped reading the one before.
     WhereTheLastOneEnded => ["carrick-oci tree::contents_come_once_and_in_order" says "in pieces of 1"];
     /// Whoever reads a file also gets what stands behind it in the layer.

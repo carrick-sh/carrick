@@ -5,6 +5,7 @@
 //! readers differ, it does what Docker does, and `tests/oci/docker` has the record.
 use crate::{
     Attributes, Device, Error, GroupId, Mode, Time, UserId,
+    tree::Budget,
     unpack::{Allowed, Unpacked},
 };
 use carrick_wire::{Cursor, bytes_of, wrong};
@@ -22,13 +23,35 @@ carrick_wire::record! {
     /// The block before each file. `ustar` in the magic says that all of it means something.
     struct Raw {
         name: [u8; 100], mode: [u8; 8], user: [u8; 8], group: [u8; 8], size: [u8; 12], modified: [u8; 12],
-        checksum: [u8; 8], kind: u8, link: [u8; 100], magic: [u8; 8], _user_name: [u8; 32], _group_name: [u8; 32],
-        major: [u8; 8], minor: [u8; 8], prefix: [u8; 155], _rest: [u8; 12],
+        checksum: [u8; 8], kind: u8, link: [u8; 100], magic: [u8; 6], version: [u8; 2], _user_name: [u8; 32],
+        _group_name: [u8; 32], major: [u8; 8], minor: [u8; 8], prefix: Prefix, _rest: [u8; 8], end: [u8; 4],
+    }
+    /// The first part of a name that is too long for its own field. The archives of `star` have two times at its end.
+    struct Prefix { most: [u8; 131], rest: [u8; 24] }
+}
+impl Raw {
+    /// Whatever its version is. Nobody looks at that, and Docker doesn't either.
+    fn is_posix(&self) -> bool {
+        let old = wrong!(OnlyOneVersionHasAPrefix) && self.version != *b"00";
+        self.magic == *b"ustar\0" && !old
+    }
+    fn is_gnu(&self) -> bool {
+        self.magic == *b"ustar " && self.version == *b" \0"
+    }
+    fn prefix(&self) -> &[u8] {
+        if !self.is_posix() {
+            // GNU has other things there.
+            return &[];
+        }
+        let is_star = self.end == *b"tar\0" && !wrong!(ATimeIsPartOfAName);
+        let all = if is_star {
+            &self.prefix.most
+        } else {
+            bytes_of(&self.prefix)
+        };
+        until_zero(all)
     }
 }
-
-const POSIX: &[u8; 8] = b"ustar\x0000";
-const GNU: &[u8; 8] = b"ustar  \0";
 
 /// One file as an archive has it.
 #[derive(Debug)]
@@ -68,11 +91,20 @@ pub(crate) struct Archive<'a> {
 #[derive(Default)]
 struct More {
     posix: BTreeMap<Vec<u8>, Vec<u8>>,
-    name: Option<Vec<u8>>,
-    link: Option<Vec<u8>>,
+    /// GNU's. If it's empty, the head itself has the name.
+    name: Vec<u8>,
+    link: Vec<u8>,
 }
 
 impl More {
+    fn name(&self) -> Option<&[u8]> {
+        let long = (!self.name.is_empty()).then_some(&*self.name);
+        long.or(self.get(b"path"))
+    }
+    fn link(&self) -> Option<&[u8]> {
+        let long = (!self.link.is_empty()).then_some(&*self.link);
+        long.or(self.get(b"linkpath"))
+    }
     /// An empty value means that the head itself has it.
     fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.posix
@@ -97,24 +129,37 @@ impl<'a> Archive<'a> {
         self.from.bad(Some(name), why)
     }
 
-    /// The next file. It goes past what is in the last one.
-    pub(crate) fn next(&mut self) -> Result<Option<Head>, Error> {
+    /// The next file. It goes past what is in the last one. Each extended head counts as a name, because reading one takes
+    /// memory and time, and nobody says that a file comes behind it.
+    pub(crate) fn next(&mut self, names: &mut Budget) -> Result<Option<Head>, Error> {
         let rest = std::mem::take(&mut self.rest);
         if self.from.skip(rest)? < rest {
             return Err(self.from.bad(None, "the tar ends in the middle of a file"));
         }
         let mut more = More::default();
         while let Some(raw) = self.raw()? {
-            let size = number(&raw.size);
             match raw.kind {
                 b'x' => {
-                    let text = self.text(size)?;
+                    // The last one counts. What came before it goes first, or both would be in memory.
+                    if !wrong!(TheOldHeadStays) {
+                        more.posix.clear();
+                    }
+                    let text = self.text(&raw, names)?;
                     more.posix = posix(&text).map_err(|why| self.from.bad(None, why))?;
                 }
                 // They are for all files that come. Docker leaves them out, and an archive made by git has one.
-                b'g' => drop(self.text(size)?),
-                b'L' => more.name = Some(until_zero(&self.text(size)?).to_vec()),
-                b'K' => more.link = Some(until_zero(&self.text(size)?).to_vec()),
+                b'g' => drop(self.text(&raw, names)?),
+                b'L' => {
+                    more.name.clear();
+                    more.name = until_zero(&self.text(&raw, names)?).to_vec();
+                    if more.name.is_empty() && wrong!(NoNameIsTheRoot) {
+                        more.name = b"/".to_vec();
+                    }
+                }
+                b'K' => {
+                    more.link.clear();
+                    more.link = until_zero(&self.text(&raw, names)?).to_vec();
+                }
                 _ => {
                     let name = name(&raw, &more);
                     let head = self.head(&raw, &more, name.clone());
@@ -173,11 +218,14 @@ impl<'a> Archive<'a> {
     }
 
     /// What belongs to an extended head.
-    fn text(&mut self, size: Result<u64, Why>) -> Result<Vec<u8>, Error> {
-        let size = size.map_err(|why| self.from.bad(None, why))?;
+    fn text(&mut self, raw: &Raw, names: &mut Budget) -> Result<Vec<u8>, Error> {
+        let size = number(&raw.size).map_err(|why| self.from.bad(None, why))?;
         if size > LONGEST_HEAD && !wrong!(AnyHeadWillDo) {
             let why = format!("the tar has an extended head of more than {LONGEST_HEAD} bytes");
             return Err(self.from.bad(None, why));
+        }
+        if !wrong!(HeadsAloneAreFree) {
+            names.take(size).map_err(|_| names.too_many())?;
         }
         let mut left = usize::try_from(size).unwrap_or(usize::MAX);
         let mut text = Vec::with_capacity(if wrong!(AnyHeadWillDo) {
@@ -205,17 +253,14 @@ impl<'a> Archive<'a> {
         if more.posix.keys().any(|key| key.starts_with(b"GNU.sparse.")) {
             return Err("it's a sparse file, and we can't read those");
         }
-        let link = || {
-            let long = more.link.as_deref().or(more.get(b"linkpath"));
-            long.unwrap_or(until_zero(&raw.link))
-        };
+        let link = || more.link().unwrap_or(until_zero(&raw.link));
         let what = match raw.kind {
             // Before POSIX only the name said that it's a folder.
             0 if name.ends_with(b"/") => What::Folder,
             0 | b'0' => {
                 let size = match more.get(b"size") {
-                    Some(size) => decimal(size)?,
-                    None => number(&raw.size)?,
+                    Some(size) if !wrong!(TheHeadsOwnSizeCounts) => decimal(size)?,
+                    Some(_) | None => number(&raw.size)?,
                 };
                 self.rest = size.checked_add(filling(size)).ok_or("it's too long")?;
                 let at = self.from.place();
@@ -247,16 +292,12 @@ impl<'a> Archive<'a> {
 }
 
 fn name(raw: &Raw, more: &More) -> Vec<u8> {
-    if let Some(long) = more.name.as_deref().or(more.get(b"path")) {
+    if let Some(long) = more.name() {
         return long.to_vec();
     }
-    let name = until_zero(&raw.name);
-    // GNU has other things in the place of the prefix.
-    let prefix = until_zero(&raw.prefix);
-    if raw.magic == *POSIX && !prefix.is_empty() {
-        [prefix, name].join(&b'/')
-    } else {
-        name.to_vec()
+    match (raw.prefix(), until_zero(&raw.name)) {
+        ([], name) => name.to_vec(),
+        (prefix, name) => [prefix, name].join(&b'/'),
     }
 }
 
@@ -297,7 +338,7 @@ fn attributes(raw: &Raw, more: &More, what: &What) -> Result<Attributes, Why> {
 }
 
 fn device(raw: &Raw) -> Result<Device, Why> {
-    if ![*POSIX, *GNU].contains(&raw.magic) {
+    if !raw.is_posix() && !raw.is_gnu() {
         return Err("it's a device without a number");
     }
     let part = |field: &[u8; 8]| u32::try_from(number(field)?).map_err(|_| NO_DEVICE);

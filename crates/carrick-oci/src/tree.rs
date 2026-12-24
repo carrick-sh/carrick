@@ -23,15 +23,18 @@ pub struct TreeLimits {
     /// The most bytes that may come out of all its layers together, also of files that a later layer removes.
     pub unpacked: u64,
     /// The most bytes of memory that all names together may take, with what belongs to each file beside its contents. A
-    /// file counts for 512 bytes, and each of its names for 512 bytes and its length. Files that a later layer removes
-    /// count too, and so does everything that a layer says twice. Beside that, up to 16 MiB are for the layer that is
-    /// being read.
+    /// file counts for 512 bytes, and each of its names for 512 bytes and the length of the whole way. Files that a later
+    /// layer removes count too, and so does everything that a layer says twice. Beside that, up to 16 MiB are for the layer
+    /// that is being read.
+    ///
+    /// It's the limit for the work with the names too. So an extended head counts like a name, and so does each link on the
+    /// way to a file, every time that somebody follows it.
     pub names: u64,
 }
 
 impl Default for TreeLimits {
     /// All images of a machine have 16 GiB together. The layers may have more, because later ones replace files. And
-    /// with a gibibyte there may be about a million files.
+    /// with a gibibyte there may be more than half a million files, each with an extended head.
     fn default() -> TreeLimits {
         TreeLimits {
             unpacked: 64 << 30,
@@ -267,8 +270,7 @@ pub struct Tree<'image> {
     /// All files that any layer has brought, also those that have no name any more. They are in one row, and not inside
     /// each other, so a tree of any depth goes without a deep stack.
     nodes: Vec<Node>,
-    /// How much of [`TreeLimits::names`] is left.
-    left: u64,
+    names: Budget,
     #[cfg(carrick_planted)]
     gone: BTreeSet<(FileId, Box<[u8]>)>,
 }
@@ -291,11 +293,48 @@ struct Marks {
 const MARK: &[u8] = b".wh.";
 const MARK_FOR_ALL: &[u8] = b".wh..wh..opq";
 
+/// How much of [`TreeLimits::names`] is left.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    left: u64,
+    most: u64,
+}
+pub(crate) struct TooMany;
+impl Budget {
+    /// For one thing with so many bytes of text. 512 more are enough for a file or for a name: the largest part of a name is
+    /// a node of the map that it's in, and a folder with a single name has one of its own. `tests/broken.rs` measures it.
+    pub(crate) fn take(&mut self, text: u64) -> Result<(), TooMany> {
+        self.take_only(text.checked_add(512).ok_or(TooMany)?)
+    }
+    fn take_only(&mut self, bytes: u64) -> Result<(), TooMany> {
+        match self.left.checked_sub(bytes) {
+            Some(left) => self.left = left,
+            None if wrong!(AnyNumberOfNames) => {}
+            None => return Err(TooMany),
+        }
+        Ok(())
+    }
+    pub(crate) fn too_many(&self) -> Error {
+        Error::TooBig {
+            what: "the list of the image's files",
+            most: self.most,
+        }
+    }
+}
+fn len(text: &[u8]) -> u64 {
+    u64::try_from(text.len()).unwrap_or(u64::MAX)
+}
+
 /// Why a name can't go into the tree.
 enum Why {
     /// It's the archive's fault, and this is what is wrong.
     Bad(&'static str),
     TooMany,
+}
+impl From<TooMany> for Why {
+    fn from(_: TooMany) -> Why {
+        Why::TooMany
+    }
 }
 impl From<&'static str> for Why {
     fn from(why: &'static str) -> Why {
@@ -311,8 +350,8 @@ impl Image<'_> {
     /// [OCI image specification](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md). `docs/linux.md`
     /// says where Docker does something else.
     ///
-    /// An image that means harm can make this take minutes. `watch` hears [`Step::Unpacks`](crate::Step::Unpacks) all
-    /// the time, and can stop it.
+    /// `limits` say how much work that may be. `watch` hears [`Step::Unpacks`](crate::Step::Unpacks) all the time, and can
+    /// stop it.
     pub fn tree(&self, limits: &TreeLimits, watch: Watch<'_>) -> Result<Tree<'_>, Error> {
         Tree::new(self.layers(), limits, watch)
     }
@@ -328,15 +367,18 @@ impl<'image> Tree<'image> {
             layers,
             limits: *limits,
             nodes: Vec::new(),
-            left: limits.names,
+            names: Budget {
+                left: limits.names,
+                most: limits.names,
+            },
             #[cfg(carrick_planted)]
             gone: BTreeSet::new(),
         };
-        tree.add_folder().map_err(|_| tree.too_many())?;
+        tree.add_folder().map_err(|_| tree.names.too_many())?;
         let mut allowed = Allowed::new(limits.unpacked, &mut *watch);
         for (n, layer) in layers.iter().enumerate() {
             let mut archive = Archive::new(Unpacked::new(layer, allowed)?);
-            let root = tree.add_folder().map_err(|_| tree.too_many())?;
+            let root = tree.add_folder().map_err(|_| tree.names.too_many())?;
             let mut own = Own {
                 root,
                 said: BTreeSet::new(),
@@ -346,25 +388,18 @@ impl<'image> Tree<'image> {
                 name,
                 attributes,
                 what,
-            }) = archive.next()?
+            }) = archive.next(&mut tree.names)?
             {
                 match tree.put(&mut own, n, &name, attributes, what) {
                     Ok(()) => {}
                     Err(Why::Bad(why)) => return Err(archive.bad(&name, why)),
-                    Err(Why::TooMany) => return Err(tree.too_many()),
+                    Err(Why::TooMany) => return Err(tree.names.too_many()),
                 }
             }
             allowed = archive.finish()?;
             tree.lay_over(own);
         }
         Ok(tree)
-    }
-
-    fn too_many(&self) -> Error {
-        Error::TooBig {
-            what: "the list of the image's files",
-            most: self.limits.names,
-        }
     }
 
     /// Every name, folder by folder: first the folder, and then what is in it, sorted by its bytes. The root comes first.
@@ -399,29 +434,22 @@ impl<'image> Tree<'image> {
         }
     }
 
-    /// A file or a name takes memory, with these texts. 512 bytes are more than either needs: the largest part of a name
-    /// is a node of the map that it's in, and a folder with a single name has one of its own. `tests/broken.rs` measures it.
-    fn takes(&mut self, texts: &[&[u8]]) -> Result<(), Why> {
-        let bytes = texts.iter().try_fold(512u64, |all, text| {
-            all.checked_add(u64::try_from(text.len()).ok()?)
-        });
-        let left = bytes.and_then(|bytes| self.left.checked_sub(bytes));
-        match left {
-            Some(left) => self.left = left,
-            None if wrong!(AnyNumberOfNames) => {}
-            None => return Err(Why::TooMany),
+    fn takes_extended(&mut self, attributes: &Attributes) -> Result<(), Why> {
+        for (name, value) in &attributes.extended {
+            self.names.take(len(name).saturating_add(len(value)))?;
         }
         Ok(())
     }
     fn add(&mut self, attributes: Attributes, what: Inside) -> Result<FileId, Why> {
-        self.takes(&[if let Inside::Link(text) = &what {
-            text
-        } else {
-            &[]
-        }])?;
-        for (name, value) in &attributes.extended {
-            self.takes(&[name, value])?;
-        }
+        self.names.take(match &what {
+            Inside::Link(text) => len(text),
+            Inside::Folder(_)
+            | Inside::File(_)
+            | Inside::Characters(_)
+            | Inside::Blocks(_)
+            | Inside::Pipe => 0,
+        })?;
+        self.takes_extended(&attributes)?;
         let id = FileId(self.nodes.len());
         self.nodes.push(Node { attributes, what });
         Ok(id)
@@ -452,7 +480,8 @@ impl<'image> Tree<'image> {
     }
     /// Gives a file a name in a folder. Whatever had that name loses it.
     fn give(&mut self, folder: FileId, name: &[u8], id: FileId) -> Result<(), Why> {
-        self.takes(&[name])?;
+        let long = if wrong!(NamesAreShort) { 0 } else { len(name) };
+        self.names.take(long)?;
         let children = self.folder_mut(folder).ok_or(NO_FOLDER)?;
         children.insert(name.into(), id);
         Ok(())
@@ -469,7 +498,7 @@ impl<'image> Tree<'image> {
     ) -> Result<(), Why> {
         let mut way = parts(name)?;
         let Some(last) = way.pop() else {
-            self.takes(&[])?;
+            self.names.take(0)?;
             // Docker leaves the root's attributes as they are, whatever an archive says.
             return match what {
                 What::Folder if wrong!(TheRootIsAsItSays) => self.say(ROOT, attributes),
@@ -482,12 +511,9 @@ impl<'image> Tree<'image> {
                 | What::Pipe => Err("the root has to be a folder".into()),
             };
         };
-        if way.iter().any(|part| part.starts_with(MARK)) {
-            return Err("it's in a folder that has the name of a mark".into());
-        }
         let folder = self.find(own.root, &way, Missing::Made)?.ok_or(NO_FOLDER)?;
         if last == MARK_FOR_ALL {
-            self.takes(&[])?;
+            self.names.take(0)?;
             own.marks.entry(folder).or_default().all = true;
             return Ok(());
         }
@@ -495,7 +521,7 @@ impl<'image> Tree<'image> {
             if matches!(gone, b"" | b"." | b"..") {
                 return Err("it's a mark for a name that can't be".into());
             }
-            self.takes(&[gone])?;
+            self.names.take(len(gone))?;
             own.marks
                 .entry(folder)
                 .or_default()
@@ -508,9 +534,9 @@ impl<'image> Tree<'image> {
                 let there = self.folder(folder).and_then(|all| all.get(last)).copied();
                 let id = match there.filter(|&id| self.folder(id).is_some()) {
                     Some(id) => {
-                        // It takes no memory, but time, and the way there may be long.
+                        // It takes no memory, but time.
                         if !wrong!(NamesAgainAreFree) {
-                            self.takes(&[])?;
+                            self.names.take(0)?;
                         }
                         id
                     }
@@ -565,8 +591,8 @@ impl<'image> Tree<'image> {
 
     /// What a layer says about a file that is there. A second name for a file can say it too.
     fn say(&mut self, id: FileId, new: Attributes) -> Result<(), Why> {
-        for (name, value) in &new.extended {
-            self.takes(&[name, value])?;
+        if !wrong!(AttributesAgainAreFree) {
+            self.takes_extended(&new)?;
         }
         if let Some(node) = self.nodes.get_mut(id.0) {
             let is_link = matches!(node.what, Inside::Link(_));
@@ -585,25 +611,30 @@ impl<'image> Tree<'image> {
     }
 
     /// The folder at the end of this way. It follows links as a program would whose root this is, so no way leads out.
+    ///
+    /// Each part costs a step, and the budget for names pays for all of them: for the way itself here, and for the text of
+    /// each link that is followed.
     fn find(
         &mut self,
         root: FileId,
         way: &[&[u8]],
         missing: Missing,
     ) -> Result<Option<FileId>, Why> {
-        // Every part costs a step, and those of a link that is followed count too. So a circle of links has an end, and
-        // the list of what is left stays short.
+        if !wrong!(WaysAreFree) {
+            // With the `/` behind each.
+            let bytes = way.iter().map(|part| len(part).saturating_add(1));
+            self.names.take_only(bytes.sum())?;
+        }
         let most = if wrong!(ALongWayWillDo) {
-            LONGEST_PATH.saturating_mul(100)
+            400
         } else {
-            LONGEST_PATH
+            MOST_LINKS
         };
-        let mut steps = 0usize;
+        let mut links = 0u32;
         let mut left: Vec<Box<[u8]>> = way.iter().rev().map(|&part| part.into()).collect();
         // From the root to where we are, because `..` goes back.
         let mut here = vec![root];
         while let Some(part) = left.pop() {
-            steps = steps.saturating_add(1);
             match &*part {
                 b"" | b"." => continue,
                 b".." => {
@@ -620,7 +651,13 @@ impl<'image> Tree<'image> {
                 if missing == Missing::Left {
                     return Ok(None);
                 }
-                fits(&part)?;
+                // A part may come out of a link's text, and nobody has looked at that.
+                if !wrong!(ALinksTextIsTrusted) {
+                    fits(&part)?;
+                }
+                if part.starts_with(MARK) {
+                    return Err("it's in a folder that has the name of a mark".into());
+                }
                 let new = self.add_folder()?;
                 self.give(at, &part, new)?;
                 here.push(new);
@@ -629,13 +666,17 @@ impl<'image> Tree<'image> {
             match self.nodes.get(next.0).map(|node| &node.what) {
                 Some(Inside::Folder(_)) => here.push(next),
                 Some(Inside::Link(text)) => {
-                    if text.starts_with(b"/") {
+                    links = links.saturating_add(1);
+                    if links > most {
+                        return missing.or("the way there leads through more than 40 links");
+                    }
+                    if !wrong!(LinksAreFree) {
+                        self.names.take(len(text))?;
+                    }
+                    if text.starts_with(b"/") && !wrong!(TheRootOfALinkIsItsFolder) {
                         here.truncate(1);
                     }
                     left.extend(text.split(|&byte| byte == b'/').rev().map(Into::into));
-                    if steps.saturating_add(left.len()) > most {
-                        return missing.or("the way there is too long");
-                    }
                 }
                 Some(
                     Inside::File(_) | Inside::Characters(_) | Inside::Blocks(_) | Inside::Pipe,
@@ -707,6 +748,8 @@ impl<'image> Tree<'image> {
 }
 
 const NO_FOLDER: &str = "what it's in is no folder";
+/// Linux follows no more of them on one way: path_resolution(7).
+const MOST_LINKS: u32 = 40;
 
 /// What to do about a folder on the way that isn't there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

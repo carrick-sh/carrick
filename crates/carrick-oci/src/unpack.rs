@@ -56,7 +56,7 @@ impl<'a> Allowed<'a> {
 /// it with what the image's settings say.
 pub(crate) struct Unpacked<'a> {
     layer: &'a Layer,
-    from: Packing,
+    from: Packing<'a>,
     piece: Vec<u8>,
     /// How many bytes of the piece are the tar's, and how many of them somebody has used.
     len: usize,
@@ -64,7 +64,6 @@ pub(crate) struct Unpacked<'a> {
     /// How many bytes of the tar somebody has used.
     place: u64,
     hash: Hash,
-    allowed: Allowed<'a>,
     /// Then some bytes are lost, and what comes next isn't where it seems to be.
     failed: bool,
 }
@@ -81,6 +80,9 @@ impl<'a> Unpacked<'a> {
     pub(crate) fn new(layer: &'a Layer, allowed: Allowed<'a>) -> Result<Unpacked<'a>, Error> {
         let from = Source {
             file: BufReader::with_capacity(PIECE, layer.open()?),
+            layer,
+            allowed,
+            unpacked: 0,
             failed: None,
         };
         let from = Packing::new(from, layer.packed()).ok_or_else(|| Error::BadLayer {
@@ -96,7 +98,6 @@ impl<'a> Unpacked<'a> {
             used: 0,
             place: 0,
             hash: Hash::default(),
-            allowed,
             failed: false,
         })
     }
@@ -155,7 +156,7 @@ impl<'a> Unpacked<'a> {
             let why = format!("unpacked it is {got}, and the image's settings say {wanted}");
             return Err(self.bad(None, why));
         }
-        Ok(self.allowed)
+        Ok(self.from.into_source().allowed)
     }
 
     /// The next piece, as large as it may be unless the tar ends. After an error there is none any more.
@@ -173,7 +174,7 @@ impl<'a> Unpacked<'a> {
                 Err(why) => {
                     return Err(match self.from.source().failed.take() {
                         Some(_) if wrong!(TheDiskIsNeverToBlame) => self.bad(None, "it's damaged"),
-                        Some(why) => disk("read", self.layer.file())(why),
+                        Some(why) => why,
                         None if why.kind() == ErrorKind::UnexpectedEof => {
                             self.bad(None, "its file ends too early")
                         }
@@ -182,16 +183,11 @@ impl<'a> Unpacked<'a> {
                 }
             };
             // Before anybody sees them.
-            self.allowed.take(n)?;
+            self.from.source().gave(n)?;
             len = len.saturating_add(n);
         }
-        // Nobody has used any of them, so the place is where they begin.
-        let bytes = self
-            .place
-            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
         if !wrong!(NobodyAsksHere) {
-            let layer = self.layer.digest();
-            go_on(self.allowed.watch, Step::Unpacks { layer, bytes })?;
+            self.from.source().ask()?;
         }
         self.hash.add(self.piece.get(..len).unwrap_or_default());
         self.len = len;
@@ -200,22 +196,46 @@ impl<'a> Unpacked<'a> {
     }
 }
 
-/// The layer's file. It keeps what the disk has said, because an unpacker makes words of its own out of that.
-struct Source {
+/// The layer's file, and how much may come out of it. It keeps what really went wrong, because an unpacker makes words of its
+/// own out of that.
+struct Source<'a> {
     file: BufReader<File>,
-    failed: Option<io::Error>,
+    layer: &'a Layer,
+    allowed: Allowed<'a>,
+    /// How many bytes of the tar have come out.
+    unpacked: u64,
+    failed: Option<Error>,
 }
 
-impl Source {
+impl Source<'_> {
+    /// May it go on? Somebody waits for that, whether anything comes out of the file or not.
+    fn ask(&mut self) -> Result<(), Error> {
+        let (layer, bytes) = (self.layer.digest(), self.unpacked);
+        go_on(self.allowed.watch, Step::Unpacks { layer, bytes })
+    }
+    /// So many bytes of the tar more.
+    fn gave(&mut self, n: usize) -> Result<(), Error> {
+        self.unpacked = self
+            .unpacked
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        self.allowed.take(n)
+    }
     /// The bytes that come next. There are none only at the end.
     fn some(&mut self) -> io::Result<&[u8]> {
+        if self.file.buffer().is_empty() && !wrong!(NobodyAsksForNothing) {
+            self.ask().map_err(|why| self.keep(why))?;
+        }
         while let Err(why) = self.file.fill_buf() {
             if why.kind() != ErrorKind::Interrupted {
-                self.failed = Some(why);
-                return Err(io::Error::other("the disk failed"));
+                let why = disk("read", self.layer.file())(why);
+                return Err(self.keep(why));
             }
         }
         Ok(self.file.buffer())
+    }
+    fn keep(&mut self, why: Error) -> io::Error {
+        self.failed = Some(why);
+        io::Error::other("the reason is in `failed`")
     }
     fn used(&mut self, n: usize) {
         self.file.consume(n);
@@ -257,7 +277,7 @@ impl Source {
     }
 }
 
-impl Read for Source {
+impl Read for Source<'_> {
     fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
         let mut some = self.some()?;
         let n = some.read(to)?;
@@ -266,14 +286,14 @@ impl Read for Source {
     }
 }
 
-enum Packing {
-    Plain(Source),
-    Gzip(Gunzip),
+enum Packing<'a> {
+    Plain(Source<'a>),
+    Gzip(Gunzip<'a>),
 }
 
-impl Packing {
+impl<'a> Packing<'a> {
     /// `None` if we can't unpack this.
-    fn new(from: Source, packed: Packed) -> Option<Packing> {
+    fn new(from: Source<'a>, packed: Packed) -> Option<Packing<'a>> {
         match packed {
             Packed::Plain => Some(Packing::Plain(from)),
             Packed::Gzip => Some(Packing::Gzip(Gunzip {
@@ -286,10 +306,16 @@ impl Packing {
             Packed::Zstd => None,
         }
     }
-    fn source(&mut self) -> &mut Source {
+    fn source(&mut self) -> &mut Source<'a> {
         match self {
             Packing::Plain(from) => from,
             Packing::Gzip(it) => &mut it.from,
+        }
+    }
+    fn into_source(self) -> Source<'a> {
+        match self {
+            Packing::Plain(from) => from,
+            Packing::Gzip(it) => it.from,
         }
     }
     /// At least one byte, unless the end has come.
@@ -311,8 +337,8 @@ carrick_wire::record! {
 /// A gzip file: one member after the other, and together they are the tar.
 ///
 /// It doesn't look at the CRC of a member, because the digest of the whole tar says more.
-struct Gunzip {
-    from: Source,
+struct Gunzip<'a> {
+    from: Source<'a>,
     state: Box<InflateState>,
     /// Between the head of a member and its end.
     within: bool,
@@ -320,7 +346,7 @@ struct Gunzip {
     any: bool,
 }
 
-impl Gunzip {
+impl Gunzip<'_> {
     const HEADER_CRC: u8 = 1 << 1;
     const EXTRA: u8 = 1 << 2;
     const NAME: u8 = 1 << 3;

@@ -203,6 +203,11 @@ f 644 0:0 1000 3,cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd
 d 755 0:0 1000 - - d
 f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 - d/x
 l 777 0:0 1000 /d - l
+= in-its-own-link-to-the-root-from-further-down
+d 755 0:0 1000 - - d
+l 777 0:0 1000 /e - d/l
+d 755 0:0 1000 - - e
+f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 - e/x
 = in-its-own-link-far-upwards
 d 755 0:0 1000 - - d
 l 777 0:0 1000 ../../../e - d/l
@@ -212,6 +217,51 @@ f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a488
 refused: open /lib/x: no such file or directory
 = in-a-circle-of-links
 refused: open /l/x: too many levels of symbolic links
+= behind-40-links
+d 755 0:0 1000 - - d
+f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 - d/x
+l 777 0:0 1000 d - l0
+l 777 0:0 1000 l0 - l1
+l 777 0:0 1000 l9 - l10
+l 777 0:0 1000 l10 - l11
+l 777 0:0 1000 l11 - l12
+l 777 0:0 1000 l12 - l13
+l 777 0:0 1000 l13 - l14
+l 777 0:0 1000 l14 - l15
+l 777 0:0 1000 l15 - l16
+l 777 0:0 1000 l16 - l17
+l 777 0:0 1000 l17 - l18
+l 777 0:0 1000 l18 - l19
+l 777 0:0 1000 l1 - l2
+l 777 0:0 1000 l19 - l20
+l 777 0:0 1000 l20 - l21
+l 777 0:0 1000 l21 - l22
+l 777 0:0 1000 l22 - l23
+l 777 0:0 1000 l23 - l24
+l 777 0:0 1000 l24 - l25
+l 777 0:0 1000 l25 - l26
+l 777 0:0 1000 l26 - l27
+l 777 0:0 1000 l27 - l28
+l 777 0:0 1000 l28 - l29
+l 777 0:0 1000 l2 - l3
+l 777 0:0 1000 l29 - l30
+l 777 0:0 1000 l30 - l31
+l 777 0:0 1000 l31 - l32
+l 777 0:0 1000 l32 - l33
+l 777 0:0 1000 l33 - l34
+l 777 0:0 1000 l34 - l35
+l 777 0:0 1000 l35 - l36
+l 777 0:0 1000 l36 - l37
+l 777 0:0 1000 l37 - l38
+l 777 0:0 1000 l38 - l39
+l 777 0:0 1000 l3 - l4
+l 777 0:0 1000 l4 - l5
+l 777 0:0 1000 l5 - l6
+l 777 0:0 1000 l6 - l7
+l 777 0:0 1000 l7 - l8
+l 777 0:0 1000 l8 - l9
+= behind-41-links
+refused: open /l40/x: too many levels of symbolic links
 = link-over-its-own-folder
 d 755 0:0 1000 - - d
 l 777 0:0 1000 d - lib
@@ -238,6 +288,8 @@ l 777 0:0 1000 z - h
 = hard-link-says-whose-it-is
 f 640 2:3 1000 1,252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111 - f
 = 640 2:3 1000 f - h
+= length-in-an-extended-head
+f 644 0:0 1000 10,84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882 - f
 = hard-link-with-a-length
 f 644 0:0 1000 1,252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111 - f
 = 644 0:0 1000 f - h
@@ -364,10 +416,24 @@ f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a488
 f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 - f
 = long-names-of-gnu
 l 777 0:0 1000 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn - nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+= long-names-of-gnu-that-are-empty
+d 755 0:0 1000 - - d
+f 644 0:0 1000 1,2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881 - f
+l 777 0:0 1000 d - l
 = name-in-two-parts
 d 755 0:0 new - - p
 d 755 0:0 new - - p/q
 f 0 0:0 0 0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 - p/q/f
+= name-in-two-parts-of-another-version
+d 755 0:0 new - - p
+d 755 0:0 new - - p/q
+f 0 0:0 0 0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 - p/q/a
+f 0 0:0 0 0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 - p/q/b
+f 0 0:0 0 0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 - p/q/c
+f 0 0:0 0 0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 - p/q/d
+= name-in-two-parts-of-star
+d 755 0:0 new - - nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+f 0 0:0 0 0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 - nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn/f
 = file-with-holes
 refused: unhandled tar header type 83
 = kind-that-nobody-knows

@@ -81,6 +81,27 @@ fn sparse() -> Vec<u8> {
     whole(&head, &[b'x'; 512])
 }
 
+/// An empty file, with these two bytes behind `ustar`, and the first part of its name in the place for that.
+fn two_parts(name: &str, version: &[u8; 2], first: &[u8]) -> Vec<u8> {
+    let mut head = head(name.as_bytes(), b'0', 0);
+    put(&mut head, 263, version);
+    put(&mut head, 345, first);
+    summed(&mut head);
+    head
+}
+/// A name that GNU's tar puts before the head that it's for.
+fn gnu(kind: u8, text: &str) -> Vec<u8> {
+    let head = head(b"././@LongLink", kind, text.len() as u64);
+    whole(&head, text.as_bytes())
+}
+/// A folder, so many links that lead to each other and then to the folder, and a file behind the last one.
+fn chain(links: usize) -> Vec<One> {
+    let mut all = vec![folder("d"), link("l0", "d")];
+    all.extend((1..links).map(|n| link(&format!("l{n}"), &format!("l{}", n - 1))));
+    all.push(file(&format!("l{}/x", links - 1), "x"));
+    all
+}
+
 pub fn rules() -> Vec<Rule> {
     let long = |n: usize| "n".repeat(n);
     let deep = |parts: usize| format!("{}f", format!("{}/", long(200)).repeat(parts));
@@ -249,6 +270,16 @@ pub fn rules() -> Vec<Rule> {
             vec![folder("d"), link("l", "/d"), file("l/x", "x")],
         ),
         alone(
+            "in-its-own-link-to-the-root-from-further-down",
+            AsDocker,
+            vec![
+                folder("d"),
+                folder("e"),
+                link("d/l", "/e"),
+                file("d/l/x", "x"),
+            ],
+        ),
+        alone(
             "in-its-own-link-far-upwards",
             AsDocker,
             vec![
@@ -273,8 +304,14 @@ pub fn rules() -> Vec<Rule> {
         ),
         alone(
             "in-a-circle-of-links",
-            BothRefuse("\"l/x\": the way there is too long"),
+            BothRefuse("\"l/x\": the way there leads through more than 40 links"),
             vec![link("l", "m"), link("m", "l"), file("l/x", "x")],
+        ),
+        alone("behind-40-links", AsDocker, chain(40)),
+        alone(
+            "behind-41-links",
+            BothRefuse("\"l40/x\": the way there leads through more than 40 links"),
+            chain(41),
         ),
         alone(
             "link-over-its-own-folder",
@@ -312,6 +349,13 @@ pub fn rules() -> Vec<Rule> {
             AsDocker,
             vec![file("f", "f"), same("h", "f").mode(0o640).owner(2, 3)],
         ),
+        raw("length-in-an-extended-head", AsDocker, {
+            // The head itself has no room for the length of a very large file.
+            let mut small = file("f", "0123456789").more("size", "10").bytes();
+            put(&mut small[1024..], 124, b"00000000000\0");
+            summed(&mut small[1024..1536]);
+            small
+        }),
         alone(
             "hard-link-with-a-length",
             AsDocker,
@@ -476,23 +520,38 @@ pub fn rules() -> Vec<Rule> {
             [head, tar(&[file("f", "x")])].concat()
         }),
         raw("long-names-of-gnu", AsDocker, {
-            let name = |kind, text: &str| {
-                whole(
-                    &head(b"././@LongLink", kind, text.len() as u64),
-                    text.as_bytes(),
-                )
-            };
             let names = [
-                name(b'L', &format!("{}\0", long(150))),
-                name(b'K', &format!("{}\0", long(200))),
+                gnu(b'L', &format!("{}\0", long(150))),
+                gnu(b'K', &format!("{}\0", long(200))),
             ];
             [names.concat(), tar(&[link("short", "short")])].concat()
         }),
-        raw("name-in-two-parts", AsDocker, {
-            let mut head = head(b"f", b'0', 0);
-            put(&mut head, 345, b"p/q");
-            summed(&mut head);
-            [head, vec![0; 1024]].concat()
+        // Then the head itself has the name.
+        raw("long-names-of-gnu-that-are-empty", AsDocker, {
+            let names = [gnu(b'L', ""), gnu(b'K', "\0")].concat();
+            let two = [folder("d").bytes(), names.clone(), link("l", "d").bytes()];
+            [two.concat(), names, tar(&[file("f", "x")])].concat()
+        }),
+        raw("name-in-two-parts", AsDocker, two_parts("f", b"00", b"p/q")),
+        // The two bytes behind `ustar` say which version it is, and nobody else looks at them.
+        raw(
+            "name-in-two-parts-of-another-version",
+            AsDocker,
+            [
+                two_parts("a", b"\0\0", b"p/q"),
+                two_parts("b", b"  ", b"p/q"),
+                two_parts("c", b"0\0", b"p/q"),
+                two_parts("d", b"01", b"p/q"),
+            ]
+            .concat(),
+        ),
+        // It has two times in the last bytes of the prefix, and says so at the end of the head.
+        raw("name-in-two-parts-of-star", AsDocker, {
+            let mut head = two_parts("f", b"00", long(131).as_bytes());
+            put(&mut head, 476, b"14000000000 14000000000 ");
+            put(&mut head, 508, b"tar\0");
+            summed(&mut head[..512]);
+            head
         }),
         raw(
             "file-with-holes",

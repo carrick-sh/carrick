@@ -573,12 +573,19 @@ fn whoever_reads_can_be_stopped() {
         tar(&[file("a", "a"), file("gone", &large), file("z", "z")]),
         tar(&[file(".wh.gone", ""), file("large", &large)]),
     ];
-    let pieces = layers.iter().map(|it| it.len().div_ceil(128 << 10)).sum();
+    let pieces: usize = layers.iter().map(|it| it.len().div_ceil(128 << 10)).sum();
     with(&image_with(&layers), |image, _| {
         let limits = TreeLimits::default();
-        let tree = image.tree(&limits, &mut on).unwrap();
-        // It stops at the piece with this number, and this is how many it has heard of.
-        for stop in 1..=pieces {
+        let mut all = 0;
+        let mut counts = |_: Step<'_>| {
+            all += 1;
+            ControlFlow::Continue(())
+        };
+        let tree = image.tree(&limits, &mut counts).unwrap();
+        // Each piece is one when it comes out of its packing, and one when it comes from the disk. That is fewer in gzip.
+        assert!(all > pieces && all < 3 * pieces, "{all} of {pieces}");
+        // It stops when it has been asked so many times.
+        for stop in 1..=all {
             let (mut names, mut contents) = (0, 0);
             let stops = |heard: &mut usize, step: Step<'_>| {
                 assert!(matches!(step, Step::Unpacks { .. }), "{step:?}");
@@ -610,6 +617,43 @@ fn whoever_reads_can_be_stopped() {
             assert_eq!((names, contents), (stop, stop));
         }
     });
+}
+
+/// A gzip file can be long and have nothing in it. Whoever waits for its first byte can stop too.
+#[test]
+fn a_long_file_with_nothing_in_it_can_be_stopped() {
+    let tar = tar(&[file("a", "a")]);
+    let member = gzip(b"");
+    let empty = member.repeat((1 << 20) / member.len());
+    // A name in the head is one more place where nothing comes out.
+    let mut named = member.clone();
+    named[3] = 1 << 3;
+    let name = [&vec![b'n'; 1 << 20][..], b"\0"].concat();
+    named.splice(10..10, name);
+    for nothing in [empty, named] {
+        let packed = [nothing, gzip(&tar)].concat();
+        with(&image_of(&[(Packed::Gzip, packed, &*tar)]), |image, _| {
+            let mut heard = 0;
+            let mut watch = |step: Step<'_>| {
+                heard += usize::from(matches!(step, Step::Unpacks { bytes: 0, .. }));
+                ControlFlow::Continue(())
+            };
+            let limits = TreeLimits::default();
+            assert_eq!(image.tree(&limits, &mut watch).unwrap().walk().count(), 2);
+            assert!(heard >= 8, "a mebibyte, and nobody was asked: {heard}");
+
+            let mut left = 5;
+            let mut watch = |_: Step<'_>| {
+                left -= 1;
+                match left {
+                    0 => ControlFlow::Break(()),
+                    _ => ControlFlow::Continue(()),
+                }
+            };
+            let done = image.tree(&limits, &mut watch);
+            assert!(matches!(done, Err(Error::Stopped)), "nobody could stop it");
+        });
+    }
 }
 
 /// The store keeps such a layer, and nobody can read its files yet.
@@ -646,10 +690,40 @@ fn too_many_names_are_refused() {
     // These take no memory, and still nobody wants to read them for ever.
     let again: Vec<_> = (0..200).map(|_| folder("d")).collect();
     let roots: Vec<_> = (0..201).map(|_| folder("./")).collect();
+    // Many small attributes are in one extended head, and that alone would fit.
+    let mut much = folder("d");
+    much.more = (0..300)
+        .map(|n| (&*format!("SCHILY.xattr.{n}").leak(), b"v".to_vec()))
+        .collect();
+    let said_again = [folder("d"), much];
+    // Without their length, or that of the way, these would fit. None is so long that it needs an extended head.
+    let long: Vec<_> = (10..105)
+        .map(|n| file(&format!("{}{n}", "n".repeat(96)), ""))
+        .collect();
+    let far: Vec<_> = (0..94)
+        .map(|n| file(&format!("{}/{n}", "n".repeat(90)), ""))
+        .collect();
+    let behind = (0..85).map(|n| file(&format!("l/{n}"), ""));
+    let behind: Vec<_> = [folder("d"), link("l", "d")]
+        .into_iter()
+        .chain(behind)
+        .collect();
+    // Heads for a file that never comes.
+    let only_heads: Vec<_> = (0..200)
+        .flat_map(|_| {
+            let line = line("comment", b"");
+            whole(&head(b"more", b'x', line.len() as u64), &line)
+        })
+        .collect();
     for made in [
         names(200),
         image_with(&[tar(&again)]),
         image_with(&[tar(&roots)]),
+        image_with(&[tar(&said_again)]),
+        image_with(&[tar(&long)]),
+        image_with(&[tar(&far)]),
+        image_with(&[tar(&behind)]),
+        image_with(&[only_heads]),
         folders,
         image_with(&[tar(&texts)]),
         image_with(&[tar(&extended)]),
@@ -678,16 +752,29 @@ fn a_way_through_links_has_an_end() {
         assert_eq!(tree.walk().count(), 1 + 4000 + 1 + 1);
         assert_eq!(tree.walk().filter(|it| it.name() == b"f").count(), 1);
     });
-    let further = [
-        link("m", &format!("l/{}", way(2000))),
-        file(&format!("m/{}f", way(1000)), "x"),
-    ];
-    let why = refused(&tar(&[&first[..], &further].concat()));
-    assert!(why.contains("the way there is too long"), "{why}");
     // One that grows whenever somebody follows it.
     let grows = [link("l", &format!("l/{}", way(2000))), file("l/f", "x")];
     let why = refused(&tar(&grows));
-    assert!(why.contains("the way there is too long"), "{why}");
+    let says = "the way there leads through more than 40 links";
+    assert!(why.contains(says), "{why}");
+}
+
+/// A link says where it leads, and what isn't there is made. So its text is looked at like a name.
+#[test]
+fn a_links_text_is_no_way_around_the_rules() {
+    let through = |text: &str| refused(&tar(&[link("l", text), file("l/f", "x")]));
+    let why = through(&"n".repeat(256));
+    assert!(
+        why.contains("a part of its name has more than 255 bytes"),
+        "{why}"
+    );
+    let mark = "it's in a folder that has the name of a mark";
+    for text in [".wh.a", "d/.wh.a/e", ".wh..wh..opq"] {
+        let why = through(text);
+        assert!(why.contains(mark), "{text}: {why}");
+    }
+    let why = refused(&tar(&[file(".wh.a/f", "x")]));
+    assert!(why.contains(mark), "{why}");
 }
 
 /// Whatever the names say, the store has the same files as before, and nobody else has any.

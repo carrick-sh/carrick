@@ -221,6 +221,8 @@ fn the_worst_archives_take_what_they_may() {
         file("f", "").bytes(),
     ]
     .concat();
+    // The first one is of no use any more once the second begins.
+    let twice = [&lines[..lines.len() - 512], &lines].concat();
     let mut attributes = file("f", "");
     attributes.more = (0..15)
         .map(|_| ("SCHILY.xattr.user.k", vec![b'v'; 65_000]))
@@ -230,7 +232,7 @@ fn the_worst_archives_take_what_they_may() {
         file("l/f", "x"),
     ];
     let same_file = [vec![file("f", "")], names].concat();
-    let all: [(&str, Vec<u8>, bool); 11] = [
+    let all: [(&str, Vec<u8>, bool); 12] = [
         ("folders in folders", tar(&chains), true),
         ("files", tar(&files), true),
         ("folders with one file", tar(&single), true),
@@ -240,6 +242,7 @@ fn the_worst_archives_take_what_they_may() {
         ("folders with a mark", tar(&folders), true),
         ("one name again and again", tar(&again), true),
         ("lines in an extended head", lines, false),
+        ("two extended heads", twice, false),
         ("extended attributes", tar(&[attributes]), false),
         ("a link that grows", tar(&grows), false),
     ];

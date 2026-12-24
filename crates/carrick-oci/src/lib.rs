@@ -113,7 +113,8 @@ pub enum Step<'a> {
     /// another [`Store`] for the same folder, that never happens. So whoever can't be sure stops here.
     Waits,
     /// So many bytes of this layer's tar have come out of its packing, from its beginning. Whoever reads the files of an
-    /// image hears it with every piece of 128 KiB or less, once for the names and once more for the contents.
+    /// image hears it with every piece of 128 KiB or less that comes from the disk, and with every one that comes out. So it
+    /// may come again with the same number. And all of it comes once for the names, and once more for the contents.
     Unpacks {
         /// The layer, as it is in the store.
         layer: &'a Digest,
