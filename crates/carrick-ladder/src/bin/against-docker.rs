@@ -11,7 +11,7 @@ use carrick::{LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     native::RecordStatus,
-    programs::{LINUX, Spec, TIMES, TargetArch, committed_path, programs_dir},
+    programs::{self, Spec, TIMES, TargetArch, committed_path, programs_dir},
     run::{launch, status},
     times::{Run, TURNS, Times, judge},
 };
@@ -24,7 +24,13 @@ use std::{
 };
 
 /// And how many bytes each writes. A run that does anything else is no measure.
-const TIMED: [(&str, u64); 2] = [("calls", 0), ("lines", 4_000_000 * 23)];
+const TIMED: [(&str, u64); 3] = [
+    // Slice 1.
+    ("calls", 0),
+    ("lines", 4_000_000 * 23),
+    // Slice 2.
+    ("forks", 35),
+];
 /// On each side.
 const CPUS: u32 = 2;
 /// Whoever hasn't come back by then hangs. Far longer than any step takes.
@@ -110,7 +116,7 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
 }
 
 fn listed(name: &str) -> &'static Spec {
-    let spec = LINUX.iter().find(|spec| spec.name == name);
+    let spec = programs::all().find(|spec| spec.name == name);
     spec.expect("it is on the list")
 }
 
