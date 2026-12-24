@@ -103,18 +103,25 @@ const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init"];
+/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
+/// one CPU it does as soon as they run, and with two it only nearly always does.
+const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-/// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end.
-const NEVER_END: &[&str] = &["costs-pipe", "getppid", "init", "pingpong", "thousand"];
+/// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end. `orphans` and
+/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own.
+#[rustfmt::skip]
+const NEVER_END: &[&str] = &[
+    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "pingpong", "regroup", "thousand",
+];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
     // The rest of the pipes.
     "exitfork", "pages", "pipes", "sleepers", "storm",
-    // Signals and families.
-    "clones", "kills", "kills-abort", "kills-sigpipe", "waits",
+    // Signals.
+    "clones", "kills", "kills-abort", "kills-sigpipe", "regroup-ignored", "waits",
     // Memory calls.
     "maps", "rewrite", "untouched",
     // Whatever comes with a C library needs those too.
@@ -124,9 +131,10 @@ const NOT_YET: &[&str] = &[
     "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
     "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
     "syscallregpreserve", "waitexitstorm", "waitpgid",
-    // What no program needs yet: the options and the usage of `wait4`, and what belongs to another process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-groups", "wait4-ignored",
-    "wait4-options", "wait4-usage",
+    // What no program needs yet: how much CPU time a child has used, one that ends with another signal, a parent that ignores
+    // SIGCHLD, limits that nobody holds, and what belongs to another process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-ignored", "wait4-options",
+    "wait4-usage",
 ];
 
 /// A program, and all that each run of it needs.
@@ -450,6 +458,11 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::ExitGroup
         | Call::Getpid
         | Call::Getppid
+        | Call::Setpgid
+        | Call::Getpgid
+        | Call::Getpgrp
+        | Call::Setsid
+        | Call::Getsid
         | Call::Gettid
         | Call::SchedYield
         | Call::Read
@@ -485,24 +498,28 @@ const fn exits(code: u32) -> End {
     }
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 17] = [
+const AFTER: [(&str, &[End]); 21] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
+    ("groups", &[exits(0), exits(1)]),
     ("manyfiles", &[exits(0), exits(1)]),
     ("null", &[exits(0)]),
     ("pingpong", &[exits(0), exits(1)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),
+    ("orphans-crowd", &[exits(1), exits(5)]),
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
+    ("wait4-groups", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
+    ("regroup", &[exits(0), exits(1)]),
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
     // It says how its child has ended, and then does the same.
@@ -949,7 +966,7 @@ fn stumbles(
     }
     trial.wrong
 }
-/// Each program stumbles on one CPU and on two.
+/// Each program stumbles on one CPU and on two, or only on as many as it can run on.
 fn everywhere(what: Stumble) {
     carrick_bare::alone(LIMIT * times(), move || {
         let seed = seed();
@@ -960,7 +977,10 @@ fn everywhere(what: Stumble) {
         let each = programs.iter();
         let all: Vec<_> = each
             .flat_map(|program| [(program, 1), (program, 2)])
-            .filter(|(program, cpus)| *cpus == 2 || !ON_TWO.contains(&program.name))
+            .filter(|(program, cpus)| {
+                let not_on = if *cpus == 1 { ON_TWO } else { ON_ONE };
+                !not_on.contains(&program.name)
+            })
             .collect();
         let together = Together::default();
         let only = env::var("CARRICK_ONLY").ok();
@@ -1074,7 +1094,8 @@ fn whoever_runs_stumbles_too() {
     carrick_bare::alone(LIMIT, || {
         let programs = Program::all(|name| NOT_YET.contains(&name) || ON_TWO.contains(&name));
         let runs = side_by_side(&programs, |_, program| {
-            let cpus = if ON_TWO.contains(&program.name) { 1 } else { 2 };
+            let one = [ON_TWO, ON_ONE].concat().contains(&program.name);
+            let cpus = if one { 1 } else { 2 };
             let machine = machine(cpus);
             let running = program.runs_in(&machine).ok()?;
             machine.shutdown(CLEANS_UP).ok()?;

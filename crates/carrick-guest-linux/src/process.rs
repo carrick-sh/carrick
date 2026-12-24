@@ -3,15 +3,16 @@
 //! `family.rs` has who is whose child, and this what a program sees of it. Each declaration has its call's arguments in the
 //! order of its man page.
 use crate::{
-    LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, Undecided, arguments,
-    family::{Got, Member, NoChild, Who},
+    LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, arguments,
+    family::{Belongs, Got, Member, NoChild, Stays, Wants},
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ChildStack, ChildTid, CloneFlags, Errno, ExitCode, ParentTid, Pid, SigInfo, Status, Tid,
-    WaitOptions, WaitStatus, WaitsFor, Whom, Word,
+    ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, ParentTid, Pid, Session,
+    SigInfo, Signal, Status, Tid, ToGroup, Uid, WaitOptions, WaitStatus, WaitidOptions, WaitsFor,
+    Whom, Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
 use carrick_sync::{Ended, Killed};
@@ -64,7 +65,8 @@ arguments! {
     }
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
-/// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another.
+/// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another, and with a child that sends
+/// nothing when it ends. Another signal than SIGCHLD comes with the signals (2.7).
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
 /// The child writes `child_tid` itself, in its own memory.
@@ -79,12 +81,19 @@ pub(crate) fn clone<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    if !args.flags.read().is_a_fork() {
+    let flags = args.flags.read();
+    let at_its_end = flags.at_its_end();
+    if !flags.is_a_fork() || !matches!(at_its_end, None | Some(Signal::SIGCHLD)) {
         return Err(Early::Unwritten);
     }
     let mut regs = cx.regs().clone();
     regs.moves_to(args.stack.read())?;
-    new_process(cx, me, regs).map(Tid::first_of)
+    let at_its_end = if wrong!(EveryCloneIsAFork) {
+        Some(Signal::SIGCHLD)
+    } else {
+        at_its_end
+    };
+    new_process(cx, me, regs, at_its_end).map(Tid::first_of)
 }
 /// fork(2)
 pub(crate) fn fork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
@@ -92,20 +101,21 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs)
+    new_process(cx, me, regs, Some(Signal::SIGCHLD))
 }
 /// A copy of this one, which goes on with `regs`, and to which the call answers 0.
 fn new_process<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
+    at_its_end: Option<Signal>,
 ) -> Result<Pid, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at)?;
+    let child = member.expects(&mut cx.at, at_its_end)?;
     let roles = me.copy(&mut cx.at, child.member());
     let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
         Ok(Ok(ready)) => ready,
@@ -141,29 +151,21 @@ arguments! {
 /// status is bad, it's EFAULT, and the child has been waited for all the same. The usage comes after the status, so if only
 /// that place is bad, the status is there.
 ///
-/// So far it waits for one child or for any. 2.6 has groups, the options and the usage.
+/// How much CPU time a child has used comes with `getrusage`, in slice 4. Until then it's an unwritten case to ask for that.
 pub(crate) fn wait4<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: Wait4Args,
 ) -> Result<Option<Pid>, Early> {
-    let options = args.options.read()?;
-    let who = match args.whom.read()? {
-        Whom::One(child) => Who::One(child),
-        Whom::Everybody => Who::Any,
-        Whom::OwnGroup | Whom::Group(_) => return Err(Early::Unwritten),
-    };
-    if !options.are_none() || args.usage.read() != Word::ZERO {
+    let how = args.options.read()?;
+    let whom = args.whom.read()?;
+    if args.usage.read() != Word::ZERO {
         return Err(Early::Unwritten);
     }
-    if wrong!(WaitTakesMemory) {
-        carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
-    }
-    let member = &me.process.family.member;
-    match member.waits(&mut cx.at, &cx.me, who) {
-        Ok(Got::Child(child, how)) => {
+    match wait(cx, me, Wants { whom, how })? {
+        Got::Child(child, how) => {
             if let Some(status) = args.status.read() {
-                let put = status.put(cx, how);
+                let put = status.put(cx, how.into());
                 if !wrong!(ABadPlaceIsForgotten) {
                     put?
                 }
@@ -175,37 +177,79 @@ pub(crate) fn wait4<S: Sys>(
             };
             Ok(Some(child))
         }
-        Ok(Got::Nobody) => Err(Errno::ECHILD.into()),
-        Err(Ended::Killed(why)) => Err(why.into()),
-        Err(Ended::Attention(_) | Ended::TimedOut) => {
+        Got::NotYet => Ok(None),
+        Got::Nobody => Err(Errno::ECHILD.into()),
+    }
+}
+fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result<Got, Early> {
+    if wrong!(WaitTakesMemory) {
+        carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
+    }
+    let got = me.process.family.member.waits(&mut cx.at, &cx.me, wants);
+    got.map_err(|why| match why {
+        Ended::Killed(why) => why.into(),
+        Ended::Attention(_) | Ended::TimedOut => {
             stop("a wait for a child ends early only with its thread")
         }
-    }
+    })
 }
 arguments! {
-    pub(crate) unwritten struct WaitidArgs {
+    pub(crate) struct WaitidArgs {
         whom(kind, id): WaitsFor,
         news: PlaceOrNull<SigInfo>,
-        options: Undecided,
-        usage: Undecided,
+        options: WaitidOptions | EINVAL,
+        usage: Word,
     }
 }
-/// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". The first two are a
-/// `WaitKind` and a word, which make a `WaitsFor`, and it writes a `ChildNews`.
+/// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". Its answer is 0 also without
+/// a place for the news, though the page says otherwise.
 ///
-/// Linux writes the news last, and even if there are none: without children it's ECHILD, and the news are zeros. So a bad
-/// place is EFAULT whatever else is wrong, and by then a child has been waited for. Otherwise it's bad options or whom
-/// (EINVAL), then no children (ECHILD). The usage comes before the news: with a bad place for it nobody writes them, and the
-/// child is gone all the same.
+/// Linux writes the news last, and even if there are none: then they are zeros, whatever the error is. So a bad place is EFAULT
+/// whatever else is wrong, and by then a child has been waited for. Otherwise it's bad options or whom (EINVAL), a descriptor
+/// that is of no process (EBADF), and then no children (ECHILD).
 ///
-/// It writes two parts of a `SigInfo` and leaves the bytes between them alone, so `Place::put` is no use here. A way to put
-/// the parts comes with the call.
+/// The usage would come before the news, and only if there is a child: with a bad place for it nobody writes them, and the child
+/// is gone all the same. As with [`wait4`], it's an unwritten case.
 pub(crate) fn waitid<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: WaitidArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: WaitidArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    let (whom, options) = (args.whom.read(), args.options.read());
+    if args.usage.read() != Word::ZERO {
+        return Err(Early::Unwritten);
+    }
+    let (news, answer) = match end_of_one(cx, me, whom, options) {
+        Ok(news) => (news, Ok(())),
+        Err(Early::Refused(why)) => (None, Err(why)),
+        Err(why) => return Err(why),
+    };
+    if let Some(place) = args.news.read()
+        && (news.is_some() || !wrong!(NoNewsNoZeros))
+    {
+        place.put_news(cx, news.unwrap_or(ChildNews::NOBODY))?
+    }
+    Ok(answer?)
+}
+/// `None` if children are there, and none has ended yet.
+fn end_of_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    whom: Result<WaitsFor, Errno>,
+    options: Result<WaitidOptions, Errno>,
+) -> Result<Option<ChildNews>, Early> {
+    let WaitidOptions(how) = options?;
+    let whom = match whom? {
+        WaitsFor::Children(whom) => whom,
+        // Nobody can have one of a process: `pidfd_open` and CLONE_PIDFD aren't written.
+        WaitsFor::Pidfd(_) => return Err(Errno::EBADF.into()),
+    };
+    match wait(cx, me, Wants { whom, how })? {
+        // Everybody is root until there are users.
+        Got::Child(child, how) => Ok(Some(ChildNews::new(child, Uid(0), how))),
+        Got::NotYet => Ok(None),
+        Got::Nobody => Err(Errno::ECHILD.into()),
+    }
 }
 arguments! {
     pub(crate) struct ExitArgs { code: ExitCode }
@@ -248,6 +292,66 @@ pub(crate) fn getppid<S: Sys>(
 pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Tid, Early> {
     // Each process has only its first thread before slice 4.
     getpid(cx, me).map(Tid::first_of)
+}
+impl From<Stays> for Early {
+    fn from(why: Stays) -> Self {
+        match why {
+            Stays::NotMine if wrong!(AStrangerIsForbidden) => Errno::EPERM.into(),
+            Stays::NotMine => Errno::ESRCH.into(),
+            Stays::NotAllowed => Errno::EPERM.into(),
+        }
+    }
+}
+arguments! {
+    pub(crate) struct SetpgidArgs { to(who, group): ToGroup }
+}
+/// setpgid(2)
+///
+/// Linux's order: a group below 0 (EINVAL), whether that is the caller or a child of its (ESRCH), and then whether it may go
+/// there (EPERM). [`Member::moves`] has the rules.
+pub(crate) fn setpgid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SetpgidArgs,
+) -> Result<(), Early> {
+    let to = args.to.read()?;
+    Ok(me.process.family.member.moves(&mut cx.at, to)?)
+}
+arguments! {
+    pub(crate) struct GetpgidArgs { who: Option<Tid> | ESRCH }
+    pub(crate) struct GetsidArgs { who: Option<Tid> | ESRCH }
+}
+/// getpgid(2). Anybody in the container may ask about anybody there, also about one that has ended.
+pub(crate) fn getpgid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: GetpgidArgs,
+) -> Result<Group, Early> {
+    Ok(belongs(cx, me, args.who.read()?)?.group)
+}
+/// getpgrp(2). Only x86-64 has it, and elsewhere the C library asks `getpgid`.
+pub(crate) fn getpgrp<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Group, Early> {
+    Ok(belongs(cx, me, None)?.group)
+}
+/// getsid(2)
+pub(crate) fn getsid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: GetsidArgs,
+) -> Result<Session, Early> {
+    Ok(belongs(cx, me, args.who.read()?)?.session)
+}
+fn belongs<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+) -> Result<Belongs, Errno> {
+    let belongs = me.process.family.member.belongs(&mut cx.at, who);
+    belongs.ok_or(Errno::ESRCH)
+}
+/// setsid(2)
+pub(crate) fn setsid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Session, Early> {
+    Ok(me.process.family.member.begins_a_session(&mut cx.at)?)
 }
 /// sched_yield(2). It never fails: whoever is alone goes on at once.
 pub(crate) fn sched_yield<S: Sys>(cx: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {

@@ -15,17 +15,25 @@ use core::{
 const SMALLEST: usize = 64;
 /// 64, 128 and so on up to 4,096 bytes.
 const SIZES: usize = 7;
+/// So many pages of each size stay when nobody has a piece of them. Otherwise somebody who takes one piece and gives it
+/// back, again and again, could take a page from the frames each time.
+const STAY: usize = 4;
 
-/// Pages, each cut into pieces of one size. A page stays here for as long as the machine runs.
+/// Pages, each cut into pieces of one size. In the frame table, a page is shared by the heap and by each piece that is out.
+/// So the heap sees when it's the only one left, and gives the page back.
 pub(crate) struct Heap<S: Sys> {
     spare: [Locked<Spare, HeapL, S>; SIZES],
 }
 struct Spare {
     pieces: FreeList,
-    /// How many pages were cut.
+    /// How many pages are cut into them.
     ///
     /// Bare: a count of pages.
     pages: usize,
+    /// How many of those have all their pieces here.
+    ///
+    /// Bare: a count of pages.
+    whole: usize,
     /// How many of their pieces somebody has.
     ///
     /// Bare: a count of pieces.
@@ -34,6 +42,19 @@ struct Spare {
 impl Law for Spare {
     /// Nothing waits for memory here.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl Spare {
+    /// The page isn't the heap's any more. That takes no longer than to cut one.
+    ///
+    /// # Safety
+    /// It was cut into pieces of this size, and all of them are here.
+    unsafe fn lose(&mut self, page: NonNull<u8>, size: Size) {
+        self.pages -= 1;
+        for i in (0..PAGE).step_by(size.bytes()) {
+            // SAFETY: the caller's.
+            unsafe { self.pieces.unlink(page.add(i)) }
+        }
+    }
 }
 
 /// A size that the heap has.
@@ -64,22 +85,34 @@ impl<S: Sys> Heap<S> {
                 Locked::new(Spare {
                     pieces: FreeList::new(),
                     pages: 0,
+                    whole: 0,
                     out: 0,
                 })
             }),
         }
     }
-    /// Of each size, as many are out or spare as were ever made.
-    pub(crate) fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
+    /// Of each size, as many are out or spare as there is room for in its pages. And no page stays without need.
+    pub(crate) fn check(
+        &self,
+        at: &mut At<'_, Drain>,
+        frames: &Frames<S>,
+    ) -> Result<(), &'static str> {
         for (size, spare) in self.spare.iter().enumerate() {
             let each = PAGE / (SMALLEST << size);
-            let (all, made) = spare.with(at, |spare, _| {
-                let n = spare.pieces.walk(|_| Ok(()));
-                (n.map(|n| n + spare.out), spare.pages * each)
-            });
-            if all? != made {
-                return Err("PAGE: a piece of the heap got lost");
-            }
+            spare.with(at, |spare, _| {
+                let mut in_whole = 0;
+                let n = spare.pieces.walk(|piece| {
+                    in_whole += usize::from(!frames.is_shared(frames.frame_at(piece)));
+                    Ok(())
+                })?;
+                if n + spare.out != spare.pages * each {
+                    return Err("PAGE: a piece of the heap got lost");
+                }
+                if in_whole != spare.whole * each || spare.whole > STAY {
+                    return Err("PAGE: the heap keeps a page that nobody needs");
+                }
+                Ok(())
+            })?
         }
         Ok(())
     }
@@ -96,6 +129,9 @@ impl<S: Sys> Heap<S> {
         let spare = self.spare(size).with(at, |spare, _| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
+            let page = from.frame_at(piece);
+            spare.whole -= usize::from(!from.is_shared(page));
+            from.share(page);
             Some(piece)
         });
         let piece = match spare {
@@ -118,7 +154,8 @@ impl<S: Sys> Heap<S> {
         from: &Frames<S>,
         size: Size,
     ) -> Result<NonNull<u8>, NoMemory> {
-        let page = S::A::window(from.take_run(at, 0)?.into_first());
+        let frame = from.take_run(at, 0)?.into_first();
+        let page = S::A::window(frame);
         // SAFETY: a new page, and nobody else's.
         unsafe { poison(page, PAGE) };
         let end = if wrong!(CutLosesAPiece) {
@@ -129,6 +166,7 @@ impl<S: Sys> Heap<S> {
         self.spare(size).with(at, |spare, _| {
             spare.pages += 1;
             spare.out += 1;
+            from.share(frame);
             for i in (size.bytes()..end).step_by(size.bytes()) {
                 // SAFETY: as above.
                 unsafe { spare.pieces.push(page.add(i)) }
@@ -142,12 +180,37 @@ impl<S: Sys> Heap<S> {
         // SAFETY: the caller's.
         unsafe { poison(piece, size.bytes()) };
         S::count(Count::PieceBack);
-        self.spare(size).with(at, |spare, _| {
+        let frames = &S::memory().frames;
+        let page = frames.frame_at(piece);
+        let start = S::A::window(page);
+        let goes = self.spare(size).with(at, |spare, _| {
             // SAFETY: the caller's.
             unsafe { spare.pieces.push(piece) }
             let out = spare.out.checked_sub(1);
-            spare.out = must(out, "PAGE: a piece came back that wasn't out")
-        })
+            spare.out = must(out, "PAGE: a piece came back that wasn't out");
+            check(!frames.let_go(page), "PAGE: a piece without a page");
+            if frames.is_shared(page) {
+                return false;
+            }
+            if spare.whole < STAY || wrong!(AnEmptyPageStays) {
+                spare.whole += 1;
+                return false;
+            }
+            if !wrong!(AnEmptyPageGoesLater) {
+                // SAFETY: the table says that only the heap has it.
+                unsafe { spare.lose(start, size) }
+            }
+            true
+        });
+        if goes {
+            if wrong!(AnEmptyPageGoesLater) {
+                // SAFETY: none. That's the mistake: somebody may have taken a piece meanwhile.
+                self.spare(size)
+                    .with(at, |spare, _| unsafe { spare.lose(start, size) })
+            }
+            // SAFETY: `cut` took it alone, and nobody has any of it now.
+            drop(unsafe { Run::<S>::from_first(page) })
+        }
     }
     fn spare(&self, size: Size) -> &Locked<Spare, HeapL, S> {
         must(self.spare.get(usize::from(size.0)), "no such size")
