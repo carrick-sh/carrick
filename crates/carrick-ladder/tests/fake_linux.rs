@@ -11,9 +11,9 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE,
-        boot_linux, boot_with, code, kill, launch, launch_as, linux_file, linux_files,
-        linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
+        Dice, EXITED, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE, boot_linux,
+        boot_with, code, kill, launch, launch_as, linux_file, linux_files, linux_program,
+        only_one_is_at, refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -1140,7 +1140,8 @@ fn closes_beside_its_parent(name: &str, output: u32) {
 }
 /// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. Its last one is a pipe's, and
 /// its parent waits for that. The end closes them in several stretches, and it looks at the clock after each. So the sleeper is
-/// ready first. If the end looked only once all are closed, the parent would be.
+/// ready first, and its program loads before the parent goes on. If the end looked only once all are closed, the parent would come
+/// first.
 #[test]
 fn an_end_with_many_files_looks_at_the_clock() {
     const LAST: u32 = 302;
@@ -1148,12 +1149,16 @@ fn an_end_with_many_files_looks_at_the_clock() {
     let [reads, writes] = [LAST + 1, LAST + 2];
     let mut all = Family::new();
     let child = all.here();
+    // Both places are in one page, and with the first one it has that. So from the second one to its end nothing takes it into the
+    // kernel, where it might look at the clock too.
     all.comes_to(FIRST);
     all.comes_to(ENDS);
     all.ends();
     let begins = all.here();
     all.fills(3, LAST);
     all.pipes(OWN + 16, 0, [reads, writes]);
+    // If it were interrupted before it sleeps at the pipe, it would stand in the queue before the sleeper.
+    alone_with_its_cpu(&mut all);
     all.forks(child, 2);
     all.asks([CLOSE, writes.into(), 0], ().into());
     all.moves(READ, [reads, 100], OWN + 32, bytes(0));
@@ -1169,31 +1174,24 @@ fn an_end_with_many_files_looks_at_the_clock() {
         });
         let mut slow = Slow::new(PAGE);
         host.stop_the_clock();
-        launch_as(
-            &mut host,
-            SLEEPER,
-            1,
-            [0; 3],
-            &code(&[Step::Load(HERE), LEAVE]),
-        );
+        launch_as(&mut host, SLEEPER, 1, [0; 3], &code(&[LEAVE]));
         host.hold(FIRST);
         launch_as(&mut host, LINUX, 2, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
-        // On its way from one place to the other it hears the host's last answer. After that nothing interrupts it, and it
-        // comes to its end without a look at the clock.
         host.hold(ENDS);
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, ENDS);
         assert_eq!(slow.news, [(2, News::Loaded)], "the sleeper sleeps");
         host.time_passes(HOUR);
-        host.hold(HERE);
         host.hold(SECOND);
         host.let_go(ENDS);
         slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, HERE);
-        host.let_go(HERE);
+        only_one_is_at(&host, SECOND);
+        // Not how far it has come since. The host's answer to this very report may send it behind the parent.
+        let goes_first = slow.news.contains(&(1, News::Loaded));
+        assert!(goes_first, "the parent goes on before the sleeper");
         host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
         for job in [(1, EXITED), (2, EXITED)] {
