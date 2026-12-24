@@ -34,4 +34,18 @@ carrick_wire::mistakes! {
     LocksWithoutALimit => ["carrick-ladder every_listed_program_ran" says "orders: "];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: "];
+    /// A program has set a limit on its memory, and gets more all the same.
+    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.
+    NoDataIsNone => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The first stack counts as data, as every other private page does that can be written.
+    AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
+    AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A mapping takes the place of another one, and both count.
+    WhatGivesWayStillCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The heap goes back, and nobody looks whether it's still longer than it may be. On Linux it stays then.
+    AHeapOnlyGrowsIntoItsLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// Pages that a program could only read can be written from now on, and nobody counts them.
+    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
 }
