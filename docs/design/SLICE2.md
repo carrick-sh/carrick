@@ -512,8 +512,8 @@ impl<S: Sys> Files<S> {
 
 | Open files | Before: one hold for all of them | One hold for 64 | All of a fork's copy, before | All of it in pieces |
 |---|---:|---:|---:|---:|
-| 1,024 | 264 µs, 59,468 steps | 12 µs, at most 4,044 steps | 0.33 ms | 0.32 ms |
-| 524,288 | 418 ms, 63,438,978 steps | 12 µs, at most 8,130 steps | 549 ms | 376 to 394 ms |
+| 1,024 | 291 µs, 59,468 steps | 12 µs, at most 4,044 steps | 0.36 ms | 0.30 ms |
+| 524,288 | 404 ms, 63,438,978 steps | 11 µs, at most 8,130 steps | 519 ms | 361 ms |
 
 `no_hold_is_long` keeps that, in steps and not in time, for all that a table does with 30,000 files.
 
