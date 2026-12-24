@@ -393,7 +393,8 @@ fn signal_for(exception: Syndrome) -> libc::c_int {
         _ => panic!("no program should get {exception:?}"),
     }
 }
-/// The same programs on the engine and on the host's own CPU: the same instruction faults, for the same reason.
+/// The same programs on the engine and on the host's own CPU: the same instruction faults, with the same
+/// signal.
 #[test]
 fn faults_are_those_of_a_real_cpu() {
     let mut wrong = Vec::new();

@@ -1464,7 +1464,9 @@ impl Emitter {
         } else {
             let base_reg = if rn == SP {
                 w.push(encode::ldr(address, SP, frame::GUEST_SP));
-                stack_miss = odd_stack(w, address, temp);
+                if !wrong!(OddStackIsFast) {
+                    stack_miss = Some(odd_stack(w, address, temp));
+                }
                 address
             } else {
                 rn
@@ -1639,7 +1641,7 @@ impl Emitter {
         w.push(encode::str(entry, SP, frame::SCRATCH_2));
         let odd_stack = if rn == SP {
             w.push(encode::ldr(address, SP, frame::GUEST_SP));
-            odd_stack(w, address, temp)
+            (!wrong!(OddStackWindowIsFast)).then(|| odd_stack(w, address, temp))
         } else {
             w.push(encode::add_imm(address, rn, 0));
             None
@@ -1720,10 +1722,7 @@ impl Emitter {
 pub(crate) const STACK_ALIGNMENT: u64 = 16;
 /// Leaves room for a branch to the slow way, taken if `temp` isn't 0: the guest's stack pointer, in `stack`, is odd. The
 /// handler knows whether that is a fault.
-fn odd_stack(words: &mut Vec<u32>, stack: u32, temp: u32) -> Option<usize> {
-    if wrong!(OddStackIsFast) {
-        return None;
-    }
+fn odd_stack(words: &mut Vec<u32>, stack: u32, temp: u32) -> usize {
     words.push(encode::ubfx(
         temp,
         stack,
@@ -1731,7 +1730,7 @@ fn odd_stack(words: &mut Vec<u32>, stack: u32, temp: u32) -> Option<usize> {
         STACK_ALIGNMENT.trailing_zeros(),
     ));
     words.push(0);
-    Some(words.len() - 1)
+    words.len() - 1
 }
 
 /// Translate a guest block into host words. Pure and deterministic.

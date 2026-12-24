@@ -1264,7 +1264,7 @@ pub fn run<'ram, X: ExecuteBlock>(
         persist_domain.map(|domain| CacheContext {
             domain,
             limits,
-            links,
+            links: links.filter(|_| !wrong!(BlocksForAnyTable)),
             inline_memory,
         })
     } else {
