@@ -113,6 +113,10 @@ impl<S: Sys> ForkReady<'_, S> {
             if !wrong!(CommitsBesideAKill) {
                 parent.word().alive()?
             }
+            #[cfg(carrick_planted)]
+            if wrong!(OnlyTheFirstForks) && !census.is_the_first(parent) {
+                return Err(Killed::for_nothing());
+            }
             census.add(at, place, &child);
             Ok(())
         })?;

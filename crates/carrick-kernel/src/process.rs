@@ -156,7 +156,9 @@ impl<S: Sys> Process<S> {
         // Before the container ends, because that would end this process too, if nobody had.
         let end = self.members.with(&mut at, |members, _| members.ending());
         // And this before anybody hears of the end, so that nobody can start anything beside it any more.
-        self.container.ends_with(&mut at, number);
+        if end.how != How::Killed || !wrong!(AKilledFirstEndsNobody) {
+            self.container.ends_with(&mut at, number)
+        }
         if wrong!(ClosedBeforeItsRoleEnds) {
             drop(self.members.with(&mut at, |members, _| members.close()))
         }
