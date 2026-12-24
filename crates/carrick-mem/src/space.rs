@@ -502,6 +502,7 @@ impl<S: Sys> Layout<S> {
     }
 }
 /// What goes in one hold of the list.
+#[derive(Clone, Copy)]
 struct Piece {
     range: VaRange,
     /// It's all that is mapped in one block, and that goes as it is.
@@ -950,10 +951,8 @@ impl<S: Sys> Space<S> {
         rooms: &mut Option<Rooms<S>>,
         old: &mut Shootdown<'_, S>,
     ) -> Result<Option<VaRange>, MapError> {
-        let Piece {
-            range: piece,
-            is_whole,
-        } = layout.piece(range, to);
+        let now = layout.piece(range, to);
+        let piece = now.range;
         let left = behind(range, piece.pages);
         let rooms = match rooms {
             Some(rooms) => rooms,
@@ -969,14 +968,14 @@ impl<S: Sys> Space<S> {
         let mut stops = None;
         match to {
             Becomes::Free => {
-                self.take_out(at, layout, piece, is_whole, rooms, old);
+                self.take_out(at, layout, now, rooms, old);
                 if !wrong!(BlocksStay) {
                     self.give_back(at, layout, piece, old)
                 }
             }
             Becomes::New(new) => {
-                self.take_out(at, layout, piece, is_whole, rooms, old);
-                if is_whole {
+                self.take_out(at, layout, now, rooms, old);
+                if now.is_whole {
                     self.give_back(at, layout, piece, old)
                 }
                 if cfg!(debug_assertions) {
@@ -1018,17 +1017,17 @@ impl<S: Sys> Space<S> {
             None => Ok(left),
         }
     }
-    /// All that is mapped in `range` goes, and all pages there too, also those that no mapping has reached for a while. Those of
+    /// All that is mapped in this piece goes, and all pages there too, also those that no mapping has reached for a while. Those of
     /// a block that goes whole stay in its list, for [`give_back`](Space::give_back).
     fn take_out(
         &self,
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
-        range: VaRange,
-        is_whole: bool,
+        piece: Piece,
         rooms: &mut Rooms<S>,
         old: &mut Shootdown<'_, S>,
     ) {
+        let Piece { range, is_whole } = piece;
         let mut blocks = Turns(Some(range), SLOTS);
         while let Some(part) = blocks.next(&layout.front) {
             let nr = BlockNr::of(part.start);
@@ -1552,13 +1551,13 @@ impl<S: Sys> Supplies<S> {
         if needs.room && self.room.is_none() {
             let room = Vacant::new(at);
             #[cfg(carrick_planted)]
-            self.may_lose_its_frame(room.is_err());
+            self.may_lose_its_frame(&room);
             self.room = Some(room?)
         }
         if needs.list && self.list.is_none() {
             let list = S::memory().frames.take(at);
             #[cfg(carrick_planted)]
-            self.may_lose_its_frame(list.is_err());
+            self.may_lose_its_frame(&list);
             self.list = Some(List::new(list?))
         }
         if !self.tables.covers(needs.tables) {
@@ -1569,8 +1568,9 @@ impl<S: Sys> Supplies<S> {
 }
 #[cfg(carrick_planted)]
 impl<S: Sys> Supplies<S> {
-    fn may_lose_its_frame(&mut self, no_memory: bool) {
-        if no_memory && wrong!(ATouchLosesItsFrame) {
+    /// If there was no memory for what else it needs.
+    fn may_lose_its_frame<T, E>(&mut self, got: &Result<T, E>) {
+        if got.is_err() && wrong!(ATouchLosesItsFrame) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(self.page.take())
         }
