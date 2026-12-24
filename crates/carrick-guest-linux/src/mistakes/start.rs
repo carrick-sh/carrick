@@ -9,6 +9,8 @@ carrick_wire::mistakes! {
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
         says "carrick's answers to"];
+    /// A program can lower how many descriptors it may have, but more than 1,024 are never open.
+    NobodyOpensMoreThanAtFirst => ["carrick-ladder every_listed_program_ran" says "manyfiles: OutputMismatch"];
     /// A child gets the limits of a new program, and not those of its parent.
     AChildHasTheFirstLimits => [
         "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended",
@@ -17,6 +19,8 @@ carrick_wire::mistakes! {
     AChildHasItsParentsRobustList => [
         "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "robust_list: not as on Linux"];
+    /// A new program has a robust list, where the old one had it.
+    ARobustListStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => [
         "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",

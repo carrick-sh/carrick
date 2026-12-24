@@ -1,7 +1,7 @@
 {
   "program": "bigread",
   "arch": "x86_64",
-  "program_sha256": "baf46eb73cdefb70e4e996fea794f844aa93c7984e6aaed7dc4ba9e9a29201cd",
+  "program_sha256": "f93b37c1a7a85c20c80bbcfbc1b96f301ea498b4e7295c60555f9797b9ca2d11",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -12,5 +12,28 @@
   "stdout": "runtime_survived_huge_read=true\nchild_not_killed=true\nchild_handled_cleanly=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }

@@ -280,6 +280,7 @@ jobs:
             a_cpu_that_wakes_waits_for_the_one_that_looks
             a_kill_meets_a_programs_own_end
             a_call_wakes_the_kernels_own_thread
+            an_old_space_waits_for_the_other_cpu
           - >-
             lib:carrick-guest-linux
             pipe::tests::small_writes_stay_whole

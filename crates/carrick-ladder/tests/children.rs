@@ -41,9 +41,36 @@ fn machine(cpus: u32, memory: u64) -> Machine {
     machine.start(LIMIT / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
+#[track_caller]
 fn stop(machine: Machine) -> Counts {
     let stopped = machine.shutdown_counted(Duration::ZERO);
-    stopped.expect("every CPU halts")
+    let counts = stopped.expect("every CPU halts");
+    tells_nobody_twice(&counts);
+    counts
+}
+/// What holds for every machine's whole life, with any number of CPUs, and whoever is faster.
+#[track_caller]
+fn tells_nobody_twice(counts: &Counts) {
+    let count = |what: Count| counts.kernel[what as usize];
+    // A CPU is woken for a thread that has just joined the queue. Whichever CPU takes that one out has switched to it, and a
+    // machine doesn't end before its queue is empty. A CPU that is still awake needs no wake, so there may be far fewer.
+    // `a_sleeping_cpu_is_woken_once` has the exact number, for a CPU that surely sleeps.
+    let (wakes, switches) = (count(Count::Wake), count(Count::Switch));
+    assert!(
+        wakes <= switches,
+        "{wakes} wakes, and only {switches} times a CPU has taken a thread"
+    );
+    // The host counts for itself how often it's called. So a call that the kernel forgets to count shows.
+    let (rings, requests) = (count(Count::Doorbell), count(Count::Request));
+    assert_eq!(
+        rings, counts.doorbells,
+        "how often the kernel says that it has called the host, and how often the host was called"
+    );
+    // Several requests may go together, and nobody calls for less than one.
+    assert!(
+        rings <= requests,
+        "{rings} calls to the host for {requests} requests"
+    )
 }
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -161,6 +188,10 @@ impl Work {
 }
 /// The counts as they are if nobody meets anybody at a page that both write to: see [`Work`]. So many pages have to be copied, and
 /// at so many both may meet.
+///
+/// On two CPUs a kernel that always made one copy too many for such a page would look as if they had met. On one CPU nobody
+/// can meet, so there it shows.
+#[track_caller]
 fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u64) -> Counts {
     let count = |what: Count| counts.kernel[what as usize];
     let unused = count(Count::FrameUnused);
@@ -168,7 +199,7 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u6
     let most = if cpus == 1 { 0 } else { both_write };
     assert!(
         unused + twice <= most,
-        "{unused} frames for nothing and {twice} copies too many, where {most} pages can cost one: {counts:?}"
+        "{unused} frames for nothing and {twice} copies too many, where {most} pages can cost one, and {copied} are to be copied"
     );
     let mut counts = counts.clone();
     counts.kernel[Count::FrameUnused as usize] = 0;
@@ -500,47 +531,64 @@ impl Rounds {
             twice.kernel[n] as i64 - some.kernel[n] as i64
         }))
     }
-    /// Each round has cost this.
+    /// Each round has cost this. If not, this says so for every number that isn't right.
+    #[track_caller]
     fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
-        let did = |&(what, _): &(Count, i64)| (what, self.0[what as usize]);
-        let did: Vec<_> = want.iter().map(did).collect();
-        let want: Vec<_> = want
-            .iter()
-            .map(|(what, n)| (*what, n * ROUNDS as i64))
-            .collect();
-        assert_eq!(did, want, "{ROUNDS} rounds of {name}")
+        self.compare(name, want, "", |did, want| did == want)
     }
     /// That, or less. On two CPUs these depend on who is faster.
+    #[track_caller]
     fn each_cost_at_most(&self, name: &str, want: &[(Count, i64)]) {
-        for (what, n) in want {
-            let (did, most) = (self.0[*what as usize], n * ROUNDS as i64);
-            assert!(
-                did <= most,
-                "{ROUNDS} rounds of {name}: {what:?} {did} times, and not {most} at most"
-            )
-        }
+        self.compare(name, want, "at most ", |did, most| did <= most)
     }
-}
-impl Rounds {
+    #[track_caller]
+    fn compare(
+        &self,
+        name: &str,
+        want: &[(Count, i64)],
+        at_most: &str,
+        is_right: impl Fn(i64, i64) -> bool,
+    ) {
+        let rounds = ROUNDS as i64;
+        let wrong = want.iter().filter_map(|&(what, want)| {
+            let did = self.0[what as usize];
+            let each = did as f64 / rounds as f64;
+            (!is_right(did, want * rounds))
+                .then(|| format!("\n{what:?}: {each} in each round, and not {at_most}{want}"))
+        });
+        let wrong: String = wrong.collect();
+        assert!(
+            wrong.is_empty(),
+            "{ROUNDS} rounds of {name} don't cost what is written down, here and in SLICE2.md, 2.10:{wrong}"
+        )
+    }
     /// Whether they are exact depends on how many CPUs there are.
+    ///
+    /// On one CPU they are, because nothing interrupts these programs. An interrupt makes a program give way, and that could cost two
+    /// switches more. The host only interrupts a CPU for a reply from another thread. Here each reply comes on the CPU's own
+    /// thread, while it calls the host (`Link::ring`), and a round never does. Whoever moves those answers to another thread makes
+    /// these numbers depend on who is faster.
+    #[track_caller]
     fn on(&self, cpus: u32, name: &str, turns: &[(Count, i64)]) {
+        self.each_cost(name, &NEVER);
         if cpus == 1 {
-            self.each_cost(name, &NEVER);
+            self.each_cost(name, &[(Count::Doorbell, 0)]);
             self.each_cost(name, turns)
         } else {
-            self.each_cost(name, &NEVER[..4]);
             self.each_cost_at_most(name, turns)
         }
     }
 }
 /// What nobody has to do for any program that only needs the kernel.
-const NEVER: [(Count, i64); 5] = [
+///
+/// How often a CPU calls the host is exactly 0 on one CPU only. As a program starts and ends, two requests may go together, and on
+/// two CPUs that depends on who is faster. There [`tells_nobody_twice`] has the limit: a call needs a request, and no round makes
+/// one.
+const NEVER: [(Count, i64); 4] = [
     (Count::UnknownCall, 0),
     (Count::FrameUnused, 0),
     (Count::Request, 0),
     (Count::Reply, 0),
-    // Nobody asks for the host, so nobody rings for it.
-    (Count::Doorbell, 0),
 ];
 /// So often can two CPUs make somebody sleep for one byte through an empty pipe. The writer waits if the reader is just looking. The
 /// reader waits for the byte, and is woken before the writer is quite done with the pipe, so it may wait for that too. Whether any
