@@ -333,6 +333,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                 exit: None,
             });
         }
+        self.machine.cpu.context().whole()?;
         let _ = self.machine.cpu.poll_apic_timer();
 
         let ctx = self.machine.cpu.context();

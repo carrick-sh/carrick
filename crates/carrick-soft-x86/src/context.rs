@@ -3,6 +3,7 @@
 
 use carrick_soft::arena::Placed;
 use std::mem::offset_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -97,6 +98,8 @@ pub const EXIT_REASON_CFLOW: u64 = 2;
 pub const EXIT_REASON_SENSITIVE: u64 = 3;
 pub const EXIT_REASON_EXCEPTION: u64 = 4;
 pub(crate) const EXIT_REASON_RESTART: u64 = 5;
+/// A helper panicked. What it said is in [`SoftCpuContext::broken`].
+pub(crate) const EXIT_REASON_BROKEN: u64 = 6;
 /// Maximum completed REP elements per execution window (at most 32 KiB).
 pub const REP_ITERATION_BUDGET: u64 = 4096;
 
@@ -485,6 +488,8 @@ pub struct SoftCpuContext {
     pub cr4: u64,
     pub block_start_va: u64,
     pub pending_exception: Option<X86Exception>,
+    /// A helper panicked, and this is what it said. Its instruction is done by half, so this CPU never runs again.
+    pub(crate) broken: Option<Box<str>>,
     /// Where the bounce buffer goes when translated code has finished with it.
     bounce: Pieces,
     active_mem_ptr: Option<NonNull<()>>,
@@ -676,6 +681,7 @@ impl SoftCpuContext {
             cr4: 0x0034_06f0,
             block_start_va: 0,
             pending_exception: None,
+            broken: None,
             bounce: Pieces::default(),
             active_mem_ptr: None,
             active_translate_fn: None,
@@ -1429,6 +1435,16 @@ impl SoftCpuContext {
         }
     }
 
+    /// Whether no helper has [panicked](Self::broken).
+    pub(crate) fn whole(&self) -> Result<(), EmitError> {
+        self.broken.as_ref().map_or(Ok(()), |why| {
+            Err(EmitError::Broken {
+                va: self.block_start_va,
+                why: why.to_string(),
+            })
+        })
+    }
+
     /// Nobody else runs until [`give_back`](Self::give_back).
     fn stop_everybody(&mut self) {
         self.times_alone += 1;
@@ -1448,13 +1464,52 @@ impl SoftCpuContext {
     }
 }
 
+/// What translated code asks Rust for. The gateway knows of no way to one but [`help`].
+trait Helper {
+    /// 0 if the block ends here. `exit_reason` then says why.
+    fn run(ctx: &mut SoftCpuContext, a: u64, b: u64) -> u64;
+}
+struct FindMemory;
+impl Helper for FindMemory {
+    fn run(ctx: &mut SoftCpuContext, guest_va: u64, meta: u64) -> u64 {
+        softcpu_mem_slow_path(ctx, guest_va, meta)
+    }
+}
+struct CommitBounce;
+impl Helper for CommitBounce {
+    fn run(ctx: &mut SoftCpuContext, _: u64, _: u64) -> u64 {
+        softcpu_commit_bounce(ctx);
+        1
+    }
+}
+struct StepComplex;
+impl Helper for StepComplex {
+    fn run(ctx: &mut SoftCpuContext, insn_idx: u64, _: u64) -> u64 {
+        softcpu_step_complex(ctx, insn_idx)
+    }
+}
+
+/// Translated code calls each helper through this. **No panic goes any further:** nothing can unwind translated code, so the
+/// whole process would end, and it isn't ours. This CPU ends instead, and says why.
+extern "sysv64" fn help<H: Helper>(ctx: &mut SoftCpuContext, a: u64, b: u64) -> u64 {
+    if wrong!(PanicsGoThrough) {
+        return H::run(ctx, a, b);
+    }
+    // Nobody runs this CPU again, so nobody sees what the helper has done by half. What it holds goes back as at every exit.
+    match catch_unwind(AssertUnwindSafe(|| H::run(ctx, a, b))) {
+        Ok(on) => on,
+        Err(why) => {
+            let said = why.downcast_ref::<String>().map(String::as_str);
+            let said = said.or_else(|| why.downcast_ref::<&str>().copied());
+            ctx.broken = Some(said.unwrap_or("a panic without words").into());
+            ctx.exit_reason = EXIT_REASON_BROKEN;
+            0
+        }
+    }
+}
+
 /// Slow-path memory translation and page-crossing / xAPIC MMIO bounce-buffer setup.
-#[unsafe(no_mangle)]
-extern "sysv64" fn softcpu_mem_slow_path(
-    ctx: &mut SoftCpuContext,
-    guest_va: u64,
-    meta: u64,
-) -> u64 {
+fn softcpu_mem_slow_path(ctx: &mut SoftCpuContext, guest_va: u64, meta: u64) -> u64 {
     let (insn_offset, size, access_code, align16, locked) = unpack_slow_path_meta(meta);
     let insn_va = ctx.block_start_va.wrapping_add(u64::from(insn_offset));
     ctx.bounce_active = 0;
@@ -1593,8 +1648,7 @@ extern "sysv64" fn softcpu_mem_slow_path(
 }
 
 /// Commit the per-CPU bounce buffer back to the two pre-validated guest pages or local xAPIC MMIO.
-#[unsafe(no_mangle)]
-extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
+fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
     if ctx.bounce_active == 1 {
         let (copy, pieces) = (ctx.bounce_buf.0, ctx.bounce);
         // SAFETY: `softcpu_mem_slow_path` found them for this very access, and the CPU hasn't been out since.
@@ -1619,8 +1673,7 @@ fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
 }
 
 /// Execute a complex body instruction (`div`/`idiv`, string ops, `push`/`pop`, etc.).
-#[unsafe(no_mangle)]
-extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
+fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
     ctx.complex_steps += 1;
     let active = if ctx.active_block_insns_ptr.is_null() {
         &[][..]
@@ -2905,19 +2958,19 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
     for (slot, helper, from_probe, from_lahf) in [
         (
             2,
-            softcpu_mem_slow_path as *const () as usize as u64,
+            help::<FindMemory> as *const () as usize as u64,
             true,
             true,
         ),
         (
             3,
-            softcpu_commit_bounce as *const () as usize as u64,
+            help::<CommitBounce> as *const () as usize as u64,
             true,
             false,
         ),
         (
             4,
-            softcpu_step_complex as *const () as usize as u64,
+            help::<StepComplex> as *const () as usize as u64,
             true,
             true,
         ),
@@ -2938,12 +2991,10 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
         code.extend_from_slice(&[0x48, 0xb8]);
         code.extend_from_slice(&helper.to_le_bytes());
         code.extend_from_slice(&[0xff, 0xd0]);
-        if slot != 3 {
-            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]);
-            let patch = code.len();
-            let rel = (host_return as isize - (patch + 4) as isize) as i32;
-            code.extend_from_slice(&rel.to_le_bytes());
-        }
+        code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // test rax, rax; jz host_return
+        let patch = code.len();
+        let rel = (host_return as isize - (patch + 4) as isize) as i32;
+        code.extend_from_slice(&rel.to_le_bytes());
         if slot == 2 {
             code.extend_from_slice(&[0x49, 0x89, 0xc6]);
         } // translated pointer in r14

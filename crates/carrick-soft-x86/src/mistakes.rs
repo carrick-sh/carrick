@@ -26,6 +26,11 @@ carrick_wire::mistakes! {
         says "the program's end after 1 rounds"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
+    /// A panic in a helper goes on into translated code, which nobody can unwind.
+    PanicsGoThrough => [
+        "carrick-soft-x86 a_panic_while_it_looks_for_memory" says "the process ended with its CPU",
+        "carrick-soft-x86 a_panic_while_it_stores_a_copy" says "the process ended with its CPU",
+        "carrick-soft-x86 a_panic_in_an_instruction_of_our_own" says "the process ended with its CPU"] only_on "x86_64";
     /// An x87 store that raises a page fault has already emptied the registers.
     PopsBeforeItFaults => ["carrick-soft-x86 an_x87_number_goes_nowhere_or_all_the_way"
         says "are not as on"] only_on "x86_64";

@@ -52,6 +52,12 @@ pub enum EmitError {
     InventoryTerminal {
         va: u64,
     },
+    /// The engine panicked while it helped with an instruction of the block at `va`, and this is what it said. The
+    /// instruction is done by half, so the CPU never runs again. It says this each time that somebody tries.
+    Broken {
+        va: u64,
+        why: String,
+    },
 }
 
 /// Output of [`emit_block`].
