@@ -554,6 +554,32 @@ fn a_copy_is_of_one_moment() {
 }
 /// Four calls have a number and no file yet, and a fork has gone past three of these. Then two files come, and there is no
 /// memory. The child has both. A number that still waits at the end is free in the child, and so is one that was given back.
+/// Several threads of a process may fork at once, and each has a number while it copies. It is free again when that is over,
+/// whether the copy is whole or there was no memory for it. A kill in the middle changes nothing: a fork that copies waits for
+/// nobody, so it goes on to one of these two ends.
+#[test]
+fn each_fork_has_its_own_number() {
+    alone("descriptors::tests::each_fork_has_its_own_number", || {
+        on(1, |_, at| {
+            let (files, _all) = with_files(at, 3);
+            let begins = |at: &mut At<'_, Top>| Copying::new(&files, at).expect("memory");
+            let [mut whole, mut fails, mut stays] = [(); 3].map(|()| begins(at));
+            assert_eq!([whole.nth, fails.nth, stays.nth], [0, 1, 2].map(Nth));
+            assert!(piece(at, &mut whole, 16).is_some());
+            let mut next = begins(at);
+            assert_eq!(next.nth, Nth(0), "after one that is whole");
+            fails.missing = 1;
+            with_rooms(at, 0, |at| assert!(fails.goes_on(at).is_err()));
+            let mut last = begins(at);
+            assert_eq!(last.nth, Nth(1), "after one that failed");
+            for copying in [&mut stays, &mut next, &mut last] {
+                assert!(piece(at, copying, 16).is_some())
+            }
+            files.close_all(at);
+            drain(at)
+        })
+    })
+}
 #[test]
 fn a_file_comes_beside_a_fork() {
     alone("descriptors::tests::a_file_comes_beside_a_fork", || {
@@ -824,9 +850,13 @@ fn no_memory_for_a_descriptor() {
             copying.missing = 1;
             with_rooms(at, 0, |at| assert!(copying.goes_on(at).is_err()));
             drop(copying);
-            with_rooms(at, 1, |at| {
-                assert_eq!(files.dup_over(at, fd(1), fd(0), LIMIT, KEEPS), Ok(fd(0)));
-            });
+            let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(1), fd(0), LIMIT, KEEPS);
+            let got = with_rooms(at, 1, over);
+            assert_eq!(
+                got,
+                Ok(fd(0)),
+                "one room is enough beside a fork that failed"
+            );
             drain(at);
             assert_eq!(pieces(), before, "left behind by a fork that failed");
             // It needs none to close.

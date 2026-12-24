@@ -43,6 +43,13 @@ carrick_wire::mistakes! {
     /// The same again, if a number was only reserved then and has its file by now.
     ACopyPassesOverWhatIsReserved => ["carrick-guest-linux descriptors::tests::a_file_comes_beside_a_fork"
         says "a reserved number stays"];
+    /// A fork fails in the middle, for want of memory. Its unfinished copy stays, and every change goes into it too.
+    AFailedForkLeavesItsCopy => [
+        "carrick-guest-linux descriptors::tests::no_memory_for_a_descriptor" says "left behind, with",
+        "carrick-guest-linux descriptors::tests::each_fork_has_its_own_number" says "after one that failed"];
+    /// The numbers of the forks that copy one table only go up. So they run out some day, although hardly any is taken.
+    NoCopysNumberIsFreeAgain => ["carrick-guest-linux descriptors::tests::each_fork_has_its_own_number"
+        says "after one that is whole"];
     /// However many there are, a fork copies all of them in one hold of the lock.
     CopyInOneHold => [
         "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",

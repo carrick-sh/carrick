@@ -205,7 +205,7 @@ struct Table<S: Sys> {
     copies: Map<Nth, Half<S>, S>,
 }
 /// Which of the forks that copy one table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Nth(u32);
 impl Nth {
     fn next(self) -> Nth {
@@ -635,6 +635,9 @@ impl<'a, S: Sys> Copying<'a, S> {
     fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Table<S>>, NoMemory> {
         let table = &self.from.table;
         if let Err(none) = self.rooms.add(at, self.missing) {
+            if wrong!(AFailedForkLeavesItsCopy) {
+                return Err(none);
+            }
             let half = table.with(at, |table, _| table.copies.remove(&self.nth));
             drop(half);
             return Err(none);
@@ -794,7 +797,9 @@ impl<S: Sys> Table<S> {
     fn starts_a_copy(&mut self, room: Vacant<Nth, Half<S>, S>) -> Nth {
         // The lowest that no other fork has. So they never run out, however long there is always one.
         let mut nth = Nth(0);
-        while self.copies.get(&nth).is_some() {
+        while self.copies.get(&nth).is_some()
+            || wrong!(NoCopysNumberIsFreeAgain) && self.copies.starting_at(&nth).is_some()
+        {
             nth = nth.next()
         }
         let (all, done_below) = (Map::new(), Fd::STDIN);
