@@ -45,4 +45,22 @@ carrick_wire::mistakes! {
     /// `close_range` closes at once what should only close on exec.
     CloseRangeAlwaysCloses => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
         says "on exec"];
+    /// A number is only looked up, and not reserved. So the next one to ask gets the same.
+    AReservationIsALook => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
+        says "past a reserved number"];
+    /// `close` takes a number away from a call that is still making its file.
+    CloseTakesAReservedNumber => [
+        "carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
+            says "close of a reserved one",
+        "carrick-guest-linux descriptors::tests::an_undone_call_closes_no_strangers_file"
+            says "a stranger closes it"];
+    /// `dup2` does the same.
+    DupCoversAReservedNumber => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
+        says "dup2 onto a reserved one"];
+    /// A child doesn't have a number that was only reserved, but passes over it.
+    ACopyHidesWhatWasReserved => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
+        says "it's free in a child"];
+    /// A call fails, and keeps the numbers that it had reserved.
+    AReservedNumberIsLost => ["carrick-guest-linux descriptors::tests::two_numbers_or_none"
+        says "both are free again"];
 }
