@@ -83,7 +83,7 @@ fn main() {
         let mut eof_count = 0usize;
         let mut out = [libc::epoll_event { events: 0, u64: 0 }; (N + 4)];
         let mut buf = [0u8; 64];
-        // At most a few hundred ms of staggered exits; cap total waits.
+        // Each wait lasts until somebody has gone.
         while eof_count < N {
             let n = libc::epoll_wait(ep, out.as_mut_ptr(), out.len() as i32, -1);
             if n <= 0 {

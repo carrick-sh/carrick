@@ -1,28 +1,11 @@
-//! epoll overflow-queue keying bug.
+//! After `EPOLL_CTL_DEL` a file gives no event any more, also none that was ready before: epoll_ctl(2).
 //!
-//! carrick stores overflow-deferred ready events in a `pending_ready`
-//! VecDeque<LinuxEpollEvent> that carries only (events, _pad, data) — it LOSES
-//! the originating guest fd (dispatch/net.rs:1264-1278). `EPOLL_CTL_DEL`/`MOD`
-//! then purge that queue with `pending_ready.retain(|e| e.data != fd as u64)`
-//! (dispatch/net/support.rs:106-111). When the guest registered the fd with an
-//! `event.data.u64` TOKEN that is not equal to the fd number — the normal case
-//! (epoll data is a user cookie / pointer, not the fd) — the retain never
-//! matches, so a queued event for a DELETED fd SURVIVES and is handed to the
-//! next epoll_wait. Linux keys interest strictly by fd: after EPOLL_CTL_DEL the
-//! fd can never produce another event.
+//! Two files are ready, and `epoll_pwait` has room for one event. So the other one is left over. Then both are taken out, and
+//! the next `epoll_pwait` has to find nothing. The data of each event is a number of its own and not the descriptor's, because
+//! the old carrick looked for left-over events by that, and gave out one of a file that was gone.
 //!
-//! Trigger: register TWO ready fds, each with data != fd, then
-//! epoll_pwait(maxevents=1). One event is returned, the OTHER overflows into
-//! pending_ready (carrick splits the surplus at net.rs:1272-1278; acc is a
-//! HashMap keyed by guest fd, value (events, token)). We don't know which fd
-//! overflowed, so we DEL BOTH fds. After DEL of all interest, Linux's next
-//! epoll_pwait MUST return 0. carrick (pre-fix) drains the stale pending_ready
-//! entry first (net.rs:1067-1077) and returns it (>=1).
-//!
-//! Deterministic booleans only — no fds/addresses/times/sizes. Every wait is
-//! bounded to <=200 ms so a broken path prints `false`, never hangs. The probe
-//! ALWAYS prints the same four keys (setup failure -> all false) so the
-//! line-for-line diff is stable regardless of which path is taken.
+//! No wait here lasts longer than 200 ms, and on Linux each event is there before its wait begins. If something can't be set
+//! up, the same four lines come, and all are `false`.
 
 use conformance_probes::report;
 use slice5::must;

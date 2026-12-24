@@ -4,7 +4,7 @@
 //! wait-entry kqueue drain catches the edge. The `go build <cgo>` hang is the
 //! OTHER ordering: the netpoller is already parked in a blocking `epoll_wait`
 //! when the last writer closes, and the EOF edge must WAKE the parked waiter.
-//! This variant closes the write end from a SECOND THREAD ~300ms after the main
+//! This variant closes the write end from a SECOND THREAD ~100ms after the main
 //! thread is already blocked.
 //!
 //! INVARIANT: a blocked edge-triggered `epoll_wait` wakes
@@ -44,7 +44,7 @@ fn main() {
             return;
         }
 
-        // Close the writer ~300ms from now, after main is parked in epoll_wait.
+        // Close the writer ~100ms from now, after main is parked in epoll_wait.
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
             must(libc::close(w));

@@ -72,7 +72,7 @@ unsafe fn run() {
     let mut out = [libc::epoll_event { events: 0, u64: 0 }; 1];
     let ret = libc::epoll_pwait(epfd, out.as_mut_ptr(), 1, -1, std::ptr::null());
 
-    // Woke promptly via the eventfd readiness (not the 3s watchdog signal).
+    // Woke because the eventfd is ready. Nothing else ends this wait.
     let woke_via_eventfd = ret == 1 && (out[0].events & EPOLLIN) != 0;
 
     let _ = writer.join();

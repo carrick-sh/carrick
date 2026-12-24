@@ -236,7 +236,7 @@ fn only(fd: i32) -> [u64; libc::FD_SETSIZE / 64] {
 }
 
 /// select / pselect6: a pipe read-end with a short timeout. Nothing written →
-/// rc 0; after writing → rc 1.
+/// rc 0, and not before the time is over; after writing → rc 1, and its bit is set.
 fn select_probe() {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), 0) } != 0 {
@@ -251,6 +251,7 @@ fn select_probe() {
         tv_sec: 0,
         tv_usec: 10_000,
     };
+    let before = std::time::Instant::now();
     let rc0 = unsafe {
         libc::select(
             rd + 1,
@@ -264,11 +265,26 @@ fn select_probe() {
         println!("select_empty=ERR:{}", errno());
     } else {
         println!("select_empty_rc={}", rc0);
+        let waited = before.elapsed() >= std::time::Duration::from_millis(10);
+        println!("select_empty_waited={waited}");
+        println!("select_empty_bit={}", set == only(rd));
     }
 
-    // pselect6 with data available → rc 1.
+    // Both with data available → rc 1.
     let msg = b"z";
     unsafe { must(libc::write(wr, msg.as_ptr() as *const _, msg.len())) };
+    set = only(rd);
+    let ready = unsafe {
+        libc::select(
+            rd + 1,
+            set.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut tv as *mut _,
+        )
+    };
+    println!("select_ready_rc={ready}");
+    println!("select_ready_bit={}", set == only(rd));
     set = only(rd);
     let ts = libc::timespec {
         tv_sec: 0,
@@ -338,8 +354,8 @@ fn timerfd_probe() {
     }
     unsafe { must(libc::close(tfd)) };
 
-    // A failed copyout must leave a pending expiration readable.  Use a
-    // nonblocking descriptor so the unfired observation has a concrete errno
+    // What becomes of an expiration if the `read` gives a bad address? No manual page says it. On Linux it's gone, says the
+    // record: the next `read` finds nothing. Use a nonblocking descriptor so the unfired observation has a concrete errno
     // and polling bounds the later one-shot expiry.
     let fault_fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK) };
     if fault_fd < 0 {
@@ -409,7 +425,7 @@ fn timerfd_probe() {
 /// worker owns a deadline that can hide executor starvation: scheduling the
 /// runnable parent is necessary for any read to complete.
 ///
-/// The parent polls a completion pipe for at most five seconds before joining.
+/// The parent waits at a completion pipe until all have read.
 /// If Carrick occupies every executor in the blocking reads, the parent never
 /// gets to arm the timers and this function emits no completion result.  It is
 /// the final observation in `main`, so `main` returns immediately after this

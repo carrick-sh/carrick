@@ -58,8 +58,8 @@ unsafe fn wait_epoll(ready: i32, data: i32, interrupted: i32, no_more_stops: i32
     );
 }
 
-/// Runs `wait` in a thread that isn't the first one of a new process.
-/// Makes a child, and comes back when that has said that it waits. `wait` says so with the end of a pipe.
+/// Makes a child that runs `wait` in a thread that isn't its first one, and comes back when that has said that it waits. `wait`
+/// says so with the end of a pipe.
 unsafe fn waiter(wait: impl FnOnce(i32) + Send + 'static) -> i32 {
     let (is_ready, ready) = pipe2();
     let pid = must(libc::fork());

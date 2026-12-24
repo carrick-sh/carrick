@@ -2,13 +2,26 @@
 //!
 //! This is the guest-visible cross-process shape behind the in-memory epoll
 //! wake registry: eventfd readiness produced after `fork` must still reach an
-//! already-blocking epoll waiter in the parent.
+//! already-blocking epoll waiter in the parent. The child writes only once `/proc` says that the parent sleeps.
 
 use conformance_probes::{Child, report};
 use slice5::must;
 
 #[path = "../slice5/mod.rs"]
 mod slice5;
+
+/// Comes back when this process sleeps: its state is the letter behind its name, proc_pid_stat(5). `false` if nobody can say.
+fn until_it_sleeps(pid: i32) -> bool {
+    loop {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let behind = stat.rsplit_once(") ").map(|(_, behind)| behind);
+        if behind.is_none_or(|behind| behind.starts_with('S')) {
+            return behind.is_some();
+        }
+    }
+}
 
 fn main() {
     unsafe {
@@ -38,11 +51,14 @@ fn main() {
             return;
         }
 
+        let parent = libc::getpid();
         let child = must(libc::fork());
         if child == 0 {
+            // It writes in any case. Otherwise the parent would wait for ever, and nobody would hear why.
+            let slept = until_it_sleeps(parent);
             let one: u64 = 1;
             let wrote = libc::write(efd, (&one as *const u64).cast(), 8) == 8;
-            libc::_exit(if wrote { 0 } else { 7 });
+            libc::_exit(if wrote && slept { 0 } else { 7 });
         }
 
         let mut out = [libc::epoll_event { events: 0, u64: 0 }; 1];

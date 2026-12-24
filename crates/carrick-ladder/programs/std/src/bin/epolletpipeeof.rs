@@ -13,7 +13,7 @@
 //! `go build <cgo>` / `TestCoroCgoCallback` hang.
 //!
 //! INVARIANT: after draining a first edge to EAGAIN and closing the writer, a
-//! bounded `epoll_wait` WAKES (does not time out) and reports IN/HUP/RDHUP, and
+//! `epoll_wait` WAKES (does not time out) and reports IN/HUP/RDHUP, and
 //! the subsequent read returns 0 (EOF). Deterministic booleans only.
 
 use conformance_probes::report;
