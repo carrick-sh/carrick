@@ -33,6 +33,7 @@ use crate::{
     LinuxRegs, Start, Strings, Text, TextList,
     args::{Texts, not_copied},
     arguments,
+    files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack, parse, place},
 };
@@ -117,7 +118,8 @@ where
         cx.reopen(sole)
     }
     old.release(&mut cx.at);
-    Ok(())
+    // The process is whole again. So this may take its time, and whoever is killed here ends as in any other call.
+    close_for_exec(cx, me)
 }
 /// Up to the new program in its own space. The old one doesn't change.
 fn all_that_can_fail<S: Sys>(
@@ -147,7 +149,7 @@ where
     let file = look_up(&files, path)?;
     let told = lists.measure(&mut by, path, stack)?;
     if wrong!(ClosesTooEarly) {
-        me.process.files.open.close_for_exec(&mut by.cx.at)
+        close_for_exec(by.cx, me)?
     }
     new_program(&mut by, &file, &lists, told)
 }

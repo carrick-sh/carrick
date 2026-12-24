@@ -171,7 +171,28 @@ pub(crate) fn close_range<S: Sys>(
     args: CloseRangeArgs,
 ) -> Result<(), Early> {
     let (which, flags) = (args.which.read()?, args.flags.read()?);
-    me.process.files.open.close_range(&mut cx.at, which, flags);
+    let open = &me.process.files.open;
+    in_stretches(cx, which, |at, which| open.close_range(at, which, flags))
+}
+/// For `execve`: the new program has none of the descriptors with close-on-exec.
+pub(crate) fn close_for_exec<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
+    let open = &me.process.files.open;
+    in_stretches(cx, Fd::STDIN, |at, first| open.close_for_exec(at, first))
+}
+/// Whoever is ready has a turn after each stretch, and a kill is heard there. `one` says what is left.
+fn in_stretches<S: Sys, T>(
+    cx: &mut Cx<'_, S>,
+    all: T,
+    mut one: impl FnMut(&mut At<'_, Top>, T) -> Option<T>,
+) -> Result<(), Early> {
+    let mut left = one(&mut cx.at, all);
+    while let Some(some) = left {
+        cx.breathe().or(Err(Early::Dying))?;
+        if wrong!(ClosingStopsAtABreath) {
+            break;
+        }
+        left = one(&mut cx.at, some)
+    }
     Ok(())
 }
 arguments! {

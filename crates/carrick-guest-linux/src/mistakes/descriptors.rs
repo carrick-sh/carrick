@@ -40,6 +40,10 @@ carrick_wire::mistakes! {
     OnlyThreeSurviveAnExec => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
         "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
+    /// Whoever closes half a million descriptors keeps the CPU until all are closed, and doesn't hear a kill.
+    ClosingIsOneStretch => ["carrick-ladder whoever_closes_many_gives_way" says "one CPU should be at"];
+    /// After its first stretch it has given way, and forgets the rest.
+    ClosingStopsAtABreath => ["carrick-ladder whoever_closes_many_gives_way" says "how the parent ended"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",

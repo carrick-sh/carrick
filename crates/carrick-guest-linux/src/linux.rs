@@ -128,14 +128,14 @@ impl<S: Sys> LinuxThread<S> {
             features: _,
             exec: _,
             family: _,
-            files,
+            // There may be very many, so `execve` closes them once a kill may come in between.
+            files: _,
             pipe: _,
             memory: _,
             signal,
             // Its limits stay: getrlimit(2).
             start: _,
         } = &**process;
-        files.open.close_for_exec(at);
         signal.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)

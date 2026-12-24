@@ -284,7 +284,7 @@ fn each_number_is_the_lowest() {
                     }
                     11 => {
                         open.retain(|n| files.closes_on_exec(at, fd(*n)) == Ok(KEEPS));
-                        files.close_for_exec(at);
+                        assert_eq!(files.close_for_exec(at, Fd::STDIN), None);
                     }
                     12 => reserved.extend(files.reserve(at, from(n))),
                     13 => {
@@ -410,7 +410,7 @@ fn an_exec_closes_only_what_asked() {
             for n in [0, 3, 4, 5, 11] {
                 assert_eq!(files.set_closes_on_exec(at, fd(n), CLOSES), Ok(()));
             }
-            files.close_for_exec(at);
+            assert_eq!(files.close_for_exec(at, Fd::STDIN), None);
             let left = [1, 2, 6, 7, 8, 9, 10].map(|n| (n, n as usize));
             assert_eq!(names(at, &files, &all), left, "open after an exec");
             drop(all);
@@ -653,7 +653,7 @@ fn no_memory_for_a_descriptor() {
             // It needs none to close.
             with_rooms(at, 0, |at| {
                 assert_eq!(files.set_closes_on_exec(at, fd(0), CLOSES), Ok(()));
-                files.close_for_exec(at);
+                assert_eq!(files.close_for_exec(at, Fd::STDIN), None);
                 assert_eq!(files.close(at, fd(1)), Ok(()));
                 files.close_all(at);
             });
@@ -730,7 +730,7 @@ fn a_reserved_number_is_nobodys() {
                 let want = only_on_exec.then_some(CLOSES);
                 assert_eq!(next, want, "what is behind a reserved one");
             }
-            files.close_for_exec(at);
+            assert_eq!(files.close_for_exec(at, Fd::STDIN), None);
             let file = files.get(at, fd(0)).expect("it's open");
             fill(at, &files, one, file, KEEPS);
             assert_eq!(names(at, &files, &all), [(0, 0), (2, 0)]);

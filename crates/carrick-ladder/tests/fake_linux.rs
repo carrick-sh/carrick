@@ -162,6 +162,7 @@ const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
 const PIPE2: u64 = 293;
 const PRLIMIT64: u64 = 302;
+const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const SIGKILL: u64 = 9;
 
@@ -936,6 +937,80 @@ fn a_pipe_says_that_a_child_is_another_program() {
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
     })
+}
+/// A process may have half a million descriptors, and `execve` and `close_range` can close them all. On the only CPU, everybody
+/// else has a turn in between, and a kill is heard. Here a child closes 304 of them. The first is one pipe's writing end, and
+/// that wakes its parent. The last is another's, and it's still open then.
+#[test]
+fn whoever_closes_many_gives_way() {
+    let ways = [[EXECVE, FAR, 0], [CLOSE_RANGE, 4, u32::MAX.into()]].map(closes_many);
+    alone("whoever_closes_many_gives_way", || {
+        let mut host = linux_with(1);
+        let each = ways.iter().flat_map(|way| [(way, false), (way, true)]);
+        for (job, (way, is_killed)) in (1..).zip(each) {
+            let mut slow = Slow::new(PAGE);
+            host.hold(FIRST);
+            launch_as(&mut host, LINUX, job, [0; 3], way);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            if is_killed {
+                kill(&mut host, job)
+            }
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let end = if is_killed { KILLED } else { EXITED };
+            assert_eq!(slow.news.last(), Some(&(job, end)), "how the parent ended");
+        }
+        stop(host)
+    })
+}
+/// The launch of a parent whose child makes this call, and has all of them. The parent comes to [`FIRST`] in the middle.
+/// Afterwards the child, or its new program, has none of them.
+fn closes_many(closes: [u64; 3]) -> Vec<u8> {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const NEVER_WAITS: u64 = 0o4000;
+    const DUP_AND_MARK: u64 = 1030;
+    const GET_MARK: u64 = 1;
+    const LAST: u32 = 304;
+    let [reads, writes] = [LAST + 1, LAST + 2];
+    let (one, other, buffer) = (OWN + 16, OWN + 24, OWN + 32);
+    let has_none = |all: &mut Family| {
+        for fd in [4, LAST, writes] {
+            all.asks([FCNTL, fd.into(), GET_MARK], Errno::EBADF.into())
+        }
+        all.ends()
+    };
+    let mut second = Family::new();
+    let new = second.here();
+    has_none(&mut second);
+    let second = file(&[], &second.0, new.0);
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(closes, ().into());
+    has_none(&mut all);
+    let begins = all.here();
+    all.pipes(one, CLOSES_ON_EXEC, [3, 4]);
+    let next = all.here();
+    let up = [FCNTL, with_a_third(0, 5), DUP_AND_MARK];
+    all.0.push(Step::Call(up));
+    all.back(next, LAST);
+    all.pipes(other, CLOSES_ON_EXEC | NEVER_WAITS, [reads, writes]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [3, 100], buffer, bytes(0));
+    all.moves(READ, [reads, 100], buffer, Errno::EAGAIN.into());
+    all.comes_to(FIRST);
+    all.waits_for_a_good_one(2);
+    all.moves(READ, [reads, 100], buffer, bytes(0));
+    all.ends();
+    let first = file(b"/other\0", &all.0, begins.0);
+    let second = File {
+        path: c"/other",
+        ..File::unnamed(&second)
+    };
+    linux_files(Features::default(), &[File::unnamed(&first), second])
 }
 /// The end comes when nobody has a writing end any more, and a fork makes one more owner. The parent has closed its own, and
 /// reads what its child has left. Then it sleeps, because another child has that end too, and does nothing with it.
