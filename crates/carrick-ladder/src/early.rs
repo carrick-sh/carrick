@@ -228,6 +228,8 @@ const SLICE_3: Early = Early {
     ],
     not_ready: &[],
 };
+/// This slice also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit
+/// is refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[linux("rt_sigprocmask"), linux("wait4")],
