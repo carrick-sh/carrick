@@ -1,7 +1,7 @@
 //! What to run in an image.
-use crate::{Image, payload};
+use crate::Image;
 use carrick::LaunchSpec;
-use carrick_linux_abi::{Features, First, LINUX};
+use carrick_linux_abi::{Features, First, LINUX, Payload};
 use carrick_wire::wrong;
 use std::ffi::{CStr, CString};
 
@@ -18,8 +18,9 @@ use std::ffi::{CStr, CString};
 /// # }
 /// ```
 ///
-/// **It doesn't start yet.** The kernel gets the image and the command, and says that there's no program, until it can read
-/// one from an image. [`Program`](crate::Program) starts one that comes with the launch.
+/// **For now the program is a static ELF file for this CPU,** which may be one that can go anywhere. One that wants an
+/// interpreter, such as `ld.so`, doesn't run yet, and neither does a script. Its path begins with a slash, and it begins in
+/// `/`. A launch that asks for more is refused.
 #[derive(Clone, Debug)]
 pub struct Container {
     /// All that the program can see of files.
@@ -62,14 +63,14 @@ const PATH: &CStr = c"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 
 impl From<Container> for LaunchSpec {
     fn from(what: Container) -> LaunchSpec {
-        // A launch without a command is no payload, so the kernel refuses it.
+        // Without a command there is no path, and the kernel refuses that.
         let path = what.args.first().map_or(c"", |arg| arg.as_c_str());
         let first = First {
             path,
             folder: &what.folder,
             features: what.features,
         };
-        let payload = payload(&first, &what.args, &what.env, &[]);
+        let payload = payload(&first, &what.args, &what.env);
         LaunchSpec {
             image: (!wrong!(TheImageStaysAtHome)).then(|| what.image.shared()),
             ..LaunchSpec::new(LINUX, payload.unwrap_or_default())
@@ -77,10 +78,20 @@ impl From<Container> for LaunchSpec {
     }
 }
 
+/// `None` if there are 2³² arguments or more, or as many strings in the environment. What the kernel gets then is
+/// no payload, so it refuses that.
+fn payload(first: &First<'_>, args: &[CString], env: &[CString]) -> Option<Vec<u8>> {
+    let args: Vec<&CStr> = args.iter().map(CString::as_c_str).collect();
+    let env: Vec<&CStr> = env.iter().map(CString::as_c_str).collect();
+    let mut payload = vec![0; Payload::len(first, &args, &env)?];
+    Payload::write(first, &args, &env, &mut payload)?;
+    Some(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Packer;
+    use crate::{Packer, without};
     use std::sync::Arc;
 
     fn empty() -> Image {
@@ -97,6 +108,21 @@ mod tests {
         // So a machine sees that two launches have the same one.
         assert!(Arc::ptr_eq(&file, &image.shared()));
         assert_eq!(launch.personality, LINUX);
+    }
+    /// What the kernel gets, it can read, and it's what the container asked for.
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_launch_takes_its_features_along() {
+        for off in [&[][..], &["rseq"], &["internet", "sockets"]] {
+            let one = Container {
+                features: without(off).expect("a good set"),
+                ..Container::new(empty()).command(["/it"])
+            };
+            let features = one.features;
+            let launch = LaunchSpec::from(one);
+            let payload = Payload::read(&launch.payload).expect("a payload");
+            assert_eq!(payload.first().features, features, "without {off:?}");
+        }
     }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]

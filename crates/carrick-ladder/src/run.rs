@@ -5,10 +5,17 @@ use crate::{
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
-use carrick_linux::{Features, File, Program};
-use carrick_linux_abi::Status;
+use carrick_linux::{
+    About, Contents, Container, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
+};
+use carrick_linux_abi::{First, Payload, Status};
 use carrick_wire::wrong;
-use std::{ffi::CString, iter};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, CString},
+    iter,
+    sync::Mutex,
+};
 
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -26,11 +33,66 @@ pub fn launch(spec: &Spec, args: &[&str]) -> LaunchSpec {
 fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     let file = file(spec);
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Std(_) => linux(features, file, spec.name, args),
+        ProgramKind::Linux | ProgramKind::Std(_) => {
+            let image = kept(spec.name, Form::First, || vec![runs(spec.name, file)]);
+            linux(features, image, spec.name, args)
+        }
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
 }
+/// A file for an image. It lies at `/` and its name.
+#[derive(Clone, Debug)]
+pub struct InRoot {
+    pub name: String,
+    /// May it be run? If not, `execve` says EACCES.
+    pub runs: bool,
+    pub bytes: Vec<u8>,
+}
+fn runs(name: &str, bytes: Vec<u8>) -> InRoot {
+    InRoot {
+        name: name.into(),
+        runs: true,
+        bytes,
+    }
+}
+/// With these files, and what carrick puts into each image.
+pub fn image_of(files: Vec<InRoot>) -> Image {
+    let mut packer = Packer::new();
+    for InRoot { name, runs, bytes } in files {
+        let about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(if runs { 0o755 } else { 0o644 }),
+            modified: WallTime(0),
+        };
+        let at = TreePath::new(format!("/{name}")).expect("a name");
+        let file = packer.file(&at, about, Contents::Here(bytes));
+        file.expect("nothing else is there")
+    }
+    Image::of(packer).expect("room for an image")
+}
+/// One image for each case, however often it runs. A machine keeps every image that it has seen.
+fn kept(name: &str, form: Form, files: impl FnOnce() -> Vec<InRoot>) -> Image {
+    static ALL: Mutex<Option<HashMap<(String, Form), Image>>> = Mutex::new(None);
+    let mut all = ALL.lock().expect("a panic ends the test");
+    let all = all.get_or_insert_default();
+    let image = all.entry((name.into(), form));
+    image.or_insert_with(|| image_of(files())).clone()
+}
+/// Starts what `first` says. A [`Container`] starts each program by the first of its arguments, and a test may want another.
+pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString]) -> LaunchSpec {
+    let text = |all: &[CString]| all.iter().map(CString::as_c_str).collect::<Vec<&CStr>>();
+    let (args, env) = (text(args), text(env));
+    let len = Payload::len(first, &args, &env).expect("they are all in memory");
+    let mut payload = vec![0; len];
+    Payload::write(first, &args, &env, &mut payload).expect("room for all of it");
+    LaunchSpec {
+        payload,
+        ..Container::new(image).into()
+    }
+}
+
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
 pub fn launch_case(case: &Case) -> LaunchSpec {
     let mut runs = *case;
@@ -44,23 +106,27 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
     }
-    let text = |text: String| CString::new(text).expect("no zeros");
-    let path = |name: &str| text(format!("/{name}"));
-    let more = case.args.iter().map(|arg| text(arg.to_string()));
-    let env = case.env.iter().map(|one| text(one.to_string()));
-    let brings = case.brings.iter().map(|name| {
-        let (runs, bytes) = brought(name, host()).expect("its file is committed");
-        let path = path(name);
-        File { path, runs, bytes }
+    let image = kept(case.name, runs.form, || {
+        let brings = case.brings.iter().filter(|name| **name != case.program);
+        let brings = brings.map(|name| {
+            let (runs, bytes) = brought(name, host()).expect("its file is committed");
+            let name = name.to_string();
+            InRoot { name, runs, bytes }
+        });
+        let own = runs.file(host()).expect("its files are committed");
+        let own = self::runs(case.program, own);
+        iter::once(own).chain(brings).collect()
     });
-    with_output(LaunchSpec::from(Program {
-        path: path(case.program),
-        file: runs.file(host()).expect("its files are committed"),
-        args: iter::once(path(case.program)).chain(more).collect(),
-        env: env.collect(),
-        features: Features::default(),
-        brings: brings.collect(),
+    let args = iter::once(format!("/{}", case.program));
+    let args = args.chain(case.args.iter().map(|arg| arg.to_string()));
+    let env = case.env.iter().map(|one| text(one)).collect();
+    with_output(LaunchSpec::from(Container {
+        env,
+        ..Container::new(image).command(args)
     }))
+}
+fn text(text: &str) -> CString {
+    CString::new(text).expect("no zeros")
 }
 /// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
 pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
@@ -74,16 +140,15 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
 }
 /// The same for a Linux program that isn't on any list.
 pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
-    linux(Features::default(), file, name, args)
+    let image = image_of(vec![runs(name, file)]);
+    linux(Features::default(), image, name, args)
 }
-fn linux(features: Features, file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
-    let args = [name].into_iter().chain(args.iter().copied());
-    let args = args.map(|arg| CString::new(arg).expect("no zeros"));
-    with_output(LaunchSpec::from(Program {
-        file,
-        args: args.collect(),
+fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchSpec {
+    let args = iter::once(format!("/{name}")).chain(args.iter().map(|arg| arg.to_string()));
+    with_output(LaunchSpec::from(Container {
+        env: Vec::new(),
         features,
-        ..Program::default()
+        ..Container::new(image).command(args)
     }))
 }
 fn with_output(launch: LaunchSpec) -> LaunchSpec {
