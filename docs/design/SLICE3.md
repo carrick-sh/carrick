@@ -320,7 +320,7 @@ The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machi
 - **Inside the VM nobody can.** Two things keep them from it, and each has a test of its own: the host maps the file for reading only, and the backend gives the guest no right to write there.
 - **On the host, whoever may write to the file can,** and no backend can stop them. That is the embedder's to prevent, and `Image::open` says so. What happens then:
   - *Other bytes:* each program of the image may see them, at any moment. The kernel copies a record before it looks at it, so it never decides by one value and uses another. What makes no sense is `Damaged`.
-  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, the system ends it with SIGBUS. So does any read by the host itself. Hypervisor.framework: a Mac has to show it.
+  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, Linux ends it with SIGBUS. So does any read by the host itself. **A Mac differs:** macOS 27.0.1 goes on giving that process the old bytes, also of pages that weren't in its memory. Nobody promises that. The tests in `carrick-machine/tests/ram.rs` say what may happen on each. Nobody has asked yet what a guest sees under Hypervisor.framework.
 - *Not chosen:* a copy of the image in the VM's memory. It would stop all this, and give up what makes images cheap.
 
 Only `carrick-files` calls `piece`. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
@@ -1113,10 +1113,10 @@ impl Room {
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
-- **The two coarse clocks** answer like the fine ones. Their resolution was 1 ms here, and depends on how a Linux is built *(asked)*.
+- **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
 - **`rseq` would be counted in each start of a glibc program,** and the rule says that no program of the list may cause a count. glibc goes on without it *(asked)*. *My choice:* its feature is off by default until slice 4. The feature exists (`Feature::Rseq`), the door answers ENOSYS for one that is off, and doesn't count that *(code: `door.rs`)*. `docs/linux.md` says so.
 
-*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
+*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 

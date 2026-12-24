@@ -103,13 +103,20 @@ carrick_wire::mistakes! {
     /// A program can hold SIGKILL back, or have it handled.
     AnySignalCanBeHeldBack => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
-        "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "rt_sigaction: not as on Linux"];
     /// `SIG_BLOCK` forgets which signals were held back before.
-    ABlockForgetsTheOthers => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
+    ABlockForgetsTheOthers => [
+        "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "rt_sigprocmask: not as on Linux"];
     /// A program that asks which flags of an action there are hears that it has them all.
-    EveryActionFlagIsKept => ["carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+    EveryActionFlagIsKept => [
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "rt_sigaction: not as on Linux"];
     /// A stack for signals may be too short for one.
-    AnyStackIsLongEnough => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
+    AnyStackIsLongEnough => [
+        "carrick-ladder another_stack_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
     /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
@@ -130,4 +137,8 @@ carrick_wire::mistakes! {
     NoProgramHeaders => [
         "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
         "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
+    /// An arm64 program that looks for a register that Linux keeps to itself finds 0 there.
+    EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
+    /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
+    TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
 }

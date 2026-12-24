@@ -11,6 +11,9 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     /// [`process`](Cx::process) and its [`thread`](Cx::thread) here. For a copy, [`ForkReady::commit`](crate::ForkReady::commit)
     /// gives out both.
     fn begins(&self, _: &mut Cx<'_, S>) {}
+    /// Puts the program of a launch into its process, on the first thread, which then enters user mode. Only that one's role is
+    /// ever asked. If nothing may run, it says why.
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
     ///
     /// Bare: the number in the CPU's instruction, which Linux never looks at.
@@ -45,8 +48,6 @@ pub trait Personality<S: Sys>: Send + Sync {
     /// [`Pooled::last`](carrick_mem::Pooled::last).
     fn admit(&'static self, at: &mut At<'_, Top>, what: &Launch<S>)
     -> Result<Roles<S>, StartError>;
-    /// Runs on the new process's first thread, which then enters user mode.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
     /// Checks whatever isn't one process's alone, while every CPU is idle. Every object that waits and may have
     /// more than one owner is shown to [`AllIdle::look`] here, once.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;

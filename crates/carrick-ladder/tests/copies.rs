@@ -63,19 +63,6 @@ where
         let thread = as_dyn!(thread, dyn ThreadRole<S>);
         Ok(Roles { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let room = VaRange {
-            start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
-            pages: Pages(1),
-        };
-        let rights = Rights {
-            write: true,
-            execute: false,
-        };
-        let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
-        mapped.or(Err(StartError::NoMemory))?;
-        load_code(cx, &what.payload)
-    }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
@@ -106,6 +93,19 @@ impl<S: Sys> ThreadRole<S> for Thread
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let room = VaRange {
+            start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
+            pages: Pages(1),
+        };
+        let rights = Rights {
+            write: true,
+            execute: false,
+        };
+        let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
+        mapped.or(Err(StartError::NoMemory))?;
+        load_code(cx, &what.payload)
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         // As they come from a program on x86-64.

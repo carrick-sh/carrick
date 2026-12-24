@@ -2,17 +2,20 @@
 //! real Linux says to each: `src/early.rs`.
 
 use carrick_ladder::{
-    early::{self, Early, SLICES},
+    early::{self, Early, Later, SLICES, Until},
     native::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
-    programs::{Case, ProgramKind, TargetArch, slice_2},
+    programs::{Case, MANUALS, ProgramKind, Spec, TargetArch, slice_2},
     refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
 };
+
+/// Slices of which we only have programs from the manual pages so far. The old carrick's come when somebody has looked through them.
+const ONLY_OURS: [u8; 1] = [5];
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
@@ -24,6 +27,14 @@ fn the_lists_are_the_page() {
         let cases = old.map(|case| case.program);
         let not_ready = early.not_ready.iter().map(|&(name, _)| name);
         let ours: BTreeSet<&str> = cases.chain(not_ready).collect();
+        if ONLY_OURS.contains(&early.slice) {
+            assert!(
+                ours.is_empty(),
+                "slice {}: {ours:?}, so it isn't in ONLY_OURS any more",
+                early.slice
+            );
+            continue;
+        }
         assert_eq!(ours, query, "slice {}: ours, and the page's", early.slice);
         let built: BTreeSet<&str> = early.programs.iter().map(|spec| spec.name).collect();
         for (name, why) in early.not_ready {
@@ -32,16 +43,49 @@ fn the_lists_are_the_page() {
     }
 }
 
-/// A program must pass, or it is only recorded. Never both.
+/// The container of a slice has only the programs on its list. A case of another one would end there with 127.
+#[test]
+fn every_early_case_has_its_program() {
+    for early in SLICES {
+        let its = |case: &&Case| early.programs.iter().any(|spec| spec.name == case.program);
+        let without: Vec<_> = early.cases.iter().filter(|case| !its(case)).collect();
+        assert!(without.is_empty(), "slice {}: {without:?}", early.slice);
+    }
+}
+
+/// A case must pass, or it is only recorded. Never both. One program can have cases of both kinds.
 #[test]
 fn what_must_pass_isnt_only_recorded() {
-    let must: BTreeSet<&str> = slice_2(TargetArch::Aarch64)
-        .map(|case| case.program)
-        .collect();
-    let both: Vec<_> = early::all()
-        .filter(|spec| must.contains(spec.name))
-        .collect();
-    assert!(both.is_empty(), "{both:?}");
+    for arch in TargetArch::ALL {
+        let must: BTreeSet<&str> = slice_2(arch).map(|case| case.name).collect();
+        let early = SLICES.iter().flat_map(|early| early.cases(arch));
+        let both: Vec<_> = early.filter(|case| must.contains(case.name)).collect();
+        assert!(
+            both.is_empty(),
+            "these must pass, and are only recorded: {both:?}"
+        );
+    }
+}
+
+/// A program is on a list of programs, and what it is asked is on a list of cases. Without the second, it's only built.
+#[test]
+fn every_program_of_ours_has_a_case() {
+    let mut without = Vec::new();
+    let mut look = |slice: u8, programs: &[Spec], run: BTreeSet<&str>| {
+        let all = programs.iter().map(|spec| spec.name);
+        without.extend(
+            all.filter(|name| !run.contains(name))
+                .map(|name| (slice, name)),
+        )
+    };
+    for arch in TargetArch::ALL {
+        look(2, MANUALS, slice_2(arch).map(|case| case.program).collect());
+        for early in SLICES {
+            let run = early.cases(arch).map(|case| case.program).collect();
+            look(early.slice, early.programs, run)
+        }
+    }
+    assert!(without.is_empty(), "nobody runs these: {without:?}");
 }
 
 /// Also, no file is left behind by a case that has gone.
@@ -226,7 +270,31 @@ fn a_lost_call_is_seen() {
     }
 }
 
-/// Once carrick knows every call that a slice's programs make, nothing keeps them from running, and they have to pass.
+/// Once carrick knows every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
+/// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
+fn have_to_pass_now(
+    all: &[Early],
+    arch: TargetArch,
+    ours: &BTreeSet<u32>,
+    calls_of: impl Fn(&Case) -> Vec<u32>,
+) -> Vec<String> {
+    let all_are_here = |cases: &[&Case]| {
+        let mut calls = cases.iter().flat_map(|case| calls_of(case));
+        calls.all(|call| ours.contains(&call))
+    };
+    let mut now = Vec::new();
+    for early in all {
+        let cases = early.has_to_pass(all, arch);
+        if all_are_here(&cases) {
+            let names: Vec<_> = cases.iter().map(|case| case.name).collect();
+            now.push(format!("slice {}: {}", early.slice, names.join(" ")))
+        }
+        let waiting = early.waits_for_calls(arch);
+        let here = waiting.filter(|case| all_are_here(&[*case]));
+        now.extend(here.map(|case| case.name.to_owned()))
+    }
+    now
+}
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
     use carrick_linux_abi::{aarch64, x86_64};
@@ -237,48 +305,102 @@ fn a_slice_whose_calls_are_here_isnt_early() {
         };
         let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
         let now = Linux::taken(arch).expect("the runner's files are committed");
-        for early in SLICES {
-            let missing = early.missing(arch, &ours, |case| {
-                let record = early_record_of(case, arch, &now).expect("its record");
-                let refused = record.refused.expect("nobody has refused it anything");
-                [refused.noticed, refused.unnoticed].concat()
-            });
-            assert!(
-                !missing.is_empty(),
-                "carrick has every call of slice {}'s programs. They have to pass now: move them to `programs::SLICE_{}`",
-                early.slice,
-                early.slice
-            );
-        }
+        let have_to = have_to_pass_now(SLICES, arch, &ours, |case| {
+            let record = early_record_of(case, arch, &now).expect("its record");
+            let refused = record.refused.expect("nobody has refused it anything");
+            [refused.noticed, refused.unnoticed].concat()
+        });
+        assert!(
+            have_to.is_empty(),
+            "carrick has every call of these on {}. They have to pass now: move them to `programs::SLICE_N`: {have_to:#?}",
+            arch.name()
+        );
     }
 }
 
-/// The check above looks at the calls of a slice's own cases, and never at those of a case that waits for a later one.
+const NOTHING: Early = Early {
+    slice: 3,
+    programs: &[],
+    cases: &[],
+    not_ready: &[],
+    later: &[],
+};
+/// Two slices for the tests of the check above.
+const TWO: &[Early] = &[
+    Early {
+        cases: &[
+            Case::plain("accessx"),
+            Case::plain("openempty"),
+            Case::plain("mapfixed"),
+        ],
+        later: &[
+            Later {
+                case: "openempty",
+                until: Until::Slice(4),
+                why: "its second call is slice 4's",
+            },
+            Later {
+                case: "mapfixed",
+                until: Until::ItsCalls,
+                why: "no slice has its call",
+            },
+        ],
+        ..NOTHING
+    },
+    Early {
+        slice: 4,
+        cases: &[Case::plain("hugepage")],
+        ..NOTHING
+    },
+];
+#[test]
+fn whoever_has_all_its_calls_has_to_pass() {
+    let calls_of = |case: &Case| match case.name {
+        "openempty" => vec![1, 2],
+        "mapfixed" => vec![3],
+        _ => vec![1],
+    };
+    const THREE: &str = "slice 3: accessx";
+    const FOUR: &str = "slice 4: hugepage openempty";
+    const HAVE_TO: &[(&[u32], &[&str])] = &[
+        (&[], &[]),
+        (&[1], &[THREE]),
+        (&[2], &[]),
+        (&[3], &["mapfixed"]),
+        (&[1, 2], &[THREE, FOUR]),
+        (&[1, 2, 3], &[THREE, "mapfixed", FOUR]),
+    ];
+    for &(ours, want) in HAVE_TO {
+        let has: BTreeSet<u32> = ours.iter().copied().collect();
+        let now = have_to_pass_now(TWO, TargetArch::X86_64, &has, calls_of);
+        assert_eq!(now, want, "carrick has {ours:?}");
+    }
+}
+
+/// The check above looks at the calls of a slice's own cases, and at those of a case that waits only in the slice that it waits for.
 #[test]
 fn a_case_for_later_keeps_no_slice_early() {
-    const CASES: &[Case] = &[Case::plain("accessx"), Case::plain("openempty")];
-    let slice = Early {
-        slice: 3,
-        programs: &[],
-        cases: CASES,
-        not_ready: &[],
-        later: &[("openempty", "its second call is a later slice's")],
+    let names = |early: &Early| -> Vec<_> {
+        let cases = early.has_to_pass(TWO, TargetArch::X86_64);
+        cases.iter().map(|case| case.name).collect()
     };
-    let calls_of = |case: &Case| match case.name {
-        "accessx" => vec![1],
-        _ => vec![1, 2],
-    };
-    let arch = TargetArch::X86_64;
-    let missing = slice.missing(arch, &BTreeSet::from([1]), calls_of);
-    assert_eq!(missing, BTreeSet::new(), "`openempty` is for later");
-    let missing = slice.missing(arch, &BTreeSet::new(), calls_of);
-    assert_eq!(missing, BTreeSet::from([1]), "`accessx` can't pass yet");
+    assert_eq!(names(&TWO[0]), ["accessx"], "`openempty` is for later");
+    let four = names(&TWO[1]);
+    let want = ["hugepage", "openempty"];
+    assert_eq!(four, want, "`openempty` waited for slice 4");
 
     for early in SLICES {
-        for (name, why) in early.later {
-            let its = |arch| early.cases(arch).any(|case| case.name == *name);
+        for Later { case, until, why } in early.later {
+            let its = |arch| early.cases(arch).any(|one| one.name == *case);
             let its = TargetArch::ALL.into_iter().any(its);
-            assert!(its, "slice {} has no case {name}, which {why}", early.slice)
+            assert!(its, "slice {} has no case {case}: {why}", early.slice);
+            if let Until::Slice(slice) = until {
+                let comes = SLICES.iter().any(|other| other.slice == *slice);
+                assert!(
+                    comes && *slice > early.slice,
+                    "{case} has waited for slice {slice}, and that isn't early any more: {why}"
+                )
+            }
         }
     }
 }
@@ -302,7 +424,7 @@ fn every_source_is_on_a_list() {
 
 /// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
 /// times, and then once without each call that the program makes. Then it prints the new record and fails.
-/// With `CARRICK_RECORD=all` it does so for all of them.
+/// With `CARRICK_RECORD=all` it does so for all of them. `CARRICK_PART` says which cases are for this run.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
@@ -310,6 +432,7 @@ fn the_records_are_what_linux_says() {
     {
         use carrick_ladder::{
             native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
+            part::Part,
             take,
         };
         use std::{
@@ -320,6 +443,10 @@ fn the_records_are_what_linux_says() {
             time::Duration,
         };
 
+        let part = Part::of_this_run();
+        if part == Part::Elsewhere {
+            return eprintln!("another job asks Linux about these");
+        }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
         let now = Linux::taken(arch).expect("the runner's files are committed");
@@ -330,7 +457,7 @@ fn the_records_are_what_linux_says() {
         let time = NewRecords::begin();
         let mut cases = 0;
         for early in SLICES {
-            let all: Vec<_> = early.cases(arch).collect();
+            let all = part.of(early.cases(arch));
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {

@@ -5,17 +5,19 @@ use crate::{
     door, exec,
     family::{Families, Member},
     files,
-    load::{Opened, Steps, first_stack, place},
+    load::{Opened, Start, Steps, first_stack, place},
     memory,
-    paths::{self, Last, Path, Place, WalkEnd, walk},
+    paths::{self, Last, Path, WalkEnd, walk},
     pipe::{self, Pipes},
-    process, signal, start,
+    process,
+    regs::Heard,
+    signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{FileEnd, Node};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, First, LINUX, Payload, Signal, Status};
-use carrick_mem::{ImageBytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_linux_abi::{Errno, Features, First, LINUX, Payload, Program, Signal, Status};
+use carrick_mem::{MemObject, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -197,37 +199,35 @@ where
         Member::begins(&process.family.member, at);
         Ok(self.roles(at, process, thread)?)
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let path = payload.first().path;
-        let opened = first_file(cx, what.image, &payload)?;
-        let program = opened.program()?;
-        let stack = first_stack(cx, payload.told(), path, &program)?;
-        let mut strings = Brought(payload.strings());
-        let space = cx.space.share();
-        let start = place(
-            &space,
-            &mut Steps::new(cx),
-            &opened.object,
-            &stack,
-            &mut strings,
-        )?;
-        *cx.regs() = UserRegs::start(start.pc, start.sp);
-        Ok(())
-    }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
 }
 
+/// Puts a launch's program and its first stack into the space that the thread already has. What describes that stack is
+/// large, so it's in a frame of its own here.
+fn first_program<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    payload: &Payload<'_>,
+    file: &Ref<MemObject<S>>,
+    program: &Program<'_>,
+) -> Result<Start, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let stack = first_stack(cx, payload.told(), payload.first().path, program)?;
+    let mut strings = Brought(payload.strings());
+    let space = cx.space.share();
+    place(&space, &mut Steps::new(cx), file, &stack, &mut strings)
+}
 /// The first program's file. It's the same walk as an `execve` takes, and whatever that would refuse is no program.
 ///
 /// Its path has a slash at the beginning, and it begins in the root. The rest of 3.6 (`docs/design/SLICE3.md`) brings the
 /// others: a folder to begin in, and a name that is looked for in `PATH`.
 fn first_file<S: Sys>(
     cx: &mut Cx<'_, S>,
-    image: Option<ImageBytes>,
+    me: &LinuxThread<S>,
     payload: &Payload<'_>,
 ) -> Result<Opened<S>, StartError>
 where
@@ -236,13 +236,9 @@ where
     let First { path, folder, .. } = payload.first();
     let path = Path::of_launch(&mut cx.at, path).or(Err(StartError::NoMemory))?;
     let path = path.filter(|path| path.is_absolute() && folder == c"/");
-    let (path, image) = path.zip(image).ok_or(StartError::BadProgram)?;
-    let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+    let path = path.ok_or(StartError::BadProgram)?;
+    let from = me.process.paths.now(&mut cx.at);
     let mut by = Steps::new(cx);
-    let from = Place {
-        folder: root.clone(),
-        root,
-    };
     let found = walk(&mut by, from, &path, Last::Follow).map_err(no_file)?;
     let file = found.there().and_then(exec::may_run);
     let file = file.or(Err(StartError::BadProgram))?;
@@ -295,13 +291,25 @@ where
         let member = &self.process.family.member;
         member.runs_on(&mut cx.at, Forked { process, thread })
     }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let opened = first_file(cx, self, &payload)?;
+        let start = first_program(cx, &payload, &opened.object, &opened.program()?)?;
+        *cx.regs() = UserRegs::start(start.pc, start.sp);
+        Ok(())
+    }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program.
+    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
+        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+            && cx.regs().hears(asks) == Heard::Answer
+        {
+            return;
+        }
         signal::by_mistake(cx, self, signal(t))
     }
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
@@ -316,7 +324,7 @@ fn signal(t: Trouble) -> Signal {
         // mmap(2), "SIGBUS".
         Trouble::PastTheEnd { .. } => Signal::SIGBUS,
         Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined => Signal::SIGILL,
+            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
             UserFault::Divide | UserFault::Float => Signal::SIGFPE,
             UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,

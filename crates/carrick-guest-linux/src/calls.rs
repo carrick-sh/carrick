@@ -16,8 +16,8 @@ use carrick_ladder::{
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, Iovec, LINUX, SegmentBase, Word, X86_64,
-    x86_64::*,
+    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, Iovec, LINUX, SegmentBase, Word,
+    X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -49,8 +49,11 @@ impl LinuxRegs for FakeRegs {
     type Extra = FakeExtra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
-    fn can() -> Option<Word> {
-        None
+    fn can() -> CpuCan {
+        CpuCan {
+            first: None,
+            second: None,
+        }
     }
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
@@ -245,9 +248,6 @@ where
         let kept = KEEPS.load(Relaxed).then(|| roles.process.clone());
         *self.last.lock().unwrap() = kept;
         Ok(roles)
-    }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        self.linux.load(cx, what)
     }
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         self.linux.audit(idle)

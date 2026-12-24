@@ -1,6 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -46,7 +46,7 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(&'static dyn Personality<S>, Launch<S>),
+    Load(Launch<S>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -147,10 +147,10 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(kind, what) => {
+            Begin::Load(what) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(kind, what));
+                Self::run_program(this, at, me, &mut regs, |cx| cx.load(what));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
@@ -313,9 +313,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         (must(checks, "only a checked build counts").out_if_alone)(&mut self.at)
     }
     /// Says whether the new program may run.
-    fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {
+    fn load(&mut self, what: Launch<S>) -> bool {
         self.program.role.begins(self);
-        let loaded = kind.load(self, &what);
+        let loaded = self.program.role.load(self, &what);
         let Launch { payload, stdio, .. } = what;
         drop(stdio);
         if wrong!(APayloadIsKept) {

@@ -113,9 +113,6 @@ impl Personality<Fakes> for Short {
         let thread = as_dyn!(thread, dyn ThreadRole<Fakes>);
         Ok(Roles { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-        self.linux.load(cx, what)
-    }
     fn audit(&self, idle: &mut AllIdle<'_, Fakes>) -> Result<(), Finding> {
         self.linux.audit(idle)
     }
@@ -125,6 +122,9 @@ impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Fakes> for ShortThread {
+    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+        self.0.load(cx, what)
+    }
     fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
         let [n, ..] = cx.regs().call;
         let left = match n as u32 {

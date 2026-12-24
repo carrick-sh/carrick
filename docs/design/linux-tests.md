@@ -21,9 +21,9 @@ Slice 1 only writes and exits, and every one of these programs does more than th
 
 | What we do with it | | Programs |
 |---|---|---:|
-| **keep** | It gives the same answer every time on real Linux, so it can judge carrick as it is | 481 |
+| **keep** | It gives the same answer every time on real Linux, so it can judge carrick as it is | 474 |
 | **change** | It doesn't, or it fails there. Somebody has to change it before it can judge anything | 43 |
-| **leave** | It stays behind: a benchmark, a test of the old carrick's inside, a copy of another program, or one that is written anew | 40 |
+| **leave** | It stays behind: a benchmark, a test of the old carrick's inside, a copy of another program, or one that is written anew | 47 |
 
 ## How a program gets its slice
 
@@ -46,9 +46,9 @@ cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 
 `accessx`, `closedstdio`, `devnullseek`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
 
-## Programs that slice 4 must pass (36)
+## Programs that slice 4 must pass (29)
 
-`altstacktid`, `clockgetres`, `clocknanosleepcpu`, `clone3args`, `clonebasic`, `clonefsumask`, `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkcowwaitoutput`, `forkexecpthread`, `forkfpreclaim`, `forkstackstorm`, `futexdeadline`, `futexextra`, `futexprivatewakeexact`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `manythreads`, `mtidlesleep` (change it first), `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed`, `reparenttoinit`, `schedaffinitysibling`, `schedaffinitythreads`, `sharedanonfutexfork`, `stackgrowmain`, `threadbarrier`, `threadrecycle`, `threadspawn`, `tlsswitch` (arm64 only, change it first), `vforkexecthread`, `vforkvmshare`, `waitidcputime`
+`altstacktid`, `clockgetres`, `clonefsumask`, `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkcowwaitoutput`, `forkexecpthread`, `forkfpreclaim`, `forkstackstorm`, `futexdeadline`, `futexrealtime`, `manythreads`, `mtidlesleep` (change it first), `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed`, `reparenttoinit`, `schedaffinitysibling`, `schedaffinitythreads`, `sharedanonfutexfork`, `stackgrowmain`, `threadbarrier`, `threadrecycle`, `threadspawn`, `tlsswitch` (arm64 only, change it first), `vforkexecthread`, `vforkvmshare`, `waitidcputime`
 
 ## Programs that slice 5 must pass (118)
 
@@ -114,7 +114,7 @@ An exit of `-11` means that signal 11 ended the program, and `-999` that we stop
 
 ## What nobody has checked
 
-- **Nothing here ran on arm64.** These have code of their own for it that nobody has read, so they may need a later slice there: `clockgetres`, `clone3args`, `clonebasic`, `cloneexitsig`, `cluster10errno`, `coredumpfile`, `fanotifyondir`, `faultaddr`, `fcntllock`, `fcntlpipesz`, `fdsemantics`, `fdstat`, `forkexecstorm`, `forkfpreclaim`, `forkprotectexec`, `futexcheckpointexit`, `futexrequeue`, `futexshare`, `futexsharedalias`, `futexwakecount`, `legacyfs`, `lifecycleflagmatrix`, `linkstat`, `mcastjoingroup`, `mlock2`, `mprotectexec`, `mqnotifycrossproc`, `msgctlstat`, `newmountapi`, `odirectory`, `otmpfileforkexec`, `pipeblockedge`, `preadv2flags`, `ptyfionbio`, `ptyfionread`, `rtsigqueueinfo`, `schedprio`, `seccompenforce`, `siglongjmpaltstack`, `sigprofvdso`, `sigsuspendxthread`, `sigwaitmatrix`, `sotimeo`, `syncfilerange`, `sysinfo`, `sysvsemstat`, `termiosbits`, `tgsigqueue`, `timeschildren`, `tmpfilewrite`, `ttyencoding`, `unlinkatbindmount`, `vdsosymbols`, `vforkpid`, `waitidcputime`, `waitidspec`.
+- **Nothing here ran on arm64.** These have code of their own for it that nobody has read, so they may need a later slice there: `clockgetres`, `cloneexitsig`, `cluster10errno`, `coredumpfile`, `fanotifyondir`, `faultaddr`, `fcntllock`, `fcntlpipesz`, `fdsemantics`, `fdstat`, `forkexecstorm`, `forkfpreclaim`, `forkprotectexec`, `futexcheckpointexit`, `futexshare`, `futexsharedalias`, `futexwakecount`, `legacyfs`, `lifecycleflagmatrix`, `linkstat`, `mcastjoingroup`, `mlock2`, `mprotectexec`, `mqnotifycrossproc`, `msgctlstat`, `newmountapi`, `odirectory`, `otmpfileforkexec`, `pipeblockedge`, `preadv2flags`, `ptyfionbio`, `ptyfionread`, `rtsigqueueinfo`, `schedprio`, `seccompenforce`, `siglongjmpaltstack`, `sigprofvdso`, `sigsuspendxthread`, `sigwaitmatrix`, `sotimeo`, `syncfilerange`, `sysinfo`, `sysvsemstat`, `termiosbits`, `tgsigqueue`, `timeschildren`, `tmpfilewrite`, `ttyencoding`, `unlinkatbindmount`, `vdsosymbols`, `vforkpid`, `waitidcputime`, `waitidspec`.
 - **These don't build on x86-64,** so they were never traced. Their slices rest on notes alone: `ctrel0`, `forkfpregs`, `inzonetcp`, `mmapv8align`, `ptracepoketext`, `tlsswitch`, `windowcoherence`.
 
 ## How they were measured
@@ -179,13 +179,13 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `clockcoarsevdso` | later | — | — | yes, exit [1] | yes, exit [1] | dynamic libc (vDSO) | change | Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres). |
 | `clockcoherence` | later | — | — | yes, exit [1] | yes, exit [1] | dynamic libc (vDSO) | change | Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime. |
 | `clockgetres` | 4 | `clock_getres` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | — |
-| `clocknanosleepcpu` | 4 | `clock_nanosleep` | — | yes, exit [0] | — | — | keep | — |
+| `clocknanosleepcpu` | 4 | `clock_nanosleep` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `clock_nanosleep` in `crates/carrick-ladder/programs`. |
 | `clocksettimevdso` | later | `clock_gettime`, `clock_settime`, `fork`, `wait4` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | — |
-| `clone3args` | 4 | `clone3`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `clone3args` | 4 | `clone3`, `wait4` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `clone3` in `crates/carrick-ladder/programs`. |
 | `clone3exithandled` | 5 | `clone3`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clone3pidfdsig` | 5 | `clone3`, `close`, `pidfd_send_signal`, `pipe`, `read`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clone3signalflight` | 5 | `clone3`, `close`, `nanosleep`, `pidfd_send_signal`, `pipe`, `read`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `clonebasic` | 4 | `clone`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `clonebasic` | 4 | `clone`, `wait4` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `clone` in `crates/carrick-ladder/programs`. |
 | `cloneexithandled` | 5 | `clone`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `cloneexitsig` | 5 | `clone`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clonefilesexec` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -302,21 +302,21 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `fsx` | 7 | `chdir`, `close`, `faccessat2`, `fadvise64`, `fallocate`, `fdatasync`, `fstat`, `fstatfs`, `fsync`, `getcwd`, `getxattr`, `listxattr`, `mknod`, `mknodat`, `open`, `readlinkat`, `removexattr`, `setxattr`, `stat`, `statfs`, `sync`, `syncfs`, `utimensat` | `/proc/<pid>/exe` | yes, exit [0] | — | — | keep | — |
 | `futexcheckpointexit` | 5 | `close`, `fork`, `futex`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `rt_sigreturn`, `rt_sigsuspend`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexdeadline` | 4 | `clock_gettime`, `futex` | — | yes, exit [0] | — | — | keep | — |
-| `futexextra` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `futexextra` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `futexforkrequeue` | 5 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `futex`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexforkwakegroups` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `getdents64`, `getpid`, `open`, `read`, `wait4` | `/proc/<pid>/stat`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | — |
 | `futexghost` | 6 | `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexpilock` | later | `futex`, `gettid` | — | yes, exit [0] | — | — | keep | Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for. |
 | `futexpingpong` | 6 | `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `futexprivatewakeexact` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `futexprivatewakeexact` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `futexrealtime` | 4 | `clock_gettime`, `futex` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | — |
-| `futexrequeue` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `futexrequeue` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `futexshare` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexsharedalias` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `pipe`, `read`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexsharedto` | 6 | `clock_gettime`, `ftruncate`, `futex`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
 | `futexwaiterstates` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getpid`, `gettid`, `open`, `read` | `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | — |
 | `futexwakecount` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `futexwakeexact` | 4 | `fork`, `futex`, `nanosleep`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `futexwakeexact` | 4 | `fork`, `futex`, `nanosleep`, `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `getrandomflags` | 2 | `getrandom` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `getrandom` in `crates/carrick-ladder/programs`. |
 | `getrandomvdso` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
 | `getrandomvdsofork` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |

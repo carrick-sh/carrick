@@ -47,7 +47,7 @@ carrick_wire::mistakes! {
     TextIsCopied => ["carrick-guest-linux load::tests::a_long_program_costs_what_a_short_one_does" says "a launch"];
     /// A program may write behind the bytes that its file has for a part, and wants zeros there. It finds what is next in the file.
     TheRestOfAPageStays => ["carrick-guest-linux load::tests::a_part_shows_its_file" says "one zero is wanted"];
-    /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
+    /// `AT_HWCAP` says that the CPU can do nothing, and the CPU itself says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
-        says "what carrick says that the CPU can do"] only_on "x86_64";
+        says "what carrick says that the CPU can do"];
 }

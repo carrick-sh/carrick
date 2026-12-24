@@ -70,7 +70,12 @@ impl From<Container> for LaunchSpec {
             folder: &what.folder,
             features: what.features,
         };
-        let payload = payload(&first, &what.args, &what.env);
+        let args = if wrong!(OnlyItsNameGoesAlong) {
+            what.args.get(..1).unwrap_or_default()
+        } else {
+            &what.args
+        };
+        let payload = payload(&first, args, &what.env);
         LaunchSpec {
             image: (!wrong!(TheImageStaysAtHome)).then(|| what.image.shared()),
             ..LaunchSpec::new(LINUX, payload.unwrap_or_default())
@@ -92,6 +97,7 @@ fn payload(first: &First<'_>, args: &[CString], env: &[CString]) -> Option<Vec<u
 mod tests {
     use super::*;
     use crate::{Packer, without};
+    use carrick_linux_abi::Feature;
     use std::sync::Arc;
 
     fn empty() -> Image {
@@ -123,6 +129,32 @@ mod tests {
             let payload = Payload::read(&launch.payload).expect("a payload");
             assert_eq!(payload.first().features, features, "without {off:?}");
         }
+    }
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_container_says_what_to_run() {
+        let off = Features::without([Feature::Sockets, Feature::Internet]).expect("a whole set");
+        let one = Container {
+            env: vec![c"A=1".into(), c"B=2".into()],
+            folder: c"/home/me".into(),
+            features: off,
+            ..Container::new(empty()).command(["echo", "hello", "you"])
+        };
+        let first = First {
+            path: c"echo",
+            folder: c"/home/me",
+            features: off,
+        };
+        let (args, env) = ([c"echo", c"hello", c"you"], [c"A=1", c"B=2"]);
+        let mut wanted = vec![0; Payload::len(&first, &args, &env).expect("it's short")];
+        Payload::write(&first, &args, &env, &mut wanted).expect("room");
+        let launch = LaunchSpec::from(one);
+        assert_eq!(launch.payload, wanted, "what the kernel gets to run");
+        assert!(Payload::read(&launch.payload).is_some());
+        // Without a command nothing can start.
+        let none = LaunchSpec::from(Container::new(empty()));
+        let none = Payload::read(&none.payload).expect("a payload");
+        assert_eq!((none.first().path, none.args().count()), (c"", 0));
     }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]
