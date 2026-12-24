@@ -1,0 +1,16 @@
+{
+  "program": "orphans",
+  "arch": "x86_64",
+  "program_sha256": "4a721c4a58871f3f7d56841b47a5aeadc1d2b7ff10363fc8d74047137123ad45",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 1
+  },
+  "stdout_bytes": 38,
+  "stdout_sha256": "2020b471ae4b54e5eb15e3b60b18eb21f80b978e9e4db61507fabd0d00d44e71",
+  "stdout": "nobody is there, and it waits for: -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
