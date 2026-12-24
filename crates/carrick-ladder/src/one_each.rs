@@ -19,6 +19,7 @@ use core::{
     hint::spin_loop,
     mem::MaybeUninit,
     ops::Range,
+    ptr::from_ref,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -54,6 +55,8 @@ struct OneCpu {
     then: UnsafeCell<[Option<Then>; 2]>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
+    /// How many of the spinlocks on the machine's memory it holds.
+    has_memory: AtomicU32,
     /// Entries of maps that this CPU has looked at.
     steps: AtomicU64,
     /// The most of them in one hold of a spinlock.
@@ -77,6 +80,7 @@ static ALL: All = All {
             list: DrainList::new(),
             then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
+            has_memory: AtomicU32::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
             steps: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
@@ -169,6 +173,11 @@ impl OneEach {
                 unsafe { (&mut *all)[mine] = Some(then) }
             }
         }
+    }
+    /// Whether this CPU holds one of the locks on the machine's memory. Then it may not wait for another CPU, because that one may
+    /// want some too.
+    pub fn has_the_memory() -> bool {
+        here().has_memory.load(Relaxed) > 0
     }
     /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
     /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.
@@ -304,6 +313,9 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        let memory = ALL.memory.get().cast::<OwnLock>().cast_const();
+        let end = ALL.memory.get().wrapping_add(1).cast::<OwnLock>();
+        let of_memory = u32::from((memory..end.cast_const()).contains(&from_ref(self)));
         let steps = || here().steps.load(Relaxed);
         // SAFETY: the caller's.
         let done = unsafe {
@@ -311,7 +323,9 @@ impl RawLock for OwnLock {
                 |_| spin_loop(),
                 || {
                     let before = steps();
+                    here().has_memory.fetch_add(of_memory, Relaxed);
                     let done = f();
+                    here().has_memory.fetch_sub(of_memory, Relaxed);
                     here().longest_hold.fetch_max(steps() - before, Relaxed);
                     done
                 },
