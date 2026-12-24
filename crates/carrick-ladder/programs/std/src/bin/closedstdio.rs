@@ -37,7 +37,7 @@ fn main() {
 
     // isatty(0): false, errno EBADF (closed fd is never a tty).
     let tty = unsafe { libc::isatty(0) };
-    println!("isatty0_false={}", tty == 0);
+    println!("isatty0_ebadf={}", tty == 0 && errno() == libc::EBADF);
 
     // dup(0): EBADF.
     let duped = unsafe { libc::dup(0) };

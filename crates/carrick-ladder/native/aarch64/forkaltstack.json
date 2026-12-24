@@ -1,7 +1,7 @@
 {
   "program": "forkaltstack",
   "arch": "aarch64",
-  "program_sha256": "297dbfbfa8bbe6a6996ecdd29ea5a3833e9938829d757b236f3343ef03881e3b",
+  "program_sha256": "fce99eefca8fe4441c8781cb42f912ec39ad7b55eecca4952e7377a0cda2e180",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

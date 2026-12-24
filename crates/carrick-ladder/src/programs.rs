@@ -169,6 +169,8 @@ pub const ASKS: Spec = Spec {
 
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
+/// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
+pub const REFUSES: Spec = linux("refuses");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux and says how long that took: for `against-docker`.
@@ -260,7 +262,7 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 
 /// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    let others = [&ASKS, &START, &SURROUNDINGS, &TIMES, &NOTHING];
+    let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
     let linux = LINUX.iter().chain(CHILDREN).chain(STD);
     linux.chain(TOY).chain(others)
 }

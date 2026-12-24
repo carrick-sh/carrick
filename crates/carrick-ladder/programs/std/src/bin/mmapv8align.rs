@@ -5,7 +5,7 @@
 //! across fork (`MADV_DONTFORK`), then `munmap`s the prefix/suffix. The syscall
 //! contract is simple: mmap must never report a low 32-bit sentinel-like value
 //! as success, MADV_DONTFORK is an accepted advisory hint, and the unmaps around
-//! the aligned allocation must succeed.
+//! the aligned allocation must succeed. What is left is memory: its first and its last byte are 0, and then what we write.
 
 use conformance_probes::report;
 use std::ffi::c_void;
@@ -25,6 +25,7 @@ fn main() {
     let mut no_low32_success = true;
     let mut madv_dontfork_accepted = true;
     let mut prefix_suffix_unmap_ok = true;
+    let mut aligned_part_is_memory = true;
 
     for i in 0..64usize {
         let hint = ((0x2000_0000usize + i * 0x1f00_0000usize) & 0x3fff_fff000usize) as *mut c_void;
@@ -66,6 +67,14 @@ fn main() {
                 prefix_suffix_unmap_ok = false;
             }
         }
+        for at in [aligned, aligned + SIZE - 1] {
+            let at = at as *mut u8;
+            aligned_part_is_memory &= unsafe { at.read_volatile() } == 0;
+            unsafe { at.write_volatile(i as u8 + 1) };
+        }
+        for at in [aligned, aligned + SIZE - 1] {
+            aligned_part_is_memory &= unsafe { (at as *const u8).read_volatile() } == i as u8 + 1;
+        }
         if unsafe { libc::munmap(aligned as *mut c_void, SIZE) } != 0 {
             prefix_suffix_unmap_ok = false;
         }
@@ -76,5 +85,6 @@ fn main() {
         no_low32_success = no_low32_success,
         madv_dontfork_accepted = madv_dontfork_accepted,
         prefix_suffix_unmap_ok = prefix_suffix_unmap_ok,
+        aligned_part_is_memory = aligned_part_is_memory,
     );
 }

@@ -2,7 +2,7 @@
 
 use crate::{
     early::{self, Early},
-    programs::{self, Case, ProgramKind, START, Spec, TargetArch},
+    programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
 };
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,19 @@ pub struct NativeRecord {
     pub stderr_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
+    /// Only for a program of a slice that hasn't begun: which of its calls it needs for this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refused>,
+}
+
+/// The calls that a program makes, by their numbers. Each was refused once: the program and its children ran on a Linux
+/// that answers ENOSYS to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    /// Without it the program said something else than its record, as it should.
+    pub noticed: Vec<u32>,
+    /// Without it the program said the very same. Which may be here is in [`early::NEEDNT_BE_NOTICED`].
+    pub unnoticed: Vec<u32>,
 }
 
 /// Says when real Linux has to be asked again: if the runner is another one.
@@ -130,6 +143,11 @@ pub enum RecordError {
     },
     UnstableRuns {
         detail: String,
+    },
+    /// It was run without this call, by its number, and didn't end.
+    HangsWithout {
+        call: u32,
+        why: io::Error,
     },
 }
 
@@ -293,6 +311,7 @@ pub fn record_from_run(
         stderr_bytes: run.stderr_bytes,
         stderr_sha256: run.stderr_sha256.clone(),
         stderr: run.stderr.clone(),
+        refused: None,
     })
 }
 
@@ -395,6 +414,10 @@ const LIMITS: [&str; 15] = [
 /// How often an early record's program runs, one after the other and then all at once.
 const IN_TURN: usize = 10;
 const AT_ONCE: usize = 10;
+/// How long a program may go on without one of its calls. Those that end take as long as ever.
+const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
+/// A number that no call has. A program that is refused only this one has to say what its record says.
+const NO_CALL: u32 = 99_999;
 
 /// What `docker create` gets for every container, and then these.
 fn options(more: &[String]) -> Vec<String> {
@@ -445,7 +468,7 @@ impl Linux {
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
-        let ours = early.programs.iter().chain([&START]);
+        let ours = early.programs.iter().chain([&START, &REFUSES]);
         Linux::with(arch, ours, early_options(), |root| {
             for folder in early::FOLDERS {
                 fs::create_dir(root.join(folder))?
@@ -467,8 +490,8 @@ impl Linux {
             early::FOLDERS,
             early::TEXTS
         );
-        let start = [(START.name, START.name)];
-        for (path, program) in early::PROGRAMS.iter().chain(&start) {
+        let first = [START.name, REFUSES.name].map(|name| (name, name));
+        for (path, program) in early::PROGRAMS.iter().chain(&first) {
             let bytes = programs::committed_bytes(programs::named(program), arch)?;
             let _ = write!(all, " {path} {}", sha256_hex(&bytes));
         }
@@ -557,8 +580,48 @@ impl Linux {
         Ok(first)
     }
 
+    /// Refuses it each of its calls, one after the other, and compares what it says with its record.
+    pub fn refuse_each(
+        &self,
+        case: &Case,
+        arch: TargetArch,
+        record: &NativeRecord,
+    ) -> Result<Refused, RecordError> {
+        let without =
+            |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
+        compare_run(record, &record.kernel, &without(NO_CALL)?)?;
+        let calls = self.run_by(&[REFUSES.name, "calls"], case, REFUSED_TIMEOUT)?;
+        let calls = calls.stdout.unwrap_or_default();
+        let mut refused = Refused {
+            noticed: Vec::new(),
+            unnoticed: Vec::new(),
+        };
+        for call in calls.lines() {
+            let call = call.parse().map_err(io::Error::other)?;
+            if early::NEVER_RETURN
+                .iter()
+                .any(|never| never.on(arch) == Some(call))
+            {
+                continue;
+            }
+            let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
+            let list = match compare_run(record, &record.kernel, &run) {
+                Ok(()) => &mut refused.unnoticed,
+                Err(_) => &mut refused.noticed,
+            };
+            list.push(call)
+        }
+        refused.noticed.sort_unstable();
+        refused.unnoticed.sort_unstable();
+        Ok(refused)
+    }
+
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
+        self.run_by(&[START.name], case, most)
+    }
+    /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
+    fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Relaxed);
         let name = format!("carrick-ladder-{}-{number}-{}", process::id(), case.name);
@@ -566,7 +629,9 @@ impl Linux {
         create
             .args(["create", "--name", &name])
             .args(&self.create)
-            .args([&self.image, &format!("/{}", START.name)])
+            .arg(&self.image)
+            .arg(format!("/{}", first[0]))
+            .args(&first[1..])
             .args(case.env)
             .arg(format!("/{}", case.program))
             .args(case.args);

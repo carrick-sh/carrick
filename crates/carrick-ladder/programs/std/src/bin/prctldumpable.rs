@@ -3,17 +3,15 @@
 //! `ptrace(PTRACE_ATTACH)` permission check; setuid programs clear it on
 //! exec. LTP `prctl04` / `prctl08` exercise the value transitions. The
 //! existing `sysinfo` probe lists "prctl01–08" but doesn't actually round-
-//! trip dumpable through its tri-state — this probe pins the values down.
+//! trip dumpable — this probe pins the values down.
 //!
 //! Invariants encoded:
 //!   - Initial PR_GET_DUMPABLE returns 1 (default for a forked process not
 //!     setuid-exec'd).
 //!   - PR_SET_DUMPABLE(0) → PR_GET_DUMPABLE returns 0 ("not dumpable").
 //!   - PR_SET_DUMPABLE(1) → PR_GET_DUMPABLE returns 1 ("dumpable").
-//!   - PR_SET_DUMPABLE(2) → PR_GET_DUMPABLE returns 2 on Linux (the
-//!     "suidsafe" state — kept distinct from 1 for ptrace heuristics) OR
-//!     EINVAL on a kernel that rejects the value. The probe treats either
-//!     outcome as conforming as long as both sides agree.
+//!   - PR_SET_DUMPABLE(2) → -1/EINVAL, and the value stays 1. Linux has a state
+//!     2, but no program can ask for it.
 //!   - PR_SET_DUMPABLE(99) (invalid) → -1/EINVAL.
 
 use conformance_probes::{errno, report};
@@ -53,13 +51,9 @@ fn main() {
             prctl_get_after_one_is_one = after_1 == 1,
         );
 
-        // Transition: 1 → 2 ("suidsafe"). Linux accepts it; the GET returns 2.
+        // Nobody can ask for 2.
         let (rc_to_2, er_to_2) = set_dumpable(2);
         let after_2 = get_dumpable();
-        // Either both sides accept it (rc=0, GET=2) or both reject (rc=-1, EINVAL).
-        // The probe diffs the OBSERVED tuple — agreement on EITHER outcome means
-        // carrick matches Linux semantics; only a SPLIT (carrick rejects, Linux
-        // accepts or vice versa) is a real bug.
         report!(
             prctl_set_two_rc = rc_to_2,
             prctl_set_two_errno = er_to_2,

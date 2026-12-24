@@ -4,9 +4,9 @@
 //! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
 //! from `native/recorded-only` to the others.
 //!
-//! Linux isn't asked again in each run of the tests, because that would take minutes. A record says which program and
-//! which runner it was taken with. If either has changed, `tests/native/early.rs` asks Linux 20 times, prints the new
-//! record and fails.
+//! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
+//! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
+//! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
 use crate::programs::{Archive, Case, Spec, TargetArch, in_archive};
 use carrick_wire::wrong;
@@ -27,6 +27,79 @@ pub const SLICES: &[Early] = &[SLICE_3];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
 pub const CPUS_DIFFER: &[&str] = &[];
+
+/// A call, and its number on each CPU that has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Number {
+    pub x86_64: Option<u32>,
+    pub aarch64: Option<u32>,
+}
+impl Number {
+    pub fn on(self, arch: TargetArch) -> Option<u32> {
+        match arch {
+            TargetArch::X86_64 => self.x86_64,
+            TargetArch::Aarch64 => self.aarch64,
+        }
+    }
+}
+const fn both(x86_64: u32, aarch64: u32) -> Number {
+    Number {
+        x86_64: Some(x86_64),
+        aarch64: Some(aarch64),
+    }
+}
+/// `exit` and `exit_group`. Nobody can notice that they were refused: the C library just asks again, for ever.
+pub const NEVER_RETURN: &[Number] = &[both(60, 93), both(231, 94)];
+
+/// A call that a program may miss without saying so.
+#[derive(Clone, Copy, Debug)]
+pub struct Exception {
+    pub call: Number,
+    pub why: &'static str,
+    /// Only these cases may, or if this is empty, all.
+    pub cases: &'static [&'static str],
+}
+const fn all_may(call: Number, why: &'static str) -> Exception {
+    Exception {
+        call,
+        why,
+        cases: &[],
+    }
+}
+/// Every other call that a program makes is there because the program asks something. If Linux refuses it, and the program
+/// still prints its record, then the record would also be right for a kernel that can't do it.
+pub const NEEDNT_BE_NOTICED: &[Exception] = &[
+    all_may(both(218, 96), "set_tid_address, before `main`"),
+    all_may(both(131, 132), "sigaltstack, before `main` and behind it"),
+    all_may(
+        both(14, 135),
+        "rt_sigprocmask, in the C library's `fork` and `abort`",
+    ),
+    all_may(both(12, 214), "brk: the C library's heap then takes `mmap`"),
+    all_may(both(11, 215), "munmap, of what isn't needed any more"),
+    all_may(both(3, 57), "close, of what isn't needed any more"),
+    all_may(
+        both(72, 25),
+        "fcntl: the C library's `open` says once more that a file closes on exec",
+    ),
+    Exception {
+        call: both(5, 80),
+        why: "fstat: the standard library asks how long a file is, only to have enough room",
+        cases: &["etchostnamefile"],
+    },
+    Exception {
+        call: both(302, 261),
+        why: "prlimit64: the C library then asks with the older `getrlimit`",
+        cases: &["recursionguard", "rlimitnofile"],
+    },
+];
+/// Whether this case may print its record on a Linux without this call.
+pub fn needs_no_notice(case: &str, call: u32, arch: TargetArch) -> bool {
+    let its = |cases: &[&str]| cases.is_empty() || cases.contains(&case);
+    let mut exceptions = NEEDNT_BE_NOTICED.iter();
+    exceptions.any(|one| one.call.on(arch) == Some(call) && its(one.cases))
+        || wrong!(NobodyNeedsItsCalls)
+}
 
 /// Every program that is only recorded.
 pub fn all() -> impl Iterator<Item = &'static Spec> {

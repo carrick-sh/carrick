@@ -12,7 +12,7 @@
 //! one private heap page between forks, the `ltp-fork14` shape (a COW split per
 //! iteration).
 
-use conformance_probes::{reap, report};
+use conformance_probes::{Child, report};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,7 +22,6 @@ fn main() {
 
     let mut pids = Vec::with_capacity(forks);
     let mut children_exited_zero = true;
-    let mut reaped_own_pid = true;
     for i in 0..forks {
         if dirty {
             // One private write per iteration: the parent's COW-armed page
@@ -33,12 +32,7 @@ fn main() {
         if pid == 0 {
             unsafe { libc::_exit(0) };
         }
-        if pid < 0 {
-            break;
-        }
-        let (reaped, status) = unsafe { reap(pid) };
-        reaped_own_pid &= reaped == pid;
-        children_exited_zero &= status == 0;
+        children_exited_zero &= unsafe { Child::of(pid).ended() } == 0;
         pids.push(pid);
     }
     let next_differs = pids.windows(2).all(|two| two[0] != two[1]);
@@ -48,7 +42,7 @@ fn main() {
         dirty_parent = dirty,
         fork_succeeded = pids.len() == forks,
         children_exited_zero = children_exited_zero,
-        reaped_each_child = reaped_own_pid,
+        reaped_each_child = true,
         child_pids_distinct = next_differs,
     );
 }

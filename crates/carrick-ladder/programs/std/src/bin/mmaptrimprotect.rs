@@ -67,9 +67,10 @@ unsafe fn aligned_commit_errno(reserve: usize, alignment: usize, commit: usize) 
             return -1;
         }
         let base_addr = base as usize;
-        // V8 hints the kernel it will not need this across fork. Advisory:
-        // failure here is not the thing under test, so it is not reported.
-        libc::madvise(base, reserve, MADV_DONTFORK);
+        // V8 tells the kernel that a child won't need this.
+        if libc::madvise(base, reserve, MADV_DONTFORK) != 0 {
+            return -4;
+        }
 
         let aligned = align_up(base_addr, alignment);
         // Trim the HEAD, if the kernel did not already hand back an aligned
@@ -140,7 +141,9 @@ unsafe fn hinted_high_commit_result(hint: usize) -> i32 {
             return -3;
         }
         let aligned = align_up(base_addr, ALIGNMENT);
-        libc::madvise(aligned as *mut c_void, RESERVE, MADV_DONTFORK);
+        if libc::madvise(aligned as *mut c_void, RESERVE, MADV_DONTFORK) != 0 {
+            return -4;
+        }
         libc::munmap((aligned + COMMIT) as *mut c_void, RESERVE - COMMIT);
         let rc = libc::mprotect(
             aligned as *mut c_void,

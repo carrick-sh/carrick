@@ -29,12 +29,13 @@ fn main() {
         let rc = libc::getaddrinfo(name_ptr, core::ptr::null(), &hints, &mut res);
         let resolved = rc == 0 && !res.is_null();
 
-        // Pull the resolved IPv4 (sanity: a dotted address, like the test asserts).
-        let mut got_v4 = false;
+        // Debian gives a machine's own name this address, and so does whoever runs this.
+        let mut right = false;
         if resolved {
-            let ai = &*res;
-            if ai.ai_family == libc::AF_INET && !ai.ai_addr.is_null() {
-                got_v4 = true;
+            let found = &*res;
+            if found.ai_family == libc::AF_INET && !found.ai_addr.is_null() {
+                let address = (*found.ai_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
+                right = address == u32::from_ne_bytes([127, 0, 1, 1]);
             }
             libc::freeaddrinfo(res);
         }
@@ -42,7 +43,7 @@ fn main() {
         report!(
             gethostname_ok = gh == 0,
             self_hostname_resolves = resolved,
-            resolves_to_ipv4 = got_v4,
+            resolves_to_127_0_1_1 = right,
         );
     }
 }

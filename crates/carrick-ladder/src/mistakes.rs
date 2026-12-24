@@ -112,6 +112,9 @@ carrick_wire::mistakes! {
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// A program prints its record although Linux refused it a call, and nobody asks why.
+    NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
+        says "recursionguard didn't notice"];
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];

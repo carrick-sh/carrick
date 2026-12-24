@@ -1,7 +1,7 @@
 {
   "program": "forksnapshot",
   "arch": "x86_64",
-  "program_sha256": "a002583df7c79922db5011b203194706c6b2f77a1c4f1643837540ccca62fa89",
+  "program_sha256": "b9897713104d6c19fbbe1defe6bc94b18e7e6fe7c4d5e85769cf493cf6e43863",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

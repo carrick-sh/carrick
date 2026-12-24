@@ -511,6 +511,7 @@ fn a_record_for_another_program_is_refused() {
         stderr_bytes: 0,
         stderr_sha256: sha256_hex(b""),
         stderr: Some(String::new()),
+        refused: None,
     };
     let json = serde_json::to_string(&record).expect("serialize");
 

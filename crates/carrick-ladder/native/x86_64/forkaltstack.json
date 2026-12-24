@@ -1,7 +1,7 @@
 {
   "program": "forkaltstack",
   "arch": "x86_64",
-  "program_sha256": "40f471898dabed8954c93143344f17c7769ea9e1a81a3dbe7d9b9ece1b42f5e9",
+  "program_sha256": "3382d046143a7fa47a23c8b942f14c6343ed5b32021edd46b53c3a26c6810504",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

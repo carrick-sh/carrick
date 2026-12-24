@@ -9,7 +9,7 @@
 //! Crash-class: the write runs in a forked child; the parent reports how it
 //! terminated. Linux child: read -> EFAULT, exits clean. carrick child: SIGBUS.
 
-use conformance_probes::{errno, reap, report};
+use conformance_probes::{Child, errno, report};
 
 unsafe fn write_through_ro_alias() -> i32 {
     let path = b"/etc/hostname\0".as_ptr() as *const libc::c_char;
@@ -56,9 +56,9 @@ fn main() {
                 3
             });
         }
-        let (reaped, status) = reap(pid);
+        let status = Child::of(pid).ended();
         report!(
-            child_exited_clean = pid > 0 && reaped == pid && libc::WIFEXITED(status),
+            child_exited_clean = libc::WIFEXITED(status),
             child_read_efault = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             child_not_killed_by_signal = !libc::WIFSIGNALED(status),
         );

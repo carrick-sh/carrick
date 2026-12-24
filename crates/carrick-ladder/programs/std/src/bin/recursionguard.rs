@@ -16,10 +16,12 @@
 //!
 //! Deterministic: booleans only (no addresses, no timings).
 
-use conformance_probes::reap;
+use conformance_probes::Child;
 use std::os::raw::c_int;
 
 const MIB: u64 = 1024 * 1024;
+/// The child ends with this only behind the recursion.
+const GOT_TO_THE_END: c_int = 42;
 
 #[inline(never)]
 fn burn(depth: u32, acc: u64) -> u64 {
@@ -55,10 +57,11 @@ fn main() {
     if pid == 0 {
         let r = burn(4096, 0);
         // Keep the result observable so the whole recursion isn't optimized out.
-        unsafe { libc::_exit((r & 0x7f) as c_int) };
+        unsafe { libc::_exit(GOT_TO_THE_END + (r & 0x7f) as c_int) };
     }
-    // Each frame adds a byte that is 0, so the sum that the child ends with is 0 too. SIGSEGV or SIGBUS would say that
-    // the recursion didn't fit.
-    let recursion_fits_8mib = unsafe { reap(pid) } == (pid, 0);
+    // Each frame adds a byte that is 0, so the sum is 0 too. SIGSEGV or SIGBUS would say that the recursion didn't fit.
+    let status = unsafe { Child::of(pid).ended() };
+    let recursion_fits_8mib =
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == GOT_TO_THE_END;
     println!("deep_c_recursion_fits={recursion_fits_8mib}");
 }

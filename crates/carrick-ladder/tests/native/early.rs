@@ -144,15 +144,96 @@ fn the_early_programs_are_built_from_their_source() {
     }
 }
 
-/// Asks real Linux, but only for a case whose record is missing or old. Then it prints the new one and fails.
-/// With `CARRICK_RECORD=all` it asks for all of them.
+/// The records say it. Linux was asked when they were made: [`the_records_are_what_linux_says`].
+#[test]
+fn a_program_without_its_calls_says_so() {
+    let mut wrong = Vec::new();
+    for arch in TargetArch::ALL {
+        let now = Linux::taken(arch).expect("the runner's files are committed");
+        for case in SLICES.iter().flat_map(|early| early.cases(arch)) {
+            let record = early_record_of(case, arch, &now).expect("its record");
+            let refused = record.refused.expect("nobody has refused it anything");
+            assert!(!refused.noticed.is_empty(), "{} needs nothing", case.name);
+            for call in refused.unnoticed {
+                if !early::needs_no_notice(case.name, call, arch) {
+                    let (name, arch) = (case.name, arch.name());
+                    wrong.push(format!(
+                        "{name} prints its record without call {call} of {arch}"
+                    ))
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // It did just that once: `fork` failed, and it said that the recursion had fitted.
+    for (arch, fork) in [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)] {
+        let fine = early::needs_no_notice("recursionguard", fork, arch);
+        assert!(!fine, "recursionguard didn't notice a missing fork");
+    }
+}
+
+/// Once carrick knows every call that a slice's programs make, nothing keeps them from running, and they have to pass.
+#[test]
+fn a_slice_whose_calls_are_here_isnt_early() {
+    use carrick_linux_abi::{aarch64, x86_64};
+    for arch in TargetArch::ALL {
+        let ours = match arch {
+            TargetArch::X86_64 => x86_64::CALLS,
+            TargetArch::Aarch64 => aarch64::CALLS,
+        };
+        let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
+        let now = Linux::taken(arch).expect("the runner's files are committed");
+        for early in SLICES {
+            let mut missing = BTreeSet::new();
+            for case in early.cases(arch) {
+                let record = early_record_of(case, arch, &now).expect("its record");
+                let refused = record.refused.expect("nobody has refused it anything");
+                let its = refused.noticed.into_iter().chain(refused.unnoticed);
+                missing.extend(its.filter(|call| !ours.contains(call)));
+            }
+            assert!(
+                !missing.is_empty(),
+                "carrick has every call of slice {}'s programs. They have to pass now: move them to `programs::SLICE_{}`",
+                early.slice,
+                early.slice
+            );
+        }
+    }
+}
+
+/// A program that is on no list is never run.
+#[test]
+fn every_source_is_on_a_list() {
+    use carrick_ladder::programs::{ProgramKind, programs_dir};
+    let ours = carrick_ladder::programs::all().chain(early::all());
+    let ours: BTreeSet<String> = ours
+        .filter(|spec| matches!(spec.kind, ProgramKind::Std(_)))
+        .map(|spec| format!("{}.rs", spec.name))
+        .collect();
+    let sources = fs::read_dir(programs_dir().join("std/src/bin")).expect("the sources");
+    let sources: BTreeSet<String> = sources
+        .map(|file| file.expect("a file").file_name().into_string())
+        .map(|name| name.expect("text"))
+        .collect();
+    assert_eq!(sources, ours, "the sources, and our lists");
+}
+
+/// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
+/// times, and then once without each call that the program makes. Then it prints the new record and fails.
+/// With `CARRICK_RECORD=all` it does so for all of them.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
-fn native_linux_is_asked_for_every_new_record() {
+fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::native::{self, NativeRecord, compare_run, record_from_run};
-        use std::sync::Mutex;
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicUsize, Ordering::Relaxed},
+            },
+            time::Duration,
+        };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
@@ -160,39 +241,50 @@ fn native_linux_is_asked_for_every_new_record() {
         let again = std::env::var_os("CARRICK_RECORD").is_some_and(|which| which == "all");
         let wrong = Mutex::new(Vec::new());
         let say = |what: String| wrong.lock().expect("nobody panics with it").push(what);
-        let mut asked = 0;
+        let compared = AtomicUsize::new(0);
+        let mut cases = 0;
         for early in SLICES {
-            let old = |case: &&_| again || early_record_of(case, arch, &now).is_err();
-            let cases: Vec<_> = early.cases(arch).filter(old).collect();
-            if cases.is_empty() {
-                continue;
-            }
-            asked += cases.len();
+            let all: Vec<_> = early.cases(arch).collect();
+            cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
-            super::side_by_side(&cases, |case| {
-                let run = match linux.run_often(case) {
-                    Ok(run) => run,
-                    Err(why) => return say(format!("{}: {why:?}", case.name)),
-                };
-                if let Ok(record) = early_record_of(case, arch, &now) {
-                    if let Err(why) = compare_run(&record, &kernel, &run) {
-                        say(format!("{}: {why:?}", case.name))
+            super::side_by_side(&all, |case| {
+                let old = early_record_of(case, arch, &now).ok();
+                if let Some(record) = old.filter(|_| !again) {
+                    let run = linux.run(case, Duration::from_secs(120));
+                    let same = run
+                        .map_err(Into::into)
+                        .and_then(|run| compare_run(&record, &kernel, &run));
+                    match same {
+                        Ok(()) => _ = compared.fetch_add(1, Relaxed),
+                        Err(why) => say(format!("{}: {why:?}", case.name)),
                     }
                     return;
                 }
-                let record = record_from_run(case, arch, kernel.clone(), &run);
-                let record = NativeRecord {
-                    taken: Some(now.clone()),
-                    ..record.expect("its programs are committed")
-                };
-                let json = serde_json::to_string(&record).expect("a record");
-                // One line, because other tests write to the same log.
-                eprintln!("EARLY RECORD {} {} {json}", arch.name(), case.name);
-                say(format!("{}: its new record is above", case.name))
+                let record = linux.run_often(case).and_then(|run| {
+                    let record = NativeRecord {
+                        taken: Some(now.clone()),
+                        ..record_from_run(case, arch, kernel.clone(), &run)?
+                    };
+                    let refused = Some(linux.refuse_each(case, arch, &record)?);
+                    Ok(NativeRecord { refused, ..record })
+                });
+                match record {
+                    Ok(record) => {
+                        let json = serde_json::to_string(&record).expect("a record");
+                        // One line, because other tests write to the same log.
+                        eprintln!("EARLY RECORD {} {} {json}", arch.name(), case.name);
+                        say(format!("{}: its new record is above", case.name))
+                    }
+                    Err(why) => say(format!("{}: {why:?}", case.name)),
+                }
             });
         }
-        eprintln!("asked real Linux {kernel} about {asked} early cases");
+        let compared = compared.into_inner();
+        eprintln!(
+            "real Linux {kernel} said what the record says in {compared} of {cases} early cases"
+        );
         let wrong = wrong.into_inner().expect("nobody panics with it");
         assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(cases > 0 && compared == cases, "nobody asked Linux");
     }
 }
