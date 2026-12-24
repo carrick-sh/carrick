@@ -1,0 +1,39 @@
+{
+  "program": "readfile",
+  "arch": "aarch64",
+  "program_sha256": "259106edde08d8bcc2ed752d2f68d1f9297bc0a539aacf32829d06bb3477bd65",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2587,
+  "stdout_sha256": "8df6ec02aaf0ecbf6328ba5bbd38ce80c2c5ddee90c0e671113be165ce97b769",
+  "stdout": "lseek from 10: place 20\n  from the beginning 20\n  from here 30\n  from the end 12408\n  data 20\n  a hole 12388\nlseek from 10: place -20\n  from the beginning -22\n    and then it is at 10\n  from here -22\n    and then it is at 10\n  from the end 12368\n    and then it is at 12368\n  data -6\n    and then it is at 10\n  a hole -6\n    and then it is at 10\nlseek to the end of the file\n  from the beginning 0\n  from here 12388\n  from the end 12388\n  data 0\n  a hole 12388\n  data at the end -6\n  a hole at the end -6\n  a hole at the last byte 12388\nbehind the end\n  lseek 1099511627776\n  read 0\n  and it is at 1099511627776\nwrong ones\n  no such whence -22\n  so far from here that it's no number -22\n  no such file, and no such whence -9\nan empty file\n  data -6\n  a hole -6\n  read 0\na pipe\n  read without room 0\n  lseek from here -29\n  lseek, no such whence -22\n  pread64 -29\n  pread64 at -1 -22\n  pread64 without room -29\n/dev/null\n  read 0\n  lseek 0\n  read without room 0\n  lseek from here 0\n  lseek, no such whence -22\n  pread64 0\n  pread64 at -1 -22\n  pread64 without room 0\na folder\n  read -21\n  lseek 7\n  read without room -21\n  lseek from here 7\n  lseek, no such whence -22\n  pread64 -21\n  pread64 at -1 -22\n  pread64 without room -21\nopened as a place only\n  read -9\n  lseek -9\n  read without room -9\n  lseek from here -9\n  lseek, no such whence -9\n  pread64 -9\n  pread64 at -1 -22\n  pread64 without room -9\nopened for nothing\n  read -9\n  lseek 7\n  read without room -9\n  lseek from here 7\n  lseek, no such whence -22\n  pread64 -9\n  pread64 at -1 -22\n  pread64 without room -9\nnot open\n  read -9\n  lseek -9\n  read without room -9\n  lseek from here -9\n  lseek, no such whence -9\n  pread64 -9\n  pread64 at -1 -22\n  pread64 without room -9\nread\n  more than there is 100\n  at the end 0\n  at the end, to where nothing is 0\n  to where nothing is -14\n  no room, where nothing is 0\n  and it is still at 0\n  half of it to where nothing is 100\n  and then it is at 100\n  a length below 0 -14\n  a length below 0, and not open -9\npread64\n  in the second page\n    it says 10\n    the first is 98\n  the last 100\n    it says 100\n    the first is 100\n  at the end\n    it says 0\n  far behind it\n    it says 0\n  and it is still at 5\n  at -1, to where nothing is -22\nreadv\n  into two parts, and an empty one between them 6\naab\nbbb\n  the second one is where nothing is 3\n  and then it is at 4103\n  no parts 0\n  1025 parts -22\nwho has the same place in a file\n  a letter 104\n  one by a copy of the number 101\n  one by another open 104\n  one by a child 108\n  the child has gone to 10\n  the first number is closed 32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      23,
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      65,
+      67,
+      215,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

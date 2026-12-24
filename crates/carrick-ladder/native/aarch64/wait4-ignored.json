@@ -1,0 +1,33 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "e201fcdecdb9cfefe2874056f339b8555d924e0dc4f0908ac10c1c6decaaf618",
+  "args": [
+    "ignored"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1294,
+  "stdout_sha256": "4256c0308de369e3d0220a9fedadb17f8152f9996377effbec3c486a65fa88fe",
+  "stdout": "SIGCHLD is ignored\n  a child that had ended before 1\n    the status 256\n  a child that ends -10\n    the status 1515870810\n  WNOHANG, and two children live 0\n    the status 1515870810\n  WNOHANG for one that has ended -10\n    the status 1515870810\n  WNOHANG, and the other one lives 0\n    the status 1515870810\n  a wait for any, and that one ends -10\n    the status 1515870810\n  as before again, a child that ends 1\n    the status 1280\nSIGCHLD has SA_NOCLDWAIT\n  a child that had ended before 1\n    the status 256\n  a child that ends -10\n    the status 1515870810\n  WNOHANG, and two children live 0\n    the status 1515870810\n  WNOHANG for one that has ended -10\n    the status 1515870810\n  WNOHANG, and the other one lives 0\n    the status 1515870810\n  a wait for any, and that one ends -10\n    the status 1515870810\n  as before again, a child that ends 1\n    the status 1280\nboth\n  a child that had ended before 1\n    the status 256\n  a child that ends -10\n    the status 1515870810\n  WNOHANG, and two children live 0\n    the status 1515870810\n  WNOHANG for one that has ended -10\n    the status 1515870810\n  WNOHANG, and the other one lives 0\n    the status 1515870810\n  a wait for any, and that one ends -10\n    the status 1515870810\n  as before again, a child that ends 1\n    the status 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      134,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

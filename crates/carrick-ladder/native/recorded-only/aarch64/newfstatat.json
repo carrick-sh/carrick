@@ -1,7 +1,7 @@
 {
   "program": "newfstatat",
   "arch": "aarch64",
-  "program_sha256": "9aac54eb819166c137f951b7f3d4d95ae029411d636614af51475f3f68b3b72d",
+  "program_sha256": "e8cc2126c1a5bce4cf625b943f6bbd5a471b4c20c16d29d207c09c19c3d05e43",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",

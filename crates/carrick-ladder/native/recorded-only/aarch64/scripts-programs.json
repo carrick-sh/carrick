@@ -1,0 +1,36 @@
+{
+  "program": "scripts",
+  "arch": "aarch64",
+  "program_sha256": "88a6a1d09a9d9df809961b9da6ccc4c9c6e75469313477c4e0013545af5289e9",
+  "args": [
+    "programs"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4038,
+  "stdout_sha256": "3a0c416c6b9f0538600861d0e41daf5ccdb3af278f9d00040b63c26b506953de",
+  "stdout": "== /wants/well\nargument caller\n  bytes 6\nargument more\n  bytes 4\nenvironment ONE=1\nstarted as /wants/well\nits process is called well\nit stands for another program\n  it is where its file wants it 1\n  its first instruction is there and so much further 291\n  this one was moved by 0\n  its last part has rights 4\n    bytes in the file 100\n    bytes in memory 100\n    its first byte 80\n    its last byte from the file 80\n    the one behind that 80\n    the last one in that page 80\n    the first one of the next page -14\n    the last one of that page -14\n    the one behind that page -14\n  ended with 7\n== /wants/by_link\nargument caller\n  bytes 6\nargument more\n  bytes 4\nenvironment ONE=1\nstarted as /wants/by_link\nits process is called by_link\nit stands for another program\n  it is where its file wants it 1\n  its first instruction is there and so much further 291\n  this one was moved by 0\n  its last part has rights 4\n    bytes in the file 100\n    bytes in memory 100\n    its first byte 80\n    its last byte from the file 80\n    the one behind that 80\n    the last one in that page 80\n    the first one of the next page -14\n    the last one of that page -14\n    the one behind that page -14\n  ended with 7\n== /wants/relative\nargument caller\n  bytes 6\nargument more\n  bytes 4\nenvironment ONE=1\nstarted as /wants/relative\nits process is called relative\nit stands for another program\n  it is where its file wants it 1\n  its first instruction is there and so much further 291\n  this one was moved by 0\n  its last part has rights 4\n    bytes in the file 100\n    bytes in memory 100\n    its first byte 80\n    its last byte from the file 80\n    the one behind that 80\n    the last one in that page 80\n    the first one of the next page -14\n    the last one of that page -14\n    the one behind that page -14\n  ended with 7\n== /wants/movable\nargument caller\n  bytes 6\nargument more\n  bytes 4\nenvironment ONE=1\nstarted as /wants/movable\nits process is called movable\nit stands for another program\n  it is where its file wants it 0\n  its first instruction is there and so much further 291\n  this one was moved by 0\n  its last part has rights 4\n    bytes in the file 100\n    bytes in memory 100\n    its first byte 80\n    its last byte from the file 80\n    the one behind that 80\n    the last one in that page 80\n    the first one of the next page -14\n    the last one of that page -14\n    the one behind that page -14\n  ended with 7\n== /wants/twice\n  ended with 0\n  by signal 7\n== /wants/rest_to_read\nargument caller\n  bytes 6\nargument more\n  bytes 4\nenvironment ONE=1\nstarted as /wants/rest_to_read\nits process is called rest_to_read\nit stands for another program\n  it is where its file wants it 1\n  its first instruction is there and so much further 291\n  this one was moved by 0\n  its last part has rights 4\n    bytes in the file 100\n    bytes in memory 4196\n    its first byte 80\n    its last byte from the file 80\n    the one behind that 80\n    the last one in that page 80\n    the first one of the next page 0\n    the last one of that page 0\n    the one behind that page -14\n  ended with 7\n== /wants/rest_to_write\nargument caller\n  bytes 6\nargument more\n  bytes 4\nenvironment ONE=1\nstarted as /wants/rest_to_write\nits process is called rest_to_write\nit stands for another program\n  it is where its file wants it 1\n  its first instruction is there and so much further 291\n  this one was moved by 0\n  its last part has rights 6\n    bytes in the file 100\n    bytes in memory 4196\n    its first byte 80\n    its last byte from the file 80\n    the one behind that 0\n    the last one in that page 0\n    the first one of the next page 0\n    the last one of that page 0\n    the one behind that page -14\n  ended with 7\n== /wants/not_there\n  no: -2\n== /wants/a_folder\n  no: -13\n== /wants/nobody_may_run_it\n  no: -13\n== /wants/a_script\n  no: -5\n== /wants/too_short\n  no: -5\n== /wants/empty\n  no: -5\n== /wants/long_but_no_program\n  no: -80\n== /wants/no_zero\n  no: -8\n== /wants/no_path\n  no: -8\n== /wants/zeros\n  no: -8\nfrom another folder\n== relative\n  no: -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      49,
+      59,
+      64,
+      167,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}
