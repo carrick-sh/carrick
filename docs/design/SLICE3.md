@@ -839,14 +839,17 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 | mode, user, group | from the image | |
 
 - **`statx`** fills what `STATX_BASIC_STATS` names, and leaves out when the file was made. Its mask says so, which statx(2) allows. The mistakes *(asked)*: the reserved bit of the mask, and both sync flags together, are EINVAL.
-- **`newfstatat`** *(asked)*: an unknown flag is EINVAL before the path. An empty path is ENOENT without `AT_EMPTY_PATH`, and with it the descriptor itself. A null pointer with `AT_EMPTY_PATH` works on 7.0. *Whether it does on 6.12 has to be asked* *(record)*.
-- **`access`, `faccessat`, `faccessat2`** *(asked)*: `W_OK` on a read-only root is EROFS. Root may read anything, but `X_OK` wants at least one `x`, or it's EACCES, and that comes before EROFS if both are asked.
+- **`newfstatat`** *(asked)*: an unknown flag is EINVAL before the path. An empty path is ENOENT without `AT_EMPTY_PATH`, and with it the descriptor itself. A null pointer with `AT_EMPTY_PATH` is an empty path too. 6.12 says so for a descriptor and EFAULT for the working folder, 7.0 says so for both *(asked)*, and we do as 7.0. The three flags about servers and mounts change nothing, and only `statx` refuses both sync flags together.
+- **`access`, `faccessat`, `faccessat2`** *(asked)*: `W_OK` on a read-only root is EROFS. Root may read anything, but `X_OK` wants at least one `x`, or it's EACCES, and that comes before EROFS if both are asked. A device and a named pipe can be written there all the same, because what is behind them isn't on that root.
 - **`getdents64`** *(asked)*: `.` and `..` come first, and `..` of the root is the root. Each record is a multiple of 8 bytes. If not even one fits, it's EINVAL. A file is ENOTDIR, and a bad buffer EFAULT. `lseek` to 0 begins again, and to an earlier `d_off` goes on from there.
-- **`getdents64` writes one record at a time,** straight from where the name lies. If the program's buffer has a hole after the first record, it answers how much went in *(record)*.
-- **`ioctl`** *(asked)*: `TCGETS` and `TIOCGWINSZ` are ENOTTY on all that we have. `FIOCLEX`, `FIONCLEX`, `FIONBIO` and `FIONREAD` work, the last for files and pipes. Unknown ones are ENOTTY too, and aren't counted, because that is Linux's answer.
+- **`getdents64` writes one record at a time,** straight from where the name lies. If the program's buffer has a hole after the first record, it answers how much went in *(record)*. At the end of a folder it answers 0, also without room or a place *(record)*.
+- **A list copies first and claims its place afterwards.** Only the copy tells how many names the program has room for. So it looks where the folder's position is, copies up to 256 names from there, and then, in one short hold, moves the position behind the last one if it's still where these names began. If it isn't, somebody else has listed them, and it begins again from the new position. Two processes with one descriptor get each name once, and nobody holds anything while he copies. Between two such stretches it breathes. *Not like a `read`, which claims first:* how much a file has is known before the copy.
+- **A device or a named pipe is `DT_UNKNOWN` in a list.** `carrick-files` only knows that it's something special, and its attributes say which. getdents64(2) asks every program to be ready for that. For `docs/linux.md`.
+- **An open `/dev/null` keeps its node,** so `fstat` says the same as `stat` of the path. `What::Null` has it, or `None` for an input or output that never had a path.
+- **`ioctl`** *(asked)*: `TCGETS` and `TIOCGWINSZ` are ENOTTY on all that we have. `FIOCLEX`, `FIONCLEX`, `FIONBIO` and `FIONREAD` work, the last for files and pipes. Behind a file's end `FIONREAD` is less than 0 *(asked)*. Unknown ones are ENOTTY too, and aren't counted, because that is Linux's answer. About ten that Linux knows for a file or a folder are ENOSYS, and are counted.
 - **`fadvise64`** *(asked)*: ESPIPE for a pipe, before the advice is looked at. An unknown advice is EINVAL, and so is a negative length. Otherwise 0, and it does nothing.
 
-*Tests:* `stat` in its five forms agrees with itself, for each file of the `yardstick` image. `a_list_with_each_size_of_buffer` finds each name once. *Planted:* `AHardLinkHasItsOwnNumber`, `ALinkIsItsTarget`, `AListForgetsWhereItWas`, `AListSplitsARecord`, `RootMayRunAnything`, `AMaskPromisesMore`.
+*Tests:* `linux_said_it_of_each_file` asks about each kind of file in nine ways and compares every byte; `an_open_device_is_the_file_that_was_there`, `linux_said_who_may_what`, `which_mistake_comes_first`. `a_list_with_each_size_of_buffer` finds each name once; `an_entry_says_what_the_file_is`, also behind each place that a list has given; `two_processes_list_one_folder`, `a_long_list_is_killed`, `linux_said_it_of_each_mistake`. `ioctl_says_what_linux_said`, `advice_is_taken_or_refused`. In `carrick-linux-abi`, each flag, mode, mask and record beside the `libc` crate and the Linux of the host. *Planted:* `LstatFollows`, `ALinkIsItsTarget`, `ADeviceIsOnTheRoot`, `RootNeedsNoX`, `AnOpenNullIsAnotherFile`, `AListForgetsWhereItWas`, `AListSplitsARecord`, `TwoGetTheSameNames`, `AListNeverBreathes`, `AMaskPromisesMore`, `TimesBefore1970AreMirrored`, `AnyAdviceIsGood`. That two names of one file have one number is held where the image is packed (`AHardLinkIsACopy`).
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
@@ -1233,6 +1236,7 @@ pub const HANDLERS_RUN: bool = false;
 | **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | the same, in both orders |
 | **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_it_is_open` |
 | **22** | A child of glibc's `fork` starts on another CPU while its parent is still in `clone` | The place and the alert are there before the family's lock opens, and the child runs only after that | `the_child_knows_its_number_first` |
+| **23** | Two processes list one folder with one descriptor | Each copies some names first. Whoever then finds the position where its names began moves it, in the same hold. The other one begins again from there | `two_processes_list_one_folder` |
 
 As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meeting`).
 
@@ -1241,7 +1245,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 | Who | Locks, in their order |
 |---|---|
 | `read` of a file | position (8), then in the copy the layout (20) and the tables (80) |
-| `getdents64` | the folder's position (8), then the same |
+| `getdents64` | the folder's position, for a look and again to move it. In between it copies, with the layout (20) and the tables (80), and holds nothing else |
 | `lseek` | position (8) |
 | a walk | none while it looks. The root and the working folder are copied out under `ObjectL` (60) first |
 | a touch of a page over an image | layout (20), tables (80) |

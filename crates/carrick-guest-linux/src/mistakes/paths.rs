@@ -24,7 +24,9 @@ carrick_wire::mistakes! {
     /// A path that begins with a slash still wants a descriptor that is a folder.
     TheDescriptorIsAlwaysAsked => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "/numbers, begin"];
     /// Root runs what nobody may run.
-    RootNeedsNoX => ["carrick-guest-linux paths::tests::root_may" says "root wants 1"];
+    RootNeedsNoX => [
+        "carrick-guest-linux paths::tests::root_may" says "root wants 1",
+        "carrick-guest-linux attributes::tests::linux_said_who_may_what" says "/file"];
     /// `getcwd` climbs all the way up before it says that this is too long.
     GetcwdLooksAtTheEnd => ["carrick-guest-linux paths::tests::getcwd_stops_climbing" says "folders"];
 }

@@ -94,7 +94,17 @@ These work:
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
-| `fstat` | both | ENOSYS for a file or a folder of an image. An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
+| `stat` | x86-64 | All of it. "Different on purpose" has the few things that an image doesn't say |
+| `lstat` | x86-64 | The same |
+| `fstat` | both | The same. An output is a pipe that belongs to root, or the null device if nobody wants it, and their times are 1970 |
+| `newfstatat` | both | The same |
+| `statx` | both | What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so |
+| `access` | x86-64 | All of it. Nothing in an image can be written, so that is EROFS |
+| `faccessat` | both | The same |
+| `faccessat2` | both | The same |
+| `getdents64` | both | All of it |
+| `ioctl` | both | `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file and of a pipe. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, and freezing a file system |
+| `fadvise64` | both | It takes any advice that Linux knows, and does nothing. All of an image is in memory |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
@@ -215,6 +225,10 @@ keep, see to it that only you can write to it. You may delete it at any time.
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
+| **How many names a folder has** | 2, and 1 for each folder in it, as on most file systems. In Docker, a folder that comes from more than one layer has 1 | Here nobody can tell how many layers there were |
+| **When a file was read, and when it was changed** | Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image | An image has only that one. So a program finds the same in each run |
+| **How much room a file takes** | Its size in whole pages. A folder has 4,096 bytes. In Docker both depend on the host's file system | It's the same on every host |
+| **A device or a named pipe in a list** | `getdents64` doesn't say of which kind it is, only that a program has to ask (`DT_UNKNOWN`). Most file systems of Linux say it | Its manual page says that every program must be ready for that. A list would have to look at each such file |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
