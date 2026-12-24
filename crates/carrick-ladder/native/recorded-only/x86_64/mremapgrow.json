@@ -1,0 +1,38 @@
+{
+  "program": "mremapgrow",
+  "arch": "x86_64",
+  "program_sha256": "c11518ce958d3df60c5b363f3764144328f5a37f6e94dbbd18e321a81c8b4d29",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 95,
+  "stdout_sha256": "f7274f50d6fea4c6f11e0b0e7e71f0719544c25735b2e446d067103cac21012f",
+  "stdout": "win_ok=true\nr1_ok=true\nr2_ok=true\nmremap_ok=true\nin_place=true\npreserved=true\ntail_usable=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      13,
+      25,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

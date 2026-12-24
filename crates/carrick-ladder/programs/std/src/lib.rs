@@ -23,17 +23,30 @@ pub fn pipe2() -> (i32, i32) {
     }
 }
 
-/// `waitpid(pid, &status, 0)` retrying through EINTR. Returns the final
-/// `(rc, status)` once the child has been reaped (or the wait stops on a
-/// non-EINTR error, in which case `rc == -1`).
-pub unsafe fn reap(pid: i32) -> (i32, i32) {
-    let mut status = 0i32;
-    loop {
-        let r = libc::wait4(pid, &mut status, 0, core::ptr::null_mut());
-        if r == -1 && errno() == libc::EINTR {
-            continue;
+/// A child that exists. `fork` can fail, and gives -1 then. That isn't one, although `wait4` takes it too, and then waits
+/// for anybody.
+pub struct Child(i32);
+impl Child {
+    /// From what `fork` or `clone` gave the parent. If that is no child, the program ends here and says so.
+    pub fn of(forked: i32) -> Child {
+        assert!(
+            forked > 0,
+            "no child: fork gave {forked}, errno {}",
+            errno()
+        );
+        Child(forked)
+    }
+    /// Waits for it, and gives its status. If nobody can wait for it, the program ends here and says so.
+    pub unsafe fn ended(self) -> i32 {
+        let mut status = 0;
+        loop {
+            let ended = libc::wait4(self.0, &mut status, 0, core::ptr::null_mut());
+            if ended == -1 && errno() == libc::EINTR {
+                continue;
+            }
+            assert_eq!(ended, self.0, "wait4: errno {}", errno());
+            return status;
         }
-        return (r, status);
     }
 }
 
