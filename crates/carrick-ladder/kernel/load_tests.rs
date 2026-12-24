@@ -202,10 +202,12 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
     });
     assert_eq!(same, Ok(()));
     assert_eq!(at % PAGE as u64, 0, "something is above it");
+    // Both ends and some in between. All of them would be 2,048 each time.
     let lowest = lowest(stack.len(), sp);
-    let whole = sp.get() - sp.get() % PAGE as u64;
-    for page in (lowest..whole).step_by(PAGE) {
-        check_rights(cx, space, page, Some(rights));
+    let pages = (sp.get() - lowest) / PAGE as u64;
+    let between = [(); 3].map(|()| cx.below(pages as usize) as u64);
+    for page in [0, 1, pages - 1].into_iter().chain(between) {
+        check_rights(cx, space, lowest + page * PAGE as u64, Some(rights));
     }
     assert_eq!(put(cx, space, sp.get() - 4, &mut [0; 4]), Ok(()));
     assert_eq!(runs(sp.get() - 4), rights.execute);
@@ -215,10 +217,12 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
         "no hole below"
     );
 }
-/// The first page of a stack that has 128 KiB below `sp`.
+/// What a program has below `sp`.
+const ROOM: usize = 8 << 20;
+/// The first page of a stack.
 fn lowest(len: usize, sp: UserVa) -> u64 {
     let end = sp.get() + len as u64;
-    end - (len + 32 * PAGE).next_multiple_of(PAGE) as u64
+    end - (len + ROOM).next_multiple_of(PAGE) as u64
 }
 
 /// Runs a program up to its next trap.
@@ -365,7 +369,7 @@ const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!
 /// It's as high as it can be. The code itself may be in the last page.
 fn a_stack_ends_at_a_hole(cx: &mut Cx) {
     // What is below `sp` and what is there, and the hole.
-    const NEEDS: u64 = 32 + 1 + 1;
+    const NEEDS: u64 = (ROOM / PAGE) as u64 + 1 + 1;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
     for _ in 0..cx.rounds() {
         // From the top down, with gaps that are just too small or just large enough.
@@ -403,8 +407,9 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, more);
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is room");
-        let mut regs = Regs::start(start.pc, start.sp);
-        // Its own pages come as it gets there.
+        // The last two pages are enough. They come as it gets there.
+        let last = expected - (NEEDS - 1 - 2) * PAGE as u64;
+        let mut regs = Regs::start(start.pc, UserVa::new(last).expect("in the user half"));
         let (va, access) = loop {
             let Trap::PageFault { va, access } = next(&mut regs) else {
                 panic!("it goes on without a stack")

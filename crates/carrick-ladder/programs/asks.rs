@@ -18,6 +18,7 @@
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
 //! | `fs:X`, `gs:X` | writes the 8 bytes at X behind where that segment begins, on x86-64 |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
+//! | `deep:X` | writes a byte to each page below where its stack began, one after the other, down to X bytes below |
 //! | `undefined`, `breakpoint`, `privileged`, and on x86-64 `divide`, `float`, `step`, `gate` | that fault |
 //!
 //! `BUFFER` is the end of the program: right behind it there is a hole.
@@ -226,6 +227,12 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"named" => line(CStr::from_ptr(entry(env, x) as *const _)),
             #[cfg(target_arch = "x86_64")]
             b"features" => say(core::arch::x86_64::__cpuid(1).edx.into()),
+            b"deep" => {
+                let first = args.sub(1).cast_mut().cast::<u8>();
+                for down in (PAGE..=x as usize).step_by(PAGE) {
+                    first.wrapping_sub(down).write_volatile(1)
+                }
+            }
             #[cfg(target_arch = "x86_64")]
             b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
             #[cfg(target_arch = "x86_64")]

@@ -161,6 +161,7 @@ const KERNELS: u64 = 0xffff_ffff_ffff_f000;
 mod natively {
     use super::*;
     use std::{
+        io::Error,
         os::unix::process::{CommandExt, ExitStatusExt},
         process::{Command, Stdio},
     };
@@ -178,14 +179,26 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours starts with the umask of whoever runs the tests.
-        // SAFETY: umask(2) is safe after a fork.
-        unsafe {
-            command.pre_exec(|| {
+        // What a program starts with. Else it has the umask of whoever runs the tests, and the limit of their stack.
+        let has_a_stack = || {
+            let mut stack = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: both are safe after a fork, and the place is ours.
+            let done = unsafe {
                 libc::umask(0o022);
-                Ok(())
-            })
+                let old = libc::getrlimit(libc::RLIMIT_STACK, &raw mut stack);
+                stack.rlim_cur = 8 << 20;
+                [old, libc::setrlimit(libc::RLIMIT_STACK, &raw const stack)]
+            };
+            match done {
+                [0, 0] => Ok(()),
+                _ => Err(Error::last_os_error()),
+            }
         };
+        // SAFETY: it calls nothing that isn't safe there.
+        unsafe { command.pre_exec(has_a_stack) };
         command
     }
     pub fn check(case: &Case) {
@@ -309,7 +322,12 @@ mod carrick {
     pub fn runs(machine: &Machine, case: &Case) {
         let got = run(machine, spec(&FILE, case)).expect("it runs");
         assert!(!got.stdout.cut && !got.stderr.cut, "it wrote more");
-        assert_eq!(got.end, End::from(case.status));
+        let asked = &case.args[1..];
+        assert_eq!(
+            got.end,
+            End::from(case.status),
+            "carrick's end of {asked:?}"
+        );
         let (out, err) = (got.stdout.bytes, got.stderr.bytes);
         is("carrick", case, &out, &err, case.status);
     }
@@ -376,6 +394,16 @@ fn a_fault_ends_the_program() {
     everywhere(faults());
 }
 
+/// setrlimit(2), `RLIMIT_STACK`: a program can use as much as the limit says, and hardly more. Linux counts what the
+/// program finds there too, and begins it at a random place, so nobody can say it to the byte.
+#[test]
+fn a_stack_has_8_mib() {
+    const ALL: u64 = 8 << 20;
+    let deep = |to: u64| fault(format!("deep:{to:x}"), Signal::SIGSEGV);
+    let mut all = deep(ALL - (64 << 10));
+    all.status = exited(0);
+    everywhere([all, deep(ALL + (64 << 10))]);
+}
 /// The program has this for `signal`, holds back those in `mask`, and then makes a mistake.
 fn fault_with(signal: Signal, handler: u64, mask: u64, word: &str, ends: Signal) -> Case {
     let mut all = Steps::default();

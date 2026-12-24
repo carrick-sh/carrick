@@ -17,6 +17,8 @@ carrick_wire::mistakes! {
     StackAlwaysRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A program can't run what is on its stack, although its file asks for that.
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
+    /// A program hears that its stack may have 8 MiB, and gets 128 KiB.
+    TheStackIsShort => ["carrick-ladder a_stack_has_8_mib" says "carrick's end of"];
     /// A stack that grows too long goes on in one of the program's own parts.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
     /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.

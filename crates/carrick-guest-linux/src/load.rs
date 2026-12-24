@@ -14,9 +14,9 @@ pub struct Start {
     pub sp: UserVa,
 }
 
-/// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
-/// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
-const ROOM: usize = 32 * PAGE;
+/// What a program may use of its stack, beside what it finds there. Its first limit says the same: getrlimit(2),
+/// `RLIMIT_STACK`. On Linux that counts what it finds there too. The pages come when they are touched.
+pub(crate) const ROOM: usize = 8 << 20;
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -113,7 +113,12 @@ where
     let stack = FirstStack::new(what, program, platform, can, random);
     let stack = stack.ok_or(StartError::NoMemory)?;
     let len = stack.len();
-    let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
+    let room = if wrong!(TheStackIsShort) {
+        32 * PAGE
+    } else {
+        ROOM
+    };
+    let pages = len.checked_add(room).map(|all| Pages(all.div_ceil(PAGE)));
     let range = pages.and_then(|pages| hole(program, pages));
     if wrong!(AStackAlwaysFits) {
         must(range, "there is always room for a stack");
