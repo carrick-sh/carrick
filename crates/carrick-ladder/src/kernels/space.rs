@@ -15,6 +15,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_copy_carries_on_where_it_stopped"),
     each_cpu("a_copy_into_another_space"),
     each_cpu("a_copy_in_pieces_into_another_space"),
+    each_cpu("bytes_that_nobody_may_change"),
     each_cpu("what_a_space_refuses"),
     each_cpu("an_unmapped_page_is_gone_everywhere"),
     each_cpu("a_mapping_is_cut_anywhere"),
