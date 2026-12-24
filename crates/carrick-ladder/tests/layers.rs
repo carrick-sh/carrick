@@ -43,11 +43,12 @@ const TABLE: &[Row] = &[
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
     ("carrick-soft", ENGINE, &["libc"]),
     ("carrick-soft-x86", &["carrick-soft", "carrick-machine", "carrick-cpu-model", "carrick-wire"], &["iced-x86"]),
-    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], NONE),
+    // It asks Linux whether it answers for the host's ID registers: getauxval(3).
+    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], &["libc"]),
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
         "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], &["libc"]),
     ("carrick-linux", &["carrick", "carrick-linux-abi", "carrick-wire"], NONE),
-    ("carrick-oci", &["carrick-linux", "carrick-wire"], &["rustls", "rustls-graviola", "rustls-native-certs", "serde",
+    ("carrick-oci", &["carrick-linux", "carrick-wire"], &["miniz_oxide", "rustls", "rustls-graviola", "rustls-native-certs", "serde",
         "serde_json", "sha2", "ureq"]),
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
     // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest

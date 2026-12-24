@@ -98,6 +98,8 @@ jobs:
       # Go on after a failure: a test file may be red only because a record is missing, and a later
       # one prints that record.
       - run: cargo test --locked --workspace --exclude carrick-sync --all-targets --no-fail-fast
+        env:
+          CARRICK_PART: elsewhere
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
       - run: cargo test --locked --workspace --doc
@@ -336,6 +338,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
+        env:
+          CARRICK_PART: elsewhere
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
       # The same tree has to give the same bytes as on x86-64. No machine needed.
       - run: cargo test --locked -p carrick-wire -p carrick-linux -- --nocapture
@@ -345,6 +349,27 @@ jobs:
       - run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1
       - run: cargo test --locked -p carrick-soft
       - run: scripts/mistakes.sh aarch64-linux
+
+  # Asks real Linux about every program, and prints the records that are missing. That takes minutes, so it is in parts, on
+  # a machine each. The other jobs leave it to this one: `CARRICK_PART` in carrick-ladder's `src/part.rs`.
+  records:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [1/2, 2/2]
+    env:
+      CARRICK_PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-ladder --test native -- --nocapture --exact native_linux_agrees_with_the_record early::the_records_are_what_linux_says
 
   # The ladder on our own arm64 CPU. `src/soft_arm64.rs` in carrick-ladder says which files, in which
   # part, and why not the others.
@@ -369,7 +394,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64, soft-arm64]
+    needs: [what, documents, lint, checks, sync, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64, records, soft-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

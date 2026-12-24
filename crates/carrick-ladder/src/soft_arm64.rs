@@ -39,7 +39,12 @@ pub const RUN: [Part; 5] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("exec"), ladder("linux"), ladder("shared")],
+        files: &[
+            ladder("embedder"),
+            ladder("exec"),
+            ladder("linux"),
+            ladder("shared"),
+        ],
         libraries: &[],
     },
     Part {
@@ -71,11 +76,17 @@ pub const RUN: [Part; 5] = [
         libraries: &["carrick", "carrick-bare"],
     },
 ];
-/// They start a machine and can't run there yet, and this says why not. Until then only a Mac runs them on arm64.
-pub const NOT_YET: [(TestFile, &str); 1] = [(
-    ladder("stumble"),
-    "it isn't built for arm64 Linux. Three of its tests need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
-)];
+/// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
+pub const NOT_YET: [(TestFile, &str); 2] = [
+    (
+        ladder("kernel_times"),
+        "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
+    ),
+    (
+        ladder("stumble"),
+        "it isn't built for arm64 Linux. Three of its tests need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
+    ),
+];
 
 /// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
 /// answer. This list may get shorter, never longer.
@@ -106,7 +117,7 @@ pub fn chosen(number: Option<&str>) -> Option<&'static [Part]> {
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the
 /// two above.
-pub const NO_MACHINE: [TestFile; 25] = [
+pub const NO_MACHINE: [TestFile; 26] = [
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -130,6 +141,7 @@ pub const NO_MACHINE: [TestFile; 25] = [
     ladder("features"),
     ladder("fits"),
     ladder("habits"),
+    ladder("images"),
     ladder("interface"),
     ladder("jobs"),
     ladder("last_count"),

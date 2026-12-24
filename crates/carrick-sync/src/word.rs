@@ -47,7 +47,7 @@ impl Alerts {
 }
 
 /// This thread must end. Only a wait or [`Word::alive`] makes one: pass it up to the kernel.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Killed(());
 #[cfg(carrick_planted)]
 impl Killed {

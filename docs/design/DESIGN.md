@@ -60,8 +60,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire, elf |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
-| `carrick-linux` | host side: Linux container builder, and the packer of images | carrick, linux-abi, wire |
-| `carrick-oci` | image pull and store *(#4693)*, unpack, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde` and `sha2` |
+| `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
+| `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
@@ -305,6 +305,11 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 - **Interrupts must be on before the page-fault path takes any lock.** The prototype deadlocked without that, so it's a day-one test.
 - **Address-space ids.** The M4 has 16-bit ids. An M1 may have only 8, and macOS 15 runs on it. So the arm64 leaf reads the width at boot and rolls over. With ids capped at 255, 800,000 switches on 8 CPUs left nothing stale.
 - **Instruction caches.** The M4's is physically indexed, so `publish_code` clears by the address it wrote: nothing stale in 16,000 runs. If the CPU reports any other kind, as M1 boot logs do, it clears the whole cache.
+- **What a program sees of its CPU** *(slice 3, #4711)*. Programs and their libraries choose their code by it. So it's the same on every host, and nothing shows whose state the kernel doesn't keep. A host that lacks something of it starts no machine, and the error names it. **On x86-64** `CPUID` answers, from the one table in `carrick-cpu-model`. **On arm64** the ID registers belong to the kernel: a program that reads one traps, and Linux answers. `carrick_wire::arm64::SHOWN` lists the features, `carrick-linux-abi` makes both `AT_HWCAP` and the registers from it, and each backend holds its host against the same list. So no two of them can differ, and an answer never has the host's own value in it. On hardware this needs FEAT_IDST, which every CPU has from Armv8.4 on: without it, the exception doesn't say which register it was.
+  - *Shown:* floating point, vectors, CRC32, LSE, AES with PMULL, SHA-1 and SHA-256. The first two belong to the ABI. The soft CPU had CRC32 already, and with LSE a lock is one instruction instead of a loop. The others are for TLS and for checksums, on x86-64 a program sees AES too, and every Mac has them.
+  - *Hidden, because the kernel keeps nothing for them:* SVE and SME have registers of their own, pointer authentication has keys, MTE has tags for each piece of memory, and BTI needs a mark in the page tables.
+  - *Hidden, because the kernel doesn't do its part:* the event stream, which wakes a program out of `WFE` at a steady rate.
+  - *Hidden, because nobody has needed them:* everything else that is only more instructions, such as half-precision numbers, dot products, SHA-3 and `LDAPR`. The soft CPU has none of them. Each can go on the list once a measurement asks for it.
 - **Kernel stacks.** `map_stack` maps one with nothing below it, so an overflow faults. `table` is a zeroed frame that comes back if it wasn't needed. `unmap_stack` takes the stack away again, and `flush_stacks` drops it from every CPU, also from one that is idle. Those are the only kernel addresses that anybody ever flushes. Only after that the frames and the place are free. `carrick-mem`'s `Stacks` owns the stacks and reuses them. It keeps a few that nobody has, and gives back 8 at once, because every flush interrupts all CPUs. A `KernelStack` is private inside, because `prepare_stack` writes to whatever it's given.
 
 **What the other side sees.** A call that reaches another CPU or the host makes one promise: *whatever the caller did before is visible to whoever it reaches.* The contract has to say so, and from which moment. `nudge` didn't, and the loom model gave it for free, so nobody noticed (#4444). *(slice 1: these lines go into the traits' own documentation)*
@@ -317,7 +322,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `RawLock::hold` | Whoever takes the lock sees what everybody before them did inside it |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
 | `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too. **An Arm CPU without FEAT_ETS2 may have looked already:** it can still refuse the page, until it next enters or leaves the kernel. Nothing in slice 1 notices: the writer has its own `isb`, and a program with one thread reaches another CPU only through the kernel. Slice 2 has the answer |
-| `Arch::flush` | It covers the entries that had changed before the call. A CPU may look at one again at once, so one that changes between `flush` and `wait` may stay the old one there |
+| `Arch::flush` | It covers the entries that had changed before the call, and every table on the way to one of its pages. A CPU may look at one again at once, so one that changes between `flush` and `wait` may stay the old one there |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
@@ -411,18 +416,27 @@ impl<T: Pooled> Pool<T> {
     pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
 }
 
-pub struct Space<S: Sys> { layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
+pub struct Space<S: Sys> { change: Mutex<Notes, ChangeL, S>, layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
 pub struct MemObject<S: Sys> { pages: Gate<PageMap<S>, PagesL, S>, back: Back }  // the size, and who maps it, are in the map
 pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is never written, counted or freed
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
-    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
-    pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
-    pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
+    /// The personality looks and changes, and nobody else changes anything meanwhile. Only a kill ends the wait for it.
+    pub fn change<H: MayWaitForever, R, E: From<Killed>>(&self, at: &mut At<H>, me: &Current<S>, f: impl FnOnce(&mut Mappings<S>, &mut At<ChangeL>) -> Result<R, E>) -> Result<R, E>;
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
+}
+/// What `change` lends. Which rules a call has is the personality's business: whether a place may be replaced, how much it may promise.
+pub struct Mappings<'a, S: Sys> { space: &'a Space<S>, pub notes: &'a mut Notes }  // Notes = Option<[UserVa; 2]>. Linux keeps the heap's ends there
+impl<S: Sys> Mappings<'_, S> {
+    pub fn first_in(&self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange) -> Option<Part>;
+    pub fn find(&self, at: &mut At<ChangeL>, me: &Current<S>, like: impl FnMut(&Part) -> bool) -> Option<Part>;
+    pub fn gap(&self, at: &mut At<ChangeL>, me: &Current<S>, pages: Pages) -> Option<VaRange>;  // the highest
+    pub fn map(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange, new: NewMapping<S>) -> Result<(), MapError>;
+    pub fn unmap(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
+    pub fn protect(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange, says: impl FnMut(&Part) -> Option<Allowed>) -> Result<(), MapError>;
 }
 /// The only way kernel code touches user memory.
 pub struct Transfer<'s, S: Sys> { space: &'s Space<S>, left: UserRange, done: usize }
@@ -453,9 +467,9 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut 
 - **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
 - **Who may write to a page is decided where its entry is written,** and nowhere else: never while anybody else has the page, whatever rights the mapping has. A mapping's rights and a page's owners change at different times, so `map`, `protect`, `duplicate` and a repair all go through `Tables::fill` and `Tables::change`, which ask. (In the old carrick a child's `mprotect` opened its parent's page, #3121.)
 - **A write to a shared page copies it.** With the layout lock held alone: take the memory, copy, take the old entry out, flush, fill in the new page. If it's the last one that has the page, it keeps it, and there is nothing to copy. Whoever looks how many have a page acquires what they released, so the last one also sees all that they did there.
-- **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
+- **Page tables are a cache** of the page maps. An entry never goes from one page straight to another, nor from one table to another. A table goes when no mapping reaches into what it is for, and its frame is free once every CPU has flushed.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
-- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once. The pages that `munmap` takes out are freed at once, and the set itself with its last mapping.
+- **A space has one set of private pages, by address.** `munmap` or `mprotect` in the middle makes two mappings and moves no page, and a fork copies each page once. The pages that `munmap` takes out are freed at once, and so are the blocks of the set that no mapping reaches into any more.
 - **The list of mappings finds a gap on one way down.** Each entry knows where everything below it begins and ends, and its widest gap. `Map` keeps that up to date for any `About`, and is an ordinary map without one.
 - **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else.
 - **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
@@ -538,7 +552,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, p
 | Fork, exec | `duplicate`, `narrow`, `commit_space` | none. It creates an empty process, then adds a thread |
 | Killed by the other kind | parent sees SIGKILL | its own choice |
 
-**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699).
+**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699). One thing is there already: each mapping has a `Mark`, a byte that the space compares and never reads, and if NT wants a number of its own for each reservation, so that two that touch stay apart, only `Mark` has to become wider.
 
 ### 4.8 Host requests (`carrick-wire`, `carrick-kernel::host`, `carrick`)
 
@@ -710,7 +724,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 |---|---|---|
 | **User copies:** repair and retry, or copy while the page is held | **The CPU's copy once, then held.** Held only would put every copy in the machine in one queue, behind the one lock. PR #4383 already works this way: 0 of 60 runs lost, against 7 of 60 | Slice 0 measures 1, 4 and 8 threads at 1 byte and 64 KiB. If held only is within 20% in every case, the first try goes |
 | **x86 interrupt controller** | **x2APIC.** #4400's guest uses it. The soft engine has to learn it | Nothing I expect |
-| **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The engine still needs `CASP` | Nothing I expect |
+| **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The soft CPU has had all of them since #4711 brought `CASP` | Nothing I expect |
 | **When a host edit shows** | **At every `read`, `stat` and `open`** (the owner's decision, 4.10) | An owner decision |
 
 **Also settled:** a kernel file lists its personalities. Nobody ran the embedder's commands, so there's a control thread. Nothing recorded who maps a page, so each `MemObject` lists its mappings. A socket had no slot left for `Close`, so streams have three. A `write` locks a file's position, then its size, so those have ranks 8 and 12, with names at 10. Stdout and stderr could swap order, so when both lead to one place they are one stream. The clock was refreshed on exits that rarely happen, so a host thread does it.
@@ -723,7 +737,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 
-- *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
+- *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machines that use it, and `docs/linux.md` says how. Nobody inside a machine can.
 - *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. HVF still needs its row. If it refuses, we read the packed file into RAM, and nothing else changes.
 
 **Soft CPUs taking turns: no.** Both engines have a host thread for each CPU and run in parallel from the start. The owner decided that they count only then (section 7).
@@ -845,7 +859,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork whose child waits for a byte and ends: 13 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 11 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |

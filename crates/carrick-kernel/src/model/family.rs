@@ -1,15 +1,16 @@
-//! A personality that has nothing but Linux's family. `family.rs` of `carrick-guest-linux` is compiled in here by its path. So
-//! the scenarios run the very code that a real program's `fork`, `wait4` and exit run, and only what is around it is the
-//! model's.
+//! A personality that has nothing but Linux's family and Linux's signals. `family.rs` and `signal/state.rs` of
+//! `carrick-guest-linux` are compiled in here by their paths. So the scenarios run the very code that a real program's `fork`,
+//! `wait4`, `kill` and exit run, and only what is around it is the model's.
 use super::{
-    linux_family::{Families, Found, Got, Member, Unborn, Wants},
+    linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
     machine::first_program,
     platform::top,
+    signal::To,
 };
 use crate::*;
 use carrick_linux_abi::{ExitCode, FromArg, Pid, Signal, Status, WaitOptions, WaitidOptions, Whom};
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, Killed, Top};
+use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError};
 use std::{any::Any, cell::RefCell};
 
@@ -25,6 +26,7 @@ pub fn leaves<S: Sys>(cx: &mut Cx<'_, S>, _: &Its<S>) {
 pub fn leaves_with<S: Sys>(cx: &mut Cx<'_, S>, code: u32) {
     cx.end_process(Status::Exited(ExitCode::new(code).expect("a small one")).into())
 }
+
 /// Somebody has ended this program's process, and it's still in its call.
 pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
     let alive = cx.me.word().alive().is_ok();
@@ -86,6 +88,7 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
             .and_then(|payload| payload.share(at))
             .expect("there is memory"),
         stdio: [None, None, None],
+        image: None,
     };
     kernel.launch(at, what).expect("nobody stops it")
 }
@@ -108,7 +111,7 @@ impl<S: Sys> Its<S> {
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
-    pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, Killed> {
+    pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, NotNow> {
         let Ready { ready, child } = child;
         self.member.commit(at, ready, child)
     }
@@ -136,6 +139,27 @@ pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
             runs.expect("it has a thread").process.end(at, Kill::Asked)
         }
     });
+}
+/// As `kill` sends SIGQUIT to everybody in the group that `member` is in, in one hold. Each takes it itself.
+pub fn quit_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
+    member.means(at, Whom::OwnGroup, |at, _, found| {
+        if let Found::Lives { member, runs } = found {
+            let its = runs.expect("it has a thread");
+            let its = (&*its.process, &*its.thread);
+            let sent = (member.signals).gets(at, its, Signal::SIGQUIT, To::Many);
+            assert!(sent.is_ok(), "SIGQUIT stops nobody")
+        }
+    });
+}
+/// The one with this number, which lives.
+pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {
+    let mut its = None;
+    member.means(&mut top(), Whom::One(pid), |_, _, found| {
+        if let Found::Lives { member, .. } = found {
+            its = Some(member.clone())
+        }
+    });
+    its.expect("it lives")
 }
 /// Where the one with this number runs, which lives.
 pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
@@ -201,8 +225,10 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {
         unreachable!("no program here makes a mistake: {t:?}")
     }
-    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
-        unreachable!("nobody here sends a signal")
+    /// As `look` in `signal.rs`.
+    fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
+        let process = cx.process();
+        self.member.signals.takes(&mut cx.at, process);
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
