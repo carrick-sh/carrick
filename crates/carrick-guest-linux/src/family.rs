@@ -132,7 +132,8 @@ pub(crate) enum Found<'a, S: Sys> {
     /// It has ended, and nobody has waited for it. `kill` finds it all the same, and a signal does nothing to it: kill(2).
     Over,
 }
-/// So many children change their parent in one hold, because every other CPU may be waiting for the lock.
+/// So many children change their parent in one hold, because every other CPU may be waiting for the lock. [`Member::means`] is the
+/// exception.
 const AT_ONCE: usize = 16;
 /// The highest number: proc_sys_kernel(5), `pid_max`.
 const HIGHEST: u32 = 4_194_303;
@@ -392,6 +393,9 @@ impl<S: Sys> Member<S> {
     /// Everybody whom this process means by `whom`, as kill(2) has it. All of them are found in one hold of the family's lock, and
     /// `each` is called in that hold. So a process that forks meanwhile does so before it or after it: its child is among them,
     /// or its [`commit`](Member::commit) finds what `each` has left with the parent. Whoever is still to come isn't there yet.
+    ///
+    /// So this hold isn't cut into portions, as others are ([`AT_ONCE`]). With 2,000 processes every other CPU may wait 1.1 ms for it
+    /// (KVM, `SLICE2.md`).
     ///
     /// `Everybody` is neither this process nor the first one: kill(2), "Notes".
     ///
