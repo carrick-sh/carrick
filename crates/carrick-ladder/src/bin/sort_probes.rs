@@ -2963,8 +2963,11 @@ mod linux {
     /// What `docs/linux.md` should say of the calls and the features, and doesn't.
     #[cfg(test)]
     fn not_on_the_page(page: &str) -> Vec<String> {
+        use carrick_arch::UserVa;
+        use carrick_guest_linux::STACK_ROOM;
+        use carrick_kernel::{COMMAND_ROOM, WHOLE};
         use carrick_ladder::programs::WRITTEN;
-        use carrick_linux_abi::{Call, Feature, aarch64, x86_64};
+        use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, aarch64, x86_64};
         let name = |call: &Call| {
             let mut name = String::new();
             for c in format!("{call:?}").chars() {
@@ -3023,6 +3026,37 @@ mod linux {
         if table != lines {
             wrong.push(format!("the table of features should be:\n{lines}"));
         }
+
+        let kib = |bytes: u64| {
+            assert_eq!(bytes % 1024, 0, "write {bytes} in another unit");
+            format!("{} KiB", bytes / 1024)
+        };
+        let bits = UserVa::END.next_power_of_two().ilog2();
+        for (what, much) in [
+            (
+                "File, arguments and environment together, less a few bytes",
+                kib(COMMAND_ROOM as u64),
+            ),
+            (
+                "Stack, beside what is on it at the start",
+                kib(STACK_ROOM as u64),
+            ),
+            ("Segments in the program's file", MOST_SEGMENTS.to_string()),
+            ("Addresses", format!("{bits} bits")),
+            (
+                "Lowest address that a program may have",
+                kib(UserVa::LOWEST.get()),
+            ),
+            (
+                "A `write` that nobody else's bytes can split, at most",
+                kib(WHOLE as u64),
+            ),
+        ] {
+            let line = format!("| {what} | {much} |");
+            if !page.lines().any(|one| one == line) {
+                wrong.push(format!("the limits should say: {line}"));
+            }
+        }
         wrong
     }
     #[cfg(test)]
@@ -3072,6 +3106,11 @@ mod linux {
                 line("| `epoll` | "),
                 String::new(),
                 "the table of features should be:",
+            ),
+            (
+                "| 73 |".to_owned(),
+                "| 74 |".to_owned(),
+                "the limits should say: | Segments in the program's file | 73 |",
             ),
         ] {
             let wrong = not_on_the_page(&LINUX.replacen(&from, &to, 1));

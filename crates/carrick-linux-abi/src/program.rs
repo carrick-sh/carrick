@@ -29,7 +29,7 @@ use carrick_wire::{index, wrong};
 const PAGE: u64 = PAGE_LEN as u64;
 /// A page of them. Linux 6.12 reads no more, and 7.0 reads 64 KiB. Each part is compared with all those
 /// before it, so with many more a file could keep us busy.
-const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
+pub const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
 /// `PT_GNU_STACK`.
 const STACK: SegmentKind = SegmentKind(0x6474_e551);
 
