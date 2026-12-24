@@ -1,0 +1,19 @@
+{
+  "program": "reads_input",
+  "arch": "aarch64",
+  "program_sha256": "ed2ae24f024a4fef330ee139e911f99b735648f1569c2688195dfe21d9831af2",
+  "input": {
+    "Counted": 200000
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 545,
+  "stdout_sha256": "0d3b2227b58d2fee4074684eb13c4596bce3f01c2e9b540381158c74f0016feb",
+  "stdout": "fstat 0\n  a pipe 1\n- some at a time\nten 10\n  the first ones 1\npoll 1\n  it says 1\nnone 0\ninto two 8\n  the first 1\n  the second 1\n- where nobody may write\nnowhere -14\nthe kernel's -14\nfor reading only -14\n  changed 0\none behind them 1\n  it follows 1\nfour and a hole -14\n  changed 4\none behind them 1\n  it follows 1\nnobody writes there -9\n- a child reads, and then its parent\nthe next ones 1\n- both at once, to the end\nmissing 0\n  in their sum 0\nin one piece each 1\n- at the end\nread 0\nagain 0\nnone 0\nnowhere 0\nthe kernel's -14\npoll 1\n  it says 16\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
