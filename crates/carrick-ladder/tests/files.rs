@@ -1,16 +1,17 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
-use carrick_arch::{PAGE, Pages, Rights, UserVa};
+use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{Attr, Called, FileEnd, Kind, Listed, Mark, Name, OwnerBytes, ReadEnd};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
     one_each::own_errands,
+    toy::map_pages,
 };
 use carrick_linux::{
     About, Contents, Device, Gid, Image, Mode, Packer, Special, TreePath, Uid, WallTime,
 };
 use carrick_linux_abi::Owner;
-use carrick_mem::{AccessError, ImageBytes, Mapped, NewMapping, Space, Transfer, UserRange};
+use carrick_mem::{AccessError, ImageBytes, Space, Transfer, UserRange};
 use carrick_sync::{At, Current, Top, Until};
 use carrick_wire::{
     Cursor, Gpa, Racy, Record, bytes_of,
@@ -694,13 +695,9 @@ fn a_read_ends_with_the_file() {
             }
         }));
         let space = Space::<Fake>::new(cx.at).expect("room");
-        let new = NewMapping {
-            at: UserVa::new(START),
-            pages: Pages(ROOM / PAGE),
-            rights: WRITE,
-            what: Mapped::Private(None),
-        };
-        space.map(cx.at, cx.me, new).expect("room");
+        let start = UserVa::new(START).expect("a user address");
+        let pages = Pages(ROOM / PAGE);
+        map_pages(&space, cx.at, cx.me, VaRange { start, pages }, WRITE).expect("room");
         for size in sizes {
             let file = cx.go(&root, &size.to_string());
             assert_eq!(cx.attr(&file).expect("its size").size, size as u64);

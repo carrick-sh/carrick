@@ -39,7 +39,7 @@ use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
-    programs::{Case, LINUX, TargetArch, slice_2},
+    programs::{Case, LINUX, ProgramKind, TargetArch, slice_2},
     run::{launch, launch_case, status},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
@@ -119,18 +119,9 @@ const NEVER_END: &[&str] = &[
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
     // The rest of the pipes.
-    "exitfork", "pages", "pipes", "sleepers", "storm",
+    "exitfork", "pipes", "sleepers", "storm",
     // Signals.
     "clones", "kills", "kills-abort", "kills-sigpipe", "regroup-ignored", "waits",
-    // Memory calls.
-    "maps", "rewrite", "untouched",
-    // Whatever comes with a C library needs those too.
-    "bigallocfree", "bigread", "brkheapgrow", "budget_two_proc", "clonestack", "ctrel0", "dsrconstantpool",
-    "dupclosestdin", "execpermitchurn", "execpermitchurn-execve", "exitstatus127", "fcntlstdio", "forkaltstack",
-    "forkcow", "forkfpregs", "forkheapalloc", "forkhighva", "forksnapshot", "getrandomflags", "mailboxregs",
-    "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
-    "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
-    "syscallregpreserve", "waitexitstorm", "waitpgid",
     // What no program needs yet: how much CPU time a child has used, one that ends with another signal, a parent that ignores
     // SIGCHLD, limits that nobody holds, and what belongs to another process.
     "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-ignored", "wait4-options",
@@ -140,6 +131,7 @@ const NOT_YET: &[&str] = &[
 /// A program, and all that each run of it needs.
 struct Program {
     name: &'static str,
+    has_a_library: bool,
     launch: LaunchSpec,
     linux: NativeRecord,
 }
@@ -147,6 +139,7 @@ impl Program {
     fn new(case: &Case) -> Program {
         Program {
             name: case.name,
+            has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             launch: launch_case(case),
             linux: record_of(case, host()).expect("its record"),
         }
@@ -460,6 +453,10 @@ fn without_memory(call: Call) -> &'static [Came] {
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
+        // mmap(2), munmap(2) and mprotect(2) have it, for a mapping more than there may be.
+        Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
+        // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
+        Call::Brk => &[Came::Part],
         // These want none, or aren't written yet.
         Call::Wait4
         | Call::Waitid
@@ -482,10 +479,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::CloseRange
         | Call::Fstat
         | Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
         | Call::Kill
         | Call::Tkill
         | Call::RtSigaction
@@ -508,8 +501,10 @@ const fn exits(code: u32) -> End {
         code,
     }
 }
-/// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 21] = [
+/// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
+/// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
+/// ends were these.
+const AFTER: [(&str, &[End]); 33] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -521,6 +516,21 @@ const AFTER: [(&str, &[End]); 21] = [
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),
     ("orphans-crowd", &[exits(1), exits(5)]),
+    ("deepstack", &[exits(0), exits(1)]),
+    ("maps", &[exits(0), exits(1)]),
+    ("orders", &[exits(0), exits(1)]),
+    ("pages", &[exits(0), exits(1)]),
+    // They also write to what `brk` should have given them.
+    ("mappings", &[exits(0), exits(1), faults(11)]),
+    ("mappings-child", &[exits(0), exits(1), faults(11)]),
+    ("brkheapgrow", &[exits(0), exits(1), faults(11)]),
+    // They have a code of their own for `mmap` and `munmap`.
+    ("mmapanonreuse", &[exits(0), exits(43), ABORTS]),
+    ("mmapreuse", &[exits(0), exits(43), ABORTS]),
+    // They want `munmap` to work, and else they panic.
+    ("forksnapshot", &[exits(0), exits(101), ABORTS]),
+    ("mmaprecl", &[exits(0), exits(101), ABORTS]),
+    ("mmapzerofill", &[exits(0), exits(101), ABORTS]),
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
@@ -542,6 +552,12 @@ const AFTER: [(&str, &[End]); 21] = [
     ("often", &[exits(3), exits(4)]),
 ];
 const OTHERS: &[End] = &[exits(1)];
+/// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
+/// there is no child. Otherwise they say what a call has answered, and go on.
+const WITH_A_LIBRARY: &[End] = &[exits(0), ABORTS];
+/// abort(3). On Linux it ends the program with SIGABRT. Carrick can't send that yet, so the program goes on to what comes next in
+/// `abort`, and no program may do that. Whoever builds signals makes this SIGABRT.
+const ABORTS: End = faults(11);
 const fn faults(signal: u32) -> End {
     End {
         how: How::Faulted,
@@ -612,7 +628,12 @@ impl Ran {
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
-                let ends = its.map_or(OTHERS, |(_, ends)| ends);
+                let others = if program.has_a_library {
+                    WITH_A_LIBRARY
+                } else {
+                    OTHERS
+                };
+                let ends = its.map_or(others, |(_, ends)| ends);
                 // It may have come to its own end just before we ended it.
                 let is_ours = self.was_killed && end.how == How::Killed;
                 is_ours || ends.contains(&end)

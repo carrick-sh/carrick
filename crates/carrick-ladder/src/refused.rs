@@ -47,6 +47,8 @@ pub const NOT_ASKED_YET: &[&str] = &[
     "fresh",
     "groups",
     "manyfiles",
+    "mappings",
+    "mappings-child",
     "often",
     "orphans",
     "orphans-crowd",
