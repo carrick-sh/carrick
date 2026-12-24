@@ -203,12 +203,14 @@ carrick_wire::mistakes! {
     EachPageGoesDownItself => ["carrick-ladder a_fork_goes_down_once_for_a_turn"
         says "looks at frames for 2 MiB more"];
     /// A page is where the name of a page table should be, and whoever comes by takes that for "no table here". So a fork leaves
-    /// what lies below as it was, and the look at every entry after it doesn't see that either.
+    /// what lies below as it was, and the look at every entry after it doesn't see that either. And a space that ends keeps the
+    /// table that was there.
     APageAmongTablesIsPassedOver => [
         "carrick-ladder a_change_of_rights_stops_at_a_page_among_tables" says "went past a page",
         "carrick-ladder a_forks_own_check_stops_at_a_page_among_tables" says "went past a page",
         "carrick-ladder a_touch_stops_at_a_page_among_tables"
-            says "a table takes the place of another"];
+            says "a table takes the place of another",
+        "carrick-ladder the_end_of_a_space_stops_at_a_page_among_tables" says "went past a page"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
     /// A block has its frame, and only then there is no memory for its place in the list. So the frame goes back, and nobody
