@@ -97,6 +97,9 @@ const AGAIN: &str = "again";
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init"];
+/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
+/// one CPU it does as soon as they run, and with two it only nearly always does.
+const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// These may wait for ever once they have lost something, and on Linux too. So the test ends them then. Each has all ends of
 /// its pipes itself, so it never hears that nobody else has them.
 const NEVER_END: &[(&str, Lost)] = &[
@@ -105,6 +108,8 @@ const NEVER_END: &[(&str, Lost)] = &[
     // These wait for a word from each child.
     ("init", Lost::AChild),
     ("thousand", Lost::AChild),
+    // It waits until its child has one of its own.
+    ("regroup", Lost::AChild),
     // It writes to its child until the pipe is full.
     ("pingpong", Lost::AChild),
     // Two take turns, and nobody looks whether the word for that got through.
@@ -121,8 +126,8 @@ enum Lost {
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
-    // `mmap` finds another mistake first than Linux does.
-    "orders",
+    // It ignores SIGCHLD.
+    "regroup-ignored",
     // The rest of the pipes.
     "exitfork",  "pipes", "sleepers", "storm",
     // `execve`.
@@ -510,12 +515,13 @@ const fn faults(signal: u32) -> End {
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others exit with 1. If
 /// one has a library, nobody can say how it ends, because the library makes calls of its own.
-const AFTER: [(&str, &[End]); 14] = [
+const AFTER: [(&str, &[End]); 16] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("groups", &[exits(0), exits(1)]),
     ("maps", &[exits(0), exits(1)]),
     ("null", &[exits(0)]),
+    ("orders", &[exits(0), exits(1)]),
     ("pages", &[exits(0), exits(1)]),
     ("pingpong", &[exits(0), exits(1)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
@@ -525,6 +531,7 @@ const AFTER: [(&str, &[End]); 14] = [
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts.
     ("inherits", &[exits(0), exits(1)]),
+    ("regroup", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
     // It says how its child has ended, and then does the same.
     ("kills-fault", &[exits(1), faults(11)]),
@@ -927,7 +934,10 @@ fn everywhere(what: Stumble) {
         let each = programs.iter();
         let all: Vec<_> = each
             .flat_map(|program| [(program, 1), (program, 2)])
-            .filter(|(program, cpus)| *cpus == 2 || !ON_TWO.contains(&program.name))
+            .filter(|(program, cpus)| {
+                let elsewhere = if *cpus == 1 { ON_TWO } else { ON_ONE };
+                !elsewhere.contains(&program.name)
+            })
             .collect();
         let enough = AtomicBool::new(false);
         let only = env::var("CARRICK_ONLY").ok();
