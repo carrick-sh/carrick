@@ -3,14 +3,14 @@
 //! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the model `families`
 //! in `carrick-kernel` can run this very file.
 use carrick_kernel::ForkReady;
-use carrick_linux_abi::{Pid, WaitStatus};
+use carrick_linux_abi::{Pid, WaitStatus, Whom};
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
     Until,
 };
 use carrick_wire::{check, must, stop, wrong};
-use core::{mem, ptr};
+use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
 pub(crate) struct Families<S: Sys> {
@@ -88,12 +88,20 @@ enum Person<S: Sys> {
     /// It has ended, and nobody has waited for it.
     Left,
 }
+/// One of those whom a call means, in the hold of the family's lock that has found it.
+#[derive(Debug)]
+pub(crate) enum Found<T> {
+    Lives(T),
+    /// It has ended, and nobody has waited for it. `kill` finds it all the same, and a signal does nothing to it: kill(2).
+    Over,
+}
 /// So many children change their parent in one hold, because every other CPU may be waiting for the lock.
 const AT_ONCE: usize = 16;
 /// The highest number: proc_sys_kernel(5), `pid_max`.
 const HIGHEST: u32 = 4_194_303;
 /// The one that comes after it, as on real Linux (#4694). So the numbers below are given out only once.
 const AND_THEN: u32 = 300;
+const IS_A_NUMBER: &str = "a number is from 1 to the highest";
 
 impl<S: Sys> Known<S> {
     /// May somebody new have this number? That isn't the same as whether anybody is called so. A group keeps the number of the
@@ -108,7 +116,7 @@ impl<S: Sys> Known<S> {
         for _ in 0..HIGHEST {
             let after = next.get().saturating_add(1);
             let after = if after > HIGHEST { AND_THEN } else { after };
-            next = must(Pid::new(after), "a number is from 2 to the highest");
+            next = must(Pid::new(after), IS_A_NUMBER);
             if self.is_free(next) || wrong!(TwoHaveOneNumber) {
                 self.people.insert(place, next, Person::Comes);
                 self.last = next;
@@ -131,6 +139,15 @@ impl<S: Sys> Known<S> {
             Person::Lives { member, .. } => Some(member),
             Person::Comes | Person::Left => None,
         }
+    }
+    /// All whose numbers are from `first` to `last`, by their numbers.
+    fn between(&self, first: Pid, last: Pid) -> impl Iterator<Item = (Pid, &Person<S>)> {
+        let mut next = Some(first);
+        iter::from_fn(move || {
+            let (&pid, person) = self.people.starting_at(&next?)?;
+            next = Pid::new(pid.get().saturating_add(1));
+            (pid <= last).then_some((pid, person))
+        })
     }
     /// It has ended, and its parent hears of that in this same hold. Drop what comes back once the lock is open.
     #[must_use]
@@ -278,6 +295,51 @@ impl<S: Sys> Member<S> {
         (self.family.known).with(at, |known, _| match known.people.get(&self.pid) {
             Some(Person::Lives { parent, .. }) => *parent,
             Some(Person::Comes | Person::Left) | None => stop("a process that nobody knows asks"),
+        })
+    }
+    /// Everybody whom this process means by `whom`, as kill(2) has it. All of them are found in one hold of the family's lock, and
+    /// `each` is called in that hold. So a process that forks meanwhile does so before it or after it: its child is among them,
+    /// or its [`commit`](Member::commit) finds what `each` has left with the parent. Whoever is still to come isn't there yet.
+    ///
+    /// `Everybody` is neither this process nor the first one: kill(2), "Notes". Everybody is in the group that the first process
+    /// has made, until slice 5 has `setpgid`.
+    ///
+    /// Says whether there was anybody. If not, it's ESRCH.
+    #[cfg_attr(not(test), expect(dead_code, reason = "2.7: `kill`"))]
+    pub(crate) fn means(
+        &self,
+        at: &mut At<'_, Top>,
+        whom: Whom,
+        mut each: impl FnMut(&mut At<'_, FamilyL>, Pid, Found<&Ref<Member<S>>>),
+    ) -> bool {
+        let (first, last) = match whom {
+            Whom::One(one) => (one, one),
+            Whom::Group(group) if group.maker() != Pid::FIRST && !wrong!(AnyGroupIsOurs) => {
+                return false;
+            }
+            Whom::Group(_) | Whom::OwnGroup | Whom::Everybody => {
+                (Pid::FIRST, must(Pid::new(HIGHEST), IS_A_NUMBER))
+            }
+        };
+        let left_out = |pid| {
+            let first = pid == Pid::FIRST && !wrong!(EverybodyIsTheFirstToo);
+            let me = pid == self.pid && !wrong!(EverybodyIsMeToo);
+            whom == Whom::Everybody && (first || me)
+        };
+        self.family.known.with(at, |known, at| {
+            let mut anybody = false;
+            for (pid, person) in known.between(first, last) {
+                let found = match person {
+                    Person::Lives { member, .. } => Found::Lives(member),
+                    Person::Left if !wrong!(WhoeverIsOverIsNobody) => Found::Over,
+                    Person::Left | Person::Comes => continue,
+                };
+                if !left_out(pid) {
+                    anybody = true;
+                    each(at, pid, found)
+                }
+            }
+            anybody
         })
     }
     /// The family knows its first process from now on. A child's parent does that for it, in [`commit`](Member::commit).

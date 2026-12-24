@@ -45,4 +45,12 @@ carrick_wire::mistakes! {
     /// again.
     KilledForkKeepsTheNumber => ["carrick-ladder a_kill_beside_a_fork"
         says "a number is still taken"];
+    /// `kill` says ESRCH for a process that has ended and that nobody has waited for. Linux still finds it.
+    WhoeverIsOverIsNobody => ["carrick-guest-linux family::tests::whom_a_call_means" says "one by its number"];
+    /// `kill(-1)` reaches process 1, and with SIGKILL from outside that would end the container.
+    EverybodyIsTheFirstToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
+    /// `kill(-1)` reaches whoever has called it.
+    EverybodyIsMeToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
+    /// `kill` with a group that nobody is in reaches all processes.
+    AnyGroupIsOurs => ["carrick-guest-linux family::tests::whom_a_call_means" says "a group that nobody is in"];
 }

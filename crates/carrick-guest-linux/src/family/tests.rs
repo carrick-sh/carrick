@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
-use carrick_linux_abi::{ExitCode, Status};
+use carrick_linux_abi::{ExitCode, Group, Status};
 use carrick_mem::Bytes;
 use std::{iter, sync::LazyLock, vec::Vec};
 
@@ -324,6 +324,81 @@ fn after_the_highest_number() {
             all.into_iter()
                 .for_each(|child| first.never_comes(at, child));
             assert_eq!(taken(at, first), [])
+        })
+    })
+}
+/// Process 1, two of its children, and a grandchild. One child is over, and another number is only just taken by a fork. Each of the
+/// living asks for each kind of target.
+///
+/// Real Linux has found the same ones (6.12, x86-64), in a PID namespace with these processes.
+#[test]
+fn whom_a_call_means() {
+    alone("family::tests::whom_a_call_means", || {
+        first_process(|at, first| {
+            let [parent, over] = [(); 2].map(|_| has_a_child(at, first));
+            let child = has_a_child(at, &parent);
+            over.leaves(&mut at.lend(), end_of(over.pid));
+            let comes = first.expects(at).ok().expect("a number");
+            let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
+                let (mut lives, mut left) = (Vec::new(), Vec::new());
+                let anybody = me.means(at, whom, |_, pid, found| match found {
+                    Found::Lives(member) => {
+                        assert_eq!(member.pid, pid);
+                        lives.push(pid.get())
+                    }
+                    Found::Over => left.push(pid.get()),
+                });
+                assert_eq!(anybody, !(lives.is_empty() && left.is_empty()));
+                (lives, left)
+            };
+            let numbers = [first, &parent, &over, &child, comes.member()].map(|one| one.pid.get());
+            assert_eq!(numbers, [1, 2, 3, 4, 5]);
+            let none = || (Vec::new(), Vec::new());
+            for me in [first, &parent, &child] {
+                let of = |one: u32| {
+                    if one == 3 {
+                        (Vec::new(), [3].to_vec())
+                    } else {
+                        ([one].to_vec(), Vec::new())
+                    }
+                };
+                for one in 1..=4 {
+                    let got = found(at, me, Whom::One(pid(one)));
+                    assert_eq!(got, of(one), "one by its number")
+                }
+                for one in [5, 6, HIGHEST] {
+                    let got = found(at, me, Whom::One(pid(one)));
+                    assert_eq!(got, none(), "a number that nobody has yet")
+                }
+                let all = ([1, 2, 4].to_vec(), [3].to_vec());
+                let ours = Whom::Group(Group::made_by(Pid::FIRST));
+                assert_eq!(found(at, me, Whom::OwnGroup), all, "one's own group");
+                assert_eq!(found(at, me, ours), all, "the group of process 1");
+                let another = Whom::Group(Group::made_by(parent.pid));
+                assert_eq!(found(at, me, another), none(), "a group that nobody is in");
+                let mut others = all;
+                others.0.retain(|one| ![1, me.pid.get()].contains(one));
+                assert_eq!(
+                    found(at, me, Whom::Everybody),
+                    others,
+                    "everybody but process 1 and oneself"
+                )
+            }
+            first.never_comes(at, comes);
+            first.forgets(at, over.pid);
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&Who::One(over.pid)));
+            for one in [child, parent] {
+                one.leaves(&mut at.lend(), end_of(one.pid));
+            }
+            for one in [4, 2] {
+                let _ = first
+                    .children
+                    .with(at, |all, _| all.take(&Who::One(pid(one))));
+                first.forgets(at, pid(one))
+            }
+            assert_eq!(taken(at, first), []);
         })
     })
 }
