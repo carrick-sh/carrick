@@ -44,6 +44,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "the_heap_grows_and_shrinks" => the_heap_grows_and_shrinks(cx),
         "a_heap_that_meets_a_mapping" => a_heap_that_meets_a_mapping(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
+        "alike_neighbours_are_one" => alike_neighbours_are_one(cx),
         "every_cpu_cuts_one_space" => every_cpu_cuts_one_space(cx),
         "unmap_beside_a_copy" => unmap_beside_a_copy(cx),
         "a_mapping_takes_anothers_place" => a_mapping_takes_anothers_place(cx),
@@ -1106,6 +1107,61 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
         cx.round_done();
     }
 }
+/// How many pieces of its own memory the kernel has out.
+fn pieces(cx: &mut Cx) -> u64 {
+    cx.drain();
+    out(Count::PieceOut, Count::PieceBack)
+}
+/// Mappings side by side that are alike are one. So the list doesn't grow for good with what a program changes and changes
+/// back, whatever comes first, and what goes for one long mapping goes for them together.
+pub fn alike_neighbours_are_one(cx: &mut Cx) {
+    alone(cx, pages_that_change_and_change_back)
+}
+fn pages_that_change_and_change_back(cx: &mut Cx) {
+    const PAGES: usize = 1024;
+    let place = |page: usize| va((1 << 21) + (page * PAGE) as u64);
+    let page = |page: usize| range(place(page), 1);
+    let space = Active::own(cx);
+    map(cx, &space, Some(place(0)), PAGES, WRITE).expect("room");
+    let one = pieces(cx);
+    for n in 0..PAGES {
+        protect(cx, &space, page(n), Some(READ)).expect("it's mapped");
+        protect(cx, &space, page(n), Some(WRITE)).expect("it's mapped");
+    }
+    assert_eq!(pieces(cx), one, "pieces for pages that are as they were");
+    // From its middle on, up and down.
+    let from_the_middle = || (0..PAGES / 2).flat_map(|n| [PAGES / 2 + n, PAGES / 2 - 1 - n]);
+    for to in [READ, WRITE] {
+        for n in from_the_middle() {
+            protect(cx, &space, page(n), Some(to)).expect("it's mapped")
+        }
+        assert_eq!(pieces(cx), one, "pieces once all pages are alike again")
+    }
+    for n in from_the_middle().step_by(3).chain(from_the_middle()) {
+        map(cx, &space, Some(place(n)), 1, WRITE).expect("room");
+    }
+    assert_eq!(pieces(cx), one, "pieces for new pages where old ones were");
+    // Those that aren't alike stay apart.
+    let other = |n: &usize| n % 2 == 1;
+    for n in (0..PAGES).filter(other) {
+        protect(cx, &space, page(n), Some(READ)).expect("it's mapped")
+    }
+    assert_eq!(pieces(cx) - one, PAGES as u64 - 1, "pieces for unlike ones");
+    protect(cx, &space, range(place(0), PAGES), Some(READ)).expect("it's mapped");
+    assert_eq!(pieces(cx), one, "pieces after one change of all");
+    unmap(cx, &space, range(place(0), PAGES)).expect("a whole one");
+
+    // Nobody can write to either yet, and both together are longer than all memory.
+    let Pages(all) = OneEach::memory().frames.all();
+    let (first, second) = (range(place(0), all), range(place(all), all));
+    map(cx, &space, Some(second.start), all, READ).expect("room");
+    map(cx, &space, Some(first.start), all, READ).expect("room");
+    let together = protect(cx, &space, range(first.start, 2 * all), Some(WRITE));
+    assert_eq!(together, Err(MapError::NoMemory), "two that are one");
+    for alone in [first, second] {
+        protect(cx, &space, alone, Some(WRITE)).expect("there is memory for each")
+    }
+}
 /// How many bytes the heap has once its end has been asked to be there.
 fn move_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
     let end = space.move_heap(&mut cx.at, &cx.me, Some(to));
@@ -1209,13 +1265,16 @@ fn a_long_heap(cx: &mut Cx) {
     assert_eq!(none, None, "nobody has begun it");
     space.begin_heap(&mut cx.at, &cx.me, start);
     map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
-    let pieces = || out(Count::PieceOut, Count::PieceBack);
     assert_eq!(move_heap(cx, &space, start, place(1)), bytes(1));
-    let one = pieces();
+    let one = pieces(cx);
     for page in 2..PAGES {
         assert_eq!(move_heap(cx, &space, start, place(page)), bytes(page));
     }
-    assert_eq!(pieces(), one, "a heap takes more for each page it grows by");
+    assert_eq!(
+        pieces(cx),
+        one,
+        "a heap takes more for each page it grows by"
+    );
     for (to, what) in [
         (place(PAGES), "it touches the other one"),
         (va(place(PAGES - 1).get() + 1), "a byte is a page"),
@@ -1252,8 +1311,8 @@ fn a_long_heap(cx: &mut Cx) {
     );
 }
 /// One mapping, whose pages belong to the CPUs in turn. Each does what it likes with its own, all at the same time,
-/// and finds there what it left. So a change may cut what another CPU is just cutting too. Nothing puts two parts
-/// together again, so that is over after some steps, and a round has only a few.
+/// and finds there what it left. So a change may cut what another CPU is just cutting too, or join it with what is beside
+/// it.
 pub fn every_cpu_cuts_one_space(cx: &mut Cx) {
     const EACH: usize = 12;
     let space = Active::shared(cx);

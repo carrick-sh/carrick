@@ -90,9 +90,11 @@ carrick_wire::mistakes! {
     /// A heap ends inside a page now, and what it still has there is gone.
     TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
         says "of a heap after step"];
-    /// Each time the heap grows, the list of mappings gets longer.
-    EachPageOfAHeapIsAMapping => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
-        says "a heap takes more for each page it grows by"];
+    /// Two mappings side by side that are alike stay two. So the list gets longer with each page that a heap grows by, or whose
+    /// rights change and change back.
+    NeighboursStayApart => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
+        says "a heap takes more for each page it grows by",
+        "carrick-ladder rows::alike_neighbours_are_one" says "pieces for pages that are as they were"];
     /// A child's heap has no beginning and no end.
     AChildHasNoHeap => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it has a heap"];
     /// A program gets more memory at once than the machine has.

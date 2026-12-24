@@ -50,6 +50,11 @@ enum Holds {
     Private,
 }
 impl Mapping {
+    /// Whether the two are alike in all but their places.
+    fn is_like(&self, other: &Mapping) -> bool {
+        let what = |of: &Mapping| (of.rights, of.promise, of.holds);
+        what(self) == what(other)
+    }
     /// Whether so many of its pages may get these rights.
     fn may_get<S: Sys>(&self, to: Option<Rights>, pages: Pages) -> Result<(), MapError> {
         let writes = |rights: Option<Rights>| rights.is_some_and(|rights| rights.write);
@@ -256,36 +261,37 @@ impl<S: Sys> Layout<S> {
         self.at(range.start)
             .is_some_and(|(at, m)| end_of(at, m.pages) >= end_of(range.start, range.pages))
     }
-    /// So many more pages at `range`, where nothing is. They go on with the mapping that ends there, if that is alike. So one
-    /// that grows page by page stays one, however often it does.
-    fn grow(
-        &mut self,
-        at: &mut At<'_, LayoutL>,
-        range: VaRange,
-        rights: Rights,
-    ) -> Result<(), NoMemory> {
-        let promise = Promise::Wanted;
-        let below = self.mappings.up_to(&range.start);
-        let goes_on = below.is_some_and(|(at, mapping)| {
-            end_of(*at, mapping.pages) == range.start.get()
-                && mapping.holds == Holds::Private
-                && (mapping.rights, mapping.promise) == (Some(rights), promise)
-        });
-        let below = below.map(|(at, _)| *at);
-        if let Some(below) = below.filter(|_| goes_on && !wrong!(EachPageOfAHeapIsAMapping)) {
-            let (room, mut mapping) = must(self.mappings.take(&below), "it was there just now");
-            mapping.pages.0 += range.pages.0;
-            self.mappings.insert(room, below, mapping);
-            return Ok(());
+    /// Puts one where nothing is. If the one below is alike, they are one from now on. For the one above there is
+    /// [`join`](Layout::join), because whoever goes over several mappings isn't there yet.
+    fn put(&mut self, room: Room<S>, start: UserVa, mapping: Mapping) {
+        let old = self.mappings.insert(room, start, mapping);
+        check(old.is_none(), "a mapping takes the place of another");
+        self.join(start.get())
+    }
+    /// If two alike mappings meet here, they are one from now on. So the list is only as long as what is in it. Linux does
+    /// that too, and a program can tell.
+    ///
+    /// Bare: an address that may be just behind the user half.
+    fn join(&mut self, at: u64) {
+        if wrong!(NeighboursStayApart) {
+            return;
         }
-        let mapping = Mapping {
-            pages: range.pages,
-            rights: Some(rights),
-            promise,
-            holds: Holds::Private,
+        let before = at.checked_sub(PAGE as u64).and_then(UserVa::new);
+        let (Some(before), Some(at)) = (before, UserVa::new(at)) else {
+            return;
         };
-        self.mappings.insert(Vacant::new(at)?, range.start, mapping);
-        Ok(())
+        let below = self.at(before).map(|(start, below)| (start, *below));
+        let above = self.mappings.get(&at).copied();
+        let (Some((start, below)), Some(above)) = (below, above) else {
+            return;
+        };
+        if below.is_like(&above) {
+            self.mappings.remove(&at);
+            let (room, _) = must(self.mappings.take(&start), "it was there just now");
+            let pages = Pages(below.pages.0 + above.pages.0);
+            self.mappings
+                .insert(room, start, Mapping { pages, ..below });
+        }
     }
     /// Which ends of `range` are inside a mapping. That one is cut there.
     fn cuts(&self, range: VaRange) -> [bool; 2] {
@@ -639,7 +645,8 @@ impl<S: Sys> Space<S> {
                 Where::IfFree(_) | Where::Over(_) => range,
             };
             self.take_out(at, layout, range)?;
-            layout.mappings.insert(room, range.start, mapping);
+            layout.put(room, range.start, mapping);
+            layout.join(range.end());
             Ok(range.start)
         })
     }
@@ -698,7 +705,13 @@ impl<S: Sys> Space<S> {
                 return Err(MapError::Taken);
             }
             Promise::Wanted.can_be_kept::<S>(pages)?;
-            layout.grow(at, VaRange { start, pages }, HEAP)?
+            let mapping = Mapping {
+                pages,
+                rights: Some(HEAP),
+                promise: Promise::Wanted,
+                holds: Holds::Private,
+            };
+            layout.put(Vacant::new(at)?, start, mapping)
         } else if new < old {
             let gone = VaRange { start: new, pages };
             if layout.first_in(gone).is_none() && !wrong!(TheHeapGivesBackNothing) {
@@ -794,7 +807,7 @@ impl<S: Sys> Space<S> {
             let ends = layout.cuts(range).into_iter().filter(|cut| *cut).count();
             let mut rooms = Rooms::new(at, ends)?;
             let mut old = Shootdown::new(self);
-            let mut next = Some(range);
+            let (mut next, mut end) = (Some(range), range.start.get());
             let mut done = Ok(());
             while let Some(range) = next {
                 done = layout.may_all_get(range, to);
@@ -805,13 +818,11 @@ impl<S: Sys> Space<S> {
                 let (start, mut mapping) = must(taken, "its first page is mapped");
                 self.change(at, &layout.front, start, &mapping, to, &mut old);
                 mapping.rights = to;
-                let pages = Pages(range.pages.0 - mapping.pages.0);
-                next = (pages.0 > 0).then(|| VaRange {
-                    start: page_of(range, mapping.pages.0),
-                    pages,
-                });
-                layout.mappings.insert(rooms.get(), start, mapping);
+                next = behind(range, mapping.pages);
+                layout.put(rooms.get(), start, mapping);
+                end = end_of(start, mapping.pages)
             }
+            layout.join(end);
             old.release(at);
             done
         })

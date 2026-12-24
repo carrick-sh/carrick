@@ -125,6 +125,7 @@ mod rows {
         the_heap_grows_and_shrinks: 40;
         a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
+        alike_neighbours_are_one: 2;
         every_cpu_cuts_one_space: 180;
         unmap_beside_a_copy: 500;
         a_mapping_takes_anothers_place: 500;
@@ -850,7 +851,7 @@ fn a_protect_that_fails_changes_nothing() {
         })
     })
 }
-/// Two mappings lose what lies side by side in them. Each keeps its other end, so the list doesn't get longer.
+/// Two mappings, which aren't alike, lose what lies side by side in them. Each keeps its other end, so the list doesn't get longer.
 #[test]
 fn two_cut_mappings_need_no_memory() {
     alone("two_cut_mappings_need_no_memory", || {
@@ -858,8 +859,8 @@ fn two_cut_mappings_need_no_memory() {
             let mut hoard = Hoard(Default::default());
             for size in 0..hoard.0.len() {
                 let space = Active::own(cx);
-                for first in [0, 4] {
-                    map(cx, &space, Some(pages(first, 4).start), 4, WRITE).expect("room");
+                for (first, rights) in [(0, WRITE), (4, READ)] {
+                    map(cx, &space, Some(pages(first, 4).start), 4, rights).expect("room");
                 }
                 hoard.leave(&mut cx.at, Some((size, 0)));
                 let (gone, _) = Refuse::From(0).during(|| unmap(cx, &space, pages(2, 4)));

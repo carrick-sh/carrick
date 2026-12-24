@@ -20,6 +20,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("the_heap_grows_and_shrinks"),
     each_cpu("a_heap_that_meets_a_mapping"),
     each_cpu("a_mapping_is_cut_anywhere"),
+    each_cpu("alike_neighbours_are_one"),
     each_cpu("every_cpu_cuts_one_space"),
     each_cpu("unmap_beside_a_copy"),
     each_cpu("a_mapping_takes_anothers_place"),

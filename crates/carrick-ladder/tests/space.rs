@@ -84,6 +84,10 @@ fn a_mapping_is_cut_anywhere() {
     passes("a_mapping_is_cut_anywhere", 300);
 }
 #[test]
+fn alike_neighbours_are_one() {
+    passes("alike_neighbours_are_one", 20);
+}
+#[test]
 fn every_cpu_cuts_one_space() {
     passes("every_cpu_cuts_one_space", 1_800);
 }
