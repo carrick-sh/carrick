@@ -121,6 +121,18 @@
     "category": "linux",
     "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime."
   },
+  "clocknanosleepcpu": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `clock_nanosleep` in `crates/carrick-ladder/programs`."
+  },
+  "clone3args": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `clone3` in `crates/carrick-ladder/programs`."
+  },
+  "clonebasic": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `clone` in `crates/carrick-ladder/programs`."
+  },
   "container_gate": {
     "slice": "later",
     "needs": [
@@ -197,9 +209,25 @@
     ],
     "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
   },
+  "futexextra": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
+  },
   "futexpilock": {
     "slice": "later",
     "note": "Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for."
+  },
+  "futexprivatewakeexact": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
+  },
+  "futexrequeue": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
+  },
+  "futexwakeexact": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
   },
   "getrandomflags": {
     "action": "leave",

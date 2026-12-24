@@ -14,6 +14,9 @@ use std::{
     fs,
 };
 
+/// Slices of which we only have programs from the manual pages so far. The old carrick's come when somebody has looked through them.
+const ONLY_OURS: [u8; 1] = [5];
+
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
 fn the_lists_are_the_page() {
@@ -24,6 +27,14 @@ fn the_lists_are_the_page() {
         let cases = old.map(|case| case.program);
         let not_ready = early.not_ready.iter().map(|&(name, _)| name);
         let ours: BTreeSet<&str> = cases.chain(not_ready).collect();
+        if ONLY_OURS.contains(&early.slice) {
+            assert!(
+                ours.is_empty(),
+                "slice {}: {ours:?}, so it isn't in ONLY_OURS any more",
+                early.slice
+            );
+            continue;
+        }
         assert_eq!(ours, query, "slice {}: ours, and the page's", early.slice);
         let built: BTreeSet<&str> = early.programs.iter().map(|spec| spec.name).collect();
         for (name, why) in early.not_ready {

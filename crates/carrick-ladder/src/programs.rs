@@ -622,6 +622,8 @@ pub fn programs_dir() -> PathBuf {
 
 /// What the programs from the manual pages have in common.
 const SHARED: &str = "shared.rs";
+/// What those about signals, threads and limits have in common beside it.
+const SHARED_SIGNALS: &str = "shared_signals.rs";
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
@@ -663,7 +665,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` beside it. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` and `SHARED_SIGNALS` beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
@@ -673,7 +675,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
             fs::create_dir_all(&folder)?;
             let source = format!("{}.rs", spec.name);
-            for file in [SHARED, &source] {
+            for file in [SHARED, SHARED_SIGNALS, &source] {
                 fs::copy(programs_dir().join(file), folder.join(file))?;
             }
             compile(spec, arch, &folder, &source, "0x400000", false)

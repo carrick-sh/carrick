@@ -1,9 +1,9 @@
 //! What the programs from the manual pages need beside their questions. `programs::build` puts this file beside each program, and
 //! `mod shared;` takes it in. Nobody needs all of it.
 //!
-//! **A program always ends, and it says what was wrong,** whatever a kernel answers. So what a question is about is printed as it
-//! came, also if it's an error. A call that the program can't do without goes through [`must`]. And a process that waits for
-//! another one hears if that is gone, because each side of a [`Pipe`] closes the end that it doesn't use.
+//! **A program ends and says what was wrong if a kernel doesn't have one of its calls.** What a question is about is printed as it
+//! came, errors too. What the program can't do without goes through [`must`]. Whoever waits at a [`Pipe`] hears if the other side is
+//! gone, because each closes the end that it doesn't use. Whoever waits for a signal doesn't: if that never comes, only a limit helps.
 #![allow(dead_code)]
 
 use core::{
@@ -65,7 +65,7 @@ pub fn no_such_part() -> ! {
 }
 
 /// The number of each call on x86-64 and on arm64, as the `libc` crate has them.
-const fn number(x86: u64, arm: u64) -> u64 {
+pub const fn number(x86: u64, arm: u64) -> u64 {
     if cfg!(target_arch = "x86_64") {
         x86
     } else {
@@ -124,7 +124,7 @@ pub fn exit(code: u64) -> ! {
 }
 /// The program can't go on. It says in which of its lines that was, and why.
 #[track_caller]
-fn stop(why: &[u8], answer: i64) -> ! {
+pub fn stop(why: &[u8], answer: i64) -> ! {
     say(
         b"this program can't go on. It has come to line ",
         Location::caller().line().into(),
@@ -270,7 +270,7 @@ impl Pipe {
         self.reader().close()
     }
 }
-pub struct Reader(u64);
+pub struct Reader(pub u64);
 impl Reader {
     /// What `read` has answered, and the number.
     fn read(&self) -> (i64, i64) {
@@ -296,7 +296,7 @@ impl Reader {
         must(call(CLOSE, [self.0]));
     }
 }
-pub struct Writer(u64);
+pub struct Writer(pub u64);
 impl Writer {
     #[track_caller]
     pub fn give(&self, number: i64) {
@@ -309,4 +309,12 @@ impl Writer {
     pub fn close(self) {
         must(call(CLOSE, [self.0]));
     }
+}
+
+/// For a program whose children end by a fault: there is no core dump of this process, nor of those that it starts from now on.
+/// Some machines call a program of theirs for each one, and it still works on them when the next ones come: core(5), prctl(2).
+#[track_caller]
+pub fn no_core_dumps() {
+    const PR_SET_DUMPABLE: u64 = 4;
+    must(call(PRCTL, [PR_SET_DUMPABLE, 0]));
 }

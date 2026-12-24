@@ -23,14 +23,21 @@ pub struct Early {
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
-pub const SLICES: &[Early] = &[SLICE_3, SLICE_4];
+pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
 pub const CPUS_DIFFER: &[&str] = &[];
 
-/// Every program that is only recorded.
+/// Every program that is only recorded, once. One can have cases of several slices.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    SLICES.iter().flat_map(|early| early.programs)
+    SLICES.iter().enumerate().flat_map(|(at, early)| {
+        let before = SLICES[..at].iter().flat_map(|early| early.programs);
+        let others: Vec<_> = before.map(|spec| spec.name).collect();
+        early
+            .programs
+            .iter()
+            .filter(move |spec| !others.contains(&spec.name))
+    })
 }
 impl Early {
     /// All its cases on this CPU.
@@ -122,12 +129,14 @@ const SLICE_3: Early = Early {
 const fn four(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice4"))
 }
-const ANEW: &str = "it is left out, to be written anew from the manual pages";
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[
         four("altstacktid"),
         four("clockgetres"),
+        linux("clock_nanosleep"),
+        linux("clone"),
+        linux("clone3"),
         four("clonefsumask"),
         four("execpipe"),
         four("exitgroupmainthreads"),
@@ -136,6 +145,7 @@ const SLICE_4: Early = Early {
         four("forkexecpthread"),
         four("forkfpreclaim"),
         four("forkstackstorm"),
+        linux("futex"),
         four("futexdeadline"),
         four("futexrealtime"),
         four("manythreads"),
@@ -159,6 +169,34 @@ const SLICE_4: Early = Early {
     cases: &[
         Case::plain("altstacktid"),
         Case::plain("clockgetres"),
+        Case::plain("clock_nanosleep"),
+        Case {
+            name: "clock_nanosleep-threads",
+            args: &["threads"],
+            ..Case::plain("clock_nanosleep")
+        },
+        Case::plain("clone"),
+        Case {
+            name: "clone-parent",
+            args: &["parent"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-shares",
+            args: &["shares"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-threads",
+            args: &["threads"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-vfork",
+            args: &["vfork"],
+            ..Case::plain("clone")
+        },
+        Case::plain("clone3"),
         Case::plain("clonefsumask"),
         Case::plain("execpipe"),
         Case::plain("exitgroupmainthreads"),
@@ -167,6 +205,32 @@ const SLICE_4: Early = Early {
         Case::plain("forkexecpthread"),
         Case::plain("forkfpreclaim"),
         Case::plain("forkstackstorm"),
+        Case::plain("futex"),
+        Case {
+            name: "futex-pi",
+            args: &["pi"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-pi-mistakes",
+            args: &["pi-mistakes"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-processes",
+            args: &["processes"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-robust",
+            args: &["robust"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-threads",
+            args: &["threads"],
+            ..Case::plain("futex")
+        },
         Case::plain("futexdeadline"),
         Case::plain("futexrealtime"),
         Case::plain("manythreads"),
@@ -187,15 +251,34 @@ const SLICE_4: Early = Early {
         Case::plain("vforkvmshare"),
         Case::plain("waitidcputime"),
     ],
-    not_ready: &[
-        ("clocknanosleepcpu", ANEW),
-        ("clone3args", ANEW),
-        ("clonebasic", ANEW),
-        ("futexextra", ANEW),
-        ("futexprivatewakeexact", ANEW),
-        ("futexrequeue", ANEW),
-        ("futexwakeexact", ANEW),
+    not_ready: &[],
+};
+const SLICE_5: Early = Early {
+    slice: 5,
+    programs: &[linux("clock_nanosleep"), linux("clone"), linux("futex")],
+    cases: &[
+        Case {
+            name: "clock_nanosleep-signals",
+            args: &["signals"],
+            ..Case::plain("clock_nanosleep")
+        },
+        Case {
+            name: "clone-pidfd",
+            args: &["pidfd"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-signals",
+            args: &["signals"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "futex-signals",
+            args: &["signals"],
+            ..Case::plain("futex")
+        },
     ],
+    not_ready: &[],
 };
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
