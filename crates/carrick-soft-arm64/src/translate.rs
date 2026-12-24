@@ -424,6 +424,17 @@ pub(crate) fn is_store_exclusive(i: &GuestInstruction) -> bool {
 /// of it can run on the host unchanged but for the base register: only
 /// register instructions and conditional branches that leave the window lie
 /// between the two, and the base register survives.
+/// A register that no instruction of a window names. It holds the host's address while the window runs. Without one, the
+/// window takes the slow way.
+fn free_register(window: &[GuestInstruction]) -> Option<u32> {
+    let named = window.iter().fold(0u32, |set, i| {
+        [0, 5, 10, 16]
+            .iter()
+            .fold(set, |set, at| set | 1 << ((i.word >> at) & 31))
+    });
+    (0..29).rev().find(|r| named & (1 << r) == 0)
+}
+
 fn exclusive_window(
     head: GuestInstruction,
     mut next: impl FnMut(ProgramCounter) -> Option<GuestInstruction>,
@@ -463,7 +474,8 @@ fn exclusive_window(
                 let leaves = targets
                     .iter()
                     .all(|t: &ProgramCounter| t.0 <= head.pc.0 || t.0 > pc.0);
-                return (same && !overlaps && leaves).then_some(window);
+                let copied = same && !overlaps && leaves && free_register(&window).is_some();
+                return copied.then_some(window);
             }
             Instruction::SimdCopy(_) | Instruction::SimdCompute(_) => return None,
             _ => {}
@@ -1587,15 +1599,7 @@ impl Emitter {
         let Instruction::AtomicTransfer(load) = head.instruction else {
             return Err(TranslateError::Encoding(head.word));
         };
-        let named = window.iter().fold(0u32, |set, i| {
-            [0, 5, 10, 16]
-                .iter()
-                .fold(set, |set, at| set | 1 << ((i.word >> at) & 31))
-        });
-        let address = (0..29)
-            .rev()
-            .find(|r| named & (1 << r) == 0)
-            .ok_or(TranslateError::Encoding(head.word))?;
+        let address = free_register(window).ok_or(TranslateError::Encoding(head.word))?;
         let rn = gpr_number(load.base).unwrap_or(SP);
         let mut free = [9, 10, 11, 12]
             .into_iter()
@@ -2528,6 +2532,42 @@ mod inline_pair_tests {
         assert!(xzr_words.contains(&encode::movz(9, 0, 0)));
         for off in (0..DC_ZVA_BYTES).step_by(16) {
             assert!(xzr_words.contains(&encode::stp(31, 31, 9, off as i32)));
+        }
+    }
+
+    /// A window runs as it is only if the engine finds a register for the address. Then its load is copied. Otherwise it
+    /// leaves for Rust, alone.
+    #[test]
+    fn a_window_without_a_free_register_takes_the_slow_way() {
+        const POLICY: InlineAccessPolicy = InlineAccessPolicy {
+            native_atomics: true,
+            ..POLICY_UNALIGNED_DZE
+        };
+        // ldxr x1, [x0]; `count` times madd xa, xb, xc, xd with registers of their own; stxr w2, x1, [x0]
+        let window = |count: u32| {
+            let mut words = Vec::from([0xc85f_7c01]);
+            words.extend((0..count).map(|n| {
+                let [d, n, m, a] = [0, 1, 2, 3].map(|i| (3 + 4 * n + i).min(28));
+                0x9b00_0000 | m << 16 | a << 10 | n << 5 | d
+            }));
+            words.push(0xc802_7c01);
+            words
+        };
+        for (count, copied) in [(0, true), (6, true), (7, false)] {
+            let words = window(count);
+            let start = ProgramCounter(0x1000);
+            let block = split_block_for_run(
+                start,
+                BlockLimits::default(),
+                ExceptionLevel::El0,
+                POLICY,
+                |pc| words.get((pc.0 - start.0) as usize / 4).copied(),
+            );
+            assert_eq!(block.window_at(start), copied, "{count} instructions");
+            let made = emit_block_for_run(&block, false).expect("a block, either way");
+            assert!(matches!(made.exits()[0], BlockExit::Handler(i) if i.pc() == start));
+            let whole = if copied { words.len() } else { 1 };
+            assert_eq!(block.instructions().len(), whole);
         }
     }
 }
