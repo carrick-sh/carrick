@@ -8,7 +8,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
+use carrick_mem::{About, Array, Map, NoMemory, Pooled, Ref, Side, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{StreamId, check, must, stop, wrong};
 use core::{iter, ops::ControlFlow, time::Duration};
@@ -189,14 +189,30 @@ impl<S: Sys> Clone for Entry<S> {
         }
     }
 }
-type Room<S> = Vacant<Fd, Entry<S>, S>;
-type Taken<S> = Map<Fd, Entry<S>, S>;
+type Room<S> = Vacant<Fd, Entry<S>, S, Run>;
+type Taken<S> = Map<Fd, Entry<S>, S, Run>;
+/// The highest numbers of a part of the table that lie side by side. All from the first to the last are taken, and the one
+/// below the first isn't, or it's in another part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Run {
+    first: Fd,
+    last: Fd,
+}
+impl<S: Sys> About<Fd, Entry<S>> for Run {
+    fn new(fd: &Fd, _: &Entry<S>, left: Option<&Run>, right: Option<&Run>) -> Run {
+        let below = left.filter(|left| after(left.last) == Some(*fd) || wrong!(ARunHidesAGap));
+        let first = below.map_or(*fd, |below| below.first);
+        match right {
+            None => Run { first, last: *fd },
+            Some(right) if after(*fd) == Some(right.first) => Run { first, ..*right },
+            Some(right) => *right,
+        }
+    }
+}
 /// Whoever changes it does that in [`insert`](Table::insert), [`take_out`](Table::take_out), [`fill`](Table::fill) or
 /// [`marks`](Table::marks). They change the copies too.
 struct Table<S: Sys> {
     all: Taken<S>,
-    /// Every number below this one is taken. So most searches for a free one begin at its end.
-    taken_below: Fd,
     /// How many of them are only reserved.
     ///
     /// Bare: a count of numbers.
@@ -656,7 +672,6 @@ impl<S: Sys> Table<S> {
     const fn new() -> Table<S> {
         Table {
             all: Map::new(),
-            taken_below: Fd::STDIN,
             reserved: 0,
             copies: Map::new(),
         }
@@ -732,9 +747,6 @@ impl<S: Sys> Table<S> {
         if let Entry::Reserved(_) = gone {
             self.reserved = self.reserved.saturating_sub(1)
         }
-        if !wrong!(CloseHidesTheNumber) {
-            self.taken_below = self.taken_below.min(fd)
-        }
         Some(gone)
     }
     fn file(&self, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno> {
@@ -762,23 +774,31 @@ impl<S: Sys> Table<S> {
             Some((fd, entry))
         })
     }
-    /// It walks up, one number after the other. If it starts where all are taken, it doesn't walk there again next time.
-    fn lowest_free(&mut self, Numbers { from, below }: Numbers) -> Option<Fd> {
-        let all_below = from <= self.taken_below || wrong!(GapIsForgotten);
-        let mut next = Some(from.max(self.taken_below));
+    /// It goes one way down, however many are taken.
+    fn lowest_free(&self, Numbers { from, below }: Numbers) -> Option<Fd> {
+        // All from `from` up to this one are taken, but perhaps not itself.
+        let mut free = Some(from);
         if wrong!(NumberFromTheTop) {
-            next = next.max(self.each().last().and_then(|(fd, _)| after(fd)))
+            free = free.max(self.each().last().and_then(|(fd, _)| after(fd)))
         }
-        while let Some(fd) = next.filter(|fd| is_below(*fd, below)) {
-            if all_below {
-                self.taken_below = fd
+        if wrong!(EachNumberIsLookedAt) {
+            while free.is_some_and(|fd| self.all.get(&fd).is_some()) {
+                free = free.and_then(after)
             }
-            if self.all.get(&fd).is_none() {
-                return Some(fd);
-            }
-            next = after(fd)
         }
-        None
+        self.all.go_down(|fd, left| {
+            let Some(at) = free.filter(|at| at <= fd) else {
+                return Side::Right;
+            };
+            let reaches = |run: &Run| run.first <= at && after(run.last) == Some(*fd);
+            if at == *fd || left.is_some_and(reaches) {
+                free = after(*fd);
+                Side::Right
+            } else {
+                Side::Left
+            }
+        });
+        free.filter(|fd| is_below(*fd, below))
     }
     /// How many are copied in the next hold, if that begins here.
     ///
@@ -825,7 +845,6 @@ impl<S: Sys> Table<S> {
         let whole = must(self.copies.remove(&nth), "a fork has lost its copy");
         Ok(Table {
             all: whole.all,
-            taken_below: self.taken_below,
             reserved: self.reserved,
             copies: Map::new(),
         })

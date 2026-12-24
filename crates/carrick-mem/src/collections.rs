@@ -211,9 +211,12 @@ pub(crate) struct Entry<K, V, S: Sys, A> {
 }
 type Owned<K, V, S, A> = Own<Entry<K, V, S, A>, S>;
 pub(crate) type Tree<K, V, S, A> = Option<Owned<K, V, S, A>>;
+/// Of an entry.
 #[derive(Clone, Copy)]
-enum Side {
+pub enum Side {
+    /// Lower keys.
     Left,
+    /// Higher keys.
     Right,
 }
 impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
@@ -365,6 +368,19 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         best
     }
+    /// One way down from the top, for whoever looks for something that isn't a key. `turn` hears the key of each entry on the
+    /// way and what is known about all below it that is lower, and says where to go on.
+    pub fn go_down(&self, mut turn: impl FnMut(&K, Option<&A>) -> Side) {
+        let mut place = &self.top;
+        while let Some(entry) = place {
+            S::step();
+            let left = entry.left.as_ref().map(|left| &left.about);
+            place = match turn(&entry.key, left) {
+                Side::Left => &entry.left,
+                Side::Right => &entry.right,
+            }
+        }
+    }
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.take(key).map(|(_, v)| v)
     }
@@ -509,6 +525,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
     fn drop(&mut self) {
         let mut tree = self.top.take();
         while let Some(mut entry) = tree {
+            S::step();
             tree = match entry.left.take() {
                 Some(mut left) => {
                     entry.left = left.right.take();

@@ -6,12 +6,12 @@ carrick_wire::mistakes! {
     /// A new descriptor gets a number above all others, and not the lowest free one.
     NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
         says "from 2 on"];
-    /// A closed number isn't found again, because the search begins above it.
-    CloseHidesTheNumber => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+    /// Some numbers count as taken, although one between them is free. So nobody gets that one.
+    ARunHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
         says "the lowest from"];
-    /// After a search from a higher number, the free ones below it count as taken.
-    GapIsForgotten => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
-        says "the lowest from"];
+    /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
+    EachNumberIsLookedAt => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
+        says "too many steps"];
     /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
@@ -43,8 +43,9 @@ carrick_wire::mistakes! {
     ACopyPassesOverWhatIsReserved => ["carrick-guest-linux descriptors::tests::a_file_comes_beside_a_fork"
         says "a reserved number stays"];
     /// However many there are, a fork copies all of them in one hold of the lock.
-    CopyInOneHold => ["carrick-guest-linux descriptors::tests::a_copy_of_very_many"
-        says "in one hold"];
+    CopyInOneHold => [
+        "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];
