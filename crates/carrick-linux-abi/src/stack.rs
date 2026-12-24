@@ -53,7 +53,7 @@ impl AuxKey {
     pub const EGID: AuxKey = AuxKey(14);
     /// Where the CPU's name is.
     pub const PLATFORM: AuxKey = AuxKey(15);
-    /// What the CPU can do. What each bit means depends on the CPU.
+    /// What the CPU can do: [`CpuCan`].
     pub const HWCAP: AuxKey = AuxKey(16);
     /// How many of the units of times(2) are a second.
     pub const CLKTCK: AuxKey = AuxKey(17);
@@ -61,6 +61,23 @@ impl AuxKey {
     pub const SECURE: AuxKey = AuxKey(23);
     /// Where 16 random bytes are.
     pub const RANDOM: AuxKey = AuxKey(25);
+    pub const HWCAP2: AuxKey = AuxKey(26);
+}
+
+/// What a program is told that the CPU can do. What each bit means depends on the CPU. Whatever is `None` is left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuCan {
+    /// `AT_HWCAP`.
+    pub first: Option<Word>,
+    /// `AT_HWCAP2`.
+    pub second: Option<Word>,
+}
+impl CpuCan {
+    fn entries(self) -> impl Iterator<Item = Aux> {
+        let all = [(AuxKey::HWCAP, self.first), (AuxKey::HWCAP2, self.second)];
+        let entry = |(key, value): (AuxKey, Option<Word>)| value.map(|value| Aux { key, value });
+        all.into_iter().filter_map(entry)
+    }
 }
 /// Every program is root's, until there are users (`DESIGN.md`, slice 3).
 const ROOT: Word = Word::ZERO;
@@ -68,15 +85,15 @@ const CLOCK_TICKS: Word = Word(100);
 
 /// All of it, for one program. The caller chooses the place.
 ///
-/// Linux also says more of what the CPU can do (`AT_HWCAP2` and up), which file the program came from
-/// (`AT_EXECFN`), where the vDSO is, how much room a signal needs, and how large the area of `rseq` is. We
-/// don't yet: a program that finds no such entry does without.
+/// Linux also says which file the program came from (`AT_EXECFN`), where the vDSO is, how much room a signal needs, how
+/// large the area of `rseq` is, and more of what the CPU can do (`AT_HWCAP3` and up, and on x86-64 `AT_HWCAP2`). We don't
+/// yet: a program that finds no such entry does without.
 #[derive(Clone, Copy)]
 pub struct FirstStack<'a> {
     payload: &'a Payload<'a>,
     program: &'a Program<'a>,
     platform: &'static CStr,
-    can: Option<Word>,
+    can: CpuCan,
     /// Bare: bytes that mean nothing to anybody.
     random: [u8; 16],
     /// From `sp` to the end.
@@ -93,15 +110,15 @@ pub struct FirstStack<'a> {
     strings: usize,
 }
 impl<'a> FirstStack<'a> {
-    /// `platform` is the CPU's name, and `can` what it can do: `AT_HWCAP`, which is left out if nobody knows. `random` is
-    /// for this program alone. `None` if it's all longer than a number can say.
+    /// `platform` is the CPU's name, and `can` what it can do. `random` is for this program alone. `None` if it's all longer
+    /// than a number can say.
     ///
     /// Bare: `random` means nothing to anybody.
     pub fn new(
         payload: &'a Payload<'a>,
         program: &'a Program<'a>,
         platform: &'static CStr,
-        can: Option<Word>,
+        can: CpuCan,
         random: [u8; 16],
     ) -> Option<FirstStack<'a>> {
         // How many arguments there are, and the two zeros.
@@ -112,10 +129,8 @@ impl<'a> FirstStack<'a> {
         }
         let used = [
             words.checked_mul(size_of::<u64>())?,
-            match can {
-                Some(_) => size_of::<[Aux; ENTRIES + 1]>(),
-                None => size_of::<[Aux; ENTRIES]>(),
-            },
+            size_of::<[Aux; ENTRIES]>(),
+            can.entries().count().checked_mul(size_of::<Aux>())?,
             random.len(),
             platform.to_bytes_with_nul().len(),
             strings,
@@ -158,12 +173,10 @@ impl<'a> FirstStack<'a> {
 
         to(bytes_of(&(args(self.payload).count() as u64)))?;
         self.lists(Word(first), &mut to)?;
-        let mut entry = |key, value| to(bytes_of(&Aux { key, value }));
-        if let Some(can) = self.can {
-            entry(AuxKey::HWCAP, can)?;
-        }
-        for (key, value) in &self.about(Word(random_at), Word(platform_at)) {
-            entry(*key, *value)?;
+        let about = self.about(Word(random_at), Word(platform_at));
+        let about = about.map(|(key, value)| Aux { key, value });
+        for entry in self.can.entries().chain(about) {
+            to(bytes_of(&entry))?;
         }
         to(zeros(self.zeros))?;
         to(&self.random)?;

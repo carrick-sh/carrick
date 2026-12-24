@@ -42,7 +42,9 @@ How far a program with a C library gets depends on the library, because `mmap` a
 - **Rust's standard library with musl:** five were run on carrick on x86-64, and each
   ended with SIGSEGV.
 
-An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
+An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
+arm64 host must have floating point, vectors, CRC32 and the atomic instructions of LSE,
+as every Mac with an M1 or newer has. The error names what is missing.
 
 ## Limits
 
@@ -147,6 +149,8 @@ the table above.
 |---|---|---|
 | **Addresses end at 47 bits, on every CPU** | Linux has 48 on arm64, and more on x86-64 too if the CPU has five levels of page tables. Here a program that is linked for a higher address doesn't start. A call with such an address answers EFAULT, and `arch_prctl` refuses it as a base with EPERM. The last page below 2^47 is refused too | Programs have the same addresses on both CPUs. And no code may run right beside the end of the lower half, where some CPUs make mistakes |
 | **The x86-64 CPU is always the same one** | `CPUID` describes an Intel CPU of the level x86-64-v3, on any host. AES, PCLMULQDQ, UMIP and a steady clock show if the host has them. Newer things are hidden, such as AVX-512 | Programs choose their code by it. So they choose the same on every host. And the kernel doesn't save the registers of AVX-512 |
+| **The arm64 CPU is always the same one** | `AT_HWCAP` and the ID registers say that it has floating point, vectors, CRC32 and the atomic instructions of LSE, on any host, and no more. `AT_HWCAP2` is 0. The registers for who made the CPU (`MIDR_EL1`) and for which one of them this is (`MPIDR_EL1`) say nothing. Linux tells of nearly all that the host's CPU has, and who made it | Programs choose their code by it. So they choose the same on every host. And the kernel doesn't keep what some of the other features need, such as the registers of SVE and the keys of pointer authentication |
+| **What the arm64 CPU doesn't tell of may work** | The host's own CPU also runs instructions that it hasn't told of, if they need nothing from the kernel. A program that just tries one may get its answer on one host, and SIGILL on another | A host's CPU can't be told to refuse them one by one |
 | **Addresses are the same in each run** | A program always finds its stack at the same address. One that can go anywhere is always 2^46 above the addresses in its file. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)) | A run that fails can be repeated exactly, and that is worth more while carrick is an experiment |
 | **Nothing at the lowest addresses** | A program with a part there doesn't start. On Linux the limit is a setting. Debian has the same number, and root may go below it | A null pointer must find nothing |
 | **Few segments** | A program with more than the limit doesn't start. Linux 6.12 has the same limit, and newer ones take more | Each part is compared with all the others, so a file with very many could keep the kernel busy |
@@ -179,10 +183,9 @@ Nobody has chosen these for good. Don't rely on them.
 | **Code that may only be executed** | A program can read it. On Linux that is a fault, if the CPU can tell the two apart |
 | **Old ways into the kernel on x86-64** | `int 0x80`, a jump to 32-bit code, and a call into the vsyscall page each end the program with SIGSEGV. Linux takes all three |
 | **More that `CPUID` hides** | RDRAND, RDTSCP, the CPU's name and the sizes of its caches, on every host ([#4715](https://github.com/carrick-sh/carrick/issues/4715)) |
-| **The CPU's ID registers on arm64** | A program that reads one with `mrs` gets SIGILL, and Linux answers. This is read from the code, and nobody has seen it ([#4711](https://github.com/carrick-sh/carrick/issues/4711)) |
 | **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64** | If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers |
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
-| **What a program can ask about its start** | The auxiliary vector has no `AT_HWCAP` on arm64, and on both CPUs no `AT_HWCAP2`, no `AT_EXECFN`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, and no vDSO |
+| **What a program can ask about its start** | The auxiliary vector has no `AT_EXECFN`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2` |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
 | **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |

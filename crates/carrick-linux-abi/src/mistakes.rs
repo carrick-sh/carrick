@@ -85,4 +85,8 @@ carrick_wire::mistakes! {
     NoProgramHeaders => [
         "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
         "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
+    /// An arm64 program that looks for a register that Linux keeps to itself finds 0 there.
+    EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
+    /// The auxiliary vector says that an arm64 CPU has AES, and its registers say that it doesn't.
+    TheVectorSaysMore => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
 }

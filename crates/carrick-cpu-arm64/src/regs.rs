@@ -1,5 +1,6 @@
 //! What a program can see of its CPU.
-use carrick_arch::{UserRegs, UserVa};
+use carrick_arch::{ReadsId, UserRegs, UserVa};
+use carrick_wire::wrong;
 
 /// The general registers. Any value is safe in any field: of `flags`, only the bits that a program
 /// can set for itself reach the CPU.
@@ -25,6 +26,22 @@ impl UserRegs for Regs {
     }
 }
 
+impl Regs {
+    /// The program goes on as if the CPU had done this read itself and found `value` there.
+    pub fn has_read(&mut self, read: ReadsId, value: u64) {
+        /// `PSTATE.BTYPE`: what kind of branch came last. Whatever isn't one wipes it.
+        const BRANCH_TYPE: u64 = 3 << 10;
+        // Number 31 is no register, and what goes there is gone.
+        if let Some(register) = self.general.get_mut(usize::from(read.into)) {
+            *register = value
+        }
+        if !wrong!(AReadComesAgain) {
+            self.pc = self.pc.wrapping_add(4);
+        }
+        self.flags &= !BRANCH_TYPE;
+    }
+}
+
 /// The vector registers and the thread pointer. A new program starts with zeros.
 #[repr(C)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,4 +50,31 @@ pub struct Extra {
     pub fpcr: u64,
     pub fpsr: u64,
     pub tpidr: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_arch::IdRegister;
+
+    #[test]
+    fn a_read_changes_one_register_and_goes_on() {
+        let at = |pc| UserVa::new(pc).unwrap();
+        let mut before = Regs::start(at(0x1000), at(0x2000));
+        before.flags = 0xf << 28 | 3 << 10;
+        for into in 0..32 {
+            let mut regs = before.clone();
+            let from = IdRegister(0);
+            regs.has_read(ReadsId { from, into }, 7);
+            let mut want = Regs {
+                pc: 0x1004,
+                flags: 0xf << 28,
+                ..before.clone()
+            };
+            if into < 31 {
+                want.general[usize::from(into)] = 7
+            }
+            assert_eq!(regs, want, "into {into}");
+        }
+    }
 }

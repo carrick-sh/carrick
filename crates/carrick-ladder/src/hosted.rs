@@ -10,7 +10,7 @@ use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, Payload, SegmentBase, Word, X86_64,
+    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, Payload, SegmentBase, Word, X86_64,
 };
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
@@ -60,8 +60,11 @@ impl LinuxRegs for FakeRegs {
     const MACHINE: Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
     /// Nothing that Linux has a name for.
-    fn can() -> Option<Word> {
-        Some(Word::ZERO)
+    fn can() -> CpuCan {
+        CpuCan {
+            first: Some(Word::ZERO),
+            second: None,
+        }
     }
     #[expect(
         clippy::disallowed_methods,

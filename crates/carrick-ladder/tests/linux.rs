@@ -1123,17 +1123,45 @@ fn has_its_first_stack(who: &str, case: &Case, [out, err]: [&[u8]; 2]) {
         let there = vector.get(&key.0).copied();
         assert_eq!(there, Some(value), "what {who} says for {key:?}");
     }
-    if X86 {
-        let can = vector.get(&AuxKey::HWCAP.0).copied();
-        assert_eq!(can, numbers.next(), "what {who} says that the CPU can do");
-    }
+    // And then what the CPU itself says, or on arm64 whoever answers for it.
+    let mut can = *vector
+        .get(&AuxKey::HWCAP.0)
+        .expect("each CPU can do something");
+    let mut next = || numbers.next().expect("the CPU answers");
+    let same = if X86 {
+        next()
+    } else {
+        // The bits that `carrick_linux_abi` knows, and `tests/arm64_cpu.rs` there compares all of them.
+        can &= 0x983;
+        let [features, instructions] = [next(), next()];
+        let has = |register: u64, shift: u32, level| {
+            let there = register >> shift & 0xf;
+            there != 0xf && there >= level
+        };
+        let all = [
+            (0, has(features, 16, 0)),
+            (1, has(features, 20, 0)),
+            (7, has(instructions, 16, 1)),
+            (8, has(instructions, 20, 2)),
+            (11, true),
+        ];
+        let bits = all.iter().filter(|(_, there)| *there);
+        bits.fold(0, |bits, (bit, _)| bits | 1 << bit)
+    };
+    assert_eq!(can, same, "what {who} says that the CPU can do");
 }
 /// What a program that was really started finds on its first stack, less the 16 random bytes: getauxval(3). `tests/stack.rs`
 /// in `carrick-linux-abi` compares many more stacks with those of real Linux, but only as bytes.
 #[test]
 fn the_first_stack_is_linuxs() {
     let both = ["args", "env", "vector", "named:f"];
-    let words = both.into_iter().chain(X86.then_some("features"));
+    let cpu: &[&str] = if X86 {
+        &["features"]
+    } else {
+        // `ID_AA64PFR0_EL1` and `ID_AA64ISAR0_EL1`.
+        &["id:c020", "id:c030"]
+    };
+    let words = both.iter().chain(cpu);
     let case = Case {
         env: vec!["A=1".to_owned(), "B=".to_owned()],
         ..Case::asks(words)
@@ -1151,6 +1179,79 @@ fn the_first_stack_is_linuxs() {
         has_its_first_stack("carrick", &case, said);
         carrick::stop(machine);
     })
+}
+
+/// An arm64 program reads what its CPU is from registers that only a kernel may read. Linux answers in the CPU's place, for
+/// some of them. Any other, and a write to any, is a mistake.
+#[cfg(target_arch = "aarch64")]
+mod arm64_cpu {
+    use super::*;
+
+    fn answered() -> impl Iterator<Item = u32> {
+        [0xc000, 0xc005, 0xc006].into_iter().chain(0xc010..0xc040)
+    }
+    /// A child does this, and then its parent says how it ended.
+    fn refused(word: String) -> [String; 2] {
+        ["child:1".to_owned(), word]
+    }
+    #[test]
+    fn linux_answers_for_the_cpu() {
+        let all = (0xc000..0xc080).chain(0xc800..0xc880);
+        let refuses = |register: &u32| !answered().any(|other| other == *register);
+        // The answer to these goes nowhere, and the program goes on.
+        let into_nothing = answered().map(|register| format!("id-nowhere:{register:x}"));
+        let reads = all
+            .filter(refuses)
+            .map(|register| format!("id:{register:x}"));
+        let writes = answered().map(|register| format!("id-write:{register:x}"));
+        let mistakes: Vec<_> = reads.chain(writes).collect();
+        let killed = format!("{}\n", Signal::SIGILL.get());
+        let case = Case {
+            err: "0\n".repeat(answered().count()) + &killed.repeat(mistakes.len()),
+            ..Case::asks(into_nothing.chain(mistakes.into_iter().flat_map(refused)))
+        };
+        everywhere([case]);
+    }
+    /// Here it isn't as on Linux: every host says the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_host_has_the_same_cpu() {
+        use carrick_arch::IdRegister;
+        let says = |register| carrick_linux_abi::arm64_id(IdRegister(register));
+        let says = |register| format!("{}\n", says(register).expect("an answer") as i64);
+        let case = Case {
+            err: answered().map(says).collect(),
+            ..Case::asks(answered().map(|register| format!("id:{register:x}")))
+        };
+        carrick::check(vec![case]);
+    }
+    /// And every host does what these instructions do on real Linux.
+    #[test]
+    fn what_a_program_is_told_of_works() {
+        /// The checksum of eight bytes, one bit at a time.
+        fn checksum(polynomial: u32, start: u32, bytes: u64) -> u32 {
+            (0..64).fold(start, |sum, bit| {
+                let odd = (sum ^ (bytes >> bit) as u32) & 1 == 1;
+                sum >> 1 ^ if odd { polynomial } else { 0 }
+            })
+        }
+        let there = [0x0123_4567_89ab_cdef_u64, 0xfedc_ba98_7654_3210];
+        let given = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        // The two polynomials with their bits reversed: Ethernet's and Castagnoli's.
+        let first = checksum(0xedb8_8320, u32::MAX, given[0]);
+        let second = checksum(0x82f6_3b78, first, given[0]);
+        let comes = [
+            ("uses:0", [3.75f64.to_bits(), there[1]]),
+            ("uses:1", [0, 1].map(|n| there[n].wrapping_add(given[n]))),
+            ("uses:2", [first, second].map(u64::from)),
+            ("uses:3", given),
+        ];
+        let case = |(word, both): (&str, [u64; 2])| Case {
+            err: both.map(|n| format!("{}\n", n as i64)).concat(),
+            ..Case::asks([word])
+        };
+        everywhere(comes.map(case));
+    }
 }
 
 /// What uname(2) says of the system and of its CPU. The other four texts are for each system to say.

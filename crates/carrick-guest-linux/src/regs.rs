@@ -3,9 +3,9 @@
 //! On x86-64 Linux, a program can also make a 32-bit call, with `int 0x80`. Here that is a fault: the CPU
 //! layer lets a program through no gate but the breakpoint's.
 use crate::Arg;
-use carrick_arch::{Arch, UserRegs, UserVa};
+use carrick_arch::{Arch, ReadsId, UserRegs, UserVa};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, Errno, Feature, SegmentBase, Word};
+use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, CpuCan, Errno, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -18,8 +18,13 @@ pub trait LinuxRegs: UserRegs {
     const MACHINE: Machine;
     /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
     const PLATFORM: &'static CStr;
-    /// What this CPU can do, for `AT_HWCAP`. `None` if nobody can say it, and then a program hears nothing.
-    fn can() -> Option<Word>;
+    /// What a program is told that this CPU can do. Whoever asks the CPU itself hears the same.
+    fn can() -> CpuCan;
+    /// The program asks the CPU. If Linux answers for it, the program has its answer now and goes on. On x86-64 `CPUID`
+    /// answers, and doesn't come to the kernel.
+    fn hears(&mut self, _: ReadsId) -> Heard {
+        Heard::Nothing
+    }
     /// The arguments are in the same order on both CPUs.
     ///
     /// Only for the door, once for each call, and `clippy.toml` sees to that. Each time gives six arguments that nobody
@@ -35,6 +40,13 @@ pub trait LinuxRegs: UserRegs {
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
     /// Where the program's stack is now. It can be any number.
     fn sp(&self) -> Word;
+}
+/// Whether there was an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Answer,
+    /// Linux has none either. So the program has made a mistake.
+    Nothing,
 }
 /// One of a program's segment bases, in its CPU's own state.
 pub struct Base<'a>(&'a mut u64);
@@ -56,12 +68,14 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     type Extra = carrick_cpu_x86::Extra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"x86_64";
-    /// A program that asks the CPU itself hears the same.
-    fn can() -> Option<Word> {
+    fn can() -> CpuCan {
         #[cfg(target_arch = "x86_64")]
-        return Some(Word::from(u64::from(carrick_cpu_x86::features())));
+        return CpuCan {
+            first: Some(Word::from(u64::from(carrick_cpu_x86::features()))),
+            second: None,
+        };
         #[cfg(not(target_arch = "x86_64"))]
-        None
+        CpuCan::default()
     }
     #[inline]
     fn call(&self) -> (Call, [Arg; 6]) {
@@ -99,9 +113,15 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     type Extra = carrick_cpu_arm64::Extra;
     const MACHINE: Machine = Machine::AARCH64;
     const PLATFORM: &'static CStr = c"aarch64";
-    /// Which of its features a program sees, and how it asks for them, is decided first: #4711.
-    fn can() -> Option<Word> {
-        None
+    fn can() -> CpuCan {
+        carrick_linux_abi::arm64_can()
+    }
+    fn hears(&mut self, asks: ReadsId) -> Heard {
+        let Some(answer) = carrick_linux_abi::arm64_id(asks.from) else {
+            return Heard::Nothing;
+        };
+        self.has_read(asks, answer);
+        Heard::Answer
     }
     #[inline]
     fn call(&self) -> (Call, [Arg; 6]) {

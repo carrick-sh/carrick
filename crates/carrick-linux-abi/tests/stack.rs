@@ -2,7 +2,7 @@
 //! Linux gives to the same program.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{AuxKey, Features, FirstStack, Payload, Program, Word};
+use carrick_linux_abi::{AuxKey, CpuCan, Features, FirstStack, Payload, Program, Word};
 use carrick_wire::Cursor;
 use std::{
     collections::BTreeMap,
@@ -79,11 +79,10 @@ fn ours(
     file: &[u8],
     args: &[&CStr],
     env: &[&CStr],
-    can: Option<u32>,
+    can: CpuCan,
     random: [u8; 16],
     sp: u64,
 ) -> Stack {
-    let can = can.map(|can| Word::from(u64::from(can)));
     let mut payload = vec![0; Payload::len(args, env, file).unwrap()];
     Payload::write(Features::default(), args, env, file, &mut payload).unwrap();
     let payload = Payload::read(&payload).unwrap();
@@ -152,7 +151,10 @@ fn a_program_can_read_its_first_stack() {
         for env in 0..20 {
             let args: Vec<&CStr> = texts[..args].iter().map(|t| &**t).collect();
             let env: Vec<&CStr> = texts[20..20 + env].iter().map(|t| &**t).collect();
-            let can = env.len().is_multiple_of(2).then_some(0x1234_5678);
+            let says = [(2, 0x1234_5678_9abc), (3, 0)];
+            let says = says.map(|(n, can)| env.len().is_multiple_of(n).then_some(can));
+            let [first, second] = says.map(|can| can.map(Word::from));
+            let can = CpuCan { first, second };
             let stack = ours(&file, &args, &env, can, random, 0x7000_0000);
             assert_eq!(stack.bytes.len() % 16, 0);
             let found = stack.read();
@@ -165,8 +167,8 @@ fn a_program_can_read_its_first_stack() {
             assert_eq!(&*stack.text(aux(AuxKey::PLATFORM)), PLATFORM);
             let headers = AT + HEADER as u64;
             assert_eq!(aux(AuxKey::PHDR), headers, "where its headers are");
-            let says = found.aux.get(&AuxKey::HWCAP.0);
-            assert_eq!(says.copied(), can.map(u64::from));
+            let can = [AuxKey::HWCAP, AuxKey::HWCAP2].map(|key| found.aux.get(&key.0).copied());
+            assert_eq!(can, says);
         }
     }
 }
@@ -181,7 +183,9 @@ fn a_moved_program_hears_where_it_is() {
         let file = file(&header, &[whole], &dumps());
         let program = Program::parse(&file, OURS).map(|program| program.entry.get());
         let entry = program.ok()?;
-        let aux = ours(&file, &[], &[], None, [7; 16], 0x7000_0000).read().aux;
+        let aux = ours(&file, &[], &[], CpuCan::default(), [7; 16], 0x7000_0000)
+            .read()
+            .aux;
         assert_eq!(aux[&AuxKey::ENTRY.0], entry, "its first instruction");
         let headers = entry - P + HEADER as u64;
         assert_eq!(aux[&AuxKey::PHDR.0], headers, "its headers");
@@ -229,9 +233,7 @@ mod linux {
     /// What Linux says and we don't: see [`FirstStack`]. A Linux may leave some of them out too, but if it says
     /// anything else, the test fails.
     const LEFT_OUT: &[(u64, &str)] = &[
-        // #4711 decides what an arm64 program sees of its CPU.
-        #[cfg(target_arch = "aarch64")]
-        (16, "AT_HWCAP"),
+        #[cfg(target_arch = "x86_64")]
         (26, "AT_HWCAP2"),
         (27, "AT_RSEQ_FEATURE_SIZE"),
         (28, "AT_RSEQ_ALIGN"),
@@ -241,12 +243,15 @@ mod linux {
         (33, "AT_SYSINFO_EHDR"),
         (51, "AT_MINSIGSTKSZ"),
     ];
-    /// What the kernel tells our programs, and Linux its own.
-    fn this_cpu_can() -> Option<u32> {
+    /// What the kernel tells our programs.
+    fn this_cpu_can() -> CpuCan {
         #[cfg(target_arch = "x86_64")]
-        return Some(std::arch::x86_64::__cpuid(1).edx);
+        return CpuCan {
+            first: Some(u64::from(std::arch::x86_64::__cpuid(1).edx).into()),
+            second: None,
+        };
         #[cfg(not(target_arch = "x86_64"))]
-        None
+        carrick_linux_abi::arm64_can()
     }
     /// The same program, with the same strings, finds the same.
     fn compare(name: &str, file: &[u8], args: &[&CStr], env: &[&CStr]) {
@@ -262,6 +267,10 @@ mod linux {
                 AuxKey::PLATFORM => assert_eq!(ours.text(value), real.text(theirs)),
                 // On Linux it's whoever runs this test, and here it's root.
                 AuxKey::UID | AuxKey::EUID | AuxKey::GID | AuxKey::EGID => assert_eq!(value, 0),
+                // On arm64 it's the same on every host, and this one may have more. `tests/arm64_cpu.rs` has the bits.
+                key @ (AuxKey::HWCAP | AuxKey::HWCAP2) if cfg!(target_arch = "aarch64") => {
+                    assert_eq!(value & !theirs, 0, "{name}: {key:?} is {theirs:#x}")
+                }
                 key => assert_eq!(value, theirs, "{name}: {key:?}"),
             }
         }
@@ -308,7 +317,8 @@ mod linux {
         let one_more = long(most + 1);
         let linux = run(&file, &[c"p", &one_more], &[]);
         assert_eq!(linux.unwrap_err().raw_os_error(), Some(libc::E2BIG));
-        let found = ours(&file, &[c"p", &one_more], &[], None, [7; 16], 0x7000_0000).read();
+        let can = CpuCan::default();
+        let found = ours(&file, &[c"p", &one_more], &[], can, [7; 16], 0x7000_0000).read();
         assert_eq!(found.args, [c"p", &one_more]);
     }
 

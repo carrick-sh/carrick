@@ -163,7 +163,20 @@ pub enum UserFault {
         va: u64,
         access: Access,
     },
+    /// It asks the CPU what that is or can do, in a way that only the kernel may. So a personality can answer instead. Only
+    /// arm64 has it: on x86-64 a program asks with `CPUID`, and hears what the host has chosen.
+    ReadsId(ReadsId),
 }
+/// The CPU has done nothing yet, and the program still is at this instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadsId {
+    pub from: IdRegister,
+    /// Which general register gets the answer. arm64's number 31 is none, and then nobody does.
+    pub into: u8,
+}
+/// A register in which a CPU says what it is or can do. The CPU's own layer says how it is numbered: `carrick_wire::arm64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdRegister(pub u32);
 
 pub trait UserRegs: Clone + Send + 'static {
     /// A new program's registers. Everything else is zero.

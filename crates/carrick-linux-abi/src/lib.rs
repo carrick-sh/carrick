@@ -20,6 +20,7 @@
     clippy::unimplemented
 )]
 
+mod arm64_cpu;
 mod call;
 mod errno;
 mod fd;
@@ -38,6 +39,7 @@ mod signal;
 mod stack;
 mod status;
 
+pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
 };
@@ -55,7 +57,7 @@ pub use pid::{
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
 pub use signal::{MaskChange, Signal, SignalSet};
-pub use stack::{Aux, AuxKey, FirstStack};
+pub use stack::{Aux, AuxKey, CpuCan, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
 /// What a launch asks for, and what a kernel file says it has.

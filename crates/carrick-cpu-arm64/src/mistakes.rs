@@ -21,4 +21,9 @@ carrick_wire::mistakes! {
     /// One wake reaches a group of 16 CPUs, and the one for CPU 16 goes to CPU 0.
     AWakeStaysInTheFirst16 => ["carrick-ladder a_storm_on_more_cpus_than_the_host_has"
         says "it is still waiting for the kernel"] only_on "aarch64";
+    /// A program that writes to an ID register is taken for one that reads it, and goes on.
+    AWriteIsARead => ["carrick-cpu-arm64 trap::tests::a_read_of_an_id_register_says_which_and_into_what"
+        says "it isn't a read in the space"];
+    /// A program that has read an ID register does it again, for ever.
+    AReadComesAgain => ["carrick-cpu-arm64 regs::tests::a_read_changes_one_register_and_goes_on" says "into 0"];
 }

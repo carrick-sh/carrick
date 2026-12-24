@@ -17,6 +17,10 @@
 //! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
 //! | `named:K` | writes the string that the entry with key K points to, and a newline |
 //! | `features` | writes EDX of CPUID's function 1 as if a call had answered it, on x86-64 |
+//! | `id:N` | reads the ID register with number N, below c100, and writes it as if a call had answered it, on arm64 |
+//! | `id-nowhere:N` | the same into register 31, which is none, and writes 0 if that didn't end up in x0 |
+//! | `id-write:N` | writes 0 to it |
+//! | `uses:N` | does something with feature N, in the order of `use_feature`, and writes what came of it, on arm64 |
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
 //! | `fs:X`, `gs:X` | writes the 8 bytes at X behind where that segment begins, on x86-64 |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
@@ -47,6 +51,93 @@ core::arch::global_asm!(
     "bl {main}",
     main = sym main,
 );
+
+// Three instructions for each ID register: read it, write to it, and read it into nothing. The assembler wants their numbers
+// at build time. The first two use x0.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".balign 4",
+    "ids:",
+    ".set n, 0",
+    ".rept 0x100",
+    ".inst 0xd5380000 | n << 5",
+    "ret",
+    ".inst 0xd5180000 | n << 5",
+    "ret",
+    ".inst 0xd538001f | n << 5",
+    "ret",
+    // The first 128 have 0 for the second of their five numbers, and the others 1.
+    ".if n == 0x7f",
+    ".set n, 0x7ff",
+    ".endif",
+    ".set n, n + 1",
+    ".endr",
+);
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    static ids: u8;
+}
+/// Which of the three.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+enum Id {
+    Read,
+    Write,
+    Nowhere,
+}
+/// Runs it with 0 in x0, and gives back what is there then.
+#[cfg(target_arch = "aarch64")]
+fn id(which: Id, number: u64) -> u64 {
+    let place = match number {
+        0xc000..0xc080 => number - 0xc000,
+        0xc800..0xc880 => number - 0xc800 + 0x80,
+        _ => exit(2),
+    };
+    let at = (&raw const ids).wrapping_add(place as usize * 24 + which as usize * 8);
+    let value;
+    // SAFETY: two instructions, and they change nothing else.
+    unsafe { asm!("blr {}", in(reg) at, inout("x0") 0u64 => value, out("x30") _) }
+    value
+}
+/// What comes of an instruction that only a CPU with this feature has. Each has the same operands on every CPU.
+#[cfg(target_arch = "aarch64")]
+fn use_feature(which: u64) -> [u64; 2] {
+    /// Two words that change together have to be aligned like this.
+    #[repr(align(16))]
+    struct Pair([u64; 2]);
+    let mut there = Pair([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
+    let (at, given) = (
+        &raw mut there,
+        [0x1111_2222_3333_4444_u64, 0x5555_6666_7777_8888],
+    );
+    // SAFETY: they use only `there`, `given`, and registers that they name.
+    unsafe {
+        match which {
+            // A sum of two floating-point numbers: 1.5 + 2.25.
+            0 => {
+                asm!(".arch_extension fp", "fmov d0, #1.5", "fmov d1, #2.25", "fadd d0, d0, d1", "str d0, [{}]",
+                in(reg) at, out("v0") _, out("v1") _)
+            }
+            // Two sums at once.
+            1 => {
+                asm!(".arch_extension simd", "ldr q0, [{0}]", "ldr q1, [{1}]", "add v0.2d, v0.2d, v1.2d", "str q0, [{0}]",
+                in(reg) at, in(reg) &given, out("v0") _, out("v1") _)
+            }
+            2 => {
+                asm!(".arch_extension crc", "crc32x {1:w}, {1:w}, {2}", "crc32cx {2:w}, {1:w}, {2}", "stp {1}, {2}, [{0}]",
+                in(reg) at, inout(reg) 0xffff_ffffu64 => _, inout(reg) given[0] => _)
+            }
+            // It adds, then it swaps both words if they are what they should be.
+            3 => {
+                asm!(".arch_extension lse", "ldaddal {two}, {was}, [{at}]", "add x2, {was}, {two}", "ldr x3, [{at}, #8]",
+                "caspal x2, x3, x4, x5, [{at}]", at = in(reg) at, two = in(reg) 2u64, was = out(reg) _,
+                inout("x2") 0u64 => _, inout("x3") 0u64 => _, in("x4") given[0], in("x5") given[1])
+            }
+            _ => exit(2),
+        }
+    }
+    there.0
+}
 
 #[cfg(target_arch = "x86_64")]
 const WRITE: u64 = 1;
@@ -302,6 +393,14 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64, row: &mut Row) {
             b"named" => line(CStr::from_ptr(entry(env, x) as *const _)),
             #[cfg(target_arch = "x86_64")]
             b"features" => say(core::arch::x86_64::__cpuid(1).edx.into()),
+            #[cfg(target_arch = "aarch64")]
+            b"id" => say(id(Id::Read, x)),
+            #[cfg(target_arch = "aarch64")]
+            b"id-nowhere" => say(id(Id::Nowhere, x)),
+            #[cfg(target_arch = "aarch64")]
+            b"id-write" => _ = id(Id::Write, x),
+            #[cfg(target_arch = "aarch64")]
+            b"uses" => use_feature(x).into_iter().for_each(say),
             #[cfg(target_arch = "x86_64")]
             b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
             #[cfg(target_arch = "x86_64")]

@@ -6,7 +6,9 @@ use crate::{
     family::{Families, Member},
     files, memory,
     pipe::{self, Pipes},
-    place, process, signal, start,
+    place, process,
+    regs::Heard,
+    signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
@@ -208,7 +210,14 @@ where
     /// Each of these signals ends the program: signal(7). It doesn't help to ignore one that comes from a fault, or to hold
     /// it back. If the program has a handler, Linux runs that, and nobody has written it before slice 5. So the program ends
     /// all the same, and it's counted.
+    ///
+    /// A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
+        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+            && cx.regs().hears(asks) == Heard::Answer
+        {
+            return;
+        }
         let signal = signal(t);
         if signal::has_handler(cx, self, signal) && !wrong!(AHandlerIsForgotten) {
             S::count(Count::UnknownCall)
@@ -225,7 +234,7 @@ fn signal(t: Trouble) -> Signal {
     match t {
         Trouble::Memory { .. } => Signal::SIGSEGV,
         Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined => Signal::SIGILL,
+            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
             UserFault::Divide | UserFault::Float => Signal::SIGFPE,
             UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,

@@ -38,5 +38,5 @@ pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{ROOM as STACK_ROOM, Start, place};
 use regs::CpuOf;
-pub use regs::{Base, LinuxRegs};
+pub use regs::{Base, Heard, LinuxRegs};
 pub use start::first_limit;

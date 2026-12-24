@@ -65,4 +65,8 @@ crate::mistakes! {
         "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
     /// The kernel claims to have written more than its ring holds, or less than the host has taken.
     MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
+
+    // What an arm64 CPU says of itself.
+    /// A CPU without floating point says so with all ones, and that is more than enough.
+    AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];
 }

@@ -108,7 +108,7 @@ where
     let platform = <S::A as Arch>::Regs::PLATFORM;
     let mut can = <S::A as Arch>::Regs::can();
     if wrong!(TheCpuCanDoNothing) {
-        can = can.and(Some(Word::ZERO));
+        can.first = can.first.and(Some(Word::ZERO));
     }
     let stack = FirstStack::new(what, program, platform, can, random);
     let stack = stack.ok_or(StartError::NoMemory)?;
