@@ -102,6 +102,8 @@ fn send_all<S: Sys>(
         // It takes everything and looks at nothing.
         What::Null => return Ok(ByteCount::capped(len)),
         What::Stream(to) => to,
+        // 2.5: `pipe2` and this come together.
+        What::Reading(_) | What::Writing(_) => return Err(Early::Unwritten),
     };
     let waits = !file.flags(&mut cx.at).nonblocking || wrong!(NonblockingWaits);
     let until = waits.then(Until::default);

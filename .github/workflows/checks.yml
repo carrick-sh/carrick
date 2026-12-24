@@ -280,6 +280,11 @@ jobs:
             a_cpu_that_wakes_waits_for_the_one_that_looks
             a_kill_meets_a_programs_own_end
             a_call_wakes_the_kernels_own_thread
+          - >-
+            lib:carrick-guest-linux
+            pipe::tests::small_writes_stay_whole
+            pipe::tests::a_reader_beside_a_copy_into_the_last_page
+            pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
