@@ -833,7 +833,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork whose child waits for a byte and ends: 13 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 11 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
