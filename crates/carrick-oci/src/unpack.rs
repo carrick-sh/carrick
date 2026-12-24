@@ -1,6 +1,6 @@
 //! A layer comes out of its packing. Somebody else has written the file, so every number in it is checked, and it can't
 //! ask for more memory or give more bytes than it may.
-use crate::{Error, Layer, Packed, digest::Hash, error::excerpt, store::disk};
+use crate::{Error, Layer, Packed, Step, Watch, digest::Hash, error::excerpt, go_on, store::disk};
 use carrick_wire::{Cursor, Record, wrong};
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
@@ -14,16 +14,27 @@ use std::{
 
 /// So much of a tar is in memory at a time. It's a multiple of a tar's blocks, so none of them is ever cut in two.
 const PIECE: usize = 128 << 10;
-/// How many bytes may still come out of an image's layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Allowed {
+/// How many bytes may still come out of an image's layers, and who can stop that. It goes from one layer to the next.
+pub(crate) struct Allowed<'a> {
     left: u64,
     most: u64,
+    watch: Watch<'a>,
 }
 
-impl Allowed {
-    pub(crate) fn new(most: u64) -> Allowed {
-        Allowed { left: most, most }
+impl fmt::Debug for Allowed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut it = f.debug_struct("Allowed");
+        it.field("left", &self.left).finish_non_exhaustive()
+    }
+}
+
+impl<'a> Allowed<'a> {
+    pub(crate) fn new(most: u64, watch: Watch<'a>) -> Allowed<'a> {
+        Allowed {
+            left: most,
+            most,
+            watch,
+        }
     }
     fn take(&mut self, n: usize) -> Result<(), Error> {
         let n = u64::try_from(n).unwrap_or(u64::MAX);
@@ -53,7 +64,9 @@ pub(crate) struct Unpacked<'a> {
     /// How many bytes of the tar somebody has used.
     place: u64,
     hash: Hash,
-    allowed: Allowed,
+    allowed: Allowed<'a>,
+    /// Then some bytes are lost, and what comes next isn't where it seems to be.
+    failed: bool,
 }
 
 impl fmt::Debug for Unpacked<'_> {
@@ -65,7 +78,7 @@ impl fmt::Debug for Unpacked<'_> {
 }
 
 impl<'a> Unpacked<'a> {
-    pub(crate) fn new(layer: &'a Layer, allowed: Allowed) -> Result<Unpacked<'a>, Error> {
+    pub(crate) fn new(layer: &'a Layer, allowed: Allowed<'a>) -> Result<Unpacked<'a>, Error> {
         let from = Source {
             file: BufReader::with_capacity(PIECE, layer.open()?),
             failed: None,
@@ -84,6 +97,7 @@ impl<'a> Unpacked<'a> {
             place: 0,
             hash: Hash::default(),
             allowed,
+            failed: false,
         })
     }
 
@@ -133,7 +147,7 @@ impl<'a> Unpacked<'a> {
     }
 
     /// Reads what is left, so that every byte has been looked at, and says how much may still come from other layers.
-    pub(crate) fn finish(mut self) -> Result<Allowed, Error> {
+    pub(crate) fn finish(mut self) -> Result<Allowed<'a>, Error> {
         self.skip(u64::MAX)?;
         let got = std::mem::take(&mut self.hash).digest();
         let wanted = self.layer.unpacked();
@@ -144,9 +158,12 @@ impl<'a> Unpacked<'a> {
         Ok(self.allowed)
     }
 
-    /// The next piece, as large as it may be unless the tar ends.
+    /// The next piece, as large as it may be unless the tar ends. After an error there is none any more.
     fn fill(&mut self) -> Result<(), Error> {
-        // After an error there are no bytes.
+        if self.failed && !wrong!(GoesOnAfterAnError) {
+            return Err(Error::Stopped);
+        }
+        self.failed = true;
         (self.used, self.len) = (0, 0);
         let mut len = 0usize;
         while let Some(room) = self.piece.get_mut(len..).filter(|it| !it.is_empty()) {
@@ -168,8 +185,17 @@ impl<'a> Unpacked<'a> {
             self.allowed.take(n)?;
             len = len.saturating_add(n);
         }
+        // Nobody has used any of them, so the place is where they begin.
+        let bytes = self
+            .place
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+        if !wrong!(NobodyAsksHere) {
+            let layer = self.layer.digest();
+            go_on(self.allowed.watch, Step::Unpacks { layer, bytes })?;
+        }
         self.hash.add(self.piece.get(..len).unwrap_or_default());
         self.len = len;
+        self.failed = false;
         Ok(())
     }
 }

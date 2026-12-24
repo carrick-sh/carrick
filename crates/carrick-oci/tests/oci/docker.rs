@@ -193,7 +193,7 @@ fn compare(name: &str) {
     let image = store
         .pull(&from, platform, &Limits::default(), &mut on)
         .unwrap();
-    let tree = image.tree(&TreeLimits::default()).unwrap();
+    let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
     let ours = list(&tree);
     let theirs: Vec<_> = record.collect();
     for (ours, theirs) in ours.iter().zip(&theirs) {

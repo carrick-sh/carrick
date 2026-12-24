@@ -11,7 +11,8 @@ use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
 /// Every name but the root, as `docker/list.py` writes them.
 pub fn list(tree: &Tree<'_>) -> Vec<String> {
     let mut digests = BTreeMap::new();
-    let mut contents = tree.contents();
+    let mut watch = on;
+    let mut contents = tree.contents(&mut watch);
     while let Some(mut file) = contents.next().unwrap() {
         let (id, size) = (file.id(), file.left());
         let mut all = Vec::new();
@@ -88,7 +89,7 @@ pub fn with<R>(made: &Made, look: impl FnOnce(&Image<'_>, &Folder) -> R) -> R {
 }
 fn try_list(made: &Made, limits: &TreeLimits) -> Result<Vec<String>, String> {
     with(made, |image, _| {
-        let tree = image.tree(limits);
+        let tree = image.tree(limits, &mut on);
         tree.map(|tree| list(&tree)).map_err(|why| why.to_string())
     })
 }
@@ -155,7 +156,7 @@ fn rules_are_dockers_or_said() {
 fn the_root_belongs_to_root() {
     let root = folder("./").mode(0o700).owner(5, 6);
     with(&image_with(&[tar(&[root])]), |image, _| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         let root = tree.walk().next().unwrap();
         let about = root.attributes();
         assert_eq!((root.name(), root.kind()), (&b""[..], Kind::Folder));
@@ -179,7 +180,7 @@ fn attributes_are_all_there() {
         .more("SCHILY.xattr.user.l", "w")
         .more("mtime", "6");
     with(&image_with(&[tar(&[more, again])]), |image, _| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         let f = tree.walk().nth(1).unwrap();
         let extended: Vec<_> = f
             .attributes()
@@ -196,7 +197,7 @@ fn attributes_are_all_there() {
     });
     let fraction = file("f", "x").more("mtime", "5.7500000019");
     with(&image_with(&[tar(&[fraction])]), |image, _| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         let time = tree.walk().nth(1).unwrap().attributes().modified;
         assert_eq!((time.seconds(), time.billionths()), (5, 750_000_001));
     });
@@ -225,9 +226,10 @@ fn contents_come_once_and_in_order() {
         ]),
     ];
     with(&image_with(&layers), |image, _| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         for piece in [0, 1, 7, usize::MAX] {
-            let mut contents = tree.contents();
+            let mut watch = on;
+            let mut contents = tree.contents(&mut watch);
             let mut got = Vec::new();
             while let Some(mut file) = contents.next().unwrap() {
                 let wanted = file.left().min(piece as u64);
@@ -248,8 +250,9 @@ fn contents_come_once_and_in_order() {
 fn a_file_ends_where_it_ends() {
     let layer = tar(&[file("a", "aaa"), file("b", "bbb")]);
     with(&image_with(&[layer]), |image, _| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
-        let mut contents = tree.contents();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
+        let mut watch = on;
+        let mut contents = tree.contents(&mut watch);
         let mut a = contents.next().unwrap().unwrap();
         assert_eq!(a.fill_buf().unwrap(), b"aaa");
         a.consume(1000);
@@ -345,7 +348,7 @@ fn a_disk_that_fails_says_so() {
             let blob = folder.path().join("blobs").join(blob.hex());
             fs::remove_file(&blob).unwrap();
             fs::create_dir(&blob).unwrap();
-            let why = image.tree(&TreeLimits::default()).map(|_| ());
+            let why = image.tree(&TreeLimits::default(), &mut on).map(|_| ());
             let why = why.expect_err("nobody can read it").to_string();
             assert!(why.contains(blob.to_str().unwrap()), "{why}");
         });
@@ -519,13 +522,14 @@ fn a_layer_that_changes_is_noticed() {
     let (before, after) = (tar(&[file("f", "before")]), tar(&[file("f", "after!")]));
     let made = image_of(&[(Packed::Plain, before.clone(), &before)]);
     with(&made, |image, folder| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         fs::write(
             folder.path().join("blobs").join(Digest::of(&before).hex()),
             &after,
         )
         .unwrap();
-        let mut contents = tree.contents();
+        let mut watch = on;
+        let mut contents = tree.contents(&mut watch);
         contents.next().unwrap().unwrap();
         let why = contents
             .next()
@@ -559,6 +563,53 @@ fn a_bomb_is_stopped() {
         all - 1
     );
     assert_eq!(why, says);
+}
+
+/// In the middle of a layer, and at any piece of it. Then nobody hears of another one.
+#[test]
+fn whoever_reads_can_be_stopped() {
+    let large = "0123456789abcdef".repeat(1 << 16);
+    let layers = [
+        tar(&[file("a", "a"), file("gone", &large), file("z", "z")]),
+        tar(&[file(".wh.gone", ""), file("large", &large)]),
+    ];
+    let pieces = layers.iter().map(|it| it.len().div_ceil(128 << 10)).sum();
+    with(&image_with(&layers), |image, _| {
+        let limits = TreeLimits::default();
+        let tree = image.tree(&limits, &mut on).unwrap();
+        // It stops at the piece with this number, and this is how many it has heard of.
+        for stop in 1..=pieces {
+            let (mut names, mut contents) = (0, 0);
+            let stops = |heard: &mut usize, step: Step<'_>| {
+                assert!(matches!(step, Step::Unpacks { .. }), "{step:?}");
+                *heard += 1;
+                match *heard == stop {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            };
+            let done = image.tree(&limits, &mut |step| stops(&mut names, step));
+            assert!(matches!(done, Err(Error::Stopped)), "nobody could stop it");
+            let mut watch = |step: Step<'_>| stops(&mut contents, step);
+            let mut all = tree.contents(&mut watch);
+            let done = loop {
+                match all.next() {
+                    Ok(Some(mut file)) => match std::io::copy(&mut file, &mut std::io::sink()) {
+                        Ok(_) => {}
+                        Err(why) => break why.downcast::<Error>().unwrap(),
+                    },
+                    Ok(None) => panic!("nobody could stop it"),
+                    Err(why) => break why,
+                }
+            };
+            assert!(matches!(done, Error::Stopped), "{done}");
+            assert!(
+                matches!(all.next(), Err(Error::Stopped)),
+                "it goes on after an error"
+            );
+            assert_eq!((names, contents), (stop, stop));
+        }
+    });
 }
 
 /// The store keeps such a layer, and nobody can read its files yet.
@@ -623,7 +674,7 @@ fn a_way_through_links_has_an_end() {
     let deep = [&first[..], &[file(&format!("l/{}f", way(2000)), "x")]].concat();
     // Two layers, so that both are laid over each other to the last folder.
     with(&image_with(&[tar(&deep), tar(&deep)]), |image, _| {
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         assert_eq!(tree.walk().count(), 1 + 4000 + 1 + 1);
         assert_eq!(tree.walk().filter(|it| it.name() == b"f").count(), 1);
     });
@@ -649,7 +700,7 @@ fn nothing_is_written_to_the_host() {
     with(&image_with(&[tar(&files)]), |image, folder| {
         let all = || ["", "blobs", "names", "partial"].map(|dir| folder.files(dir));
         let before = all();
-        let tree = image.tree(&TreeLimits::default()).unwrap();
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         assert_eq!(list(&tree).len(), 11);
         assert_eq!(all(), before);
         assert!(!Path::new("/tmp/carrick-was-here").exists());

@@ -75,6 +75,10 @@ carrick_wire::mistakes! {
         "carrick-oci tree::a_tar_with_another_digest_is_refused" says "it should have been refused",
         "carrick-oci tree::a_layer_that_changes_is_noticed" says "nobody noticed",
     ];
+    /// Whoever reads the files of an image can't be stopped before the end.
+    NobodyAsksHere => ["carrick-oci tree::whoever_reads_can_be_stopped" says "nobody could stop it"];
+    /// After an error in the middle of a file, the next one is read from the wrong place.
+    GoesOnAfterAnError => ["carrick-oci tree::whoever_reads_can_be_stopped" says "it goes on after an error"];
     /// A small layer can become as many bytes as its maker likes.
     UnpacksForEver => ["carrick-oci tree::a_bomb_is_stopped" says "it should have been stopped"];
     /// A gzip file may be several in a row, and only the first one is read.

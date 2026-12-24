@@ -112,6 +112,14 @@ pub enum Step<'a> {
     /// Others are at work in the store, and this goes on once they are done. If one of them is this very thread, with
     /// another [`Store`] for the same folder, that never happens. So whoever can't be sure stops here.
     Waits,
+    /// So many bytes of this layer's tar have come out of its packing, from its beginning. Whoever reads the files of an
+    /// image hears it with every piece of 128 KiB or less, once for the names and once more for the contents.
+    Unpacks {
+        /// The layer, as it is in the store.
+        layer: &'a Digest,
+        /// How many bytes. Nobody knows before the end how many there will be.
+        bytes: u64,
+    },
     /// No image needs this file, and it's about to go.
     Deletes(&'a Path),
 }

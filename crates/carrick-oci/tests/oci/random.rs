@@ -2,7 +2,7 @@
 //!
 //! The model here has no tree: each layer is a list of whole paths, and a path from below stays unless a rule says why
 //! it goes. The same seeds give the same layers, so a failure can be repeated.
-use super::{archive::*, tree::*};
+use super::{archive::*, on, tree::*};
 use carrick_oci::{Digest, TreeLimits};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -272,23 +272,25 @@ fn round(seed: u64, seen: &mut Seen) {
         below = new;
     }
     let made = image_with(&tars);
-    with(&made, |image, _| match image.tree(&TreeLimits::default()) {
-        Ok(tree) => {
-            assert!(!bad, "round {seed}: it should have been refused");
-            let (ours, wanted) = (list(&tree), lines(&below));
-            let only = |a: &[String], b: &[String]| -> Vec<_> {
-                a.iter().filter(|it| !b.contains(it)).cloned().collect()
-            };
-            assert!(
-                ours == wanted,
-                "round {seed}: we alone have {:#?}, and the model alone {:#?}",
-                only(&ours, &wanted),
-                only(&wanted, &ours)
-            );
-        }
-        Err(why) => {
-            assert!(bad, "round {seed}: {why}");
-            seen.refused += 1;
+    with(&made, |image, _| {
+        match image.tree(&TreeLimits::default(), &mut on) {
+            Ok(tree) => {
+                assert!(!bad, "round {seed}: it should have been refused");
+                let (ours, wanted) = (list(&tree), lines(&below));
+                let only = |a: &[String], b: &[String]| -> Vec<_> {
+                    a.iter().filter(|it| !b.contains(it)).cloned().collect()
+                };
+                assert!(
+                    ours == wanted,
+                    "round {seed}: we alone have {:#?}, and the model alone {:#?}",
+                    only(&ours, &wanted),
+                    only(&wanted, &ours)
+                );
+            }
+            Err(why) => {
+                assert!(bad, "round {seed}: {why}");
+                seen.refused += 1;
+            }
         }
     });
 }

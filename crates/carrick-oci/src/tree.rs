@@ -6,7 +6,7 @@
 //!
 //! This makes no file on the host, and no name from an archive ever gets to the host's file system.
 use crate::{
-    Error, Image, Layer,
+    Error, Image, Layer, Watch,
     tar::{Archive, Head, LONGEST_PATH, What},
     unpack::{Allowed, Unpacked},
 };
@@ -246,11 +246,13 @@ struct Place {
 /// ```no_run
 /// # use carrick_oci::{Image, TreeLimits};
 /// # fn f(image: &Image<'_>) -> Result<(), Box<dyn std::error::Error>> {
-/// let tree = image.tree(&TreeLimits::default())?;
+/// # use std::ops::ControlFlow;
+/// let mut watch = |_: carrick_oci::Step<'_>| ControlFlow::Continue(());
+/// let tree = image.tree(&TreeLimits::default(), &mut watch)?;
 /// for entry in tree.walk() {
 ///     println!("{:?} is {:?}", entry.name(), entry.kind());
 /// }
-/// let mut contents = tree.contents();
+/// let mut contents = tree.contents(&mut watch);
 /// while let Some(mut file) = contents.next()? {
 ///     println!("{:?}:", file.id());
 ///     std::io::copy(&mut file, &mut std::io::stdout())?;
@@ -308,13 +310,20 @@ impl Image<'_> {
     /// The rules are those of the
     /// [OCI image specification](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md). `docs/linux.md`
     /// says where Docker does something else.
-    pub fn tree(&self, limits: &TreeLimits) -> Result<Tree<'_>, Error> {
-        Tree::new(self.layers(), limits)
+    ///
+    /// An image that means harm can make this take minutes. `watch` hears [`Step::Unpacks`](crate::Step::Unpacks) all
+    /// the time, and can stop it.
+    pub fn tree(&self, limits: &TreeLimits, watch: Watch<'_>) -> Result<Tree<'_>, Error> {
+        Tree::new(self.layers(), limits, watch)
     }
 }
 
 impl<'image> Tree<'image> {
-    pub(crate) fn new(layers: &'image [Layer], limits: &TreeLimits) -> Result<Tree<'image>, Error> {
+    fn new(
+        layers: &'image [Layer],
+        limits: &TreeLimits,
+        watch: Watch<'_>,
+    ) -> Result<Tree<'image>, Error> {
         let mut tree = Tree {
             layers,
             limits: *limits,
@@ -324,7 +333,7 @@ impl<'image> Tree<'image> {
             gone: BTreeSet::new(),
         };
         tree.add_folder().map_err(|_| tree.too_many())?;
-        let mut allowed = Allowed::new(limits.unpacked);
+        let mut allowed = Allowed::new(limits.unpacked, &mut *watch);
         for (n, layer) in layers.iter().enumerate() {
             let mut archive = Archive::new(Unpacked::new(layer, allowed)?);
             let root = tree.add_folder().map_err(|_| tree.too_many())?;
@@ -368,8 +377,8 @@ impl<'image> Tree<'image> {
     }
 
     /// The bytes of every file that still has a name, each file once, in the order in which they lie in the layers. A
-    /// file without any bytes doesn't come.
-    pub fn contents(&self) -> Contents<'_> {
+    /// file without any bytes doesn't come. `watch` can stop it, also where it goes past a large file that nobody wants.
+    pub fn contents<'t>(&'t self, watch: Watch<'t>) -> Contents<'t> {
         let files = self.walk().filter_map(|entry| match &entry.node.what {
             Inside::File(place) if place.size > 0 => Some((*place, entry.id)),
             Inside::Folder(_)
@@ -383,7 +392,7 @@ impl<'image> Tree<'image> {
         let files: BTreeSet<_> = files.collect();
         Contents {
             layers: self.layers,
-            allowed: Allowed::new(self.limits.unpacked),
+            allowed: Some(Allowed::new(self.limits.unpacked, watch)),
             files: files.into_iter().collect::<Vec<_>>().into_iter(),
             open: None,
             failed: false,
@@ -785,7 +794,8 @@ impl<'t> Iterator for Walk<'t> {
 #[derive(Debug)]
 pub struct Contents<'t> {
     layers: &'t [Layer],
-    allowed: Allowed,
+    /// The layer that is being read has it, if there is one.
+    allowed: Option<Allowed<'t>>,
     files: vec::IntoIter<(Place, FileId)>,
     /// The layer that is being read, and its number.
     open: Option<(usize, Unpacked<'t>)>,
@@ -793,8 +803,8 @@ pub struct Contents<'t> {
 }
 
 impl<'t> Contents<'t> {
-    /// The next file. It goes past what nobody has read of the last one. After an error it only says
-    /// [`Error::Stopped`].
+    /// The next file. It goes past what nobody has read of the last one. After an error, here or in a file's bytes, it
+    /// only says [`Error::Stopped`].
     #[expect(
         clippy::should_implement_trait,
         reason = "an iterator can't give what borrows from itself"
@@ -810,7 +820,7 @@ impl<'t> Contents<'t> {
             if next.is_some_and(|(place, _)| place.layer == n) {
                 self.open = Some((n, open));
             } else {
-                self.allowed = open.finish()?;
+                self.allowed = Some(open.finish()?);
             }
         }
         let Some((place, id)) = next else {
@@ -819,7 +829,8 @@ impl<'t> Contents<'t> {
         };
         if self.open.is_none() {
             let layer = self.layers.get(place.layer).ok_or(Error::Stopped)?;
-            self.open = Some((place.layer, Unpacked::new(layer, self.allowed)?));
+            let allowed = self.allowed.take().ok_or(Error::Stopped)?;
+            self.open = Some((place.layer, Unpacked::new(layer, allowed)?));
         }
         let (_, from) = self.open.as_mut().ok_or(Error::Stopped)?;
         let far = place.at.saturating_sub(from.place());

@@ -126,7 +126,7 @@ impl<'a> Archive<'a> {
     }
 
     /// Reads the tar to its end, and compares its digest.
-    pub(crate) fn finish(self) -> Result<Allowed, Error> {
+    pub(crate) fn finish(self) -> Result<Allowed<'a>, Error> {
         self.from.finish()
     }
 

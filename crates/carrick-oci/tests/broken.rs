@@ -49,7 +49,7 @@ impl Layer {
         fs::write(&self.file, bytes).unwrap();
         let (done, most) = counts::most(|| {
             image
-                .tree(limits)
+                .tree(limits, &mut on)
                 .map(|_| ())
                 .map_err(|why| why.to_string())
         });
@@ -60,13 +60,15 @@ impl Layer {
         (done.err(), most)
     }
 }
+fn on(_: carrick_oci::Step<'_>) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
 fn with_layer(how: Packed, tar: &[u8], look: impl FnOnce(&Image<'_>, &Layer)) {
     let (registry, folder) = (Registry::new(), Folder::new());
     let packed = pack(how, tar);
     registry.add("a", "1", &image_of(&[(how, packed.clone(), tar)]));
     let store = Store::open(folder.path()).unwrap();
     let name = registry.name("a:1").parse().unwrap();
-    let mut on = |_: carrick_oci::Step<'_>| ControlFlow::Continue(());
     let image = store.pull(&name, CPU, &Limits::default(), &mut on).unwrap();
     let file = folder.path().join("blobs").join(Digest::of(&packed).hex());
     look(&image, &Layer { file });
@@ -263,8 +265,9 @@ fn the_worst_archives_take_what_they_may() {
     let large = tar(&[file("large", &"x".repeat(16 << 20))]);
     with_layer(Packed::Gzip, &large, |image, _| {
         let ((), most) = counts::most(|| {
-            let tree = image.tree(&limits).unwrap();
-            let mut contents = tree.contents();
+            let tree = image.tree(&limits, &mut on).unwrap();
+            let mut watch = on;
+            let mut contents = tree.contents(&mut watch);
             let mut file = contents.next().unwrap().unwrap();
             assert_eq!(
                 std::io::copy(&mut file, &mut std::io::sink()).unwrap(),
