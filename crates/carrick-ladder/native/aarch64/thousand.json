@@ -1,0 +1,16 @@
+{
+  "program": "thousand",
+  "arch": "aarch64",
+  "program_sha256": "a655c962f7067f34f3e92cf085d7a63ecf661c4fb5cef762d8e6e92471244c36",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 105,
+  "stdout_sha256": "602856378ea164caa17ccd9362f0c014f612540e75966a281ed9dfca4045467a",
+  "stdout": "children that live at once: 1000\nchildren that ended with their own code: 1000\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
