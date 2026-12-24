@@ -102,9 +102,7 @@ impl FromArg for MapOffset {
 /// two look away from it. mmap(2) and brk(2) don't, nor do calls that copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkedVa<C: Cpu>(
-    /// Without the mark.
-    ///
-    /// Bare: any number that a program passes for an address.
+    /// Without the mark. Any number that a program passes for an address.
     u64,
     PhantomData<C>,
 );
