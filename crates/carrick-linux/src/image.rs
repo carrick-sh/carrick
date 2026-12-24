@@ -1,7 +1,11 @@
 //! A packed image, ready for a machine.
 use crate::{About, Contents, PackError, Packer, TreePath};
 use carrick_linux_abi::{Gid, Mode, Uid};
-use carrick_wire::{Cursor, WallTime, image::PackedHead, wrong};
+use carrick_wire::{
+    Cursor, WallTime,
+    image::{PackedHead, Piece},
+    wrong,
+};
 use std::{
     collections::{HashMap, hash_map::Entry},
     env,
@@ -71,7 +75,7 @@ impl Image {
                             }
                         }
                     }
-                } else {
+                } else if !wrong!(WhatIsUnfitIsLeftOut) {
                     return Err(PackError::Unfit(path));
                 }
             }
@@ -94,8 +98,9 @@ impl Image {
         let len = file.metadata().map_err(PackError::Write)?.len();
         let mut head = [0; size_of::<PackedHead>()];
         // One that is shorter has nothing where its head should be.
-        if len >= head.len() as u64 {
-            file.read_exact_at(&mut head, 0).map_err(PackError::Write)?;
+        if len >= Piece::HEAD.len() {
+            let done = file.read_exact_at(&mut head, Piece::HEAD.at());
+            done.map_err(PackError::Write)?;
         }
         if let Some(head) = Cursor::new(&head).take::<PackedHead>()
             && !wrong!(NobodyLooksAtTheHead)
@@ -126,11 +131,15 @@ fn names_in(folder: &Path) -> io::Result<Vec<OsString>> {
 }
 /// Everything is root's. If it still ran as its owner, or with its owner's group, it would get more rights than it had.
 fn about(there: &Metadata) -> About {
+    let kept = match wrong!(ItRunsAsRoot) {
+        false => 0o1777,
+        true => 0o7777,
+    };
     let seconds = there.mtime().saturating_mul(1_000_000_000);
     About {
         user: Uid(0),
         group: Gid(0),
-        mode: Mode(there.mode() & 0o1777),
+        mode: Mode(there.mode() & kept),
         modified: WallTime(seconds.saturating_add(there.mtime_nsec())),
     }
 }

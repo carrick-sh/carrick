@@ -3,8 +3,8 @@ use carrick_linux_abi::{Device, FileKind, Gid, HOST_NAME, Mode, Owner, Uid};
 use carrick_wire::{
     WallTime, bytes_of,
     image::{
-        self, BadImage, Facts, NameNr, NodeNr, OwnerBytes, PAGE, PackedHead, PackedName,
-        PackedNode, Sizes,
+        self, BadImage, Facts, LONGEST_TARGET, Name, NameNr, NodeNr, OwnerBytes, PAGE, PackedHead,
+        PackedName, PackedNode, Sizes,
     },
     low_half, wrong,
 };
@@ -20,7 +20,7 @@ use std::{
 
 /// Where a file is in an image: `/`, or names with a `/` before each, such as `/bin/sh`.
 ///
-/// No name is empty, `.` or `..`, or has more than 255 bytes. None needs to be UTF-8.
+/// No name is empty, `.` or `..`, or has more than 255 bytes. None has a zero in it, and none needs to be UTF-8.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TreePath(Vec<u8>);
 impl TreePath {
@@ -29,7 +29,10 @@ impl TreePath {
         let path = TreePath(path.into());
         let good = match path.0.as_slice() {
             b"/" => true,
-            [b'/', ..] => path.names().all(is_a_name),
+            [b'/', names @ ..] => {
+                let mut names = names.split(|byte| *byte == b'/');
+                names.all(|name| Name::new(name).is_ok())
+            }
             _ => false,
         };
         if good {
@@ -43,20 +46,15 @@ impl TreePath {
     }
     /// The path of something in this folder.
     pub(crate) fn with(&self, name: &[u8]) -> Result<TreePath, PackError> {
-        let folder = self.names().flat_map(|name| [b"/", name]);
+        let folder = self.names().flat_map(|name| [b"/", name.bytes()]);
         TreePath::new(folder.chain([&b"/"[..], name]).collect::<Vec<_>>().concat())
     }
     /// The root has none.
-    fn names(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
-        let names = self.0.strip_prefix(b"/").unwrap_or_default();
-        let is_root = names.is_empty();
-        let names = names.split(|byte| *byte == b'/');
-        names.filter(move |_| !is_root)
+    fn names(&self) -> impl DoubleEndedIterator<Item = Name<'_>> {
+        let parts = self.0.split(|byte| *byte == b'/');
+        // Only what comes before the first `/` is none, and behind the root's.
+        parts.filter_map(|name| Name::new(name).ok())
     }
-}
-fn is_a_name(name: &[u8]) -> bool {
-    let long = !matches!(name.len(), 1..=255);
-    !long && name != b"." && name != b".." && !name.contains(&0)
 }
 impl fmt::Display for TreePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -94,6 +92,10 @@ impl About {
 }
 
 /// Where a file's bytes come from. Nobody asks for them before [`Packer::write`].
+///
+/// **Some are never asked for.** Carrick puts [files of its own](Packer) over some of the image's, and whatever has lost its
+/// last name is passed over. So whoever reads files out of an archive, one after the other, can't just take the next one.
+/// It has to go on until this file comes.
 pub enum Contents<'a> {
     /// They are here.
     Here(Vec<u8>),
@@ -102,7 +104,7 @@ pub enum Contents<'a> {
     /// Whatever this writes.
     From(WritesIt<'a>),
 }
-/// It's called once, and writes all bytes of a file. An error ends the packing.
+/// It's called once at most, and writes all bytes of a file. An error ends the packing.
 pub type WritesIt<'a> = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + 'a>;
 impl fmt::Debug for Contents<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -146,13 +148,15 @@ impl Write for Bounded<'_> {
     }
 }
 
-/// A device.
+/// What is neither a file nor a folder nor a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Special {
-    /// It gives one character after another, such as a terminal.
+    /// A device that gives one character after another, such as a terminal.
     Characters(Device),
-    /// It gives blocks, such as a disk.
+    /// A device that gives blocks, such as a disk.
     Blocks(Device),
+    /// A named pipe, as mkfifo(3) makes one.
+    Pipe,
 }
 
 /// Builds a tree of files, and writes it into one packed file.
@@ -248,7 +252,7 @@ impl<'a> Packer<'a> {
     }
     /// A symbolic link. Where it leads has 1 to 4,095 bytes, none of them zero. There needn't be anything.
     pub fn link(&mut self, at: &TreePath, about: About, target: &[u8]) -> Result<(), PackError> {
-        if !matches!(target.len(), 1..=4095) || target.contains(&0) {
+        if !(1..=LONGEST_TARGET).contains(&target.len()) || target.contains(&0) {
             return Err(PackError::BadLink(at.clone()));
         }
         self.add(at, about, Inside::Link(target.into())).map(drop)
@@ -260,7 +264,7 @@ impl<'a> Packer<'a> {
         let there = there.ok_or_else(|| PackError::NotAFile(as_.clone()))?;
         self.name(at, there)
     }
-    /// A device.
+    /// A device, or a named pipe.
     pub fn device(&mut self, at: &TreePath, about: About, which: Special) -> Result<(), PackError> {
         self.add(at, about, Inside::Special(which)).map(drop)
     }
@@ -284,14 +288,14 @@ impl<'a> Packer<'a> {
         }
         Some(names)
     }
-    fn find<'n>(&self, mut names: impl Iterator<Item = &'n [u8]>) -> Option<Id> {
+    fn find<'n>(&self, mut names: impl Iterator<Item = Name<'n>>) -> Option<Id> {
         names.try_fold(ROOT, |folder, name| match &self.node(folder)?.is {
-            Inside::Folder(names) => names.get(name).copied(),
+            Inside::Folder(names) => names.get(name.bytes()).copied(),
             Inside::File | Inside::Link(_) | Inside::Special(_) => None,
         })
     }
     /// The folder that has this name, or could have it, and what the name is there. The root has none.
-    fn place<'n>(&mut self, at: &'n TreePath) -> Result<(&mut Names, &'n [u8]), PackError> {
+    fn place<'n>(&mut self, at: &'n TreePath) -> Result<(&mut Names, Name<'n>), PackError> {
         let mut names = at.names();
         let last = names.next_back();
         let last = last.ok_or_else(|| PackError::AlreadyThere(at.clone()))?;
@@ -312,10 +316,10 @@ impl<'a> Packer<'a> {
     }
     fn name(&mut self, at: &TreePath, id: Id) -> Result<(), PackError> {
         let (names, last) = self.place(at)?;
-        if names.contains_key(last) {
+        if names.contains_key(last.bytes()) {
             return Err(PackError::AlreadyThere(at.clone()));
         }
-        names.insert(last.into(), id);
+        names.insert(last.bytes().into(), id);
         Ok(())
     }
 
@@ -343,6 +347,10 @@ impl<'a> Packer<'a> {
         )?;
 
         let name = HOST_NAME.to_string_lossy();
+        let more = match wrong!(OtherBytesHaveTheSameVersion) {
+            false => "",
+            true => "127.0.0.1\tmore\n",
+        };
         // The first two lines are Debian's for a machine without an address of its own.
         let hosts = format!(
             "127.0.0.1\tlocalhost\n\
@@ -351,7 +359,8 @@ impl<'a> Packer<'a> {
              fe00::\tip6-localnet\n\
              ff00::\tip6-mcastprefix\n\
              ff02::1\tip6-allnodes\n\
-             ff02::2\tip6-allrouters\n"
+             ff02::2\tip6-allrouters\n\
+             {more}"
         );
         for (path, text) in [
             ("/etc/hostname", format!("{name}\n")),
@@ -368,7 +377,7 @@ impl<'a> Packer<'a> {
     fn forget(&mut self, at: &TreePath) -> Result<(), PackError> {
         let (names, last) = self.place(at)?;
         if !wrong!(TheImagesOwnFilesStay) {
-            names.remove(last);
+            names.remove(last.bytes());
         }
         Ok(())
     }
@@ -376,7 +385,10 @@ impl<'a> Packer<'a> {
     /// `most` is how long the file may get, in whole blocks.
     fn write_up_to(mut self, most: u64, into: &mut File) -> Result<(), PackError> {
         self.add_ours()?;
-        let contents = mem::take(&mut self.contents);
+        let mut contents = mem::take(&mut self.contents);
+        if wrong!(ContentsComeByName) {
+            contents.sort_by(|one, next| one.at.cmp(&next.at));
+        }
         let too_large = || PackError::TooLarge(TreePath::root());
         let mut rows = self.rows().ok_or_else(too_large)?;
         let head = PackedHead::new(rows.sizes).filter(|head| head.file_len() <= most);
@@ -499,6 +511,13 @@ impl<'a> Packer<'a> {
                 Inside::Special(Special::Blocks(device)) => {
                     PackedNode::special(facts(FileKind::Blocks, *device))
                 }
+                Inside::Special(Special::Pipe) => {
+                    let kind = match wrong!(APipeIsADevice) {
+                        false => FileKind::Pipe,
+                        true => FileKind::Characters,
+                    };
+                    PackedNode::special(facts(kind, Device::NONE))
+                }
             };
             out.write_all(bytes_of(&node))?;
         }
@@ -586,7 +605,7 @@ pub enum PackError {
     NoFolder(TreePath),
     /// Something has this name already.
     AlreadyThere(TreePath),
-    /// Only a file or a link can have one more name, and here is none.
+    /// A folder can't have one more name, and neither can what isn't there.
     NotAFile(TreePath),
     /// This link has to lead somewhere: 1 to 4,095 bytes, none of them zero.
     BadLink(TreePath),

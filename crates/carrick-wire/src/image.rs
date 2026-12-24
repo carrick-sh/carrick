@@ -3,7 +3,7 @@
 //! | Part | What is in it |
 //! |---|---|
 //! | [`PackedHead`] | where the other parts begin, and how much is in each |
-//! | nodes | a [`PackedNode`] for each file, folder, link and device |
+//! | nodes | a [`PackedNode`] for each file, folder, link, device and named pipe |
 //! | names | a [`PackedName`] for each name in a folder. One folder's names lie together, sorted by their bytes |
 //! | text | the bytes of the names, and where the links lead |
 //! | data | each file's bytes, from the beginning of a page |
@@ -15,9 +15,14 @@
 //! The file may be damaged, so nobody gets a number out of it unchecked. A [`Piece`] is inside the file, and only a check
 //! makes one.
 use crate::{Record, WallTime, bytes_of, check, filled, laid_out, numbered, record, wrong};
-use core::mem::offset_of;
+use core::{fmt, mem::offset_of};
 
-/// Raise it with any change of the layout. Images are packed again then.
+/// Raise it whenever the same files would give other bytes. That is so with another layout, but also if carrick puts other
+/// files of its own over each image, if [`OwnerBytes`] mean something else, or if a rule for layers is mended.
+///
+/// The kernel refuses any other version. Whoever keeps packed images has the number in their names, and packs them again.
+/// So an old file would be used for ever if the number stayed. `carrick-linux`'s test `other_bytes_have_another_version`
+/// has the digest of a small image beside it.
 pub const VERSION: u32 = 1;
 /// "carrick" and a zero, as they lie in the file.
 const MAGIC: u64 = 0x006b_6369_7272_6163;
@@ -78,6 +83,9 @@ record! {
 impl Table {
     /// The first byte behind it, if one entry takes so much.
     fn end(self, one: usize) -> Option<u64> {
+        if wrong!(SumsWrapAround) {
+            return Some(self.many.wrapping_mul(one as u64).wrapping_add(self.at));
+        }
         self.many.checked_mul(one as u64)?.checked_add(self.at)
     }
     /// Entry number `nr`, counted from 1.
@@ -103,7 +111,7 @@ numbered! {
     }
 }
 record! {
-    /// A file, a folder, a link or a device.
+    /// A file, a folder, a link, a device or a named pipe.
     pub struct PackedNode {
         /// A [`Kind`].
         kind: u32,
@@ -137,7 +145,7 @@ record! {
     pub struct OwnerBytes([u8; 24]);
 }
 const _: () = {
-    laid_out(size_of::<PackedHead>() == 88 && VERSION == 1);
+    laid_out(size_of::<PackedHead>() == 88);
     laid_out(offset_of!(PackedHead, magic) == 0 && offset_of!(PackedHead, version) == 8);
     laid_out(offset_of!(PackedHead, len) == 16 && offset_of!(PackedHead, nodes) == 24);
     laid_out(offset_of!(PackedHead, names) == 40 && offset_of!(PackedHead, text) == 56);
@@ -172,6 +180,12 @@ pub struct Piece {
     len: u64,
 }
 impl Piece {
+    /// Where every packed image has its [`PackedHead`]. All other pieces come from [`Tables`]. A file may still be too short
+    /// for it.
+    pub const HEAD: Piece = Piece {
+        at: 0,
+        len: size_of::<PackedHead>() as u64,
+    };
     /// Counted from the beginning of the file.
     pub fn at(self) -> u64 {
         self.at
@@ -183,6 +197,50 @@ impl Piece {
         self.len == 0
     }
 }
+
+/// What something is called in a folder: 1 to 255 bytes without a `/` or a zero, and neither `.` nor `..`. It needn't be
+/// UTF-8.
+///
+/// Whoever writes a name into an image, finds one in a layer or gets one from a program makes this out of it first. And so
+/// does whoever reads one from a packed file, because that may be damaged. In a folder, names are sorted as these are.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Name<'a>(&'a [u8]);
+impl<'a> Name<'a> {
+    /// It has no more bytes than this.
+    pub const LONGEST: usize = 255;
+    pub fn new(bytes: &'a [u8]) -> Result<Name<'a>, BadName> {
+        let why = match bytes {
+            [] => BadName::Empty,
+            _ if bytes.len() > Name::LONGEST => BadName::TooLong,
+            b"." | b".." => BadName::Dots,
+            _ if bytes.contains(&b'/') && !wrong!(ANameMayHaveASlash) => BadName::HasSlash,
+            _ if bytes.contains(&0) => BadName::HasZero,
+            _ => return Ok(Name(bytes)),
+        };
+        Err(why)
+    }
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+impl fmt::Debug for Name<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{}\"", self.0.escape_ascii())
+    }
+}
+/// Why some bytes are no [`Name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadName {
+    Empty,
+    /// More than 255 bytes, whatever they are.
+    TooLong,
+    /// `.` or `..`, which every folder has without a name.
+    Dots,
+    HasSlash,
+    HasZero,
+}
+/// Where a link leads has no more bytes than this, and at least one.
+pub const LONGEST_TARGET: usize = 4095;
 
 /// Which word of a packed image's head makes no sense.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +339,10 @@ impl PackedHead {
 
 /// Where everything is in an image whose head is right. All else in the file is checked here, each time that somebody
 /// asks. `None` is always a damaged file.
+///
+/// Two things show only to whoever goes from one record to the next. A name can lead to a folder that is somewhere else, or
+/// even above: [`Folder::parent`] and [`Folder::own_name`] say then that this isn't the way to it. And the names of a folder
+/// can be out of order.
 #[derive(Clone, Copy, Debug)]
 pub struct Tables {
     nodes: Table,
@@ -297,14 +359,25 @@ impl Tables {
     pub fn name(&self, nr: NameNr) -> Option<Piece> {
         self.names.entry::<PackedName>(nr.0)
     }
-    /// Where the bytes of a name are: 1 to 255.
+    /// Where the bytes of a name are: as many as a name can have. What they are, only [`Name::new`] can say.
     pub fn text(&self, name: &PackedName) -> Option<Piece> {
-        let fits = matches!(name.len, 1..=255);
-        self.text.bytes(name.at, name.len.into()).filter(|_| fits)
+        self.some_text(name.at, name.len.into(), Name::LONGEST)
     }
-    /// What a node is, and where all is that belongs to it.
-    pub fn what(&self, node: &PackedNode) -> Option<What> {
-        Some(match Kind::numbered(node.kind)? {
+    /// At least one byte, or it would be damaged.
+    fn some_text(&self, at: u64, len: u64, most: usize) -> Option<Piece> {
+        let fits = (1..=most as u64).contains(&len) || wrong!(ATextHasAnyLength);
+        self.text.bytes(at, len).filter(|_| fits)
+    }
+    /// What node number `nr` is, and where all is that belongs to it.
+    ///
+    /// The root is a folder in itself, without a name. Any other folder has a name, and a larger number than the one that
+    /// it's in. So whoever goes up from folder to folder gets to the root.
+    pub fn what(&self, nr: NodeNr, node: &PackedNode) -> Option<What> {
+        let (kind, is_root) = (Kind::numbered(node.kind)?, nr == NodeNr::ROOT);
+        if is_root && kind != Kind::Folder && !wrong!(AnythingIsTheRoot) {
+            return None;
+        }
+        Some(match kind {
             Kind::File => {
                 let bytes = self.data.bytes(node.at, node.size)?;
                 let whole = bytes.at.is_multiple_of(PAGE) || wrong!(AFileBeginsAnywhere);
@@ -314,6 +387,17 @@ impl Tables {
                 let end = node.at.checked_add(node.size)?;
                 let inside = end <= self.names.many;
                 let own = (node.own != NameNr::NONE).then_some(node.own);
+                let above = (NodeNr::ROOT..nr).contains(&node.parent)
+                    || is_root && node.parent == NodeNr::ROOT;
+                let called = match own {
+                    None => is_root,
+                    Some(own) => !is_root && self.name(own).is_some(),
+                };
+                let belongs =
+                    (above || wrong!(AnyFolderIsAbove)) && (called || wrong!(AFolderNeedsNoName));
+                if !belongs {
+                    return None;
+                }
                 What::Folder(Folder {
                     first: u32::try_from(node.at).ok().filter(|_| inside)?,
                     many: u32::try_from(node.size).ok()?,
@@ -321,7 +405,7 @@ impl Tables {
                     own,
                 })
             }
-            Kind::Link => What::Link(self.text.bytes(node.at, node.size)?),
+            Kind::Link => What::Link(self.some_text(node.at, node.size, LONGEST_TARGET)?),
             Kind::Special => What::Special,
         })
     }
@@ -329,12 +413,13 @@ impl Tables {
 /// What a node is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What {
-    /// Its bytes, from the beginning of a page.
+    /// Its bytes, from the beginning of a page. **A file without any has a place too, but maybe no page:** the place may be
+    /// the end of the image. That is no damage.
     File(Piece),
     Folder(Folder),
-    /// Where it leads.
+    /// Where it leads: 1 to [`LONGEST_TARGET`] bytes.
     Link(Piece),
-    /// A device. The owner's bytes say which.
+    /// A device or a named pipe. The owner's bytes say which.
     Special,
 }
 /// A folder.

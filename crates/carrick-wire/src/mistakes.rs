@@ -73,6 +73,22 @@ crate::mistakes! {
     APlaceMayBeOutside => ["carrick-wire what_isnt_in_the_file_isnt_found" says "isn't inside"];
     /// A program that maps the file would see what lies in front of it.
     AFileBeginsAnywhere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "in the middle of a page"];
+    /// Somebody makes a head whose sums come out right only because they wrap around.
+    SumsWrapAround => ["carrick-wire no_part_lies_over_another" says "lie over each other"];
+    /// A folder can be in itself, or in one that is in it. Whoever goes up from it never arrives.
+    AnyFolderIsAbove => [
+        "carrick-wire a_folder_is_in_one_before_it" says "is in folder",
+        "carrick-linux whatever_is_damaged_has_an_answer" says "never gets to the root"];
+    /// Whoever goes up arrives at a folder that nobody can name.
+    AFolderNeedsNoName => ["carrick-wire a_folder_is_in_one_before_it" says "is called"];
+    /// Every path begins at something that has no names in it.
+    AnythingIsTheRoot => ["carrick-wire the_root_is_a_folder" says "is the root"];
+    /// Whoever reads where a link leads asks for as much memory as all of the text has.
+    ATextHasAnyLength => ["carrick-wire what_isnt_in_the_file_isnt_found" says "too long, or empty"];
+    /// A program gets a name that is a path, and it may lead out of the folder.
+    ANameMayHaveASlash => [
+        "carrick-wire a_name_is_one_step" says "HasSlash",
+        "carrick-linux whatever_is_damaged_has_an_answer" says "a slash in a name"];
     /// The head says how much text there is, and nobody asks whether that's right.
     AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
 }

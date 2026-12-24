@@ -6,7 +6,7 @@ use core::mem::offset_of;
 record! {
     /// The owner's bytes of a node in a packed image. The host writes them, and the kernel shows them to `stat`.
     pub struct Owner {
-        /// If the file is a device itself, which one.
+        /// If the file is a device itself, which one. Its mode says which of the two kinds.
         pub is: Device,
         pub user: Uid,
         pub group: Gid,
@@ -36,6 +36,8 @@ const _: () = {
 /// What a file is, as the numbers that inode(7) has for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
+    /// A named pipe.
+    Pipe = 0o010_000,
     /// Such as a terminal.
     Characters = 0o020_000,
     Folder = 0o040_000,
