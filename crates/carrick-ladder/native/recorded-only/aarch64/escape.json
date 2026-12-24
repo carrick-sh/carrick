@@ -1,10 +1,10 @@
 {
   "program": "escape",
   "arch": "aarch64",
-  "program_sha256": "4ca42778be6259aa37e2dd49ecc7846fbe541d6c9dc789bb3423a7693a9a0de7",
+  "program_sha256": "18c20ce89dc92e03d3521cb3da75079dfcc3b25aac34ba525858abc77aea5e34",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runner_sha256": "87d2116fa603bdcdcd566f11d54866e5216cd8b352b46eb4630b6cb55184fe19",
     "runs": 20
   },
   "status": {

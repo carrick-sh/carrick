@@ -1,8 +1,8 @@
 {
   "program": "lists",
   "arch": "x86_64",
-  "program_sha256": "19bdb4cafc82e46555339cd27041570822d1f4e0ff73cd5efbdc353e946ffdba",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "0eafe08af1d9961502641d723c3ed9a9cffc8dd588a41e6c47db207046f317b3",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "80e362f1a89c3d0bf0e27f42b76d681df0b98ccd321ff6537412e36b348d658b",
     "runs": 20

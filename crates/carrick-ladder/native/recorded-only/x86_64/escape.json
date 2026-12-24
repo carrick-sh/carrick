@@ -1,10 +1,10 @@
 {
   "program": "escape",
   "arch": "x86_64",
-  "program_sha256": "22476790a00a3e95087433342c87de1ed2e2ad36b7aeb6a0e20ef5875faf1d8b",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "e27677f1ffac78e9ff0367146bc711d0de305ae72ac118749c91c9fd9eaf4c6f",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
+    "runner_sha256": "45e7fae1f2592ff963c8593d8e5b2d1cb40ab3fad765766108664ef3f526126c",
     "runs": 20
   },
   "status": {

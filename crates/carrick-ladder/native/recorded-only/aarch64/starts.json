@@ -1,14 +1,14 @@
 {
   "program": "starts",
   "arch": "aarch64",
-  "program_sha256": "6edeb80f8e43bfb9244f503fd72185edfb6c3c3560716fcf237153deef155999",
+  "program_sha256": "fcf6ece1226753a2a72a37574d89693ab808db19e1e8c74d0f57b1aaf62a16ca",
   "args": [
     "4000",
     "/nothing"
   ],
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runner_sha256": "87d2116fa603bdcdcd566f11d54866e5216cd8b352b46eb4630b6cb55184fe19",
     "runs": 20
   },
   "status": {

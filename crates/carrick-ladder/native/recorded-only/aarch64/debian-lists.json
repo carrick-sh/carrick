@@ -1,7 +1,7 @@
 {
   "program": "lists",
   "arch": "aarch64",
-  "program_sha256": "7b8111cca5a48e153300abd03c81ba26dbd0a0cb3a7a91e9dfe8049a36d68f49",
+  "program_sha256": "47a60d1dce2e922edeaae0506c9c5858263add52a91658c8d05bd953b3b1bcfa",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "556fb07756ce1a33d6c53bdb8d3656aa53f3d03cd29015472b0668e40bd1a476",

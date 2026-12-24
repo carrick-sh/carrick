@@ -1,14 +1,14 @@
 {
   "program": "starts",
   "arch": "x86_64",
-  "program_sha256": "56b9a0eeb148e2398e3972831e945f9f918639ef0346d6e0afefa3b5fe0f4096",
+  "program_sha256": "6b03660ca3267df3cb965082c67febf667d51b9844beba980be1ee2fab7fe3f3",
   "args": [
     "20",
     "/nothing"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
+    "runner_sha256": "45e7fae1f2592ff963c8593d8e5b2d1cb40ab3fad765766108664ef3f526126c",
     "runs": 20
   },
   "status": {

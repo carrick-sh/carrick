@@ -1,13 +1,13 @@
 {
   "program": "paths",
   "arch": "aarch64",
-  "program_sha256": "463652b78ec3edd1b63326c60db861fd6ebfdd7e58769f3709b71bd62cb1d34e",
+  "program_sha256": "21bcadf6635c83694e7e76f2a18a850a08cfc7b6544defb1be09fc08c45b745c",
   "args": [
     "older"
   ],
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runner_sha256": "87d2116fa603bdcdcd566f11d54866e5216cd8b352b46eb4630b6cb55184fe19",
     "runs": 20
   },
   "status": {

@@ -1,10 +1,10 @@
 {
   "program": "first_file",
   "arch": "aarch64",
-  "program_sha256": "afd465a7491b8e8e2c071f7643fbea904c319686ec0bc82baedb43da2578e415",
+  "program_sha256": "6b5aa5e76494e35de6f91298e3d750864e71555b83a475188e753bdbbe5deef0",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runner_sha256": "87d2116fa603bdcdcd566f11d54866e5216cd8b352b46eb4630b6cb55184fe19",
     "runs": 20
   },
   "status": {

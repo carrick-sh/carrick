@@ -1,10 +1,10 @@
 {
   "program": "scripts",
   "arch": "aarch64",
-  "program_sha256": "88a6a1d09a9d9df809961b9da6ccc4c9c6e75469313477c4e0013545af5289e9",
+  "program_sha256": "adbc5f2562537e4ff7ec24712769949b16a8cd569f537472e13bf3d2d5432442",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runner_sha256": "87d2116fa603bdcdcd566f11d54866e5216cd8b352b46eb4630b6cb55184fe19",
     "runs": 20
   },
   "status": {
