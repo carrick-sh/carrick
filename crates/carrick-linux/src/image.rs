@@ -116,6 +116,9 @@ impl Image {
     pub fn file(&self) -> &File {
         &self.file
     }
+    pub(crate) fn shared(&self) -> Arc<File> {
+        self.file.clone()
+    }
 }
 fn read<T>(path: &Path, how: impl FnOnce(&Path) -> io::Result<T>) -> Result<T, PackError> {
     how(path).map_err(|why| PackError::Host {

@@ -161,7 +161,7 @@ where
         let features = if wrong!(TheSetGetsLost) {
             Features::default()
         } else {
-            payload.features
+            payload.first().features
         };
         let process = LinuxProcess {
             linux: self,

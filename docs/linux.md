@@ -179,7 +179,15 @@ image meant to have there, and nobody says so.
 If you pack a folder of the host with `Image::pack`, everything in it belongs to root, and files lose the
 bits that run them as their owner or its group. Pipes, sockets and devices in the folder are an error.
 
-A packed image may have 16 GiB, and all images of a machine together have no more than that.
+A packed image may have 16 GiB, and all images of a machine together have no more than that. A machine keeps
+each one until it ends, also if no program uses it any more, and one that is launched twice counts once.
+
+**Nobody may change a packed file while a machine uses it, or make it shorter.** Programs can't: for everything in
+the machine it can only be read. But whoever may write to the file on the host could. If its bytes change, every
+program of that image may find the new ones, at any moment. If it gets shorter, the machine breaks when somebody
+reads what is gone, and on some hosts the process that runs the machine ends with SIGBUS, with all its other
+machines. `Image::pack` and `Image::of` write a file that has no name, so nobody else can open it. For one that you
+keep, see to it that only you can write to it. You may delete it at any time.
 
 ## Different on purpose
 
