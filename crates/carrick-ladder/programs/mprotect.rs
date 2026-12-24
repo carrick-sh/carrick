@@ -7,8 +7,8 @@
 //! Without an argument, it asks about its own memory. With `file`, about a file that it may only read.
 //!
 //! Whether a page may be read, written or run is for a child to find out, because a page that may not be used ends whoever tries.
-//! Whether a page can be run that may only be read is for the CPU to say, so nobody asks that here. PROT_GROWSUP and
-//! PROT_GROWSDOWN are for a stack that grows, and ENOMEM for too many ranges depends on the machine.
+//! Whether a page can be run that may only be read is for the CPU to say, so nobody asks that here, and nobody asks for PROT_EXEC
+//! alone. ENOMEM for too many ranges depends on the machine.
 
 use core::ffi::CStr;
 
@@ -96,6 +96,8 @@ fn each_right() {
         (&b"PROT_READ "[..], READ),
         (b"PROT_NONE ", NONE),
         (b"PROT_READ and PROT_WRITE ", READ | WRITE),
+        // "On some hardware architectures, PROT_WRITE implies PROT_READ." These two are such.
+        (b"PROT_WRITE ", WRITE),
         (b"PROT_READ and PROT_SEM ", READ | PROT_SEM),
         (b"PROT_NONE again ", NONE),
         (b"PROT_READ and PROT_EXEC ", READ | EXEC),
@@ -183,6 +185,42 @@ fn a_part() {
         a_child(Does::Write, page(at, 1)),
     );
     unmap(at, 3);
+}
+/// "Apply the protection mode down to the beginning of a mapping that grows downward", or up to the end of one that grows upwards.
+/// Linux has no mappings of the second kind on these CPUs.
+fn mappings_that_grow() {
+    const MAP_GROWSDOWN: u64 = 0x100;
+    let len = PAGE as u64;
+    for (words, kind) in [
+        (&b"three pages that don't grow"[..], PRIVATE_ANONYMOUS),
+        (
+            b"three pages that grow downwards",
+            PRIVATE_ANONYMOUS | MAP_GROWSDOWN,
+        ),
+    ] {
+        title(words);
+        for (words, grows) in [
+            (
+                &b"  the middle one, PROT_READ and PROT_GROWSDOWN "[..],
+                PROT_GROWSDOWN,
+            ),
+            (
+                b"  the middle one, PROT_READ and PROT_GROWSUP ",
+                PROT_GROWSUP,
+            ),
+        ] {
+            let at = pages(3, kind);
+            say(words, mprotect(page(at, 1), len, READ | grows));
+            for which in 0..3 {
+                say(b"    a child writes to page ", which as i64);
+                say(
+                    b"      and ends with ",
+                    a_child(Does::Write, page(at, which)),
+                );
+            }
+            unmap(at, 3);
+        }
+    }
 }
 /// The page doesn't say what becomes of the pages before a hole.
 fn holes() {
@@ -328,6 +366,7 @@ fn main(start: Start) {
             each_right();
             lengths();
             a_part();
+            mappings_that_grow();
             holes();
             wrong_rights();
             a_child_has_its_own();

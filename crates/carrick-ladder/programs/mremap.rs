@@ -4,7 +4,7 @@
 //! mremap(2): a range of memory gets longer or shorter, or moves. The page doesn't say what is left after a call that fails, nor where a
 //! range goes that moves by itself, so nobody asks for that address.
 //!
-//! What Linux does with a range of several mappings has changed in 6.17, so there is only one mapping in each question. EAGAIN needs
+//! Since Linux 6.17 a range of several mappings can be moved, if it stays as long as it is. So nobody asks for that. EAGAIN needs
 //! memory that is locked, and depends on a limit.
 
 mod shared;
@@ -256,6 +256,16 @@ fn leaves_the_old() {
     say(b"    in the same place ", (elsewhere == at).into());
     say_pages(elsewhere, 2);
     must(call(MUNMAP, [elsewhere, 2 * LEN]));
+    // Since Linux 5.13 that isn't only for private pages. The old address still has what both share.
+    let shared = room.map(4, 2, SHARED_ANONYMOUS);
+    say_moved(
+        b"  shared pages, to a place ",
+        mremap([shared, 2 * LEN, 2 * LEN, both | FIXED, to]),
+        to,
+    );
+    say_pages(to, 2);
+    title(b"    where they were");
+    say_pages(shared, 2);
     say(b"  another length ", mremap([at, 2 * LEN, LEN, both]));
     say(
         b"  without MREMAP_MAYMOVE ",
@@ -287,6 +297,49 @@ fn a_second_address() {
     say(b"  and MREMAP_FIXED ", mremap([at, 0, 2 * LEN, fixed, to]));
     say(b"  no flag ", mremap([at, 0, 2 * LEN, 0]));
     say_pages(at, 2);
+    room.clear();
+}
+/// A range of two mappings, the second one with other rights. It can only get shorter where it is.
+fn two_mappings() {
+    let room = Room::new();
+    let to = room.page(8);
+    for (words, gap) in [
+        (&b"two mappings, one after the other"[..], 0),
+        (b"two mappings, and a hole between them", 1),
+    ] {
+        title(words);
+        let new = || {
+            room.clear();
+            let at = room.private(0, 1);
+            let second = room.private(1 + gap, 2);
+            must(call(MPROTECT, [second, 2 * LEN, 1]));
+            at
+        };
+        let all = (3 + gap) * LEN;
+        let at = new();
+        say_moved(b"  one page ", mremap([at, all, LEN, 0]), at);
+        say_pages(at, 3 + gap);
+        let at = new();
+        say_moved(b"  one page fewer ", mremap([at, all, all - LEN, 0]), at);
+        say_pages(at, 3 + gap);
+        for (words, len, flags) in [
+            (&b"  one page more "[..], all + LEN, 0),
+            (b"    MREMAP_MAYMOVE ", all + LEN, MAYMOVE),
+            (b"    and MREMAP_FIXED ", all + LEN, MAYMOVE | FIXED),
+            (b"  MREMAP_DONTUNMAP ", all, MAYMOVE | DONTUNMAP),
+        ] {
+            let at = new();
+            say(words, mremap([at, all, len, flags, to]).min(0));
+        }
+        say_pages(at, 3 + gap);
+    }
+    // If the old range has a hole, that is gone on Linux 6.12 and still there on 7.3, so nobody asks.
+    title(b"no new length, MREMAP_FIXED, and something is where the pages should go");
+    room.clear();
+    let at = room.private(0, 1);
+    room.private(8, 3);
+    say(b"  ", mremap([at, LEN, 0, MAYMOVE | FIXED, to]));
+    say_pages(to, 3);
     room.clear();
 }
 fn rights_go_with_it() {
@@ -378,6 +431,7 @@ fn main(_: Start) {
     to_a_place();
     leaves_the_old();
     a_second_address();
+    two_mappings();
     rights_go_with_it();
     mistakes();
 }
