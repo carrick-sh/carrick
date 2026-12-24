@@ -552,31 +552,52 @@ fn ignored_children_leave_nothing() {
 #[test]
 fn a_child_ends_while_its_parent_leaves() {
     alone("family::tests::a_child_ends_while_its_parent_leaves", || {
-        first_process(|at, first| {
-            let parent = has_a_child(at, first);
-            parent.leaves_behind(at, Remains::Nothing);
-            // One more than go in a hold.
-            let silent = |_| has_a_child_that_sends(at, &parent, None);
-            let children: Vec<_> = (0..=AT_ONCE).map(silent).collect();
-            let (first_one, others) = children.split_first().expect("there are some");
-            let known = &first.family.known;
-            let a_hold = |at: &mut At<'_, Top>| {
-                let hold = known.with(at, |known, at| {
-                    known.leaves(at, &parent, end_of(parent.pid))
-                });
-                hold.is_done
-            };
-            assert!(!a_hold(at), "one hold is enough");
-            first_one.leaves(&mut at.lend(), end_of(first_one.pid));
-            while !a_hold(at) {}
-            for one in others {
-                one.leaves(&mut at.lend(), end_of(one.pid))
-            }
-            let mut all = [parent.pid].to_vec();
-            all.extend(children.iter().map(|one| one.pid));
-            gets_all(at, first, &all);
-            assert_eq!(taken(at, first), [])
-        })
+        one_ends_while_its_parent_leaves(Heard::ByProcess1, |_, _| {})
+    })
+}
+/// The same with one that becomes another program first, also while its parent leaves. So it sends SIGCHLD, and nobody hears of it.
+#[test]
+fn another_program_ends_while_its_parent_leaves() {
+    let name = "family::tests::another_program_ends_while_its_parent_leaves";
+    alone(name, || {
+        one_ends_while_its_parent_leaves(Heard::ByNobody, |at, one| one.begins_again(at))
+    })
+}
+#[derive(PartialEq)]
+enum Heard {
+    ByProcess1,
+    ByNobody,
+}
+fn one_ends_while_its_parent_leaves(
+    heard: Heard,
+    before: impl Fn(&mut At<'_, Top>, &Member<Fake>) + Sync,
+) {
+    first_process(|at, first| {
+        let parent = has_a_child(at, first);
+        parent.leaves_behind(at, Remains::Nothing);
+        // One more than go in a hold.
+        let silent = |_| has_a_child_that_sends(at, &parent, None);
+        let children: Vec<_> = (0..=AT_ONCE).map(silent).collect();
+        let (first_one, others) = children.split_first().expect("there are some");
+        let known = &first.family.known;
+        let a_hold = |at: &mut At<'_, Top>| {
+            let hold = known.with(at, |known, at| {
+                known.leaves(at, &parent, end_of(parent.pid))
+            });
+            hold.is_done
+        };
+        assert!(!a_hold(at), "one hold is enough");
+        before(at, first_one);
+        first_one.leaves(&mut at.lend(), end_of(first_one.pid));
+        while !a_hold(at) {}
+        for one in others {
+            one.leaves(&mut at.lend(), end_of(one.pid))
+        }
+        let mut all = [parent.pid].to_vec();
+        all.extend((heard == Heard::ByProcess1).then_some(first_one.pid));
+        all.extend(others.iter().map(|one| one.pid));
+        gets_all(at, first, &all);
+        assert_eq!(taken(at, first), [])
     })
 }
 /// Its first parent asked for no signal, so that one's own plain wait wouldn't have seen it. Process 1's does, whether it ended

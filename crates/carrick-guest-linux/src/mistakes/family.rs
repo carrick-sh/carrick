@@ -149,6 +149,10 @@ carrick_wire::mistakes! {
             says "a child becomes another program that isn't its parent's"];
     /// A child whose parent asked for no signal becomes another program, and a plain wait still doesn't see it.
     AnotherProgramSendsTheSame => ["carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program"];
+    /// A child that sends nothing becomes another program while its parent is leaving, and ends. It goes back to that one as a child that
+    /// still sends nothing. SIGCHLD is ignored there, and process 1 hears of the child all the same.
+    TheOldProgramGoesBack => [
+        "carrick-guest-linux family::tests::another_program_ends_while_its_parent_leaves" says "whom a wait takes"];
     /// Whoever leads a session goes to another group.
     ALeaderLeavesItsGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
     /// `setpgid` puts somebody into a group of another session.

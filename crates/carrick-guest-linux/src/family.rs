@@ -1272,6 +1272,10 @@ impl<S: Sys> Children<S> {
         if !wrong!(AnotherProgramSendsTheSame) {
             child.at_its_end = Some(Signal::SIGCHLD)
         }
+        if !wrong!(TheOldProgramGoesBack) {
+            // Its parent may be just leaving, and then it goes back there when it ends.
+            child.at_first = child.at_its_end
+        }
         self.puts(place, pid, child)
     }
     fn loses(&mut self, pid: Pid) -> Option<(Place<S>, Child)> {
