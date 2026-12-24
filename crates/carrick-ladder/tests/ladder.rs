@@ -515,6 +515,15 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
         Call::Execve => false,
+        // And without an image, so carrick has nothing at any path. Linux has, and could even make a file there.
+        Call::Open
+        | Call::Openat
+        | Call::Chdir
+        | Call::Getcwd
+        | Call::Readlink
+        | Call::Readlinkat => true,
+        // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
+        Call::Lseek | Call::Pread64 => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,

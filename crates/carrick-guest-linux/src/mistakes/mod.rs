@@ -7,8 +7,11 @@ mod family;
 mod files;
 mod linux;
 mod load;
+mod open;
+mod paths;
 mod pipe;
 mod process;
+mod read;
 mod regs;
 mod signal;
 mod start;
@@ -22,8 +25,11 @@ carrick_wire::mistakes_of!(
     files,
     linux,
     load,
+    open,
+    paths,
     pipe,
     process,
+    read,
     regs,
     signal,
     start,

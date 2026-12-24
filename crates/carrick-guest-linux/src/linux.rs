@@ -6,11 +6,12 @@ use crate::{
     family::{Families, Member},
     files,
     load::{Steps, first_stack, parse, place},
-    memory,
+    memory, paths,
     pipe::{self, Pipes},
     process, signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
+use carrick_files::Node;
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -72,6 +73,7 @@ impl<S: Sys> LinuxThread<S> {
             family: _,
             files,
             pipe,
+            paths,
             memory,
             signal,
             start,
@@ -98,6 +100,7 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
+            paths: paths.copy(at),
             memory: memory.clone(),
             signal: signal.copy(at)?,
             start: start.copy(at),
@@ -134,6 +137,8 @@ impl<S: Sys> LinuxThread<S> {
             family: _,
             files,
             pipe: _,
+            // Nor does the folder that it's in: execve(2).
+            paths: _,
             memory: _,
             signal,
             // Its limits stay: getrlimit(2).
@@ -163,6 +168,9 @@ where
         } else {
             payload.first().features
         };
+        // The host has written the image. If it's no image, that is no program either.
+        let root = what.image.map(Node::root_of).transpose();
+        let root = root.map_err(|_| StartError::BadProgram)?;
         let process = LinuxProcess {
             linux: self,
             features,
@@ -172,6 +180,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
+            paths: paths::OfProcess::new(root),
             memory: Default::default(),
             signal: signal::OfProcess::new(at)?,
             start: Default::default(),
@@ -287,6 +296,7 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
+    pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
     pub(crate) signal: signal::OfProcess<S>,
     pub(crate) start: start::OfProcess<S>,

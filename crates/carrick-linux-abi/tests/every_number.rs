@@ -83,6 +83,8 @@ mod libcs {
             SYS_READ SYS_read, SYS_WRITE SYS_write, SYS_CLOSE SYS_close, SYS_FSTAT SYS_fstat,
             SYS_MMAP SYS_mmap, SYS_MPROTECT SYS_mprotect, SYS_MUNMAP SYS_munmap, SYS_BRK SYS_brk,
             SYS_RT_SIGACTION SYS_rt_sigaction, SYS_RT_SIGPROCMASK SYS_rt_sigprocmask,
+            SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_CHDIR SYS_chdir,
+            SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
             SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
             SYS_WAIT4 SYS_wait4,
@@ -101,7 +103,8 @@ mod libcs {
         #[cfg(target_arch = "x86_64")]
         let more = same! { host:
             SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork,
-            SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp,
+            SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp, SYS_OPEN SYS_open,
+            SYS_READLINK SYS_readlink,
         };
         let all = [&both[..], &more[..]].concat();
         for (name, ours, theirs) in &all {
@@ -124,7 +127,8 @@ mod libcs {
             EPERM EPERM, ENOENT ENOENT, ESRCH ESRCH, EINTR EINTR, EIO EIO, E2BIG E2BIG, ENOEXEC ENOEXEC,
             EBADF EBADF, ECHILD ECHILD, EAGAIN EAGAIN, ENOMEM ENOMEM, EACCES EACCES, EFAULT EFAULT,
             EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL, EMFILE EMFILE, EPIPE EPIPE,
-            ENAMETOOLONG ENAMETOOLONG, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
+            ENXIO ENXIO, ENOTDIR ENOTDIR, EISDIR EISDIR, ESPIPE ESPIPE, EROFS EROFS, ERANGE ERANGE,
+            ELOOP ELOOP, ENAMETOOLONG ENAMETOOLONG, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
         } {
             let answer = Answer::from(ours).register();
             assert_eq!(answer, (-i64::from(theirs)) as u64, "{name}");
@@ -154,11 +158,27 @@ mod libcs {
         }
         type Open = OpenFlag<Host>;
         for (name, ours, theirs) in same! { Open:
-            APPEND O_APPEND, NONBLOCK O_NONBLOCK, DIRECT O_DIRECT, CLOEXEC O_CLOEXEC,
+            APPEND O_APPEND, NONBLOCK O_NONBLOCK, DIRECT O_DIRECT, CLOEXEC O_CLOEXEC, ASYNC O_ASYNC,
+            NOATIME O_NOATIME, DIRECTORY O_DIRECTORY, NOFOLLOW O_NOFOLLOW, CREAT O_CREAT, EXCL O_EXCL,
+            TRUNC O_TRUNC, PATH O_PATH, DATA_SYNC O_DSYNC,
         } {
             // The access that is 0.
             let how = Answer::from(OpenFlags::new(Access::Read).with(ours));
             assert_eq!(how.register(), theirs as u64, "{name}");
+        }
+        // These two each have two bits.
+        for (name, ours, theirs) in [
+            (
+                "O_TMPFILE",
+                [Open::NAMELESS, Open::DIRECTORY],
+                libc::O_TMPFILE,
+            ),
+            ("O_SYNC", [Open::FILE_SYNC, Open::DATA_SYNC], libc::O_SYNC),
+        ] {
+            let how = ours
+                .into_iter()
+                .fold(OpenFlags::new(Access::Read), OpenFlags::with);
+            assert_eq!(Answer::from(how).register(), theirs as u64, "{name}");
         }
         // For a 64-bit program the crate says 0, because a C library needn't ask for it. `tests/records.rs` asks
         // Linux what LARGEFILE is.

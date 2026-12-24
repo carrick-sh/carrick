@@ -163,6 +163,52 @@ impl Argument<2> for GetrandomBuffer {
         at.buffer_of_getrandom(len)
     }
 }
+/// Where getcwd(2) puts its path.
+pub struct RoomForAPath {
+    at: Arg,
+    len: Arg,
+}
+impl RoomForAPath {
+    /// Where so many bytes of it go. If there isn't room for all, that is ERANGE, and comes before a bad address.
+    ///
+    /// Bare: a count of bytes.
+    pub fn whole(self, n: usize) -> Result<UserRange, Errno> {
+        if self.len.0 < n as u64 {
+            return Err(Errno::ERANGE);
+        }
+        self.at.range(n as u64)
+    }
+}
+impl Argument<2> for RoomForAPath {
+    type Read = RoomForAPath;
+    fn read([at, len]: [Arg; 2]) -> RoomForAPath {
+        RoomForAPath { at, len }
+    }
+}
+/// Where readlink(2) puts what a link leads to. Its length is an `int`, and 0 or less is EINVAL, before anything else.
+pub struct RoomForALink {
+    at: Arg,
+    /// Bare: a count of bytes.
+    len: u32,
+}
+impl RoomForALink {
+    /// Where the first bytes of so many go, as many as there is room for. Nobody else has to be there.
+    ///
+    /// Bare: a count of bytes.
+    pub fn first(self, n: usize) -> Result<UserRange, Errno> {
+        self.at.range((n as u64).min(self.len.into()))
+    }
+}
+impl Argument<2> for RoomForALink {
+    type Read = Result<RoomForALink, Errno>;
+    fn read([at, len]: [Arg; 2]) -> Self::Read {
+        let len = low_half(len.0);
+        if len.cast_signed() <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(RoomForALink { at, len })
+    }
+}
 /// Where the list of `readv` and `writev` is: [`Arg::pieces`].
 pub enum PieceList {}
 impl Argument<2> for PieceList {

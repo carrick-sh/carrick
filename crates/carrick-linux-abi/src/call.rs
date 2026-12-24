@@ -3,7 +3,7 @@
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
-use crate::{Errno, Fd, FileInfo, Group, Pid, Session, StatArm, StatX86, Tid};
+use crate::{Errno, Fd, FileInfo, Group, Pid, Position, Session, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
 use core::fmt::{self, Debug, Formatter};
@@ -73,6 +73,17 @@ calls! {
     /// Only x86-64 has it.
     Pipe,
     Pipe2,
+    // Files by their paths.
+    /// Only x86-64 has it.
+    Open,
+    Openat,
+    Lseek,
+    Pread64,
+    Chdir,
+    Getcwd,
+    /// Only x86-64 has it.
+    Readlink,
+    Readlinkat,
     // Memory.
     Brk,
     Mmap,
@@ -120,15 +131,18 @@ pub mod x86_64 {
     numbers! {
         SYS_READ = 0 => Read,
         SYS_WRITE = 1 => Write,
+        SYS_OPEN = 2 => Open,
         SYS_CLOSE = 3 => Close,
         SYS_FSTAT = 5 => Fstat,
         SYS_POLL = 7 => Poll,
+        SYS_LSEEK = 8 => Lseek,
         SYS_MMAP = 9 => Mmap,
         SYS_MPROTECT = 10 => Mprotect,
         SYS_MUNMAP = 11 => Munmap,
         SYS_BRK = 12 => Brk,
         SYS_RT_SIGACTION = 13 => RtSigaction,
         SYS_RT_SIGPROCMASK = 14 => RtSigprocmask,
+        SYS_PREAD64 = 17 => Pread64,
         SYS_READV = 19 => Readv,
         SYS_WRITEV = 20 => Writev,
         SYS_PIPE = 22 => Pipe,
@@ -144,6 +158,9 @@ pub mod x86_64 {
         SYS_KILL = 62 => Kill,
         SYS_UNAME = 63 => Uname,
         SYS_FCNTL = 72 => Fcntl,
+        SYS_GETCWD = 79 => Getcwd,
+        SYS_CHDIR = 80 => Chdir,
+        SYS_READLINK = 89 => Readlink,
         SYS_UMASK = 95 => Umask,
         SYS_SETPGID = 109 => Setpgid,
         SYS_GETPPID = 110 => Getppid,
@@ -158,6 +175,8 @@ pub mod x86_64 {
         SYS_SET_TID_ADDRESS = 218 => SetTidAddress,
         SYS_EXIT_GROUP = 231 => ExitGroup,
         SYS_WAITID = 247 => Waitid,
+        SYS_OPENAT = 257 => Openat,
+        SYS_READLINKAT = 267 => Readlinkat,
         SYS_PPOLL = 271 => Ppoll,
         SYS_SET_ROBUST_LIST = 273 => SetRobustList,
         SYS_GET_ROBUST_LIST = 274 => GetRobustList,
@@ -200,16 +219,22 @@ pub mod aarch64 {
     use carrick_wire::{low_half, wrong};
 
     numbers! {
+        SYS_GETCWD = 17 => Getcwd,
         SYS_DUP = 23 => Dup,
         SYS_DUP3 = 24 => Dup3,
         SYS_FCNTL = 25 => Fcntl,
+        SYS_CHDIR = 49 => Chdir,
+        SYS_OPENAT = 56 => Openat,
         SYS_CLOSE = 57 => Close,
         SYS_PIPE2 = 59 => Pipe2,
+        SYS_LSEEK = 62 => Lseek,
         SYS_READ = 63 => Read,
         SYS_WRITE = 64 => Write,
         SYS_READV = 65 => Readv,
         SYS_WRITEV = 66 => Writev,
+        SYS_PREAD64 = 67 => Pread64,
         SYS_PPOLL = 73 => Ppoll,
+        SYS_READLINKAT = 78 => Readlinkat,
         SYS_FSTAT = 80 => Fstat,
         SYS_EXIT = 93 => Exit,
         SYS_EXIT_GROUP = 94 => ExitGroup,
@@ -285,10 +310,11 @@ pub mod aarch64 {
 pub trait Cpu: Copy + Debug + Eq + 'static {
     /// What fstat(2) writes.
     type Stat: Record + From<FileInfo>;
-    /// Flags of an open file: open(2). `O_DIRECTORY` and `O_NOFOLLOW` differ too, and come with the calls that take
-    /// them.
+    /// Flags of an open file: open(2).
     const O_DIRECT: u32;
     const O_LARGEFILE: u32;
+    const O_DIRECTORY: u32;
+    const O_NOFOLLOW: u32;
     /// `MINSIGSTKSZ`, in bytes. A handler's frame is longer on arm64. sigaltstack(2) answers ENOMEM to less.
     const SHORTEST_SIGNAL_STACK: u64;
 }
@@ -298,6 +324,8 @@ impl Cpu for X86_64 {
     type Stat = StatX86;
     const O_DIRECT: u32 = 0o40000;
     const O_LARGEFILE: u32 = 0o100000;
+    const O_DIRECTORY: u32 = 0o200000;
+    const O_NOFOLLOW: u32 = 0o400000;
     const SHORTEST_SIGNAL_STACK: u64 = 2048;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +334,8 @@ impl Cpu for Aarch64 {
     type Stat = StatArm;
     const O_DIRECT: u32 = 0o200000;
     const O_LARGEFILE: u32 = 0o400000;
+    const O_DIRECTORY: u32 = 0o40000;
+    const O_NOFOLLOW: u32 = 0o100000;
     const SHORTEST_SIGNAL_STACK: u64 = 5120;
 }
 
@@ -484,6 +514,12 @@ impl From<Fd> for Answer {
 }
 impl From<UserVa> for Answer {
     fn from(at: UserVa) -> Self {
+        Answer(at.get())
+    }
+}
+/// At most 2^63 - 1, so nobody takes it for an error.
+impl From<Position> for Answer {
+    fn from(at: Position) -> Self {
         Answer(at.get())
     }
 }

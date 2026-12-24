@@ -30,6 +30,7 @@ mod fd;
 mod features;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod open;
 mod owner;
 mod payload;
 mod pid;
@@ -48,6 +49,7 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{File, First, Payload, Told};
 pub use pid::{

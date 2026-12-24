@@ -449,6 +449,14 @@ fn without_memory(call: Call) -> &'static [Came] {
         Call::Dup | Call::Dup2 | Call::Dup3 | Call::Fcntl | Call::Pipe | Call::Pipe2 => {
             &[Came::Refused, Came::Nothing]
         }
+        // ENOMEM is in their manuals: open(2), chdir(2), getcwd(3), readlink(2). They want a place for the path first, and for
+        // each link. `open` then wants one for its number and for the file.
+        Call::Open
+        | Call::Openat
+        | Call::Chdir
+        | Call::Getcwd
+        | Call::Readlink
+        | Call::Readlinkat => &[Came::Refused, Came::Nothing],
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
@@ -468,6 +476,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::SchedYield
         | Call::Read
         | Call::Readv
+        | Call::Pread64
+        | Call::Lseek
         | Call::Close
         | Call::CloseRange
         | Call::Fstat

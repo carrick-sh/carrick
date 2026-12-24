@@ -627,42 +627,48 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 ### 3.5 Paths (D)
 
-*Files:* `carrick-guest-linux/src/{paths,descriptors,files}.rs`. `paths.rs` is new.
+*Files:* `carrick-guest-linux/src/{paths,open,read,descriptors,files}.rs` and `carrick-linux-abi/src/open.rs`. `paths.rs`, `read.rs` and both `open.rs` are new. #4846 has the reasons for each, and what Linux answers.
 
 **The walk is Linux's own,** as `core.md:887` wants it: `carrick-files` knows single names, and links, `..`, slashes and rights are here.
 
 ```rust
-/// Where a relative path begins.
-pub(crate) enum From { WorkingFolder, Descriptor(Fd) }
-/// What becomes of a link at the very end.
-pub(crate) enum Last { Follow, Itself }
-pub(crate) struct Found<S: Sys> {
-    pub folder: Node<S>,
-    /// The last name, or `None` if the path ends with the root, `.` or `..`.
-    pub name: Option<Bytes<S>>,
-    /// `None` if the folder is there and has nothing by that name.
-    pub node: Option<Node<S>>,
-    /// It ended with a slash.
-    pub folder_wanted: bool,
-}
-pub(crate) fn walk<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: From, path: &[u8], last: Last) -> Result<Found<S>, Early>;
-/// The path that a program gave. At most 4095 bytes and a zero.
-pub(crate) fn path_of<S: Sys>(cx: &mut Cx<'_, S>, from: Text) -> Result<Array<u8, S>, Early>;   // from F5's `exec.rs`
+/// The first argument of `openat`. The third one is a number that is no descriptor. Only a relative path asks for it.
+pub enum RelativeTo { WorkingFolder, Descriptor(Fd), Nothing }          // carrick-linux-abi
+/// What `open`'s flags mean together. `None` is EINVAL.
+pub enum How { Place { .. }, File { .. }, Nameless { .. } }             // carrick-linux-abi
+
+/// What becomes of the last name. `Make` is for `O_CREAT`.
+pub(crate) enum Last { Follow, Itself, Make { follow: bool } }
+pub(crate) struct There<S: Sys> { pub node: Node<S>, pub attr: Attr }
+/// Slice 6 needs the folder and the last name too, to make something new.
+pub(crate) struct Found<S: Sys> { pub there: Option<There<S>>, pub slash: bool }
+impl<S: Sys> Found<S> { /** ENOENT, or ENOTDIR behind a slash. */ pub fn there(self) -> Result<There<S>, Errno>; }
+
+/// The path that a program gave: at most 4095 bytes. `None` if it's empty, because not every call says ENOENT then.
+pub(crate) fn path_of<S: Sys>(cx: &mut Cx<'_, S>, from: Text) -> Result<Option<Path<S>>, Early>;
+/// For a call of a program.
+pub(crate) fn find<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, to: RelativeTo, path: Path<S>, last: Last) -> Result<Found<S>, Early>;
+/// The same for whoever has no thread yet: 3.6 finds a container's first program so.
+pub(crate) fn walk<S: Sys>(by: &mut impl Loader<S>, from: Place<S>, path: Path<S>, last: Last) -> Result<Found<S>, WalkEnd>;
 /// May they do this with it? In this slice they are always root.
 pub(crate) fn may(who: Who, file: &Attr, want: Wanted) -> Result<(), Errno>;
 pub(crate) enum Who { Root }
 /// Any of the three, as in `access`. To go through a folder is `run`.
 pub(crate) struct Wanted { pub read: bool, pub write: bool, pub run: bool }
 
-pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both `Node`s, under one `Locked<_, ObjectL>` */ }
+/// A root, and a folder to begin in.
+pub(crate) struct Place<S: Sys> { pub root: Node<S>, pub folder: Node<S> }
+/// The process's own `Place`, under one lock. `None` without an image, and then every path is ENOENT.
+pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
 ```
 
-**How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs one allocation, for the path itself, and each link needs one more.
+**How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs two allocations, for its text and for that list, and each link needs one more. After 256 names it breathes, and a link counts as 8.
 
 - **Each folder on the way** is asked about with `may(.., run)`. Root may go through any folder. For a *file*, `run` needs at least one `x` in its mode, also for root. Something in the middle that isn't a folder is ENOTDIR.
 - **What `FileEnd` becomes:** `Ended` goes through `signal::ended`, `NoMemory` is ENOMEM, and `Damaged` EIO.
 - **At most 40 links in one walk.** The 41st is ELOOP *(asked; path_resolution(7) says 40)*.
 - **`..` at the process's root stays there.** It compares `FileId`s. An absolute link begins at the process's root, never at the image's.
+- **A slash at the end of a link's own text** counts as one behind the path, if that is the last link.
 - **A slash at the end** means: it must be a folder, and if it's a link, follow it, also if the call said not to. So `lstat("link/")` describes the folder *(asked)*.
 - **`..` after a link goes to the parent of where the link led,** and not back along the text. The old carrick got that wrong (#2490).
 - **Nothing is kept from one walk to the next.**
@@ -678,7 +684,7 @@ pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both 
 | A layer that writes through a link out of the image | The packer never writes to a path of the host. It builds a tree in memory | host test, 3.8 |
 | `/proc/self/root`, `/proc/self/fd` | Not there until slice 7. **They will be ways out if somebody forgets,** so slice 7 has to add them to `escape` | no |
 
-**`open`, `openat`.** The order: flags that contradict each other, then the path's text, then a reserved number (EMFILE; that's `Files::open_new` for one file, whose `make` does all that follows), then the walk. *The order of the middle two is a guess, and `paths` asks* *(record)*. What `paths` found so far *(asked)*:
+**`open`, `openat`.** The order *(asked)*: flags that contradict each other, then the path's text, then a reserved number (EMFILE; that's `Files::open_new` for one file, whose `make` does all that follows), then where the path begins, then each name, and at last what is there. `at_the_end` in `open.rs` is that last step. Linux was asked for all 1,024 sets of eight flags and an access, for 16 paths on a read-only root, and the answers are in `open_says_what_linux_said`. Some of them:
 
 | Case | Answer |
 |---|---|
@@ -697,29 +703,31 @@ pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both 
 | access mode 3 | opens, and can neither read nor write |
 | a flag that nobody knows | ignored |
 
-**What an open file is.** `What` gets two more kinds, and `OpenFile` remembers its node for `fstat`:
+**What an open file is.** `What` gets three more kinds, and `fstat` of them is 3.7's:
 
 ```rust
 pub(crate) enum What<S: Sys> { Null, Stream(..), Reading(..), Writing(..),
-    File(Node<S>, Mutex<Position, PositionL, S>),
-    Folder(Node<S>, Mutex<Mark, PositionL, S>),
+    File(Node<S>, Locked<Next, ObjectL, S>),
+    Folder(Node<S>, Locked<Next, ObjectL, S>),
     /// Only a place in the tree: `O_PATH`.
-    Path(Node<S>),
+    Place(Node<S>),
 }
-/// The next byte to read, from the file's beginning.
-pub(crate) struct Position(u64);
+/// Where the next read begins: 0 to 2^63 - 1.
+pub(crate) struct Next(pub Position);
 ```
 
-- **The position is in the open file, and has a lock that may sleep** (rank 8). `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't take it.
-- **A long `read` goes in stretches of 1 MiB, and breathes between two of them** (`signal::breathe`). Nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*). So the reader gives the position back first. Afterwards it takes it again, and **goes on only if the position is where it left it.** If somebody else has read or seeked meanwhile, it answers with what it has. So each byte is still read once, and nobody's bytes are mixed. Linux would give all of them *(inferred)*, and read(2) allows fewer. For `docs/linux.md`.
+- **The position is in the open file.** `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't touch it.
+- **A `read` claims its stretch first.** In one short hold it asks how much there is from the position on, and moves the position behind that. Then it copies, in stretches of 1 MiB, and breathes between two of them. It holds nothing meanwhile. So two readers never get the same bytes, every read is whole, and nobody waits for another one's copy. That is what Linux does for its programs too, with a lock that it keeps for the whole copy *(asked: 3 MiB at a time, by two processes)*. *Why not such a lock:* nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*).
+- **If the program's memory has a hole,** the position goes back to it, but only if it's still where this read has put it. If somebody else has read or seeked meanwhile, their place stays, and nobody gets the bytes behind the hole. `docs/linux.md` says so.
 - **The size is asked for each time,** and never kept.
+- **What `F_GETFL` shows** beside the access: `O_LARGEFILE`, the four flags that `F_SETFL` can change, and `O_DIRECTORY`, `O_NOFOLLOW`, `O_DSYNC`, `O_SYNC` and `O_ASYNC` as they were given. After `O_PATH` only that, `O_DIRECTORY` and `O_NOFOLLOW` *(asked)*.
 - **`/dev/null` in the image** becomes `What::Null`. Any other device, and a named pipe, is refused with ENXIO, "no such device" in open(2). *Docker has the usual ones in `/dev`, so this is a gap and not an answer:* it also counts as unwritten.
 - **`lseek`** *(asked)*: ESPIPE for a pipe, but EINVAL first if `whence` is wrong; EINVAL for a place below 0 or too large; behind the end is fine. `SEEK_DATA` and `SEEK_HOLE` treat a file as data to its end, and say ENXIO there. On `/dev/null` it's always 0.
 - **`read`** of a folder is EISDIR, also of 0 bytes, and with `O_PATH` EBADF *(asked)*. `pread64` with a negative place is EINVAL, also on a pipe, and otherwise ESPIPE there.
-- **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and writes from the end of its buffer to the front. It returns the length with the zero. Too small a buffer is ERANGE *(asked)*.
+- **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and puts the names together from the last to the first. It returns the length with the zero. Too small a buffer is ERANGE, and that comes before a bad address. It gives up with ENAMETOOLONG above 4096 bytes, before both *(asked)*.
 - **`readlink`, `readlinkat`** cut without a word. A size of 0 is EINVAL, before anybody looks at the path.
 
-*Tests:* `walk` against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. Then real Linux with the same tree, by `paths`. `forty_links`, `a_walk_is_killed`, `two_processes_share_a_position`, also with reads of 3 MiB, `a_long_read_is_killed`, `emfile_touches_nothing`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `FortyOneLinks`, `AnEmptyPathIsTheFolder`, `ReadersHaveTheirOwnPosition`, `ALongReadGoesOnAnyway`, `PreadMovesThePosition`, `RootNeedsNoX`.
+*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`; `a_program_goes_into_a_folder_and_reads_a_link`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_long_read_is_killed`, `a_seek_says_where_it_goes`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `ALinkToNothingIsNew`, `NoFollowFollows`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `PreadMovesThePosition`.
 
 *Leaves out:* `openat2`, `chroot`, `fchdir` (slice 6), mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 

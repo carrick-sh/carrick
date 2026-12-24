@@ -74,10 +74,18 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `read` | both | From a pipe, and from descriptor 0, which is at its end at once. An output can't be read (EBADF), and there is nothing else |
+| `read` | both | From a pipe, from a file of the image, and from descriptor 0, which is at its end at once. An output can't be read (EBADF) |
 | `readv` | both | Like one `read` that fills one buffer after the other |
 | `pipe` | x86-64 | All of it |
 | `pipe2` | both | With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets |
+| `open` | x86-64 | Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. `/dev/null` works. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT |
+| `openat` | both | The same |
+| `lseek` | both | All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR` |
+| `pread64` | both | All of it |
+| `chdir` | both | All of it |
+| `getcwd` | both | All of it |
+| `readlink` | x86-64 | All of it |
+| `readlinkat` | both | All of it |
 | `write` | both | To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in |
 | `writev` | both | Like one `write` of all its pieces |
 | `close` | both | All of it |
@@ -85,8 +93,8 @@ These work:
 | `dup` | both | All of it |
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
-| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
-| `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
+| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
+| `fstat` | both | ENOSYS for a file or a folder of an image. An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
@@ -97,7 +105,7 @@ These work:
 | `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
 | `get_robust_list` | both | About the caller only. ENOSYS for any other process |
 | `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
-| `umask` | both | It remembers the mask. There are no files yet that would need it |
+| `umask` | both | It remembers the mask. Nobody can make a file yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
 | `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
@@ -241,12 +249,15 @@ Nobody has chosen these for good. Don't rely on them.
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
+| **A `read` that runs into a hole in its memory** | If another process reads through the same descriptor meanwhile, the bytes behind the hole are passed over, and neither gets them. On Linux the second one reads them |
+| **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
+| **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
-- **Input and files.** A program's input is empty, and it can't open anything. There is no
-  `/proc`, `/dev` or `/tmp`.
+- **Input and files.** A program's input is empty. It can read the files of an image, but no
+  program can start with one yet, and it can't write any. There is no `/proc` or `/tmp`.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one

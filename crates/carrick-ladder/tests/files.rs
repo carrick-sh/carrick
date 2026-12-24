@@ -126,16 +126,8 @@ fn folder_of_links(packer: &mut Packer<'_>, path: &str, names: &[String]) {
             .expect("a new name")
     }
 }
-/// The host maps the file, and the kernel hears where.
-fn mapped(file: &File) -> ImageBytes {
-    let there = FakeCpu::map_image(file);
-    let len = there.end.0 - there.start.0;
-    // SAFETY: it was mapped just now.
-    let bytes = unsafe { ImageBytes::new::<Fake>(there.start, len) };
-    bytes.expect("it's in its area")
-}
 fn root_of(image: &Image) -> Node {
-    Node::root_of(mapped(image.file())).expect("a good image")
+    Node::root_of(FakeCpu::image(image.file())).expect("a good image")
 }
 
 /// The bytes of a small packed file, to be damaged. What lies behind these is zero.
