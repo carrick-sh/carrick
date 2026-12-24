@@ -49,6 +49,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_mapping_takes_anothers_place" => a_mapping_takes_anothers_place(cx),
         "more_than_64_pages_go_in_turns" => more_than_64_pages_go_in_turns(cx),
         "ids_are_reused_safely" => ids_are_reused_safely(cx),
+        "touches_in_time" => touches_in_time(cx),
         _ => return false,
     }
     true
@@ -498,7 +499,7 @@ fn frames_and_flushes(cx: &mut Cx, f: impl FnOnce(&mut Cx)) -> [u64; 2] {
     [Count::FrameOut, Count::Flush].map(|what| after[what as usize] - before[what as usize])
 }
 /// A mapping takes no frame. The first touch of a page takes one for it, and those that hold what is around it if
-/// nobody has touched that: a table of the CPU's for 2 MiB of addresses, and a block of the set for 512 of its pages.
+/// nobody has touched that: a table of the CPU's for 2 MiB of addresses, and the space's own block for the same 512 pages.
 /// The page is all zeros, whoever had its frame before. After that it's there.
 pub fn a_page_comes_at_the_first_touch(cx: &mut Cx) {
     alone(cx, |cx| {
@@ -513,10 +514,10 @@ pub fn a_page_comes_at_the_first_touch(cx: &mut Cx) {
         for (page, frames, why) in [
             (3, 5, "a page, a block and three tables"),
             (4, 1, "a page beside another"),
-            (12, 2, "a page and its table"),
-            (511, 1, "the last page of a block"),
-            (512, 2, "a page and its block"),
-            (1099, 3, "a page, a block and a table"),
+            (12, 3, "a page, a block and a table"),
+            (523, 1, "the last page of a block"),
+            (524, 3, "the first page of the next block"),
+            (1099, 3, "a page behind that"),
         ] {
             let mut was = [1; 16];
             for part in 0..PAGE / was.len() {
@@ -1565,4 +1566,40 @@ fn a_range_splits_inside_itself() {
         assert_eq!(all.split_at(n), Some(parts));
     }
     assert_eq!((all.split_at(9), all.split_at(usize::MAX)), (None, None));
+}
+
+/// How long one touch of a new page takes, while every CPU touches others: first all of them in one mapping, each in its own
+/// 2 MiB, and then each in a mapping of its own. It adds up, over all CPUs, the shortest of all rounds.
+fn touches_in_time(cx: &mut Cx) {
+    const PAGES: usize = 512;
+    let mine = |cx: &Cx, first: u64, apart: u64| va(first + u64::from(cx.cpu.0) * apart);
+    let mut least = [u64::MAX; 2];
+    for _ in 0..cx.rounds() {
+        let space = Active::shared(cx);
+        let own = mine(cx, 1 << 40, 1 << 30);
+        map(cx, &space, Some(own), PAGES, WRITE).expect("room");
+        let one = va(1 << 30);
+        if cx.cpu.0 == 0 {
+            let pages = PAGES * cx.cpus as usize;
+            map(cx, &space, Some(one), pages, WRITE).expect("room");
+        }
+        let part = mine(cx, one.get(), (PAGES * PAGE) as u64);
+        for (start, least) in [part, own].into_iter().zip(&mut least) {
+            cx.meet();
+            let begin = Cpu::now();
+            for page in 0..PAGES {
+                let at = start.get() + (page * PAGE) as u64;
+                put(cx, &space, at, &mut [1]).expect("it may be written")
+            }
+            *least = (*least).min((Cpu::now().0 - begin.0) / PAGES as u64)
+        }
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+    for (out, least) in cx.shared.out[4..].iter().zip(least) {
+        out.fetch_add(least, Relaxed);
+    }
 }

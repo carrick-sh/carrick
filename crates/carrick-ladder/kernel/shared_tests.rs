@@ -411,8 +411,8 @@ pub fn a_child_opens_what_it_never_touched(cx: &mut Cx) {
         cx.round_done()
     }
 }
-/// The parts of a mapping have one set of pages together, and so they do in the child. If each got a set of its own, the
-/// child would count each page more than once, and never be the last one.
+/// A space has one set of pages, however its mappings are cut, and so has the child. If each part had a set of its own,
+/// the child would count a page more than once, and never be the last one.
 fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     let parent = Active::own(cx);
     map(cx, &parent, Some(place(0)), 9, WRITE).expect("room");
@@ -426,8 +426,12 @@ fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     };
     let before = frames(cx);
     let child = fork(cx, &parent);
-    // Its first page table, and where it keeps its set.
-    assert_eq!(frames(cx) - before, 2, "frames for a set in three parts");
+    // Its first page table, and a block for its pages.
+    assert_eq!(
+        frames(cx) - before,
+        2,
+        "frames for three parts of one mapping"
+    );
     drop(parent);
     cx.drain();
     let child = Active::new(child);

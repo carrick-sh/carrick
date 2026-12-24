@@ -56,8 +56,6 @@ pub type ContainerL = Rank<45>;
 pub type MembersL = Rank<50>;
 /// Pipes, streams, futex buckets, child lists, and the words of sleeping locks.
 pub type ObjectL = Rank<60>;
-/// A mapping's private pages.
-pub type FrontL = Rank<70>;
 /// A memory object's pages.
 pub type PagesL = Rank<75>;
 /// A space's page-table entries.
@@ -91,7 +89,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(FamilyL SignalsL ContainerL MembersL ObjectL FrontL PagesL TablesL TimerL CpuL HeapL NodeL);
+spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TablesL TimerL CpuL HeapL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.
