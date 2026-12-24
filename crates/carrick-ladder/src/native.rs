@@ -539,6 +539,22 @@ impl Layer {
             bytes: Box::new(layer.open()?),
         })
     }
+    /// All of an official image.
+    fn official(arch: TargetArch, which: Official) -> io::Result<Vec<Layer>> {
+        let store = images::store()?;
+        let image = which.get(&store, arch)?;
+        let layers = image.layers().iter().map(Layer::packed);
+        layers.collect::<Result<_, _>>().map_err(io::Error::other)
+    }
+    /// An archive that isn't packed.
+    fn file(path: &Path) -> io::Result<Layer> {
+        let (size, digest, _) = hash_stream(fs::File::open(path)?)?;
+        Ok(Layer {
+            unpacked: format!("sha256:{digest}"),
+            size,
+            bytes: Box::new(fs::File::open(path)?),
+        })
+    }
     fn of(entries: &[yardstick::Entry]) -> io::Result<Layer> {
         let bytes = yardstick::archive(entries)?;
         Ok(Layer {
@@ -583,7 +599,7 @@ impl Linux {
                 layers.push(ours.collect::<io::Result<_>>()?);
                 Linux::load(arch, Layer::all(&layers)?, &early_options())
             }
-            Image::Official(which) => Linux::official(arch, early, which),
+            Image::Official(which) => Linux::beside(arch, early, Layer::official(arch, which)?),
         }
     }
     /// They find a few files more.
@@ -602,14 +618,16 @@ impl Linux {
             Ok(())
         })
     }
-    /// An official image, and one more layer with our programs.
-    fn official(arch: TargetArch, early: &Early, which: Official) -> io::Result<Linux> {
-        let store = images::store()?;
-        let image = which.get(&store, arch)?;
-        let its = image.layers().iter().map(Layer::packed);
-        let mut layers = its
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(io::Error::other)?;
+    /// An official image as it is.
+    pub fn of_official(arch: TargetArch, which: Official) -> io::Result<Linux> {
+        Linux::load(arch, Layer::official(arch, which)?, &[])
+    }
+    /// For the same programs as [`Linux::early`], with this archive in the place of their image.
+    pub fn of_archive(arch: TargetArch, early: &Early, archive: &Path) -> io::Result<Linux> {
+        Linux::beside(arch, early, vec![Layer::file(archive)?])
+    }
+    /// Somebody else's image, and one more layer with our programs.
+    fn beside(arch: TargetArch, early: &Early, mut layers: Vec<Layer>) -> io::Result<Linux> {
         let mut entries = vec![yardstick::folder("carrick")];
         let ours = early.cases(arch).filter_map(Case::ours);
         for spec in ours.chain([&START, &REFUSES]) {

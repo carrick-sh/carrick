@@ -4,7 +4,8 @@
 use carrick_ladder::{
     early::{self, Image, SLICES},
     native::{
-        Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
+        Linux, RecordError, Taken, compare_run, early_record_of, early_record_path, record_of,
+        refuses_sha256,
     },
     programs::{Case, ProgramKind, Spec, TargetArch, slice_2},
     refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
@@ -12,6 +13,7 @@ use carrick_ladder::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    time::Duration,
 };
 
 /// Every case on this CPU, and how its record is taken now.
@@ -304,6 +306,28 @@ fn the_records_are_what_linux_says() {
 fn the_official_images_say_what_their_records_say() {
     #[cfg(target_os = "linux")]
     ask_linux(|image| matches!(image, Image::Official(_)))
+}
+
+/// Until carrick can put layers together, it gets each official image as one archive. All that `lists` says about the image has to be true
+/// of the archive too.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn an_archive_of_an_official_image_is_the_whole_image() {
+    let arch = TargetArch::host().expect("supported Linux architecture");
+    for early in SLICES {
+        let Image::Official(which) = early.image else {
+            continue;
+        };
+        let mut lists = early.cases(arch).filter(|case| case.program == "lists");
+        let case = lists.next().expect("a case that lists the image");
+        let archive = which.archive(arch).expect("the image, and Docker");
+        let linux = Linux::of_archive(arch, early, &archive).expect("an image");
+        let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+        let record = early_record_of(case, arch, &now).expect("its record");
+        let run = linux.run(case, Duration::from_secs(60)).expect("it ends");
+        let same = compare_run(&record, &record.kernel, &run);
+        assert!(same.is_ok(), "{which:?}: {same:?}")
+    }
 }
 
 /// Asks real Linux about every case in these images, and compares what it says with the record. If that is missing or old, it asks 20
