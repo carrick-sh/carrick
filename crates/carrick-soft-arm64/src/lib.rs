@@ -113,11 +113,6 @@ pub mod translate;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub use cpu_profile::{Feature, GUEST_CPU_PROFILE, GuestCpuProfile};
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 pub use isa::*;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use machine::{Soft, SoftCpu};

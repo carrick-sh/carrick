@@ -63,5 +63,5 @@ pub use linux::Linux;
 pub use load::{Brought, Loader, STACK, Start, Strings, parse, place};
 pub use memory::{begin_heap, move_heap};
 use regs::CpuOf;
-pub use regs::{Base, LinuxRegs};
+pub use regs::{Base, Heard, LinuxRegs};
 pub use start::first_limit;
