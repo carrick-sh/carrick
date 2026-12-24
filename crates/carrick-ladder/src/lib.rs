@@ -9,12 +9,16 @@ pub mod barrier;
 pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+#[cfg(not(target_os = "none"))]
+pub mod folder;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(not(target_os = "none"))]
+pub mod meetings;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]
@@ -25,7 +29,11 @@ pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
 #[cfg(not(target_os = "none"))]
+pub mod refused;
+#[cfg(not(target_os = "none"))]
 pub mod run;
+#[cfg(not(target_os = "none"))]
+pub mod soft_arm64;
 #[cfg(not(target_os = "none"))]
 pub mod times;
 pub mod toy;

@@ -1228,7 +1228,7 @@ where
         };
         let stuck = Launch {
             personality: TOY,
-            payload: Bytes::new(&mut cx.at, STUCK)?,
+            payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
             stdio: [None, None, None],
         };
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);

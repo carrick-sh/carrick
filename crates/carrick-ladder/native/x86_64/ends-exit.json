@@ -15,5 +15,14 @@
   "stdout_sha256": "0c79fe0f834ed2550aab0bf7b535cfdf0a06f617dc799a10de5cbe11a8ef273a",
   "stdout": "children that ended as they should: 2000\n",
   "stderr_bytes": 262144,
-  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413"
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
 }
