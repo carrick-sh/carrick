@@ -57,11 +57,12 @@ steady there, and we don't know why yet. Two programs say little about others.
 
 ## What doesn't work yet
 
-Nearly everything else. A program can't start another one: child processes are
-what slice 2 is about. It also can't open a file, read its input, catch a signal,
-start a thread or use the network. Programs must be static and built for fixed
-addresses. There are no container images, no terminal and no command line. No
-soft CPU runs programs yet either, so you need KVM or a Mac.
+Nearly everything else. A program can have children and run other programs, but
+only those that you bring along. It can't open a file, read its input, catch a
+signal, start a thread or use the network. Programs must be static and built for fixed
+addresses. There are no container images, no terminal and no command line. On x86-64
+you need KVM: only arm64 has a soft CPU that runs programs so far. Linux on arm64
+always uses that one, and it's slow.
 
 [docs/linux.md](docs/linux.md) says which system calls there are, what you can switch
 off, and where carrick differs from Linux on purpose.
