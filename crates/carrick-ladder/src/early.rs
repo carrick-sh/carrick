@@ -114,6 +114,7 @@ impl Early {
     }
 }
 
+/// One of the old carrick's. The others of slice 3 are written from the manual pages, as those in `programs::MANUALS` are.
 const fn three(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice3"))
 }
@@ -124,26 +125,26 @@ const SLICE_3: Early = Early {
         linux("advice"),
         three("closedstdio"),
         three("devnullseek"),
-        three("dirfdnotdir"),
         three("etchostnamefile"),
         three("execfatalstatus"),
         three("execvenonutf8"),
         three("forkserial"),
         three("hugepage"),
-        three("linuxsysinfo"),
         three("mapfixed"),
         three("mapfixedfork"),
         three("mmaptrimprotect"),
         three("mmapv8align"),
         linux("moves"),
         three("mremapgrow"),
+        linux("newfstatat"),
         three("openempty"),
-        three("prctldumpable"),
+        linux("prctl"),
         three("recursionguard"),
         three("rlimitasdata"),
         three("rlimitnofile"),
         three("rosharedbus"),
         three("selfhostnameresolve"),
+        linux("sysinfo"),
     ],
     cases: &[
         Case::plain("accessx"),
@@ -162,7 +163,6 @@ const SLICE_3: Early = Early {
         },
         Case::plain("closedstdio"),
         Case::plain("devnullseek"),
-        Case::plain("dirfdnotdir"),
         Case::plain("etchostnamefile"),
         Case::plain("execfatalstatus"),
         Case::plain("execvenonutf8"),
@@ -174,20 +174,36 @@ const SLICE_3: Early = Early {
             ..Case::plain("forkserial")
         },
         Case::plain("hugepage"),
-        Case::plain("linuxsysinfo"),
         Case::plain("mapfixed"),
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
         Case::plain("mmapv8align"),
         Case::plain("moves"),
         Case::plain("mremapgrow"),
+        Case::plain("newfstatat"),
         Case::plain("openempty"),
-        Case::plain("prctldumpable"),
+        Case::plain("prctl"),
+        Case {
+            name: "prctl-capabilities",
+            args: &["capabilities"],
+            ..Case::plain("prctl")
+        },
+        Case {
+            name: "prctl-family",
+            args: &["family"],
+            ..Case::plain("prctl")
+        },
+        Case {
+            name: "prctl-memory",
+            args: &["memory"],
+            ..Case::plain("prctl")
+        },
         Case::plain("recursionguard"),
         Case::plain("rlimitasdata"),
         Case::plain("rlimitnofile"),
         Case::plain("rosharedbus"),
         Case::plain("selfhostnameresolve"),
+        Case::plain("sysinfo"),
     ],
     not_ready: &[],
 };

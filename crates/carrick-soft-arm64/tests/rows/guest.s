@@ -345,7 +345,7 @@ unmap_1:
         cbz     x11, 1b
         through
 
-// The page at x8 begins with a branch to one of 64 functions, and each returns its number. This changes the branch as the
+// At x8 there is a branch to one of 64 functions, and each returns its number. This changes the branch as the
 // manual says (B2.4.4), and then says so. It goes on when somebody has called it since.
         .macro  rewrite, tell:vararg
 1:      ldr     x11, [x0, #64]
@@ -375,11 +375,11 @@ rewrite_page:
 rewrite_all:
         rewrite ic ialluis
 // \store may come between the two looks at the number.
-        .macro  call, store:vararg
+        .macro  call, to, store:vararg
 1:      ldar    x9, [x0]
         \store
         isb
-        blr     x8
+        blr     \to
         ldar    x11, [x0]
         // How new was it, and how new may it have been? After 62 changes in one call nobody knows.
         sub     x12, x15, x9
@@ -398,14 +398,19 @@ rewrite_all:
         .endm
         .globl  call_latest
 call_latest:
-        call
+        call    x8
+// Before the branch there are another look at the number and an ISB, in one block with it.
+        .globl  call_behind_isb
+call_behind_isb:
+        sub     x22, x8, #8
+        call    x22
 // It also stores into the page that its own code is in. The engine does such a store in Rust.
         .balign 64
 beside: .skip   16
         .globl  call_and_store
 call_and_store:
         adr     x22, beside
-        call    str q0, [x22]
+        call    x8, str q0, [x22]
 
 // One stores a number at 0 and then at 64. The other reads them the other way round. It must not find the second newer.
         .macro  writes, store, fence:vararg
@@ -655,12 +660,227 @@ spin:
         faulting privileged
         msr     daifset, #15
 
+// At EL1: the system registers that are only values, and loads of what is beside the code. All in one block.
+        .globl  values
+values:
+        mvn     x0, xzr
+        msr     tpidr_el1, x0
+        sub     x1, x0, #1
+        msr     elr_el1, x1
+        sub     x2, x0, #2
+        msr     spsr_el1, x2
+        sub     x3, x0, #3
+        msr     esr_el1, x3
+        sub     x4, x0, #4
+        msr     far_el1, x4
+        sub     x5, x0, #5
+        msr     tpidr_el0, x5
+        sub     x6, x0, #6
+        msr     tpidrro_el0, x6
+        mrs     x7, tpidr_el1
+        mrs     x8, elr_el1
+        mrs     x9, spsr_el1
+        mrs     x10, esr_el1
+        mrs     x11, far_el1
+        mrs     x12, tpidr_el0
+        mrs     x13, tpidrro_el0
+        mrs     xzr, tpidr_el1
+        msr     tpidr_el1, xzr
+        mrs     x14, tpidr_el1
+        ldr     w15, 1f
+        ldr     x16, 1f
+        ldrsw   x17, 1f
+        hvc     #2
+        .balign 8
+1:      .quad   0x12345678fedcba98
+
+// At EL1, on SP_EL1 at first. X9 = SP_EL0, X10 = SP_EL1, X11 = DAIF at the end.
+        .globl  stacks
+stacks:
+        mov     x1, #0x1000
+        msr     sp_el0, x1
+        mov     x2, #0x2000
+        mov     sp, x2
+        msr     spsel, #1
+        add     sp, sp, #0x10
+        msr     spsel, #0
+        add     sp, sp, #0x20
+        mov     x9, sp
+        msr     spsel, #0
+        add     sp, sp, #0x40
+        msr     spsel, #1
+        mov     x10, sp
+        mrs     x3, sp_el0
+        mrs     xzr, sp_el0
+        msr     daifset, #2
+        msr     daifset, #1
+        hvc     #2
+// SP_EL0 is in use, so its name isn't.
+        .globl  own_stack
+own_stack:
+        msr     spsel, #0
+        mrs     x3, sp_el0
+        hvc     #2
+
+// Two looks at the clock, as our kernel does it.
+        .globl  clock
+clock:
+        ldr     x5, 1f
+        isb
+        mrs     x9, cntvct_el0
+        isb
+        mrs     x10, cntvct_el0
+        mrs     xzr, tpidr_el1
+        hvc     #2
+        .balign 8
+1:      .quad   0
+
+// Reads the word in x3 each time that somebody lets it go on.
+        .globl  look
+look:   ldr     x9, [x3]
+        hvc     #2
+        b       look
+// Gives the page at x3 its other frame, and then flushes another page x0 times.
+        .globl  flush_often
+flush_often:
+        str     x6, [x4]
+        dsb     ishst
+        lsr     x10, x3, #12
+        tlbi    vae1is, x10
+        dsb     ish
+        add     x10, x10, #64
+1:      cbz     x0, 2f
+        tlbi    vae1is, x10
+        dsb     ish
+        sub     x0, x0, #1
+        b       1b
+2:      hvc     #2
+// Calls the code at x3, gives that page its other frame, flushes the space, and calls again. X11 and X12 are the answers.
+// Neither page is global.
+        .globl  call_own
+call_own:
+        orr     x5, x5, #0x800
+        orr     x6, x6, #0x800
+        str     x5, [x4]
+        dsb     ishst
+        isb
+        blr     x3
+        mov     x11, x15
+        str     x6, [x4]
+        dsb     ishst
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        blr     x3
+        mov     x12, x15
+        hvc     #2
+// One call of the code at x3, by the kernel and by a program. X15 is the answer.
+        .globl  kernel_calls
+kernel_calls:
+        blr     x3
+        hvc     #2
+        .globl  program_calls
+program_calls:
+        blr     x3
+        svc     #0
+// A program reads from the window's page and writes to it, three times. The CPU has to look for it once, and then its code
+// does so by itself. Then it calls the kernel, and does the same again.
+        .globl  program_reads
+program_reads:
+        .rept   3
+        ldr     x15, [x3]
+        str     x15, [x3, #8]
+        b       . + 4
+        .endr
+        svc     #0
+        b       program_reads
+// X0 turns of a loop that waits for somebody.
+        .globl  wait_loop
+wait_loop:
+        isb
+        sub     x0, x0, #1
+        cbnz    x0, wait_loop
+        hvc     #2
+// A load that is fine, and gets the page. Then one that isn't aligned if x11 is odd.
+        .globl  odd_look
+odd_look:
+        ldr     x9, [x0]
+        ldr     x10, [x11]
+        hvc     #2
+// X0 turns of eight blocks, with a flush of the space in each. The code is global.
+        .globl  flush_space
+flush_space:
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        .rept   8
+        b       . + 4
+        .endr
+        sub     x0, x0, #1
+        cbnz    x0, flush_space
+        hvc     #2
+// X0 turns: a flush of one page, and a look at another one.
+        .globl  flush_beside
+flush_beside:
+        ldr     x9, [x3]
+        lsr     x10, x3, #12
+        add     x10, x10, #64
+1:      tlbi    vae1is, x10
+        dsb     ish
+        ldr     x9, [x3]
+        sub     x0, x0, #1
+        cbnz    x0, 1b
+        hvc     #2
+
+// X0 turns of one block, which adds 3 to X1 each time.
+        .globl  turns
+turns:
+        mov     x1, #0
+        mov     x0, #1000
+        b       1f
+1:      add     x1, x1, #3
+        subs    x0, x0, #1
+        b.ne    1b
+        hvc     #2
+
 // What catches them on the engine.
         .balign 4096
         .globl  fault_vectors
 fault_vectors:
-        .skip   0x400
+        .skip   0x200
         hvc     #3
+        .skip   0x1fc
+        hvc     #3
+        .skip   0x3fc
+// Another table of vectors, which only has an entry for a program's call. The page is the only one that EL1 may run when all the
+// others are a program's, so these are here too: a flush of the space, and one of the page in x10.
+        .globl  next_page_vectors
+next_page_vectors:
+        .globl  flush_the_space
+flush_the_space:
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        hvc     #2
+        .globl  flush_the_page
+flush_the_page:
+        tlbi    vae1, x10
+        dsb     nsh
+        isb
+        hvc     #2
+// At the program's first call, which has X14 = 0, the kernel puts X11 into the table at X12 and flushes the space. X13 is what
+// the program had read.
+        .balign 1024
+        cbnz    x14, 1f
+        mov     x14, #1
+        mov     x13, x15
+        str     x11, [x12]
+        dsb     ishst
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        eret
+1:      hvc     #2
         .balign 4096
         .globl  guest_end
 guest_end:
