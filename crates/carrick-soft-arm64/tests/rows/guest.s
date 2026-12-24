@@ -647,6 +647,51 @@ spin:
         faulting privileged
         msr     daifset, #15
 
+// At EL1: the system registers that are only values, and loads of what is beside the code. All in one block.
+        .globl  values
+values:
+        mvn     x0, xzr
+        msr     tpidr_el1, x0
+        sub     x1, x0, #1
+        msr     elr_el1, x1
+        sub     x2, x0, #2
+        msr     spsr_el1, x2
+        sub     x3, x0, #3
+        msr     esr_el1, x3
+        sub     x4, x0, #4
+        msr     far_el1, x4
+        sub     x5, x0, #5
+        msr     tpidr_el0, x5
+        sub     x6, x0, #6
+        msr     tpidrro_el0, x6
+        mrs     x7, tpidr_el1
+        mrs     x8, elr_el1
+        mrs     x9, spsr_el1
+        mrs     x10, esr_el1
+        mrs     x11, far_el1
+        mrs     x12, tpidr_el0
+        mrs     x13, tpidrro_el0
+        mrs     xzr, tpidr_el1
+        msr     tpidr_el1, xzr
+        mrs     x14, tpidr_el1
+        ldr     w15, 1f
+        ldr     x16, 1f
+        ldrsw   x17, 1f
+        hvc     #2
+        .balign 8
+1:      .quad   0x12345678fedcba98
+
+// X0 turns of one block, which adds 3 to X1 each time.
+        .globl  turns
+turns:
+        mov     x1, #0
+        mov     x0, #1000
+        b       1f
+1:      add     x1, x1, #3
+        subs    x0, x0, #1
+        b.ne    1b
+        hvc     #2
+
 // What catches them on the engine.
         .balign 4096
         .globl  fault_vectors
