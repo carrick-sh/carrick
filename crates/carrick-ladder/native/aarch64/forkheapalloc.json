@@ -1,7 +1,7 @@
 {
   "program": "forkheapalloc",
   "arch": "aarch64",
-  "program_sha256": "84926b9bb034a89dd0f5b77b8f6a6847bb6ae1d0837d51e03a27e2ccc4c68c36",
+  "program_sha256": "7f2dd33bbf827d7ef09071f99cdbf169d414336d81741e70741a9606984bd658",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

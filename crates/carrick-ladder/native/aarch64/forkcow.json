@@ -1,7 +1,7 @@
 {
   "program": "forkcow",
   "arch": "aarch64",
-  "program_sha256": "42f1780e629f2ff79743b6b36464a4711446a1caa6b244f44732a4b333daa9f1",
+  "program_sha256": "f8aad61835d5b0a6fc6ec5d95c5d2f22a11bc3b975c3ba3cbff50bafaab3b2f9",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

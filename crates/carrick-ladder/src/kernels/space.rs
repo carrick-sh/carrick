@@ -1,5 +1,5 @@
 //! The rows of `kernel/space_tests.rs`.
-use super::{each_cpu, fatal};
+use super::each_cpu;
 use carrick_bare::TestSpec;
 
 pub(super) const ROWS: &[TestSpec] = &[
@@ -7,9 +7,14 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_change_costs_one_flush"),
     each_cpu("a_right_that_is_added_works_at_once"),
     each_cpu("a_space_gives_back_every_frame"),
+    each_cpu("a_page_comes_at_the_first_touch"),
+    each_cpu("two_cpus_touch_one_new_page"),
+    each_cpu("a_large_mapping_costs_nothing"),
+    each_cpu("memory_runs_out_at_a_touch"),
     each_cpu("a_transfer_stops_at_a_hole"),
     each_cpu("a_copy_carries_on_where_it_stopped"),
-    fatal("control_copy_into_another_space"),
+    each_cpu("a_copy_into_another_space"),
+    each_cpu("a_copy_in_pieces_into_another_space"),
     each_cpu("what_a_space_refuses"),
     each_cpu("an_unmapped_page_is_gone_everywhere"),
     each_cpu("a_mapping_is_cut_anywhere"),

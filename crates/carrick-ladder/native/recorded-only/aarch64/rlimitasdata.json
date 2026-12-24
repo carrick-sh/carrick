@@ -1,0 +1,40 @@
+{
+  "program": "rlimitasdata",
+  "arch": "aarch64",
+  "program_sha256": "f2d1cfd6a40334a7173088f1710982587f2785c78c4ff77ee4bac3cc006dd021",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 365,
+  "stdout_sha256": "483e5c99839b38bef56f7b65678ce0e99cf513ac23ce1c721fb5d83e156207aa",
+  "stdout": "data_limit_set=true\nbrk_16mib_ok=true\nbrk_past_data_unchanged=true\nmmap_rw_private_past_data_enomem=true\nmmap_prot_none_not_data=true\nmmap_shared_rw_not_data=true\nbrk_shrink_ok=true\nmmap_rw_private_within_data_ok=true\nas_limit_set=true\nmmap_within_as_ok=true\nmmap_past_as_enomem=true\nmremap_past_as_enomem=true\nmremap_within_as_ok=true\nchild_inherits_as_limit=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      64,
+      73,
+      134,
+      214,
+      216,
+      220,
+      222,
+      226,
+      260,
+      261
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      215
+    ]
+  }
+}

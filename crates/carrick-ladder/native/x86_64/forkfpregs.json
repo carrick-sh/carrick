@@ -1,7 +1,7 @@
 {
   "program": "forkfpregs",
   "arch": "x86_64",
-  "program_sha256": "142349a49dc8a62269bf658625e246302d2c02279f97592bc3b755d2aa4ca7d0",
+  "program_sha256": "521489b8b1dcc7e0560c61287e8ecb9daae929a29eb31795b597a1bbe7336d57",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
