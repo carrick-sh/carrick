@@ -18,19 +18,23 @@
 //! - A part that goes on behind the end of the file, or a program that starts in the page of a part and
 //!   not in the part itself.
 //!
-//! And we map a part as if it were alone: whatever isn't among its bytes in the file is zero, in all of its
-//! pages. Linux shows what the file has there. The specification leaves that open for what is around the part.
-//! Where a part has more in memory than in the file, it wants zeros. In the last page that has bytes of the
-//! file, Linux has them only if the part can be written.
+//! A part is whole pages of the file, as on Linux: around its own bytes a program finds what the file has there. The
+//! specification leaves that open. Where a part has more in memory than in the file, it wants zeros. In the last page that
+//! has bytes of the file, a program finds them only if the part can be written, on Linux too.
 //!
 //! We also take a program that Linux begins to start and then kills, because its parts leave no room for a
 //! stack. Whether there is room, for that and in memory, is for whoever loads it. And we take one that can go anywhere
 //! whose first part has nothing in the file. Linux 6.12 kills it on x86-64, but nothing in the specification is against it.
 use carrick_arch::{PAGE as PAGE_LEN, Pages, Rights, UserVa, VaRange};
-use carrick_elf::{Address, BadElf, Elf, FileKind, Machine, Segment, SegmentFlags, SegmentKind};
-use carrick_wire::{index, wrong};
+use carrick_elf::{
+    Address, BadElf, FileHeader, FileKind, FileRange, Machine, Segment, SegmentFlags, SegmentKind,
+    Segments,
+};
+use carrick_wire::{Cursor, index, wrong};
 
 const PAGE: u64 = PAGE_LEN as u64;
+/// So much of a file `execve` looks at first. That has the segments' headers in it, or [`Parsed::More`] says where they are.
+pub const HEAD: usize = PAGE_LEN;
 /// A page of them. Linux 6.12 reads no more, and 7.0 reads 64 KiB. Each part is compared with all those
 /// before it, so with many more a file could keep us busy.
 pub const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
@@ -77,7 +81,10 @@ pub struct Program<'a> {
 /// A file, and how far its parts are moved.
 #[derive(Clone, Copy)]
 struct Placed<'a> {
-    elf: Elf<'a>,
+    header: FileHeader,
+    segments: Segments<'a>,
+    /// Bare: a count of bytes.
+    size: u64,
     /// Bare: a distance between addresses.
     moved: u64,
 }
@@ -98,31 +105,82 @@ impl Placed<'_> {
 }
 /// Something to map. It may begin and end inside a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Part<'a> {
+pub struct Part {
     /// Where its first byte goes.
     pub at: UserVa,
-    /// What it begins with. Everything else in its pages is zero.
-    ///
-    /// Bare: a part of the file, which means something only to the program.
-    pub bytes: &'a [u8],
+    /// What it begins with. That is at the same place in the file's page as in memory. `None` if it has nothing in the file.
+    pub from: Option<FileRange>,
+    /// It is longer than that, and there it wants zeros.
+    pub has_zeros: bool,
     /// All that it lies in. At least one.
     pub pages: VaRange,
     /// `None` if the program may do nothing there.
     pub rights: Option<Rights>,
 }
-impl<'a> Program<'a> {
-    /// Every number in the file may be wrong.
+/// What the beginning of a file says.
+pub enum Parsed<'a> {
+    Program(Program<'a>),
+    /// Its segments' headers are further on.
+    More(More),
+}
+/// A file whose segments' headers nobody has read yet.
+pub struct More {
+    header: FileHeader,
+    there: FileRange,
+    /// Bare: a count of bytes.
+    size: u64,
+}
+impl More {
+    /// Where they are. At most a page.
+    pub fn range(&self) -> FileRange {
+        self.there
+    }
+    /// With what the file has there.
     ///
-    /// Bare: a whole file, and this makes the type of it.
-    pub fn parse(file: &'a [u8], ours: Machine) -> Result<Program<'a>, BadProgram> {
-        let elf = Elf::parse(file, ours).map_err(BadProgram::Elf)?;
-        let moved = match elf.header().kind {
-            FileKind::FIXED => 0,
-            FileKind::MOVABLE if wrong!(NobodyMovesIt) => 0,
-            FileKind::MOVABLE => MOVED,
-            other => return Err(BadProgram::NotAProgram(other)),
+    /// Bare: a part of a file, and this makes the type of it.
+    pub fn parse<'a>(&self, headers: &'a [u8]) -> Result<Program<'a>, BadProgram> {
+        if headers.len() as u64 != self.there.len() {
+            return Err(BadProgram::Elf(BadElf::BadSegments));
+        }
+        Program::with(self.header, Segments::read(headers), self.size)
+    }
+}
+impl<'a> Program<'a> {
+    /// `head` is how a file of `size` bytes begins: as much of it as [`HEAD`], or more. Every number in it may be wrong.
+    ///
+    /// Bare: a file's bytes, and how many it has. This makes the type of them.
+    pub fn parse(head: &'a [u8], size: u64, ours: Machine) -> Result<Parsed<'a>, BadProgram> {
+        let header = FileHeader::read(head, ours).map_err(BadProgram::Elf)?;
+        let there = header.segments_in(size).map_err(BadProgram::Elf)?;
+        // A file may name 65,534 of them, and nobody reads so many.
+        if usize::from(header.segment_count) > MOST_SEGMENTS {
+            moved(&header)?;
+            return Err(BadProgram::TooMany);
+        }
+        let headers = Cursor::starting(head, index(there.from().0));
+        let headers = headers.and_then(|mut at| at.bytes(index(there.len())));
+        let Some(headers) = headers else {
+            let more = More {
+                header,
+                there,
+                size,
+            };
+            return Ok(Parsed::More(more));
         };
-        let file = Placed { elf, moved };
+        Program::with(header, Segments::read(headers), size).map(Parsed::Program)
+    }
+    /// Bare: a count of bytes.
+    fn with(
+        header: FileHeader,
+        segments: Segments<'a>,
+        size: u64,
+    ) -> Result<Program<'a>, BadProgram> {
+        let file = Placed {
+            header,
+            segments,
+            size,
+            moved: moved(&header)?,
+        };
         let entry = check(&file)?;
         Ok(Program { entry, file })
     }
@@ -131,7 +189,7 @@ impl<'a> Program<'a> {
     ///
     /// Bare: a count of segments.
     pub fn headers(&self) -> (Option<UserVa>, u16) {
-        let header = self.file.elf.header();
+        let header = &self.file.header;
         let there = |s: Segment| {
             let into = header.segments.0.checked_sub(s.offset.0)?;
             let start = if wrong!(HeadersStayBehind) {
@@ -148,7 +206,7 @@ impl<'a> Program<'a> {
     /// What the program may do with its stack. The file says so in the flags of a segment of its own, elf(5),
     /// and the last one counts. It can always be written.
     pub fn stack(&self) -> Rights {
-        let segments = self.file.elf.segments().filter(|s| s.kind == STACK);
+        let segments = self.file.segments.each().filter(|s| s.kind == STACK);
         let last = segments.last();
         Rights {
             write: true,
@@ -156,18 +214,26 @@ impl<'a> Program<'a> {
         }
     }
     /// In the file's order.
-    pub fn parts(&self) -> impl Iterator<Item = Part<'a>> + use<'a> {
+    pub fn parts(&self) -> impl Iterator<Item = Part> + use<'a> {
         parts(&self.file)
+    }
+}
+/// How far a program of this kind is moved.
+///
+/// Bare: a distance between addresses.
+fn moved(header: &FileHeader) -> Result<u64, BadProgram> {
+    match header.kind {
+        FileKind::FIXED => Ok(0),
+        FileKind::MOVABLE if wrong!(NobodyMovesIt) => Ok(0),
+        FileKind::MOVABLE => Ok(MOVED),
+        other => Err(BadProgram::NotAProgram(other)),
     }
 }
 /// Returns where it starts.
 fn check(file: &Placed<'_>) -> Result<UserVa, BadProgram> {
-    let elf = &file.elf;
-    let header = elf.header();
-    if usize::from(header.segment_count) > MOST_SEGMENTS {
-        return Err(BadProgram::TooMany);
-    }
-    if elf.segments().any(|s| s.kind == SegmentKind::INTERPRETER) {
+    let header = &file.header;
+    let mut segments = file.segments.each();
+    if segments.any(|s| s.kind == SegmentKind::INTERPRETER) {
         return Err(BadProgram::NotStatic);
     }
     let mut starts = false;
@@ -186,12 +252,12 @@ fn check_part(file: &Placed<'_>, n: usize, segment: &Segment) -> Result<bool, Ba
     if meets_earlier(file, n, part.pages) {
         return Err(BadProgram::Overlaps(*segment));
     }
-    let into = file.elf.header().entry.0.checked_sub(segment.address.0);
+    let into = file.header.entry.0.checked_sub(segment.address.0);
     let here = into.is_some_and(|into| into < segment.memory_len);
     Ok(here && part.rights.is_some_and(|rights| rights.execute))
 }
 /// Those that are good. [`Program::parse`] lets no others through.
-fn parts<'a>(file: &Placed<'a>) -> impl Iterator<Item = Part<'a>> + use<'a> {
+fn parts<'a>(file: &Placed<'a>) -> impl Iterator<Item = Part> + use<'a> {
     let file = *file;
     loaded(&file).filter_map(move |segment| part(&file, &segment).ok())
 }
@@ -204,10 +270,10 @@ fn loaded<'a>(file: &Placed<'a>) -> impl Iterator<Item = Segment> + use<'a> {
         let at = file.place(s.address).and_then(UserVa::new);
         s.memory_len == 0 && s.file_len == 0 && at.is_some() && file.is_aligned(s)
     };
-    let segments = file.elf.segments();
+    let segments = file.segments.each();
     segments.filter(move |s| s.kind == SegmentKind::LOAD && !harmless(s))
 }
-fn part<'a>(file: &Placed<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
+fn part(file: &Placed<'_>, segment: &Segment) -> Result<Part, BadProgram> {
     let Segment {
         offset,
         address,
@@ -215,8 +281,15 @@ fn part<'a>(file: &Placed<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram
         memory_len,
         ..
     } = *segment;
-    let bytes = file.elf.contents(segment);
-    let bytes = bytes.ok_or(BadProgram::BadPart(*segment))?;
+    // It may have nothing there, wherever that is: a tool that cuts off the end of a file can leave the offset of such a
+    // segment behind it.
+    let from = match file_len {
+        0 => None,
+        len => {
+            let there = FileRange::new(offset, len, file.size);
+            Some(there.ok_or(BadProgram::BadPart(*segment))?)
+        }
+    };
     let same_place = offset.0 % PAGE == address.0 % PAGE;
     if file_len > memory_len || file_len > 0 && !same_place {
         return Err(BadProgram::BadPart(*segment));
@@ -226,7 +299,8 @@ fn part<'a>(file: &Placed<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram
     let (at, pages) = place.ok_or(BadProgram::OutOfReach(*segment))?;
     Ok(Part {
         at,
-        bytes,
+        from,
+        has_zeros: memory_len > file_len,
         pages,
         rights: rights(segment.flags),
     })

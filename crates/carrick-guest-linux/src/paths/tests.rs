@@ -54,16 +54,13 @@ pub(crate) fn in_the_kernel(name: &str, test: impl Fn(&mut By<'_, '_, '_>) + Syn
 }
 impl By<'_, '_, '_> {
     pub(crate) fn path(&mut self, text: &str) -> Path<Fake> {
-        let mut path = Array::new();
-        path.reserve(self.at, text.len()).expect("room");
-        for byte in text.bytes() {
-            path.push(byte).expect("there is room")
-        }
-        Path(path)
+        let text = CString::new(text).expect("no zero");
+        let path = Path::of_launch(self.at, &text).expect("room");
+        path.expect("one that a program can give")
     }
     fn walk(&mut self, from: &Place<Fake>, path: &str, last: Last) -> Result<Found<Fake>, WalkEnd> {
         let path = self.path(path);
-        let end = walk(self, from.clone(), path, last);
+        let end = walk(self, from.clone(), &path, last);
         // Nobody else gives back what it had. If it kept something, the memory would end.
         own_errands(&mut self.at.lend());
         end
@@ -427,7 +424,7 @@ fn no_memory_on_the_way() {
         loop {
             let path = by.path("link/usr");
             let from = place.clone();
-            let go = || walk(by, from, path, Last::Follow);
+            let go = || walk(by, from, &path, Last::Follow);
             let (end, refused) = Refuse::Only(nth).during(go);
             own_errands(&mut by.at.lend());
             let is_there = end.as_ref().is_ok_and(|found| found.there.is_some());

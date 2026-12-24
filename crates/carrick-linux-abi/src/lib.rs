@@ -60,12 +60,12 @@ pub use mapping::{
 };
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
-pub use payload::{File, First, Payload, Told};
+pub use payload::{First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
-pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
+pub use program::{BadProgram, HEAD, MOST_SEGMENTS, More, Parsed, Part, Program};
 pub use records::*;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};

@@ -98,7 +98,7 @@ where
         numbers,
         |cx, [fd]| {
             number = Some(fd);
-            let found = find(cx, me, folder, path, last(how))?;
+            let found = find(cx, me, folder, &path, last(how))?;
             let file = opened(found, how, flags)?;
             let file = Ref::new(&mut cx.at, &linux.files, file).or(Err(Errno::ENOMEM))?;
             Ok::<_, Early>([Descriptor { file, closes }])
@@ -250,7 +250,7 @@ pub(crate) fn chdir<S: Sys>(
     args: ChdirArgs,
 ) -> Result<(), Early> {
     let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
-    let found = find(cx, me, RelativeTo::WorkingFolder, path, Last::Follow)?;
+    let found = find(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
     let there = found.there()?;
     if there.attr.kind != Kind::Folder {
         return Err(Errno::ENOTDIR.into());
@@ -325,7 +325,7 @@ fn link_at<S: Sys>(
     folder: RelativeTo,
     path: Path<S>,
 ) -> Result<Node<S>, Early> {
-    let there = find(cx, me, folder, path, Last::Itself)?.there()?;
+    let there = find(cx, me, folder, &path, Last::Itself)?.there()?;
     if there.attr.kind != Kind::Link {
         return Err(Errno::EINVAL.into());
     }

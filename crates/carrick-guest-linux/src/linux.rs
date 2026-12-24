@@ -5,16 +5,17 @@ use crate::{
     door, exec,
     family::{Families, Member},
     files,
-    load::{Steps, first_stack, parse, place},
-    memory, paths,
+    load::{Opened, Steps, first_stack, place},
+    memory,
+    paths::{self, Last, Path, Place, WalkEnd, walk},
     pipe::{self, Pipes},
     process, signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::Node;
+use carrick_files::{FileEnd, Node};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
-use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_linux_abi::{Errno, Features, First, LINUX, Payload, Signal, Status};
+use carrick_mem::{ImageBytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -73,7 +74,6 @@ impl<S: Sys> LinuxThread<S> {
         let LinuxProcess {
             linux,
             features,
-            exec,
             family: _,
             files,
             pipe,
@@ -97,7 +97,6 @@ impl<S: Sys> LinuxThread<S> {
         let process = LinuxProcess {
             linux,
             features,
-            exec: exec.clone(),
             family: process::OfProcess {
                 member: member.clone(),
             },
@@ -135,7 +134,6 @@ impl<S: Sys> LinuxThread<S> {
         let LinuxProcess {
             linux: _,
             features: _,
-            exec: _,
             family: process::OfProcess { member },
             files,
             pipe: _,
@@ -175,7 +173,6 @@ where
         let process = LinuxProcess {
             linux: self,
             features,
-            exec: exec::OfProcess::new(&payload, &what.payload),
             family: process::OfProcess {
                 member: self.families.first(at)?,
             },
@@ -201,18 +198,62 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let File { path, bytes, .. } = payload.program;
-        let program = parse::<S>(bytes)?;
+        let path = payload.first().path;
+        let opened = first_file(cx, what.image, &payload)?;
+        let program = opened.program()?;
         let stack = first_stack(cx, payload.told(), path, &program)?;
         let mut strings = Brought(payload.strings());
         let space = cx.space.share();
-        let start = place(&space, &mut Steps::new(cx), &stack, &mut strings)?;
+        let start = place(
+            &space,
+            &mut Steps::new(cx),
+            &opened.object,
+            &stack,
+            &mut strings,
+        )?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
+    }
+}
+
+/// The first program's file. It's the same walk as an `execve` takes, and whatever that would refuse is no program.
+///
+/// Its path has a slash at the beginning, and it begins in the root. The rest of 3.6 (`docs/design/SLICE3.md`) brings the
+/// others: a folder to begin in, and a name that is looked for in `PATH`.
+fn first_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    image: Option<ImageBytes>,
+    payload: &Payload<'_>,
+) -> Result<Opened<S>, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let First { path, folder, .. } = payload.first();
+    let path = Path::of_launch(&mut cx.at, path).or(Err(StartError::NoMemory))?;
+    let path = path.filter(|path| path.is_absolute() && folder == c"/");
+    let (path, image) = path.zip(image).ok_or(StartError::BadProgram)?;
+    let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+    let mut by = Steps::new(cx);
+    let from = Place {
+        folder: root.clone(),
+        root,
+    };
+    let found = walk(&mut by, from, &path, Last::Follow).map_err(no_file)?;
+    let file = found.there().and_then(exec::may_run);
+    let file = file.or(Err(StartError::BadProgram))?;
+    Opened::read(&mut by, &file).map_err(|why| no_file(why.into()))
+}
+fn no_file(why: WalkEnd) -> StartError {
+    match why {
+        WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
+        WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
+        WalkEnd::Refused(_) | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind) => {
+            StartError::BadProgram
+        }
     }
 }
 
@@ -288,7 +329,6 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
-    pub(crate) exec: exec::OfProcess<S>,
     pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,

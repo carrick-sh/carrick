@@ -2,7 +2,7 @@
 //! time here, and with what real Linux does with the same file.
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{BadProgram, Program};
+use carrick_linux_abi::BadProgram;
 use std::ops::Range;
 
 mod build;
@@ -116,19 +116,19 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
 }
 /// Reads everything that there is in a program, and wants it to be as the rules say.
 fn look(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
-    let got = Program::parse(file, ours).map(|program| Expected {
+    let got = parse(file, ours).map(|program| Expected {
         entry: program.entry.get(),
         parts: (program.parts())
             .map(|part| {
-                let start = match part.bytes.len() {
-                    0 => 0,
-                    _ => part.bytes.as_ptr().addr() - file.as_ptr().addr(),
-                };
+                let bytes = part.from.map_or(0..0, |from| {
+                    let start = from.from().0 as usize;
+                    start..start + from.len() as usize
+                });
                 let first = part.pages.start.get() / P;
                 assert_eq!(part.pages.start.get() % P, 0);
                 Place {
                     at: part.at.get(),
-                    bytes: start..start + part.bytes.len(),
+                    bytes,
                     pages: first..first + part.pages.pages.0 as u64,
                     rights: part.rights,
                 }
@@ -372,7 +372,7 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
         let code = load(RX, P, AT, P, P);
         let part = load(SegmentFlags(flags), P, AT + P, P, P);
         let file = program(AT, &[code, part], 1);
-        let program = Program::parse(&file, OURS).ok().unwrap();
+        let program = parse(&file, OURS).ok().unwrap();
         let last = program.parts().last().unwrap();
         assert_eq!(last.rights, rights, "{flags}");
     }
@@ -847,6 +847,66 @@ mod linux {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    /// Ends the program with the byte that is at `at`.
+    fn ends_with(at: u64) -> Vec<u8> {
+        #[cfg(target_arch = "aarch64")]
+        let code = {
+            // movz x0, low; movk x0, high, lsl 16; ldrb w0, [x0]; mov x8, 94; svc 0
+            let half = |shift: u32| (at >> shift & 0xffff) as u32;
+            let words = [
+                0xd280_0000 | half(0) << 5,
+                0xf2a0_0000 | half(16) << 5,
+                0x3940_0000,
+                0xd280_0bc8,
+                0xd400_0001,
+            ];
+            words.map(u32::to_le_bytes).concat()
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        // movzx edi, byte [at]; mov eax, 231; syscall
+        let code = [
+            b"\x0f\xb6\x3c\x25",
+            &(at as u32).to_le_bytes()[..],
+            b"\xb8\xe7\x00\x00\x00\x0f\x05",
+        ]
+        .concat();
+        let mut page = code;
+        page.resize(PAGE, 0);
+        page
+    }
+    /// A part is whole pages of the file. Only where the program may write, and wants more than the file has, are there zeros
+    /// up to the end of the last of them. `load.rs` in `carrick-guest-linux` does the same, and its tests have these rows too.
+    #[test]
+    fn what_is_around_a_parts_bytes() {
+        const THERE: u64 = AT + P;
+        let within = |flags, memory| load(flags, 2 * P + 0x100, THERE + 0x100, 0x100, memory);
+        let mut wrong = Vec::new();
+        for (name, part, at, there) in [
+            ("its own bytes", within(RW, 0x100), 0x1ff, b'x'),
+            ("before it", within(RW, 0x100), 0xff, b'x'),
+            ("before it, only read", within(R, 0x100), 0xff, b'x'),
+            ("behind it", within(RW, 0x100), 0x200, b'x'),
+            ("behind it, only read", within(R, 0x100), 0x200, b'x'),
+            ("one zero is wanted", within(RW, 0x101), 0x200, 0),
+            ("and the rest of the page", within(RW, 0x101), P - 1, 0),
+            ("before those zeros", within(RW, 0x101), 0xff, b'x'),
+            ("zeros are wanted, only read", within(R, 0x101), 0x200, b'x'),
+            ("two pages of zeros", within(RW, 2 * P), 0x200, 0),
+            ("the second of them", within(RW, 2 * P), P + 0x200, 0),
+            ("the second, only read", within(R, 2 * P), P + 0x200, 0),
+        ] {
+            let code = load(RX, P, AT, P, P);
+            let pages = [ends_with(THERE + at), vec![b'x'; PAGE]].concat();
+            let file = file(&header(AT, 2), &[code, part], &pages);
+            look(&file, OURS).expect(name);
+            let (ended, _) = run(&file, &[c"p"], &[]).expect("Linux runs it");
+            if ended.code() != Some(there.into()) {
+                wrong.push(format!("{name}: {ended:?}, and not {there}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Whether it starts with [`code`] that is all there. What isn't is zero for us, and Linux may show

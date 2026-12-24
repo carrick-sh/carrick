@@ -10,7 +10,7 @@
 //! | both lists, up to their null pointers | EFAULT |
 //! | how many strings there are, and how long the path is | E2BIG |
 //! | the strings, from the environment's last back to the first argument | EFAULT, E2BIG |
-//! | what is in the file | ENOEXEC |
+//! | what is in the file | ENOEXEC, or EIO if the image is damaged there |
 //! | memory for the new program | ENOMEM |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
@@ -34,52 +34,32 @@ use crate::{
     args::{Texts, not_copied},
     arguments,
     linux::{Early, LinuxThread},
-    load::{Loader, Steps, first_stack, parse, place},
+    load::{Loader, Opened, Steps, first_stack, place},
+    paths::{self, Last, There, find, path_of},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BEHIND, Errno, File, Limit, Payload, Resource, Told};
-use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
+use carrick_files::{Kind, Node};
+use carrick_linux_abi::{BEHIND, Errno, Limit, RelativeTo, Resource, Told, Wanted};
+use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
 
-/// The files that came with the launch, which the first program and all its children can run. Slice 3 has a container's
-/// own root instead.
-///
-/// They stay in the kernel's memory, once for the whole container, and go with the last process that could run them.
-pub(crate) struct OfProcess<S: Sys> {
-    /// `None` if no file has a path. Nobody could find one then, so they go as soon as the first program has started.
-    launch: Option<Ref<Bytes<S>>>,
+/// What `path` leads to, if it may be run. Whatever isn't a file is EACCES: execve(2).
+fn look_up<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    path: &paths::Path<S>,
+) -> Result<Node<S>, Early> {
+    let found = find(cx, me, RelativeTo::WorkingFolder, path, Last::Follow)?;
+    Ok(may_run(found.there()?)?)
 }
-/// For a child: the same files.
-impl<S: Sys> Clone for OfProcess<S> {
-    fn clone(&self) -> OfProcess<S> {
-        let launch = self.launch.clone();
-        OfProcess {
-            launch: launch.filter(|_| !wrong!(AChildFindsNoFiles)),
-        }
+pub(crate) fn may_run<S: Sys>(There { node, attr }: There<S>) -> Result<Node<S>, Errno> {
+    if attr.kind != Kind::File && !wrong!(AFolderIsRun) {
+        return Err(Errno::EACCES);
     }
-}
-impl<S: Sys> OfProcess<S> {
-    pub(crate) fn new(payload: &Payload<'_>, launch: &Ref<Bytes<S>>) -> OfProcess<S> {
-        let found = payload.files().any(|file| !file.path.is_empty());
-        let launch = found.then(|| launch.clone());
-        OfProcess { launch }
-    }
-    fn files(&self) -> Option<Payload<'_>> {
-        let payload = Payload::read(self.launch.as_ref()?);
-        Some(must(payload, "a program has started from it"))
-    }
-}
-/// The file that `path` leads to. Slice 3 has `Dir::lookup` in its place.
-fn look_up<'a>(files: &Payload<'a>, path: &CStr) -> Result<File<'a>, Errno> {
-    let mut found = files.files().filter(|file| file.path == path);
-    let file = found.next().ok_or(Errno::ENOENT)?;
-    if file.runs {
-        Ok(file)
-    } else {
-        Err(Errno::EACCES)
-    }
+    paths::may(paths::Who::Root, &attr, Wanted::RUN)?;
+    Ok(node)
 }
 
 arguments! {
@@ -131,12 +111,7 @@ fn all_that_can_fail<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let path = path(cx, args.path.read())?;
-    let path = text_of(&path);
-    if path.is_empty() {
-        return Err(Errno::ENOENT.into());
-    }
-    let files = me.process.exec.files().ok_or(Errno::ENOENT)?;
+    let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
     let lists = Lists {
         args: args.args.read(),
         env: args.env.read(),
@@ -145,29 +120,35 @@ where
     // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {
-        lists.measure(&mut by, path, stack)?;
+        lists.measure(&mut by, path.text(), stack)?;
     }
-    let file = look_up(&files, path)?;
-    let told = lists.measure(&mut by, path, stack)?;
+    let file = look_up(by.cx, me, &path)?;
+    let told = lists.measure(&mut by, path.text(), stack)?;
     if wrong!(ClosesTooEarly) {
         me.process.files.open.close_for_exec(&mut by.cx.at)
     }
-    new_program(&mut by, &file, &lists, told)
+    new_program(&mut by, me, &file, path.text(), &lists, told)
 }
 /// All of the new program, in a space that nobody runs in yet.
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
-    file: &File<'_>,
+    me: &LinuxThread<S>,
+    file: &Node<S>,
+    path: &CStr,
     lists: &Lists,
     told: Told,
 ) -> Result<(Ref<Space<S>>, Start), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let program = parse::<S>(file.bytes).map_err(not_started)?;
-    let stack = first_stack(by.cx, told, file.path, &program).map_err(not_started)?;
+    let opened = Opened::read(by, file);
+    // It's a file, so it can't be of another kind.
+    let opened = opened.map_err(|why| paths::early(by.cx, me, why, Errno::EACCES))?;
+    let program = opened.program().map_err(not_started)?;
+    let stack = first_stack(by.cx, told, path, &program).map_err(not_started)?;
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
-    let start = place(&space, by, &stack, &mut Again::new(lists, told));
+    let mut strings = Again::new(lists, told);
+    let start = place(&space, by, &opened.object, &stack, &mut strings);
     let start = start.map_err(|why| match why {
         Failed::New(_) if wrong!(TheNewOnesNeedEndsTheOld) => {
             not_copied(by.cx, AccessError::NoMemory).into()
@@ -212,7 +193,7 @@ const LONGEST_STRING: usize = 128 << 10;
 
 /// All of a path, and nothing behind its zero.
 ///
-/// Bare: [`text_of`] makes the type of it.
+/// Bare: [`paths::Path`] is the type of it.
 pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u8, S>, Early> {
     let mut path = Array::new();
     let mut piece = [0; PIECE];
@@ -232,12 +213,6 @@ pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u
     }
     Err(Errno::ENAMETOOLONG.into())
 }
-/// Bare: what [`path`] has read.
-fn text_of(path: &[u8]) -> &CStr {
-    let text = CStr::from_bytes_with_nul(path);
-    must(text.ok(), "it ends with its first zero")
-}
-
 /// What the old program gives to the new one.
 struct Lists {
     args: TextList,

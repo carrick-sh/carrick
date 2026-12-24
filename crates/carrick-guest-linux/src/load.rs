@@ -4,13 +4,18 @@ use crate::{
     memory::{Kept, Promise, begin_heap},
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_elf::{FileOffset, FileRange};
+use carrick_files::{FileEnd, Node};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told, Word};
-use carrick_mem::{
-    AccessError, Allowed, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange,
+use carrick_linux_abi::{
+    BadProgram, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word,
 };
-use carrick_sync::{At, Current, Killed, Top};
-use carrick_wire::{Racy, StartError, must, stop, wrong};
+use carrick_mem::{
+    AccessError, Allowed, Array, MapError, Mapped, MemObject, NewMapping, PageNr, Ref, Source,
+    Space, Sys, Transfer, UserRange,
+};
+use carrick_sync::{At, Current, Killed, Top, Until};
+use carrick_wire::{Racy, StartError, index, must, stop, wrong};
 use core::{ffi::CStr, iter::once};
 
 /// Where a program begins. Its other registers are zero.
@@ -26,9 +31,6 @@ pub const STACK: usize = 8 << 20;
 /// Nobody gets a place so close below the stack, unless they name it: a program that needs more finds a hole there. Linux
 /// keeps as many pages free.
 const GUARD: Pages = Pages(256);
-/// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
-/// nobody else looks at.
-const PIECE: usize = 512;
 const WRITE: Rights = Rights {
     write: true,
     execute: false,
@@ -40,7 +42,7 @@ pub trait Loader<S: Sys> {
     /// One more piece has been copied, and there may be hundreds of thousands of them. So this is where a kill is heard.
     fn step(&mut self) -> Result<(), Killed>;
 }
-/// A thread with a long piece of work that nothing in it waits for: many steps, and each moves [`PIECE`] bytes at most.
+/// A thread with a long piece of work that nothing in it waits for: many steps, and each moves 512 bytes at most.
 ///
 /// It breathes after so many of them, and not after each. Whoever breathes gives its CPU away, and a program that computes
 /// may keep that for a while. So an ordinary `execve` doesn't do it more than a few times.
@@ -52,7 +54,7 @@ pub(crate) struct Steps<'a, 'b, S: Sys> {
     done: usize,
 }
 impl<'a, 'b, S: Sys> Steps<'a, 'b, S> {
-    /// At most 128 KiB of strings or of a program. So whoever is killed copies no more than that.
+    /// At most 128 KiB of strings. So whoever is killed copies no more than that.
     pub(crate) const IN_ONE_STRETCH: usize = 256;
     pub(crate) fn new(cx: &'a mut Cx<'b, S>) -> Self {
         Steps { cx, done: 0 }
@@ -121,19 +123,20 @@ where
     let stack = FirstStack::new(told, path, program, platform, can, random);
     stack.ok_or(StartError::NoMemory)
 }
-/// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet.
+/// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet. `file` is where the parts are.
 ///
 /// If it fails, or the program that is loaded has been killed meanwhile, some of that may be mapped already. It goes with
 /// the space.
 pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
     space: &Space<S>,
     by: &mut L,
+    file: &Ref<MemObject<S>>,
     stack: &FirstStack<'_>,
     strings: &mut F,
 ) -> Result<Start, F::Error> {
     let program = stack.program();
     for part in program.parts() {
-        put_part(space, by, &part)?;
+        put_part(space, by, file, &part)?;
     }
     let sp = put_stack(space, by, stack, strings)?;
     if !wrong!(ANewProgramHasNoHeap) {
@@ -143,14 +146,75 @@ pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
     let pc = program.entry;
     Ok(Start { pc, sp })
 }
-/// The program that is in a file, if this CPU can run it.
-///
-/// Bare: a whole file, which nobody has looked at yet.
-pub fn parse<S: Sys>(file: &[u8]) -> Result<Program<'_>, StartError>
+/// A file that somebody wants to run, as far as the kernel looks into it itself. The program's own pages stay where they are.
+pub struct Opened<S: Sys> {
+    /// Its beginning, at most [`HEAD`] of it.
+    ///
+    /// Bare: [`Program::parse`] makes the type of it.
+    head: Array<u8, S>,
+    /// The headers of its segments, if they are elsewhere.
+    ///
+    /// Bare: [`More::parse`](carrick_linux_abi::More::parse) makes the type of it.
+    headers: Array<u8, S>,
+    /// Bare: a count of bytes.
+    size: u64,
+    /// All of it, for [`place`].
+    pub object: Ref<MemObject<S>>,
+}
+impl<S: Sys> Opened<S>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    Program::parse(file, <S::A as Arch>::Regs::MACHINE).map_err(refused)
+    /// Whether it's a program, [`program`](Opened::program) says. [`FileEnd::OtherKind`] if it's no file at all.
+    pub fn read(by: &mut impl Loader<S>, file: &Node<S>) -> Result<Opened<S>, FileEnd> {
+        let object = by.with(|at, _| file.object(at))?;
+        let size = by.with(|at, me| file.attr(at, me, Until::default()))?.size;
+        let first = size.min(HEAD as u64);
+        let first = must(
+            FileRange::new(FileOffset(0), first, size),
+            "a file's own bytes",
+        );
+        let head = piece(by, file, first)?;
+        let headers = match Program::parse(&head, size, <S::A as Arch>::Regs::MACHINE) {
+            Ok(Parsed::More(more)) => piece(by, file, more.range())?,
+            Ok(Parsed::Program(_)) | Err(_) => Array::new(),
+        };
+        Ok(Opened {
+            head,
+            headers,
+            size,
+            object,
+        })
+    }
+    /// The program in it, if this CPU can run it.
+    pub fn program(&self) -> Result<Program<'_>, StartError> {
+        let parsed = Program::parse(&self.head, self.size, <S::A as Arch>::Regs::MACHINE);
+        let program = parsed.and_then(|parsed| match parsed {
+            Parsed::Program(program) => Ok(program),
+            Parsed::More(more) => more.parse(&self.headers),
+        });
+        program.map_err(refused)
+    }
+}
+/// So much of a file, on the heap: a kernel's stack has no room for a page.
+///
+/// Bare: a part of a file that nobody has looked at yet.
+fn piece<S: Sys>(
+    by: &mut impl Loader<S>,
+    file: &Node<S>,
+    which: FileRange,
+) -> Result<Array<u8, S>, FileEnd> {
+    let (len, mut all) = (index(which.len()), Array::new());
+    by.with(|at, _| all.reserve(at, len))?;
+    for _ in 0..len {
+        must(all.push(0).ok(), "there is room for it");
+    }
+    let from = which.from().0;
+    let done = by.with(|at, me| file.look_at(at, me, from, &mut all, Until::default()))?;
+    if done != len {
+        return Err(FileEnd::Damaged);
+    }
+    Ok(all)
 }
 fn refused(why: BadProgram) -> StartError {
     match why {
@@ -164,27 +228,13 @@ fn refused(why: BadProgram) -> StartError {
         | BadProgram::BadEntry(_) => StartError::BadProgram,
     }
 }
+/// Its pages are the file's own, for as long as the program doesn't write to them, and behind those are zeros.
 fn put_part<S: Sys>(
     space: &Space<S>,
     by: &mut impl Loader<S>,
-    part: &Part<'_>,
+    file: &Ref<MemObject<S>>,
+    part: &Part,
 ) -> Result<(), StartError> {
-    // Only we write to a part that the program can't write to, and only what is in its file.
-    let writes = part.rights.is_some_and(|rights| rights.write) || wrong!(RefusesWhatIsOnlyRead);
-    let mut promise = Promise::NotYet;
-    if writes {
-        let fits = promise.opens::<S>(part.pages.pages);
-        promise = fits
-            .or(wrong!(StartsWhatNeverFits).then_some(Promise::Given))
-            .ok_or(StartError::NoMemory)?
-    }
-    map(space, by, part.pages, promise.into())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "where a part goes comes from the program's file, and from no call"
-    )]
-    let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
-    put(&mut Transfer::new(space, to), by, part.bytes)?;
     let mut rights = part.rights;
     if wrong!(EveryPartRuns) {
         rights = rights.map(|r| Rights { execute: true, ..r });
@@ -192,7 +242,97 @@ fn put_part<S: Sys>(
     if wrong!(NoRightsIsForgotten) {
         rights = rights.or(Some(WRITE));
     }
-    allow(space, by, part.pages, rights)
+    let mut zeros = part.pages;
+    if let Some(from) = part.from {
+        let end = must(
+            part.at.get().checked_add(from.len()),
+            "all of a part is in the user half",
+        );
+        let shown;
+        (shown, zeros) = split(part.pages, end);
+        let source = Source {
+            object: file.clone(),
+            first: PageNr(from.from().0 / PAGE as u64),
+            most: ALL,
+        };
+        let mapped = Mapped::Private(Some(source));
+        map_part(space, by, shown, rights, mapped)?;
+        // On Linux too the rest shows the file if the program can't write there.
+        if part.has_zeros && may_write(rights) && !wrong!(TheRestOfAPageStays) {
+            clear(space, by, end, shown.end())?
+        }
+    }
+    if zeros.pages.0 > 0 {
+        map_part(space, by, zeros, rights, Mapped::Private(None))?
+    }
+    Ok(())
+}
+/// Whoever writes gets a page of its own, and the file stays.
+const ALL: Rights = Rights {
+    write: true,
+    execute: true,
+};
+fn may_write(rights: Option<Rights>) -> bool {
+    rights.is_some_and(|rights| rights.write)
+}
+/// The pages that something before `end` lies in, and those behind them.
+///
+/// Bare: an address that may be just behind the user half.
+fn split(pages: VaRange, end: u64) -> (VaRange, VaRange) {
+    let len = end.saturating_sub(pages.start.get());
+    let first = Pages(index(len.div_ceil(PAGE as u64)).min(pages.pages.0));
+    let before = VaRange {
+        pages: first,
+        ..pages
+    };
+    let left = Pages(pages.pages.0.saturating_sub(first.0));
+    // Behind the last page of the user half is no address, and nothing left either.
+    let start = UserVa::new(before.end()).unwrap_or(pages.start);
+    (before, VaRange { start, pages: left })
+}
+/// Whole pages of a part, with their rights. There has to be memory for all of them if the program may write there: Linux looks
+/// at each mapping by itself.
+fn map_part<S: Sys>(
+    space: &Space<S>,
+    by: &mut impl Loader<S>,
+    range: VaRange,
+    rights: Option<Rights>,
+    what: Mapped<S>,
+) -> Result<(), StartError> {
+    let mut promise = Promise::NotYet;
+    if may_write(rights) || wrong!(RefusesWhatIsOnlyRead) {
+        let fits = promise.opens::<S>(range.pages);
+        promise = fits
+            .or(wrong!(StartsWhatNeverFits).then_some(Promise::Given))
+            .ok_or(StartError::NoMemory)?
+    }
+    let kept = Kept {
+        over_a_file: matches!(what, Mapped::Private(Some(_))),
+        ..Kept::from(promise)
+    };
+    let mark = kept.mark();
+    map(space, by, range, NewMapping { rights, mark, what })
+}
+/// From `start` up to the end of its page there are zeros. That page is the program's own from now on.
+///
+/// Bare: two addresses in one page. The second may be just behind the user half.
+fn clear<S: Sys>(
+    space: &Space<S>,
+    by: &mut impl Loader<S>,
+    start: u64,
+    end: u64,
+) -> Result<(), StartError> {
+    static ZEROS: [u8; PAGE] = [0; PAGE];
+    let zeros = ZEROS.get(..index(end.saturating_sub(start)));
+    let zeros = must(zeros, "less than a page");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "where a part ends comes from the program's file, and from no call"
+    )]
+    let to = UserRange::new(start, zeros.len()).ok_or(StartError::BadProgram)?;
+    let mut to = Transfer::new(space, to);
+    by.with(|at, me| to.put_bytes(at, me, zeros))
+        .map_err(no_page)
 }
 /// Returns the program's `sp`.
 fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
@@ -226,7 +366,12 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
         grows_down: true,
         ..Kept::from(promise)
     };
-    map(space, by, range, kept)?;
+    let new = NewMapping {
+        rights: Some(WRITE),
+        mark: kept.mark(),
+        what: Mapped::Private(None),
+    };
+    map(space, by, range, new)?;
     if !wrong!(NoGuardBelow) {
         keep_free(space, by, range.start)?
     }
@@ -268,18 +413,12 @@ impl<S: Sys, L: Loader<S>, F: Strings<L>> Ends for Moves<'_, S, L, F> {
         Ok(())
     }
 }
-/// New pages that can be written.
 fn map<S: Sys>(
     space: &Space<S>,
     by: &mut impl Loader<S>,
     range: VaRange,
-    kept: Kept,
+    new: NewMapping<S>,
 ) -> Result<(), StartError> {
-    let new = NewMapping {
-        rights: Some(WRITE),
-        mark: kept.mark(),
-        what: Mapped::Private(None),
-    };
     let done = by.with(|at, me| space.change(at, me, |all, at| all.map(at, me, range, new)));
     done.map_err(StartError::from)
 }
@@ -328,27 +467,6 @@ fn keep_free<S: Sys>(
         })
     });
     done.map_err(StartError::from)
-}
-/// Bare: a part of the file, which means something only to the program.
-fn put<S: Sys>(
-    to: &mut Transfer<'_, S>,
-    by: &mut impl Loader<S>,
-    bytes: &[u8],
-) -> Result<(), StartError> {
-    let mut copy = [0; PIECE];
-    let copy = Racy::of(&mut copy);
-    for piece in bytes.chunks(PIECE) {
-        let copy = must(
-            copy.part(0, piece.len()),
-            "a piece is longer than it may be",
-        );
-        copy.copy_from(piece);
-        put_piece(to, by, &copy)?;
-        if !wrong!(AProgramIsOneStretch) {
-            by.step().or(Err(StartError::Killed))?
-        }
-    }
-    Ok(())
 }
 fn put_piece<S: Sys>(
     to: &mut Transfer<'_, S>,

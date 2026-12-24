@@ -2,7 +2,7 @@
 //! Linux gives to the same program.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{AuxKey, Ends, FirstStack, Program, Told, Word};
+use carrick_linux_abi::{AuxKey, Ends, FirstStack, Told, Word};
 use carrick_wire::{Cursor, Racy};
 use std::{
     collections::BTreeMap,
@@ -114,7 +114,7 @@ const PATH: &CStr = c"/bin/a path";
 const RANDOM: [u8; 16] = *b"sixteen of these";
 /// The stack that we make for a CPU that `can` do this, if `strings` come where `told` was said.
 fn made(file: &[u8], told: Told, strings: &[u8], pieces: usize, can: Option<u32>) -> Stack {
-    let program = Program::parse(file, OURS).ok().unwrap();
+    let program = parse(file, OURS).ok().unwrap();
     let can = can.map(|can| Word::from(u64::from(can)));
     let first = FirstStack::new(told, PATH, &program, PLATFORM, can, RANDOM).unwrap();
     // It ends where a page does.
@@ -263,7 +263,7 @@ fn a_moved_program_hears_where_it_is() {
     let mut look = |kind| {
         header.kind = kind;
         let file = file(&header, &[whole], &dumps());
-        let program = Program::parse(&file, OURS).map(|program| program.entry.get());
+        let program = parse(&file, OURS).map(|program| program.entry.get());
         let entry = program.ok()?;
         let aux = ours(&file, &[], &[], None).read().aux;
         assert_eq!(aux[&AuxKey::ENTRY.0], entry, "its first instruction");
@@ -439,7 +439,7 @@ mod linux {
                 _ => panic!("{ended}, with {says:?}"),
             };
             assert_eq!(linux, runs, "Linux, with {says:?}");
-            let program = Program::parse(&file, OURS).ok().unwrap();
+            let program = parse(&file, OURS).ok().unwrap();
             assert!(program.stack().write);
             assert_eq!(program.stack().execute, runs, "we, with {says:?}");
         }

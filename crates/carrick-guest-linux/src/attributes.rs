@@ -85,7 +85,7 @@ fn at<S: Sys>(
         Last::Itself
     };
     match path {
-        Some(path) => Ok(info_of(&find(cx, me, to, path, last)?.there()?.attr)),
+        Some(path) => Ok(info_of(&find(cx, me, to, &path, last)?.there()?.attr)),
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
     }

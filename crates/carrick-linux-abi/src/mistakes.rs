@@ -3,8 +3,8 @@ carrick_wire::mistakes! {
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
-    LeftOverPasses => ["carrick-linux-abi a_file_with_something_left_over_is_refused"
-        says "`read` has looked at each"];
+    LeftOverPasses => ["carrick-linux-abi a_payload_with_something_left_over_is_refused"
+        says "read takes what write never makes"];
     /// A part of a program is compared only with the one before it. That will do as long as the file has
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"

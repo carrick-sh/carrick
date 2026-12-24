@@ -1,6 +1,7 @@
 //! Files that are programs, made from their headers.
 use carrick_arch::PAGE;
 use carrick_elf::*;
+use carrick_linux_abi::{BadProgram, HEAD, Parsed, Program};
 use carrick_wire::Writer;
 #[cfg(target_os = "linux")]
 use std::{
@@ -67,6 +68,19 @@ pub fn file(header: &FileHeader, segments: &[Segment], code: &[u8]) -> Vec<u8> {
     segments.iter().for_each(|s| to.put(s).unwrap());
     file.extend(code);
     file
+}
+
+/// Reads a file as the kernel does: its beginning, and the segments' headers if they are elsewhere.
+pub fn parse(file: &[u8], ours: Machine) -> Result<Program<'_>, BadProgram> {
+    let head = &file[..file.len().min(HEAD)];
+    match Program::parse(head, file.len() as u64, ours)? {
+        Parsed::Program(program) => Ok(program),
+        Parsed::More(more) => {
+            let there = more.range();
+            let from = there.from().0 as usize;
+            more.parse(&file[from..][..there.len() as usize])
+        }
+    }
 }
 
 /// Runs a file with exactly these arguments, which may be none at all. Returns how it ended and what it wrote,

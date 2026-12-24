@@ -132,7 +132,7 @@ fn open_says_what_linux_said() {
             return 'i';
         };
         let path = by.path(path);
-        letter(&match walk(by, from.clone(), path, last(how)) {
+        letter(&match walk(by, from.clone(), &path, last(how)) {
             Ok(found) => opened(found, how, flags),
             Err(why) => Err(by.early(why)),
         })
