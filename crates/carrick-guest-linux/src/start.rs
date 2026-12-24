@@ -193,7 +193,7 @@ fn random_bytes<S: Sys>(
             Err(why) => return Err(not_copied(cx, why).into()),
         }
         // It can go on for 2 GiB, and nothing in it waits.
-        if !rest.is_empty() {
+        if !rest.is_empty() && !wrong!(RandomNeverBreathes) {
             cx.breathe().map_err(|_| Early::Dying)?
         }
     }
