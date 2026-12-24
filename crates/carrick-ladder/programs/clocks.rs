@@ -1,13 +1,16 @@
 #![no_std]
 #![no_main]
 
-//! clock_gettime(2) and clock_getres(2): which clocks there are, that none goes back, not even from one process to
-//! the next, and which of two mistakes wins. `clocks cpu-time` asks for the time that a process or a thread has worked, and
-//! `clocks older` with the older calls, gettimeofday(2) and time(2). Only x86-64 has the last one.
+//! clock_gettime(2) and clock_getres(2): which clocks there are, that each goes on and none goes back, not even from one process to
+//! the next, that they are equally fast, and which of two mistakes wins. `clocks cpu-time` asks for the time that a process or a thread
+//! has worked, and `clocks older` with the older calls, gettimeofday(2) and time(2). Only x86-64 has the last one.
 //!
 //! What a clock shows is never printed, only what has to be true of it. Two things aren't asked, because they depend on the machine
 //! and not on Linux: the clocks that can wake a sleeping machine (8 and 9), which need a device for it, and how fine a coarse clock is.
 //! Nor are the numbers from 16 on: Linux had none there in 6.12, and has some now.
+//!
+//! **Two things would change an answer, and neither is a mistake of Linux.** Somebody may set the wall clock back just between two looks at
+//! it. And a time namespace may move the monotonic clock ahead of the time since the start: time_namespaces(7).
 
 mod shared;
 use shared::*;
@@ -102,25 +105,33 @@ fn numbers() {
         ask(HIGH | MONOTONIC).0,
     );
 }
-/// clock_getcpuclockid(3): a process's number, all bits turned round, and which of its clocks. A file's number does the same for a
-/// device that is a clock.
+/// The clock of another process. No manual page has its number. The C library's `clock_getcpuclockid` says -14 for process 1, and 8 less
+/// for each process after it. `the_c_library_has_the_same_clocks` in `tests/native/early.rs` asks it on each CPU.
+fn of_process(process: u64) -> u64 {
+    (-6 - 8 * process as i64) as u64
+}
+/// The same for a thread. `pthread_getcpuclockid` says this one.
+fn of_thread(thread: u64) -> u64 {
+    (-2 - 8 * thread as i64) as u64
+}
+/// clock_gettime(2), "Dynamic clocks": the clock of a device, which somebody has opened.
+fn of_device(descriptor: u64) -> u64 {
+    const CLOCKFD: u64 = 3;
+    !descriptor << 3 | CLOCKFD
+}
 fn of_others() {
-    const CPU_TIME: u64 = 2;
-    const OF_ONE_THREAD: u64 = 4;
-    const DEVICE: u64 = 3;
-    let clock = |whose: u64, which| u64::from(!whose as u32) << 3 | which;
+    title(b"the clock with the CPU time of process 100, and of thread 100");
+    say(b"  ", of_process(100) as i64);
+    say(b"  ", of_thread(100) as i64);
     let me = must(call(GETPID, []));
     title(b"the CPU time of a process, by its number");
-    say(b"  this one ", ask(clock(me, CPU_TIME)).0);
-    say(b"  0, which is this one too ", ask(clock(0, CPU_TIME)).0);
-    say(
-        b"  this thread ",
-        ask(clock(me, CPU_TIME | OF_ONE_THREAD)).0,
-    );
-    say(b"  nobody ", ask(clock(NOBODY, CPU_TIME)).0);
+    say(b"  this one ", ask(of_process(me)).0);
+    say(b"  0, which is this one too ", ask(of_process(0)).0);
+    say(b"  this thread ", ask(of_thread(me)).0);
+    say(b"  nobody ", ask(of_process(NOBODY)).0);
     say(
         b"  nobody, and nowhere to tell ",
-        call(CLOCK_GETTIME, [clock(NOBODY, CPU_TIME), NOWHERE]),
+        call(CLOCK_GETTIME, [of_process(NOBODY), NOWHERE]),
     );
     let pipe = Pipe::new();
     let child = fork();
@@ -129,17 +140,14 @@ fn of_others() {
         exit(0)
     }
     let writer = pipe.writer();
-    say(b"  a child ", ask(clock(child, CPU_TIME)).0);
-    say(
-        b"  a child's thread, from here ",
-        ask(clock(child, CPU_TIME | OF_ONE_THREAD)).0,
-    );
+    say(b"  a child ", ask(of_process(child)).0);
+    say(b"  a child's thread, from here ", ask(of_thread(child)).0);
     writer.close();
     ended(child, 0);
-    say(b"  a child that has gone ", ask(clock(child, CPU_TIME)).0);
+    say(b"  a child that has gone ", ask(of_process(child)).0);
     title(b"a device as a clock");
-    say(b"  the input isn't one ", ask(clock(0, DEVICE)).0);
-    say(b"  not open ", ask(clock(99, DEVICE)).0);
+    say(b"  the input isn't one ", ask(of_device(0)).0);
+    say(b"  not open ", ask(of_device(99)).0);
 }
 
 /// Somebody can turn these back, and then they do go back. So nobody promises anything here.
@@ -196,12 +204,59 @@ fn nor_from_one_process_to_the_next() {
         say(words, back + i64::from(end_of(child) >> 8));
     }
 }
-/// Works until this clock has gone on by so much.
+/// Works until this clock has gone on by so much. If it stands still, this gives up, because a program always ends.
 fn work(clock: u64, nanoseconds_long: u64) {
+    const LOOKS: usize = 20_000_000;
     let start = nanoseconds(clock);
-    while nanoseconds(clock) - start < nanoseconds_long {}
+    for _ in 0..LOOKS {
+        if nanoseconds(clock) - start >= nanoseconds_long {
+            break;
+        }
+    }
 }
 const MILLISECOND: u64 = 1_000_000;
+fn each_goes_on(clocks: &[(&[u8], u64)]) {
+    // Not for a certain time: whose clock could say when it is over?
+    const LOOKS: usize = 1_000_000;
+    title(b"looked at often enough, each clock shows another time");
+    for &(words, clock) in clocks {
+        let first = now(clock);
+        say(words, (0..LOOKS).any(|_| now(clock) != first).into());
+    }
+}
+/// Each look at a clock is between two at the monotonic one. So between both looks at it the monotonic clock has gone on by something
+/// that lies between two numbers. A machine that stands still makes both larger, and changes nothing.
+fn all_are_equally_fast() {
+    struct Look {
+        before: u64,
+        its: u64,
+        after: u64,
+    }
+    let look = |clock| Look {
+        before: nanoseconds(MONOTONIC),
+        its: nanoseconds(clock),
+        after: nanoseconds(MONOTONIC),
+    };
+    title(b"in 50 ms, each clock goes on as far as the monotonic one");
+    for (words, clock) in CLOCKS {
+        if may_be_set(clock) || clock == MONOTONIC {
+            continue;
+        }
+        let first = look(clock);
+        work(MONOTONIC, 50 * MILLISECOND);
+        let second = look(clock);
+        let its = second.its.saturating_sub(first.its);
+        let least = second.before - first.after;
+        let most = second.after - first.before;
+        // A coarse clock may be behind by its own step. For the others a hundredth is far more than an adjustment ever does.
+        let step = match clock {
+            MONOTONIC_COARSE => 20 * MILLISECOND,
+            _ => 0,
+        };
+        let right = least - least / 100 <= its + step && its <= most + most / 100 + step;
+        say(words, right.into())
+    }
+}
 fn between_clocks() {
     title(b"one clock, and then another one that can't be behind it");
     let in_order = |first, then| {
@@ -219,13 +274,16 @@ fn between_clocks() {
     ] {
         say(words, in_order(first, then));
     }
-    say(
-        b"realtime is after the year 2020 ",
-        (now(REALTIME).seconds > 1_609_459_200).into(),
-    );
+    title(b"after the year 2020");
+    for (words, clock) in CLOCKS {
+        if may_be_set(clock) {
+            say(words, (now(clock).seconds > 1_609_459_200).into())
+        }
+    }
 }
 fn work_and_its_clock() {
-    let (process, thread) = (nanoseconds(OF_THE_PROCESS), nanoseconds(OF_THE_THREAD));
+    // In this order. If something comes between two looks, the later clock begins later and shows less.
+    let thread = nanoseconds(OF_THE_THREAD);
     let start = nanoseconds(MONOTONIC);
     work(OF_THE_PROCESS, 20 * MILLISECOND);
     let took = nanoseconds(MONOTONIC) - start;
@@ -238,22 +296,37 @@ fn work_and_its_clock() {
         b"  the thread's clock shows them too ",
         (worked >= 19 * MILLISECOND).into(),
     );
+    // A machine that takes the CPU away may count that as work. So no answer here has a limit in milliseconds.
+    let before = nanoseconds(MONOTONIC);
     let child = fork();
     if child == 0 {
-        // Its own time begins with it.
-        let new = nanoseconds(OF_THE_PROCESS) < 20 * MILLISECOND;
-        work(OF_THE_PROCESS, 100 * MILLISECOND);
-        exit(new.into())
+        // Its own time begins with it, so it can't be more than what has gone by since then. Its parent's is 20 ms more.
+        let its = nanoseconds(OF_THE_PROCESS);
+        let gone_by = nanoseconds(MONOTONIC) - before;
+        exit((its <= gone_by + MILLISECOND).into())
     }
     say(
         b"  a child begins without its parent's ",
         i64::from(end_of(child) >> 8),
     );
-    let all = nanoseconds(OF_THE_PROCESS) - process;
-    say(
-        b"  its 100 ms aren't its parent's ",
-        (all < 100 * MILLISECOND).into(),
-    );
+    // Its parent sleeps in the meantime. Once in ten times is enough: a clock that counts what the child does, or the waiting, shows more
+    // each time.
+    const TRIES: usize = 10;
+    let less = |clock| {
+        (0..TRIES).any(|_| {
+            let start = nanoseconds(clock);
+            let child = fork();
+            if child == 0 {
+                work(OF_THE_PROCESS, 100 * MILLISECOND);
+                exit(0)
+            }
+            ended(child, 0);
+            nanoseconds(clock) - start < 100 * MILLISECOND
+        })
+    };
+    title(b"a child's 100 ms aren't in the CPU time of");
+    say(b"  its parent ", less(OF_THE_PROCESS).into());
+    say(b"  its parent's thread ", less(OF_THE_THREAD).into());
 }
 
 static mut MEMORY: Memory<PAGE> = Memory([0; PAGE]);
@@ -295,7 +368,8 @@ fn which_mistake_wins() {
 }
 fn gettimeofday() {
     let both = |time: u64, zone: u64| call(GETTIMEOFDAY, [time, zone]);
-    let (mut time, mut zone) = (NONE, [7i32; 2]);
+    const NO_ZONE: i32 = i32::MIN;
+    let (mut time, mut zone) = (NONE, [NO_ZONE; 2]);
     let before = now(REALTIME_COARSE).seconds;
     say(
         b"gettimeofday ",
@@ -310,8 +384,11 @@ fn gettimeofday() {
         b"  the realtime clock's seconds ",
         (before..=after).contains(&time.seconds).into(),
     );
-    say(b"  minutes west ", zone[0].into());
-    say(b"  daylight saving ", zone[1].into());
+    // What they say is a setting of the machine: hwclock(8).
+    say(
+        b"  minutes west, and daylight saving, are written ",
+        zone.iter().all(|number| *number != NO_ZONE).into(),
+    );
     title(b"gettimeofday to");
     wrong_places(|to| both(to, 0));
     title(b"its time zone to");
@@ -354,14 +431,17 @@ fn main(start: Start) {
         b"" => {
             which_there_are(&CLOCKS);
             numbers();
+            each_goes_on(&CLOCKS);
             none_goes_back(&CLOCKS);
             nor_from_one_process_to_the_next();
+            all_are_equally_fast();
             between_clocks();
             which_mistake_wins();
         }
         b"cpu-time" => {
             which_there_are(&CPU_CLOCKS);
             of_others();
+            each_goes_on(&CPU_CLOCKS);
             none_goes_back(&CPU_CLOCKS);
             work_and_its_clock();
         }

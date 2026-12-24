@@ -76,7 +76,6 @@ const SLICE_3: Early = Early {
     cases: &[
         Case::plain("accessx"),
         Case::plain("clocks"),
-        // Slice 4's: what a process has worked needs a count at each switch.
         Case {
             name: "clocks-cpu-time",
             args: &["cpu-time"],

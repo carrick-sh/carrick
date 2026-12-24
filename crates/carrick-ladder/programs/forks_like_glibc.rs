@@ -46,7 +46,11 @@ fn write(word: *mut u32, what: u32) {
 }
 /// 1 if the word is this process's own number, 2 if it is as before, 3 if it is 0, and 4 if it is anything else.
 fn what_is(word: u32) -> u64 {
-    if u64::from(word) == must(call(GETPID, [])) {
+    what_it_is_to(must(call(GETPID, [])), word)
+}
+/// The same for the number of another process.
+fn what_it_is_to(process: u64, word: u32) -> u64 {
+    if u64::from(word) == process {
         1
     } else {
         match word {
@@ -133,18 +137,26 @@ fn each_flag() {
         (b"shared, only to be cleared ", CHILD_CLEARTID),
     ] {
         let at = page(true);
-        write(at, BEFORE);
-        let child = clone(flags, 0, at as u64);
-        if child == 0 {
-            exit(what_is(read(at)))
+        let one_child = || {
+            write(at, BEFORE);
+            let child = clone(flags, 0, at as u64);
+            if child == 0 {
+                exit(what_is(read(at)))
+            }
+            (code_of(child), what_it_is_to(child, read(at)) as i64)
+        };
+        // Linux clears the word if anybody else has the child's memory as it ends. Somebody who looks into `/proc` has it for a moment, and
+        // then a word is 0 that was left alone otherwise. That doesn't happen to 20 children in a row.
+        const CHILDREN: usize = 20;
+        let (code, mut left) = one_child();
+        for _ in 1..CHILDREN {
+            if left != 3 {
+                break;
+            }
+            left = one_child().1;
         }
-        say(words, code_of(child));
-        let left = read(at);
-        say(
-            b"  the child's number is left ",
-            (u64::from(left) == child).into(),
-        );
-        say(b"  it is 0 ", (left == 0).into());
+        say(words, code);
+        say(b"  and once it has gone, its parent ", left);
     }
 }
 fn its_parent_is_told() {
@@ -167,11 +179,16 @@ fn bad_addresses() {
     let child_of = |flags, parents, childs| {
         let child = clone(flags, parents, childs);
         if child == 0 {
-            exit(7)
+            // Its copy, which its parent can't see.
+            exit(if changed_where_one_may_only_read() == 0 {
+                7
+            } else {
+                8
+            })
         }
         code_of(child)
     };
-    title(b"the child ends with 7, and its word is at");
+    title(b"the child ends with 7, or with 8 if somebody has written where one may only read, and its word is at");
     say(b"  0 ", child_of(LIKE_GLIBC, 0, 0));
     say(b"  nowhere ", child_of(LIKE_GLIBC, 0, NOWHERE));
     say(b"  the kernel's half ", child_of(LIKE_GLIBC, 0, KERNELS));

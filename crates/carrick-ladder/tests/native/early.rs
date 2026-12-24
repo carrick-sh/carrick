@@ -255,6 +255,59 @@ fn a_slice_whose_calls_are_here_isnt_early() {
     }
 }
 
+/// Which number the clock of another process has, no manual page says. So `clocks` has it from the C library, and this asks the library again.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn the_c_library_has_the_same_clocks() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{os::unix::process::parent_id, process, thread};
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let mut all = SLICES.iter().flat_map(|early| early.cases(arch));
+        let case = all.find(|case| case.name == "clocks-cpu-time");
+        let now = Linux::taken(arch).expect("the runner's files are committed");
+        let record = early_record_of(case.expect("it is ours"), arch, &now);
+        let record = record.expect("its record").stdout.expect("a short one");
+        let title = "the clock with the CPU time of process 100, and of thread 100\n";
+        let (_, lines) = record.split_once(title).expect("the program says them");
+        let mut lines = lines.lines().map(|line| line.trim().parse::<i64>());
+        let mut ours = || lines.next().expect("a line").expect("a number");
+        let (process, thread) = (ours(), ours());
+
+        let clock_of = |number: libc::pid_t| {
+            let mut clock = 0;
+            // SAFETY: it writes to `clock`, and to nothing else.
+            let answer = unsafe { libc::clock_getcpuclockid(number, &raw mut clock) };
+            assert_eq!(answer, 0, "process {number} has a clock");
+            (number.into(), clock.into())
+        };
+        for number in [process::id(), parent_id(), 1] {
+            let (number, clock): (i64, i64) = clock_of(number.try_into().expect("a process"));
+            let want = process - 8 * (number - 100);
+            assert_eq!(clock, want, "the clock of process {number}");
+        }
+        let my_clock = || -> (i64, i64) {
+            let mut clock = 0;
+            // SAFETY: this thread asks about itself, so it's there. The call writes to `clock`, and to nothing else.
+            let (number, answer) = unsafe {
+                let me = libc::pthread_self();
+                (
+                    libc::gettid(),
+                    libc::pthread_getcpuclockid(me, &raw mut clock),
+                )
+            };
+            assert_eq!(answer, 0, "thread {number} has a clock");
+            (number.into(), clock.into())
+        };
+        let another = thread::spawn(my_clock).join().expect("it has its clock");
+        for (number, clock) in [my_clock(), another] {
+            let want = thread - 8 * (number - 100);
+            assert_eq!(clock, want, "the clock of thread {number}");
+        }
+    }
+}
+
 /// A program that is on no list is never run.
 #[test]
 fn every_source_is_on_a_list() {
