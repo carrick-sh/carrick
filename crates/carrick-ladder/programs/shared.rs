@@ -313,7 +313,7 @@ impl Writer {
 
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 pub const MUNMAP: u64 = number(11, 215);
@@ -609,4 +609,127 @@ impl Reader {
     pub fn read_to(&self, number: &mut u64) -> i64 {
         call(READ, [self.0, &raw mut *number as u64, 8])
     }
+}
+
+pub const FUTEX: u64 = number(202, 98);
+pub const EXIT: u64 = number(60, 93);
+/// Another thread of this process. It has the same memory, files and handlers, and a stack of its own.
+pub struct Thread {
+    pub id: u64,
+    /// The kernel puts a 0 here when it has gone: clone(2), CLONE_CHILD_CLEARTID.
+    here: &'static AtomicU32,
+}
+/// A thread needs so much for its stack.
+const STACK: usize = 4 * PAGE;
+unsafe extern "C" {
+    /// `clone`. The new thread takes its function and an argument for it from its stack.
+    fn new_thread(flags: u64, stack: u64, parent: u64, child: u64) -> i64;
+}
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl new_thread",
+    "new_thread:",
+    "mov r10, rcx",
+    "mov eax, 56",
+    "syscall",
+    "test rax, rax",
+    "jz 2f",
+    "ret",
+    "2:",
+    "pop rax",
+    "pop rdi",
+    "call rax",
+    "ud2",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl new_thread",
+    "new_thread:",
+    "mov x4, x3",
+    "mov x3, xzr",
+    "mov x8, #220",
+    "svc #0",
+    "cbz x0, 2f",
+    "ret",
+    "2:",
+    "ldp x9, x0, [sp], #16",
+    "blr x9",
+    "brk #1",
+);
+impl Thread {
+    /// It does this, and then it ends.
+    #[track_caller]
+    pub fn new(does: extern "C" fn(u64), with: u64) -> Thread {
+        const VM: u64 = 0x100;
+        const FS: u64 = 0x200;
+        const FILES: u64 = 0x400;
+        const SIGHAND: u64 = 0x800;
+        const THREAD: u64 = 0x1_0000;
+        const PARENT_SETTID: u64 = 0x10_0000;
+        const CHILD_CLEARTID: u64 = 0x20_0000;
+        const READ_WRITE: u64 = 3;
+        const PRIVATE_ANONYMOUS: u64 = 0x22;
+        extern "C" fn first(what: *const [u64; 2]) {
+            // SAFETY: `new` has put both there, and the function is a `does`.
+            let (does, with) = unsafe {
+                let [does, with] = *what;
+                (core::mem::transmute::<u64, extern "C" fn(u64)>(does), with)
+            };
+            does(with);
+            call(EXIT, []);
+        }
+        let len = STACK as u64;
+        let args = [0, len, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX, 0];
+        let stack = must(call(MMAP, args));
+        // The stack begins at its end. Above what the new thread takes first is what it is to do, and then its number.
+        let top = (stack + len - 48) as *mut u64;
+        let what = [
+            first as *const () as u64,
+            top as u64 + 16,
+            does as *const () as u64,
+            with,
+            1,
+        ];
+        // SAFETY: the stack is there, nobody else has it, and it is never given back.
+        let here = unsafe {
+            top.cast::<[u64; 5]>().write(what);
+            &*top.add(4).cast::<AtomicU32>()
+        };
+        let number = &raw const *here as u64;
+        let flags = VM | FS | FILES | SIGHAND | THREAD | PARENT_SETTID | CHILD_CLEARTID;
+        // SAFETY: it has a stack of its own, and `first` never returns.
+        let id = must(unsafe { new_thread(flags, top as u64, number, number) });
+        Thread { id, here }
+    }
+    /// Waits until it has gone.
+    #[track_caller]
+    pub fn join(self) {
+        const WAIT: u64 = 0;
+        const EAGAIN: i64 = -11;
+        loop {
+            let id = self.here.load(Ordering::Acquire);
+            if id == 0 {
+                return;
+            }
+            // Another number is there meanwhile, or somebody has woken it.
+            let answer = call(FUTEX, [&raw const *self.here as u64, WAIT, id.into()]);
+            if answer != EAGAIN && answer != 0 {
+                stop(b"  it can't wait for a thread: ", answer)
+            }
+        }
+    }
+}
+
+impl Pipe {
+    /// Both ends, for the threads of one process. None of them can go alone if something is wrong, so nobody waits in vain.
+    pub fn ends(self) -> (Reader, Writer) {
+        (Reader(self.out), Writer(self.into))
+    }
+}
+
+/// Says what a call has answered. If that is an error, this program can't go on: somebody waits for what the call does.
+#[track_caller]
+pub fn say_must(words: &[u8], answer: i64) {
+    say(words, answer);
+    must(answer);
 }

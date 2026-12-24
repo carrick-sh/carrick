@@ -523,10 +523,10 @@ fn children() {
             block_only(only(SIGCHLD));
         };
         tells(b"  its parent waits ", WUNTRACED, flags == 0);
-        say(b"  its parent sends SIGCONT ", call(KILL, [child, SIGCONT]));
+        say_must(b"  its parent sends SIGCONT ", call(KILL, [child, SIGCONT]));
         pipe.reader().take();
         tells(b"  and waits ", WCONTINUED, flags == 0);
-        say(b"  its parent sends SIGKILL ", call(KILL, [child, SIGKILL]));
+        say_must(b"  its parent sends SIGKILL ", call(KILL, [child, SIGKILL]));
         tells(b"  and waits ", 0, true);
     }
     for (words, action) in [

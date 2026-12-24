@@ -5,6 +5,8 @@
 //! nor which of two mistakes wins. Real Linux has answered that.
 //!
 //! `rt_sigprocmask fork`: a child has its parent's set, and none of the signals that wait for its parent (fork(2)).
+//!
+//! `rt_sigprocmask threads`: each thread has a set of its own.
 
 mod shared;
 use shared::*;
@@ -200,6 +202,24 @@ fn a_child() {
     say_heard(b"  its signal comes ");
 }
 
+/// "Each of the threads in a process has its own signal mask."
+fn a_thread() {
+    extern "C" fn thread(_: u64) {
+        say(
+            b"a thread begins with the set of the one that has made it ",
+            (blocked() == THREE).into(),
+        );
+        block_only(only(1));
+        say_set(b"  it blocks others ", blocked());
+    }
+    block_only(THREE);
+    Thread::new(thread, 0).join();
+    say(
+        b"the first one's is as before ",
+        (blocked() == THREE).into(),
+    );
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -209,6 +229,7 @@ fn main(start: Start) {
             it_waits();
         }
         b"fork" => a_child(),
+        b"threads" => a_thread(),
         _ => no_such_part(),
     }
 }
