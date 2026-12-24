@@ -260,6 +260,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
 | **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
+| **All files are on one file system** | `stat` says the same device for each of them, and nothing can be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only |
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
