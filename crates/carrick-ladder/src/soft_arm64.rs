@@ -77,8 +77,8 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
     ),
 ];
 
-/// Cases that `tests/forms.rs` leaves out there, and there only, because they aren't done after its 20 s. None gave a wrong
-/// answer. This list may get shorter, never longer.
+/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form, and all others
+/// together take 2 minutes. None gave a wrong answer. This list may get shorter, never longer.
 const TOO_SLOW: [(&str, &str); 3] = [
     ("forks", "it has 15,000 children, one after the other"),
     ("pingpong", "it sends a byte back and forth 120,000 times"),

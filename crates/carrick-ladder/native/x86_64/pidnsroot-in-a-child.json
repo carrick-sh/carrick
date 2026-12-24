@@ -1,7 +1,7 @@
 {
   "program": "pidnsroot",
   "arch": "x86_64",
-  "program_sha256": "f0d84ce9bfeb2b7e0f201fbbd16e372320311b3fad0d2e4efc4cd7e826649730",
+  "program_sha256": "333024c4369c09c27f8c0c0914780b6e5322c5ff81d23cf343937877f08ff2f5",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

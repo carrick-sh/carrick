@@ -15,5 +15,13 @@
   "stdout": "limit 0\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 1\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 2\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 3\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 4\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 5\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 6\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 7\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 8\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 9\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 10\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 11\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 12\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 13\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 14\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\nlimit 15\n  read 0\n  its soft one down to half of the hard one 0\n  that is what it is now 1\n  the soft one above -22\n  it is as before 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      302
+    ],
+    "unnoticed": []
+  }
 }

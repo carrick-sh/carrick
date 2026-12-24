@@ -10,6 +10,8 @@ pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 #[cfg(not(target_os = "none"))]
+pub mod folder;
+#[cfg(not(target_os = "none"))]
 pub mod forms;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
@@ -28,6 +30,8 @@ pub mod one_each;
 pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
+#[cfg(not(target_os = "none"))]
+pub mod refused;
 #[cfg(not(target_os = "none"))]
 pub mod run;
 #[cfg(not(target_os = "none"))]

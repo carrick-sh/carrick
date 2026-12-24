@@ -1,7 +1,7 @@
 {
   "program": "kills",
   "arch": "x86_64",
-  "program_sha256": "094856f4e745f57a2a30cc1565b65f59c5d9d98760dd43c27d1980ce8bcbeba7",
+  "program_sha256": "3c9c8697896dcbb8ef354995cfe5fc3f3b4f446ca78629a49106dffa17e64cef",
   "args": [
     "abort"
   ],

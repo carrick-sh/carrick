@@ -5,12 +5,10 @@
 //! once and the parent reaps it before forking the next. Linux (`man 2 fork`,
 //! `man 2 wait4`) gives every child exit status 0 and returns each child's own
 //! pid from `waitpid`. Every child owns its page tables, and a storm must
-//! recycle those of the children that are gone (`ltp-fork14` spawns 16k
-//! children this way).
+//! recycle those of the children that are gone.
 //!
 //! `forkserial [n] [dirty]` — `n` defaults to 8. `dirty` makes the parent write
-//! one private heap page between forks, the `ltp-fork14` shape (a COW split per
-//! iteration).
+//! one private heap page between forks, so each fork has a page to copy again.
 
 use conformance_probes::{Child, report};
 
@@ -24,8 +22,7 @@ fn main() {
     let mut children_exited_zero = true;
     for i in 0..forks {
         if dirty {
-            // One private write per iteration: the parent's COW-armed page
-            // splits after every fork, as fork14's parent does.
+            // One write per iteration, so the next fork has a page to share again.
             unsafe { core::ptr::write_volatile(scratch.as_mut_ptr(), i as u8) };
         }
         let pid = unsafe { libc::fork() };
