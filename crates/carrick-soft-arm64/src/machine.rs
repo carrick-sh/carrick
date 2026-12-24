@@ -159,11 +159,10 @@ impl SoftCpu {
                 return;
             }
             // Whoever brings something calls `unpark` after it. So if it came after our look, this returns at once.
-            match state.virtual_timer_deadline() {
-                Some(due) => {
-                    let ticks = due.saturating_sub(state.named.cntvct.0);
-                    std::thread::park_timeout(time_of(ticks, self.vm.clock));
-                }
+            // A timer that is due and brings no interrupt is switched off at the interrupt controller. It won't wake us by itself.
+            let now = state.named.cntvct.0;
+            match state.virtual_timer_deadline().filter(|&due| due > now) {
+                Some(due) => std::thread::park_timeout(time_of(due - now, self.vm.clock)),
                 None => std::thread::park(),
             }
         }
