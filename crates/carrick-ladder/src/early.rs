@@ -401,6 +401,11 @@ const SLICE_5: Early = Early {
             ..Case::plain("nanosleep")
         },
         Case {
+            name: "nanosleep-stopped",
+            args: &["stopped"],
+            ..Case::plain("nanosleep")
+        },
+        Case {
             name: "rt_sigaction-children",
             args: &["children"],
             ..Case::plain("rt_sigaction")

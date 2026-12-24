@@ -6,6 +6,7 @@
 //!
 //! - `nanosleep` asks about sleeps that nobody disturbs.
 //! - `nanosleep signals` asks what a handler makes of a sleep.
+//! - `nanosleep stopped` asks what a stop makes of it.
 //!
 //! How long a sleep has been is only asked against the least: nobody knows how much longer it takes. `clock_nanosleep` is another
 //! program's.
@@ -116,12 +117,17 @@ fn signals() {
         (end - begin >= 20 * MILLISECOND).into(),
     );
     say(b"    it says what is left ", (left != UNKNOWN).into());
-    stopped()
 }
 /// signal(7) names calls that end when somebody has stopped their thread and it goes on again. This isn't one of them.
 fn stopped() {
     const WNOHANG: u64 = 1;
     title(b"somebody stops it again and again, and it goes on each time");
+    block_only(NONE_AT_ALL);
+    Action {
+        handler: nothing as *const () as u64,
+        ..Action::heard(0)
+    }
+    .set(SIGUSR1);
     // Whether its parent has begun to send the signal that ends its sleep.
     let last = Together::new();
     let child = fork();
@@ -153,6 +159,7 @@ fn main(start: Start) {
     match start.part {
         b"" => undisturbed(),
         b"signals" => signals(),
+        b"stopped" => stopped(),
         _ => no_such_part(),
     }
 }
