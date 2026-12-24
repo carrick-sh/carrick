@@ -127,6 +127,12 @@ carrick_wire::mistakes! {
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// A program of ours is built and compared with its source, but no case runs it.
+    AProgramHasNoCase => ["carrick-ladder early::every_program_of_ours_has_a_case"
+        says "nobody runs these"];
+    /// A case stands on the list of those that must pass, and on that of a slice that hasn't begun.
+    ACaseIsOnBothLists => ["carrick-ladder early::what_must_pass_isnt_only_recorded"
+        says "these must pass, and are only recorded"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];

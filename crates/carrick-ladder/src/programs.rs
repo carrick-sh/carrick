@@ -314,8 +314,13 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("getppid"),
     linux("getrandom"),
+    linux("kill"),
+    linux("mprotect"),
     linux("prlimit64"),
     linux("robust_list"),
+    linux("rt_sigaction"),
+    linux("rt_sigprocmask"),
+    linux("sigaltstack"),
     linux("wait4"),
 ];
 
@@ -536,7 +541,11 @@ pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "pidnsroot";
+    let forgotten = |case: &Case| match case.program {
+        "pidnsroot" => wrong!(ListForgetsOne),
+        "getppid" => wrong!(AProgramHasNoCase),
+        _ => false,
+    };
     let cases = SLICE_2.iter().filter(move |case| !forgotten(case));
     cases.filter(move |case| case.spec().is_for(arch))
 }
@@ -685,6 +694,8 @@ const SLICE_2: &[Case] = &[
     // What the manuals promise: `MANUALS`.
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case::plain("kill"),
+    Case::plain("mprotect"),
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",
@@ -702,10 +713,18 @@ const SLICE_2: &[Case] = &[
         args: &["others"],
         ..Case::plain("robust_list")
     },
+    Case::plain("rt_sigaction"),
+    Case::plain("rt_sigprocmask"),
+    Case::plain("sigaltstack"),
     Case::plain("wait4"),
     Case {
         name: "wait4-clones",
         args: &["clones"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-clones-usr1",
+        args: &["clones-usr1"],
         ..Case::plain("wait4")
     },
     Case {
@@ -721,11 +740,6 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "wait4-options",
         args: &["options"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-usage",
-        args: &["usage"],
         ..Case::plain("wait4")
     },
     // From here on the old carrick's.
@@ -795,6 +809,17 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
     let names = slice_2(arch).map(|case| case.name);
     names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
 }
+/// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
+/// takes the case off here.
+const DOES_WITHOUT: &[(&str, u64)] = &[
+    // `prctl`: `programs/mprotect.rs` has the reason.
+    ("mprotect", 1),
+];
+/// How many calls that nobody has written this case can make, and still say what it says on Linux.
+pub fn does_without(case: &Case) -> u64 {
+    let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);
+    its.map_or(0, |(_, calls)| *calls)
+}
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
@@ -815,9 +840,7 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
-    ("wait4-clones", Lacks::Everywhere),
-    ("wait4-options", Lacks::Everywhere),
-    ("wait4-usage", Lacks::Everywhere),
+    ("wait4-clones-usr1", Lacks::Everywhere),
 ];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
@@ -933,6 +956,8 @@ pub fn programs_dir() -> PathBuf {
 
 /// What the programs from the manual pages have in common.
 const SHARED: &str = "shared.rs";
+/// What those about signals, threads and limits have in common beside it.
+const SHARED_SIGNALS: &str = "shared_signals.rs";
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => {
@@ -976,7 +1001,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` beside it. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` and `SHARED_SIGNALS` beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
@@ -986,7 +1011,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
             fs::create_dir_all(&folder)?;
             let source = format!("{}.rs", spec.name);
-            for file in [SHARED, &source] {
+            for file in [SHARED, SHARED_SIGNALS, &source] {
                 fs::copy(programs_dir().join(file), folder.join(file))?;
             }
             compile(spec, arch, &folder, &source, "0x400000", false)
