@@ -170,6 +170,9 @@ fn image() -> Packer<'static> {
 }
 /// What `execve` says to each, and the program that asks goes on as if nothing had been. The numbers are execve(2)'s and
 /// path_resolution(7)'s. A launch refuses the same ones.
+///
+/// Whether something may be run comes before its list of arguments: Linux 6.12 (x86-64) said EACCES to a folder, a device and a
+/// file without the right, each with a list at address 8.
 #[test]
 fn whoever_asks_for_no_program_goes_on() {
     const NO: StartError = StartError::BadProgram;
@@ -195,18 +198,22 @@ fn whoever_asks_for_no_program_goes_on() {
         move || {
             let mut texts = Texts::default();
             let asks = rows.map(|(path, ..)| call(SYS_EXECVE, [texts.at(path), 0, 0]));
+            let with_a_bad_list = ["/folder", "/null", "/nobody_may"];
+            let two_mistakes = with_a_bad_list.map(|path| call(SYS_EXECVE, [texts.at(path), 8, 0]));
             let good = call(SYS_EXECVE, [texts.at("/to_good"), 0, 0]);
             let len = texts.0.len() as u32;
-            let steps = [&asks[..], &[call(SYS_WRITE, [1, DATA, len]), good]].concat();
+            let says = call(SYS_WRITE, [1, DATA, len]);
+            let steps = [&asks[..], &two_mistakes, &[says, good]].concat();
             let mut host = boot_on(1);
             let (said, answers) = runs_in(&mut host, image(), 1, &program(&steps, &texts.0));
             let mut want: Vec<_> = rows.iter().map(|(_, errno, _)| no(*errno)).collect();
+            want.extend(with_a_bad_list.map(|_| no(Errno::EACCES)));
             // The good one is another program. It finds a 0, and ends.
             want.extend([len.into(), 0]);
             for ((path, ..), (answer, want)) in rows.iter().zip(answers.iter().zip(&want)) {
                 assert_eq!(answer, want, "{path}")
             }
-            assert_eq!(answers, want, "at the end");
+            assert_eq!(answers, want, "with a bad list, or at the end");
             assert_eq!(said, texts.0, "its own memory");
 
             for (job, (path, _, why)) in (2..).zip(rows) {
