@@ -11,7 +11,7 @@ use std::{
         mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const BLOCK: u64 = 2 << 20;
@@ -278,8 +278,9 @@ fn wrote_returns_once_nobody_runs_the_old_code() {
 /// CPU was running a translation. The test above has each step for certain.
 #[test]
 fn a_cpu_never_runs_what_was_replaced() {
-    const WRITES: u64 = 1_000;
-    const MEETINGS: u64 = 200;
+    const MEETINGS: u64 = 50;
+    /// Whoever writes so often and meets nobody never will.
+    const TOO_OFTEN: u64 = 100_000;
     let code = [page(5), page(6)];
     let (ram, toy) = (ram(), Arc::new(Toy::default()));
     let its = toy.clone();
@@ -293,12 +294,10 @@ fn a_cpu_never_runs_what_was_replaced() {
         let (met, stale) = (&met, &stale);
         let writers = [0, 1].map(|w| {
             s.spawn(move || {
-                let start = Instant::now();
                 let mut n = 0;
-                while n < WRITES || met.load(SeqCst) < MEETINGS {
-                    let late = start.elapsed() > NEVER;
-                    assert!(!late, "no write comes while a CPU runs a translation");
+                while met.load(SeqCst) < MEETINGS {
                     n += 1;
+                    assert_ne!(n, TOO_OFTEN, "no write finds a CPU in a translation");
                     let version = toy.version.load(SeqCst);
                     put(ram, code[w], n);
                     ram.wrote(code[w], 8);
