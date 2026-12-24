@@ -378,11 +378,14 @@ impl GuestMemory for Memory<'_> {
         self.shared.versions.of(page).map(CodeGeneration)
     }
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
-        // Outside RAM there is no code, and so nothing old.
-        if let Some(page) = self.shared.page(frame.raw())
-            && !wrong!(CodeChangeTellsNobody)
-        {
-            self.shared.versions.next(&self.shared.versions.pages[page]);
+        let versions = &self.shared.versions;
+        match self.shared.page(frame.raw()) {
+            Some(_) if wrong!(CodeChangeTellsNobody) => {}
+            Some(page) => versions.next(&versions.pages[page]),
+            // Outside RAM there is no code, and so nothing old. But the CPU counts each `IC` as one step.
+            None => {
+                versions.epoch.fetch_add(1, AcqRel);
+            }
         }
         Ok(true)
     }

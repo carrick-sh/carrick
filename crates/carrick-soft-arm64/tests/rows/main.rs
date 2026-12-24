@@ -262,6 +262,8 @@ rows! {
     // Code that changes. B2.4.4.
     rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
     rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
+    /// The caller stores beside its own code while the other one changes the page that it calls.
+    rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
     first_run: [rewrite_page call_latest call_latest], N, CUT, CutShort, "it called code that was gone";
 
     // One store is one store. B2.2.1, "Single-copy atomicity".

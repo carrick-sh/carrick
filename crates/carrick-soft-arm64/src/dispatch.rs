@@ -1583,7 +1583,9 @@ pub fn run<'ram, X: ExecuteBlock>(
                         let _ = chain_state.invalidate_all();
                         unlinked = false;
                     }
-                    if unlinked {
+                    // This CPU has only stored. If the count went up meanwhile, another CPU has new code somewhere, and
+                    // the next block has to find that out.
+                    if unlinked && wrong!(OthersCodeCountsAsOwn) {
                         let new_code_epoch = memory.inner.code_epoch();
                         let _ =
                             chain_state.advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
@@ -1782,6 +1784,8 @@ mod tests {
     //! product path (the product launch runs the emitted host words).
     extern crate std;
     use super::*;
+    use crate::handler::CodeGeneration;
+    use crate::memory::{MachineId, Memory, Shared};
     use crate::state::{ExceptionLevel, StackSelect};
     use crate::translate::{BlockFrame, Terminator, frame};
     use crate::{
@@ -3128,6 +3132,182 @@ mod tests {
             3,
             "IC + TLBI + end-of-run unlink"
         );
+    }
+
+    /// Follows links by PC, as translated code does.
+    #[derive(Default)]
+    struct Follows(BTreeMap<u64, Arc<ResidentBlock<()>>>);
+    impl ExecuteBlock for Follows {
+        type Error = &'static str;
+        type Code = ();
+        fn retain_blocks(&self) -> bool {
+            true
+        }
+        fn retain_stage1(&self) -> bool {
+            true
+        }
+        fn chain_blocks(&self) -> bool {
+            true
+        }
+        fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
+            let pc = resident.prepared().0.guest().start().0;
+            let before = self.0.insert(pc, resident.clone());
+            before.is_none_or(|before| !Arc::ptr_eq(&before, resident))
+        }
+        fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
+            let before = self.0.len();
+            self.0
+                .retain(|_, block| frame.is_some_and(|frame| block.frame() != frame));
+            self.0.len() != before
+        }
+        fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn execute(
+            &mut self,
+            block: &TranslatedBlock,
+            code: &(),
+            cpu: &mut CpuState,
+        ) -> Result<usize, Self::Error> {
+            GuestSemantics.execute(block, code, cpu)
+        }
+        fn execute_chain(
+            &mut self,
+            block: &TranslatedBlock,
+            code: &(),
+            cpu: &mut CpuState,
+            _: BlockMemory<'_>,
+            budget: ChainBudget<'_>,
+        ) -> Result<ChainExit<()>, Self::Error> {
+            let mut end = ChainExit::single(self.execute(block, code, cpu)?, cpu.pc);
+            loop {
+                let now = end.last.as_ref().map_or(block, |last| last.prepared().0);
+                let Some(BlockExit::Continue(to)) = now.exits().get(end.exit).copied() else {
+                    return Ok(end);
+                };
+                let Some(next) = self.0.get(&to.0).cloned() else {
+                    end.table_miss = true;
+                    return Ok(end);
+                };
+                if end.preceding_blocks + 1 == budget.steps {
+                    return Ok(end);
+                }
+                end.preceding_blocks += 1;
+                end.preceding_instructions += now.guest().instructions().len() as u64;
+                end.exit = GuestSemantics.execute(next.prepared().0, &(), cpu)?;
+                end.last = Some(next);
+            }
+        }
+    }
+
+    /// The memory of one CPU. While that CPU stores something in Rust, another one publishes new code at `code`.
+    struct PublishesMeanwhile<'m> {
+        own: Memory<'m>,
+        other: Memory<'m>,
+        code: u64,
+    }
+    impl RunMemory<'_> for PublishesMeanwhile<'_> {}
+    impl GuestMemory for PublishesMeanwhile<'_> {
+        fn read(&mut self, at: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+            self.own.read(at, bytes)
+        }
+        fn write(&mut self, at: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+            const MOVZ_X5_2: u32 = 0xd280_0045;
+            let code = VirtualAddress(self.code);
+            self.other.write(code, &MOVZ_X5_2.to_le_bytes())?;
+            let frame = FrameGpa::new(self.code);
+            self.other.invalidate_code_frame(frame)?;
+            self.own.write(at, bytes)
+        }
+        fn code_cache_domain(&self) -> Option<MachineId> {
+            self.own.code_cache_domain()
+        }
+        fn code_epoch(&self) -> u64 {
+            self.own.code_epoch()
+        }
+        fn tlb_generation(&self) -> u64 {
+            self.own.tlb_generation()
+        }
+        fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+            self.own.code_generation(frame)
+        }
+        fn stage1_is_local(&self) -> bool {
+            self.own.stage1_is_local()
+        }
+    }
+
+    /// Whoever runs an `IC` takes one step of the count for its own. So each `IC` has to be one, wherever its page is.
+    #[test]
+    fn each_ic_counts() {
+        let ram = carrick_machine::GuestRam::new(Gpa(4 << 30), 2 << 20).unwrap();
+        let shared = Shared::new(&ram);
+        let mut memory = Memory::new(&shared, 0);
+        for frame in [4 << 30, 1 << 30].map(FrameGpa::new) {
+            let before = memory.code_epoch();
+            assert_eq!(memory.invalidate_code_frame(frame), Ok(true));
+            assert_eq!(memory.code_epoch(), before + 1, "{frame:?}");
+        }
+    }
+
+    /// The store goes to a page with linked code or to one without. Either way, the other CPU's new code runs after an
+    /// `ISB`.
+    #[test]
+    fn a_store_beside_another_cpus_new_code_keeps_no_old_link() {
+        const BASE: u64 = 4 << 30;
+        const CODE: u64 = BASE + 0x1000;
+        for data in [BASE + 0x800, BASE + 0x2000] {
+            let ram = carrick_machine::GuestRam::new(Gpa(BASE), 2 << 20).unwrap();
+            let shared = Shared::new(&ram);
+            let mut memory = PublishesMeanwhile {
+                own: Memory::new(&shared, 0),
+                other: Memory::new(&shared, 1),
+                code: CODE,
+            };
+            let mut put = |at: u64, words: &[u32]| {
+                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                memory.own.write(VirtualAddress(at), &bytes).unwrap();
+            };
+            // b CODE
+            put(BASE, &[0x1400_0400]);
+            // CODE: movz x5, #1; b BASE + 0x10
+            put(CODE, &[0xd280_0025, 0x17ff_fc03]);
+            // subs x1, x1, #1; b.eq BASE + 0x30; str x2, [x3]; isb; b CODE
+            let after = [
+                0xf100_0421,
+                0x5400_00e0,
+                0xf900_0062,
+                0xd503_3fdf,
+                0x1400_03f8,
+            ];
+            put(BASE + 0x10, &after);
+            put(BASE + 0x30, &[0xd400_0042]); // hvc #2
+
+            let mut cpu = el1();
+            cpu.pc = ProgramCounter(BASE);
+            for (number, value) in [(1, 2), (3, data)] {
+                let register = crate::OperandRegister::Gpr(crate::Gpr::new(number).unwrap());
+                cpu.write_operand(register, crate::state::RegisterValue(value));
+            }
+            let report = run(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut memory,
+                &mut Follows::default(),
+                BlockLimits::default(),
+                100,
+                &RunControl::default(),
+                &mut DispatchCache::new(AARCH64_RESIDENCY),
+            );
+            let called = matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(_),
+                    ..
+                }
+            );
+            assert!(called, "{report}");
+            assert_eq!(xreg(&cpu, 5), 2, "it ran old code after an ISB");
+        }
     }
 
     /// #4078: soft-a64's resident code cache must hold at least 64K blocks

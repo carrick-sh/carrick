@@ -357,9 +357,10 @@ rewrite_page:
         .globl  rewrite_all
 rewrite_all:
         rewrite ic ialluis
-        .globl  call_latest
-call_latest:
+// \store may come between the two looks at the number.
+        .macro  call, store:vararg
 1:      ldar    x9, [x0]
+        \store
         isb
         blr     x8
         ldar    x11, [x0]
@@ -377,6 +378,17 @@ call_latest:
         cmp     x9, x28
         b.lo    1b
         through
+        .endm
+        .globl  call_latest
+call_latest:
+        call
+// It also stores into the page that its own code is in. The engine does such a store in Rust.
+        .balign 64
+beside: .skip   16
+        .globl  call_and_store
+call_and_store:
+        adr     x22, beside
+        call    str q0, [x22]
 
 // One stores a number at 0 and then at 64. The other reads them the other way round. It must not find the second newer.
         .macro  writes, store, fence:vararg

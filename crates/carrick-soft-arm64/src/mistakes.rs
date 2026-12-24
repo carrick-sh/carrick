@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     LateVersion => ["carrick-soft-arm64 first_run" says "it called code that was gone"] only_on "aarch64-linux";
     /// `IC IVAU` raises no version.
     CodeChangeTellsNobody => ["carrick-soft-arm64 rewrite" says "it called code that was gone"] only_on "aarch64-linux";
+    /// If another CPU's `IC` comes while this one stores beside its own code, it takes that for its own.
+    OthersCodeCountsAsOwn => ["carrick-soft-arm64 rewrite_beside_store" says "it called code that was gone"] only_on "aarch64-linux";
     /// `TLBI` is only for the CPU that runs it.
     FlushTellsNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
