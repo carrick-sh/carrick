@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slices-3-and-4). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
@@ -15,9 +15,9 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
 
-## Only recorded: slice 3's
+## Only recorded: slices 3 and 4
 
-**Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that the slice finds its yardstick ready. `../../src/early.rs` has the list. When the slice begins, its programs move from there to the list of what must pass, and their records move too.
+**Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that each slice finds its yardstick ready. `../../src/early.rs` has the list. When a slice begins, its programs move from there to the list of what must pass, and their records move too.
 
 They find a few files more than slice 2's: a small `/etc`, `/bin/true`, a name for the machine. All of it is read-only. `src/early.rs` has these too.
 
@@ -33,6 +33,20 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 - **`accessx` and `prctldumpable` have Linux's answers in their comments.** Their code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
 
+Slice 4 has all of its 36, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.aarch64.tar.xz`, from the same place. Most of them have threads, or wait for something. What we changed:
+
+- **No sleep has to be long enough any more.** The old programs slept, hoped that the other side was waiting by then, and gave up after a few seconds. Now each step waits for the one before. A futex's waker asks again until it finds somebody, and the first other answer has to be the exact number. For `futexrequeue`, all four threads are first moved from a lobby to the word that it is about, so they are known to wait. This is in `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkfpreclaim`, `forkstackstorm`, `futexextra`, `futexprivatewakeexact`, `futexrequeue`, `futexwakeexact`, `pidnsinitreap`, `procladder_mixed`, `reparenttoinit`, the two `schedaffinity...`, `sharedanonfutexfork`, `threadspawn`, `vforkexecthread` and `waitidcputime`.
+- **What went wrong is seen.** `clonefsumask`, `exitgroupthreads`, `futexwakeexact`, `vforkvmshare` and `waitidcputime` took a failed `fork`, or a child that ended badly, for a success. So did a part of `forkcowwaitoutput`. `altstacktid` never looked whether the main thread's stack had been set at all.
+- **`clone3args` prints which error it got.** It took ENOSYS for a right answer everywhere, because Docker answers that when it filters calls. Here nothing is filtered.
+- **`futexdeadline` and `futexrealtime` want the whole wait.** Half of it was enough.
+- **`forkfpreclaim` looks at arm64's registers too.** There it only said that all was well. On both CPUs the registers are now written, kept over the blocking call and read in one piece of assembly.
+- **`tlsswitch` runs on x86-64 too,** where the thread pointer is the base of FS. It makes a fixed number of rounds and no longer takes 4 seconds.
+- **`mtidlesleep` sleeps for 1 second, not 20.** The 20 were there to count something from outside.
+- **`vforkvmshare` also sees a parent that doesn't wait** for its child.
+- **`exitgroupmainthreads` ends with 37,** because 0 is also what a process has that just returns.
+- **`clonebasic` lost what only made the old carrick's `fork` slower,** and `schedaffinitythreads` two lines with numbers that depend on the machine.
+- **A call that fails ends the program, also in a second thread or a child.** `must` in `src/lib.rs` looks at the answer of each call that nothing else looks at. Without it, `altstacktid`, `execpipe`, `forkcowwaitoutput` and `threadbarrier` waited for ever if a call wasn't there.
+
 ## What a record is worth
 
 **Every run of the tests asks real Linux about each case once,** and compares: `the_records_are_what_linux_says`. For a record that is missing, or whose program or container has changed, it does more. It asks 20 times, half of them at once, and wants the same answer each time. Then it prints the new record, and fails until that is committed. `CARRICK_RECORD=all` makes it do so for all of them.
@@ -43,7 +57,7 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 
 ## How they are built
 
-**Build these on x86-64, also those for arm64.** Cargo's hashes depend on the kind of machine that builds, and with other hashes some programs come out with other bytes: on arm64, two of slice 3's. The test that compares them with their source runs only on x86-64.
+**Build these on x86-64, also those for arm64.** Cargo's hashes depend on the kind of machine that builds, and with other hashes some programs come out with other bytes: on arm64, two of slice 3's and nearly all that have threads. The test that compares them with their source runs only on x86-64.
 
 ## How the archives are made
 
