@@ -1,0 +1,16 @@
+{
+  "program": "sleepers",
+  "arch": "aarch64",
+  "program_sha256": "b5d4c31242c876158f2cb8e1d402d47a954dd4bfd3f7e3315820bd8171a54ad5",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 987,
+  "stdout_sha256": "ddf14eed7a3621e7378b0e008bce440881f5577b032e11e7e41a4ddfa1f9a62f",
+  "stdout": "a write of 5 beside a sleeper answers 5\n  now a write would wait: 1\n  - 65531\n  B 5\n  A 4096\n  the sleeper ends with 0\nbeside a sleeper, a read of a page answers 4096\n  the sleeper ends with 0\n  now a write would wait: 1\n  - 61440\n  A 4096\nbeside a sleeper with 10 bytes, a read of a page answers 4096\n  and then a write of 1 1\n  bytes in the pipe 61451\n  the sleeper ends with 0\nthe first of two sleepers is killed: 9\n  - 65536\n  B 4096\n  the second ends with 0\na writer is killed in the middle: 9\n  A 65536\n  B 10\n  the next one ends with 0\ntwo long writers, pages of the first 40\n  of the second 40\n  mixed 0\n  one ends with 0\n  one ends with 0\nthe last writer goes, and a sleeping reader gets 0\nthe last writer goes, and a sleeping reader gets 0\nthe last writer goes, and a sleeping reader gets 0\nthe last reader goes, and a sleeping writer gets the error 32\nthe last reader goes, and a sleeping writer gets the error 32\nthe last reader goes, and a sleeping writer gets the error 32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

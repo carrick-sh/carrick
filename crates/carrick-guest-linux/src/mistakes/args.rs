@@ -3,8 +3,9 @@ carrick_wire::mistakes! {
     /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
     ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
     /// A page of a record has no memory, and the program goes on without it.
-    NobodyHearsOfNoMemory => ["carrick-ladder a_place_without_memory_ends_the_program"
-        says "a page without memory"];
+    NobodyHearsOfNoMemory => [
+        "carrick-ladder a_place_without_memory_ends_the_program" says "a page without memory",
+        "carrick-ladder no_memory_for_a_childs_record" says "a child without memory is killed"];
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says ": 0 pieces at 0x1000"];
@@ -22,4 +23,6 @@ carrick_wire::mistakes! {
     /// Each piece of `writev`'s stays within the limit, and together they don't. So its answer isn't what it wrote.
     PiecesHaveNoLimitTogether => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
         says "together"];
+    /// `writev`'s list runs into a hole, and a wrong length before that goes unnoticed.
+    AHoleHidesALength => ["carrick-guest-linux calls::a_list_that_runs_into_a_hole" says "of a list with a hole"];
 }

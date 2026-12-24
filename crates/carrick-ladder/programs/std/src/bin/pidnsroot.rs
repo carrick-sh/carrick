@@ -5,7 +5,7 @@
 //!
 //! For its record in `native/` the program is process 1 itself. That one has no
 //! parent, `getppid` says 0, and so `parent_is_init=false` is right.
-use conformance_probes::{reap, report};
+use conformance_probes::{Child, report};
 fn main() {
     unsafe {
         let ppid = libc::getppid();
@@ -22,14 +22,15 @@ fn main() {
             libc::write(fds[1], buf.as_ptr() as *const _, 8);
             libc::_exit(0);
         }
+        let child = Child::of(pid);
         libc::close(fds[1]);
         let mut buf = [0i32; 2];
         libc::read(fds[0], buf.as_mut_ptr() as *mut _, 8);
-        let (reaped, _st) = reap(pid);
+        let status = child.ended();
         report!(
             parent_is_init = ppid == 1,
             child_parent_is_me = buf[1] == me,
-            wait_returned_child = reaped == pid,
+            wait_returned_child = status == 0,
             child_pid_eq_fork_ret = buf[0] == pid,
         );
     }

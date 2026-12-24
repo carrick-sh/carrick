@@ -2,16 +2,17 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
+use crate::pipe::{PipeId, Reading, Writing};
 use carrick_arch::PAGE;
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
-    Access, Blocks, CloseOnExec, Device, Errno, Fd, FileInfo, Gid, Inode, Limit, Links, Mode,
-    PollEvent, PollEvents, Uid,
+    Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
+    Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{StreamId, check, must, wrong};
-use core::{iter, time::Duration};
+use core::{iter, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
@@ -21,15 +22,15 @@ pub(crate) struct OpenFile<S: Sys> {
     access: Access,
     flags: Locked<FileFlags, ObjectL, S>,
 }
-/// The two ends of a pipe come here with 2.5.
 pub(crate) enum What<S: Sys> {
     /// null(4)
     Null,
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "a stream needs a host, and these tests have none")
-    )]
     Stream(Ref<Stream<S>>),
+    /// pipe(7). Each of its two ends is one open file.
+    #[cfg_attr(not(test), expect(dead_code, reason = "2.5: `pipe2` makes both"))]
+    Reading(Reading<S>),
+    #[cfg_attr(not(test), expect(dead_code, reason = "2.5: `pipe2` makes both"))]
+    Writing(Writing<S>),
 }
 /// What `F_SETFL` can change: fcntl(2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,8 +43,14 @@ impl Law for FileFlags {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for OpenFile<S> {
-    /// What it stands for has a last of its own.
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    /// A stream has a last of its own.
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        match &self.what {
+            What::Null | What::Stream(_) => {}
+            What::Reading(end) => end.close(at),
+            What::Writing(end) => end.close(at),
+        }
+    }
 }
 impl<S: Sys> OpenFile<S> {
     pub(crate) fn new(what: What<S>, access: Access) -> OpenFile<S> {
@@ -79,6 +86,8 @@ impl<S: Sys> OpenFile<S> {
         match &self.what {
             What::Null => the_null_device(),
             What::Stream(stream) => an_output(stream.id()),
+            What::Reading(end) => a_pipe(end.id()),
+            What::Writing(end) => a_pipe(end.id()),
         }
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -89,6 +98,8 @@ impl<S: Sys> OpenFile<S> {
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
             What::Stream(stream) => found_at(stream.look(at)),
+            What::Reading(end) => end.look(at),
+            What::Writing(end) => end.look(at),
         }
     }
 }
@@ -141,6 +152,15 @@ fn an_output(id: StreamId) -> FileInfo {
     }
 }
 
+/// Both of its ends are the same file. It's on the same device as an output, and has a number that no stream has.
+fn a_pipe(id: PipeId) -> FileInfo {
+    const BEHIND_ALL_STREAMS: u64 = 1 << 33;
+    FileInfo {
+        inode: Inode(id.0.saturating_add(BEHIND_ALL_STREAMS)),
+        ..an_output(StreamId(0))
+    }
+}
+
 /// Close-on-exec belongs to the number, and not to the file.
 struct Descriptor<S: Sys> {
     file: Ref<OpenFile<S>>,
@@ -163,6 +183,12 @@ pub(crate) struct Numbers {
     pub(crate) from: Fd,
     /// The soft `RLIMIT_NOFILE`: getrlimit(2).
     pub(crate) below: Limit,
+}
+impl Numbers {
+    /// Whether there are any, free or not.
+    pub(crate) fn any(self) -> bool {
+        is_below(self.from, self.below)
+    }
 }
 fn is_below(fd: Fd, limit: Limit) -> bool {
     u64::from(fd.get()) < limit.0
@@ -315,6 +341,42 @@ impl<S: Sys> Files<S> {
         })
     }
 
+    /// For close_range(2). Each descriptor is a hold of its own, as on Linux, so what another thread opens meanwhile may
+    /// stay. Only marks them for `execve` if `only_on_exec`.
+    pub(crate) fn close_range<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        FdRange { first, last }: FdRange,
+        CloseRangeFlags { only_on_exec }: CloseRangeFlags,
+    ) {
+        self.walk(at, first, |table, fd| {
+            if fd > last && !wrong!(RangeHasNoEnd) {
+                return ControlFlow::Break(());
+            }
+            if !only_on_exec || wrong!(CloseRangeAlwaysCloses) {
+                drop(table.remove(fd))
+            } else if let Some(descriptor) = table.open.get_mut(&fd) {
+                descriptor.closes = CloseOnExec(true)
+            }
+            ControlFlow::Continue(())
+        })
+    }
+    /// For each number that is open, from `first` up, in a hold of its own.
+    fn walk<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        first: Fd,
+        mut each: impl FnMut(&mut Table<S>, Fd) -> ControlFlow<()>,
+    ) {
+        let mut from = Some(first);
+        while let Some(start) = from {
+            from = self.table.with(at, |table, _| {
+                let (&fd, _) = table.open.starting_at(&start)?;
+                each(table, fd).is_continue().then(|| after(fd))?
+            })
+        }
+    }
+
     /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. Take it before
     /// the child is committed, because it needs memory. If there is no child after all, drop it.
     pub(crate) fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory> {
@@ -352,17 +414,15 @@ impl<S: Sys> Files<S> {
     }
     /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory. The
     /// process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
+    #[cfg_attr(not(test), expect(dead_code, reason = "F5: `execve` calls it"))]
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
-        let mut from = Some(Fd::STDIN);
-        while let Some(start) = from {
-            from = self.table.with(at, |table, _| {
-                let (&fd, descriptor) = table.open.starting_at(&start)?;
-                if descriptor.closes.0 && !wrong!(ExecClosesNothing) {
-                    drop(table.remove(fd))
-                }
-                after(fd)
-            })
-        }
+        self.walk(at, Fd::STDIN, |table, fd| {
+            let closes = table.open.get(&fd).is_some_and(|d| d.closes.0);
+            if closes && !wrong!(ExecClosesNothing) {
+                drop(table.remove(fd))
+            }
+            ControlFlow::Continue(())
+        })
     }
     /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
     pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {

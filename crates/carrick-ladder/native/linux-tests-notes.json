@@ -280,7 +280,7 @@
     "needs": [
       "aarch64"
     ],
-    "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64."
+    "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. The one in crates/carrick-ladder calls through libc, and runs on both."
   },
   "mtidlesleep": {
     "slice": "4",
@@ -413,6 +413,10 @@
   "prctlnnp": {
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
+  },
+  "probeinit": {
+    "action": "leave",
+    "note": "A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none."
   },
   "procid": {
     "slice": "7",

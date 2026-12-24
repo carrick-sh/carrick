@@ -5,9 +5,9 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    family, files,
+    files,
     linux::{Early, LinuxThread},
-    memory, pipe, signal, start, write,
+    memory, pipe, process, signal, start, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -17,7 +17,7 @@ use carrick_wire::{Count, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     // As on a Linux that was built without it: unimplemented(2). It's no gap in carrick, so nobody counts it.
     if cx.regs().feature().is_some_and(|its| is_off(me, its)) {
@@ -30,19 +30,20 @@ where
     let (call, all) = cx.regs().call();
     let passed = Passed::new(all);
     let answer = match call {
-        Call::Clone => passed.to(|args| family::clone(cx, me, args)),
-        Call::Fork => answer(family::fork(cx, me)),
-        Call::Wait4 => passed.to(|args| family::wait4(cx, me, args)),
-        Call::Waitid => passed.to(|args| family::waitid(cx, me, args)),
-        Call::Exit => passed.to(|args| family::exit(cx, me, args)),
-        Call::Getpid => answer(family::getpid(cx, me)),
-        Call::Getppid => answer(family::getppid(cx, me)),
-        Call::Gettid => answer(family::gettid(cx, me)),
-        Call::SchedYield => answer(family::sched_yield(cx, me)),
+        Call::Clone => passed.to(|args| process::clone(cx, me, args)),
+        Call::Fork => answer(process::fork(cx, me)),
+        Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
+        Call::Waitid => passed.to(|args| process::waitid(cx, me, args)),
+        Call::Exit => passed.to(|args| process::exit(cx, me, args)),
+        Call::Getpid => answer(process::getpid(cx, me)),
+        Call::Getppid => answer(process::getppid(cx, me)),
+        Call::Gettid => answer(process::gettid(cx, me)),
+        Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
-        Call::Writev => passed.to(|args| files::writev(cx, me, args)),
+        Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
+        Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
         Call::Fstat => passed.to(|args| files::fstat(cx, me, args)),
         Call::Dup => passed.to(|args| files::dup(cx, me, args)),
         Call::Dup2 => passed.to(|args| files::dup2(cx, me, args)),
@@ -76,7 +77,7 @@ where
         Call::Uname => passed.to(|args| start::uname(cx, me, args)),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
-        Call::ExitGroup => passed.to(|args| family::exit_group(cx, me, args)),
+        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
         Call::Unknown(_) => Err(Early::Unwritten),
     };
     let answer = match answer {

@@ -81,6 +81,9 @@ pub(crate) fn audit<S: Sys>(
         let AllIdle { at, report, .. } = idle;
         let has_stack = (kernel.sched.has_stack)(thread.seat());
         have_one += usize::from(has_stack);
+        // Its first thread has a process's number in the container, and slice 2 has no others.
+        let is_committed = (thread.program.as_ref())
+            .is_some_and(|program| program.process.container().has(at, thread.id()));
         report.about(format_args!("thread {} waits for ", thread.id().0));
         // SAFETY: that's what an `AllIdle` says, and the run queue's lock has carried over what each CPU did.
         match unsafe { thread.word().check(at, report) } {
@@ -88,7 +91,9 @@ pub(crate) fn audit<S: Sys>(
             // Or it's a child that its parent hasn't committed yet, and then nobody may queue it.
             Waits::No
                 if has_stack
-                    && ((kernel.sched.is_started)(thread.seat()) || wrong!(UncommittedIsLost)) =>
+                    && ((kernel.sched.is_started)(thread.seat())
+                        || is_committed
+                        || wrong!(UncommittedIsLost)) =>
             {
                 report.about(format_args!("thread {}", thread.id().0));
                 Err(Finding("a thread could run, and nobody has queued it"))

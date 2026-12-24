@@ -11,7 +11,7 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
-    OnCpu, Platform, RawLock, SpinLock, Timers, Top,
+    OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
 use core::{
@@ -79,6 +79,11 @@ impl<S: Sys> ThisCpu<S> {
     /// it can't sleep.
     pub fn here<'x, H: Level>(at: &'x mut At<'_, H>) -> (&'x ThisCpu<S>, At<'x, Drain>) {
         (Self::mine(), at.lend())
+    }
+    /// Another CPU stands in line at the one lock under every spinlock. Once the caller lets go of it, that CPU goes
+    /// first. So a test can bring two CPUs together there.
+    pub fn others_want_the_lock<L: Spin>(_: &At<'_, L>) -> bool {
+        Self::mine().ground.lock.has_a_line()
     }
     /// `here`, for whoever has no token. The thread mustn't sleep while it uses this.
     pub(crate) fn mine() -> &'static ThisCpu<S> {
@@ -860,6 +865,7 @@ impl<A: Arch> Desk<A> {
     ) -> Result<NonNull<Seat>, isize> {
         let id = self.cpu.id();
         loop {
+            // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
             let first = self.cpu.catch_up(at);
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.

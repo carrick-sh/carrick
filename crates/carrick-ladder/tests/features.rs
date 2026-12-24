@@ -1,58 +1,15 @@
 //! Linux's features, on and off: what the kernel makes of a call that belongs to one. The kernel is whole, on the fake CPU,
 //! and its programs make x86-64's calls. `tests/linux.rs` has the same with real programs, and on arm64 too.
-use carrick_elf::*;
-use carrick_guest_linux::Linux;
-use carrick_kernel::run;
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Host, Step},
-    hosted::{CODE, EXITED, PAGE, Slow, boot_with, code, launch_as, stop},
+    fake_cpu::{Host, Step},
+    hosted::{EXITED, PAGE, Slow, boot_linux, launch_as, linux_payload, stop},
 };
-use carrick_linux_abi::{Answer, Errno, Feature, Features, LINUX, Payload, x86_64};
+use carrick_linux_abi::{Answer, Errno, Feature, Features, LINUX, x86_64};
 use carrick_wire::{Count, News, StartError, Writer};
 
-/// A program of these steps, as Linux wants it.
-fn file(steps: &[Step]) -> Vec<u8> {
-    let code = code(steps);
-    let len = code.len() as u64;
-    let header = FileHeader {
-        ident: Ident::ELF64,
-        kind: FileKind::FIXED,
-        machine: Machine::X86_64,
-        version: 1,
-        entry: Address(CODE),
-        segments: FileOffset(size_of::<FileHeader>() as u64),
-        sections: FileOffset(0),
-        flags: 0,
-        own_len: size_of::<FileHeader>() as u16,
-        segment_len: size_of::<Segment>() as u16,
-        segment_count: 1,
-        section_len: 0,
-        section_count: 0,
-        section_names: 0,
-    };
-    let segment = Segment {
-        kind: SegmentKind::LOAD,
-        flags: SegmentFlags(5),
-        offset: FileOffset(PAGE as u64),
-        address: Address(CODE),
-        physical: Address(CODE),
-        file_len: len,
-        memory_len: len,
-        align: PAGE as u64,
-    };
-    let mut file = vec![0; PAGE];
-    let mut to = Writer::new(&mut file);
-    to.put(&header).expect("room");
-    to.put(&segment).expect("room");
-    file.extend(code);
-    file
-}
 fn payload(features: Features, steps: &[Step]) -> Vec<u8> {
-    let file = file(steps);
-    let mut payload = vec![0; Payload::len(&[c"it"], &[], &file).expect("it's short")];
-    Payload::write(features, &[c"it"], &[], &file, &mut payload).expect("room");
-    payload
+    linux_payload(features, steps, 0)
 }
 /// Makes each of these calls, and goes on once it has heard ENOSYS. Then it ends well.
 fn asks_for(calls: impl IntoIterator<Item = u32>) -> Vec<Step> {
@@ -82,18 +39,12 @@ fn missing(host: &mut Host, job: u32, features: Features, steps: &[Step]) -> u64
     assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
     missing(host) - before
 }
-fn linux() -> Host {
-    boot_with(2, 64 << 20, |record, cpu| {
-        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
-    })
-}
-
 /// Nobody has written any of them. While its feature is on, such a call is a gap in carrick. If it's off, that is how the
 /// program was meant to find it. The program hears the same.
 #[test]
 fn a_call_that_is_off_is_no_gap() {
     alone("a_call_that_is_off_is_no_gap", || {
-        let mut host = linux();
+        let mut host = boot_linux(2);
         let all = asks_for(all_calls());
         let every = all_calls().count() as u64;
         let mut jobs = 1..;
@@ -118,11 +69,36 @@ fn a_call_that_is_off_is_no_gap() {
         stop(host)
     })
 }
+/// It asks for the same calls as its parent, which waits for it. If it had a feature that its parent hasn't, its calls would
+/// be gaps.
+#[test]
+fn a_child_has_its_parents_features() {
+    /// All that `fork` asks of `clone`: a signal when the child ends.
+    const SIGCHLD: u64 = 17;
+    alone("a_child_has_its_parents_features", || {
+        let mut host = boot_linux(2);
+        let mut steps = asks_for(all_calls());
+        let end = steps.pop().expect("the last one");
+        let wait = Step::Call([x86_64::SYS_WAIT4.into(), u32::MAX.into(), 0]);
+        let all = [
+            &[Step::Call([x86_64::SYS_CLONE.into(), SIGCHLD, 0])],
+            &steps[..],
+            &[wait, end],
+        ]
+        .concat();
+        let none = missing(&mut host, 1, without(Feature::ALL), &all);
+        assert_eq!(none, 0, "a child's gaps, with all of them off");
+        let every = 2 * all_calls().count() as u64;
+        let both = missing(&mut host, 2, Features::default(), &all);
+        assert_eq!(both, every, "two processes' gaps, with all of them on");
+        stop(host)
+    })
+}
 /// No host of ours can write such a payload.
 #[test]
 fn a_senseless_set_starts_nothing() {
     alone("a_senseless_set_starts_nothing", || {
-        let mut host = linux();
+        let mut host = boot_linux(2);
         let never = News::NotStarted(StartError::BadProgram);
         let steps = asks_for([]);
         // The head begins with two counts, and then comes a word with a bit for each that is off.

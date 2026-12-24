@@ -21,4 +21,8 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("parent_and_child_write_at_once"),
     each_cpu("a_fork_beside_a_copy"),
     each_cpu("a_copy_finds_what_another_cpu_has_mapped"),
+    each_cpu("a_child_touches_what_its_parent_never_had"),
+    each_cpu("parent_and_child_touch_a_new_page_at_once"),
+    each_cpu("a_fork_in_the_middle_of_a_touch"),
+    each_cpu("a_touch_waits_for_a_fork"),
 ];

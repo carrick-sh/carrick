@@ -7,12 +7,21 @@ carrick_wire::mistakes! {
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
+    /// A program that can go anywhere is put where its file says, and that is where null pointers point.
+    NobodyMovesIt => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
+    /// A program that can go anywhere runs without the alignment that it asked for.
+    NobodyAsksForTheAlignment => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
+        says "the rules say Err(OutOfReach"];
+    /// `AT_PHDR` says where a program's headers would be if it hadn't been moved.
+    HeadersStayBehind => ["carrick-linux-abi a_moved_program_hears_where_it_is" says "its headers"];
     /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
     /// the place where its number goes, and the other way round.
     ArmsArgumentsAsOnX86 => [
         "carrick-linux-abi each_cpu_has_its_own_order" says "clone on arm64",
         "carrick-guest-linux every_call_of_the_slice_has_a_place" says "Clone's arguments"
     ];
+    /// `clone` for a fork, with something in the upper half of the register, is taken for another kind of `clone`.
+    UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
@@ -36,6 +45,10 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// `arch_prctl` takes the thread pointer for the other one.
+    FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
+    /// `getrandom` gives random bytes of a kind that it doesn't know.
+    GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.
     OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
     /// A stack for signals that is disabled and in use at the same time.
@@ -46,6 +59,8 @@ carrick_wire::mistakes! {
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
+    /// `close_range` from 9 to 8 answers 0, as if it had closed something.
+    NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.
     ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
     /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.

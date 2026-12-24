@@ -1,4 +1,4 @@
-//! A second personality, with eleven calls: write a line to one of two outputs, or 16 times over, look at an output, exit,
+//! A second personality, with twelve calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
 //! start a program and wait for it or not, kill it, go on twice, and pass a token in two ways. It shows that nothing in
 //! the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
@@ -13,6 +13,7 @@ use carrick_wire::{End, How, PersonalityName, Racy, StartError};
 use core::{
     convert::Infallible,
     fmt::Write,
+    hint::spin_loop,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
@@ -46,6 +47,8 @@ pub const IS_BROKEN: u32 = 2;
 /// Takes nothing. A copy of the program goes on beside it, in the same container and with the same streams. The answer is
 /// 0 there, and 1 here.
 pub const FORK: u64 = 11;
+/// As `WRITE_LINE`, but it doesn't wait for the host. If there is no room for the line, nothing goes out.
+pub const WRITE_NOW: u64 = 12;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -92,6 +95,8 @@ pub enum Refusal {
     NoMemory = u64::MAX - 3,
     /// The program never started, or it didn't end by itself. So there is no exit code.
     NoStart = u64::MAX - 4,
+    /// `WRITE_NOW` found no room.
+    NoRoom = u64::MAX - 5,
 }
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
 enum Early {
@@ -297,7 +302,11 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
     let to = range_of(start.get(), copy.len()).ok_or(StartError::BadProgram)?;
     Transfer::new(space, to)
         .put(&mut cx.at, &cx.me, &Racy::of(copy))
-        .or(Err(StartError::Killed))?;
+        .map_err(|e| match e {
+            AccessError::Killed(_) => StartError::Killed,
+            AccessError::NoMemory => StartError::NoMemory,
+            AccessError::Fault { .. } => StartError::BadProgram,
+        })?;
     let run = Some(Rights {
         write: false,
         execute: true,
@@ -359,6 +368,17 @@ impl<S: Sys> ToyThread<S> {
         }
         Ok(done as u64)
     }
+    fn write_now(
+        &self,
+        cx: &mut Cx<'_, S>,
+        out: &Option<Ref<Stream<S>>>,
+        line: UserRange,
+    ) -> Result<u64, Early> {
+        let out = out.as_ref().ok_or(Refusal::NoOutput)?;
+        let mut from = Transfer::new(&cx.space, line);
+        let sent = out.write_at_once(&mut cx.at, &cx.me, &mut from)?;
+        Ok(sent.ok_or(Refusal::NoRoom)? as u64)
+    }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
         let handed = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
@@ -367,13 +387,17 @@ impl<S: Sys> ToyThread<S> {
     }
     /// Nothing interrupts a thread between its two steps here. So if one is refused while another has done only the
     /// first, that one is on another CPU, and is the next to hand the token on. A gate that looks and queues in two
-    /// holds of its lock would let it in between them.
+    /// holds of its lock would let it in between them. So that this isn't left to chance, we keep the lock until it
+    /// stands in line there.
     fn meet(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let Toy { token, coming, .. } = self.toy;
         coming.fetch_add(1, Relaxed);
-        let look = |token: &mut Token, _: &mut At<'_, ObjectL>| {
+        let look = |token: &mut Token, at: &mut At<'_, ObjectL>| {
             let others = coming.fetch_sub(1, Relaxed) > 1;
             if others && !token.ready(&self.number) {
+                while !ThisCpu::<S>::others_want_the_lock(at) {
+                    spin_loop()
+                }
                 token.meetings += 1
             }
             Ok(())
@@ -458,6 +482,7 @@ where
             WRITE_LINE => range.and_then(|line| self.write_line(cx, out, line, 1)),
             WRITE_AGAIN => range.and_then(|line| self.write_line(cx, out, line, AGAIN)),
             WRITE_ERROR => range.and_then(|line| self.write_line(cx, error, line, 1)),
+            WRITE_NOW => range.and_then(|line| self.write_now(cx, out, line)),
             EXIT => {
                 return cx.end_process(End {
                     how: How::Exited,

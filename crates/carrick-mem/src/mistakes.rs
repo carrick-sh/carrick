@@ -88,15 +88,18 @@ carrick_wire::mistakes! {
             says "there was always a page here",
         "carrick-ladder rows::a_child_writes_from_a_page_it_never_touched" says "a page it never touched",
         "carrick-ladder rows::a_status_goes_into_a_shared_page" says "a shared page"];
-    /// Another CPU has repaired the page, and the kernel's own copy goes on at once. An Arm CPU may still refuse.
-    ACopyGoesOnWithoutABarrier => ["carrick-ladder rows::a_copy_finds_what_another_cpu_has_mapped"
-        says "PAGE: a CPU refuses a page that is there"];
     /// A CPU refuses a page that another one has mapped meanwhile, and the kernel takes that for the program's mistake.
     StaleRefusalIsAFault => ["carrick-ladder a_page_mapped_just_now"
         says "a refusal that is out of date isn't the program's mistake"];
+    /// Whoever has taken a frame for a page puts it there, and doesn't look what came meanwhile.
+    ATouchLooksOnce => ["carrick-ladder rows::two_cpus_touch_one_new_page" says "a write got lost",
+        "carrick-ladder rows::a_fork_in_the_middle_of_a_touch" says "a write got lost"];
+    /// The first touch of a page takes a frame that nobody needs. It comes back, so nothing is lost but time.
+    TouchTakesTwoFrames => ["carrick-ladder rows::a_page_comes_at_the_first_touch"
+        says "a page, a block and three tables"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
-        says "PAGE: an entry for a page that isn't there"];
+        says "what the child has in page 0"];
     /// Whoever writes to a page never looks whether others have it too.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
@@ -116,11 +119,21 @@ carrick_wire::mistakes! {
     /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
     AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "every table was made"];
+    /// Nobody has touched anything in a mapping, so a fork finds nothing to copy and gives the child the same set.
+    AnUntouchedSetGoesToBoth => ["carrick-ladder rows::a_child_touches_what_its_parent_never_had"
+            says "one of them sees what the other wrote",
+        "carrick-ladder rows::parent_and_child_touch_a_new_page_at_once"
+            says "one of them sees what the other wrote"];
+    /// A fork lets go of the mappings while the CPUs flush, and takes them again to share the pages.
+    AForkFlushesAlone => ["carrick-ladder rows::a_touch_waits_for_a_fork"
+        says "a touch begins when a fork is about to flush"];
     /// Each part of a mapping that was cut gets a copy of all its pages.
     ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
         says "frames for a set in three parts"];
     /// An entry stays as it is, and the CPUs flush it all the same.
-    WhatStaysIsFlushed => ["carrick-ladder rows::each_step_costs_what_it_must" says "a second fork"];
+    WhatStaysIsFlushed => [
+        "carrick-ladder rows::each_step_costs_what_it_must" says "a second fork",
+        "carrick-ladder the_first_child" says "first_child on 1 CPUs"];
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
     ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
         says "the parent lost a right"];
@@ -131,6 +144,9 @@ carrick_wire::mistakes! {
     /// The CPUs still have the old code of the frame that a copied page gets.
     CopiedCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
         says "it runs other code"];
+    /// The same for a page that nobody has touched. A program that runs its zeros runs what was in the frame before.
+    ZerosNotPublished => ["carrick-ladder a_new_page_runs_no_old_code"
+        says "it runs what was in the frame before"];
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
         says "the child sees what came after the fork"];
@@ -187,7 +203,12 @@ carrick_wire::mistakes! {
     /// At which change it shows is up to the CPU, which may drop a page by itself.
     FlushesOnePage => ["carrick-ladder a_change_costs_one_flush" says ", with "];
     /// The CPU's own copy goes to the program that runs here, whichever was meant.
-    CopiesIntoAnySpace => ["carrick-ladder control_copy_into_another_space" says "it went somewhere"];
+    CopiesIntoAnySpace => ["carrick-ladder rows::a_copy_into_another_space"
+        says "what the other one has",
+        "carrick-ladder rows::a_copy_in_pieces_into_another_space" says "it was for another program"];
+    /// A copy over several pieces stops, and says how far it got in the last one alone.
+    OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
+        says "how far it got in all pieces"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.
