@@ -3,7 +3,7 @@
   "arch": "x86_64",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "6ce78db799b104a95fecf84d77096b6d56bdfe82d19fab21a656d6f0c59c4768",
+    "runner_sha256": "80e362f1a89c3d0bf0e27f42b76d681df0b98ccd321ff6537412e36b348d658b",
     "runs": 20
   },
   "status": {
