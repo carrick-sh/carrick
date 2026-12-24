@@ -246,6 +246,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("maps"),
     linux("mappings"),
     linux("orders"),
+    linux("deepstack"),
     linux("waits"),
     linux("clones"),
     linux("null"),
@@ -413,6 +414,7 @@ const SLICE_2: &[Case] = &[
         args: &["child"],
         ..Case::plain("mappings")
     },
+    Case::plain("deepstack"),
     Case::plain("waits"),
     Case::plain("clones"),
     Case::plain("null"),

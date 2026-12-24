@@ -49,7 +49,7 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 | What | How much |
 |---|---|
 | File, arguments and environment together, less a few bytes | 1 MiB |
-| Stack, beside what is on it at the start | 128 KiB |
+| Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |
@@ -177,7 +177,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |
-| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above |
+| **Another limit for the stack** | A program can set one with `prlimit64`, and nothing changes: its stack stays 8 MiB long. On Linux the limit holds from then on, and for the programs that it starts |
 | **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`. Linux runs it, and gives the page the rights of the last part |
