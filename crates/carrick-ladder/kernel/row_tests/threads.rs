@@ -135,6 +135,7 @@ impl Row<'_, '_, '_> {
             personality: ROW,
             payload,
             stdio: [None, None, None],
+            image: None,
         };
         match self.kernel.launch(self.at, what) {
             Ok(process) => {

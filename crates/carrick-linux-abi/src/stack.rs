@@ -56,7 +56,7 @@ impl AuxKey {
     pub const EGID: AuxKey = AuxKey(14);
     /// Where the CPU's name is.
     pub const PLATFORM: AuxKey = AuxKey(15);
-    /// What the CPU can do. What each bit means depends on the CPU.
+    /// What the CPU can do: [`CpuCan`].
     pub const HWCAP: AuxKey = AuxKey(16);
     /// How many of the units of times(2) are a second.
     pub const CLKTCK: AuxKey = AuxKey(17);
@@ -64,8 +64,25 @@ impl AuxKey {
     pub const SECURE: AuxKey = AuxKey(23);
     /// Where 16 random bytes are.
     pub const RANDOM: AuxKey = AuxKey(25);
+    pub const HWCAP2: AuxKey = AuxKey(26);
     /// Where the path of the program's file is, just as whoever started it wrote it.
     pub const EXECFN: AuxKey = AuxKey(31);
+}
+
+/// What a program is told that the CPU can do. What each bit means depends on the CPU. Whatever is `None` is left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuCan {
+    /// `AT_HWCAP`.
+    pub first: Option<Word>,
+    /// `AT_HWCAP2`.
+    pub second: Option<Word>,
+}
+impl CpuCan {
+    fn entries(self) -> impl Iterator<Item = Aux> {
+        let all = [(AuxKey::HWCAP, self.first), (AuxKey::HWCAP2, self.second)];
+        let entry = |(key, value): (AuxKey, Option<Word>)| value.map(|value| Aux { key, value });
+        all.into_iter().filter_map(entry)
+    }
 }
 /// Every program is root's, until there are users (`DESIGN.md`, slice 3).
 const ROOT: Word = Word::ZERO;
@@ -87,8 +104,9 @@ pub trait Ends {
 
 /// All of it, for one program. The caller chooses the place.
 ///
-/// Linux also says more of what the CPU can do (`AT_HWCAP2` and up), where the vDSO is, how much room a signal needs, and
-/// how large the area of `rseq` is. We don't yet: a program that finds no such entry does without.
+/// Linux also says where the vDSO is, how much room a signal needs, how large the area of `rseq` is, and more of what the
+/// CPU can do (`AT_HWCAP3` and up, and on x86-64 `AT_HWCAP2`). We don't yet: a program that finds no such entry does
+/// without.
 #[derive(Clone, Copy)]
 pub struct FirstStack<'a> {
     /// With one argument at least.
@@ -98,7 +116,7 @@ pub struct FirstStack<'a> {
     path: &'a CStr,
     program: &'a Program<'a>,
     platform: &'static CStr,
-    can: Option<Word>,
+    can: CpuCan,
     /// Bare: bytes that mean nothing to anybody.
     random: [u8; 16],
     /// From `sp` to the end.
@@ -111,8 +129,8 @@ pub struct FirstStack<'a> {
     zeros: usize,
 }
 impl<'a> FirstStack<'a> {
-    /// `path` is the file's, `platform` the CPU's name, and `can` what it can do: `AT_HWCAP`, which is left out if nobody
-    /// knows. `random` is for this program alone. `None` if it's all longer than a number can say.
+    /// `path` is the file's, `platform` the CPU's name, and `can` what it can do. `random` is for this program alone. `None`
+    /// if it's all longer than a number can say.
     ///
     /// Bare: `random` means nothing to anybody.
     pub fn new(
@@ -120,7 +138,7 @@ impl<'a> FirstStack<'a> {
         path: &'a CStr,
         program: &'a Program<'a>,
         platform: &'static CStr,
-        can: Option<Word>,
+        can: CpuCan,
         random: [u8; 16],
     ) -> Option<FirstStack<'a>> {
         let has_none = told.args == 0;
@@ -139,7 +157,7 @@ impl<'a> FirstStack<'a> {
         let used = [
             words.checked_mul(size_of::<u64>())?,
             size_of::<[Aux; ENTRIES]>(),
-            can.map_or(0, |_| size_of::<Aux>()),
+            can.entries().count().checked_mul(size_of::<Aux>())?,
             random.len(),
             platform.to_bytes_with_nul().len(),
             told.bytes,
@@ -201,9 +219,8 @@ impl<'a> FirstStack<'a> {
         put_record(ends, sp, self.told.args as u64)?;
         let lists_at = after(sp, size_of::<u64>());
         self.write_strings(ends, lists_at, strings_at)?;
-        if let Some(value) = self.can {
-            let key = AuxKey::HWCAP;
-            put_record(ends, place.down(size_of::<Aux>()), Aux { key, value })?;
+        for entry in self.can.entries() {
+            put_record(ends, place.down(size_of::<Aux>()), entry)?;
         }
         put_record(ends, about_at, self.about(random_at, platform_at, path_at))?;
         // Whoever made the space may have left nothing there, but nobody promises that.

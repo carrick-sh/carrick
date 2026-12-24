@@ -125,11 +125,16 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 impl<S: Sys> OfThread<S> {
-    /// For the next program. The other stack was in the memory of the old one, so it goes: sigaltstack(2).
+    /// For the next program. The other stack was in the memory of the old one, so it goes: sigaltstack(2). One flag stays, see
+    /// [`SigStack::disabled`].
     pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
         self.said.with(at, |said, _| {
             if !wrong!(TheOtherStackStays) {
-                said.stack = SigStack::NONE
+                said.stack = if wrong!(AnExecForgetsAFlag) {
+                    SigStack::NONE
+                } else {
+                    said.stack.disabled()
+                }
             }
         })
     }
