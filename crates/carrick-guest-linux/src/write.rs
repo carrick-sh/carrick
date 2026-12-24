@@ -9,13 +9,14 @@ use crate::{
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
     pieces_of_writev,
+    signal::{UNTIL_A_SIGNAL, ended},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Ended, Until};
-use carrick_wire::{HostError, Racy, check, must, stop, wrong};
+use carrick_sync::Until;
+use carrick_wire::{HostError, Racy, check, must, wrong};
 use core::iter;
 
 /// Linux takes a buffer into an empty pipe in pieces of a page, counted from where the buffer begins, and each
@@ -46,7 +47,7 @@ pub(crate) fn write<S: Sys>(
         (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
     };
     let (all, _) = split(all, ByteCount::MAX);
-    send_all(cx, &file, all.len(), iter::once(all))
+    send_all(cx, me, &file, all.len(), iter::once(all))
 }
 arguments! {
     pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): WritevPieces }
@@ -65,7 +66,7 @@ pub(crate) fn writev<S: Sys>(
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
         for piece in pieces_of_writev(&all)? {
-            match send_all(cx, &file, piece.len(), iter::once(piece)) {
+            match send_all(cx, me, &file, piece.len(), iter::once(piece)) {
                 Ok(n) => done = done.saturating_add(n.get()),
                 Err(Early::Refused(_)) if done > 0 => break,
                 Err(why) => return Err(why),
@@ -74,7 +75,7 @@ pub(crate) fn writev<S: Sys>(
         return Ok(ByteCount::capped(done));
     }
     let len = pieces_of_writev(&all)?.map(UserRange::len).sum();
-    send_all(cx, &file, len, pieces_of_writev(&all)?)
+    send_all(cx, me, &file, len, pieces_of_writev(&all)?)
 }
 /// EBADF if it isn't open for writing.
 fn to_write<S: Sys>(
@@ -94,6 +95,7 @@ fn to_write<S: Sys>(
 /// Bare: a count of bytes.
 fn send_all<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &OpenFile<S>,
     len: usize,
     mut buffers: impl Iterator<Item = UserRange>,
@@ -104,7 +106,7 @@ fn send_all<S: Sys>(
         What::Stream(to) => to,
     };
     let waits = !file.flags(&mut cx.at).nonblocking || wrong!(NonblockingWaits);
-    let until = waits.then(Until::default);
+    let until = waits.then_some(UNTIL_A_SIGNAL);
     let (mut left, mut buffer) = (len, None);
     while left > 0 {
         let some = left.min(PIECE);
@@ -127,7 +129,7 @@ fn send_all<S: Sys>(
                 continue;
             }
             Ok(None) => Errno::EAGAIN.into(),
-            Err(why) => early(cx, why),
+            Err(why) => early(cx, me, why),
         };
         // Whoever asks for the rest hears of it.
         let forgotten = wrong!(WhatWentInIsForgotten);
@@ -183,12 +185,9 @@ impl From<NotCopied> for Early {
         }
     }
 }
-fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
+fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> Early {
     match why {
-        StreamEnd::Ended(Ended::Killed(_)) => Early::Dying,
-        StreamEnd::Ended(Ended::Attention(_) | Ended::TimedOut) => {
-            stop("a write ends early only with its thread")
-        }
+        StreamEnd::Ended(why) => ended(cx, me, why),
         StreamEnd::Fault => Errno::EFAULT.into(),
         StreamEnd::NoMemory if wrong!(NoMemoryIsABadPlace) => Errno::EFAULT.into(),
         // A page of the program itself has no memory, so it ends.

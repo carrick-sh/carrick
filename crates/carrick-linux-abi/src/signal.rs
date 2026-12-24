@@ -60,6 +60,36 @@ impl Signal {
         (1..=64).filter_map(Signal::new)
     }
 }
+/// What a signal does to a program that has said nothing about it: signal(7), "Standard signals".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Does {
+    Nothing,
+    /// It ends the process.
+    Ends,
+    /// The same, and Linux may write a core file first. So it counts only when a thread of the process takes it (#4698, fact 2).
+    EndsWithACore,
+    /// The process stops until SIGCONT comes.
+    Stops,
+}
+impl Signal {
+    pub fn does(self) -> Does {
+        match self {
+            Signal::SIGCHLD | Signal::SIGCONT | Signal::SIGURG | Signal::SIGWINCH => Does::Nothing,
+            Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTTIN | Signal::SIGTTOU => Does::Stops,
+            Signal::SIGQUIT
+            | Signal::SIGILL
+            | Signal::SIGTRAP
+            | Signal::SIGABRT
+            | Signal::SIGBUS
+            | Signal::SIGFPE
+            | Signal::SIGSEGV
+            | Signal::SIGXCPU
+            | Signal::SIGXFSZ
+            | Signal::SIGSYS => Does::EndsWithACore,
+            _ => Does::Ends,
+        }
+    }
+}
 /// What `rt_sigaction` wants. It answers EINVAL to anything else.
 impl OnlyHere for Signal {}
 impl FromArg for Signal {
@@ -96,6 +126,37 @@ impl SignalSet {
     /// Whatever is only in the first: `SIG_UNBLOCK`.
     pub const fn without(self, others: SignalSet) -> SignalSet {
         SignalSet(self.0 & !others.0)
+    }
+    /// Whatever is in both.
+    pub const fn and(self, others: SignalSet) -> SignalSet {
+        SignalSet(self.0 & others.0)
+    }
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    /// The one with the lowest number.
+    pub fn lowest(self) -> Option<Signal> {
+        // An empty set has 64 zeros, and there is no signal 65.
+        Signal::new(self.0.trailing_zeros().saturating_add(1))
+    }
+    /// The signals of a program's own mistakes. A thread takes these before any other: #4698, fact 6.
+    pub fn of_mistakes() -> SignalSet {
+        [
+            Signal::SIGILL,
+            Signal::SIGTRAP,
+            Signal::SIGBUS,
+            Signal::SIGFPE,
+            Signal::SIGSEGV,
+            Signal::SIGSYS,
+        ]
+        .into_iter()
+        .collect()
+    }
+}
+impl FromIterator<Signal> for SignalSet {
+    fn from_iter<I: IntoIterator<Item = Signal>>(all: I) -> SignalSet {
+        all.into_iter()
+            .fold(SignalSet::EMPTY, |set, one| set.with(one.into()))
     }
 }
 impl SignalSet {

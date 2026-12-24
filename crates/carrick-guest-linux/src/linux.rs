@@ -11,7 +11,7 @@ use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, PersonalityName, StartError, must, stop, wrong};
+use carrick_wire::{End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
@@ -49,6 +49,10 @@ impl<S: Sys> Linux<S> {
     }
 }
 impl<S: Sys> LinuxThread<S> {
+    /// Its process's, and its own among them.
+    pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
+        &self.process.family.member.signals
+    }
     /// What a child of this process starts with, which `member` will be in its family. Whoever gives a part something that a
     /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
     pub(crate) fn copy(
@@ -66,7 +70,6 @@ impl<S: Sys> LinuxThread<S> {
             files,
             pipe,
             memory,
-            signal,
             start,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
@@ -87,7 +90,6 @@ impl<S: Sys> LinuxThread<S> {
             },
             pipe: pipe.clone(),
             memory: memory.clone(),
-            signal: signal.copy(at)?,
             start: start.copy(at),
         };
         let its_signals = self.signal.copy(at);
@@ -131,7 +133,6 @@ where
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
-            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
         let thread = |process| LinuxThread {
@@ -211,8 +212,8 @@ where
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
         cx.end_process(Status::Signalled(signal(t)).into())
     }
-    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
-        stop("nobody posts an alert to a Linux thread yet")
+    fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
+        signal::look(cx, self)
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
@@ -239,7 +240,6 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess<S>,
     pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {

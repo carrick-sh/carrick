@@ -1,7 +1,7 @@
 //! Signals: who gets one, and what a program wants done with it.
 //!
 //! A program can say what it wants, and hear what it has said. Nobody can handle a signal before slice 5: here it can only end a
-//! process, wait, or do nothing. That is 2.7 of slice 2, and so far only the first of the three is there.
+//! process, wait, or do nothing.
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
@@ -12,82 +12,277 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Forked, Kill};
 use carrick_linux_abi::{
-    Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
+    Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
 };
 use carrick_mem::{Array, NoMemory, Sys};
-use carrick_sync::{At, FamilyL, Law, Level, Locked, SignalsL, Top};
-use carrick_wire::{must, wrong};
+use carrick_sync::{Alert, Alerts, At, Ended, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
+use carrick_wire::{Count, check, must, stop, wrong};
+use core::mem;
 
-/// What a process wants done with each signal. All its threads have the same, and a child begins with a copy: fork(2).
+/// All that signals are to one process. Its family has it, because whoever sends one finds it there.
+///
+/// Everything is under one lock. Whether a signal waits, does nothing or ends the process depends on all of it at once.
 pub(crate) struct OfProcess<S: Sys> {
-    actions: Locked<Actions<S>, SignalsL, S>,
+    all: Locked<Signals<S>, SignalsL, S>,
 }
-/// In the order of the signals' numbers. They are 2 KiB, so they aren't in the process itself, which goes over the kernel's
-/// stack once.
-struct Actions<S: Sys>(Array<SigAction, S>);
-impl<S: Sys> Law for Actions<S> {
-    /// Any of them go together.
+/// Until slice 4 a process has one thread, so what is a thread's is in here once.
+pub(super) struct Signals<S: Sys> {
+    actions: Actions<S>,
+    /// It's process 1 of its container. No signal from in there does anything to that one unless it has a handler for it, not even
+    /// SIGKILL: pid_namespaces(7).
+    is_first: bool,
+    /// What the thread holds back.
+    held_back: SignalSet,
+    /// What waits for the thread, and nobody else can take it.
+    for_thread: SignalSet,
+    /// What waits for any thread of the process.
+    for_process: SignalSet,
+}
+impl<S: Sys> Law for Signals<S> {
+    /// Nobody waits for it: the thread hears of a signal by an [alert](SIGNAL).
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<S: Sys> OfProcess<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+/// What a process wants done with each signal, in the order of their numbers. All its threads have the same.
+///
+/// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
+struct Actions<S: Sys>(Array<SigAction, S>);
+impl<S: Sys> Actions<S> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
             must(all.push(SigAction::NONE).ok(), "there is room for all")
         }
-        let actions = Locked::new(Actions(all));
-        Ok(OfProcess { actions })
+        Ok(Actions(all))
     }
-    /// For a child, before its fork is committed. Only this process's own threads change them, and it has one.
-    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let copy = OfProcess::new(at)?;
-        for signal in Signal::all() {
-            let action = self.actions.with(at, |all, _| *all.of(signal));
-            copy.actions.with(at, |all, _| *all.of(signal) = action)
-        }
-        Ok(copy)
-    }
-}
-impl<S: Sys> Actions<S> {
     fn of(&mut self, signal: Signal) -> &mut SigAction {
         let place = usize::from(signal.get()).checked_sub(1);
         let there = place.and_then(|place| self.0.get_mut(place));
         must(there, "every signal has an action")
     }
 }
+/// The only thing that anybody tells a Linux thread: a signal waits that it should take. It is told only of one that does
+/// something. So a wait that ends with it doesn't go on.
+pub(crate) const SIGNAL: Alert = Alert::new(1);
 
-/// What a thread has said about its signals. A child begins with a copy, and so does a thread that has a stack of its own,
-/// but without the other stack: sigaltstack(2).
+/// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
+pub(crate) const UNTIL_A_SIGNAL: Until = Until {
+    deadline: None,
+    accept: Alerts::NONE.with(SIGNAL),
+};
+
+/// To whom a signal goes. A thread's own come before its process's: #4698, fact 7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum To {
+    Process,
+    Thread,
+}
+/// What becomes of a signal at the moment when it's sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Now {
+    /// It waits, or nobody will ever hear of it.
+    Nothing,
+    /// The process ends of it, whatever comes later.
+    Ends(Signal),
+    /// It waits, and the thread has to take it.
+    TakeIt,
+    /// It would stop the process, and nobody has written that.
+    Stops,
+}
+impl<S: Sys> Signals<S> {
+    pub(super) fn new(at: &mut At<'_, Top>, is_first: bool) -> Result<Self, NoMemory> {
+        Ok(Signals {
+            actions: Actions::new(at)?,
+            is_first,
+            held_back: SignalSet::EMPTY,
+            for_thread: SignalSet::EMPTY,
+            for_process: SignalSet::EMPTY,
+        })
+    }
+    /// What it does to this process once nothing holds it back. A handler doesn't run before slice 5. So the signal does what it
+    /// would do without one, and counts as something that nobody has written.
+    fn does(&mut self, signal: Signal) -> Does {
+        let handler = self.actions.of(signal).handler;
+        if handler == SigAction::IGNORE {
+            return Does::Nothing;
+        }
+        if handler != SigAction::DEFAULT {
+            S::count(Count::UnknownCall)
+        }
+        if self.is_first && !wrong!(ProcessOneDies) {
+            return Does::Nothing;
+        }
+        signal.does()
+    }
+    /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one
+    /// waits too, because by the time it is let through, the process may want something else.
+    pub(super) fn gets(&mut self, signal: Signal, to: To) -> Now {
+        let now = if self.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
+            Now::Nothing
+        } else {
+            match self.does(signal) {
+                Does::Nothing => return Now::Nothing,
+                Does::Ends => return Now::Ends(signal),
+                Does::EndsWithACore => Now::TakeIt,
+                Does::Stops => return Now::Stops,
+            }
+        };
+        let waiting = match to {
+            To::Process => &mut self.for_process,
+            To::Thread => &mut self.for_thread,
+        };
+        *waiting = waiting.with(signal.into());
+        now
+    }
+    /// The next one that ends the process. Whatever would come before it and does nothing is gone.
+    pub(super) fn takes(&mut self) -> Option<Signal> {
+        loop {
+            let own = self.for_thread.without(self.held_back);
+            let waits = if own.is_empty() {
+                &mut self.for_process
+            } else {
+                &mut self.for_thread
+            };
+            let all = waits.without(self.held_back);
+            let mistakes = all.and(SignalSet::of_mistakes());
+            let next = mistakes.lowest().or_else(|| all.lowest())?;
+            *waits = waits.without(next.into());
+            match self.does(next) {
+                Does::Nothing => {}
+                Does::Ends | Does::EndsWithACore => return Some(next),
+                Does::Stops => S::count(Count::UnknownCall),
+            }
+        }
+    }
+    /// Whether the thread has any to take.
+    pub(super) fn has_any(&self) -> bool {
+        let all = self.for_thread.with(self.for_process);
+        !all.without(self.held_back).is_empty()
+    }
+    /// sigpending(2)
+    pub(super) fn waiting(&self) -> SignalSet {
+        self.for_thread.with(self.for_process).and(self.held_back)
+    }
+    /// If the signal does nothing from now on, one that waits is gone, also one that is held back: sigaction(2), "POSIX.1-2001
+    /// specifies", and #4698, fact 5.
+    pub(super) fn wants(&mut self, signal: Signal, new: SigAction) -> SigAction {
+        let old = mem::replace(self.actions.of(signal), new);
+        let nothing = match new.handler {
+            SigAction::IGNORE => true,
+            SigAction::DEFAULT => signal.does() == Does::Nothing,
+            _ => false,
+        };
+        if nothing && !wrong!(AnIgnoredOneStillWaits) {
+            self.for_thread = self.for_thread.without(signal.into());
+            self.for_process = self.for_process.without(signal.into())
+        }
+        old
+    }
+}
+impl<S: Sys> OfProcess<S> {
+    pub(crate) fn new(at: &mut At<'_, Top>, is_first: bool) -> Result<Self, NoMemory> {
+        let all = Locked::new(Signals::new(at, is_first)?);
+        Ok(OfProcess { all })
+    }
+    /// For a child, before its fork is committed: fork(2). It wants the same and holds back the same, and nothing waits for it.
+    /// Only this process's own threads change any of that, and it has one.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let mut copy = Signals::new(at, false)?;
+        self.all.with(at, |all, _| {
+            for signal in Signal::all() {
+                *copy.actions.of(signal) = *all.actions.of(signal)
+            }
+            copy.held_back = all.held_back;
+            if wrong!(ChildInheritsWhatWaits) {
+                copy.for_process = all.for_process
+            }
+        });
+        let all = Locked::new(copy);
+        Ok(OfProcess { all })
+    }
+    /// One of its container's programs sends it a signal, and `it` is what it runs on.
+    pub(crate) fn gets(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        it: &Forked<S>,
+        signal: Signal,
+        to: To,
+    ) -> Result<(), Unwritten> {
+        self.all.with(at, |all, at| match all.gets(signal, to) {
+            Now::Nothing => Ok(()),
+            // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
+            Now::Ends(_) if wrong!(EverySignalIsSigkill) => {
+                it.process.end(at, Kill::Asked);
+                Ok(())
+            }
+            Now::Ends(signal) => {
+                it.process.end_as(at, Status::Signalled(signal).into());
+                Ok(())
+            }
+            Now::TakeIt => {
+                it.thread.post(at, SIGNAL);
+                Ok(())
+            }
+            Now::Stops => Err(Unwritten),
+        })
+    }
+}
+/// The signal would stop the process.
+pub(crate) struct Unwritten;
+impl From<Unwritten> for Early {
+    fn from(_: Unwritten) -> Self {
+        Early::Unwritten
+    }
+}
+/// The thread takes the signals that wait for it. If one of them ends the process, no more are taken.
+pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
+    let next = me.signals().all.with(&mut cx.at, |all, _| all.takes());
+    if let Some(signal) = next {
+        cx.end_process(Status::Signalled(signal).into())
+    }
+}
+/// What a call does whose wait has ended without a result.
+pub(crate) fn ended<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: Ended) -> Early {
+    match why {
+        Ended::Killed(_) => Early::Dying,
+        // Until handlers run, whatever disturbs a wait ends the process. So nobody reads an answer.
+        Ended::Attention(_) => {
+            look(cx, me);
+            check(
+                cx.me.word().alive().is_err(),
+                "a signal has ended a wait, and the program goes on",
+            );
+            Early::Dying
+        }
+        Ended::TimedOut => stop("no call has a time limit yet"),
+    }
+}
+
+/// What a thread has said that nobody else ever asks for. A child begins with a copy, and so does a thread that has a stack of its
+/// own, but without the other stack: sigaltstack(2).
 pub(crate) struct OfThread<S: Sys> {
     said: Locked<Said, SignalsL, S>,
 }
 struct Said {
-    held_back: SignalSet,
     /// Another stack for its handlers.
     stack: SigStack,
 }
 impl Law for Said {
-    /// Any set goes with any stack.
+    /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Default for OfThread<S> {
     fn default() -> Self {
-        let said = Locked::new(Said {
-            held_back: SignalSet::EMPTY,
-            stack: SigStack::NONE,
-        });
+        let stack = SigStack::NONE;
+        let said = Locked::new(Said { stack });
         OfThread { said }
     }
 }
 impl<S: Sys> OfThread<S> {
     /// For the only thread of a child: fork(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
-        let said = self.said.with(at, |said, _| Said {
-            held_back: said.held_back,
-            stack: said.stack,
-        });
-        let said = Locked::new(said);
+        let stack = self.said.with(at, |said, _| said.stack);
+        let said = Locked::new(Said { stack });
         OfThread { said }
     }
 }
@@ -100,7 +295,7 @@ arguments! {
 }
 /// kill(2). Nobody there (ESRCH) comes before a bad signal (EINVAL). It answers before the other one has ended.
 ///
-/// So far it ends one process, with SIGTERM or SIGKILL, and doesn't ask what that one has said about its signals.
+/// So far it reaches one process, by its number.
 pub(crate) fn kill<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -110,24 +305,15 @@ pub(crate) fn kill<S: Sys>(
         return Err(Early::Unwritten);
     };
     let signal = args.signal.read();
-    let mut done = Ok(());
-    let send = |at: &mut At<'_, FamilyL>, it: &Forked<S>| match signal {
-        Ok(None) => {}
-        Ok(Some(signal @ (Signal::SIGTERM | Signal::SIGKILL))) => {
-            // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
-            if wrong!(EverySignalIsSigkill) {
-                return it.process.end(at, Kill::Asked);
-            }
-            it.process.end_as(at, Status::Signalled(signal).into())
-        }
-        Ok(Some(_)) => done = Err(Early::Unwritten),
-        Err(_) => {}
+    let send = |at: &mut At<'_, FamilyL>, signals: &OfProcess<S>, it: &Forked<S>| match signal {
+        Ok(Some(signal)) => signals.gets(at, it, signal, To::Process),
+        Ok(None) | Err(_) => Ok(()),
     };
     let member = &me.process.family.member;
-    let found = member.tells(&mut cx.at, whom, send);
-    found.map_err(|NobodyThere| Errno::ESRCH)?;
+    let sent = member.tells(&mut cx.at, whom, send);
+    let sent = sent.map_err(|NobodyThere| Errno::ESRCH)?;
     signal?;
-    done
+    Ok(sent.transpose().map(drop)?)
 }
 arguments! {
     pub(crate) unwritten struct TkillArgs {
@@ -168,13 +354,9 @@ pub(crate) fn rt_sigaction<S: Sys>(
     if new.is_some() && SignalSet::unstoppable().has(signal) {
         return Err(Errno::EINVAL.into());
     }
-    let old = me.process.signal.actions.with(&mut cx.at, |all, _| {
-        let action = all.of(signal);
-        let old = *action;
-        if let Some(new) = new {
-            *action = new.kept()
-        }
-        old
+    let old = me.signals().all.with(&mut cx.at, |all, _| match new {
+        Some(new) => all.wants(signal, new.kept()),
+        None => *all.actions.of(signal),
     });
     if let Some(to) = args.old.read() {
         to.put(cx, old)?
@@ -210,10 +392,15 @@ pub(crate) fn rt_sigprocmask<S: Sys>(
         }
         None => None,
     };
-    let old = me.signal.said.with(&mut cx.at, |said, _| {
-        let old = said.held_back;
+    let thread = cx.thread();
+    let old = me.signals().all.with(&mut cx.at, |all, at| {
+        let old = all.held_back;
         if let Some((how, these)) = change {
-            said.held_back = how.of(old, these)
+            all.held_back = how.of(old, these)
+        }
+        // What it no longer holds back, it takes before it goes on.
+        if all.has_any() && !wrong!(UnblockDoesntLook) {
+            thread.post(at, SIGNAL)
         }
         old
     });

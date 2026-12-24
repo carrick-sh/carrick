@@ -2,12 +2,12 @@
 //!
 //! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the model `families`
 //! in `carrick-kernel` can run this very file.
+use crate::signal;
 use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{Pid, WaitStatus};
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
-    Until,
 };
 use carrick_wire::{check, must, stop, wrong};
 use core::{mem, ptr};
@@ -35,19 +35,22 @@ impl<S: Sys> Families<S> {
             last: Pid::FIRST,
         });
         let family = Ref::new(at, &self.families, Family { known })?;
-        self.member(at, family, Pid::FIRST)
+        let signals = signal::OfProcess::new(at, true)?;
+        self.member(at, family, Pid::FIRST, signals)
     }
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
         family: Ref<Family<S>>,
         pid: Pid,
+        signals: signal::OfProcess<S>,
     ) -> Result<Ref<Member<S>>, NoMemory> {
         let member = Member {
             all: self,
             family,
             pid,
             children: Gate::new(Children::new()),
+            signals,
         };
         Ref::new(at, &self.members, member)
     }
@@ -246,6 +249,7 @@ pub(crate) struct Member<S: Sys> {
     family: Ref<Family<S>>,
     pid: Pid,
     children: Gate<Children<S>, ObjectL, S>,
+    pub(crate) signals: signal::OfProcess<S>,
 }
 impl<S: Sys> Pooled for Member<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -306,25 +310,20 @@ impl<S: Sys> Member<S> {
         check(before.is_none(), "a process has two first threads")
     }
     /// Tells the process with this number something, under the family's lock. So it can't leave meanwhile, and its number can't
-    /// be somebody else's. Whoever has ended is still there until its parent has waited for it, and doesn't listen any more.
-    pub(crate) fn tells(
+    /// be somebody else's. Whoever has ended is still there until its parent has waited for it, and doesn't listen any more: `None`.
+    pub(crate) fn tells<R>(
         &self,
         at: &mut At<'_, Top>,
         whom: Pid,
-        tell: impl FnOnce(&mut At<'_, FamilyL>, &Forked<S>),
-    ) -> Result<(), NobodyThere> {
+        tell: impl FnOnce(&mut At<'_, FamilyL>, &signal::OfProcess<S>, &Forked<S>) -> R,
+    ) -> Result<Option<R>, NobodyThere> {
         (self.family.known).with(at, |known, at| match known.people.get(&whom) {
-            Some(Person::Lives { reach, .. }) => {
-                tell(
-                    at,
-                    must(
-                        reach.as_ref(),
-                        "somebody runs before the first process has a thread",
-                    ),
-                );
-                Ok(())
+            Some(Person::Lives { member, reach, .. }) => {
+                const TOO_EARLY: &str = "somebody runs before the first process has a thread";
+                let reach = must(reach.as_ref(), TOO_EARLY);
+                Ok(Some(tell(at, &member.signals, reach)))
             }
-            Some(Person::Left) => Ok(()),
+            Some(Person::Left) => Ok(None),
             Some(Person::Comes) | None => Err(NobodyThere),
         })
     }
@@ -340,11 +339,12 @@ impl<S: Sys> Member<S> {
     }
     /// All that a child needs of its family. Nothing can run out after this.
     pub(crate) fn expects(&self, at: &mut At<'_, Top>) -> Result<Unborn<S>, NoChild> {
+        let signals = self.signals.copy(at)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
         let pid = pid.ok_or(NoChild::NoNumber)?;
-        match self.all.member(at, self.family.clone(), pid) {
+        match self.all.member(at, self.family.clone(), pid, signals) {
             Ok(member) => Ok(Unborn { member, place }),
             Err(why) => {
                 if !wrong!(NoMemoryKeepsTheNumber) {
@@ -399,7 +399,7 @@ impl<S: Sys> Member<S> {
         me: &Current<'_, S>,
         who: Who,
     ) -> Result<Got, Ended> {
-        let got = self.children.wait(at, me, who, Until::default())?;
+        let got = self.children.wait(at, me, who, signal::UNTIL_A_SIGNAL)?;
         if let Got::Child(pid, _) = got
             && !wrong!(NumberStaysTaken)
         {

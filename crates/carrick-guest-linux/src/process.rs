@@ -6,6 +6,7 @@ use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, Undecided, arguments,
     family::{Got, Member, NoChild, Who},
     linux::{Early, LinuxThread},
+    signal,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -14,7 +15,7 @@ use carrick_linux_abi::{
     WaitOptions, WaitStatus, WaitsFor, Whom, Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
-use carrick_sync::{Ended, Killed};
+use carrick_sync::Killed;
 use carrick_wire::{stop, wrong};
 
 pub(crate) struct OfProcess<S: Sys> {
@@ -161,10 +162,7 @@ pub(crate) fn wait4<S: Sys>(
             Ok(Some(child))
         }
         Ok(Got::Nobody) => Err(Errno::ECHILD.into()),
-        Err(Ended::Killed(why)) => Err(why.into()),
-        Err(Ended::Attention(_) | Ended::TimedOut) => {
-            stop("a wait for a child ends early only with its thread")
-        }
+        Err(why) => Err(signal::ended(cx, me, why)),
     }
 }
 arguments! {
