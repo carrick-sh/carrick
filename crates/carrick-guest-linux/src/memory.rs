@@ -106,7 +106,8 @@ where
 /// The page that it's in, and not below the lowest that a program may have. If that is outside or doesn't fit, it's as if
 /// there were no hint. Zero is none at all.
 fn near<C: Cpu>(hint: Option<UserVa>, pages: Pages) -> Where {
-    let page = |at: UserVa| UserVa::new(at.get() - at.get() % PAGE as u64);
+    const ITS_PAGE: u64 = !(PAGE as u64 - 1);
+    let page = |at: UserVa| UserVa::new(at.get() & ITS_PAGE);
     let hint = hint.and_then(page).filter(|at| at.get() > 0);
     let start = hint.map(|at| at.max(C::LOWEST));
     let fits = |start: &UserVa| ends_inside(*start, pages);

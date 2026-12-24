@@ -55,8 +55,6 @@ const LONG: &CStr = {
     }
 };
 const RANDOM: [u8; 16] = *b"sixteen of these";
-/// Room for a payload with one of the programs here. It lies on the kernel's stack.
-const SMALL: usize = 4096;
 
 /// Starts a program in a space of its own.
 fn start(
@@ -66,7 +64,10 @@ fn start(
     file: &[u8],
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
-    let mut buffer = [0; SMALL];
+    // The checks below need the kernel's stack for themselves.
+    let mut buffer = Array::<u8, OneEach>::new();
+    buffer.reserve(&mut cx.at, 4096).expect("room");
+    while buffer.push(0).is_ok() {}
     let len = Payload::write(Features::default(), args, env, file, &mut buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
@@ -410,15 +411,16 @@ fn run_out(cx: &mut Cx) {
         flags: SegmentFlags::READ,
         ..part
     };
-    let load_with = |cx: &mut Cx, space: &Space, part: Segment| {
-        let mut buffer = [0; SMALL];
-        let made = Made::new(CODE_AT, PUSHES, &[part]);
+    let load_with = |cx: &mut Cx, space: &Space, parts: &[Segment]| {
+        // Not from the heap, because there may be no memory left. A program that is made up here has 1 KiB at most.
+        let mut buffer = [0; 2048];
+        let made = Made::new(CODE_AT, PUSHES, parts);
         let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut buffer)
             .expect("room");
         let payload = Payload::read(&buffer[..len]).expect("we wrote it");
         place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
     };
-    let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, zeros(pages));
+    let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, &[zeros(pages)]);
     let all = (UserVa::END - FAR) as usize / PAGE;
     let Pages(most) = OneEach::memory().frames.all();
     // The heap keeps its own pages, so it gets them before anything is counted.
@@ -453,7 +455,7 @@ fn run_out(cx: &mut Cx) {
     // Nobody can fill what may only be read. So that can be as large as there are addresses, as on Linux.
     for pages in [most + 1, all / 2] {
         let space = Active::own(cx);
-        let done = load_with(cx, &space, only_read(zeros(pages)));
+        let done = load_with(cx, &space, &[only_read(zeros(pages))]);
         assert_eq!(done, Ok(()), "{pages} that can only be read");
         drop(space);
         cx.drain();
@@ -466,7 +468,8 @@ fn run_out(cx: &mut Cx) {
         only_read(memory(lowest, CODE_AT - lowest)),
         only_read(memory(after, UserVa::END - after)),
     ];
-    let (space, none) = start(cx, &[c"p"], &[], Made::new(CODE_AT, PUSHES, &all).file());
+    let space = Active::own(cx);
+    let none = load_with(cx, &space, &all);
     assert_eq!(none, Err(StartError::NoMemory), "no room for a stack");
     drop(space);
     cx.drain();
