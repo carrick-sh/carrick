@@ -344,16 +344,24 @@ struct Parent {
     fills: PipeReader,
 }
 impl Parent {
-    /// So many children, and each ends in this way.
-    fn of(machine: &Machine, how: &str, children: u32) -> Parent {
-        let children = children.to_string();
+    /// `ends` with these arguments.
+    fn of(machine: &Machine, args: &'static [&'static str; 2]) -> Parent {
+        let case = Case {
+            args,
+            brings: &["ends"],
+            ..Case::plain("ends")
+        };
         let launch = LaunchSpec {
             stdout: Stdio::Piped,
             stderr: Stdio::Piped,
-            ..launch(programs::named("ends"), &[how, &children])
+            ..launch_case(&case)
         };
         let mut running = machine.run(launch).expect("a launch");
-        let says = format!("children that ended as they should: {children}\n");
+        let [how, children] = args;
+        let children: u32 = children.parse().expect("a number");
+        // An orphan ends too, and process 1 waits for both.
+        let ends = if *how == "orphan" { 2 } else { 1 };
+        let says = format!("processes that ended as they should: {}\n", children * ends);
         let mut said = vec![0; says.len()];
         let mut out = running.take_stdout().expect("a pipe");
         out.read_exact(&mut said).expect("it says so");
@@ -367,6 +375,12 @@ impl Parent {
         assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
     }
 }
+/// Each way to end, for no children, for some, and for twice as many. A kill joins with the signals.
+const WAYS: [[[&str; 2]; 3]; 3] = [
+    [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
+    [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
+    [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
+];
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.
 ///
@@ -375,13 +389,16 @@ impl Parent {
 #[test]
 fn nothing_is_left_after_two_thousand_children() {
     alone(|| {
-        for cpus in [1, 4] {
+        for (cpus, way) in [1, 4]
+            .into_iter()
+            .flat_map(|cpus| WAYS.iter().map(move |way| (cpus, way)))
+        {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);
             let mut parents = Vec::new();
             let mut childless = None;
-            for children in [0, 1_000, 2_000] {
-                parents.push(Parent::of(&machine, "exit", children));
+            for parent in way {
+                parents.push(Parent::of(&machine, parent));
                 let now = in_use(&machine);
                 // Less than before would be a process that has taken away what isn't its own.
                 let more = |now: u64, before: u64| {
@@ -393,12 +410,12 @@ fn nothing_is_left_after_two_thousand_children() {
                     pieces: more(now.pieces, before.pieces),
                     stacks: more(now.stacks, before.stacks),
                 };
-                eprintln!("{children} children on {cpus} CPUs: {its:?}");
+                eprintln!("{parent:?} on {cpus} CPUs: {its:?}");
                 assert_eq!(its.stacks, 1, "a process has one stack");
                 assert_eq!(
                     its,
                     *childless.get_or_insert(its),
-                    "what a process has after {children} children, on {cpus} CPUs, and what one has without any"
+                    "what a process has after {parent:?}, on {cpus} CPUs, and what one has without any"
                 );
                 before = now
             }

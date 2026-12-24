@@ -547,6 +547,22 @@ const SLICE_2: &[Case] = &[
         args: &["exit", "2000"],
         ..Case::plain("ends")
     },
+    Case {
+        name: "ends-orphan",
+        args: &["orphan", "2000"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-exec",
+        args: &["exec", "2000"],
+        brings: &["ends"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-kill",
+        args: &["kill", "2000"],
+        ..Case::plain("ends")
+    },
     // What a round of these costs, `tests/children.rs` counts.
     Case {
         name: "costs-fork",
@@ -620,6 +636,7 @@ const UNFINISHED: &[&str] = &[
     "untouched",
     "pipes",
     "storm",
+    "ends-kill",
     "maps",
     "waits",
     "clones",
@@ -703,6 +720,11 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         args: &["exit", "orphan", "exec"],
         brings: &["storm"],
         ..Case::plain("storm").as_a(Form::Child)
+    },
+    Case {
+        name: "ends-orphan-in-a-child",
+        args: &["orphan", "2000"],
+        ..Case::plain("ends").as_a(Form::Child)
     },
     Case {
         name: "clones-in-a-child",

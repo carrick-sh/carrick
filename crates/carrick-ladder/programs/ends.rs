@@ -5,7 +5,10 @@
 //! have gone, and writes more to its other output than any pipe holds. So whoever doesn't read that finds it still alive, with
 //! nothing left to do.
 //!
-//! `exit` is the only way so far: a child ends by itself, and its parent waits for it.
+//! - `exit`: a child ends by itself.
+//! - `orphan`: it leaves a child of its own, and process 1 waits for that one too.
+//! - `exec`: it becomes another program, which is this one with another argument, and that one ends.
+//! - `kill`: process 1 kills it. It may sleep by then, or not have begun.
 
 use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
@@ -39,10 +42,15 @@ const fn number(x86: u64, arm: u64) -> u64 {
         arm
     }
 }
+const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
+const CLOSE: u64 = number(3, 57);
 const CLONE: u64 = number(56, 220);
+const EXECVE: u64 = number(59, 221);
 const WAIT4: u64 = number(61, 260);
+const KILL: u64 = number(62, 129);
 const EXIT_GROUP: u64 = number(231, 94);
+const PIPE2: u64 = number(293, 59);
 
 /// What isn't given is 0.
 fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
@@ -106,6 +114,17 @@ const SIGCHLD: u64 = 17;
 fn fork() -> u64 {
     must(call(CLONE, [SIGCHLD]))
 }
+/// Its reading end, and its writing end.
+fn pipe() -> [u64; 2] {
+    let mut ends = [0u32; 2];
+    must(call(PIPE2, [ends.as_mut_ptr() as u64]));
+    ends.map(u64::from)
+}
+/// It returns once nobody can write there any more.
+fn wait_for_the_end_of(from: u64) {
+    let byte = 0u8;
+    must(call(READ, [from, &raw const byte as u64, 1]));
+}
 /// How some child ended.
 fn end_of_any() -> u32 {
     let mut status = 0;
@@ -117,39 +136,104 @@ const AT_ONCE: u64 = 4;
 /// Far more than a pipe holds, and all that is on the way there.
 const FILL: usize = 256 << 10;
 
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Exits,
+    LeavesAnOrphan,
+    Becomes,
+    IsKilled,
+}
+use How::*;
+impl How {
+    fn of(word: &[u8]) -> How {
+        match word {
+            b"exit" => Exits,
+            b"orphan" => LeavesAnOrphan,
+            b"exec" => Becomes,
+            b"kill" => IsKilled,
+            _ => exit(2),
+        }
+    }
+    /// So many processes end for each child.
+    fn ends(self) -> u64 {
+        if self == LeavesAnOrphan { 2 } else { 1 }
+    }
+    /// How each of them ends, as wait(2) has it.
+    fn status(self) -> u32 {
+        if self == IsKilled {
+            SIGKILL as u32
+        } else {
+            CODE << 8
+        }
+    }
+}
+const SIGKILL: u64 = 9;
+/// Whoever ends by itself ends with this.
+const CODE: u32 = 7;
+
 /// One child, which ends as it was told.
-fn child(how: &[u8]) {
-    if how != b"exit" {
-        exit(2)
+fn child(how: How) {
+    let child = fork();
+    if child != 0 {
+        if how == IsKilled {
+            must(call(KILL, [child, SIGKILL]));
+        }
+        return;
     }
-    if fork() == 0 {
-        exit(7)
+    match how {
+        Exits => {}
+        LeavesAnOrphan => {
+            let parent = pipe();
+            if fork() == 0 {
+                must(call(CLOSE, [parent[1]]));
+                wait_for_the_end_of(parent[0])
+            }
+        }
+        Becomes => {
+            let path = c"/ends".as_ptr() as u64;
+            let args = [path, c"became".as_ptr() as u64, 0];
+            let env = [0u64];
+            call(EXECVE, [path, args.as_ptr() as u64, env.as_ptr() as u64]);
+            exit(1)
+        }
+        IsKilled => {
+            // It has the writing end itself, so this never ends.
+            wait_for_the_end_of(pipe()[0]);
+            exit(1)
+        }
     }
+    exit(CODE.into())
 }
 
 extern "C" fn main(stack: *const u64) -> ! {
     // SAFETY: that's how a program's first stack is: how many arguments, a pointer to each, and then a null pointer.
     let args = unsafe {
-        if *stack != 3 {
-            exit(2)
+        match *stack {
+            2 => exit(CODE.into()),
+            3 => {}
+            _ => exit(2),
         }
         [2, 3].map(|n| CStr::from_ptr(*stack.add(n) as *const _).to_bytes())
     };
     let [how, all] = args;
+    let how = How::of(how);
     let digits = all.iter();
     let all = digits.fold(0, |all, digit| 10 * all + u64::from(digit - b'0'));
 
     let mut well = 0;
+    let mut wait_for = |children: u64| {
+        for _ in 0..children * how.ends() {
+            well += i64::from(end_of_any() == how.status());
+        }
+    };
     for n in 0..all {
         if n >= AT_ONCE {
-            well += i64::from(end_of_any() == 7 << 8);
+            wait_for(1)
         }
         child(how);
     }
-    for _ in 0..all.min(AT_ONCE) {
-        well += i64::from(end_of_any() == 7 << 8);
-    }
-    say(b"children that ended as they should: ", well);
+    wait_for(all.min(AT_ONCE));
+    say(b"processes that ended as they should: ", well);
     let dots = [b'.'; 1024];
     let mut left = FILL;
     while left > 0 {

@@ -1,7 +1,7 @@
 {
   "program": "ends",
   "arch": "x86_64",
-  "program_sha256": "1f6452cd78bbad157dac9892381daaf58591430b046ce59a07f36752bb31efbf",
+  "program_sha256": "04c82388aeb4e240c387443d8c603e573d249e7496762475fc30f0063972cf96",
   "args": [
     "exit",
     "2000"
@@ -11,9 +11,9 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 41,
-  "stdout_sha256": "0c79fe0f834ed2550aab0bf7b535cfdf0a06f617dc799a10de5cbe11a8ef273a",
-  "stdout": "children that ended as they should: 2000\n",
+  "stdout_bytes": 42,
+  "stdout_sha256": "fff9c69e0e93305080c01bfbdf64c251604688142cad24a065a48734ad91ae86",
+  "stdout": "processes that ended as they should: 2000\n",
   "stderr_bytes": 262144,
   "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413"
 }
