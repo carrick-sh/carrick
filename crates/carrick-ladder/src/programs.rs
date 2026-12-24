@@ -251,11 +251,20 @@ pub const CHILDREN: &[Spec] = &[
 ];
 
 /// Written from the manual pages alone: one for each call or family of calls, and named after it. Each asks its call what the page
-/// promises, and what real Linux says where the page leaves something open.
+/// promises, and what real Linux says where the page leaves something open. Those for calls of a later slice are in [`early`] until
+/// it begins.
 ///
-/// What they say doesn't depend on who runs them, or where: root or not, in a container or not.
+/// What they say doesn't depend on who runs them as the first process of a container. Elsewhere `getppid` could say something else
+/// in two lines: if its own parent ends meanwhile, or if it runs in a process that asks for orphans.
 ///
-/// Those for calls of a later slice are in [`early`] until it begins.
+/// **To add one:**
+/// 1. Write `programs/NAME.rs`, on top of `programs/shared.rs`. It has a line for each question, with what came back.
+/// 2. Put it here, and each way to run it in [`SLICE_2`], or both in [`early`].
+/// 3. Build it for both CPUs, as [`build`] does. The test `the_programs_are_built_from_their_source` says if the committed files are
+///    others.
+/// 4. The test `native_linux_agrees_with_the_record` prints a missing record. On x86-64 it runs here, and for arm64 CI's log has it.
+///    For a later slice that is `early::the_records_are_what_linux_says`.
+/// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
     linux("getppid"),
     linux("getrandom"),
@@ -542,6 +551,8 @@ pub fn programs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("programs")
 }
 
+/// What the programs from the manual pages have in common.
+const SHARED: &str = "shared.rs";
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
@@ -583,17 +594,21 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with [`SHARED`] beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
 pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, BuildError> {
-    let copied = || {
-        let file_name = format!("{}.rs", spec.name);
-        fs::copy(source_path(spec), work_dir.join(&file_name)).map(|_| file_name)
-    };
     match spec.kind {
-        ProgramKind::Linux => compile(spec, arch, work_dir, &copied()?, "0x400000", false),
+        ProgramKind::Linux => {
+            let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
+            fs::create_dir_all(&folder)?;
+            let source = format!("{}.rs", spec.name);
+            for file in [SHARED, &source] {
+                fs::copy(programs_dir().join(file), folder.join(file))?;
+            }
+            compile(spec, arch, &folder, &source, "0x400000", false)
+        }
         ProgramKind::Std(_) => {
             let target = work_dir.join("std");
             let rustc = rustc_program();
@@ -625,7 +640,8 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             )?)
         }
         ProgramKind::Toy => {
-            let file_name = copied()?;
+            let file_name = format!("{}.rs", spec.name);
+            fs::copy(source_path(spec), work_dir.join(&file_name))?;
             let at_4m = compile(spec, arch, work_dir, &file_name, "0x400000", true)?;
             if at_4m.len() > MAX_CODE {
                 return Err(BuildError::BadFlatCode {

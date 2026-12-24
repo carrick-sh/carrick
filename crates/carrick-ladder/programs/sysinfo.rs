@@ -4,109 +4,8 @@
 //! sysinfo(2): how long the machine is up, its memory, and how many processes there are. Nearly all of that is the machine's business.
 //! So this asks only what holds on each: how the numbers fit together, how much the kernel writes, and that a wrong address is EFAULT.
 
-use core::{arch::asm, panic::PanicInfo};
-
-#[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    exit(99)
-}
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov rdi, rsp",
-    "call {main}",
-    main = sym main,
-);
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov x0, sp",
-    "bl {main}",
-    main = sym main,
-);
-
-/// The number of each call on x86-64 and on arm64: syscalls(2).
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-const WRITE: u64 = number(1, 64);
-const SYSINFO: u64 = number(99, 179);
-const EXIT_GROUP: u64 = number(231, 94);
-
-/// What isn't given is 0.
-fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
-    let arg = |which: usize| args.get(which).copied().unwrap_or(0);
-    let answer;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") arg(0), in("rsi") arg(1), in("rdx") arg(2),
-            in("r10") arg(3), in("r8") arg(4), in("r9") arg(5), lateout("rcx") _, lateout("r11") _)
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") arg(0) => answer, in("x1") arg(1), in("x2") arg(2),
-            in("x3") arg(3), in("x4") arg(4), in("x5") arg(5))
-    }
-    answer
-}
-fn exit(code: u64) -> ! {
-    call(EXIT_GROUP, [code]);
-    loop {}
-}
-/// The words and a newline, for the lines below it.
-fn title(words: &[u8]) {
-    let mut line = [b'\n'; 64];
-    line[..words.len()].copy_from_slice(words);
-    let len = words.len() as u64 + 1;
-    if call(WRITE, [1, line.as_ptr() as u64, len]) != len as i64 {
-        exit(1)
-    }
-}
-/// The words, a number and a newline, all in one `write`.
-fn say(words: &[u8], number: i64) {
-    let mut line = [0; 128];
-    let mut at = line.len() - 1;
-    line[at] = b'\n';
-    let mut rest = number.unsigned_abs();
-    loop {
-        at -= 1;
-        line[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if number < 0 {
-        at -= 1;
-        line[at] = b'-';
-    }
-    for &byte in words.iter().rev() {
-        at -= 1;
-        line[at] = byte;
-    }
-    let line = &line[at..];
-    if call(WRITE, [1, line.as_ptr() as u64, line.len() as u64]) != line.len() as i64 {
-        exit(1)
-    }
-}
-
-/// Nothing is ever mapped here.
-const NOWHERE: u64 = 8;
-/// No program can have anything here, whatever its CPU makes of the top bits.
-const KERNELS: u64 = 0xffff_ffff_fff0_0000;
-const PAGE: usize = 4096;
-/// What a byte is before the kernel writes to it.
-const OLD: u8 = 0xa5;
-static READ_ONLY: [u8; 256] = [OLD; 256];
+mod shared;
+use shared::*;
 
 /// `struct sysinfo`, on a machine with 64 bits.
 #[repr(C)]
@@ -129,25 +28,18 @@ struct Info {
 }
 const LEN: usize = size_of::<Info>();
 
-/// All that this program has. It ends with a page, and behind that there is a hole.
-#[repr(C, align(4096))]
-struct Memory([u8; PAGE]);
-static mut MEMORY: Memory = Memory([0; PAGE]);
+static mut MEMORY: Memory<PAGE> = Memory([0; PAGE]);
+/// Behind it there is a hole.
 fn memory() -> &'static mut [u8] {
     // SAFETY: this program has one thread, and each caller is done with it before it calls another.
     unsafe { &mut (*(&raw mut MEMORY)).0 }
-}
-fn changed(bytes: &[u8]) -> i64 {
-    bytes.iter().filter(|byte| **byte != OLD).count() as i64
 }
 fn sysinfo(to: u64) -> i64 {
     call(SYSINFO, [to])
 }
 fn get() -> Info {
     let mut info = core::mem::MaybeUninit::<Info>::zeroed();
-    if sysinfo(info.as_mut_ptr() as u64) != 0 {
-        exit(1)
-    }
+    must(sysinfo(info.as_mut_ptr() as u64));
     // SAFETY: zeros are numbers too.
     unsafe { info.assume_init() }
 }
@@ -225,13 +117,14 @@ fn wrong_places() {
     ] {
         say(words, sysinfo(place));
     }
-    let there = core::hint::black_box(&READ_ONLY);
-    say(b"changed where one may only read ", changed(there));
+    say(
+        b"changed where one may only read ",
+        changed_where_one_may_only_read(),
+    );
 }
 
-extern "C" fn main(_: *const u64) -> ! {
+fn main(_: Start) {
     what_it_writes();
     what_it_says();
     wrong_places();
-    exit(0)
 }

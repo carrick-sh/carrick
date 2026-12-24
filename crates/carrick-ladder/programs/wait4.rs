@@ -11,118 +11,9 @@
 //! `groups`, `usage`, `ignored` for a parent that doesn't want to hear of its children, and `clones` for children that don't end with
 //! SIGCHLD. Children that stop, go on or are killed need `kill`, and so does EINTR. They come with the signals.
 
-use core::{arch::asm, panic::PanicInfo};
+mod shared;
+use shared::*;
 
-#[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    exit(99)
-}
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov rdi, rsp",
-    "call {main}",
-    main = sym main,
-);
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov x0, sp",
-    "bl {main}",
-    main = sym main,
-);
-
-/// The number of each call on x86-64 and on arm64: syscalls(2).
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-const READ: u64 = number(0, 63);
-const WRITE: u64 = number(1, 64);
-const CLOSE: u64 = number(3, 57);
-const RT_SIGACTION: u64 = number(13, 134);
-const SCHED_YIELD: u64 = number(24, 124);
-const GETPID: u64 = number(39, 172);
-const CLONE: u64 = number(56, 220);
-const WAIT4: u64 = number(61, 260);
-const SETPGID: u64 = number(109, 154);
-const WAITID: u64 = number(247, 95);
-const EXIT_GROUP: u64 = number(231, 94);
-const PIPE2: u64 = number(293, 59);
-
-/// What isn't given is 0.
-fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
-    let arg = |which: usize| args.get(which).copied().unwrap_or(0);
-    let answer;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") arg(0), in("rsi") arg(1), in("rdx") arg(2),
-            in("r10") arg(3), in("r8") arg(4), in("r9") arg(5), lateout("rcx") _, lateout("r11") _)
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") arg(0) => answer, in("x1") arg(1), in("x2") arg(2),
-            in("x3") arg(3), in("x4") arg(4), in("x5") arg(5))
-    }
-    answer
-}
-fn exit(code: u64) -> ! {
-    call(EXIT_GROUP, [code]);
-    loop {}
-}
-/// Its answer, or this program ends with 1.
-fn must(answer: i64) -> u64 {
-    if answer < 0 {
-        exit(1)
-    }
-    answer as u64
-}
-/// The words and a newline, for the lines below it.
-fn title(words: &[u8]) {
-    let mut line = [b'\n'; 64];
-    line[..words.len()].copy_from_slice(words);
-    let len = words.len() as u64 + 1;
-    if call(WRITE, [1, line.as_ptr() as u64, len]) != len as i64 {
-        exit(1)
-    }
-}
-/// The words, a number and a newline, all in one `write`.
-fn say(words: &[u8], number: i64) {
-    let mut line = [0; 128];
-    let mut at = line.len() - 1;
-    line[at] = b'\n';
-    let mut rest = number.unsigned_abs();
-    loop {
-        at -= 1;
-        line[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if number < 0 {
-        at -= 1;
-        line[at] = b'-';
-    }
-    for &byte in words.iter().rev() {
-        at -= 1;
-        line[at] = byte;
-    }
-    let line = &line[at..];
-    if call(WRITE, [1, line.as_ptr() as u64, line.len() as u64]) != line.len() as i64 {
-        exit(1)
-    }
-}
-
-const SIGCHLD: u64 = 17;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
 const WCONTINUED: u64 = 8;
@@ -137,14 +28,6 @@ const WRONG: u64 = 1 << 10;
 const ANY: u64 = u64::MAX;
 /// It has no opposite that is a process number too.
 const LOWEST: u64 = 1 << 31;
-/// More than any process number can be: proc_sys_kernel(5), `pid_max`.
-const NOBODY: u64 = 1 << 22;
-/// Only the low half of a number counts.
-const HIGH: u64 = 1 << 32;
-/// Nothing is ever mapped here.
-const NOWHERE: u64 = 8;
-/// No program can have anything here, whatever its CPU makes of the top bits.
-const KERNELS: u64 = 0xffff_ffff_fff0_0000;
 /// What is in a place before the kernel writes to it. No child ends like this.
 const OLD: u32 = 0x5a5a_5a5a;
 static READ_ONLY: u32 = OLD;
@@ -161,54 +44,28 @@ fn ends_with(code: u64) -> u64 {
     }
     child
 }
-/// Carries one number at a time.
-struct Pipe {
-    out: u64,
-    into: u64,
-}
-impl Pipe {
-    fn new() -> Pipe {
-        let mut ends = [0u32; 2];
-        must(call(PIPE2, [ends.as_mut_ptr() as u64]));
-        let [out, into] = ends.map(u64::from);
-        Pipe { out, into }
-    }
-    fn give(&self, number: u64) {
-        if call(WRITE, [self.into, &raw const number as u64, 8]) != 8 {
-            exit(1)
-        }
-    }
-    /// Waits until there is one.
-    fn take(&self) -> u64 {
-        let mut number = 0;
-        if call(READ, [self.out, &raw mut number as u64, 8]) != 8 {
-            exit(1)
-        }
-        number
-    }
-}
-/// A child that lives until its parent lets it go.
+/// A child that lives until its parent lets it go, or has gone itself.
 struct Living {
     child: u64,
-    go: Pipe,
+    go: Writer,
 }
 impl Living {
     fn new(signal: u64, code: u64) -> Living {
         let go = Pipe::new();
         let child = clone(signal);
         if child == 0 {
-            // If its parent is gone, nobody can write any more, and it ends.
-            must(call(CLOSE, [go.into]));
-            go.take();
+            go.reader().wait();
             exit(code)
         }
-        Living { child, go }
+        Living {
+            child,
+            go: go.writer(),
+        }
     }
     /// From here on it ends, sooner or later.
     fn let_go(self) -> u64 {
         self.go.give(0);
-        must(call(CLOSE, [self.go.out]));
-        must(call(CLOSE, [self.go.into]));
+        self.go.close();
         self.child
     }
 }
@@ -217,24 +74,36 @@ fn wait(whom: u64, options: u64) -> (i64, u32) {
     let answer = call(WAIT4, [whom, &raw mut status as u64, options]);
     (answer, status)
 }
-/// It doesn't sleep, but asks until there is another answer than 0.
-fn ask_until_it_ends(whom: u64, options: u64) -> (i64, u32) {
-    loop {
-        match wait(whom, options | WNOHANG) {
-            (0, _) => call(SCHED_YIELD, []),
-            other => break other,
-        };
+/// Waits until this child has ended, and leaves it there: waitid(2). If this process doesn't want to hear of its children, there is
+/// none any more.
+fn has_ended(child: u64) {
+    const P_PID: u64 = 1;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 1 << 24;
+    const ECHILD: i64 = -10;
+    let mut info = [0u64; 16];
+    let at = info.as_mut_ptr() as u64;
+    let answer = call(WAITID, [P_PID, child, at, WEXITED | WNOWAIT]);
+    if answer != ECHILD {
+        must(answer);
     }
 }
-/// 1 if it is this child's number, and what the call has answered if not.
-fn is(answer: i64, child: u64) -> i64 {
-    if answer == child as i64 { 1 } else { answer }
+/// A wait that must find nobody. If a kernel finds somebody all the same, that child may live until this program lets it go. So this
+/// sleeps only after a wait that doesn't sleep has found nobody.
+fn wait_for_nobody(whom: u64, options: u64) -> (i64, u32) {
+    match wait(whom, options | WNOHANG) {
+        (..0, _) => wait(whom, options),
+        somebody => somebody,
+    }
+}
+fn say_nobody(words: &[u8], whom: u64, options: u64) {
+    let (answer, status) = wait_for_nobody(whom, options);
+    say(words, answer);
+    say(b"    the status ", status.into());
 }
 /// Whether the call has told this child's number, and how that one has ended.
 fn say_wait(words: &[u8], whom: u64, options: u64, child: u64) {
-    say_answer(words, wait(whom, options), child)
-}
-fn say_answer(words: &[u8], (answer, status): (i64, u32), child: u64) {
+    let (answer, status) = wait(whom, options);
     say(words, is(answer, child));
     say(b"    the status ", status.into());
 }
@@ -276,10 +145,10 @@ fn which_one() {
     let first = ends_with(2);
     title(b"two children, and only the second one ends");
     say_wait(b"  a wait for any tells the second ", ANY, 0, first);
-    say_wait(b"  once more for the second ", first, 0, first);
+    say_nobody(b"  once more for the second ", first, 0);
     let last = last.let_go();
     say_wait(b"  the first ends too, and a wait for any ", ANY, 0, last);
-    say_wait(b"  once more for any ", ANY, 0, last);
+    say_nobody(b"  once more for any ", ANY, 0);
     title(b"two children, and both end");
     let (one, other) = (ends_with(3), ends_with(4));
     say_wait(b"  a wait for the second ", other, 0, other);
@@ -294,7 +163,7 @@ fn which_one() {
     let child = ends_with(6);
     let answer = call(WAIT4, [child]);
     say(b"a wait without a place for the status ", is(answer, child));
-    say_wait(b"  once more ", child, 0, child);
+    say_nobody(b"  once more ", child, 0);
 }
 /// Who is no child of a process that has one.
 fn no_child() {
@@ -303,16 +172,12 @@ fn no_child() {
     let sibling = Living::new(SIGCHLD, 7);
     let child = clone(SIGCHLD);
     if child == 0 {
+        let (numbers, go) = (numbers.writer(), go.reader());
         let its = Living::new(SIGCHLD, 8);
         title(b"a child waits, and has a child of its own");
-        say_wait(b"  for its parent ", me, 0, me);
-        say_wait(
-            b"  for its parent's other child ",
-            sibling.child,
-            0,
-            sibling.child,
-        );
-        numbers.give(its.child);
+        say_nobody(b"  for its parent ", me, 0);
+        say_nobody(b"  for its parent's other child ", sibling.child, 0);
+        numbers.give(its.child as i64);
         go.take();
         let its = its.let_go();
         say_wait(
@@ -323,12 +188,13 @@ fn no_child() {
         );
         exit(9)
     }
-    let its = numbers.take();
+    let (numbers, go) = (numbers.reader(), go.writer());
+    let its = numbers.take() as u64;
     title(b"a process waits, and has two children");
-    say_wait(b"  for its child's child ", its, 0, its);
-    say_wait(b"  for itself ", me, 0, me);
-    say_wait(b"  for a number that nobody can have ", NOBODY, 0, NOBODY);
-    say_wait(b"  for the largest number ", i32::MAX as u64, 0, 0);
+    say_nobody(b"  for its child's child ", its, 0);
+    say_nobody(b"  for itself ", me, 0);
+    say_nobody(b"  for a number that nobody can have ", NOBODY, 0);
+    say_nobody(b"  for the largest number ", i32::MAX as u64, 0);
     go.give(0);
     say_wait(b"  for its child ", child, 0, child);
     let sibling = sibling.let_go();
@@ -345,7 +211,7 @@ fn wrong_places() {
         let child = ends_with(1);
         let answer = call(WAIT4, [child, bad]);
         say(b"  a wait for a child that ends ", is(answer, child));
-        say_wait(b"  and then once more for it ", child, 0, child);
+        say_nobody(b"  and then once more for it ", child, 0);
         say(b"  a wait without a child ", call(WAIT4, [ANY, bad]));
     }
     // SAFETY: it is always there.
@@ -357,7 +223,7 @@ fn options() {
     title(b"no child, and each option alone");
     for bit in 0..33 {
         say(b"  bit ", bit);
-        say(b"    ", wait(ANY, 1 << bit).0);
+        say(b"    ", wait_for_nobody(ANY, 1 << bit).0);
     }
     title(b"a child that lives, and WNOHANG with each other option");
     let living = Living::new(SIGCHLD, 1);
@@ -374,11 +240,11 @@ fn options() {
     say_wait(b"  any child ", ANY, WNOHANG, living.child);
     say_wait(b"  nobody's number ", NOBODY, WNOHANG, NOBODY);
     say_wait(b"  all that there are ", living.child, EVERY, living.child);
-    say_wait(b"a wrong option ", living.child, WRONG, living.child);
-    say_wait(b"  beside a right one ", living.child, WNOHANG | WRONG, 0);
-    say_wait(b"  and nobody's number ", NOBODY, WRONG, NOBODY);
-    say_wait(b"  and the lowest number ", LOWEST, WRONG, LOWEST);
-    let bad = [living.child, NOWHERE, WRONG, NOWHERE];
+    say_nobody(b"a wrong option ", living.child, WRONG);
+    say_nobody(b"  beside a right one ", living.child, WNOHANG | WRONG);
+    say_nobody(b"  and nobody's number ", NOBODY, WRONG);
+    say_nobody(b"  and the lowest number ", LOWEST, WRONG);
+    let bad = [living.child, NOWHERE, WNOHANG | WRONG, NOWHERE];
     say(b"  and no place for an answer ", call(WAIT4, bad));
     let bad = [living.child, NOWHERE, WNOHANG, NOWHERE];
     say(
@@ -386,12 +252,17 @@ fn options() {
         call(WAIT4, bad),
     );
     let child = living.let_go();
-    let ended = ask_until_it_ends(child, 0);
-    say_answer(b"WNOHANG until it ends ", ended, child);
-    say_wait(b"  and once more ", child, WNOHANG, child);
+    has_ended(child);
+    say_wait(b"WNOHANG, and it has ended ", child, WNOHANG, child);
+    say_nobody(b"  and once more ", child, WNOHANG);
     let child = ends_with(2);
-    let ended = ask_until_it_ends(ANY, EVERY);
-    say_answer(b"any child, with all options that there are ", ended, child);
+    has_ended(child);
+    say_wait(
+        b"any child, with all options that there are ",
+        ANY,
+        EVERY,
+        child,
+    );
     let child = ends_with(3);
     say_wait(
         b"a wait that sleeps, with all options but WNOHANG ",
@@ -403,10 +274,10 @@ fn options() {
 /// Each process group has the number of the process that began it: setpgid(2).
 fn groups() {
     title(b"no child");
-    say_wait(b"  a wait for the caller's own group ", 0, 0, 0);
-    say_wait(b"  for nobody's group ", NOBODY.wrapping_neg(), 0, 0);
-    say_wait(b"  for the lowest number ", LOWEST, 0, 0);
-    say_wait(b"  the same, and WNOHANG ", LOWEST, WNOHANG, 0);
+    say_nobody(b"  a wait for the caller's own group ", 0, 0);
+    say_nobody(b"  for nobody's group ", NOBODY.wrapping_neg(), 0);
+    say_nobody(b"  for the lowest number ", LOWEST, 0);
+    say_nobody(b"  the same, and WNOHANG ", LOWEST, WNOHANG);
     let apart = Living::new(SIGCHLD, 1);
     let group = apart.child.wrapping_neg();
     say(
@@ -428,7 +299,7 @@ fn groups() {
         0,
         here,
     );
-    say_wait(b"  once more ", 0, 0, here);
+    say_nobody(b"  once more ", 0, 0);
     let with_it = with_it.let_go();
     say_wait(
         b"the second one ends, a wait for its group ",
@@ -436,12 +307,7 @@ fn groups() {
         0,
         with_it,
     );
-    say_wait(
-        b"  for a group with its number ",
-        with_it.wrapping_neg(),
-        0,
-        with_it,
-    );
+    say_nobody(b"  for a group with its number ", with_it.wrapping_neg(), 0);
     let apart = apart.let_go();
     say_wait(
         b"the first one ends, a wait for its group ",
@@ -449,8 +315,8 @@ fn groups() {
         0,
         apart,
     );
-    say_wait(b"  once more ", group, 0, apart);
-    say_wait(b"  for the lowest number ", LOWEST, 0, 0);
+    say_nobody(b"  once more ", group, 0);
+    say_nobody(b"  for the lowest number ", LOWEST, 0);
     let late = Living::new(SIGCHLD, 4);
     say(
         b"a child goes to a group of its own ",
@@ -538,7 +404,7 @@ fn usage() {
         let answer = call(WAIT4, [child, &raw mut status as u64, 0, bad]);
         say(words, is(answer, child));
         say(b"  the status ", status.into());
-        say_wait(b"  and then once more for this child ", child, 0, child);
+        say_nobody(b"  and then once more for this child ", child, 0);
         usage = OLD_USAGE;
         let child = ends_with(4);
         let answer = call(WAIT4, [child, bad, 0, usage.as_mut_ptr() as u64]);
@@ -553,15 +419,6 @@ const SA_NOCLDWAIT: u64 = 2;
 fn sigaction(signal: u64, handler: u64, flags: u64) {
     let action = [handler, flags, 0, 0];
     must(call(RT_SIGACTION, [signal, action.as_ptr() as u64, 0, 8]));
-}
-/// Waits until this child has ended, and leaves it there: waitid(2).
-fn has_ended(child: u64) {
-    const P_PID: u64 = 1;
-    const WEXITED: u64 = 4;
-    const WNOWAIT: u64 = 1 << 24;
-    let mut info = [0u64; 16];
-    let at = info.as_mut_ptr() as u64;
-    must(call(WAITID, [P_PID, child, at, WEXITED | WNOWAIT]));
 }
 fn ignored() {
     for (words, handler, flags) in [
@@ -584,8 +441,8 @@ fn ignored() {
             one.child,
         );
         let one = one.let_go();
-        let ended = ask_until_it_ends(one, 0);
-        say_answer(b"  one ends ", ended, one);
+        has_ended(one);
+        say_wait(b"  WNOHANG for one that has ended ", one, WNOHANG, one);
         say_wait(
             b"  WNOHANG, and the other one lives ",
             ANY,
@@ -645,21 +502,19 @@ fn clones() {
     }
 }
 
-extern "C" fn main(stack: *const u64) -> ! {
-    // SAFETY: how many arguments there are, and then their addresses, the first one's before them. None is empty.
-    let first = unsafe { (*stack == 2).then(|| *(*stack.add(2) as *const u8)) };
-    match first {
-        None => {
+fn main(start: Start) {
+    match start.part {
+        b"" => {
             how_it_ended();
             which_one();
             no_child();
             wrong_places();
         }
-        Some(b'o') => options(),
-        Some(b'g') => groups(),
-        Some(b'u') => usage(),
-        Some(b'i') => ignored(),
-        Some(_) => clones(),
+        b"options" => options(),
+        b"groups" => groups(),
+        b"usage" => usage(),
+        b"ignored" => ignored(),
+        b"clones" => clones(),
+        _ => no_such_part(),
     }
-    exit(0)
 }

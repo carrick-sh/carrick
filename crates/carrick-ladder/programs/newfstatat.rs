@@ -7,117 +7,9 @@
 //! It asks about the folder `/`, about `/dev/null` and about the program's own file, because everybody has these. EACCES isn't here,
 //! because it depends on who asks. Neither are symbolic links and ELOOP: they need a file system where this program can make one.
 
-use core::{arch::asm, panic::PanicInfo};
+mod shared;
+use shared::*;
 
-#[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    exit(99)
-}
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov rdi, rsp",
-    "call {main}",
-    main = sym main,
-);
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov x0, sp",
-    "bl {main}",
-    main = sym main,
-);
-
-/// The number of each call on x86-64 and on arm64: syscalls(2).
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-const WRITE: u64 = number(1, 64);
-const FSTAT: u64 = number(5, 80);
-const CHDIR: u64 = number(80, 49);
-const EXIT_GROUP: u64 = number(231, 94);
-const OPENAT: u64 = number(257, 56);
-const NEWFSTATAT: u64 = number(262, 79);
-const PIPE2: u64 = number(293, 59);
-
-/// What isn't given is 0.
-fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
-    let arg = |which: usize| args.get(which).copied().unwrap_or(0);
-    let answer;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") arg(0), in("rsi") arg(1), in("rdx") arg(2),
-            in("r10") arg(3), in("r8") arg(4), in("r9") arg(5), lateout("rcx") _, lateout("r11") _)
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") arg(0) => answer, in("x1") arg(1), in("x2") arg(2),
-            in("x3") arg(3), in("x4") arg(4), in("x5") arg(5))
-    }
-    answer
-}
-fn exit(code: u64) -> ! {
-    call(EXIT_GROUP, [code]);
-    loop {}
-}
-/// Its answer, or this program ends with 1.
-fn must(answer: i64) -> u64 {
-    if answer < 0 {
-        exit(1)
-    }
-    answer as u64
-}
-/// The words and a newline, for the lines below it.
-fn title(words: &[u8]) {
-    let mut line = [b'\n'; 64];
-    line[..words.len()].copy_from_slice(words);
-    let len = words.len() as u64 + 1;
-    if call(WRITE, [1, line.as_ptr() as u64, len]) != len as i64 {
-        exit(1)
-    }
-}
-/// The words, a number and a newline, all in one `write`.
-fn say(words: &[u8], number: i64) {
-    let mut line = [0; 128];
-    let mut at = line.len() - 1;
-    line[at] = b'\n';
-    let mut rest = number.unsigned_abs();
-    loop {
-        at -= 1;
-        line[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if number < 0 {
-        at -= 1;
-        line[at] = b'-';
-    }
-    for &byte in words.iter().rev() {
-        at -= 1;
-        line[at] = byte;
-    }
-    let line = &line[at..];
-    if call(WRITE, [1, line.as_ptr() as u64, line.len() as u64]) != line.len() as i64 {
-        exit(1)
-    }
-}
-
-/// Nothing is ever mapped here.
-const NOWHERE: u64 = 8;
-/// No program can have anything here, whatever its CPU makes of the top bits.
-const KERNELS: u64 = 0xffff_ffff_fff0_0000;
-const PAGE: usize = 4096;
 /// The longest path, with its zero at the end: limits.h(0p), `PATH_MAX`.
 const PATH_MAX: usize = 4096;
 /// No file has this number.
@@ -191,16 +83,8 @@ impl Stat {
             && self.changed == other.changed
     }
 }
-/// What a byte is before the kernel writes to it.
-const OLD: u8 = 0xa5;
-static READ_ONLY: [u8; 256] = [OLD; 256];
-fn changed(bytes: &[u8]) -> i64 {
-    bytes.iter().filter(|byte| **byte != OLD).count() as i64
-}
-/// All that this program has. It ends with a page, and behind that there is a hole.
-#[repr(C, align(4096))]
-struct Memory([u8; 2 * PAGE]);
-static mut MEMORY: Memory = Memory([0; 2 * PAGE]);
+static mut MEMORY: Memory<{ 2 * PAGE }> = Memory([0; 2 * PAGE]);
+/// It ends with a page, and behind that there is a hole.
 fn memory() -> &'static mut [u8] {
     // SAFETY: this program has one thread, and each caller is done with it before it calls another.
     unsafe { &mut (*(&raw mut MEMORY)).0 }
@@ -474,8 +358,10 @@ fn wrong_places(open: &Open) {
             ),
         );
     }
-    let there = core::hint::black_box(&READ_ONLY);
-    say(b"changed where one may only read ", changed(there));
+    say(
+        b"changed where one may only read ",
+        changed_where_one_may_only_read(),
+    );
 }
 /// How much of a place it writes to, and that it does nothing when it says no.
 fn what_it_writes() {
@@ -517,28 +403,18 @@ fn what_it_writes() {
     }
 }
 
-extern "C" fn main(stack: *const u64) -> ! {
-    // SAFETY: behind the number of its arguments is the address of the first one, the path that started this program.
-    let itself = unsafe {
-        let path = *stack.add(1) as *const u8;
-        let mut len = 0;
-        while *path.add(len) != 0 {
-            len += 1;
-        }
-        core::slice::from_raw_parts(path, len + 1)
-    };
+fn main(start: Start) {
     let open = Open {
         root: open(ROOT, 0),
         dev: open(b"/dev\0", 0),
         null: open(NULL, 0),
         path: open(NULL, O_PATH),
     };
-    what_it_says(&open, itself);
+    what_it_says(&open, start.path.to_bytes_with_nul());
     where_a_path_begins(&open);
     paths();
     no_path(&open);
     flags(&open);
     wrong_places(&open);
     what_it_writes();
-    exit(0)
 }

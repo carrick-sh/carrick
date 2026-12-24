@@ -10,127 +10,9 @@
 //! Without an argument, it asks about its name and the like. With `family`, about parents that die. With `capabilities`, about what
 //! goes with these. With `memory`, about what its memory may be.
 
-use core::{arch::asm, panic::PanicInfo};
+mod shared;
+use shared::*;
 
-#[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    exit(99)
-}
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov rdi, rsp",
-    "call {main}",
-    main = sym main,
-);
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov x0, sp",
-    "bl {main}",
-    main = sym main,
-);
-
-/// The number of each call on x86-64 and on arm64: syscalls(2).
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-const READ: u64 = number(0, 63);
-const WRITE: u64 = number(1, 64);
-const MMAP: u64 = number(9, 222);
-const MPROTECT: u64 = number(10, 226);
-const GETPID: u64 = number(39, 172);
-const CLONE: u64 = number(56, 220);
-const WAIT4: u64 = number(61, 260);
-const GETPPID: u64 = number(110, 173);
-const PRCTL: u64 = number(157, 167);
-const EXIT_GROUP: u64 = number(231, 94);
-const PIPE2: u64 = number(293, 59);
-
-/// What isn't given is 0.
-fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
-    let arg = |which: usize| args.get(which).copied().unwrap_or(0);
-    let answer;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") arg(0), in("rsi") arg(1), in("rdx") arg(2),
-            in("r10") arg(3), in("r8") arg(4), in("r9") arg(5), lateout("rcx") _, lateout("r11") _)
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") arg(0) => answer, in("x1") arg(1), in("x2") arg(2),
-            in("x3") arg(3), in("x4") arg(4), in("x5") arg(5))
-    }
-    answer
-}
-fn exit(code: u64) -> ! {
-    call(EXIT_GROUP, [code]);
-    loop {}
-}
-/// Its answer, or this program ends with 1.
-fn must(answer: i64) -> u64 {
-    if answer < 0 {
-        exit(1)
-    }
-    answer as u64
-}
-/// The words and a newline, for the lines below it.
-fn title(words: &[u8]) {
-    let mut line = [b'\n'; 64];
-    line[..words.len()].copy_from_slice(words);
-    let len = words.len() as u64 + 1;
-    if call(WRITE, [1, line.as_ptr() as u64, len]) != len as i64 {
-        exit(1)
-    }
-}
-/// The words, a number and a newline, all in one `write`.
-fn say(words: &[u8], number: i64) {
-    let mut line = [0; 128];
-    let mut at = line.len() - 1;
-    line[at] = b'\n';
-    let mut rest = number.unsigned_abs();
-    loop {
-        at -= 1;
-        line[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if number < 0 {
-        at -= 1;
-        line[at] = b'-';
-    }
-    for &byte in words.iter().rev() {
-        at -= 1;
-        line[at] = byte;
-    }
-    let line = &line[at..];
-    if call(WRITE, [1, line.as_ptr() as u64, line.len() as u64]) != line.len() as i64 {
-        exit(1)
-    }
-}
-/// All that `fork` asks of `clone`: a signal when the child ends.
-const SIGCHLD: u64 = 17;
-/// 0 in the child, and the child's number in its parent.
-fn fork() -> u64 {
-    must(call(CLONE, [SIGCHLD]))
-}
-
-/// Nothing is ever mapped here.
-const NOWHERE: u64 = 8;
-/// No program can have anything here, whatever its CPU makes of the top bits.
-const KERNELS: u64 = 0xffff_ffff_fff0_0000;
-const PAGE: usize = 4096;
 const SET_PDEATHSIG: u64 = 1;
 const GET_PDEATHSIG: u64 = 2;
 const GET_DUMPABLE: u64 = 3;
@@ -157,16 +39,12 @@ const CAP_AMBIENT: u64 = 47;
 const SET_MDWE: u64 = 65;
 const GET_MDWE: u64 = 66;
 
-/// What a byte is before the kernel writes to it.
-const OLD: u8 = 0xa5;
-/// The same as a number.
+/// Four bytes of [`OLD`], as a number.
 const OLD_NUMBER: i32 = i32::from_ne_bytes([OLD; 4]);
 /// It can be a name, but nothing can be written there.
-static READ_ONLY: [u8; 32] = *b"read only\0......................";
-/// All that this program has. It ends with a page, and behind that there is a hole.
-#[repr(C, align(4096))]
-struct Memory([u8; PAGE]);
-static mut MEMORY: Memory = Memory([0; PAGE]);
+static A_NAME: [u8; 32] = *b"read only\0......................";
+static mut MEMORY: Memory<PAGE> = Memory([0; PAGE]);
+/// Behind it there is a hole.
 fn memory() -> &'static mut [u8] {
     // SAFETY: this program has one thread, and each caller is done with it before it calls another.
     unsafe { &mut (*(&raw mut MEMORY)).0 }
@@ -176,23 +54,14 @@ fn prctl<const N: usize>(args: [u64; N]) -> i64 {
     call(PRCTL, args)
 }
 /// What a child finds. It has a copy of all that its parent has said.
+#[track_caller]
 fn in_a_child(ask: impl FnOnce()) {
     let child = fork();
     if child == 0 {
         ask();
         exit(0)
     }
-    if end_of(child) != 0 {
-        exit(1)
-    }
-}
-/// Waits for this child, and says how it ended: wait(2) has the bits.
-fn end_of(child: u64) -> u32 {
-    let mut status = 0u32;
-    if must(call(WAIT4, [child, &raw mut status as u64])) != child {
-        exit(1)
-    }
-    status
+    ended(child, 0)
 }
 
 /// Whether a name of 16 bytes is this one, with zeros up to its end.
@@ -225,7 +94,7 @@ fn names() {
     say(b"    is there ", is_called(b" \n\x01\xff/"));
     say(b"  none ", set(b"\0"));
     say(b"    is one too ", is_called(b""));
-    say(b"  from where one may only read ", set(&READ_ONLY));
+    say(b"  from where one may only read ", set(&A_NAME));
     say(b"    is there ", is_called(b"read only"));
     let hole = memory().as_ptr_range().end as u64;
     for (words, place) in [
@@ -259,7 +128,7 @@ fn names() {
         (&b"    address 0 "[..], 0),
         (b"    nowhere ", NOWHERE),
         (b"    in the kernel's memory ", KERNELS),
-        (b"    where one may only read ", READ_ONLY.as_ptr() as u64),
+        (b"    where one may only read ", A_NAME.as_ptr() as u64),
     ] {
         say(words, prctl([GET_NAME, place]));
     }
@@ -398,32 +267,6 @@ fn no_operation() {
     }
 }
 
-/// Carries one number at a time.
-struct Pipe {
-    out: u64,
-    into: u64,
-}
-impl Pipe {
-    fn new() -> Pipe {
-        let mut ends = [0u32; 2];
-        must(call(PIPE2, [ends.as_mut_ptr() as u64]));
-        let [out, into] = ends.map(u64::from);
-        Pipe { out, into }
-    }
-    fn give(&self, number: u64) {
-        if call(WRITE, [self.into, &raw const number as u64, 8]) != 8 {
-            exit(1)
-        }
-    }
-    /// Waits until there is one.
-    fn take(&self) -> u64 {
-        let mut number = 0;
-        if call(READ, [self.out, &raw mut number as u64, 8]) != 8 {
-            exit(1)
-        }
-        number
-    }
-}
 /// What an operation puts into a place for a number of 32 bits. It says if something beside that has changed.
 fn placed(operation: u64) -> i64 {
     let mut place = [OLD_NUMBER; 3];
@@ -440,7 +283,7 @@ fn wrong_places(operation: u64) {
         (b"    nowhere ", NOWHERE),
         (b"    before a hole, with room for 3 bytes ", hole - 3),
         (b"    in the kernel's memory ", KERNELS),
-        (b"    where one may only read ", READ_ONLY.as_ptr() as u64),
+        (b"    where one may only read ", A_NAME.as_ptr() as u64),
     ] {
         say(words, prctl([operation, place]));
     }
@@ -490,93 +333,89 @@ fn subreaper() {
     title(b"  a place for it");
     wrong_places(GET_CHILD_SUBREAPER);
 }
-/// A child of this process ends, and leaves one of its own behind. That one has done `first` by then. Its number.
+/// A child of this process ends, and leaves one of its own behind. That one has done `first` by then. After `then` it ends with 3.
+/// Its number.
 fn orphan(first: impl FnOnce(), then: impl FnOnce()) -> u64 {
-    let numbers = Pipe::new();
+    let number = Pipe::new();
     let child = fork();
     if child == 0 {
+        let number = number.writer();
+        let ready = Pipe::new();
         let orphan = fork();
         if orphan == 0 {
+            number.close();
+            let ready = ready.writer();
             first();
-            numbers.give(0);
+            ready.give(0);
+            ready.close();
             then();
             exit(3)
         }
-        // Only when the orphan is ready does its parent end.
-        numbers.take();
-        numbers.give(orphan);
+        ready.reader().take();
+        number.give(orphan as i64);
         exit(0)
     }
-    if end_of(child) != 0 {
-        exit(1)
-    }
-    numbers.take()
+    let orphan = number.reader().take();
+    ended(child, 0);
+    orphan as u64
 }
 /// This process gets the orphans, so it can wait for them, and hears what has become of them.
-fn orphans() {
+fn a_parent_dies() {
     must(prctl([SET_CHILD_SUBREAPER, 1]));
-    let never = Pipe::new();
-    let sleeps = || _ = never.take();
-    let signal = || _ = must(prctl([SET_PDEATHSIG, SIGKILL]));
-    let killed = orphan(signal, sleeps);
-    title(b"a parent dies");
-    say(
-        b"  a child that wants SIGKILL then, its status ",
-        end_of(killed).into(),
-    );
-    let go = Pipe::new();
-    let one = orphan(
-        || (),
-        || {
-            go.take();
-        },
-    );
-    go.give(0);
-    say(
-        b"  one that wants nothing, and ends with 3 ",
-        end_of(one).into(),
-    );
-    let taken_back = || {
-        signal();
+    title(b"a parent dies, and its child");
+    let wants_it = || {
+        must(prctl([SET_PDEATHSIG, SIGKILL]));
+    };
+    let takes_it_back = || {
+        wants_it();
         must(prctl([SET_PDEATHSIG, 0]));
     };
-    let one = orphan(taken_back, || {
-        go.take();
-    });
-    go.give(0);
-    say(b"  one that has taken it back ", end_of(one).into());
-    // Orphans come to the nearest one that wants them. If that dies too, they go on to the next.
-    let (numbers, me) = (Pipe::new(), must(call(GETPID, [])));
+    let wants: [(&[u8], &dyn Fn()); 3] = [
+        (b"  wants SIGKILL then, its status ", &wants_it),
+        (b"  wants nothing, and ends with 3 ", &|| ()),
+        (b"  has taken that back ", &takes_it_back),
+    ];
+    for (words, first) in wants {
+        let go = Pipe::new();
+        // The signal is on its way before its parent can be waited for. So a child that gets it never sees that it may go on.
+        let one = orphan(first, || go.reader().wait());
+        go.close();
+        say(words, end_of(one).into());
+    }
+}
+/// Orphans come to the nearest process that wants them. If that dies too, they go on to the next.
+fn who_gets_them() {
+    let (go, parents, whose) = (Pipe::new(), Pipe::new(), Pipe::new());
+    let me = must(call(GETPID, []));
     let nearest = fork();
     if nearest == 0 {
         must(prctl([SET_CHILD_SUBREAPER, 1]));
         let me = must(call(GETPID, []));
-        let one = orphan(
-            || (),
-            || {
-                for _ in 0..2 {
-                    go.take();
-                    // Also if that is refused, because somebody waits for it.
-                    numbers.give(call(GETPPID, []) as u64);
-                }
-            },
-        );
-        go.give(0);
+        let says = || {
+            whose.close();
+            let (go, parents) = (go.reader(), parents.writer());
+            for _ in 0..2 {
+                go.take();
+                parents.give(call(GETPPID, []));
+            }
+        };
+        let one = orphan(|| (), says);
+        go.writer().give(0);
+        let parent = parents.reader().take();
         say(
             b"an orphan comes to the nearest process that wants it ",
-            (numbers.take() == me).into(),
+            is(parent, me),
         );
-        numbers.give(one);
+        whose.writer().give(one as i64);
         exit(0)
     }
-    if end_of(nearest) != 0 {
-        exit(1)
-    }
-    let one = numbers.take();
+    let (go, parents) = (go.writer(), parents.reader());
+    let one = whose.reader().take() as u64;
+    ended(nearest, 0);
     go.give(0);
     say(
         b"  and when that dies, to the next one ",
-        (numbers.take() == me).into(),
+        is(parents.take(), me),
     );
     say(b"  which can wait for it ", end_of(one).into());
 }
@@ -774,32 +613,31 @@ fn broken_memory() {
     in_a_child(|| say(b"  a child ", prctl([MCE_KILL_GET])));
 }
 
-extern "C" fn main(stack: *const u64) -> ! {
-    // SAFETY: how many arguments there are, and then their addresses, the first one's before them. None is empty.
-    let first = unsafe { (*stack == 2).then(|| *(*stack.add(2) as *const u8)) };
-    match first {
-        None => {
+fn main(start: Start) {
+    match start.part {
+        b"" => {
             names();
             dumpable();
             timer_slack();
             timing();
             no_operation();
         }
-        Some(b'f') => {
+        b"family" => {
             death_signal();
             subreaper();
-            orphans();
+            a_parent_dies();
+            who_gets_them();
         }
-        Some(b'c') => {
+        b"capabilities" => {
             keep_capabilities();
             no_new_privileges();
             capabilities();
         }
-        Some(_) => {
+        b"memory" => {
             deny_write_execute();
             huge_pages();
             broken_memory();
         }
+        _ => no_such_part(),
     }
-    exit(0)
 }

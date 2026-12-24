@@ -12,121 +12,8 @@
 //! Without an argument, it asks about its own limits. With `each`, it sets every limit that there is. With `others`, it asks about
 //! its child's limits, and about those of nobody.
 
-use core::{arch::asm, panic::PanicInfo};
-
-#[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    exit(99)
-}
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov rdi, rsp",
-    "call {main}",
-    main = sym main,
-);
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".globl _start",
-    "_start:",
-    "mov x0, sp",
-    "bl {main}",
-    main = sym main,
-);
-
-/// The number of each call on x86-64 and on arm64: syscalls(2).
-const fn number(x86: u64, arm: u64) -> u64 {
-    if cfg!(target_arch = "x86_64") {
-        x86
-    } else {
-        arm
-    }
-}
-const READ: u64 = number(0, 63);
-const WRITE: u64 = number(1, 64);
-const CLOSE: u64 = number(3, 57);
-const DUP: u64 = number(32, 23);
-const GETPID: u64 = number(39, 172);
-const CLONE: u64 = number(56, 220);
-const WAIT4: u64 = number(61, 260);
-const GETPPID: u64 = number(110, 173);
-const EXIT_GROUP: u64 = number(231, 94);
-const PIPE2: u64 = number(293, 59);
-const PRLIMIT64: u64 = number(302, 261);
-
-/// What isn't given is 0.
-fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
-    let arg = |which: usize| args.get(which).copied().unwrap_or(0);
-    let answer;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") arg(0), in("rsi") arg(1), in("rdx") arg(2),
-            in("r10") arg(3), in("r8") arg(4), in("r9") arg(5), lateout("rcx") _, lateout("r11") _)
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: each caller below gives it memory of its own.
-    unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") arg(0) => answer, in("x1") arg(1), in("x2") arg(2),
-            in("x3") arg(3), in("x4") arg(4), in("x5") arg(5))
-    }
-    answer
-}
-fn exit(code: u64) -> ! {
-    call(EXIT_GROUP, [code]);
-    loop {}
-}
-/// Its answer, or this program ends with 1.
-fn must(answer: i64) -> u64 {
-    if answer < 0 {
-        exit(1)
-    }
-    answer as u64
-}
-/// The words and a newline, for the lines below it.
-fn title(words: &[u8]) {
-    let mut line = [b'\n'; 64];
-    line[..words.len()].copy_from_slice(words);
-    let len = words.len() as u64 + 1;
-    if call(WRITE, [1, line.as_ptr() as u64, len]) != len as i64 {
-        exit(1)
-    }
-}
-/// The words, a number and a newline, all in one `write`.
-fn say(words: &[u8], number: i64) {
-    let mut line = [0; 128];
-    let mut at = line.len() - 1;
-    line[at] = b'\n';
-    let mut rest = number.unsigned_abs();
-    loop {
-        at -= 1;
-        line[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if number < 0 {
-        at -= 1;
-        line[at] = b'-';
-    }
-    for &byte in words.iter().rev() {
-        at -= 1;
-        line[at] = byte;
-    }
-    let line = &line[at..];
-    if call(WRITE, [1, line.as_ptr() as u64, line.len() as u64]) != line.len() as i64 {
-        exit(1)
-    }
-}
-/// All that `fork` asks of `clone`: a signal when the child ends.
-const SIGCHLD: u64 = 17;
-/// 0 in the child, and the child's number in its parent.
-fn fork() -> u64 {
-    must(call(CLONE, [SIGCHLD]))
-}
+mod shared;
+use shared::*;
 
 /// `struct rlimit`
 #[repr(C)]
@@ -146,14 +33,6 @@ const RLIMIT_NOFILE: u64 = 7;
 /// How many there are. The last one is RLIMIT_RTTIME.
 const LIMITS: u64 = 16;
 
-/// Nothing is ever mapped here.
-const NOWHERE: u64 = 8;
-/// No program can have anything here, whatever its CPU makes of the top bits.
-const KERNELS: u64 = 0xffff_ffff_fff0_0000;
-/// More than any process number can be: proc_sys_kernel(5), `pid_max`.
-const NOBODY: u64 = 1 << 22;
-/// Only the low half of a number for a process or for a limit counts.
-const HIGH: u64 = 1 << 32;
 /// What is in a place before the kernel writes to it.
 const OLD: Limit = limit(0x5a5a_5a5a, 0x5a5a_5a5b);
 /// It can be a new limit, but it's no place for an old one.
@@ -372,46 +251,41 @@ fn each() {
         say(b"  it is as before ", (get_of(0, which).1 == new).into());
     }
 }
-/// Its reading end, and its writing end.
-fn pipe() -> [u64; 2] {
-    let mut ends = [0u32; 2];
-    must(call(PIPE2, [ends.as_mut_ptr() as u64]));
-    ends.map(u64::from)
-}
-fn others() {
-    must(set(RLIMIT_LOCKS, limit(300, 400)));
+fn a_child_has_its_parents() {
+    must(set(RLIMIT_LOCKS, limit(2, 3)));
     must(set(RLIMIT_NOFILE, limit(50, 60)));
-    let ([asked, ask], [told, tell]) = (pipe(), pipe());
-    let mut byte = 0u8;
-    let at = &raw mut byte as u64;
     let child = fork();
     if child == 0 {
         title(b"a child has its parent's limits");
         say_get(b"  locks ", RLIMIT_LOCKS);
         say_get(b"  descriptors ", RLIMIT_NOFILE);
-        let parent = must(call(GETPPID, []));
-        let (answer, limit) = get_of(parent, RLIMIT_LOCKS);
-        say(b"  it asks for its parent's ", answer);
-        say_limit(limit);
-        must(set(
-            RLIMIT_LOCKS,
-            Limit {
-                soft: 200,
-                hard: 400,
-            },
-        ));
-        call(WRITE, [tell, at, 1]);
-        call(READ, [asked, at, 1]);
-        say_get(b"  the parent has set the child's ", RLIMIT_LOCKS);
+        must(set(RLIMIT_LOCKS, limit(1, 2)));
         exit(0)
     }
-    if call(READ, [told, at, 1]) != 1 {
-        exit(1)
-    }
+    ended(child, 0);
     title(b"the child has lowered its own");
     say_get(b"  the parent's is as before ", RLIMIT_LOCKS);
+}
+fn others() {
+    must(set(RLIMIT_LOCKS, limit(300, 400)));
+    let (ready, go) = (Pipe::new(), Pipe::new());
+    let me = must(call(GETPID, []));
+    let child = fork();
+    if child == 0 {
+        let (ready, go) = (ready.writer(), go.reader());
+        let (answer, limit) = get_of(me, RLIMIT_LOCKS);
+        say(b"a child asks for its parent's ", answer);
+        say_limit(limit);
+        ready.give(0);
+        go.take();
+        say_get(b"the parent has set the child's ", RLIMIT_LOCKS);
+        exit(0)
+    }
+    let (ready, go) = (ready.reader(), go.writer());
+    ready.take();
+    must(set(RLIMIT_LOCKS, limit(200, 400)));
     let (answer, its) = get_of(child, RLIMIT_LOCKS);
-    say(b"  the parent asks for the child's ", answer);
+    say(b"the parent asks for the child's ", answer);
     say_limit(its);
     let new = limit(20, 30);
     let mut old = OLD;
@@ -422,9 +296,9 @@ fn others() {
     );
     title(b"  the old one was");
     say_limit(old);
-    call(WRITE, [ask, at, 1]);
-    must(call(WAIT4, [child]));
-    say_get(b"  the parent's is still as before ", RLIMIT_LOCKS);
+    go.give(0);
+    ended(child, 0);
+    say_get(b"the parent's own is as before ", RLIMIT_LOCKS);
     title(b"nobody has this number");
     let mut old = OLD;
     let place = &raw mut old as u64;
@@ -454,19 +328,18 @@ fn others() {
     );
 }
 
-extern "C" fn main(stack: *const u64) -> ! {
-    // SAFETY: how many arguments there are, and then their addresses, the first one's before them. None is empty.
-    let first = unsafe { (*stack == 2).then(|| *(*stack.add(2) as *const u8)) };
-    match first {
-        None => {
+fn main(start: Start) {
+    match start.part {
+        b"" => {
             set_and_read_back();
             numbers();
             above_the_hard_one();
             a_limit_holds();
             wrong_places();
+            a_child_has_its_parents();
         }
-        Some(b'e') => each(),
-        Some(_) => others(),
+        b"each" => each(),
+        b"others" => others(),
+        _ => no_such_part(),
     }
-    exit(0)
 }

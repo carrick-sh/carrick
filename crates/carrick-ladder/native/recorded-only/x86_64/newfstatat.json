@@ -1,7 +1,7 @@
 {
   "program": "newfstatat",
   "arch": "x86_64",
-  "program_sha256": "663829ad6c2c109958823c4aaa9070346f628d91431117897c08581b434200a9",
+  "program_sha256": "445a6d88a0b2e8b3227e62353f74e1b36d942106fa98caf07e738f67f6306e61",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",

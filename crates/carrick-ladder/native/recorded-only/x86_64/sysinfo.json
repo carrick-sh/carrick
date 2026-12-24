@@ -1,7 +1,7 @@
 {
   "program": "sysinfo",
   "arch": "x86_64",
-  "program_sha256": "c3002099ac419af7589b0926e751190d34b16efc27a01fb55b1d56f59a5826bb",
+  "program_sha256": "f01a33a41462cc5c89ee0cd31a64d2ec53554c0bb1f543c15c1f90a5e64f4518",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
