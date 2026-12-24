@@ -238,7 +238,12 @@ impl<S: Sys> Layout<S> {
         while let Some(entry) = place {
             let fits = |start: u64| end.saturating_sub(start) >= len;
             place = match &entry.right {
-                Some(right) if fits(right.about.end) || right.about.widest >= len => &entry.right,
+                Some(right)
+                    if (fits(right.about.end) || right.about.widest >= len)
+                        && !wrong!(AnyGapWillDo) =>
+                {
+                    &entry.right
+                }
                 right => {
                     end = right.as_ref().map_or(end, |right| right.about.start);
                     let its_end = end_of(entry.key, entry.value.pages);
