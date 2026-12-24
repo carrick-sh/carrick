@@ -14,6 +14,7 @@ use shared::*;
 use shared_signals::*;
 
 const EVERYBODY: u64 = -1i64 as u64;
+// SIGURG is what is sent to everybody. It does nothing to whoever has no handler for it.
 
 /// A child with this signal's handler. It ends with how many it has heard once somebody gives it a number.
 struct Listener {
@@ -27,8 +28,8 @@ impl Listener {
         let child = fork();
         if child == 0 {
             // Signals come only when it has blocked them again, or before it has said that it is ready.
-            block_only(only(SIGUSR1));
-            Action::heard(0).set(SIGUSR1);
+            block_only(only(SIGURG));
+            Action::heard(0).set(SIGURG);
             let reader = last.reader();
             ready.writer().give(1);
             reader.take();
@@ -51,15 +52,15 @@ impl Listener {
 fn everybody() {
     title(b"-1, and nobody is there but process 1, which asks");
     say(b"  nothing is sent ", call(KILL, [EVERYBODY, 0]));
-    say(b"  SIGUSR1 ", call(KILL, [EVERYBODY, SIGUSR1]));
+    say(b"  SIGURG ", call(KILL, [EVERYBODY, SIGURG]));
     say(b"  a signal that there isn't ", call(KILL, [EVERYBODY, 65]));
     title(b"process 1 asks, and has two children");
-    Action::heard(0).set(SIGUSR1);
+    Action::heard(0).set(SIGURG);
     block_only(NONE_AT_ALL);
     let (first, second) = (Listener::new(), Listener::new());
     say(b"  nothing is sent ", call(KILL, [EVERYBODY, 0]));
     say(b"  a signal that there isn't ", call(KILL, [EVERYBODY, 65]));
-    say(b"  SIGUSR1 ", call(KILL, [EVERYBODY, SIGUSR1]));
+    say(b"  SIGURG ", call(KILL, [EVERYBODY, SIGURG]));
     say(b"    the first child has heard ", first.has_heard());
     say(b"    the second ", second.has_heard());
     say(b"    process 1 ", how_many());
@@ -67,30 +68,24 @@ fn everybody() {
     let brother = Listener::new();
     let child = fork();
     if child == 0 {
-        say(b"  SIGUSR1 ", call(KILL, [EVERYBODY, SIGUSR1]));
+        say(b"  SIGURG ", call(KILL, [EVERYBODY, SIGURG]));
         say(b"    it has heard ", how_many());
         exit(0)
     }
     ended(child, 0);
     say(b"    its brother ", brother.has_heard());
     say(b"    process 1 ", how_many());
-    title(b"SIGKILL for everybody");
-    let children = [Listener::new(), Listener::new()];
-    say(b"  ", call(KILL, [EVERYBODY, SIGKILL]));
-    for one in children {
-        say(b"    a child ends with ", end_of(one.child).into());
-    }
     title(b"somebody has ended, and nobody has waited for it");
     let child = fork();
     if child == 0 {
         exit(0)
     }
     has_ended_and_stays(child);
-    say(b"  SIGUSR1 ", call(KILL, [EVERYBODY, SIGUSR1]));
+    say(b"  SIGURG ", call(KILL, [EVERYBODY, SIGURG]));
     ended(child, 0);
     say(
         b"  somebody has waited for it ",
-        call(KILL, [EVERYBODY, SIGUSR1]),
+        call(KILL, [EVERYBODY, SIGURG]),
     );
 }
 /// waitid(2) with WNOWAIT.
@@ -147,6 +142,25 @@ fn anothers_thread() {
     say(b"    tgkill ", tgkill(child, thread));
 }
 
+/// Whoever listens to this program's calls, as `refuses calls` does, ends here too, and from then on each of them is refused, `write`
+/// too. So this comes last, and then the program ends as if all was well: what it says here, somebody else hears.
+fn an_end_for_everybody() {
+    const ENOSYS: i64 = -38;
+    title(b"SIGKILL for everybody");
+    let children = [Listener::new(), Listener::new()];
+    must(call(KILL, [EVERYBODY, SIGKILL]));
+    let ends = children.map(|one| {
+        let mut status = 0u32;
+        if call(WAIT4, [one.child, &raw mut status as u64]) == ENOSYS {
+            exit(0)
+        }
+        status
+    });
+    for end in ends {
+        say(b"  a child ends with ", end.into());
+    }
+}
+
 /// "Only signals for which the init process has established a handler can be sent to it by other members of the namespace."
 fn init() {
     let me = must(call(GETPID, []));
@@ -201,7 +215,8 @@ fn main(start: Start) {
     match start.part {
         b"" => {
             everybody();
-            anothers_thread()
+            anothers_thread();
+            an_end_for_everybody()
         }
         b"init" => init(),
         _ => no_such_part(),

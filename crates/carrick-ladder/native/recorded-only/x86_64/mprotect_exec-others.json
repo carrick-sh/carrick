@@ -1,0 +1,41 @@
+{
+  "program": "mprotect_exec",
+  "arch": "x86_64",
+  "program_sha256": "e71b8fbf8018b5df5dc412c64df0c5daf92cc10fecddc80d61de662a1d4874fa",
+  "args": [
+    "others"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 475,
+  "stdout_sha256": "cb4654ece383548cb4b071f05b754ef5bf9b6d720c458698ac86a98ecc9c90a4",
+  "stdout": "a second thread runs a function, and the first one takes the right 50 times\n  a handler has heard of that 50\n  wrong numbers 0\na child has a copy of the rights\n  a function gives there 8\n  it takes the right. A child of its own ends with 11\n  its parent has the right still. It gives 8\n  the parent takes it, and the child has it still 8\n  the child writes another function, which gives 9\n  a child of the parent ends with 11\n  the parent gives it back. Its function gives 8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      10,
+      13,
+      24,
+      56,
+      61,
+      157,
+      202,
+      293
+    ],
+    "unnoticed": []
+  }
+}

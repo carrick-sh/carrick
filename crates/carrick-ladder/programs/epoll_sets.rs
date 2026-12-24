@@ -324,6 +324,9 @@ fn two_wait(how: u32, hears: impl Fn(&Epoll, &Reader)) -> usize {
     count.get()
 }
 fn two_children() {
+    // If nobody can wait, the children end, and their parent would wait for them for ever.
+    let mut event = OLD_EVENT;
+    must(Epoll::new().wait_raw(&raw mut event as u64, 1, AT_ONCE));
     title(b"two children wait at the same set, and somebody writes 200 times");
     // "just one of the threads (or processes) is awoken"
     let often = two_wait(EPOLLET, |_, _| ());
