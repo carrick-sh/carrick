@@ -223,11 +223,18 @@ fn try_what_the_others_need() {
     if call(SETSID, []) != EPERM {
         exit(1)
     }
+    let newest = must(call(CLONE, [SIGCHLD]));
+    if newest == 0 {
+        exit(0)
+    }
+    waits_for(newest);
     // Nobody else is there, or `refuses` listens to our calls. That one is a "clone" child in this group, and never ends. So a wait
-    // for the group would go on where it should find nobody.
-    let first = 2;
-    if !matches!(call(SETPGID, [first, first]), 0 | ESRCH) {
-        exit(1)
+    // for the group would go on where it should find nobody. It came before `newest`. But its number needn't be 2, for whoever has
+    // made the container may have used some.
+    for number in 2..newest {
+        if !matches!(call(SETPGID, [number, number]), 0 | ESRCH) {
+            exit(1)
+        }
     }
 }
 
@@ -280,6 +287,11 @@ impl Row {
     fn has_a_child(&self, at_its_end: u64, which: usize, with_the_next: bool) -> u64 {
         let number = must(call(CLONE, [at_its_end]));
         if number == 0 {
+            if self.ignored {
+                // It has that from process 1. If its own child ended before it has changed that, nothing would be left of that one, and
+                // process 1 wouldn't hear of it.
+                sigchld(DEFAULT)
+            }
             if with_the_next {
                 self.has_a_child(SIGCHLD, which + 1, false);
                 self.answers.put(b'.')
@@ -292,10 +304,6 @@ impl Row {
         number
     }
     fn obeys(&self, which: usize) -> ! {
-        if self.ignored {
-            // It has that from process 1.
-            sigchld(DEFAULT)
-        }
         loop {
             must(match self.orders[which].take() {
                 ENDS => exit(10 + which as u64),
