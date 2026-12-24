@@ -108,6 +108,10 @@ const TESTS: &[Test] = &[
         x86_probes::flush_reaches_every_cpu,
     ),
     ("x86_stacks_arent_global", x86_probes::stacks_arent_global),
+    (
+        "x86_every_cpu_starts_with_a_table",
+        x86_probes::every_cpu_starts_with_a_table,
+    ),
     ("x86_unknown_interrupt", x86_probes::unknown_interrupt),
     (
         "x86_unknown_interrupt_in_a_program",

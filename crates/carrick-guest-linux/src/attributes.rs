@@ -101,7 +101,7 @@ fn itself<S: Sys>(
         RelativeTo::Nothing => Err(Errno::EBADF.into()),
         RelativeTo::WorkingFolder => {
             let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
-            now(cx, &place.folder)
+            now(cx, me, &place.folder)
         }
     }
 }
@@ -109,13 +109,13 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.info() {
         Ok(info) => Ok(info),
-        Err(node) => now(cx, node),
+        Err(node) => now(cx, me, node),
     }
 }
-fn now<S: Sys>(cx: &mut Cx<'_, S>, file: &Node<S>) -> Result<FileInfo, Early> {
+fn now<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<FileInfo, Early> {
     let attr = file.attr(&mut cx.at, &cx.me, Until::default());
     // Everything has attributes, of whatever kind it is.
-    let attr = attr.map_err(|why| early(cx, why, Errno::EIO))?;
+    let attr = attr.map_err(|why| early(cx, me, why, Errno::EIO))?;
     Ok(info_of(&attr))
 }
 

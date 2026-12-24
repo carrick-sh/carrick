@@ -39,6 +39,10 @@ pub const WRITTEN: &[Call] = &[
     Call::ArchPrctl,
     Call::RtSigaction,
     Call::RtSigprocmask,
+    Call::RtSigpending,
+    Call::Kill,
+    Call::Tkill,
+    Call::Tgkill,
     Call::Sigaltstack,
     Call::SetRobustList,
     Call::GetRobustList,
@@ -275,6 +279,10 @@ pub const CHILDREN: &[Spec] = &[
     linux("fresh"),
     linux("often"),
     linux("kills"),
+    linux("signals"),
+    linux("targets"),
+    linux("carries"),
+    linux("strikes"),
     linux("init"),
     linux("exitfork"),
     linux("subshell"),
@@ -293,6 +301,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("deepstack"),
     linux("waits"),
     linux("groups"),
+    linux("packs"),
     linux("regroup"),
     linux("clones"),
     linux("null"),
@@ -534,10 +543,14 @@ pub const TIMED: &[Timed] = &[
         program: "pingpong",
         rounds: Some(Rounds(300_000)),
     },
+    Timed {
+        program: "rewrite",
+        rounds: Some(Rounds(100)),
+    },
 ];
 /// Slice 2 can't close before these are timed too, and here is what each still lacks. `tests/ladder.rs` notices once one lacks
 /// nothing any more: then it moves up to [`TIMED`].
-pub const NOT_TIMED_YET: &[(&str, &str)] = &[("rewrite", "carrick has no `mmap` yet")];
+pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
@@ -596,6 +609,13 @@ const SLICE_2: &[Case] = &[
         args: &["fault"],
         ..Case::plain("kills")
     },
+    Case::plain("signals"),
+    Case::plain("targets"),
+    Case {
+        brings: &["carries"],
+        ..Case::plain("carries")
+    },
+    Case::plain("strikes"),
     Case::plain("init"),
     Case::plain("exitfork"),
     Case::plain("subshell"),
@@ -644,6 +664,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("deepstack"),
     Case::plain("waits"),
     Case::plain("groups"),
+    Case::plain("packs"),
     Case::plain("regroup"),
     Case {
         name: "regroup-ignored",
@@ -797,29 +818,28 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     list.iter().any(its)
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
-    ("kills", Lacks::Everywhere),
-    ("kills-sigpipe", Lacks::Everywhere),
-    ("kills-abort", Lacks::Everywhere),
-    ("exitfork", Lacks::Everywhere),
-    ("pipes", Lacks::Everywhere),
-    ("storm", Lacks::Everywhere),
+    // They ask `prctl` that no core file be written, and go on without an answer. That call comes next, still in slice 2. Until
+    // then `tests/children.rs` compares them with Linux.
+    ("signals", Lacks::Everywhere),
+    // In a child they say that they have to be process 1, and end.
+    ("packs", Lacks::As(Form::First)),
+    ("strikes", Lacks::As(Form::First)),
+    ("targets", Lacks::As(Form::First)),
     ("waits", Lacks::Everywhere),
     // In a child it says that it has to be process 1, and ends.
     ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
-    ("sleepers", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
     ("wait4-clones", Lacks::Everywhere),
-    ("wait4-ignored", Lacks::Everywhere),
     ("wait4-options", Lacks::Everywhere),
     ("wait4-usage", Lacks::Everywhere),
 ];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups` and `regroup` do nothing there but say that they have to be process 1.
+/// its own for that. `groups`, `regroup`, `packs`, `strikes` and `targets` do nothing there but say that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -838,6 +858,22 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         name: "kills-abort-in-a-child",
         args: &["abort"],
         ..Case::plain("kills").in_a_child()
+    },
+    Case {
+        name: "signals-in-a-child",
+        ..Case::plain("signals").in_a_child()
+    },
+    Case {
+        name: "targets-in-a-child",
+        ..Case::plain("targets").in_a_child()
+    },
+    Case {
+        name: "strikes-in-a-child",
+        ..Case::plain("strikes").in_a_child()
+    },
+    Case {
+        name: "packs-in-a-child",
+        ..Case::plain("packs").in_a_child()
     },
     Case {
         name: "groups-in-a-child",

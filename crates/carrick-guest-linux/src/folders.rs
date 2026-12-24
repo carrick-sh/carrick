@@ -57,7 +57,7 @@ pub(crate) fn getdents64<S: Sys>(
             End::NoMore => return Ok(ByteCount::capped(done)),
             End::NoRoom => Errno::EINVAL.into(),
             End::NoPlace(why) => not_copied(cx, why).into(),
-            End::File(why) => early(cx, why, Errno::ENOTDIR),
+            End::File(why) => early(cx, me, why, Errno::ENOTDIR),
         };
         return match why {
             Early::Refused(_) if done > 0 => Ok(ByteCount::capped(done)),

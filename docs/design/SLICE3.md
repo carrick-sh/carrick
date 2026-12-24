@@ -859,7 +859,7 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 
 ### 3.8 Layers (A)
 
-*Files:* `carrick-oci/src/{unpack,tar,packed}.rs` (new), `store.rs`; `carrick-linux/src/{container,lib}.rs`, and its `build.rs` (new).
+*Files:* `carrick-oci/src/{unpack,tar,tree,packed}.rs` (new), `store.rs`; `carrick-linux/src/{container,lib}.rs`, and its `build.rs` (new).
 
 ```rust
 // carrick-oci
@@ -869,7 +869,7 @@ impl Image {
 }
 ```
 
-`carrick-oci` gets a dependency on `carrick-linux`, as the crates' table in `DESIGN.md`, section 2, has it, and one that unpacks gzip and zstd. *Which crates is the builder's choice,* with a permissive licence and in Rust alone if possible. An `Image` already gives its layers from the lowest to the highest, checked, with their kinds of packing *(code)*.
+`carrick-oci` gets a dependency on `carrick-linux`, as the crates' table in `DESIGN.md`, section 2, has it, and `miniz_oxide`, which unpacks gzip. Zstd comes later, because the crate for it has unsafe code (#4817). Until then such a layer is refused by name. An `Image` already gives its layers from the lowest to the highest, checked, with their kinds of packing *(code)*.
 
 **Merging.** The rules are the OCI image specification's (`layer.md`):
 
@@ -879,19 +879,19 @@ impl Image {
 4. A folder over a folder changes only its attributes. Anything else over something takes its place, with all that was under it.
 5. A hard link names a file that is already in the tree, also from a lower layer.
 
-So **each name in the tree remembers which layer brought it.** The old carrick kept a removed name from being used again (#3584), which can't happen here, because a whiteout is an act and not a thing.
+So **each layer is first read into a tree of its own, and that is laid over what is below.** Then a mark can't touch what its own layer brings, whichever comes first. Docker does it the same way. The old carrick kept a removed name from being used again (#3584), which can't happen here, because a whiteout is an act and not a thing.
 
 - **Two passes.** The first reads only the heads of the archives, and builds the tree. Each file remembers its layer and its place there. The second copies the bytes of those that are still there. So nothing of a removed file is in the pack.
 - **Some contents are never asked for.** Where carrick puts its own file, the image's file has lost its name, and the packer passes over it. Debian 13 and Alpine 3.22 have two such files each *(asked)*. The reader of layers gives one file after the other. So a closure that takes "the next one" gets the bytes of the wrong file. It has to go on until its own number comes.
-- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. If a parent is a link, it's followed inside the tree and never leaves it, because layers built on Debian say `lib/x` where `lib` is a link *(record: what Docker does, with an image of our own)*.
-- **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits the memory that zstd may ask for.
+- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. A parent that is a link counts only if the *same layer* brings the link. Then it's followed inside the tree, and never leaves it. A link from a lower layer isn't followed: a layer that says `lib/x` has a folder `lib`, and that takes the place of the link, with nothing in it but `x`. Docker does both *(recorded: `in-its-own-link` and `in-a-lower-link` in `carrick-oci/tests/oci/rules.rs`)*.
+- **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits what all names together take: memory, and the work with them.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
 **Where it lies.** In the store, in a folder of its own beside the layers. `packed` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree. It is written under another name, and renamed when it's whole. `clean_up` treats it like a layer. Two processes that want the same one take the store's lock for it, and the second finds it done.
 
 **From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` remembers how many of its arguments are the entry point. The environment and the working folder come from there too, and the embedder can change each field afterwards. **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine.
 
-**The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It needs a target folder of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same folder *(inferred; nobody has tried this)*. If Rust's bare target isn't installed, the build stops with the command that installs it. This has nothing to do with layers, and may be a pull request of its own.
+**The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It has folders of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same one *(tried)*. If Rust's bare target isn't installed, the build stops with the command that installs it. Flags and profile of whoever builds the crate stay out: `-C overflow-checks=off` would give a kernel that doesn't stop when a number wraps, and nobody would hear of it *(tried)*. A Cargo config file in any folder above can say the same, so the script says each key of our own profile again, in a config file on the command line, which counts most. It uses `cargo install`, because `cargo build` first looks for every crate that our tests use, and asks the internet for them. The kernel needs none. Under Miri no machine can start, so there is no `linux()`. *Built on its own, before the layers.*
 
 *Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `clean_up_beside_a_launch`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`.
 
@@ -1264,7 +1264,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 3. **All of arm64.** I have no trace from there. I expect other calls, but no other mechanism.
 4. **Where "shared" in `carrick-mem` silently means "copy at a write".** I found `repair` and `rights_now`. A fork, `protect` and `relocate` need the same look. Whoever builds 3.4 should search for each use of `is_shared` first.
 5. **That the packed file fits all images.** Extended attributes are dropped, and `security.capability` is one of them. A program that relies on it is one for slice 7. I haven't looked at how many images have any.
-6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. 3.8 asks Docker.
+6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. *Answered (#4806):* Docker was asked about 84 small images. `docs/linux.md` has every one where carrick does something else, and why.
 7. **Whether slice 6's overlay fits `Node` as it is.** I think so: a node of scratch remembers which node of the image it covers. `critique.md`'s M20 asks what a mapping of a file sees after somebody writes to that file for the first time. On Linux's overlay it goes on seeing the old one, and I'd do the same. That's slice 6's to decide, and nothing here depends on it.
 8. **The wall clock on a Mac that sleeps.** Not looked at.
 9. **That a stream with one gate does all that it does with two.** I read `stream.rs` and its tests, and built nothing. That's why the output moves first, alone, with its tests unchanged (3.10).

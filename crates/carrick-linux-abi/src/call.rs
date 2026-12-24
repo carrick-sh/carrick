@@ -105,8 +105,10 @@ calls! {
     // Signals.
     Kill,
     Tkill,
+    Tgkill,
     RtSigaction,
     RtSigprocmask,
+    RtSigpending,
     Sigaltstack,
     // What a C library does before `main`.
     /// Only x86-64 has it.
@@ -185,6 +187,7 @@ pub mod x86_64 {
         SYS_SETSID = 112 => Setsid,
         SYS_GETPGID = 121 => Getpgid,
         SYS_GETSID = 124 => Getsid,
+        SYS_RT_SIGPENDING = 127 => RtSigpending,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
@@ -193,6 +196,7 @@ pub mod x86_64 {
         SYS_SET_TID_ADDRESS = 218 => SetTidAddress,
         SYS_FADVISE64 = 221 => Fadvise64,
         SYS_EXIT_GROUP = 231 => ExitGroup,
+        SYS_TGKILL = 234 => Tgkill,
         SYS_WAITID = 247 => Waitid,
         SYS_OPENAT = 257 => Openat,
         SYS_NEWFSTATAT = 262 => Newfstatat,
@@ -272,9 +276,11 @@ pub mod aarch64 {
         SYS_SCHED_YIELD = 124 => SchedYield,
         SYS_KILL = 129 => Kill,
         SYS_TKILL = 130 => Tkill,
+        SYS_TGKILL = 131 => Tgkill,
         SYS_SIGALTSTACK = 132 => Sigaltstack,
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
+        SYS_RT_SIGPENDING = 136 => RtSigpending,
         SYS_SETPGID = 154 => Setpgid,
         SYS_GETPGID = 155 => Getpgid,
         SYS_GETSID = 156 => Getsid,

@@ -457,7 +457,7 @@ where
     done.map_err(|why| match why {
         Denied::Early(why) => why,
         // It's a file, so it can't be of another kind.
-        Denied::File(why) => paths::early(cx, why, Errno::ENODEV),
+        Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })
 }
 /// How much more there has to be for a new mapping here. What it takes the place of has been promised already *(asked on Linux
