@@ -3,7 +3,7 @@ use crate::{
     cx::Cx,
     memory_tests::out,
     space_tests::{
-        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, unmap, va,
+        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, touch, unmap, va,
     },
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
@@ -43,6 +43,14 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "parent_and_child_write_at_once" => parent_and_child_write_at_once(cx),
         "a_fork_beside_a_copy" => a_fork_beside_a_copy(cx),
         "a_copy_finds_what_another_cpu_has_mapped" => a_copy_finds_what_another_cpu_has_mapped(cx),
+        "a_child_touches_what_its_parent_never_had" => {
+            alone(cx, a_child_touches_what_its_parent_never_had)
+        }
+        "parent_and_child_touch_a_new_page_at_once" => {
+            parent_and_child_touch_a_new_page_at_once(cx)
+        }
+        "a_fork_in_the_middle_of_a_touch" => a_fork_in_the_middle_of_a_touch(cx),
+        "a_touch_waits_for_a_fork" => a_touch_waits_for_a_fork(cx),
         _ => return false,
     }
     true
@@ -86,7 +94,9 @@ fn as_program(
         if cpu() == 0 {
             return Ok(faults);
         }
-        space.resolve(&mut cx.at, &cx.me, at, access)?
+        space.resolve(&mut cx.at, &cx.me, at, access)?;
+        // A program comes back through the end of a trap, and then its CPU looks at the page tables again.
+        Cpu::publish_entries()
     }
     panic!("a fault that never ends")
 }
@@ -234,6 +244,7 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         map(cx, space, Some(place(0)), MANY, WRITE).expect("room")
     });
     for page in 0..MANY {
+        assert_eq!(on(cx, &parent, Write, page), [1, 0, 0], "a new page");
         assert_eq!(on(cx, &parent, Write, page), [0, 0, 0], "it was there");
     }
     let (child, first) = fork(cx);
@@ -405,6 +416,7 @@ pub fn a_child_opens_what_it_never_touched(cx: &mut Cx) {
 fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     let parent = Active::own(cx);
     map(cx, &parent, Some(place(0)), 9, WRITE).expect("room");
+    touch(cx, &parent, range(place(0), 9));
     for page in [2, 5] {
         unmap(cx, &parent, range(place(page), 1)).expect("room");
     }
@@ -488,6 +500,7 @@ pub fn a_child_writes_from_a_page_it_never_touched(cx: &mut Cx) {
         )
     };
     let pieces = LEN.div_ceil(marks.len());
+    touch(cx, &parent, range(place(0), 4));
     for n in 0..pieces {
         let (at, len) = piece(n);
         let mut bytes = marks;
@@ -521,6 +534,7 @@ pub fn a_status_goes_into_a_shared_page(cx: &mut Cx) {
         let at = place(1).get() - 4;
         let child = Active::with(cx, &parent, |cx, space| {
             map(cx, space, Some(place(0)), 2, WRITE).expect("room");
+            touch(cx, space, range(place(0), 2));
             put(cx, space, at, &mut [1; 8]).expect("it may be written");
             fork(cx, space)
         });
@@ -932,6 +946,230 @@ fn a_copy_finds_what_another_cpu_has_mapped(cx: &mut Cx) {
             }
         });
         drop(child);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+
+/// Nobody has touched a page when somebody forks. So there is nothing to share, and from then on it's two pages. Each
+/// begins with zeros, whoever comes first, and whether anything near it was there or not. None is copied or flushed.
+fn a_child_touches_what_its_parent_never_had(cx: &mut Cx) {
+    const NEW: usize = 1;
+    for (near, child_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let parent = Active::own(cx).leave();
+        let child = Active::with(cx, &parent, |cx, space| {
+            map(cx, space, Some(place(0)), 3, WRITE).expect("room");
+            if near {
+                write(cx, space, place(0), 1).expect("it may be written");
+            }
+            fork(cx, space)
+        });
+        let mut both = [(&parent, 2), (&child, 3)];
+        if child_first {
+            both.reverse()
+        }
+        for (space, byte) in both {
+            let cost = Active::with(cx, space, |cx, space| {
+                let mut was = [1; 8];
+                let cost = cost(cx, |cx| {
+                    get(cx, space, place(NEW).get(), &mut was).expect("it may be read");
+                    write(cx, space, place(NEW), byte).expect("it may be written")
+                });
+                assert_eq!(was, [0; 8], "one of them sees what the other wrote");
+                cost
+            });
+            assert_eq!(cost, [0, 0, 0], "a page that nobody had")
+        }
+        for (space, byte) in both {
+            let was = Active::with(cx, space, |cx, space| see(cx, space, [0, NEW, 2]));
+            let want = [u8::from(near), byte, 0];
+            assert_eq!(was, want, "one of them sees what the other wrote")
+        }
+    }
+}
+/// Parent and child touch the same page for the first time, and nobody had it before the fork. The child comes when its
+/// parent has found nothing there and has a frame for it. Each gets a page of its own.
+fn parent_and_child_touch_a_new_page_at_once(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("parent and child touch one new page");
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
+    let space = Active::shared(cx).leave();
+    let at = place(1);
+    for round in 0..cx.rounds() {
+        let made = (cx.cpu.0 == 0).then(|| {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(place(0)), 2, WRITE).expect("room");
+                // Something near it was there, or nothing.
+                if round % 2 == 1 {
+                    write(cx, space, place(0), 1).expect("it may be written");
+                }
+                fork(cx, space)
+            })
+        });
+        let child = from_the_first(cx, made);
+        if let Some(both) = &mut stays {
+            let was = Active::with(cx, &space, |cx, space| {
+                let has_a_frame = Place::Counts(Count::FrameOut);
+                OneEach::during(has_a_frame, &mut || both.stay(), || write(cx, space, at, 2))
+                    .expect("it may be written");
+                cx.meet();
+                see(cx, space, [1])
+            });
+            assert_eq!(was, [2], "one of them sees what the other wrote")
+        } else if let Some(both) = &mut comes {
+            both.wait();
+            let was = Active::with(cx, &child, |cx, space| {
+                write(cx, space, at, 3).expect("it may be written");
+                both.come();
+                cx.meet();
+                see(cx, space, [1])
+            });
+            assert_eq!(was, [3], "one of them sees what the other wrote")
+        } else {
+            cx.meet()
+        }
+        cx.meet();
+        drop(child);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// A thread touches a page, and has a frame for it, but the page isn't there yet. Meanwhile another one of the same
+/// program forks. The touch looks again, and does what is right by then. So nobody loses a write, the child sees only
+/// what came before the fork, and a frame that isn't needed any more goes back.
+fn a_fork_in_the_middle_of_a_touch(cx: &mut Cx) {
+    static FORK: Meeting = Meeting::new("a fork comes in the middle of a touch");
+    /// How the page is when the touch looks for the first time, and what comes before the fork.
+    #[derive(Clone, Copy)]
+    enum Page {
+        New,
+        /// The one that forks has written to it just before.
+        WrittenMeanwhile,
+        /// The program has another child already, which has it too.
+        Shared,
+    }
+    const WAYS: [(Page, Access); 5] = [
+        (Page::New, Access::Write),
+        (Page::New, Access::Read),
+        (Page::WrittenMeanwhile, Access::Write),
+        (Page::WrittenMeanwhile, Access::Read),
+        (Page::Shared, Access::Write),
+    ];
+    let mut touches = (cx.cpu.0 == 0).then(|| FORK.stays(cx.rounds()));
+    let mut forks = (cx.cpu.0 == 1).then(|| FORK.comes(cx.rounds()));
+    let (at, others) = (place(0), va(place(0).get() + 1));
+    for round in 0..cx.rounds() as usize {
+        let (page, access) = WAYS[round % WAYS.len()];
+        let writes = matches!(access, Access::Write);
+        let was_there = u8::from(!matches!(page, Page::New));
+        let space = Active::shared(cx).leave();
+        let first = (cx.cpu.0 == 0).then(|| {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(at), 1, WRITE).expect("room");
+                matches!(page, Page::Shared).then(|| {
+                    write(cx, space, others, 1).expect("it may be written");
+                    fork(cx, space)
+                })
+            })
+        });
+        cx.meet();
+        let before = OneEach::counts()[Count::PageCopied as usize];
+        cx.meet();
+        let mut second = None;
+        if let Some(fork) = &mut touches {
+            Active::with(cx, &space, |cx, space| {
+                let has_a_frame = Place::Counts(Count::FrameOut);
+                OneEach::during(has_a_frame, &mut || fork.stay(), || {
+                    if writes {
+                        write(cx, space, at, 2).map(drop)
+                    } else {
+                        read(cx, space, at).map(|(byte, _)| assert_eq!(byte, 0))
+                    }
+                })
+                .expect("it's mapped")
+            })
+        } else if let Some(touch) = &mut forks {
+            touch.wait();
+            Active::with(cx, &space, |cx, space| {
+                if matches!(page, Page::WrittenMeanwhile) {
+                    write(cx, space, others, 1).expect("it may be written");
+                }
+                second = Some(fork(cx, space))
+            });
+            touch.come()
+        }
+        cx.meet();
+        let copied = OneEach::counts()[Count::PageCopied as usize] - before;
+        cx.meet();
+        let [one, other, ..] = eight(cx, &space);
+        let want = if writes { 2 } else { 0 };
+        assert_eq!([one, other], [want, was_there], "a write got lost");
+        // Only what the child has too, and only for a write.
+        let want = u64::from(writes) * u64::from(was_there);
+        assert_eq!(copied, want, "copies of one page");
+        for child in [first.flatten(), second].into_iter().flatten() {
+            let [one, other, ..] = eight(cx, &child);
+            let want = [0, was_there];
+            assert_eq!([one, other], want, "a child sees what came after the fork")
+        }
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet();
+        let left = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(left, 0, "a frame stayed behind");
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// A thread forks, and has listed what its child gets. Then another one of the same program touches a page for the first
+/// time, where nothing near it was there. It has to wait until the child has everything. Otherwise the fork would come
+/// to a page that it knows nothing of, and that somebody may write to.
+fn a_touch_waits_for_a_fork(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("a touch comes when a fork is about to flush");
+    /// In the next 2 MiB, or beside the page that is there.
+    const NEW: [usize; 2] = [512 + 3, 1];
+    let mut forks = (cx.cpu.0 == 0).then(|| FLUSH.stays(cx.rounds()));
+    let mut touches = (cx.cpu.0 == 1).then(|| FLUSH.comes(cx.rounds()));
+    let space = Active::shared(cx).leave();
+    for round in 0..cx.rounds() as usize {
+        let new = NEW[round % NEW.len()];
+        if forks.is_some() {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(place(0)), 2 * 512, WRITE).expect("room");
+                write(cx, space, place(0), 1).expect("it may be written");
+            })
+        }
+        cx.meet();
+        if let Some(flush) = &mut forks {
+            let there = Place::Counts(Count::Flush);
+            let child = OneEach::during(there, &mut || flush.stay(), || fork(cx, &space));
+            cx.meet();
+            let was = Active::with(cx, &child, |cx, space| see(cx, space, [0, new]));
+            assert_eq!(was, [1, 0], "a child sees what came after the fork")
+        } else if let Some(flush) = &mut touches {
+            flush.wait();
+            let mut waited = false;
+            let mut come = || {
+                waited = true;
+                flush.come()
+            };
+            Active::with(cx, &space, |cx, space| {
+                OneEach::during(Place::HasToWait, &mut come, || {
+                    write(cx, space, place(new), 2)
+                })
+                .expect("it may be written")
+            });
+            assert!(waited, "a touch begins when a fork is about to flush");
+            cx.meet()
+        } else {
+            cx.meet()
+        }
+        cx.meet();
+        let was = Active::with(cx, &space, |cx, space| see(cx, space, [0, new]));
+        assert_eq!(was, [1, 2], "a write got lost");
         cx.drain();
         cx.meet();
         cx.round_done()

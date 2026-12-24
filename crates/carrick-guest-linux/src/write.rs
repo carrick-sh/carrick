@@ -102,6 +102,8 @@ fn send_all<S: Sys>(
         // It takes everything and looks at nothing.
         What::Null => return Ok(ByteCount::capped(len)),
         What::Stream(to) => to,
+        // 2.5: `pipe2` and this come together.
+        What::Reading(_) | What::Writing(_) => return Err(Early::Unwritten),
     };
     let waits = !file.flags(&mut cx.at).nonblocking || wrong!(NonblockingWaits);
     let until = waits.then(Until::default);
@@ -171,7 +173,7 @@ fn send<S: Sys>(
 /// The first `n` bytes, or as many as there are, and the rest.
 ///
 /// Bare: a count of bytes.
-fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
+pub(crate) fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
     let parts = all.split_at(n.min(all.len()));
     must(parts, "a range is as long as it says")
 }
@@ -190,6 +192,7 @@ fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
             stop("a write ends early only with its thread")
         }
         StreamEnd::Fault => Errno::EFAULT.into(),
+        StreamEnd::NoMemory if wrong!(NoMemoryIsABadPlace) => Errno::EFAULT.into(),
         // A page of the program itself has no memory, so it ends.
         StreamEnd::NoMemory => {
             cx.process().end(&mut cx.at, Kill::OutOfMemory);

@@ -9,10 +9,10 @@ use crate::{
     heap::{Heap, Room},
     space::Front,
 };
-use carrick_arch::{Arch, Frame, PAGE};
+use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, order, wrong,
+    Atomics, Count, Gpa, Racy, StartError, check, index, laid_out, low_byte, must, order, wrong,
 };
 use core::{
     alloc::Layout,
@@ -240,6 +240,10 @@ impl<S: Sys> Frames<S> {
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
         }
+    }
+    /// All that the machine has, whoever has them.
+    pub fn all(&self) -> Pages {
+        Pages(self.table.len())
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
@@ -598,6 +602,11 @@ pub struct Counted<S: Sys> {
 impl<S: Sys> Counted<S> {
     pub fn frame(&self) -> Frame {
         self.frame
+    }
+    /// All that is in it. Whoever else has the frame may write there at the same moment.
+    pub fn bytes(&self) -> Racy<'_> {
+        // SAFETY: the count keeps the frame, and whoever has one never makes a reference to what is in it.
+        unsafe { Racy::new(S::A::window(self.frame), PAGE) }
     }
     /// Does somebody else have the frame, too? If not, whatever the others did with it is over, and this sees it.
     pub fn is_shared(&self) -> bool {

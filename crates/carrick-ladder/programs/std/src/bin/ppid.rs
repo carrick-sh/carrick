@@ -8,9 +8,7 @@
 //!
 //! Deterministic: prints only booleans, never raw pids.
 
-fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
-}
+use conformance_probes::{Child, errno};
 
 fn main() {
     let parent_pid = unsafe { libc::getpid() };
@@ -31,21 +29,17 @@ fn main() {
         unsafe { libc::write(fds[1], bytes.as_ptr() as *const libc::c_void, bytes.len()) };
         unsafe { libc::_exit(0) };
     }
-    if pid < 0 {
-        println!("ppid fork=ERR:{}", errno());
-        return;
-    }
+    let child = Child::of(pid);
 
     unsafe { libc::close(fds[1]) };
     let mut bytes = [0u8; 4];
     let n = unsafe { libc::read(fds[0], bytes.as_mut_ptr() as *mut libc::c_void, bytes.len()) };
-    let mut status: libc::c_int = 0;
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let status = unsafe { child.ended() };
 
     let child_ppid = i32::from_ne_bytes(bytes);
     println!(
         "ppid read_ok={} child_ppid_eq_parent_pid={}",
-        n == 4,
+        n == 4 && status == 0,
         child_ppid == parent_pid,
     );
 }

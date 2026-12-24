@@ -54,9 +54,9 @@ fn stop(machine: Machine) -> Counts {
     let stopped = machine.shutdown_counted(Duration::ZERO);
     stopped.expect("every CPU halts")
 }
-/// The smallest machine that has room for a program. With 2 MiB less, which is one step, it has none. So less than
-/// that is free.
-const SMALL: u64 = 18 << 20;
+/// The smallest machine that has room for a program. With 2 MiB less, which is one step, the kernel's own 3 MiB don't
+/// fit. One of them is for commands, so less than 4 MiB is free.
+const SMALL: u64 = 20 << 20;
 fn listed(name: &str) -> &'static Spec {
     let spec = LINUX.iter().find(|spec| spec.name == name);
     spec.expect("it is on the list")
@@ -263,7 +263,7 @@ fn only_exit(file: &mut [u8]) {
     file[at..][..code.len()].copy_from_slice(code);
 }
 /// Each has given back all that is counted. The heap's own pages aren't, so the machine is a small one: a page of it for
-/// each program would be four times as much as there is.
+/// each program would be twice as much as there is. Half a page would be all of it, so 2,000 come first.
 #[test]
 fn nothing_is_left_after_two_thousand_programs() {
     alone(|| {
@@ -275,8 +275,8 @@ fn nothing_is_left_after_two_thousand_programs() {
             }
             left(&stop(machine))
         };
-        assert_eq!(after(1_000), [0; 3], "frames, pieces and stacks");
         assert_eq!(after(2_000), [0; 3], "frames, pieces and stacks");
+        assert_eq!(after(1_000), [0; 3], "frames, pieces and stacks");
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.
@@ -336,10 +336,11 @@ fn token(program: &str, meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) ->
 /// One CPU asks for the token and has to wait, while the other one is just about to hand it on. Whatever a gate does
 /// wrong between its look and its queue shows only there. Mostly both programs share a CPU, or take turns on two that
 /// never come that close, so a number of passes says nothing, and nor does how often a CPU was woken. Here the toy
-/// counts those moments, and the programs go on until there were enough of them.
+/// arranges it: whoever has to wait keeps the lock until the other one stands in line at it, and so goes first. It counts
+/// those moments, and the programs go on until there were enough of them.
 #[test]
 fn a_token_between_two_cpus() {
-    /// `toy_meets` knows it too. A gate with the gap survives at most about every second meeting.
+    /// `toy_meets` knows it too. A gate with the gap survived one meeting in 100 on KVM.
     const ENOUGH: u32 = 20;
     alone(|| {
         let met = token("toy_meets", |_, _| ());
@@ -498,27 +499,24 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
     let [first, second, _] = args;
     let (first, second) = (first as u32, second as u32);
     match call {
-        Call::ExitGroup => true,
+        Call::Exit | Call::ExitGroup => true,
         Call::Close => first == ERROR,
         Call::Dup2 | Call::Dup3 => second == ERROR,
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        Call::Fstat | Call::Poll | Call::Ppoll => {
+        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Write | Call::Writev | Call::Dup => false,
+        Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
+        // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
+        // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
+        Call::Clone | Call::Fork => false,
         // Nobody has written these.
-        Call::Clone
-        | Call::Fork
-        | Call::Wait4
-        | Call::Waitid
-        | Call::Exit
-        | Call::Getpid
-        | Call::Getppid
-        | Call::Gettid
+        Call::Waitid
         | Call::SchedYield
         | Call::Umask
         | Call::Pipe
@@ -533,7 +531,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::RtSigprocmask
         | Call::Sigaltstack
         | Call::ArchPrctl
-        | Call::SetTidAddress
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq
@@ -548,15 +545,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 5] = [
+    const KINDS: [&[Call]; 6] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
         &[Call::Fcntl],
         &[Call::Fstat, Call::Poll, Call::Ppoll],
+        &[Call::Clone, Call::Fork, Call::Wait4],
     ];
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 5]);
+        let (mut left_out, mut others) = (0, [0; 6]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;
@@ -586,8 +584,8 @@ fn no_random_call_silences_its_program() {
     }
 }
 
-/// Memory that nobody has used before is there as soon as a program writes to it. No CPU leaves the guest for that, and
-/// the kernel does nothing for it either.
+/// Memory that nobody has used before comes when a program writes to it. That's one fault for each page, which our kernel
+/// answers by itself: no CPU leaves the guest for it.
 #[test]
 fn first_touch_makes_no_exit() {
     alone(|| {
@@ -599,8 +597,23 @@ fn first_touch_makes_no_exit() {
         };
         // A word as long as the other, or the first stack is made of fewer pieces, and each is a copy.
         let all = life(&["each"], b"25600 pages\n");
-        let none = life(&["none"], b"00000 pages\n");
-        assert_eq!(all, none, "it isn't the same with the 100 MiB as without");
+        let mut want = life(&["none"], b"00000 pages\n");
+        const PAGES: u64 = 25_600;
+        // Each 2 MiB needs a page table and a block of the set, and the heap has two pieces for those.
+        const AROUND: u64 = 2 * PAGES.div_ceil(512);
+        for (what, more) in [
+            (Count::Fault, PAGES),
+            (Count::FrameOut, PAGES + AROUND),
+            (Count::FrameBack, PAGES + AROUND),
+            (Count::PieceOut, AROUND),
+            (Count::PieceBack, AROUND),
+        ] {
+            want.kernel[what as usize] += more
+        }
+        assert_eq!(
+            all, want,
+            "what the 100 MiB cost, beside what the program does without"
+        );
         leaves_only_for_that(&all, 1);
     })
 }

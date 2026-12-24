@@ -1,0 +1,37 @@
+{
+  "program": "mmapv8align",
+  "arch": "aarch64",
+  "program_sha256": "13655d0dc26c0bdeee957ad54845ee74443afb3471ac8f71c98dc99e28b39992",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 119,
+  "stdout_sha256": "bc97a5b7da9c3d84aaf001349713f16c373b4d41c6e2bbb694b45aaf4e072dfe",
+  "stdout": "mmap_ok=true\nno_low32_success=true\nmadv_dontfork_accepted=true\nprefix_suffix_unmap_ok=true\naligned_part_is_memory=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      64,
+      73,
+      134,
+      215,
+      222,
+      226,
+      233
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

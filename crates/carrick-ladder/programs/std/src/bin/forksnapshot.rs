@@ -4,7 +4,7 @@
 //! fork gives the child the pre-fork value; a shared guest-RAM implementation
 //! leaks the parent's later write into the child.
 
-use conformance_probes::{pipe2, reap, report};
+use conformance_probes::{Child, pipe2, report};
 
 unsafe fn child_observes_after_parent_write(slot: *mut i32, parent_value: i32) -> Option<i32> {
     let (ready_r, ready_w) = pipe2();
@@ -23,6 +23,7 @@ unsafe fn child_observes_after_parent_write(slot: *mut i32, parent_value: i32) -
         );
         libc::_exit(0);
     }
+    let child = Child::of(pid);
 
     libc::close(ready_r);
     libc::close(result_w);
@@ -37,7 +38,7 @@ unsafe fn child_observes_after_parent_write(slot: *mut i32, parent_value: i32) -
         (&mut observed as *mut i32).cast(),
         core::mem::size_of::<i32>(),
     );
-    let (_, status) = reap(pid);
+    let status = child.ended();
     (got == core::mem::size_of::<i32>() as isize
         && libc::WIFEXITED(status)
         && libc::WEXITSTATUS(status) == 0)
