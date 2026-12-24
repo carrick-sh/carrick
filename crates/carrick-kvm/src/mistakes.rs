@@ -8,15 +8,15 @@ carrick_wire::mistakes! {
     IgnoredIsInUse => ["carrick-kvm a_kick_signal_that_is_in_use_is_refused"
         says "nobody handles it"] only_on "x86_64";
     /// `sched_yield` alone, as it was. The thread waits for its turn on the CPU that refuses (#4436).
-    OnlyYields => ["carrick-kvm a_thread_leaves_the_cpu_that_refuses"
+    OnlyYields => ["carrick-kvm leave::tests::a_thread_leaves_the_cpu_that_refuses"
         says "still on the CPU that refuses"] only_on "x86_64";
     /// The thread never comes back to that CPU, and the embedder's mask is lost.
-    KeepsTheSmallMask => ["carrick-kvm a_thread_leaves_the_cpu_that_refuses"
+    KeepsTheSmallMask => ["carrick-kvm leave::tests::a_thread_leaves_the_cpu_that_refuses"
         says "mask isn't what it was"] only_on "x86_64";
     /// Any CPU of the host will do.
-    LeavesTheEmbeddersMask => ["carrick-kvm a_thread_stays_where_the_embedder_wants_it"
+    LeavesTheEmbeddersMask => ["carrick-kvm leave::tests::a_thread_stays_where_the_embedder_wants_it"
         says "outside the mask"] only_on "x86_64";
     /// The embedder has moved the thread meanwhile, and we undo it.
-    PutsBackAnyway => ["carrick-kvm a_mask_that_somebody_sets_meanwhile_stays"
+    PutsBackAnyway => ["carrick-kvm leave::tests::a_mask_that_somebody_sets_meanwhile_stays"
         says "somebody else's mask is gone"] only_on "x86_64";
 }

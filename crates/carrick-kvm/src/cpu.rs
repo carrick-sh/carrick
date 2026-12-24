@@ -110,7 +110,7 @@ impl EntryRefusals {
     fn went(&mut self, to: Result<HostCpu, Stays>) {
         match to {
             Ok(_) => {
-                self.moves += 1;
+                self.moves = self.moves.saturating_add(1);
                 self.stays = None;
             }
             Err(why) => self.stays = Some(why),
@@ -454,10 +454,11 @@ mod tests {
             r.decide(SEVEN, HostCpu(3), KickState::None, start, start);
             went(&mut r);
             let late = start + REFUSAL_LIMIT;
-            match r.decide(SEVEN, HostCpu(3), KickState::None, late, late) {
-                EntryAction::Broken(why) => why,
-                other => panic!("{other:?}"),
-            }
+            let end = r.decide(SEVEN, HostCpu(3), KickState::None, late, late);
+            let EntryAction::Broken(why) = end else {
+                panic!("{end:?}");
+            };
+            why
         };
         let why = end(&mut |r| r.went(Err(Stays::NoOther)));
         assert!(
