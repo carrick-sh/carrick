@@ -168,6 +168,16 @@ fn a_signal_reaches_whom_it_means() {
         assert_eq!(unknown, 0, "somebody has written all of this")
     })
 }
+/// Signals come at any moment: as the one that they mean ends, forks, waits or lets them through. Nobody misses one, and nobody
+/// is left. The program itself sees to it that the two meet.
+#[test]
+fn a_signal_at_any_moment() {
+    alone(|| {
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("strikes"));
+        }
+    })
+}
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
 /// Here is what isn't as on Linux yet. Whoever writes the missing piece takes it out.
 #[test]

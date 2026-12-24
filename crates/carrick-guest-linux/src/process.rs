@@ -170,6 +170,9 @@ pub(crate) fn wait4<S: Sys>(
 }
 fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result<Got, Early> {
     let got = me.process.family.member.waits(&mut cx.at, &cx.me, wants);
+    if got.is_ok() && wrong!(AWaitForgetsTheSignal) {
+        cx.me.word().take_attention();
+    }
     got.map_err(|why| signal::ended(cx, me, why))
 }
 arguments! {

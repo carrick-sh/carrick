@@ -11,8 +11,8 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
+        EXITED, KILLED, PAGE, Part, Slow, THERE, boot_linux, boot_with, code, kill, launch,
+        launch_as, linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -322,7 +322,14 @@ fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
 /// This process and its children are the whole container. Lets go of these places one after the other, each time after all
 /// that can happen has happened. Says what the host has heard of the first process.
 fn goes_through(family: Family, begins: Begin, places: &[u64]) -> Vec<(u32, News)> {
-    let mut host = linux();
+    goes_through_on(linux(), family, begins, places)
+}
+fn goes_through_on(
+    mut host: Host,
+    family: Family,
+    begins: Begin,
+    places: &[u64],
+) -> Vec<(u32, News)> {
     places.iter().for_each(|&at| host.hold(at));
     let mut slow = Slow::new(PAGE);
     launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
@@ -932,6 +939,42 @@ fn a_signal_ends_a_wait_for_a_child() {
         // The first process comes to the third place while its grandchild is still held at the first one.
         let news = goes_through(all, begins, &[SECOND, LATER, FIRST]);
         assert!(news.contains(&(1, EXITED)), "{news:?}")
+    })
+}
+/// A child's own child has ended, and that has ended its wait. It has no CPU yet, because on the only free one another process
+/// computes, and then SIGQUIT comes to it. The wait has an answer, and whoever gives that may not swallow the signal.
+#[test]
+fn a_signal_comes_just_after_a_wait() {
+    const BEFORE: u64 = SECOND;
+    const AFTER: u64 = SECOND + 8;
+    const OTHERS: u64 = SECOND + 16;
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let child = all.here();
+    all.forks(grandchild, 3);
+    all.waits(ANY, 3);
+    all.ends();
+    let other = all.here();
+    all.comes_to(OTHERS);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(BEFORE);
+    all.forks(other, 4);
+    all.comes_to(AFTER);
+    all.asks([KILL, 2, SIGQUIT], ().into());
+    all.waits_for_one_that(2, SIGQUIT);
+    all.waits_for_a_good_one(4);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_signal_comes_just_after_a_wait", || {
+        let news = goes_through_on(boot_linux(2), all, begins, &[BEFORE, FIRST, AFTER, OTHERS]);
+        assert!(
+            news.contains(&(1, EXITED)),
+            "how the parent ended: {news:?}"
+        )
     })
 }
 /// A child wants many random bytes, and SIGQUIT comes in the middle. The call doesn't wait for anybody, so it has to look.
