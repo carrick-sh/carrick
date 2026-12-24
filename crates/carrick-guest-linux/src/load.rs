@@ -110,7 +110,7 @@ where
     let len = stack.len();
     // A launch can't be nearly as long as that, because all of its payload is shorter.
     let room = if wrong!(StackHas128KiB) {
-        len + 32 * PAGE
+        len.saturating_add(32 * PAGE)
     } else {
         STACK.max(len)
     };
