@@ -73,6 +73,12 @@ fn seeks() {
     );
     must(call(CLOSE, [file]));
     say(b"  no such file, and no such whence ", seek(file, 0, 5));
+    title(b"a folder");
+    let folder = opened(c"/same");
+    say(b"  from the end ", seek(folder, 0, 2));
+    say(b"  data ", seek(folder, 0, 3));
+    say(b"  a hole ", seek(folder, 0, 4));
+    must(call(CLOSE, [folder]));
     title(b"an empty file");
     let empty = opened(c"/empty");
     say(b"  data ", seek(empty, 0, 3));
@@ -161,6 +167,44 @@ fn reads() {
         call(READ, [99, room, -1i64 as u64]),
     );
 
+    title(b"read to where no program can have anything");
+    let folder = opened(c"/same");
+    for (words, file, place) in [
+        (&b"  a file"[..], file, 5),
+        (b"  a file, at its end", file, SIZE as i64),
+        (b"  a folder", folder, 0),
+        (b"  not open", 99, 0),
+    ] {
+        title(words);
+        let ask = |words: &[u8], to: u64, len: u64| {
+            // Where nothing is open there is no place either.
+            _ = seek(file, place, 0);
+            say(words, call(READ, [file, to, len]));
+        };
+        ask(b"    a byte ", KERNELS, 1);
+        ask(b"    no byte ", KERNELS, 0);
+        ask(b"    a length below 0 ", KERNELS, i64::MIN as u64);
+        ask(
+            b"    a length below 0, to a good place ",
+            room,
+            i64::MIN as u64,
+        );
+    }
+    must(call(CLOSE, [folder]));
+    title(b"near the last place that there is");
+    let last = i64::MAX as u64;
+    let far = |at: u64, len: u64| call(PREAD64, [file, room, len, at]);
+    say(b"  pread64 at the last one, a byte ", far(last, 1));
+    say(b"  no byte ", far(last, 0));
+    say(b"  one before it, a byte ", far(last - 1, 1));
+    say(b"  one before it, two bytes ", far(last - 1, 2));
+    say(b"  at half of it ", far(1 << 62, 1));
+    let there = seek(file, i64::MAX, 0);
+    say(b"  lseek to the last one fails ", there.min(0));
+    if there >= 0 {
+        say(b"  and read there ", call(READ, [file, room, 1]));
+    }
+
     title(b"pread64");
     must(seek(file, 5, 0));
     let at = |place: u64, len: u64| {
@@ -231,6 +275,27 @@ fn shares() {
     }
     ended(child, 0);
     say(b"  the child has gone to ", seek(file, 0, 1));
+    let said = Pipe::new();
+    let parent = fork();
+    if parent == 0 {
+        let file = opened(c"/greeting");
+        for _ in 0..4 {
+            next(file);
+        }
+        let gone = Pipe::new();
+        if fork() == 0 {
+            // Nobody else has the other end, so this waits until the parent has ended.
+            gone.reader().wait();
+            said.writer().give(next(file));
+            exit(0)
+        }
+        exit(0)
+    }
+    ended(parent, 0);
+    say(
+        b"  a child reads on where its parent was, who has read 4 and is gone ",
+        said.reader().take(),
+    );
     must(call(CLOSE, [file]));
     say(b"  the first number is closed ", next(same));
     must(call(CLOSE, [same]));

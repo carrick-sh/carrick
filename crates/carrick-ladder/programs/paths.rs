@@ -23,6 +23,8 @@ const O_APPEND: u64 = 0o2000;
 /// The kernel sets it by itself on a machine with 64 bits.
 const O_LARGEFILE: u64 = number(0o100000, 0o400000);
 const O_CLOEXEC: u64 = 0o2000000;
+const O_ASYNC: u64 = 0o20000;
+const O_TMPFILE: u64 = 0o20000000 | O_DIRECTORY;
 /// fcntl(2)
 const FCNTL: u64 = number(72, 25);
 const F_DUPFD: u64 = 0;
@@ -314,7 +316,7 @@ fn flags() {
             (b"  O_APPEND ", O_APPEND),
             (b"  O_NONBLOCK ", 0o4000),
             (b"  O_DSYNC ", 0o10000),
-            (b"  O_ASYNC ", 0o20000),
+            (b"  O_ASYNC ", O_ASYNC),
             (b"  O_LARGEFILE ", O_LARGEFILE),
             (b"  O_DIRECTORY ", O_DIRECTORY),
             (b"  O_NOFOLLOW ", O_NOFOLLOW),
@@ -322,7 +324,7 @@ fn flags() {
             (b"  O_CLOEXEC ", O_CLOEXEC),
             (b"  O_SYNC ", 0o4010000),
             (b"  O_PATH ", O_PATH),
-            (b"  O_TMPFILE ", 0o20000000 | O_DIRECTORY),
+            (b"  O_TMPFILE ", O_TMPFILE),
             (b"  half of O_TMPFILE ", 0o20000000),
             (b"  a bit that nobody knows ", 1 << 30),
             (b"  another one ", 1 << 25),
@@ -418,10 +420,28 @@ fn make() {
         ] {
             say(words, opens(open(path, flags)));
         }
+        say(
+            b"  the first of 41 links, and a slash ",
+            opens(open(c"/links/chain/41/", flags)),
+        );
+        say(
+            b"  a name of 256 bytes, and a slash ",
+            opens(open(long(b"/names/", b"x", 256, b"/"), flags)),
+        );
+    }
+    title(b"O_TMPFILE with mode 3, which is neither reading nor writing");
+    for (words, path) in [
+        (&b"  a file "[..], c"/greeting"),
+        (b"  a folder ", c"/same"),
+        (b"  a link to a folder ", c"/links/folder"),
+        (b"  a link to itself ", c"/links/itself"),
+        (b"  nothing ", c"/there is nothing"),
+    ] {
+        say(words, opens(open(path, O_TMPFILE | 3)));
     }
 }
 /// The flags that a descriptor still has: 1 for `O_PATH`, 2 for `O_DIRECTORY`, 4 for `O_NOFOLLOW`, 8 for `O_LARGEFILE`, 16 for `O_CLOEXEC`,
-/// 32 for `O_APPEND`, 64 for `O_WRONLY`, and 128 if there is any other.
+/// 32 for `O_APPEND`, 64 for `O_WRONLY`, 128 for `O_ASYNC`, and 256 if there is any other.
 fn still_has(which: u64) -> i64 {
     let mut flags = must(call(FCNTL, [which, F_GETFL]));
     let mut has = 0;
@@ -433,6 +453,7 @@ fn still_has(which: u64) -> i64 {
         O_CLOEXEC,
         O_APPEND,
         O_WRONLY,
+        O_ASYNC,
     ]
     .into_iter()
     .enumerate()
@@ -440,7 +461,7 @@ fn still_has(which: u64) -> i64 {
         has |= i64::from(flags & flag != 0) << at;
         flags &= !flag;
     }
-    has | i64::from(flags != 0) << 7
+    has | i64::from(flags != 0) << 8
 }
 fn what_a_descriptor_remembers() {
     title(b"the flags that a descriptor still has");
@@ -449,6 +470,7 @@ fn what_a_descriptor_remembers() {
         (b"  a file, O_NOFOLLOW ", c"/greeting", O_NOFOLLOW),
         (b"  a file, O_APPEND ", c"/greeting", O_APPEND),
         (b"  a file, O_CLOEXEC ", c"/greeting", O_CLOEXEC),
+        (b"  a file, O_ASYNC ", c"/greeting", O_ASYNC),
         (b"  a folder ", c"/same", 0),
         (b"  a folder, O_DIRECTORY ", c"/same", O_DIRECTORY),
         (b"  a file, O_PATH ", c"/greeting", O_PATH),
