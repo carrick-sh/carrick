@@ -445,6 +445,10 @@ const LIMITS: [&str; 15] = [
     "stack=8388608:-1",
 ];
 
+/// How much memory a container may have, what the kernel needs for its processes included. The largest honest case takes 130 MB. A
+/// program that goes wrong without one of its calls may not take the machine from the ones beside it.
+const MEMORY: &str = "1g";
+
 /// How often an early record's program runs, one after the other and then all at once.
 const IN_TURN: usize = 10;
 const AT_ONCE: usize = 10;
@@ -460,11 +464,22 @@ const NO_CALL: u32 = 99_999;
 const NEW_RECORDS: Duration = Duration::from_secs(300);
 pub struct NewRecords {
     since: Instant,
+    /// It ends when this goes.
+    _talks: mpsc::Sender<()>,
 }
 impl NewRecords {
+    /// As long as this is there, the log says once a minute who has the machine's memory. It has run out before.
     pub fn begin() -> NewRecords {
+        let (talks, ends) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let minute = Duration::from_secs(60);
+            while ends.recv_timeout(minute) == Err(mpsc::RecvTimeoutError::Timeout) {
+                say_now(&who_has_the_memory())
+            }
+        });
         NewRecords {
             since: Instant::now(),
+            _talks: talks,
         }
     }
     pub fn time_is_up(&self) -> bool {
@@ -516,6 +531,13 @@ fn options(more: &[String]) -> Vec<String> {
     .map(str::to_owned)
     .to_vec();
     all.extend(LIMITS.map(|limit| format!("--ulimit={limit}")));
+    // With swap it could have more.
+    let most = if wrong!(MemoryHasNoLimit) {
+        "8g"
+    } else {
+        MEMORY
+    };
+    all.extend(["memory", "memory-swap"].map(|which| format!("--{which}={most}")));
     all.extend_from_slice(more);
     all
 }
@@ -774,11 +796,22 @@ impl Linux {
         let mut start = Command::new("docker");
         start.args(["start", "--attach", name]);
         let run = watch(start, most);
-        let why_not =
-            docker(Command::new("docker").args(["inspect", "--format", "{{.State.Error}}", name]));
+        let state = "{{.State.OOMKilled}} {{.State.Error}}";
+        let state = docker(Command::new("docker").args(["inspect", "--format", state, name]));
         // This also ends what still runs.
         docker(Command::new("docker").args(["rm", "--force", name]))?;
-        let (run, why_not) = (run?, why_not?);
+        // Memory first: if there was none left, that is why the program didn't end.
+        let state = state?;
+        let why_not = match state.strip_prefix("true") {
+            Some(_) => {
+                return Err(io::Error::other(format!(
+                    "{} takes more than its {MEMORY} of memory",
+                    case.name
+                )));
+            }
+            None => state.trim_start_matches("false").trim_start(),
+        };
+        let run = run?;
         let said = run.stderr.as_deref().unwrap_or_default();
         if !why_not.is_empty() {
             return Err(io::Error::other(format!(
@@ -882,17 +915,72 @@ fn how_busy() -> String {
         "/proc/pressure/cpu",
         "/proc/pressure/io",
         "/proc/pressure/memory",
-        "/proc/meminfo",
     ];
     let said = files.map(|file| match std::fs::read_to_string(file) {
-        // Of the last one, how much memory there is and how much of it is free.
-        Ok(text) => format!(
-            "{file} {}",
-            text.lines().take(3).collect::<Vec<_>>().join(", ")
-        ),
+        Ok(text) => format!("{file} {}", text.lines().collect::<Vec<_>>().join(", ")),
         Err(why) => format!("{file} {why}"),
     });
-    said.join("; ")
+    format!("{}; {}", said.join("; "), who_has_the_memory())
+}
+/// How much memory there is and how much of it is free, and who has the rest. A `tmpfs` and `/dev/shm` belong to no process, and
+/// neither does what the kernel has for itself. proc_meminfo(5) calls these two `Shmem` and `Slab`.
+fn who_has_the_memory() -> String {
+    const LINES: [&str; 6] = [
+        "MemTotal:",
+        "MemFree:",
+        "MemAvailable:",
+        "AnonPages:",
+        "Shmem:",
+        "Slab:",
+    ];
+    let machine = std::fs::read_to_string("/proc/meminfo").map(|text| {
+        let ours = |line: &&str| LINES.iter().any(|key| line.starts_with(key));
+        let ours = text.lines().filter(ours);
+        ours.map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let machine = machine.unwrap_or_else(|why| why.to_string());
+    let processes = match processes() {
+        Ok(all) => {
+            let largest = all.iter().take(3);
+            let largest = largest.map(|(size, name)| format!("{name} {size} kB"));
+            let largest = largest.collect::<Vec<_>>().join(", ");
+            let docker = DOCKERS.map(|name| {
+                let its = all.iter().filter(|(_, its)| its == name);
+                let sizes: Vec<u64> = its.map(|(size, _)| *size).collect();
+                let sum: u64 = sizes.iter().sum();
+                format!("{} {name} {sum} kB", sizes.len())
+            });
+            format!(
+                "the largest processes: {largest}; Docker's: {}",
+                docker.join(", ")
+            )
+        }
+        Err(why) => why.to_string(),
+    };
+    format!("/proc/meminfo {machine}; {processes}")
+}
+/// Docker's own processes, and the command. The kernel keeps 15 letters of a name, so the last one is `containerd-shim-runc-v2`.
+const DOCKERS: [&str; 4] = ["dockerd", "docker", "containerd", "containerd-shim"];
+/// Each process of the machine that has memory: how many kB, and its name. The largest comes first.
+fn processes() -> io::Result<Vec<(u64, String)>> {
+    let mut all = Vec::new();
+    for process in std::fs::read_dir("/proc")? {
+        // Whoever has ended meanwhile has no memory, and what isn't a process has no such file.
+        let Ok(status) = std::fs::read_to_string(process?.path().join("status")) else {
+            continue;
+        };
+        let value = |key| status.lines().find_map(|line| line.strip_prefix(key));
+        let size = value("VmRSS:").and_then(|size| size.trim().strip_suffix(" kB"));
+        let Some(size) = size.and_then(|size| size.parse().ok()) else {
+            continue;
+        };
+        all.push((size, value("Name:").unwrap_or_default().trim().to_owned()))
+    }
+    all.sort_unstable();
+    all.reverse();
+    Ok(all)
 }
 
 /// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
@@ -1065,7 +1153,25 @@ mod tests {
         let why = why.to_string();
         assert!(why.contains("there is no exit"), "{why}");
         assert!(why.contains("/proc/loadavg "), "{why}");
-        assert!(why.contains("MemAvailable"), "{why}")
+        assert!(why.contains("MemAvailable"), "{why}");
+        assert!(why.contains("the largest processes: "), "{why}")
+    }
+    /// If the memory is gone, this says who has it.
+    #[test]
+    fn the_largest_process_is_named() {
+        const MUCH: u64 = 64 << 10;
+        let mut has_much = vec![0u8; (MUCH as usize) << 10];
+        has_much.fill(1);
+        let all = processes().expect("/proc");
+        assert!(all.is_sorted_by(|a, b| a.0 >= b.0), "{all:?}");
+        let me = std::fs::read_to_string("/proc/self/comm").expect("my name");
+        let mine = |(size, name): &(u64, String)| name == me.trim_end() && *size >= MUCH;
+        assert!(all.iter().any(mine), "{all:?}");
+        drop(has_much);
+        let said = who_has_the_memory();
+        for part in ["Shmem: ", "Slab: ", "the largest processes: ", " dockerd "] {
+            assert!(said.contains(part), "{said}")
+        }
     }
 
     /// Records that are committed, of one program each time.

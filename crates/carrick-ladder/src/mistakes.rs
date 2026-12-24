@@ -130,6 +130,9 @@ carrick_wire::mistakes! {
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
+    /// A program that goes wrong takes the memory of the whole machine, and the ones beside it fail.
+    MemoryHasNoLimit => ["carrick-ladder no_program_takes_all_the_memory"
+        says "it got them all"] only_on "x86_64";
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];

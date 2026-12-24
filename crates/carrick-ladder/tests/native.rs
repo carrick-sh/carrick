@@ -726,6 +726,36 @@ fn a_program_that_hangs_is_stopped() {
     }
 }
 
+/// It asks for 2 GB, and for all of its pages at once. The machine has more, and goes on.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn no_program_takes_all_the_memory() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        use std::time::Duration;
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        // mmap(2): it may read and write them, and MAP_PRIVATE, MAP_ANONYMOUS and MAP_POPULATE.
+        let takes = Case {
+            args: match arch {
+                TargetArch::X86_64 => &["call:9,0,80000000,3,8022,ffffffffffffffff,0"],
+                TargetArch::Aarch64 => &["call:de,0,80000000,3,8022,ffffffffffffffff,0"],
+            },
+            ..Case::plain("asks")
+        };
+        let why = match linux.run(&takes, Duration::from_secs(60)) {
+            Ok(run) => panic!("it got them all: {run:?}"),
+            Err(why) => why.to_string(),
+        };
+        assert_eq!(why, "asks takes more than its 1g of memory");
+    }
+}
+
 /// `(line, 4-level (2^47), 5-level (2^56, DERIVED))`.
 ///
 /// DERIVED: the 5-level column is derived from run 51201729112 and `docs.kernel.org` and has not
