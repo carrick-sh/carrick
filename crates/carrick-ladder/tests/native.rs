@@ -182,6 +182,21 @@ fn the_list_is_the_query() {
     assert_eq!(ours, on_the_page(2), "ours, and the page's");
 }
 
+/// GitHub's job `records` asks for two tests by name, and is green if they aren't there or are ignored.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn the_tests_that_ask_linux_are_here() {
+    use carrick_ladder::part::{ASK_LINUX, gone};
+    let list = |more: &[&str]| {
+        let exe = std::env::current_exe().expect("this program");
+        let mut listed = std::process::Command::new(exe);
+        let listed = listed.arg("--list").args(more).output();
+        String::from_utf8(listed.expect("it lists its tests").stdout).expect("names")
+    };
+    assert_eq!(gone(&list(&[])), [""; 0], "no test has this name");
+    assert_eq!(gone(&list(&["--ignored"])), ASK_LINUX, "one is ignored");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {
@@ -189,9 +204,14 @@ fn native_linux_agrees_with_the_record() {
     {
         use carrick_ladder::{
             native::Linux,
+            part::Part,
             programs::{Case, Form, TargetArch},
         };
 
+        let part = Part::of_this_run();
+        if part == Part::Elsewhere {
+            return eprintln!("another job asks Linux about these");
+        }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("a container with our programs");
         let first = |case: &Case| case.form == Form::First;
@@ -199,7 +219,7 @@ fn native_linux_agrees_with_the_record() {
         if arch == TargetArch::X86_64 {
             cases.push(Case::plain("limits"))
         }
-        agrees(&linux, &cases)
+        agrees(&linux, &part.of(cases))
     }
 }
 /// The same for each case of slice 2 in a child of process 1. Most say what they say in process 1, and for those there is only
@@ -486,7 +506,8 @@ fn times_says_what_a_program_did() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            programs::{LINUX, TIMES, TargetArch, committed_path},
+            cpus::{CpuNumber, Known, TwoCpus},
+            programs::{self, TIMES, TargetArch, committed_path},
             times::Run,
         };
         use std::{
@@ -498,6 +519,11 @@ fn times_says_what_a_program_did() {
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
+        // Nobody is tied here. It only has to find two that Linux counts for.
+        let two = TwoCpus {
+            numbers: [0, 1].map(CpuNumber),
+            known: Known::ShareNothing,
+        };
         let time = |program: &Path| {
             let mut times = Command::new(committed_path(&TIMES, arch));
             times.arg(program);
@@ -506,15 +532,18 @@ fn times_says_what_a_program_did() {
         let read = |ran: Output| {
             assert!(ran.status.success(), "{ran:?}");
             let words = String::from_utf8(ran.stdout).expect("text");
-            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+            Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"))
         };
-        for (program, status, bytes) in [
-            ("hello", RecordStatus::Exited(7), 19),
-            ("fault", RecordStatus::Signalled(11), 0),
+        // `forks` wants a number, and says it. Without one it ends with 2.
+        let said = "children that came and went: 3\n".len() as u64;
+        for (program, args, status, bytes) in [
+            ("hello", &[][..], RecordStatus::Exited(7), 19),
+            ("fault", &[], RecordStatus::Signalled(11), 0),
+            ("forks", &["3"], RecordStatus::Exited(0), said),
+            ("forks", &[], RecordStatus::Exited(2), 0),
         ] {
-            let spec = LINUX.iter().find(|spec| spec.name == program);
-            let program = committed_path(spec.expect(program), arch);
-            let run = read(time(&program).output().expect("Linux runs it"));
+            let program = committed_path(programs::named(program), arch);
+            let run = read(time(&program).args(args).output().expect("Linux runs it"));
             assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
         }
         let nothing = time(Path::new("/no/such/program")).output();
@@ -546,7 +575,7 @@ fn times_says_what_a_program_did() {
         let mut words = String::new();
         let output = cat.stdout.as_mut().expect("its output");
         output.read_to_string(&mut words).expect("text");
-        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let run = Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"));
         let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));

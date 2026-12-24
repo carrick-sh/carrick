@@ -1,7 +1,10 @@
 {
   "program": "rewrite",
   "arch": "x86_64",
-  "program_sha256": "3f530536715ec99064c5de8437abe6ebf0528b6a1614d17314e7b40c447caecc",
+  "program_sha256": "0b355b5943a26132a6d77032ab2665ac240735fe20824132df7f3c5ec9040b0f",
+  "args": [
+    "6"
+  ],
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

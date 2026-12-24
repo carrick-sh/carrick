@@ -1,7 +1,10 @@
 {
   "program": "rewrite",
   "arch": "aarch64",
-  "program_sha256": "62204938912526d2ef6a0ce7f4bb2baa7639da93ea2b71e2d1a9c7f075c7a3a9",
+  "program_sha256": "e7d80afb6aabe2309f56c35834f31345714e966835c1f755bdc628840878c65d",
+  "args": [
+    "6"
+  ],
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
