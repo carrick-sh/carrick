@@ -84,16 +84,32 @@ const TOO_SLOW: [(&str, &str); 3] = [
     ("pingpong", "it sends a byte back and forth 120,000 times"),
     ("getrandom", "it fills 32 MiB"),
 ];
-/// The names of those, wherever this runs.
-pub fn too_slow() -> impl Iterator<Item = &'static str> {
+/// Cases that may take longer in `tests/forms.rs` there, and there only, before they count as hanging. This list may get shorter,
+/// never longer.
+const TAKES_LONGER: [(&str, &str); 1] = [(
+    "inherits",
+    "it has some 11,500 processes, one after the other. In a child that took between 10 and 20.1 s on GitHub's Arm machines",
+)];
+/// Is this one of them, on that CPU?
+pub fn takes_longer_here(case: &Case) -> bool {
+    here() && TAKES_LONGER.iter().any(|(name, _)| *name == case.name)
+}
+/// The names on both lists, wherever this runs.
+pub fn slow_ones() -> impl Iterator<Item = &'static str> {
+    too_slow().chain(TAKES_LONGER.into_iter().map(|(name, _)| name))
+}
+/// The names of those that are left out, wherever this runs.
+fn too_slow() -> impl Iterator<Item = &'static str> {
     let old = wrong!(ASlowOneIsNoCase).then_some("ppid");
     TOO_SLOW.into_iter().map(|(name, _)| name).chain(old)
 }
 
 /// Is this one of them, on that CPU?
 pub fn too_slow_here(case: &Case) -> bool {
-    let ours = cfg!(all(target_os = "linux", target_arch = "aarch64"));
-    ours && too_slow().any(|name| name == case.name)
+    here() && too_slow().any(|name| name == case.name)
+}
+fn here() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
 }
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two

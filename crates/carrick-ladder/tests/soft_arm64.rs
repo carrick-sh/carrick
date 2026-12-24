@@ -2,7 +2,7 @@
 //! missing there, and nobody would hear of it.
 use carrick_ladder::{
     programs::{TargetArch, slice_2},
-    soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile, too_slow},
+    soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile, slow_ones},
 };
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -46,11 +46,11 @@ fn each_file_is_on_one_list() {
     assert!(gone.is_empty(), "listed, and not there: {gone:?}");
 }
 
-/// Or it would leave out nothing, and nobody would take it away.
+/// Or the name would do nothing, and nobody would take it away.
 #[test]
 fn whoever_is_too_slow_is_a_case() {
     let cases: BTreeSet<_> = slice_2(TargetArch::Aarch64).map(|case| case.name).collect();
-    let gone: Vec<_> = too_slow().filter(|name| !cases.contains(name)).collect();
+    let gone: Vec<_> = slow_ones().filter(|name| !cases.contains(name)).collect();
     assert!(gone.is_empty(), "no case has these names: {gone:?}");
 }
 
