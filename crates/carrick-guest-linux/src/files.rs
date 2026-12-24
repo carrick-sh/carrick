@@ -264,13 +264,13 @@ fn dup_over<S: Sys>(
     new: Fd,
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
-    let below = me.process.start.open_files(&mut cx.at).soft;
+    let below = me.about().open_files(&mut cx.at).soft;
     let open = &me.process.files.open;
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
 pub(crate) fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
-    let below = me.process.start.open_files(&mut cx.at).soft;
+    let below = me.about().open_files(&mut cx.at).soft;
     Numbers { from, below }
 }
 arguments! {
@@ -424,7 +424,7 @@ fn look<S: Sys>(
     asked: PollList,
     patience: Patience,
 ) -> Result<ReadyCount, Early> {
-    let range = asked.within(me.process.start.open_files(&mut cx.at))?;
+    let range = asked.within(me.about().open_files(&mut cx.at))?;
     let mut all: Array<PollFd, S> = list(cx, range)?;
     let mut ready = 0u32;
     for one in all.iter_mut() {

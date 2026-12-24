@@ -102,4 +102,7 @@ carrick_wire::mistakes! {
     AnExecForgetsWhatWaits => ["carrick-ladder a_new_program_has_the_signals_that_wait" says "carries: not as on Linux"];
     /// The same for a signal that waits for the thread alone.
     AnExecForgetsWhatWaitsForItsThread => ["carrick-ladder a_new_program_has_the_signals_that_wait" says "carries: not as on Linux"];
+    /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
+    AnotherLastSignalIsUnheard => ["carrick-ladder a_childs_last_signal_does_what_a_kill_does"
+        says "how the parent ended"];
 }

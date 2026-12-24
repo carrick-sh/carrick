@@ -654,21 +654,17 @@ fn a_child_has_every_action_of_its_parent() {
         assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
-/// A child has each of its parent's limits, getrlimit(2). For four of them nobody has written a change: `prlimit64`.
+/// A child has each of its parent's limits, getrlimit(2). For two of them nobody has written a change: `prlimit64`.
 /// `a_child_begins_as_its_parent_is` asks real Linux.
 #[test]
 fn a_child_has_every_limit_of_its_parent() {
-    const UNWRITTEN: [u32; 4] = [0, 2, 6, 9];
-    // The two about priorities are 0 already, and nobody can raise them.
-    let new = |what: u32| {
-        [
-            0,
-            if matches!(what, 13 | 14) {
-                0
-            } else {
-                what.into()
-            },
-        ]
+    const UNWRITTEN: [u32; 2] = [2, 9];
+    let new = |what: u32| match what {
+        // So much CPU time nobody ever has. Less isn't written.
+        0 => [1 << 32, 1 << 33],
+        // The two about priorities are 0 already, and nobody can raise them.
+        13 | 14 => [0, 0],
+        _ => [0, what.into()],
     };
     let all_of_them = || (0..16).filter(|what| !UNWRITTEN.contains(what));
     let mut all = Family::new();
@@ -919,19 +915,102 @@ fn half_a_set_is_unwritten() {
         assert_eq!(gaps_of(&all, begins), 3, "short sets were counted")
     })
 }
-/// A child asks its own child to say its end with another signal than SIGCHLD: `clone`. That is unwritten, and there is no child.
-/// With none it's written: `an_orphan_that_had_ended_is_heard` has one.
-#[test]
-fn a_child_with_another_last_signal_is_unwritten() {
-    let mut all = Family::new();
-    let begins = all.here();
-    for signal in [SIGKILL, SIGTERM, 64] {
-        all.asks([CLONE, signal, 0], Errno::ENOSYS.into())
+/// `P_PID`, `WEXITED`, `WNOWAIT` and `__WALL`: it sleeps until this child has ended, whatever that one sends, and leaves it there.
+fn looks_at(child: u32) -> [u64; 3] {
+    const PID: u32 = 1;
+    const HOW: u32 = 4 | 0x0100_0000 | 0x4000_0000;
+    [WAITID, with_a_third(PID, 0), with_a_fourth(child, HOW)]
+}
+impl Family {
+    /// A child that sends this signal when it ends: clone(2).
+    fn clones(&mut self, child: Begin, signal: u64, number: u32) {
+        self.0.push(Step::Call([CLONE, signal, 0]));
+        self.back(child, number)
     }
-    all.waits_for_nobody();
+    /// It waits for this child, whatever that one sends.
+    fn waits_for_any_sort(&mut self, number: u32) {
+        const WALL: u32 = 0x4000_0000;
+        let child = Pid::new(number);
+        self.asks([WAIT4, with_a_third(number, WALL), 0], child.into())
+    }
+}
+/// A child sends another signal than SIGCHLD when it ends, and its parent sleeps in a wait for it. The signal does what it would if
+/// `kill` had sent it. One that would stop the parent is counted, because nothing stops here.
+///
+/// The parent only looks, so its child stays there. If the signal ends the parent, process 1 gets the child.
+#[test]
+fn a_childs_last_signal_does_what_a_kill_does() {
+    let ends = [SIGQUIT, SIGKILL, SIGTERM, 64].map(|signal| (signal, signal, 0));
+    let does_nothing = [Signal::SIGCONT, Signal::SIGURG, Signal::SIGWINCH];
+    let does_nothing = does_nothing.map(|signal| (signal.get().into(), 0, 0));
+    let stops = [(Signal::SIGSTOP.get().into(), 0, 1)];
+    let rows = [&ends[..], &does_nothing, &stops].concat();
+    alone("a_childs_last_signal_does_what_a_kill_does", || {
+        let mut one = OneByOne::new();
+        for (signal, status, gaps) in rows {
+            let mut all = Family::new();
+            let child = all.here();
+            all.ends();
+            let parent = all.here();
+            all.clones(child, signal, 3);
+            // Nobody reads the answer if the signal ends it.
+            all.0.push(Step::Call(looks_at(3)));
+            all.waits_for_any_sort(3);
+            all.ends();
+            let begins = all.here();
+            all.forks(parent, 2);
+            all.waits_for_one_that(2, status);
+            if status != 0 {
+                all.waits_for_a_good_one(3)
+            }
+            all.waits_for_nobody();
+            // It ends nobody that is process 1, not even SIGKILL.
+            all.clones(child, signal, 4);
+            all.waits_for_any_sort(4);
+            all.ends();
+            assert_eq!(one.gaps_of(&all, begins), gaps, "with signal {signal}")
+        }
+        stop(one.host)
+    })
+}
+/// A process holds back what its child sends at its end. It waits then, also if the process ignores it: only SIGCHLD isn't sent at
+/// all to somebody who ignores that. The child has left process 1 an orphan that had ended, so that one gets SIGCHLD as well.
+#[test]
+fn a_last_signal_waits_beside_the_orphans() {
+    const USR1: Signal = Signal::SIGUSR1;
+    let bit = |signal: Signal| 1 << (signal.get() - 1);
+    let waiting = |all: &mut Family, these: u64| {
+        all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+        all.finds(&[these])
+    };
+    let mut all = Family::new();
+    let orphan = all.here();
     all.ends();
-    alone("a_child_with_another_last_signal_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 3, "clones were counted")
+    let child = all.here();
+    all.forks(orphan, 3);
+    all.does(looks_at(3));
+    all.ends();
+    let begins = all.here();
+    all.puts(&[bit(USR1) | bit(Signal::SIGCHLD)]);
+    all.does(hold_back(TAKES, 0));
+    all.clones(child, USR1.get().into(), 2);
+    all.does(looks_at(2));
+    waiting(&mut all, bit(USR1) | bit(Signal::SIGCHLD));
+    all.waits_for_any_sort(2);
+    all.waits_for_a_good_one(3);
+    // Whoever ignores a signal has none waiting, until the next one comes.
+    all.puts(&[1, 0, 0, 0]);
+    all.does(action(USR1, TAKES, 0));
+    all.does(action(Signal::SIGCHLD, TAKES, 0));
+    waiting(&mut all, 0);
+    all.clones(orphan, USR1.get().into(), 4);
+    all.waits_for_any_sort(4);
+    all.forks(orphan, 5);
+    all.waits_for_nobody();
+    waiting(&mut all, bit(USR1));
+    all.ends();
+    alone("a_last_signal_waits_beside_the_orphans", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
 /// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
@@ -1001,10 +1080,12 @@ fn a_core_that_nobody_writes_is_counted() {
         stop(one.host)
     })
 }
-/// `prlimit64` and `get_robust_list` take the caller's own number for the caller. Its parent and its child, dead or alive, are
-/// somebody else. Asking about those is an unwritten case, and nobody gets anything, the caller least of all.
+/// `prlimit64` and `get_robust_list` find the caller by its number, its parent, and its child. A child that has ended still has its
+/// limits, and they can still be changed, until its parent has waited for it. Its robust list has gone, though it had set one.
+///
+/// The programs `prlimit64` and `robust_list` ask real Linux the same, but each part by itself.
 #[test]
-fn a_call_about_a_relative_is_unwritten() {
+fn a_call_about_a_relative_finds_it() {
     let who = |who, new| {
         [
             PRLIMIT64,
@@ -1013,31 +1094,49 @@ fn a_call_about_a_relative_is_unwritten() {
         ]
     };
     let list = |who| [GET_ROBUST_LIST, with_a_third(who, GIVES + 8), GIVES.into()];
-    let first = [0, u64::MAX];
-    let unwritten: Answer = Errno::ENOSYS.into();
-    let asks_both = |all: &mut Family, own: u32, relative: u32| {
-        all.puts(&[0, 0]);
-        all.0.push(Step::Store(GIVES.into(), 7));
-        all.asks(who(relative, TAKES), unwritten);
-        all.asks(list(relative), unwritten);
-        all.finds(&[7]);
-        all.does(who(own, 0));
-        all.finds(&first);
-        all.does(list(own));
-        all.finds(&[0, 24])
+    let sets = |all: &mut Family, one: u32, old: [u64; 2], new: [u64; 2]| {
+        all.puts(&new);
+        all.does(who(one, TAKES));
+        all.finds(&old);
+        all.does(who(one, 0));
+        all.finds(&new)
+    };
+    let has_list = |all: &mut Family, one: u32, at: u64| {
+        all.does(list(one));
+        all.finds(&[at, 24])
     };
     let mut all = Family::new();
     let child = all.here();
-    asks_both(&mut all, 2, 1);
+    // What it has of its parent. A change of its parent's is none of its own.
+    sets(&mut all, 1, [3, 9], [2, 8]);
+    sets(&mut all, 2, [3, 9], [4, 7]);
+    has_list(&mut all, 1, 0x1234);
+    has_list(&mut all, 2, 0);
+    all.does([SET_ROBUST_LIST, 0x5678, 24]);
+    has_list(&mut all, 2, 0x5678);
+    has_list(&mut all, 1, 0x1234);
     all.ends();
     let begins = all.here();
+    sets(&mut all, 1, [0, u64::MAX], [3, 9]);
+    all.does([SET_ROBUST_LIST, 0x1234, 24]);
     all.forks(child, 2);
-    asks_both(&mut all, 1, 2);
+    // It has ended, and nobody has waited for it.
+    all.does(looks_at(2));
+    sets(&mut all, 2, [4, 7], [0, 6]);
+    has_list(&mut all, 2, 0);
+    all.does(who(0, 0));
+    all.finds(&[2, 8]);
+    has_list(&mut all, 0, 0x1234);
     all.waits_for_a_good_one(2);
-    asks_both(&mut all, 1, 2);
+    all.puts(&[1, 1]);
+    for call in [who(2, TAKES), who(2, 0), list(2)] {
+        all.asks(call, Errno::ESRCH.into())
+    }
+    all.does(who(0, 0));
+    all.finds(&[2, 8]);
     all.ends();
-    alone("a_call_about_a_relative_is_unwritten", || {
-        assert_eq!(gaps_of(&all, begins), 6, "calls about others were counted")
+    alone("a_call_about_a_relative_finds_it", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
 /// A child is the last one that has an output, and it ends while its parent sleeps in a wait. The host hears that the output is
@@ -2237,11 +2336,11 @@ struct Short<const LAUNCHES: bool> {
 }
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-/// So often does a fork of this program need memory: five times for its family, what it wants done with its signals among them,
-/// five times for its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's
+/// So often does a fork of this program need memory: six times for its family, what it wants done with its signals and what others may
+/// ask about it among them, five times for its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's
 /// half. That part grows with what the program has touched. Nobody has touched [`OWN`] yet: with that page there would be two
 /// more.
-const PLACES: u32 = 37;
+const PLACES: u32 = 38;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -2275,8 +2374,9 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     }
 }
 /// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
-/// descriptors, once for what it wants done with its signals, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 12;
+/// descriptors, once for what it wants done with its signals, once for what others may ask about it, and twice for what Linux knows of a
+/// process and its thread.
+const ADMITS: u32 = 13;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {

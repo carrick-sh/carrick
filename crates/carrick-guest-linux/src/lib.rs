@@ -8,6 +8,7 @@
 #![warn(unreachable_pub)]
 #![deny(clippy::todo)]
 
+mod about;
 mod args;
 #[cfg(test)]
 mod calls;
@@ -28,6 +29,7 @@ mod signal;
 mod start;
 mod write;
 
+pub use about::first_limit;
 pub use args::{
     Always, Arg, Argument, Arguments, Dup3Fds, Fits, GetrandomBuffer, LengthOf, NotCopied,
     PieceList, Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer,
@@ -40,4 +42,3 @@ pub use linux::Linux;
 pub use load::{Brought, Loader, ROOM as STACK_ROOM, Start, Strings, parse, place};
 use regs::CpuOf;
 pub use regs::{Base, LinuxRegs};
-pub use start::first_limit;

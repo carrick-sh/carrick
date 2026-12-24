@@ -9,7 +9,9 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
-use carrick_linux_abi::{ExitCode, FromArg, Group, SigAction, SigActionFlag, WaitidOptions};
+use carrick_linux_abi::{
+    ExitCode, FromArg, Group, SigAction, SigActionFlag, SignalSet, WaitidOptions,
+};
 use carrick_mem::Bytes;
 use carrick_sync::{Node, Observer};
 use std::{
@@ -42,6 +44,7 @@ fn first_process_of_each(
             drop(first);
             own_errands(&mut at.lend());
             assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+            assert_eq!(ALL.abouts.live(), 0);
         }
     });
 }
@@ -202,6 +205,7 @@ fn families(test: impl Fn(&mut At<'_, Top>, &'static Families<Fake>) + Sync) {
         test(at, &ALL);
         own_errands(&mut at.lend());
         assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+        assert_eq!(ALL.abouts.live(), 0);
     });
 }
 /// A launch has made its family, and fails before the first process begins (#4758).
@@ -293,8 +297,9 @@ fn no_memory_for_a_child() {
                     assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }
             }
-            // Its actions for signals, two pieces for its place with its parent, one for its number, one for the number's place, and itself.
-            assert_eq!(failed, 6, "places where a family needs memory");
+            // Its actions for signals, what others may ask about it, two pieces for its place with its parent, one for its number, one for
+            // the number's place, and itself.
+            assert_eq!(failed, 7, "places where a family needs memory");
         })
     })
 }
@@ -547,7 +552,7 @@ fn ignored_children_leave_nothing() {
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
             let remains = parent.family.known.with(at, |_, at| {
-                (parent.signals).hears_of_a_child(at, None, |_, remains| remains)
+                (parent.signals).hears_of_a_child(at, None, SignalSet::EMPTY, |_, remains| remains)
             });
             assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
             wants_with_sigchld(at, &parent, ChildSignal::Default);

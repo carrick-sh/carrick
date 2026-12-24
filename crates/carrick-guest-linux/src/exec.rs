@@ -138,7 +138,7 @@ where
         args: args.args.read(),
         env: args.env.read(),
     };
-    let stack = me.process.start.limit(&mut cx.at, Resource::Stack).soft;
+    let stack = me.about().limit(&mut cx.at, Resource::Stack).soft;
     // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {

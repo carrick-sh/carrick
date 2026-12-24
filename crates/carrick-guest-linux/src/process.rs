@@ -3,7 +3,9 @@
 //! `family.rs` has who is whose child, and this what a program sees of it. Each declaration has its call's arguments in the
 //! order of its man page.
 use crate::{
-    LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, arguments,
+    LinuxRegs, Place, PlaceInTheChild, PlaceOrNull,
+    about::EVERYBODY,
+    arguments,
     family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
     signal,
@@ -12,8 +14,8 @@ use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, ParentTid, Pid, Session,
-    SigInfo, Signal, Status, Tid, ToGroup, Uid, WaitOptions, WaitStatus, WaitidOptions, WaitsFor,
-    Whom, Word,
+    SigInfo, Signal, Status, Tid, ToGroup, WaitOptions, WaitStatus, WaitidOptions, WaitsFor, Whom,
+    Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
 use carrick_sync::Killed;
@@ -65,8 +67,8 @@ arguments! {
     }
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
-/// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another, and with a child that sends
-/// nothing when it ends. Nobody has written another signal than SIGCHLD.
+/// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another, and with any signal that the
+/// child sends when it ends, or none.
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
 /// The child writes `child_tid` itself, in its own memory.
@@ -82,10 +84,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let flags = args.flags.read();
-    let at_its_end = flags.at_its_end();
-    let is_written =
-        matches!(at_its_end, None | Some(Signal::SIGCHLD)) || wrong!(AnyLastSignalWillDo);
-    if !flags.is_a_fork() || !is_written {
+    if !flags.is_a_fork() {
         return Err(Early::Unwritten);
     }
     let mut regs = cx.regs().clone();
@@ -93,7 +92,7 @@ where
     let at_its_end = if wrong!(EveryCloneIsAFork) {
         Some(Signal::SIGCHLD)
     } else {
-        at_its_end
+        flags.at_its_end()
     };
     new_process(cx, me, regs, at_its_end).map(Tid::first_of)
 }
@@ -235,8 +234,7 @@ fn end_of_one<S: Sys>(
         WaitsFor::Pidfd(_) => return Err(Errno::EBADF.into()),
     };
     match wait(cx, me, Wants { whom, how })? {
-        // Everybody is root until there are users.
-        Got::Child(child, how) => Ok(Some(ChildNews::new(child, Uid(0), how))),
+        Got::Child(child, how) => Ok(Some(ChildNews::new(child, EVERYBODY, how))),
         Got::NotYet => Ok(None),
         Got::Nobody => Err(Errno::ECHILD.into()),
     }

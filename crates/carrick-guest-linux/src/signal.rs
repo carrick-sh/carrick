@@ -10,7 +10,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
-use carrick_kernel::{Cx, Kill, Process, Thread};
+use carrick_kernel::{Cx, Forked, Kill, Process, Thread};
 use carrick_linux_abi::{
     Does, Errno, MaskChange, Pid, SigAction, SigActionFlag, SigStack, Signal, SignalSet, Status,
     Tid, Whom,
@@ -108,6 +108,24 @@ enum Now {
     /// It would stop the process, and nobody has written that.
     Stops,
 }
+impl Now {
+    /// In the hold in which the signal was sent.
+    fn happens_to<S: Sys>(
+        self,
+        at: &mut At<'_, SignalsL>,
+        (process, thread): (&Process<S>, &Thread<S>),
+    ) -> Result<(), Unwritten> {
+        match self {
+            Now::Nothing => {}
+            // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
+            Now::Ends(_) if wrong!(EverySignalIsSigkill) => process.end(at, Kill::Asked),
+            Now::Ends(signal) => process.end_as(at, Status::Signalled(signal).into()),
+            Now::TakeIt => thread.post(at, SIGNAL),
+            Now::Stops => return Err(Unwritten),
+        }
+        Ok(())
+    }
+}
 impl<S: Sys> Signals<S> {
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
         Ok(Signals {
@@ -186,17 +204,16 @@ impl<S: Sys> Signals<S> {
     }
     /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
     /// A handler for it counts as unwritten when it would run, and that is only once nothing holds it back.
-    fn child_has_ended(&mut self) {
+    fn child_has_ended(&mut self) -> Now {
         if wrong!(ChildrenEndUnheard) {
-            return;
+            return Now::Nothing;
         }
         if self.actions.of(Signal::SIGCHLD).handler == SigAction::IGNORE
             && !wrong!(IgnoredSigchldWaits)
         {
-            return;
+            return Now::Nothing;
         }
-        let now = self.gets(Signal::SIGCHLD, To::Process);
-        check(now == Now::Nothing, "SIGCHLD does something")
+        self.gets(Signal::SIGCHLD, To::Process)
     }
     /// What a child leaves behind that ends now and sends SIGCHLD.
     fn what_remains(&mut self) -> Remains {
@@ -354,32 +371,50 @@ impl<S: Sys> OfProcess<S> {
         Ok(since.map(|since| (OfProcess { all }, since)))
     }
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
-    /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and SIGCHLD, if the
-    /// child sends that. So whoever finds the signal finds the child too (#4694, fact 12).
+    /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and what is `sent`. That
+    /// is SIGCHLD, or what this process has asked for with `clone`, or both if orphans come with it. So whoever finds the signal finds
+    /// the child too (#4694, fact 12).
     ///
     /// The child comes first. Slice 5: a handler for the signal ends a wait, and whoever waits for this child gets it all the same.
     ///
-    /// By default the signal does nothing, and so it disturbs nobody. What remains counts at this moment, and never before or after
-    /// (#4694, fact 6).
+    /// By default SIGCHLD does nothing, and so it disturbs nobody. Any other signal does what it would do if `kill` had sent it, and
+    /// most of them end the process (Linux 6.12, x86-64). What remains counts at this moment, and never before or after (#4694,
+    /// fact 6).
+    ///
+    /// `runs` is what the process runs on.
     pub(crate) fn hears_of_a_child<T>(
         &self,
         at: &mut At<'_, FamilyL>,
-        sends: Option<Signal>,
+        runs: Option<&Forked<S>>,
+        sent: SignalSet,
         enters: impl FnOnce(&mut At<'_, SignalsL>, Remains) -> T,
     ) -> T {
         self.all.with(at, |all, at| {
             let remains = all.what_remains();
-            let mut tells = || {
-                if sends == Some(Signal::SIGCHLD) {
-                    all.child_has_ended()
+            let mut tells = |at: &mut At<'_, SignalsL>| {
+                let mut rest = sent;
+                while let Some(signal) = rest.lowest() {
+                    rest = rest.without(signal.into());
+                    let now = match signal {
+                        Signal::SIGCHLD => all.child_has_ended(),
+                        _ if wrong!(AnotherLastSignalIsUnheard) => Now::Nothing,
+                        _ => all.gets(signal, To::Process),
+                    };
+                    if now == Now::Nothing {
+                        continue;
+                    }
+                    let its = must(runs, "whoever has children runs");
+                    if now.happens_to(at, (&its.process, &its.thread)).is_err() {
+                        S::count(Count::UnknownCall)
+                    }
                 }
             };
             if wrong!(TheSignalComesFirst) {
-                tells();
+                tells(at);
                 return enters(at, remains);
             }
             let entered = enters(at, remains);
-            tells();
+            tells(at);
             entered
         })
     }
@@ -398,21 +433,12 @@ impl<S: Sys> OfProcess<S> {
     fn gets<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        (process, thread): (&Process<S>, &Thread<S>),
+        its: (&Process<S>, &Thread<S>),
         signal: Signal,
         to: To,
     ) -> Result<(), Unwritten> {
-        self.all.with(at, |all, at| {
-            match all.gets(signal, to) {
-                Now::Nothing => {}
-                // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
-                Now::Ends(_) if wrong!(EverySignalIsSigkill) => process.end(at, Kill::Asked),
-                Now::Ends(signal) => process.end_as(at, Status::Signalled(signal).into()),
-                Now::TakeIt => thread.post(at, SIGNAL),
-                Now::Stops => return Err(Unwritten),
-            }
-            Ok(())
-        })
+        self.all
+            .with(at, |all, at| all.gets(signal, to).happens_to(at, its))
     }
 }
 /// The signal would stop the process.
@@ -432,7 +458,7 @@ pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
 /// The signal ends the process here and now. Linux also writes what the program had in its memory into a file, if it's such a
 /// signal and `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
 fn ends_of<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    let may = me.process.start.may_leave_a_core(&mut cx.at);
+    let may = me.about().may_leave_a_core(&mut cx.at);
     if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
         S::count(Count::UnknownCall)
     }

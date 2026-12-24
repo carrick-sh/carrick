@@ -145,4 +145,11 @@ carrick_wire::mistakes! {
     GroupMissesTheNewChild => [
         "carrick-ladder a_signal_to_everybody_beside_a_fork" says "there is a new child",
         "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
+    /// A program asks for its child's limits, or sets them, and it's its own that it reads and changes.
+    EverybodyIsTheCaller => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
+    /// A child has ended, and its parent hears that nobody has its number. It hasn't waited for it yet.
+    TheDeadHaveNoLimits => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
+    /// A child of process 1 sends SIGUSR1 at its end and leaves an orphan that had ended. Process 1 hears only of the first.
+    ItsOwnSignalHidesTheOrphans => ["carrick-ladder a_last_signal_waits_beside_the_orphans"
+        says "how the parent ended"];
 }
