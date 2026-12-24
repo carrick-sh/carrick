@@ -6,7 +6,7 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Error, Kept, LaunchSpec, Machine, Running, StartError, Stdio, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
@@ -38,7 +38,7 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 };
 
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(30);
+const LIMIT: HangLimit = HangLimit::secs(30);
 fn alone(test: impl FnOnce() + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
@@ -51,7 +51,7 @@ fn with_cpus(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
     // Less than the whole test has. So a start that hangs always says so itself, and not now one, now the other.
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 fn program(name: &str) -> LaunchSpec {
     let spec = PROGRAMS.iter().find(|spec| spec.name == name);
@@ -334,7 +334,7 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         drop(running);
         // Longer than the test has. At the end of this time the kernel kills the program, and nobody would see that it hangs.
         let counts = machine
-            .shutdown_counted(LIMIT * 100)
+            .shutdown_counted(LIMIT.time() * 100)
             .expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -557,7 +557,7 @@ fn a_kill_ends_the_grace() {
         // Or the kill may come first on a busy machine, and then it never started.
         running.loaded().expect("it has loaded");
         let other = machine.clone();
-        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT * 100));
+        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100));
         // The kernel never sees this one, but the machine says when it takes no more.
         let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
         while !matches!(other.run(too_long()), Err(Error::Stopped)) {
@@ -662,7 +662,7 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         storm(|which, n| in_a_storm(&machine, which, n));
         // Whoever has lost its reader may still run, and has to end by itself.
         let counts = machine
-            .shutdown_counted(LIMIT * 100)
+            .shutdown_counted(LIMIT.time() * 100)
             .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -711,7 +711,9 @@ fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
         drop(running);
         return false;
     }
-    let output = match running.wait_with_output() {
+    let output = running.wait_with_output();
+    step();
+    let output = match output {
         // The chains take all there is.
         Err(Error::NotStarted(StartError::NoMemory)) => return false,
         output => output.expect("it ends"),
@@ -775,7 +777,7 @@ fn a_machine_has_enough_memory_or_is_refused() {
         for cpus in [1, 2, 64] {
             let start = |kernel, memory| {
                 let machine = Machine::builder(System::from_kernel_file(kernel));
-                machine.cpus(cpus).memory(memory).start(LIMIT / 2)
+                machine.cpus(cpus).memory(memory).start(LIMIT.time() / 2)
             };
             let least = |kernel, memory| match start(kernel, memory).err() {
                 Some(Error::TooLittleMemory { least }) => least,
