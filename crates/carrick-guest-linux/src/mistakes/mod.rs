@@ -2,9 +2,22 @@
 mod args;
 mod descriptors;
 mod door;
+mod files;
 mod linux;
 mod load;
+mod regs;
 mod signal;
 mod start;
 mod write;
-carrick_wire::mistakes_of!(args, descriptors, door, linux, load, signal, start, write);
+carrick_wire::mistakes_of!(
+    args,
+    descriptors,
+    door,
+    files,
+    linux,
+    load,
+    regs,
+    signal,
+    start,
+    write
+);

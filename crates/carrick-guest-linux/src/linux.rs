@@ -1,5 +1,7 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
-use crate::{LinuxRegs, door, family, files, memory, pipe, place, signal, start};
+use crate::{
+    LinuxRegs, descriptors::OpenFile, door, family, files, memory, pipe, place, signal, start,
+};
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
@@ -8,22 +10,24 @@ use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
 use core::fmt::Write;
 
-/// For one kernel. A program can write, say and hear what it will need before its `main`, and end.
+/// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
+    files: Pool<OpenFile<S>>,
 }
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
         Linux {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
+            files: Pool::new::<S>(),
         }
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     fn name(&self) -> PersonalityName {
         LINUX
@@ -39,12 +43,10 @@ where
         } else {
             payload.features
         };
-        let [_, out, err] = what.stdio.clone();
         let process = LinuxProcess {
             features,
-            out: [out, err],
             family: Default::default(),
-            files: Default::default(),
+            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
             signal: signal::OfProcess::new(at)?,
@@ -114,7 +116,7 @@ impl<S: Sys> Pooled for LinuxThread<S> {
 }
 impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
@@ -149,8 +151,6 @@ fn signal(t: Trouble) -> Signal {
 pub(crate) struct LinuxProcess<S: Sys> {
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
-    /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
-    pub(crate) out: [Option<Ref<Stream<S>>>; 2],
     pub(crate) family: family::OfProcess,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
@@ -162,7 +162,11 @@ impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
-    fn ending(&self, _: &mut LastOut<'_, S>, _: End) {}
+    fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
+        if !wrong!(AnEndLeavesFilesOpen) {
+            self.files.open.close_all(&mut last.at())
+        }
+    }
     #[expect(clippy::todo, reason = "slice 5: signals")]
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
         todo!("slice 5: SIGINT and SIGTERM")

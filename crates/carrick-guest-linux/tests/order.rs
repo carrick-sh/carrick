@@ -1,6 +1,6 @@
 //! Which mistake Linux finds first, for each declaration that has more than one error, and what it has done by then. The
-//! comments above the declarations say the same. Whoever writes a call moves its rows to `carrick-ladder/tests/linux.rs`,
-//! where carrick answers them too.
+//! comments above the declarations say the same. Whoever writes a call moves its rows to a program in `carrick-ladder`, where
+//! carrick answers them too. `descriptors` has them for the calls in `files` and `write`.
 //!
 //! It runs on x86-64 in `checks` and on arm64 in `native-arm64`. It's the only test in this file, because it changes its
 //! own process, and wants no children but its own.
@@ -10,16 +10,14 @@ use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
 use libc::*;
-use std::{fs::File, os::fd::AsRawFd};
 
 /// In the kernel's half on both CPUs, so nothing can be there.
 const BAD: u64 = 0xffff_8000_0000_0000;
 const MINUS: u64 = u64::MAX;
 /// No process has it: Linux counts to 2²² at most.
 const NOBODY: u64 = 0x7fff_fff0;
-/// No signal, no resource, no command and no way to change a mask.
+/// No signal, no resource, and no way to change a mask.
 const NONE: u64 = 9999;
-const MANY: u64 = 1 << 30;
 
 /// The answer, or the error below 0.
 fn ask<const N: usize>(call: u32, args: [u64; N]) -> i64 {
@@ -57,102 +55,6 @@ fn linux_finds_mistakes_in_this_order() {
             wrong.push(format!("{what}: {says}, and not {want}"));
         }
     };
-    let null = File::open("/dev/null").expect("everybody's");
-    let fd = null.as_raw_fd() as u64;
-    let (now, before_1970) = ([0u64, 0], [0u64, MINUS]);
-
-    row(
-        "read: descriptor, buffer",
-        ask(host::SYS_READ, [MINUS, BAD, 1]),
-        -EBADF,
-    );
-    row(
-        "fstat: descriptor, place",
-        ask(host::SYS_FSTAT, [MINUS, BAD]),
-        -EBADF,
-    );
-    let writev = |fd, count| ask(host::SYS_WRITEV, [fd, BAD, count]);
-    row("writev: descriptor, count", writev(MINUS, MANY), -EBADF);
-    row("writev: count, list", writev(1, MANY), -EINVAL);
-    let dup3 = |old, new, flags| ask(host::SYS_DUP3, [old, new, flags]);
-    row(
-        "dup3: flags, descriptors",
-        dup3(MINUS, MINUS - 1, 1),
-        -EINVAL,
-    );
-    row(
-        "dup3: the same, descriptors",
-        dup3(MINUS, MINUS, 0),
-        -EINVAL,
-    );
-    row("dup3: two bad ones", dup3(MINUS, MINUS - 1, 0), -EBADF);
-    row(
-        "dup3: the low half counts",
-        dup3(fd, 1 << 32 | fd, 0),
-        -EINVAL,
-    );
-    #[cfg(target_arch = "x86_64")]
-    row(
-        "dup2: the same",
-        ask(host::SYS_DUP2, [MINUS, MINUS]),
-        -EBADF,
-    );
-    row(
-        "fcntl: descriptor, command",
-        ask(host::SYS_FCNTL, [MINUS, NONE]),
-        -EBADF,
-    );
-    row("fcntl: command", ask(host::SYS_FCNTL, [fd, NONE]), -EINVAL);
-
-    let ppoll = |count, time, mask, len| ask(host::SYS_PPOLL, [BAD, count, time, mask, len]);
-    row(
-        "ppoll: time, mask",
-        ppoll(MANY, at(&before_1970), BAD, 8),
-        -EINVAL,
-    );
-    row("ppoll: time, length", ppoll(MANY, BAD, BAD, 7), -EFAULT);
-    row(
-        "ppoll: length, mask",
-        ppoll(MANY, at(&now), BAD, 7),
-        -EINVAL,
-    );
-    row("ppoll: mask, count", ppoll(MANY, at(&now), BAD, 8), -EFAULT);
-    row("ppoll: count, list", ppoll(MANY, at(&now), 0, 8), -EINVAL);
-    row(
-        "ppoll: no mask, any length",
-        ppoll(0, at(&now), 0, 7),
-        -EFAULT,
-    );
-
-    let readable = PROT_READ as u64;
-    let own = (MAP_PRIVATE | MAP_ANONYMOUS) as u64;
-    let zeros = ask(host::SYS_MMAP, [0, 4096, readable, own, MINUS, 0]);
-    assert!(zeros > 0);
-    let no_list = [0, 0, zeros as u64, 0, 0];
-    row(
-        "ppoll: a time that can only be read",
-        ask(host::SYS_PPOLL, no_list),
-        0,
-    );
-    let (mut pipe, mut time) = ([0i32; 2], [1000u64, 0]);
-    assert_eq!(ask(host::SYS_PIPE2, [into(&mut pipe), 0]), 0);
-    // There is room to write, so it answers at once.
-    let writable = [pollfd {
-        fd: pipe[1],
-        events: POLLOUT,
-        revents: 0,
-    }];
-    let one = [at(&writable), 1, into(&mut time), 0, 0];
-    row("ppoll: one is ready", ask(host::SYS_PPOLL, one), 1);
-    row(
-        "ppoll: and the rest of the time is there",
-        i64::from(time[0] < 1000),
-        1,
-    );
-    for end in pipe {
-        assert_eq!(ask(host::SYS_CLOSE, [end as u64]), 0);
-    }
-
     let pipe2 = |to, flags| ask(host::SYS_PIPE2, [to, flags]);
     row("pipe2: flags, place", pipe2(BAD, 1), -EINVAL);
     let mut limit = [0u64; 2];

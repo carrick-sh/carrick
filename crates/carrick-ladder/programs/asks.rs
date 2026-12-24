@@ -16,6 +16,7 @@
 //! | `named:K` | writes the string that the entry with key K points to, and a newline |
 //! | `features` | writes EDX of CPUID's function 1 as if a call had answered it, on x86-64 |
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
+//! | `fs:X`, `gs:X` | writes the 8 bytes at X behind where that segment begins, on x86-64 |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
 //! | `undefined`, `breakpoint`, `privileged`, and on x86-64 `divide`, `float`, `step`, `gate` | that fault |
 //!
@@ -231,6 +232,18 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"write" => asm!("mov byte ptr [{}], 1", in(reg) x),
             #[cfg(target_arch = "x86_64")]
             b"jump" => asm!("jmp {}", in(reg) x),
+            #[cfg(target_arch = "x86_64")]
+            b"fs" => {
+                let there: u64;
+                asm!("mov {}, fs:[{}]", out(reg) there, in(reg) x);
+                write(1, &there.to_ne_bytes())
+            }
+            #[cfg(target_arch = "x86_64")]
+            b"gs" => {
+                let there: u64;
+                asm!("mov {}, gs:[{}]", out(reg) there, in(reg) x);
+                write(1, &there.to_ne_bytes())
+            }
             #[cfg(target_arch = "x86_64")]
             b"stack" => asm!("mov rsp, {}", "push rax", "ud2", in(reg) x),
             #[cfg(target_arch = "x86_64")]
