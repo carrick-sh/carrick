@@ -1,10 +1,10 @@
 {
   "program": "threadspawn",
   "arch": "x86_64",
-  "program_sha256": "f5a4ea5c9507acf393698763a50c6205c281e3a3eaec43ae1eed1de1d5291422",
+  "program_sha256": "217acdb0d7dd4ea980c638aff3189799ad2b98f2cd982c77c8f8ad699fa66dc1",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
     "noticed": [
       1,
       7,
