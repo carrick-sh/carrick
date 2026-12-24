@@ -298,6 +298,7 @@ const SLICE_5: Early = Early {
         linux("getitimer"),
         linux("kill"),
         linux("kill_everyone"),
+        linux("mprotect_exec"),
         linux("pidfd_open"),
         linux("poll"),
         linux("rt_sigaction"),
@@ -307,9 +308,10 @@ const SLICE_5: Early = Early {
         linux("rt_sigtimedwait"),
         linux("select"),
         linux("sigaltstack"),
+        linux("sigframe"),
         linux("signalfd4"),
-        linux("timerfd_create"),
         linux("sigpipe"),
+        linux("timerfd_create"),
         linux("tkill"),
         linux("wait4"),
     ],
@@ -379,6 +381,12 @@ const SLICE_5: Early = Early {
             name: "kill_everyone-init",
             args: &["init"],
             ..Case::plain("kill_everyone")
+        },
+        Case::plain("mprotect_exec"),
+        Case {
+            name: "mprotect_exec-others",
+            args: &["others"],
+            ..Case::plain("mprotect_exec")
         },
         Case::plain("pidfd_open"),
         Case {
@@ -475,6 +483,7 @@ const SLICE_5: Early = Early {
             args: &["handler"],
             ..Case::plain("sigaltstack")
         },
+        Case::plain("sigframe"),
         Case::plain("signalfd4"),
         Case {
             name: "signalfd4-others",
@@ -486,13 +495,13 @@ const SLICE_5: Early = Early {
             args: &["read"],
             ..Case::plain("signalfd4")
         },
+        Case::plain("sigpipe"),
         Case::plain("timerfd_create"),
         Case {
             name: "timerfd_create-expires",
             args: &["expires"],
             ..Case::plain("timerfd_create")
         },
-        Case::plain("sigpipe"),
         Case::plain("tkill"),
         Case {
             name: "tkill-threads",
