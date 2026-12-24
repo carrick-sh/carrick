@@ -26,7 +26,8 @@ pub struct Early {
 pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
 /// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
-/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0 is no mistake.
+/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
+/// is no mistake.
 pub const CPUS_DIFFER: &[&str] = &[
     "epoll-old",
     "getitimer-alarm",
