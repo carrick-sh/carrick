@@ -1,7 +1,7 @@
 //! Only in the trial: how long each test of the files that aren't on the list takes, with one stop for each TLBI or each DSB.
 use std::{env, process::Command, time::{Duration, Instant}};
 
-const FIRST: [&str; 4] = ["children", "code", "shared", "space"];
+const FIRST: [&str; 3] = ["children", "space", "shared"];
 const SECOND: [&str; 3] = ["kernel_family", "kernel_programs", "ladder"];
 fn cargo(file: &str) -> Command {
     let mut cargo = Command::new("cargo");
@@ -14,19 +14,19 @@ fn main() {
     for file in files {
         let build = cargo(file).args(["--no-run", "--message-format=json"]).output().unwrap();
         let text = String::from_utf8_lossy(&build.stdout).into_owned();
-        let exe = text.lines().filter_map(|l| l.split("\"executable\":\"").nth(1)).filter_map(|l| l.split('"').next()).last();
+        let exe = text.lines().filter_map(|l| l.split("\"executable\":\"").nth(1)).filter_map(|l| l.split('"').next()).find(|l| l.contains(&format!("/deps/{file}-")));
         let Some(exe) = exe else { println!("TRIAL {file} not built {}", String::from_utf8_lossy(&build.stderr)); continue };
         let list = Command::new(exe).args(["--list"]).output().unwrap();
         for test in String::from_utf8_lossy(&list.stdout).lines().filter_map(|l| l.strip_suffix(": test")) {
-            for dsb in ["0", "1"] {
+            for dsb in ["0"] {
                 if begin.elapsed() > Duration::from_secs(480) { println!("TRIAL {file} {test} no turn"); break }
                 let since = Instant::now();
-                let end = Command::new("timeout").args(["-k", "5", "45", exe, "--exact", test, "--nocapture"]).current_dir("crates/carrick-ladder").env("TRIAL_DSB", dsb).output().unwrap();
+                let end = Command::new("timeout").args(["-k", "5", "45", exe, "--exact", test, "--nocapture"]).current_dir(env!("CARGO_MANIFEST_DIR")).env("TRIAL_DSB", dsb).output().unwrap();
                 let how = match end.status.code() { Some(0) => "ok", Some(124) => "SLOW", _ => "FAILED" };
                 println!("TRIAL {file} {test} dsb={dsb} {how} {:.1}", since.elapsed().as_secs_f64());
                 if how == "FAILED" {
                     let text = String::from_utf8_lossy(&end.stderr).into_owned() + &String::from_utf8_lossy(&end.stdout);
-                    text.lines().filter(|l| l.contains("panicked") || l.contains("done=") || l.contains("waiting")).take(4).for_each(|l| println!("  WHY {l}"));
+                    text.lines().filter(|l| l.contains("panicked") || l.contains("done=") || l.contains("waiting")).take(3).for_each(|l| println!("  WHY {l}"));
                 }
             }
         }
