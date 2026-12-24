@@ -9,4 +9,6 @@ carrick_wire::mistakes! {
     /// A child asks for its parent's number, and hears that this is outside its container.
     NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
         says "what two processes hear"];
+    /// `waitid` finds no child, and leaves the place for its news as it was. Linux writes zeros there.
+    NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
 }

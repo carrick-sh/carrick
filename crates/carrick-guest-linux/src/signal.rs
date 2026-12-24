@@ -6,13 +6,14 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{NobodyThere, process_of},
+    family::{Found, Remains, process_of},
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
-use carrick_kernel::{Cx, Forked, Kill, Process, Thread};
+use carrick_kernel::{Cx, Kill, Process, Thread};
 use carrick_linux_abi::{
-    Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
+    Does, Errno, MaskChange, SigAction, SigActionFlag, SigStack, Signal, SignalSet, Status, Tid,
+    Whom,
 };
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{Alert, Alerts, At, Ended, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
@@ -231,7 +232,9 @@ impl<S: Sys> OfProcess<S> {
         let mut copy = Signals::new(at, false)?;
         self.all.with(at, |all, _| {
             for signal in Signal::all() {
-                *copy.actions.of(signal) = *all.actions.of(signal)
+                if !wrong!(AChildIgnoresNothing) {
+                    *copy.actions.of(signal) = *all.actions.of(signal)
+                }
             }
             copy.held_back = all.held_back;
             if wrong!(ChildInheritsWhatWaits) {
@@ -244,6 +247,24 @@ impl<S: Sys> OfProcess<S> {
     /// Its child sends it SIGCHLD. By default that does nothing, and so it disturbs nobody.
     pub(crate) fn child_has_ended(&self, at: &mut At<'_, FamilyL>) {
         self.all.with(at, |all, _| all.child_has_ended())
+    }
+    /// The process wants this done with the signal from now on. Gives back what it wanted before.
+    pub(crate) fn wants(&self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
+        self.all.with(at, |all, _| all.wants(signal, new))
+    }
+    /// What a child leaves behind that ends now and sends SIGCHLD. It counts when the child ends, and never before or after (#4694,
+    /// fact 6).
+    pub(crate) fn what_remains<H: Level>(&self, at: &mut At<'_, H>) -> Remains {
+        let action = self.all.with(at, |all, _| *all.actions.of(Signal::SIGCHLD));
+        if action.handler == SigAction::IGNORE || action.flags.has(SigActionFlag::NOCLDWAIT) {
+            Remains::Nothing
+        } else {
+            Remains::Status
+        }
+    }
+    /// Whether the thread has any to take before it goes on.
+    pub(crate) fn has_any<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.all.with(at, |all, _| all.has_any())
     }
     /// One of its container's programs sends it a signal, or it does so itself. These are its process and the thread.
     fn gets<H: Level>(
@@ -280,19 +301,19 @@ pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
         cx.end_process(Status::Signalled(signal).into())
     }
 }
+/// A call can't go on because of a signal. Whoever tells the thread of one does so only if it ends the process.
+pub(crate) fn ends_it<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
+    look(cx, me);
+    let ends = cx.me.word().alive().is_err();
+    check(ends, "a signal has ended a call, and the program goes on");
+    Early::Dying
+}
 /// What a call does whose wait has ended without a result.
 pub(crate) fn ended<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: Ended) -> Early {
     match why {
         Ended::Killed(_) => Early::Dying,
         // Until handlers run, whatever disturbs a wait ends the process. So nobody reads an answer.
-        Ended::Attention(_) => {
-            look(cx, me);
-            check(
-                cx.me.word().alive().is_err(),
-                "a signal has ended a wait, and the program goes on",
-            );
-            Early::Dying
-        }
+        Ended::Attention(_) => ends_it(cx, me),
         Ended::TimedOut => stop("no call has a time limit yet"),
     }
 }
@@ -366,36 +387,42 @@ arguments! {
     }
 }
 /// kill(2). It answers before the other one has ended. But a program that ends itself never hears an answer.
-///
-/// So far it reaches one process, by its number.
 pub(crate) fn kill<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: KillArgs,
 ) -> Result<(), Early> {
-    let Whom::One(whom) = args.whom.read()? else {
-        return Err(Early::Unwritten);
-    };
+    let whom = args.whom.read()?;
     send(cx, me, whom, args.signal.read(), To::Process)
 }
-/// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there.
+/// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there, and does
+/// nothing with it.
 fn send<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    whom: Pid,
+    whom: Whom,
     signal: Result<Option<Signal>, Errno>,
     to: To,
 ) -> Result<(), Early> {
-    let tell = |at: &mut At<'_, FamilyL>, all: &OfProcess<S>, it: &Forked<S>| match signal {
-        Ok(Some(signal)) => all.gets(at, (&it.process, &it.thread), signal, to),
-        Ok(None) | Err(_) => Ok(()),
-    };
-    let member = &me.process.family.member;
-    let sent = member.tells(&mut cx.at, whom, tell);
-    let sent = sent.map_err(|NobodyThere| Errno::ESRCH)?;
+    let mut sent = Ok(());
+    let anybody = me
+        .process
+        .family
+        .member
+        .means(&mut cx.at, whom, |at, _, found| {
+            if let (Ok(Some(signal)), Found::Lives { member, runs }) = (signal, found) {
+                let its = must(runs, "somebody runs before the first process has a thread");
+                let its = (&*its.process, &*its.thread);
+                if let Err(why) = member.signals.gets(at, its, signal, to) {
+                    sent = Err(why)
+                }
+            }
+        });
+    if !anybody {
+        return Err(Errno::ESRCH.into());
+    }
     signal?;
-    sent.unwrap_or(Ok(()))?;
-    Ok(())
+    Ok(sent?)
 }
 arguments! {
     pub(crate) struct TkillArgs {
@@ -411,7 +438,7 @@ pub(crate) fn tkill<S: Sys>(
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
     let process = process_of(thread).ok_or(Errno::ESRCH)?;
-    send(cx, me, process, args.signal.read(), To::Thread)
+    send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -430,7 +457,7 @@ pub(crate) fn tgkill<S: Sys>(
     let (first, thread) = (args.process.read()?, args.thread.read()?);
     let process = process_of(thread).filter(|process| Tid::first_of(*process) == first);
     let process = process.ok_or(Errno::ESRCH)?;
-    send(cx, me, process, args.signal.read(), To::Thread)
+    send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {
@@ -456,10 +483,10 @@ pub(crate) fn rt_sigaction<S: Sys>(
     if new.is_some() && SignalSet::unstoppable().has(signal) {
         return Err(Errno::EINVAL.into());
     }
-    let old = me.signals().all.with(&mut cx.at, |all, _| match new {
-        Some(new) => all.wants(signal, new.kept()),
-        None => *all.actions.of(signal),
-    });
+    let old = match new {
+        Some(new) => me.signals().wants(&mut cx.at, signal, new.kept()),
+        None => (me.signals().all).with(&mut cx.at, |all, _| *all.actions.of(signal)),
+    };
     if let Some(to) = args.old.read() {
         to.put(cx, old)?
     }

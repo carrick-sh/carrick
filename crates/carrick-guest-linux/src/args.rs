@@ -20,8 +20,8 @@ use crate::linux::Early;
 use carrick_arch::UserVa;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal,
-    Rlimit, WaitKind, WaitsFor, Word,
+    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd,
+    Refusal, Rlimit, SigInfo, WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -299,8 +299,7 @@ impl<T: Record> Place<T> {
             sent(record, |from| to.put(at, me, from))
         })
     }
-    /// Both ways, so that a page without memory ends the program both times. Only `put` can meet one until there is a
-    /// fork: a program's own pages have their tables from the start, and a child's don't.
+    /// Both ways, so that a page without memory ends the program both times.
     fn copy<S: Sys, R>(
         &self,
         cx: &mut Cx<'_, S>,
@@ -308,6 +307,35 @@ impl<T: Record> Place<T> {
     ) -> Result<R, NotCopied> {
         let range = self.range.ok_or(NotCopied::Fault)?;
         let done = copy(Transfer::new(&cx.space, range), &mut cx.at, &cx.me);
+        done.map_err(|why| not_copied(cx, why))
+    }
+}
+impl Place<SigInfo> {
+    /// The two parts that `waitid` writes. The four bytes between them, and all that come behind them, stay as they are.
+    pub(crate) fn put_news<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        news: ChildNews,
+    ) -> Result<(), NotCopied> {
+        let ((what_at, what), (child_at, child)) = news.parts();
+        self.put_part(cx, what_at, what)?;
+        self.put_part(cx, child_at, child)
+    }
+    /// One part of it, so many bytes behind its start.
+    ///
+    /// Bare: an offset in bytes, which the record has worked out itself.
+    fn put_part<S: Sys, P: Record>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        at: usize,
+        part: P,
+    ) -> Result<(), NotCopied> {
+        const INSIDE: &str = "a part is inside of its record";
+        let whole = self.range.ok_or(NotCopied::Fault)?;
+        let (_, from_there) = must(whole.split_at(at), INSIDE);
+        let (its, _) = must(from_there.split_at(size_of::<P>()), INSIDE);
+        let mut to = Transfer::new(&cx.space, its);
+        let done = sent(part, |from| to.put(&mut cx.at, &cx.me, from));
         done.map_err(|why| not_copied(cx, why))
     }
 }

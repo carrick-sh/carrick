@@ -12,14 +12,14 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_program, only_one_is_at, stop, with_a_third,
+        linux_program, only_one_is_at, refused, stop, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Answer, CloseOnExec, Errno, Fd, Features, LINUX};
+use carrick_linux_abi::{Answer, ByteCount, CloseOnExec, Errno, Fd, Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, How, News, PersonalityName, StartError};
+use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
 use std::{
     hint::spin_loop,
     mem,
@@ -603,6 +603,78 @@ fn a_signal_ends_a_long_getrandom() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held(), [], "it went on to the end");
         assert!(slow.news.contains(&(1, EXITED)), "{:?}", slow.news);
+        stop(host)
+    })
+}
+/// The host has closed the output that a child writes to. The child gets SIGPIPE, which ends it, and it never hears EPIPE.
+#[test]
+fn a_broken_pipe_ends_its_writer() {
+    const SIGPIPE: u64 = 13;
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(
+        [WRITE, with_a_third(1, 8), FAR],
+        ByteCount::capped(8).into(),
+    );
+    all.comes_to(FIRST);
+    all.0.push(Step::Call([WRITE, with_a_third(1, 8), FAR]));
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_an_end(2, SIGPIPE);
+    all.ends();
+    alone("a_broken_pipe_ends_its_writer", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        let sends = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
+        for asked in slow.keep(&mut host, sends) {
+            host.answer(asked, refused(HostError::Closed))
+        }
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// SIGQUIT comes to everybody while one of them is in the middle of a fork: it has all but its child's kernel stack. The signal
+/// counts only when a thread takes it, so the process isn't dead yet. Its child would live on, because it wasn't there when the
+/// signal came. So there is no child.
+#[test]
+fn a_signal_beside_a_fork() {
+    const EVERYBODY: u64 = u32::MAX as u64;
+    const LATER: u64 = SECOND + 8;
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.comes_to(LATER);
+    all.ends();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.forks(grandchild, 3);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    all.asks([KILL, EVERYBODY, SIGQUIT], ().into());
+    all.waits_for_an_end(2, SIGQUIT);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_signal_beside_a_fork", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND, LATER]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        host.hold(Host::NEW_STACK);
+        for at in [FIRST, SECOND, Host::NEW_STACK] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(host.held(), [], "the child lives");
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
     })
 }

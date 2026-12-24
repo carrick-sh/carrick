@@ -201,7 +201,7 @@ where
     fn begins(&self, cx: &mut Cx<'_, S>) {
         let (process, thread) = (cx.process().clone(), cx.thread().clone());
         let member = &self.process.family.member;
-        member.has_come(&mut cx.at, Forked { process, thread })
+        member.runs_on(&mut cx.at, Forked { process, thread })
     }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
@@ -254,7 +254,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         let (member, mut at) = (&self.family.member, last.at());
         let somebody_hears = member.parent(&mut at).is_some();
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
         if !wrong!(AnEndLeavesFilesOpen) {
             self.files.open.close_all(&mut at)
@@ -265,7 +265,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             drain_here::<S>(&mut at)
         }
         if !wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]

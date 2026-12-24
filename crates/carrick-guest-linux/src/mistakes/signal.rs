@@ -35,4 +35,8 @@ carrick_wire::mistakes! {
     HowIsAlwaysRead => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
     /// A thread takes its other stack away while it's on it.
     TheStackInUseCanChange => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
+    /// A process ignores SIGCHLD and forks. Its child wants the default for each signal.
+    AChildIgnoresNothing => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "what a child has of its parent"];
+    /// Somebody writes where nobody reads, and gets EPIPE but no SIGPIPE.
+    NobodyHearsOfABrokenPipe => ["carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended"];
 }
