@@ -1191,15 +1191,18 @@ fn no_hold_is_long() {
                 let done = files.open_new(at, |at| at, numbers(2), |_, _| Ok::<_, Errno>(new));
                 assert_eq!(done, Ok(()))
             });
-            let child = short(at, "a fork", |at| {
-                files.copy_for_a_child(at).expect("memory")
+            let (child, asked) = Refuse::nothing(|| {
+                short(at, "a fork", |at| {
+                    files.copy_for_a_child(at).expect("memory")
+                })
             });
             // A copy that isn't whole goes too, after most of the work.
-            with_rooms(at, MANY as usize * 5 / 6, |at| {
+            let (_, refused) = Refuse::From(asked * 5 / 6).during(|| {
                 short(at, "a fork without enough memory", |at| {
                     assert!(files.copy_for_a_child(at).is_err())
                 })
             });
+            assert!(refused, "all {asked} frames of a fork were there");
             let numbers = Numbers {
                 from: fd(MANY + 1),
                 below,

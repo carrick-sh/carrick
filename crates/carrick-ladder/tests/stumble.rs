@@ -830,7 +830,8 @@ struct Trial<'a> {
     program: &'a Program,
     what: Stumble,
     cpus: u32,
-    test: Stumbles,
+    /// Its machine is made when it's needed. After an error the old one goes first, because a Mac's process has one at a time.
+    test: Option<Stumbles>,
     budget: Budget,
     chance: Chance,
     all: BTreeMap<Came, u32>,
@@ -882,7 +883,8 @@ impl Trial<'_> {
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
-        match self.test.looks_at(self.program, self.what, seed) {
+        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
                 self.goes_wrong(format!(", and nothing happens to it: {why}"));
@@ -895,7 +897,8 @@ impl Trial<'_> {
         if self.wrong.is_empty() && self.together.enough.load(Relaxed) {
             return ControlFlow::Break(());
         }
-        let came = (self.test).stumble(self.program, self.what, place, &mut self.budget);
+        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        let came = test.stumble(self.program, self.what, place, &mut self.budget);
         match came {
             Ok(came) => {
                 *self.all.entry(came).or_insert(0) += 1;
@@ -913,7 +916,7 @@ impl Trial<'_> {
                     return ControlFlow::Break(());
                 }
                 // Whatever is left in there, the next one shouldn't pay for it.
-                self.test = Stumbles::new(self.cpus)
+                self.test = None
             }
         }
         ControlFlow::Continue(())
@@ -941,7 +944,7 @@ fn stumbles(
         program,
         what,
         cpus,
-        test: Stumbles::new(cpus),
+        test: None,
         budget,
         chance,
         all: BTreeMap::new(),
