@@ -4,11 +4,15 @@
 #
 # Many of those runs go side by side. `xargs` starts them, and not the shell with `&`: that ignores SIGINT in what it
 # starts, and then no trap for it works. One that hangs is killed after five seconds.
+#
+# The shell that is traced gets what Docker gives a container's first program, and nothing else. This one here exports
+# `PWD`, and a shell that finds that never calls `getcwd`.
 set -u
+export CLEAN="env -i PATH=$PATH HOSTNAME=$(hostname) HOME=/root"
 cat >/tmp/without.sh <<'END'
 call=$1
 out=$(mktemp) err=$(mktemp)
-timeout -s KILL 5 strace --kill-on-exit -f -o /dev/null -e "inject=$call:error=ENOSYS" sh -c "$LINE" </dev/null >"$out" 2>"$err"
+$CLEAN timeout -s KILL 5 strace --kill-on-exit -f -o /dev/null -e "inject=$call:error=ENOSYS" sh -c "$LINE" </dev/null >"$out" 2>"$err"
 status=$?
 same=other
 if [ $status = "$(cat /tmp/status)" ] && cmp -s "$out" /tmp/out && cmp -s "$err" /tmp/err; then same=same; fi
@@ -18,7 +22,7 @@ one() {
     name=$1
     export LINE="$2"
     echo "=== $name: $LINE"
-    strace -f -s 80 -o /tmp/trace sh -c "$LINE" </dev/null >/tmp/out 2>/tmp/err
+    $CLEAN strace -f -s 80 -o /tmp/trace sh -c "$LINE" </dev/null >/tmp/out 2>/tmp/err
     echo $? >/tmp/status
     echo "--- status $(cat /tmp/status) stdout [$(tr '\n' '|' </tmp/out)] stderr [$(tr '\n' '|' </tmp/err)]"
     cat /tmp/trace
