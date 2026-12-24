@@ -241,8 +241,7 @@ fn programs_that_talk_through_pipes() {
 }
 /// As many children sleep in a `read` at once, until their parent lets them go. It counts them first.
 ///
-/// On KVM (x86-64) that needs 84 MiB, with one CPU or two. With less, some children are killed, and on one CPU their parent
-/// then waits for their byte for ever: it has a writing end of that pipe too.
+/// On KVM (x86-64) that needs 84 MiB, with one CPU or two. With less, some children are killed, and it says how many are left.
 #[test]
 fn thousand() {
     alone(|| {

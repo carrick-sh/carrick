@@ -315,7 +315,7 @@ mod tests {
             (WaitsForLock, 1, 2),
             (EnterUser, 9, 0),
         ];
-        assert_eq!(met([&sleeps, &an_exit(0)]), [], "it slept");
+        assert_eq!(met([&sleeps, &A_FORK]), [], "it slept");
     }
     #[test]
     fn a_new_childs_first_fault_is_no_fork() {

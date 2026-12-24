@@ -146,10 +146,13 @@ extern "C" fn main(_: *const u64) -> ! {
         if *pid == 0 {
             close(gate[1]);
             give(ready[1]);
+            close(ready[1]);
             let over = take(gate[0]) == 0;
             exit(if over { code_of(child).into() } else { 255 })
         }
     }
+    // From here on only the children can write there. So if one ends too early, this doesn't wait for its byte.
+    close(ready[1]);
     let mut alive = 0;
     for _ in 0..CHILDREN {
         alive += take(ready[0]);

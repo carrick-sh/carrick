@@ -9,11 +9,12 @@
 //! - `kill`: sends a line and sleeps, until process 1 kills it.
 //! - `exec`: becomes another program, which is this one with other arguments. That one sends the line.
 //!
-//! All lines go through one pipe, and process 1 collects every end. It knows which child it was by the number that `fork` gave it,
-//! and each child ends with a code that follows from its own number. If the two don't belong together it says so, and ends with 1.
+//! Process 1 collects every end. It knows which child it was by the number that `fork` gave it, and each child ends with a code that
+//! follows from its own number. If the two don't belong together it says so, and ends with 1.
 //!
-//! After every 32 children it reads all that they have said, and waits until nobody is left. So the last of them has to wake it, and
-//! no other one can do that by accident.
+//! After every 32 children it waits until nobody is left. So the last of them has to wake it, and no other one can do that by
+//! accident. Then it reads what they have said, until their pipe ends. So nobody waits for a line that never comes: it's missing in
+//! what process 1 says at the end.
 //!
 //! `storm KIND...` has only these kinds.
 //!
@@ -145,7 +146,7 @@ const CHILDREN: u64 = 2000;
 /// So many children of process 1 live at once. It has to wait for one then, before it forks again.
 const AT_ONCE: usize = 16;
 /// After so many it waits for all of them.
-const UNTIL_DRY: u64 = 32;
+const UNTIL_DRY: usize = 32;
 const SIGKILL: u64 = 9;
 /// What a grandchild ends with. A child ends with less.
 const INHERITED: u64 = 101;
@@ -256,8 +257,8 @@ struct Seen {
     killed: i64,
 }
 impl Seen {
-    /// Reads one line, and says whose it is.
-    fn line(&mut self, from: u64) -> u64 {
+    /// Reads one line, and says whose it is. `None` if there is no more, and nobody who could write any.
+    fn line(&mut self, from: u64) -> Option<u64> {
         let mut bytes = [0u8; LINE];
         let mut len = 0;
         while len < LINE {
@@ -267,6 +268,7 @@ impl Seen {
                 rest.as_mut_ptr() as u64,
                 rest.len() as u64,
             ])) {
+                0 if len == 0 => return None,
                 0 => exit(1),
                 more => len += more as usize,
             }
@@ -284,7 +286,7 @@ impl Seen {
         let which = kinds.iter().position(|words| bytes[..14] == words[..]);
         self.lines[which.unwrap_or(5)] += 1;
         self.numbers += number;
-        number
+        Some(number)
     }
     /// `None` if there are as many as there may be.
     fn room(&mut self) -> Option<&mut Option<Own>> {
@@ -319,47 +321,45 @@ impl Seen {
         }
         answer
     }
-    /// Reads until it has so many lines, and then waits until so many have ended.
-    fn all(&mut self, lines: u64, sent: i64) {
-        while self.lines.iter().sum::<i64>() < sent {
-            self.line(lines);
-        }
-        // Each has said one line.
-        while self.ended + self.killed + self.inherited < sent {
-            must(self.end());
-        }
-    }
 }
 
 fn storm(kinds: &[Kind]) -> ! {
-    let lines = pipe();
     let mut seen = Seen::default();
-    let mut sent = 0;
-    for (number, &kind) in (0..CHILDREN).zip(kinds.iter().cycle()) {
-        if number % UNTIL_DRY == 0 {
-            seen.all(lines[0], sent)
+    let mut children = (0..CHILDREN).zip(kinds.iter().cycle()).peekable();
+    while children.peek().is_some() {
+        let lines = pipe();
+        for (number, &kind) in children.by_ref().take(UNTIL_DRY) {
+            while seen.room().is_none() {
+                must(seen.end());
+            }
+            // Whoever is to be killed has a pipe of its own. So if it ends before it has said that it's there, process 1 hears that.
+            let its = match kind {
+                IsKilled => pipe(),
+                _ => lines,
+            };
+            let pid = fork();
+            if pid == 0 {
+                child(kind, number, its[1])
+            }
+            if let Some(room) = seen.room() {
+                *room = Some(Own { pid, kind, number })
+            }
+            if kind == IsKilled {
+                close(its[1]);
+                if seen.line(its[0]) != Some(number) {
+                    say(b"it ended too early: ", pid as i64);
+                    exit(1)
+                }
+                close(its[0]);
+                // It sleeps now, or will soon.
+                must(call::<KILL>(&[pid, SIGKILL]));
+            }
         }
-        while seen.room().is_none() {
-            must(seen.end());
-        }
-        let pid = fork();
-        if pid == 0 {
-            child(kind, number, lines[1])
-        }
-        if let Some(room) = seen.room() {
-            *room = Some(Own { pid, kind, number })
-        }
-        sent += match kind {
-            LeavesAnOrphan => 2,
-            _ => 1,
-        };
-        if matches!(kind, IsKilled) {
-            // Once it sleeps, or a little before.
-            while seen.line(lines[0]) != number {}
-            must(call::<KILL>(&[pid, SIGKILL]));
-        }
+        close(lines[1]);
+        while seen.end() > 0 {}
+        while seen.line(lines[0]).is_some() {}
+        close(lines[0]);
     }
-    seen.all(lines[0], sent);
     let last = seen.end();
     let words: [&[u8]; 6] = [
         b"lines of children: ",
