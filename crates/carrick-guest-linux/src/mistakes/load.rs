@@ -1,5 +1,14 @@
 //! What can go wrong in `load.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A program starts though it has more zeros than the machine has memory.
+    StartsWhatNeverFits => ["carrick-ladder a_program_too_big_for_memory_is_not_started"
+        says "more than there is"];
+    /// The same goes for a part that nobody can write to, though it never needs memory of its own.
+    RefusesWhatIsOnlyRead => ["carrick-ladder a_program_too_big_for_memory_is_not_started"
+        says "that can only be read"];
+    /// A program's parts leave no room for a stack, and the kernel counts on some.
+    AStackAlwaysFits => ["carrick-ladder a_program_too_big_for_memory_is_not_started"
+        says "there is always room for a stack"];
     /// A program can run its own data, although its file doesn't say so.
     EveryPartRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A part without any rights stays as it was while it was filled, so the program can read and write it.

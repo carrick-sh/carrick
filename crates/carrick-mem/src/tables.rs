@@ -108,8 +108,9 @@ impl<S: Sys> Tables<S> {
     }
     /// Absent to present. Never from one page to another.
     ///
-    /// Without `spare`, a page that has no table yet stays without an entry, and its first touch makes both. A new
-    /// child has mappings and no tables. So nobody can count on a table but those who have brought them.
+    /// Without `spare`, a page that has no table yet stays without an entry, and its first touch makes both. A page
+    /// may be there without a table, because a new child has none. So nobody can count on a table but those who have
+    /// brought them.
     pub(crate) fn fill(
         &mut self,
         va: UserVa,
@@ -214,14 +215,11 @@ pub(crate) struct Missing(pub(crate) usize);
 /// Frames for page tables, taken before the lock on them. What is left over goes back.
 pub(crate) struct Spare<S: Sys>(Array<Counted<S>, S>);
 impl<S: Sys> Spare<S> {
-    /// As many as `range` can need at most.
-    pub(crate) fn for_all<H: MaySleep>(
-        at: &mut At<'_, H>,
-        range: VaRange,
-    ) -> Result<Spare<S>, NoMemory> {
-        let last = range.start.get() + (range.pages.0.max(1) * PAGE) as u64 - 1;
-        let tables = |level| number(last, level) - number(range.start.get(), level) + 1;
-        Spare::new(at, Missing(index(tables(1) + tables(2) + tables(3))))
+    pub(crate) const fn none() -> Spare<S> {
+        Spare(Array::new())
+    }
+    pub(crate) fn covers(&self, Missing(n): Missing) -> bool {
+        self.0.len() >= n
     }
     pub(crate) fn new<H: MaySleep>(
         at: &mut At<'_, H>,
