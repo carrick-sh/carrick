@@ -79,6 +79,12 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// How often this has happened so far. For a test that has to know it while a program still runs, and may never end.
+    #[doc(hidden)]
+    pub fn count_so_far(&self, what: Count) -> u64 {
+        let all = self.0.link.counts();
+        all.get(what as usize).copied().unwrap_or_default()
+    }
     /// A copy of the guest's memory, for a test that looks for what shouldn't be there.
     #[doc(hidden)]
     pub fn memory(&self) -> Option<Vec<u8>> {

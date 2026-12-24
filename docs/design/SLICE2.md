@@ -116,6 +116,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
 | `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
 | `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
+| `in_a_child` | no program by itself, but a few instructions that go in front of one. They fork, the child goes on as the program, and its parent waits for it and says how it ended | 2.10 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
 
@@ -734,7 +735,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 ### 2.10 The storm, the counts, and Docker (A, and the director)
 
-*Files:* `carrick-ladder/tests/ladder.rs`, `src/bin/against-docker.rs`.
+*Files:* `carrick-ladder/tests/ladder.rs`, `tests/forms.rs`, `src/forms.rs`, `src/bin/against-docker.rs`.
 
 | Test | What it shows |
 |---|---|
@@ -743,6 +744,12 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | D7's counts, corrected by section 4, item 2 |
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
+
+**Every form of every program,** in `tests/forms.rs`. Each case of the slice's list runs on a machine of its own with two CPUs, first as process 1 and then as a child of it. For the second, `src/forms.rs` puts `in_a_child` in front of the program, in its file: the code and a longer table of segments come behind everything that was there, so the program finds itself where it always is. Real Linux runs the same files, in `a_child_does_what_process_1_does`. There 50 of x86-64's 58 cases say in a child what they say as process 1, and need no second record. The other eight ask for what only process 1 has: signals from inside its container don't end it, it inherits orphans, and it can't have a sibling. Each of those has a record of its own, such as `kills-in-a-child`.
+
+A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. `no_unwritten_case` names those that ask for nothing unwritten, eleven so far, and they have to stay so. **To close the slice, that has to be the whole list.** The third form, after an `execve`, joins with F5.
+
+*Planted:* `EverybodyIsProcess1`, `ACallGetsLost`.
 
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 

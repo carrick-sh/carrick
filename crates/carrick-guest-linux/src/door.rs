@@ -54,6 +54,9 @@ fn go<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(ACallGetsLost) && call == Call::Dup3 {
+        return Err(Early::Unwritten);
+    }
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),

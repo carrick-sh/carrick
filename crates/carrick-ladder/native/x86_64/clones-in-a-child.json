@@ -1,0 +1,16 @@
+{
+  "program": "clones",
+  "arch": "x86_64",
+  "program_sha256": "86761fc51710d1fd160889a4400947a1205f5b990f28f7a264167f5d291047b9",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 1
+  },
+  "stdout_bytes": 83,
+  "stdout_sha256": "60a5782dec6ab1f23cca138ba0399438ea44430950d2bcb4958b76be27634a96",
+  "stdout": "handlers without memory -22\na thread without handlers -22\na sibling of process 1 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

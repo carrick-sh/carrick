@@ -1,12 +1,13 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
 use crate::{
-    native::{NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, ProgramKind, Spec, TargetArch, committed_bytes},
+    native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
+    programs::{Case, Form, ProgramKind, Spec, TargetArch, committed_bytes},
     toy::TOY,
 };
-use carrick::{End, Error, LaunchSpec, Machine, Stdio};
+use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
 use carrick_linux::{Features, Program};
 use carrick_linux_abi::Status;
+use carrick_wire::wrong;
 use std::ffi::CString;
 
 /// More than any program of the list writes, but for the timed ones.
@@ -27,7 +28,35 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Std(_) => linux(features, file, spec.name, args),
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
+        ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
+}
+/// A case as [`native`](crate::native) runs it on real Linux: the program has `/` and its name for its path, which is its
+/// first argument too.
+pub fn launch_case(case: &Case) -> LaunchSpec {
+    let mut runs = *case;
+    if wrong!(EverybodyIsProcess1) {
+        runs.form = Form::First;
+    }
+    let text = |text: String| CString::new(text).expect("no zeros");
+    let args = [format!("/{}", case.program)].into_iter();
+    let args = args.chain(case.args.iter().map(|&arg| arg.to_owned()));
+    with_output(LaunchSpec::from(Program {
+        file: runs.file(host()).expect("its files are committed"),
+        args: args.map(text).collect(),
+        env: case.env.iter().map(|&one| text(one.to_owned())).collect(),
+        features: Features::default(),
+    }))
+}
+/// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
+pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
+    let ended = status(output.end);
+    let ended = match case.form {
+        Form::First => ended,
+        Form::Child => native::status(ended)?,
+    };
+    let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+    Ok(RunDigest::of(ended, out, err))
 }
 /// The same for a Linux program that isn't on any list.
 pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {

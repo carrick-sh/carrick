@@ -109,6 +109,9 @@ carrick_wire::mistakes! {
     ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
     /// A program of slice 2 isn't on our list, so nobody ever runs it.
     ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
+    /// Whoever asks for a program in a child gets it as process 1, and most of them say the same there.
+    EverybodyIsProcess1 => ["carrick-ladder every_form_of_every_program::as_a_child"
+        says "grandchildren that process 1 inherited"];
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];

@@ -1,0 +1,16 @@
+{
+  "program": "subshell",
+  "arch": "x86_64",
+  "program_sha256": "207c7386a3ea1d8d3501ec4ff06295c96744b81a15b924cc4e2689dfc0044e96",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 83,
+  "stdout_sha256": "c072b2a2640552e64bf18992534995ca0a64a8ad3719edd26f9671fd4b72d1f1",
+  "stdout": "children: 1000\ngrandchildren that process 1 inherited: 0\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
