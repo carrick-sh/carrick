@@ -26,9 +26,9 @@ impl Nth {
 }
 impl<T: Record, S: Sys> LongList<T, S> {
     /// So many are in a page.
-    ///
-    /// Bare: a count of records.
     const IN_A_PAGE: usize = PAGE / size_of::<T>();
+    /// And they are so long.
+    const PART: usize = Self::IN_A_PAGE * size_of::<T>();
 
     /// All that is in `range`, one record behind the other. So whoever checks them checks the copy. If it isn't all there,
     /// nobody has seen any of it. ENOMEM if there's no room for it.
@@ -76,7 +76,7 @@ impl<T: Record, S: Sys> LongList<T, S> {
         let (mut rest, mut nth) = (self.range, Nth(0));
         while !rest.is_empty() {
             let page = must(self.pages.get_mut(&nth), "there is a page for each part");
-            let len = rest.len().min(Self::IN_A_PAGE * size_of::<T>());
+            let len = rest.len().min(Self::PART);
             let (part, later) = must(rest.split_at(len), "it's no longer than the rest");
             each(cx, page, part)?;
             (rest, nth) = (later, nth.next());
@@ -93,6 +93,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::Arg;
     use carrick_ladder::{
         alone::alone,
         fake_cpu::{Fake, Refuse, Setup},
@@ -120,7 +121,9 @@ mod tests {
     #[test]
     fn no_memory_for_a_long_list() {
         const PAGES: u32 = 5;
-        let list = UserRange::new(0x1000, PAGES as usize * PAGE).expect("in the user half");
+        let len = u64::from(PAGES) * PAGE as u64;
+        let list = Arg::new(0x1000).buffer_of_read_or_write(Arg::new(len));
+        let list = list.expect("in the user half");
         let setup = Setup {
             cpus: 1,
             ram: 8 << 20,
