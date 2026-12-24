@@ -7,7 +7,7 @@ use carrick::{Counts, Machine, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     native::{RunDigest, compare_run, record_of},
-    programs::{self, Case, TargetArch},
+    programs::{self, Case, ProgramKind, TargetArch},
     run::{launch, status},
 };
 use carrick_wire::Count;
@@ -169,13 +169,54 @@ fn the_first_child() {
         }
     })
 }
+/// Whoever makes one of them pass takes it from here.
+const NOT_YET: [(&str, &str); 7] = [
+    ("execpermitchurn-execve", "its children call `execve`"),
+    (
+        "rlimitresource",
+        "it asks for the limits of another process",
+    ),
+    ("robustlist", "it asks for the list of another process"),
+    ("ctrel0", "nobody has run it here"),
+    ("mailboxregs", "nobody has run it here"),
+    ("nativex18", "nobody has run it here"),
+    ("syscallregpreserve", "nobody has run it here"),
+];
+/// The old carrick's programs. They have Rust's standard library and musl, so each needs memory of its own before its `main`.
+#[test]
+fn programs_with_a_library() {
+    alone(|| {
+        let has_one = |case: &&Case| matches!(case.spec().kind, ProgramKind::Std(_));
+        let waits = |case: &&Case| NOT_YET.iter().any(|(name, _)| *name == case.name);
+        let mut ran = 0;
+        for case in programs::slice_2(host()).filter(has_one) {
+            if !waits(&case) {
+                let counts = as_on_linux_with(2, 256 << 20, case);
+                let unknown = counts.kernel[Count::UnknownCall as usize];
+                assert_eq!(
+                    unknown, 0,
+                    "{} makes a call that nobody has written",
+                    case.name
+                );
+                ran += 1
+            }
+        }
+        assert_eq!(ran, 30, "programs")
+    })
+}
 /// Whole programs that need nothing but children. `forks` has one after the other, `kills-fault` is a first process that ends
 /// with a fault, and in `subshell` a child ends while its own child still forks, 1,000 times. That one goes to process 1, which
 /// waits for all of them. In `inherits` process 1 sleeps meanwhile, and hears of the parent before it hears of any orphan.
 #[test]
 fn programs_that_only_need_children() {
     alone(|| {
-        for name in ["forks", "kills-fault", "subshell", "inherits"] {
+        for name in [
+            "forks",
+            "kills-fault",
+            "subshell",
+            "inherits",
+            "mappings-child",
+        ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }

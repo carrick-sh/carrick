@@ -23,6 +23,13 @@ fn code_runs_whichever_way_it_comes() {
 fn code_runs_once_it_may() {
     passes("code_runs_once_it_may", 5_000);
 }
+/// A fork holds the list of mappings for as long as it says for each page, and every touch waits for that. The kernel's own
+/// checks would be measured too, so whoever wants the times turns them off:
+///
+/// ```sh
+/// CARGO_PROFILE_CHECKED_DEBUG_ASSERTIONS=false CARGO_TARGET_DIR=target/times \
+///     cargo test -p carrick-ladder --test code a_big_space -- --nocapture
+/// ```
 #[test]
 fn a_big_space_is_written_again() {
     let end = passes("a_big_space_is_written_again", 20);
