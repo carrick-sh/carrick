@@ -1,8 +1,8 @@
 {
   "program": "newfstatat",
   "arch": "x86_64",
-  "program_sha256": "c65d7203129572f51ef852e9adefa01726e73ae41c75129de7a445b465f66c5e",
-  "kernel": "7.0.0-1020-azure",
+  "program_sha256": "0117ced64ddfe9f434091de4876fc2ffb06b085feb050a2ad411fefe0ef948fa",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20

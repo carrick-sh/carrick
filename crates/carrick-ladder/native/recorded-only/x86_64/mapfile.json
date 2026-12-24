@@ -1,0 +1,38 @@
+{
+  "program": "mapfile",
+  "arch": "x86_64",
+  "program_sha256": "9837038b6c3f3c73b5dcde9662acb10d7ddc26e67f2ec65039afe60fd9378726",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3016,
+  "stdout_sha256": "b9bdd68cacf11dbd03d588f65c47979ada4d9c272d0564fa61f68ccfc435936b",
+  "stdout": "what can't be mapped\n  a folder -19\n  a pipe -19\n  the null device -19\n  what is open only as a path -9\n  not open -9\n  -1 -9\nmistakes with a file\n  no bytes -22\n  neither private nor shared -22\n  from inside a page -22\n  shared, to write, and open for reading -13\n  offset and length are too much together -75\n  too long -12\n  no bytes, and not open -9\n  from inside a page, and not open -22\n  no kind, and not open -9\n  no bytes, of a folder -22\n  shared, to write, of a folder -13\n  without a file, and a descriptor that isn't open 0\nwhat is no mistake\n  private, to write, and open for reading \n  one byte \n  behind the end \n  an empty file \n  MAP_DENYWRITE \n  code \nsix pages of a file that has less than four\n  private\n    there is abcd--\n    bytes in the last page that aren't 0 100\n    and behind the file's end 0\n    a look at the last page ends with 0\n    a look at the page behind it ends with 7\n    a write to the first page ends with 11\n  shared\n    there is abcd--\n    bytes in the last page that aren't 0 100\n    and behind the file's end 0\n    a look at the last page ends with 0\n    a look at the page behind it ends with 7\n    a write to the first page ends with 11\n  a look at an empty file ends with 7\nfrom the third page on, in any order\n  the second one first: d\n  there is cd\nclosed, and still there\n  there is a\na private mapping that one may write\n  there is abcd\n  after two writes there is Abcd\n  a page that was written before anybody read it: B\n  and the rest of that one is the file's 1\n  behind the end of the file, bytes that aren't 0 1\n  the file itself has abcd\n  and behind its end 0\n  a write to the page behind the last one ends with 7\nmprotect\n  the shared one, to write -13\n  the shared one, to run 0\n  the private one, only to read 0\n  a write there ends with 11\n  what was written stays: A\n  and to write again 0\n  there is C\n  a private one that one may only read: b\n  to write 0\n  there is D\n  the file itself has abcd\na fork\n  the child has Pbc\n  and after its writes cbc\n  shared, it has abc\n  the parent has PPc\n  shared, it has abc\nread into a mapping of the same file\n  a page of `b` over the first one 4096\n  there is bbcd\n  a page over the page behind the last one -14\n  where one may only read -14\n  a byte of the page behind the last one, to a pipe -14\n  a path from a page behind the last one -14\na mapping much longer than the file, and others over it\n  the second and the third page as code 1\n  the last two once more, to write 1\n  zeros behind them 1\n  there is abcd-cd000------\n  the first of the last two, only to read again 0\n  a write there ends with 11\n  and to the next page 0\n  there is abcd-cd00!------\na place without rights, cut to size\n  the file inside it 1\n  a gap without rights in the middle 0\n  data behind it 1\n  there is, with a page on each side, -ab----cd-\nwritten, and then a part of it only to read\n  the first two pages, only to read 0\n  a write to the first page ends with 11\n  to the second one 11\n  to the third one 0\n  there is 1b3d\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      8,
+      9,
+      10,
+      11,
+      17,
+      56,
+      61,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

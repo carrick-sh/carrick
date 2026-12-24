@@ -1,7 +1,7 @@
 {
   "program": "getrandom",
   "arch": "x86_64",
-  "program_sha256": "3f00760691c8adaba107e37f08d93a16415daea52722ca7ff24f296c60bd87bb",
+  "program_sha256": "3f91619cc5a152cbb8ce000dd09904fff418f850aab0b41cd16d5a4568436c48",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

@@ -1,0 +1,32 @@
+{
+  "program": "readonly",
+  "arch": "x86_64",
+  "program_sha256": "ff4f8fcbbc8ee5c0356f5e92813145d77a6f946a97531373c6110e64744af3ce",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4655,
+  "stdout_sha256": "0e100c1256f61065c928cad6bc8fba70093e8ba29a768b08516b30f9e4fbb268",
+  "stdout": "a file\n  O_WRONLY -30\n  O_RDWR -30\n  both, which is no mode 1\n  O_TRUNC -30\n  O_WRONLY and O_APPEND -30\n  O_CREAT 1\n  O_CREAT and O_WRONLY -30\n  O_CREAT and O_WRONLY and O_TRUNC -30\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW 1\n  O_WRONLY and O_NOFOLLOW -30\n  O_WRONLY and O_DIRECTORY -20\n  O_TMPFILE and O_WRONLY -20\n  O_TMPFILE and O_RDWR and O_EXCL -20\na file that nobody may read\n  O_WRONLY -30\n  O_RDWR -30\n  both, which is no mode 1\n  O_TRUNC -30\n  O_WRONLY and O_APPEND -30\n  O_CREAT 1\n  O_CREAT and O_WRONLY -30\n  O_CREAT and O_WRONLY and O_TRUNC -30\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW 1\n  O_WRONLY and O_NOFOLLOW -30\n  O_WRONLY and O_DIRECTORY -20\n  O_TMPFILE and O_WRONLY -20\n  O_TMPFILE and O_RDWR and O_EXCL -20\na program\n  O_WRONLY -30\n  O_RDWR -30\n  both, which is no mode 1\n  O_TRUNC -30\n  O_WRONLY and O_APPEND -30\n  O_CREAT 1\n  O_CREAT and O_WRONLY -30\n  O_CREAT and O_WRONLY and O_TRUNC -30\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW 1\n  O_WRONLY and O_NOFOLLOW -30\n  O_WRONLY and O_DIRECTORY -20\n  O_TMPFILE and O_WRONLY -20\n  O_TMPFILE and O_RDWR and O_EXCL -20\na folder\n  O_WRONLY -21\n  O_RDWR -21\n  both, which is no mode -21\n  O_TRUNC -21\n  O_WRONLY and O_APPEND -21\n  O_CREAT -21\n  O_CREAT and O_WRONLY -21\n  O_CREAT and O_WRONLY and O_TRUNC -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW -21\n  O_WRONLY and O_NOFOLLOW -21\n  O_WRONLY and O_DIRECTORY -21\n  O_TMPFILE and O_WRONLY -30\n  O_TMPFILE and O_RDWR and O_EXCL -30\na link to a file\n  O_WRONLY -30\n  O_RDWR -30\n  both, which is no mode 1\n  O_TRUNC -30\n  O_WRONLY and O_APPEND -30\n  O_CREAT 1\n  O_CREAT and O_WRONLY -30\n  O_CREAT and O_WRONLY and O_TRUNC -30\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW -40\n  O_WRONLY and O_NOFOLLOW -40\n  O_WRONLY and O_DIRECTORY -20\n  O_TMPFILE and O_WRONLY -20\n  O_TMPFILE and O_RDWR and O_EXCL -20\na link to nothing\n  O_WRONLY -2\n  O_RDWR -2\n  both, which is no mode -2\n  O_TRUNC -2\n  O_WRONLY and O_APPEND -2\n  O_CREAT -30\n  O_CREAT and O_WRONLY -30\n  O_CREAT and O_WRONLY and O_TRUNC -30\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW -40\n  O_WRONLY and O_NOFOLLOW -40\n  O_WRONLY and O_DIRECTORY -2\n  O_TMPFILE and O_WRONLY -2\n  O_TMPFILE and O_RDWR and O_EXCL -2\na link to itself\n  O_WRONLY -40\n  O_RDWR -40\n  both, which is no mode -40\n  O_TRUNC -40\n  O_WRONLY and O_APPEND -40\n  O_CREAT -40\n  O_CREAT and O_WRONLY -40\n  O_CREAT and O_WRONLY and O_TRUNC -40\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_EXCL and O_WRONLY -17\n  O_CREAT and O_NOFOLLOW -40\n  O_WRONLY and O_NOFOLLOW -40\n  O_WRONLY and O_DIRECTORY -40\n  O_TMPFILE and O_WRONLY -40\n  O_TMPFILE and O_RDWR and O_EXCL -40\nnothing\n  O_WRONLY -2\n  O_RDWR -2\n  both, which is no mode -2\n  O_TRUNC -2\n  O_WRONLY and O_APPEND -2\n  O_CREAT -30\n  O_CREAT and O_WRONLY -30\n  O_CREAT and O_WRONLY and O_TRUNC -30\n  O_CREAT and O_EXCL -30\n  O_CREAT and O_EXCL and O_WRONLY -30\n  O_CREAT and O_NOFOLLOW -30\n  O_WRONLY and O_NOFOLLOW -2\n  O_WRONLY and O_DIRECTORY -2\n  O_TMPFILE and O_WRONLY -2\n  O_TMPFILE and O_RDWR and O_EXCL -2\nnothing, and a slash\n  O_WRONLY -2\n  O_RDWR -2\n  both, which is no mode -2\n  O_TRUNC -2\n  O_WRONLY and O_APPEND -2\n  O_CREAT -21\n  O_CREAT and O_WRONLY -21\n  O_CREAT and O_WRONLY and O_TRUNC -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_EXCL and O_WRONLY -21\n  O_CREAT and O_NOFOLLOW -21\n  O_WRONLY and O_NOFOLLOW -2\n  O_WRONLY and O_DIRECTORY -2\n  O_TMPFILE and O_WRONLY -2\n  O_TMPFILE and O_RDWR and O_EXCL -2\nnothing, in a folder that isn't there\n  O_WRONLY -2\n  O_RDWR -2\n  both, which is no mode -2\n  O_TRUNC -2\n  O_WRONLY and O_APPEND -2\n  O_CREAT -2\n  O_CREAT and O_WRONLY -2\n  O_CREAT and O_WRONLY and O_TRUNC -2\n  O_CREAT and O_EXCL -2\n  O_CREAT and O_EXCL and O_WRONLY -2\n  O_CREAT and O_NOFOLLOW -2\n  O_WRONLY and O_NOFOLLOW -2\n  O_WRONLY and O_DIRECTORY -2\n  O_TMPFILE and O_WRONLY -2\n  O_TMPFILE and O_RDWR and O_EXCL -2\nbehind a file\n  O_WRONLY -20\n  O_RDWR -20\n  both, which is no mode -20\n  O_TRUNC -20\n  O_WRONLY and O_APPEND -20\n  O_CREAT -20\n  O_CREAT and O_WRONLY -20\n  O_CREAT and O_WRONLY and O_TRUNC -20\n  O_CREAT and O_EXCL -20\n  O_CREAT and O_EXCL and O_WRONLY -20\n  O_CREAT and O_NOFOLLOW -20\n  O_WRONLY and O_NOFOLLOW -20\n  O_WRONLY and O_DIRECTORY -20\n  O_TMPFILE and O_WRONLY -20\n  O_TMPFILE and O_RDWR and O_EXCL -20\nopen with no mode at all\n  read -9\n  write -9\n  a mapping to read -13\n  lseek 20\nopen only to read\n  write -9\n  a shared mapping to write -13\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      8,
+      9,
+      257
+    ],
+    "unnoticed": []
+  }
+}

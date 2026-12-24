@@ -1,11 +1,11 @@
 {
   "program": "prctl",
   "arch": "x86_64",
-  "program_sha256": "3e646b06485dfdfbc37ce585678b851767f53f88f630f5e2234e7f9187508d63",
+  "program_sha256": "5355f133a0bbf30d31e8ab4601eaced6b520888849b0cf927d855ed1d9581fe3",
   "args": [
     "family"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20

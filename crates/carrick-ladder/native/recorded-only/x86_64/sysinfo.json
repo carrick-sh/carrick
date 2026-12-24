@@ -2,7 +2,7 @@
   "program": "sysinfo",
   "arch": "x86_64",
   "program_sha256": "f01a33a41462cc5c89ee0cd31a64d2ec53554c0bb1f543c15c1f90a5e64f4518",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20

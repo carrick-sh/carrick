@@ -1,0 +1,34 @@
+{
+  "program": "whatfiles",
+  "arch": "x86_64",
+  "program_sha256": "129bb4cabf600a31a6e607b4515ca5e52c5c635fd9314eed46fe1f9b4ff53766",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3335,
+  "stdout_sha256": "e8c4f3f5e9f6da3794502d600ff4fe94b0996bcf9b821c0f55dda7eabdfff1a4",
+  "stdout": "a file\n  itself\n    kind 8\n    rights 420\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 20\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\nan empty file\n  itself\n    kind 8\n    rights 420\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 0\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na file that nobody may read\n  itself\n    kind 8\n    rights 0\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 21\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\nsomebody's file\n  itself\n    kind 8\n    rights 416\n    user 1000\n    group 100\n    device number 0\n    names 1\n    size 5\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na program that runs as its owner\n  itself\n    kind 8\n    rights 2541\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 0\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\none of three names\n  itself\n    kind 8\n    rights 420\n    user 0\n    group 0\n    device number 0\n    names 3\n    size 9\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na folder\n  itself\n    kind 4\n    rights 493\n    user 0\n    group 0\n    device number 0\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na folder that nobody may enter\n  itself\n    kind 4\n    rights 0\n    user 0\n    group 0\n    device number 0\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na link to a file\n  itself\n    kind 10\n    rights 511\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 11\n    written 981173106\n    nanoseconds 0\n  what it leads to\n    kind 8\n    rights 420\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 20\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na link to a folder\n  itself\n    kind 10\n    rights 511\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 7\n    written 981173106\n    nanoseconds 0\n  what it leads to\n    kind 4\n    rights 493\n    user 0\n    group 0\n    device number 0\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\na long link\n  itself\n    kind 10\n    rights 511\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 4093\n    written 981173106\n    nanoseconds 0\n  what it leads to\n    kind 8\n    rights 420\n    user 0\n    group 0\n    device number 0\n    names 1\n    size 20\n    written 981173106\n    nanoseconds 0\n  five ways to ask say the same 1\nwhich file it is\n  three names, one file 1\n  two empty files are two 1\n  a file, a folder and the root are on one device 1\nstatx: what it fills\n  everything that was asked for 2047\n  nothing in the gaps 1\nstatx: flags\n  AT_NO_AUTOMOUNT 0\n  AT_STATX_FORCE_SYNC 0\n  AT_STATX_DONT_SYNC 0\n  both -22\n  a flag that nobody knows -22\n  AT_SYMLINK_FOLLOW, which is another call's -22\nstatx: the mask\n  nothing 0\n  only its size 0\n  every bit but the last 0\n  the last bit -22\n  a bit in the upper half 0\nstatx: two mistakes\n  a wrong flag, and no such file -22\n  the last bit, and no such file -22\n  a wrong flag, and no text -22\n  no such file, and no place -2\n  no place -14\nstatx: an empty path\n  without a flag -2\n  AT_EMPTY_PATH 0\n  and the folder where it is 0\n  and not open -9\n  no text, and AT_EMPTY_PATH 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      4,
+      5,
+      6,
+      257,
+      262,
+      332
+    ],
+    "unnoticed": []
+  }
+}

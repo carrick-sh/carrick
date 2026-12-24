@@ -1,0 +1,36 @@
+{
+  "program": "whatfiles",
+  "arch": "x86_64",
+  "program_sha256": "129bb4cabf600a31a6e607b4515ca5e52c5c635fd9314eed46fe1f9b4ff53766",
+  "args": [
+    "others"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1594,
+  "stdout_sha256": "bac5531d3a0b1d556e32410a5c8bdb8afabb502ae6394c81de305fbaa59d785f",
+  "stdout": "readlinkat\n  where it leads, in bytes 11\n  with room for just that 11\n  a byte less, and nobody hears 10\n  bytes that it has written 10\n  no room -22\n  no room, and no such file -22\n  a room below 0 -22\n  a long one 4093\n  a file -22\n  a folder -22\n  a link, and a slash -22\n  a link behind a link 11\n  no such file -2\n  an empty path -2\n  no place -14\n  no place, for a file -22\nioctl: TCGETS\n  a file -25\n  a folder -25\n  the null device -25\n  a pipe -25\n  not open -9\nioctl: TIOCGWINSZ\n  a file -25\n  a folder -25\n  the null device -25\n  a pipe -25\n  not open -9\nioctl: FIONREAD\n  a file 0\n    so many 20\n  a folder -25\n  the null device -25\n  a pipe 0\n    so many 1\n  not open -9\nioctl: FIONBIO\n  a file 0\n  a folder 0\n  the null device 0\n  a pipe 0\n  not open -9\nioctl: FIOCLEX\n  a file 0\n  a folder 0\n  the null device 0\n  a pipe 0\n  not open -9\nioctl: FIONCLEX\n  a file 0\n  a folder 0\n  the null device 0\n  a pipe 0\n  not open -9\nioctl: one that nobody knows\n  a file -25\n  a folder -25\n  the null device -25\n  a pipe -25\n  not open -9\nFIONREAD of a file, 5 bytes further 15\nFIONREAD, and no place -14\nFIONBIO, and no place -14\nTCGETS of a file, and no place -25\nfadvise64\n  a file 0\n  a folder 0\n  the null device 0\n  a pipe -29\n  not open -9\nfadvise64: each advice, for a file\n  advice 0\n    0\n  advice 1\n    0\n  advice 2\n    0\n  advice 3\n    0\n  advice 4\n    0\n  advice 5\n    0\n  advice 6\n    -22\n  advice 7\n    -22\n  a length below 0 -22\n  a place below 0 0\n  behind the end 0\n  an unknown advice for a pipe -29\n  a length below 0 for a pipe -29\n  an unknown advice, and not open -9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      8,
+      16,
+      221,
+      257,
+      267,
+      293
+    ],
+    "unnoticed": []
+  }
+}
