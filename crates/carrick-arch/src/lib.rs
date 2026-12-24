@@ -12,6 +12,10 @@ use core::{
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
 
 pub const PAGE: usize = 4096;
+const _: () = carrick_wire::check(
+    PAGE as u64 == carrick_wire::image::PAGE,
+    "a file in an image begins at a page",
+);
 
 /// A number of pages. A number of bytes is a plain integer, and every other size has a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,6 +119,11 @@ pub unsafe trait Arch: Sized + 'static {
     /// # Safety
     /// The same, with the two sides the other way round.
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;
+    /// The same, from bytes that nobody changes meanwhile, and that maybe nobody may write to.
+    ///
+    /// # Safety
+    /// As many bytes from `to` on are in the user half.
+    unsafe fn write_user_bytes(to: UserVa, from: &[u8]) -> usize;
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;
 

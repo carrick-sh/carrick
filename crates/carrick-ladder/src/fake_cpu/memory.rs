@@ -440,9 +440,12 @@ impl SpaceFlush {
 /// # Safety
 /// As [`Arch::read_user`].
 pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
-    let read = |program: &Racy<'_>, ours: &Racy<'_>| program.move_to(ours);
     // SAFETY: the caller's.
-    unsafe { copy(from, to, len, Access::Read, read) }
+    let ours = unsafe { Racy::new(NonNull::new(to).expect("kernel memory"), len) };
+    copy(from, len, Access::Read, |program, done| {
+        let ours = ours.part(done, program.len());
+        program.move_to(&ours.expect("a part of the copy"))
+    })
 }
 /// Whoever looks after this sees what we did before. Two CPUs that publish hear of each other too, which is
 /// more than they may count on.
@@ -469,24 +472,25 @@ pub(super) fn publish_code(frame: Frame) {
 /// # Safety
 /// As [`Arch::write_user`].
 pub(super) unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
-    let write = |program: &Racy<'_>, ours: &Racy<'_>| ours.move_to(program);
+    let from = NonNull::new(from.cast_mut()).expect("kernel memory");
     // SAFETY: the caller's.
-    unsafe { copy(to, from.cast_mut(), len, Access::Write, write) }
+    let ours = unsafe { Racy::new(from, len) };
+    copy(to, len, Access::Write, |program, done| {
+        let ours = ours.part(done, program.len());
+        ours.expect("a part of the copy").move_to(program)
+    })
+}
+/// As [`Arch::write_user_bytes`]. It needs no promise, because it looks up each page itself.
+pub(super) fn write_user_bytes(to: UserVa, from: &[u8]) -> usize {
+    copy(to, from.len(), Access::Write, |program, done| {
+        program.copy_from(&from[done..][..program.len()])
+    })
 }
 /// How many bytes are left. As on arm64, it goes word by word where the program's address allows it, and else byte
-/// by byte. A flush may come between any two, so one copy may have parts of two pages.
-///
-/// # Safety
-/// `ours` has `len` bytes, as [`Racy::new`] wants them.
-unsafe fn copy(
-    program: UserVa,
-    ours: *mut u8,
-    len: usize,
-    access: Access,
-    piece: impl Fn(&Racy<'_>, &Racy<'_>),
-) -> usize {
+/// by byte. A flush may come between any two, so one copy may have parts of two pages. `piece` gets the program's side of
+/// each, and how many bytes came before.
+fn copy(program: UserVa, len: usize, access: Access, piece: impl Fn(&Racy<'_>, usize)) -> usize {
     const WORD: usize = size_of::<u64>();
-    let ours = NonNull::new(ours).expect("kernel memory");
     let mut done = 0;
     while done < len {
         let at = program.get() + done as u64;
@@ -498,9 +502,7 @@ unsafe fn copy(
         } else {
             1
         };
-        // SAFETY: inside what the caller gave us.
-        let ours = unsafe { Racy::new(ours.add(done), most) };
-        let refused = reach(at, most, access, |program| piece(&program, &ours)).is_err();
+        let refused = reach(at, most, access, |program| piece(&program, done)).is_err();
         if refused && !wrong!(ACopyJumpsOverAHole) {
             break;
         }

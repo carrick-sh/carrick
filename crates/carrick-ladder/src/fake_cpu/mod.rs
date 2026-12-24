@@ -856,6 +856,9 @@ unsafe impl Arch for FakeCpu {
         // SAFETY: the caller's.
         unsafe { memory::write_user(to, from, len) }
     }
+    unsafe fn write_user_bytes(to: UserVa, from: &[u8]) -> usize {
+        memory::write_user_bytes(to, from)
+    }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         memory::user_u32(at, op)
     }

@@ -303,26 +303,28 @@ pub struct Launch<S: Sys> { /* as it is, and: */ pub image: Option<ImageBytes> }
 impl ImageBytes {
     /// `None` if it isn't whole blocks of 2 MiB inside the area that the boot record keeps for images.
     pub fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes>;
-    /// `None` if any of it is behind the end.
-    pub fn piece(&self, from: u64, len: usize) -> Option<&'static [u8]>;
-    pub fn frame(&self, page: u64) -> Option<Frame>;
+    /// `None` if any of it is behind the end of this image. A `Piece` doesn't say which image it's from.
+    pub fn piece(&self, what: Piece) -> Option<&'static [u8]>;
+    /// The page with this number of a file. `None` behind the file's last page.
+    pub fn frame(&self, file: Piece, page: PageNr) -> Option<Frame>;
 }
 ```
+
+A `Piece` is a place that has been checked, and only `carrick_wire::image` makes one (3.2). The first is `Piece::HEAD`, for the head. `Tables` gives all others. So no number from the file gets to `ImageBytes` unchecked, and `frame` can't give out a page of the tables or of another file.
 
 The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machine/src/ram.rs:265`): nobody writes to or shortens the file while it's mapped. Only `carrick-files` calls it. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
 
 **`carrick-files`,** which 3.3 fills in:
 
 ```rust
-/// 1 to 255 bytes, without `/` and without a zero, and neither `.` nor `..`.
-#[derive(Clone, Copy)] pub struct Name<'a>(&'a [u8]);
-impl<'a> Name<'a> { pub fn new(bytes: &'a [u8]) -> Result<Name<'a>, BadName>; pub fn bytes(self) -> &'a [u8]; }
-pub enum BadName { Empty, Dots, TooLong, HasSlash, HasZero }
+/// The packer and the reader of layers use the same types (3.2).
+pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name}};
 
 /// Everything under one root.
 pub struct Tree<S: Sys> { /* private */ }
 impl<S: Sys> Tree<S> {
-    /// Looks at the head of the packed file. A bad one is a refused launch.
+    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
+    /// `StartError::BadProgram`.
     pub fn of_image(bytes: ImageBytes) -> Result<Tree<S>, BadImage>;
     pub fn root(&self) -> Node<S>;
 }
@@ -341,12 +343,8 @@ pub struct Attr {
 }
 /// A number for each `Tree` of a machine, from a counter, so that two images never look like one.
 pub struct TreeId(u64);
-/// Nanoseconds since 1970.
-pub struct WallTime(pub i64);
 /// A place in a folder's list. 0 is its beginning, and `n` is behind the `n`th name.
 pub struct Mark(pub u64);
-/// Which word of the head makes no sense. The launch is refused with `StartError::BadProgram`.
-pub struct BadImage(pub &'static str);
 /// Why something with a file came to nothing.
 pub enum FileEnd { Ended(Ended), NoMemory, Damaged }
 
@@ -373,9 +371,11 @@ impl<S: Sys> Node<S> {
     /// For a mapping. Whoever maps the file twice gets pages that agree.
     pub fn object<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Ref<MemObject<S>>, FileEnd>;
 }
-pub struct Listed<'a> { pub name: &'a [u8], pub nr: u64, pub kind: Kind, pub mark: Mark }
+pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
 pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 ```
+
+**To a program, from bytes that nobody changes.** `Transfer::put` wants memory that somebody may write to, and an image's isn't. So 3.2 brings `Transfer::put_bytes(at, me, from: &[u8])`, and `Node::read` uses that.
 
 **`carrick-mem`,** which 3.4 fills in. `Mapped::Private` and `Mapped::Shared` exist with an unnamed pair *(code)*. The pair becomes a struct, because the mapping needs one more fact:
 
@@ -428,21 +428,27 @@ pub struct Payload<'a> {
 
 ### 3.2 The packed file (A)
 
-*Files:* `carrick-wire/src/image.rs` (new); `carrick-linux/src/{pack,image,container}.rs` (new); `carrick-linux-abi/src/owner.rs` (new); `carrick/src/{api,backend}.rs`; the ladder's fake CPU and its `programs.rs`.
+*Files:* `carrick-wire/src/image.rs` (new); `carrick-linux/src/{pack,image}.rs` (new), and later `container.rs`; `carrick-linux-abi/src/owner.rs` (new); `carrick/src/{api,backend}.rs`; the ladder's fake CPU and its `programs.rs`.
 
 **The format.** One head, then tables, then the files' bytes. Everything is little-endian, made of `record!`s, and each table is an array of one record. The version is in the head, and in the name of the file.
 
 | Part | What is in it |
 |---|---|
-| head | a magic, the version, where each table begins and how many records it has, the length of the whole |
-| nodes | one for each file, folder, link and device: kind, size, where its bytes begin, how many names it has, when it was changed, whether anybody may run it, 24 bytes for the owner. For a folder: where its names begin, how many, its parent, and which name is its own |
+| head | a magic, the version, where each part begins and how much is in it, the length of the whole |
+| nodes | one for each file, folder, link, device and named pipe: kind, size, where its bytes begin, how many names it has, when it was changed, whether anybody may run it, 24 bytes for the owner. For a folder: where its names begin, how many, its parent, and which name is its own |
 | names in folders | for each: where the name's bytes are, how many, which node. **Sorted by the bytes, within each folder** |
 | text | the bytes of the names, and the targets of the links |
 | data | each file's bytes, **from the beginning of a page.** What is behind a file's end in its last page is zero |
 
 The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`ram.rs:279`).
 
-- **A node's number is its place in the table plus 1,** and the root is 1. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
+- **Each part begins where the one before it ends.** The zeros that fill the text up to a page, and the data up to 2 MiB, count as part of them. So every word of the head follows from the others and from the file's length, and a head with one wrong word is refused, without a checksum.
+- **The records' fields are private.** `Tables` compares each number with the tables, and gives back a `Piece`, which is inside the file. `ImageBytes` (3.1) takes nothing else. So 3.3 can't use a number from a damaged file unchecked.
+- **`Tables::what(nr, node)` also asks whether the node can be there.** Node 1 is a folder in itself, without a name. Any other folder has a name, and a larger number than the one that it's in. So whoever climbs gets to the root. A link's target has 1 to 4,095 bytes.
+- **`Name` and `BadName` are the one place that says what a name may be:** 1 to 255 bytes, without `/` and without a zero, and neither `.` nor `..`. They are in `carrick_wire::image`, because the packer, the reader of layers and the kernel need them.
+- **The version goes up whenever the same files give other bytes,** and not only with the layout. 3.8 names a stored file by it. If only a rule for layers changed, or one of carrick's own files, old packs would be used for ever otherwise. `carrick-linux` keeps the digest of a small image for each version, and `carrick-oci` will keep that of a few small layers.
+
+- **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
 - **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again.
@@ -457,34 +463,37 @@ record! { pub struct Owner { pub is: Device, pub user: Uid, pub group: Gid, pub 
 
 ```rust
 /// Builds a tree in memory, and then writes it into one file. It never touches a host path that comes from an image.
-pub struct Packer { /* private */ }
-impl Packer {
-    pub fn new() -> Packer;
+pub struct Packer<'a> { /* private */ }
+impl<'a> Packer<'a> {
+    pub fn new() -> Packer<'a>;
     pub fn folder(&mut self, at: &TreePath, about: About) -> Result<(), PackError>;
     pub fn file(&mut self, at: &TreePath, about: About, bytes: Contents) -> Result<(), PackError>;
     pub fn link(&mut self, at: &TreePath, about: About, target: &[u8]) -> Result<(), PackError>;
     pub fn same_file(&mut self, at: &TreePath, as_: &TreePath) -> Result<(), PackError>;   // a hard link
-    pub fn device(&mut self, at: &TreePath, about: About, which: Device) -> Result<(), PackError>;
-    pub fn remove(&mut self, at: &TreePath) -> Result<(), PackError>;
-    pub fn write(self, into: &mut File) -> Result<PackedLen, PackError>;
+    pub fn device(&mut self, at: &TreePath, about: About, which: Special) -> Result<(), PackError>;
+    pub fn write(self, into: &mut File) -> Result<(), PackError>;
 }
-/// Where the bytes will come from when they are written.
-pub enum Contents { Here(Vec<u8>), HostFile(PathBuf), From(Box<dyn FnMut(&mut dyn io::Write) -> io::Result<()>>) }
+/// Where the bytes will come from when they are written. They are asked for in the order in which the files were added, so
+/// 3.8 can unpack each layer once.
+pub enum Contents<'a> { Here(Vec<u8>), HostFile(PathBuf), From(Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + 'a>) }
+/// A device's number alone doesn't say which of the two it is. The node says "special" for all three, and the mode says which.
+pub enum Special { Characters(Device), Blocks(Device), Pipe }
 /// An absolute path in the tree: names with a `/` before each. No `.`, no `..`, no empty name, none longer than 255 bytes.
 /// It's bytes, and need not be UTF-8. The folders above it have to be there already.
 pub struct TreePath(Vec<u8>);
-/// What the tables say of a file, but for its bytes and its names.
-pub struct About { pub owner: Owner, pub modified: WallTime }
+/// What the tables say of a file, but for its bytes and its names. The packer adds the kind of the file to the mode.
+pub struct About { pub user: Uid, pub group: Gid, pub mode: Mode, pub modified: WallTime }
 /// Each says which path was meant.
-pub enum PackError { BadPath(..), NoFolder(..), NotAFile(..), TooLarge(..), Io(..) }
+pub enum PackError { BadPath(..), NoFolder(..), AlreadyThere(..), NotAFile(..), BadLink(..), TooLarge(..), Contents { .. }, Unfit(..), Host { .. }, Write(..), BadImage(..) }
 
 #[derive(Clone)] pub struct Image { /* the open packed file, in an `Arc`, and the settings that came with it, if any did */ }
 impl Image {
     /// Packs a folder of the host. All of it belongs to root. Links stay links, and none is followed.
     pub fn pack(folder: impl AsRef<Path>) -> Result<Image, PackError>;
-    pub fn of(packer: Packer) -> Result<Image, PackError>;
+    pub fn of(packer: Packer<'_>) -> Result<Image, PackError>;
     /// One that has been packed already. Its head has to be right. The kernel checks the rest as it reads.
     pub fn open(file: File) -> Result<Image, PackError>;
+    pub fn file(&self) -> &File;
 }
 /// What to run in an image. It takes the place of `Program`.
 #[derive(Clone)] pub struct Container { pub image: Image, pub args: Vec<CString>, pub env: Vec<CString>, pub folder: CString, pub features: Features }
@@ -500,10 +509,10 @@ impl From<Container> for LaunchSpec { /* … */ }
 - **Standard input and outputs** are `LaunchSpec`'s, as now, and not `Container`'s.
 
 - **`Image::pack` writes into a file without a name,** which the system deletes with the last descriptor.
-- **It never follows a link of the host.** It reads the link's text. A socket, a pipe or a device in the folder is an error that names it, because what the embedder means by it isn't clear.
+- **It never follows a link of the host.** It reads the link's text. A socket, a pipe or a device in the folder is an error that names it, because what the embedder means by it isn't clear. Everything belongs to root in the pack, so set-user-ID and set-group-ID bits are dropped, as Linux drops them when a file changes hands.
 - **It refuses more than the machine could map,** and says which file was too much. An image comes from somebody else, so the packer counts what comes out of a compressed layer while it comes.
 
-**What carrick puts over each image,** where Docker mounts something: `/dev/null` (1:3, everybody may read and write it), `/etc/hostname`, `/etc/hosts` and an empty `/etc/resolv.conf` (slice 8 fills it), and empty folders `/dev`, `/proc`, `/sys` and `/tmp` if they aren't there. The packer does that last, so each image has them once.
+**What carrick puts over each image,** where Docker mounts something: `/dev/null` (1:3, everybody may read and write it), `/etc/hostname`, `/etc/hosts` and an empty `/etc/resolv.conf` (slice 8 fills it), and empty folders `/dev`, `/proc`, `/sys` and `/tmp` if they aren't there. The packer does that last, so each image has them once. If `/etc` or `/dev` is a link or a file, packing fails and names it. Docker 26.1.5 puts an empty folder in place of an `/etc` that is a link *(asked)*, and then a program silently misses what the image has there.
 
 - *Why there:* it needs no mounts and nothing for each container. It's right as long as every container has the same name, and today `uname` always says `carrick`. `etchostnamefile` and `selfhostnameresolve` want the file and `uname` to agree, and the name in `/etc/hosts` *(their records)*.
 - *Slice 6 changes it.* Then a container can have its own name, and these files go into its writable layer.
@@ -519,9 +528,9 @@ pub struct LaunchSpec { /* as it is, and: */ pub image: Option<Arc<File>> }   //
 
 **The ladder** packs all its programs into one image for each CPU, once for each run of a test binary. Each lies in `/bin` under its name, so a `Case` that `brings` others only names them. Its helper `launch` hides the change from the tests. That change goes in together with 3.6's first cut, because only then can a program start from an image.
 
-*Tests:* `packing_twice_gives_the_same_bytes`; `a_folder_comes_back_as_it_was`, which compares every byte and name, through 3.3's reader on the host; `names_are_sorted_by_bytes`; `a_link_out_of_the_folder_isnt_followed`; `a_damaged_head_is_refused`, with each word of the head changed; `one_image_is_mapped_once`; `an_embedder_starts_children_while_an_image_is_mapped`: 1,000, as slice 1 did without one. *Planted:* `NamesAreNotSorted`, `TheLastPageHasMore` (not zeros), `AHardLinkIsACopy`, `AnImageIsMappedTwice`, `TheCommandGoesFirst`.
+*Tests:* `packing_twice_gives_the_same_bytes`; `other_bytes_have_another_version`; `a_folder_comes_back_as_it_was`, which compares every byte and name, through a reader on the host; `names_are_sorted_by_bytes`; `a_link_out_of_the_folder_isnt_followed`; `a_damaged_head_is_refused`, with each word of the head changed; `no_part_lies_over_another`, with heads whose sums wrap around; `whatever_is_damaged_has_an_answer`, with each word of the tables changed; `a_tree_that_isnt_one_is_refused`; `bytes_that_nobody_may_change`, for `put_bytes`; `one_image_is_mapped_once`; `an_embedder_starts_children_while_an_image_is_mapped`: 1,000, as slice 1 did without one. *Planted:* `NamesAreNotSorted`, `TheLastPageHasMore` (not zeros), `AHardLinkIsACopy`, `AnImageIsMappedTwice`, `TheCommandGoesFirst`.
 
-*Leaves out:* layers (3.8), extended attributes, sockets and pipes in an image.
+*Leaves out:* layers (3.8), extended attributes, sockets in an image.
 
 *Done when* `first_file` runs on KVM and on a Mac, and the kernel counts as many requests as for a program that only writes the same line. *(Together with 3.3, and first cuts of 3.4, 3.5 and 3.6.)*
 
@@ -537,7 +546,8 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 - **A lookup is a binary search** in the folder's part of the names, by bytes. It's exact: `Makefile` isn't `makefile`.
 - **Whatever is read from the packed file is checked,** each time: numbers against the tables, places against the length. What is wrong is `FileEnd::Damaged`, and a program hears EIO. *Why each time:* the file lies on the host's disk, which can be damaged, and checking all of it at the launch would touch every page of the tables. The kernel never stops for it, because an image comes from outside. This crate can't contain `unsafe` code (`core.md:967`).
-- **`read` copies from the image's page straight into the program's.** That is one copy (BYTES).
+- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So no folder is below itself. In the same way `list` finds names that are out of order. A search by halves among such names ends as always, and may not find one.
+- **`read` copies from the image's page straight into the program's,** with `Transfer::put_bytes`. That is one copy (BYTES).
 - **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 has it.
 - **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is the place *behind* that name, so a later call that gets it as `after` goes on with the next. `getdents64` adds `.` and `..`, which are Linux's.
 
@@ -569,6 +579,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 - **The code is ready for the first two rows.** `PageSlot` can already hold an image's page, which is never counted or freed, and `is_shared` says that it's everybody's (`crates/carrick-mem/src/frames.rs`, #4710). So a later write finds `Found::Shared` and copies, a fork shares it for nothing, and `munmap` takes it out like any other *(code)*.
 - **Cutting and joining.** 2.2 joins two neighbours that are alike in rights, mark and kind (`is_like` in `space.rs`, #4710). Two mappings of a file are alike only if they are of the same object, and the second goes on in it where the first ends. A part that is cut off begins further on in the object, so its `first` moves with it.
 - **What is new is that "shared" no longer always means "copy at a write".** In a shared mapping, all have the same frame, and all may write. So `repair` and `rights_now` have to ask the mapping, and a fork must not take `write` away there. `mapfixedfork` needs that.
+- **An empty file has a place, but maybe no page.** `/etc/resolv.conf` is empty and always the last. If the data fills its last block exactly, its place is the end of the image, and `ImageBytes::frame` finds nothing there. That isn't damage. Its object has no pages, and nobody asks for a frame.
 - **The object of zeros** is a `Gate<PageMap, PagesL>`. Whoever finds a page missing lets go, takes a frame, and looks again, exactly as `with_page` does already. Two CPUs that both bring one: the second finds the first's, and gives its own back (`Count::FrameUnused`).
 - **Where slice 9's wait fits:** `NotYet::Lacks(needs)` gets a second reason beside missing memory, "the object hasn't got this page". `has.take` is where it waits, with nothing held. 3.12 tries it.
 - **`most`** answers `mprotect`. A shared mapping of a file that is open for reading can't be made writable: EACCES from `mmap`, and from `mprotect` later *(asked)*. A private one can, because it copies.
@@ -688,7 +699,7 @@ pub(crate) struct Position(u64);
 - **The position is in the open file, and has a lock that may sleep** (rank 8). `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't take it.
 - **A long `read` goes in stretches of 1 MiB, and breathes between two of them** (`signal::breathe`). Nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*). So the reader gives the position back first. Afterwards it takes it again, and **goes on only if the position is where it left it.** If somebody else has read or seeked meanwhile, it answers with what it has. So each byte is still read once, and nobody's bytes are mixed. Linux would give all of them *(inferred)*, and read(2) allows fewer. For `docs/linux.md`.
 - **The size is asked for each time,** and never kept.
-- **`/dev/null` in the image** becomes `What::Null`. Any other device is refused with ENXIO, "no such device" in open(2). *Docker has the usual ones in `/dev`, so this is a gap and not an answer:* it also counts as unwritten.
+- **`/dev/null` in the image** becomes `What::Null`. Any other device, and a named pipe, is refused with ENXIO, "no such device" in open(2). *Docker has the usual ones in `/dev`, so this is a gap and not an answer:* it also counts as unwritten.
 - **`lseek`** *(asked)*: ESPIPE for a pipe, but EINVAL first if `whence` is wrong; EINVAL for a place below 0 or too large; behind the end is fine. `SEEK_DATA` and `SEEK_HOLE` treat a file as data to its end, and say ENXIO there. On `/dev/null` it's always 0.
 - **`read`** of a folder is EISDIR, also of 0 bytes, and with `O_PATH` EBADF *(asked)*. `pread64` with a negative place is EINVAL, also on a pipe, and otherwise ESPIPE there.
 - **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and writes from the end of its buffer to the front. It returns the length with the zero. Too small a buffer is ERANGE *(asked)*.
@@ -846,11 +857,12 @@ impl Image {
 So **each name in the tree remembers which layer brought it.** The old carrick kept a removed name from being used again (#3584), which can't happen here, because a whiteout is an act and not a thing.
 
 - **Two passes.** The first reads only the heads of the archives, and builds the tree. Each file remembers its layer and its place there. The second copies the bytes of those that are still there. So nothing of a removed file is in the pack.
+- **Some contents are never asked for.** Where carrick puts its own file, the image's file has lost its name, and the packer passes over it. Debian 13 and Alpine 3.22 have two such files each *(asked)*. The reader of layers gives one file after the other. So a closure that takes "the next one" gets the bytes of the wrong file. It has to go on until its own number comes.
 - **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. If a parent is a link, it's followed inside the tree and never leaves it, because layers built on Debian say `lib/x` where `lib` is a link *(record: what Docker does, with an image of our own)*.
 - **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits the memory that zstd may ask for.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
-**Where it lies.** In the store, in a folder of its own beside the layers. `packed` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and the version of the format. It is written under another name, and renamed when it's whole. `clean_up` treats it like a layer. Two processes that want the same one take the store's lock for it, and the second finds it done.
+**Where it lies.** In the store, in a folder of its own beside the layers. `packed` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree. It is written under another name, and renamed when it's whole. `clean_up` treats it like a layer. Two processes that want the same one take the store's lock for it, and the second finds it done.
 
 **From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` remembers how many of its arguments are the entry point. The environment and the working folder come from there too, and the embedder can change each field afterwards. **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine.
 

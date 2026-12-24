@@ -1,6 +1,6 @@
 //! Guest memory, and the image files beside it.
 use crate::{CreateError, Gpa, MapError};
-use carrick_wire::{REACH, Racy, wrong};
+use carrick_wire::{REACH, Racy, check, image, wrong};
 use std::{
     fs::File,
     io,
@@ -11,6 +11,10 @@ use std::{
 
 /// Hosts can back this much with one large page, if it is aligned.
 pub(crate) const BLOCK: usize = 2 << 20;
+const _: () = check(
+    BLOCK as u64 == image::BLOCK,
+    "a packed image is whole blocks",
+);
 fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
@@ -312,7 +316,7 @@ pub struct Images {
 }
 impl Images {
     /// They never get more room than this.
-    pub const MOST: u64 = 16 << 30;
+    pub const MOST: u64 = image::MOST;
     /// Ask this before reserving `ram` bytes. `reach` is the first guest address that this host's
     /// hardware can't form. A Mac may stop at 36 bits. Nothing goes behind [`REACH`].
     pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {

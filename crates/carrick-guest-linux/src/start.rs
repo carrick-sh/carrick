@@ -12,8 +12,8 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ArchPrctl, ByteCount, Errno, GetrandomFlags, Limit, Limits, Resource, Rlimit, RobustList, Tid,
-    UtsText, Utsname, Word,
+    ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Limit, Limits, Resource, Rlimit,
+    RobustList, Tid, UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -402,7 +402,7 @@ where
     let text = |text: &CStr| must(UtsText::new(text), "all of ours are short");
     let names = Utsname {
         system: text(c"Linux"),
-        node: text(c"carrick"),
+        node: text(HOST_NAME),
         release: text(RELEASE),
         version: text(c"#1 SMP"),
         machine: text(<S::A as Arch>::Regs::PLATFORM),

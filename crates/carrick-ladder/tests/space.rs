@@ -65,6 +65,10 @@ fn a_copy_in_pieces_into_another_space() {
     passes("a_copy_in_pieces_into_another_space", 5_000);
 }
 #[test]
+fn bytes_that_nobody_may_change() {
+    passes("bytes_that_nobody_may_change", 2_000);
+}
+#[test]
 fn what_a_space_refuses() {
     passes("what_a_space_refuses", 100);
 }
