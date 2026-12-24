@@ -196,9 +196,18 @@ fn the_first_mistake_wins() {
             "nothing/x",
             "folder/new",
             "folder/",
+            "../numbers",
         ];
-        let [empty, file, rooted, in_a_file, in_nothing, new, folder] =
-            paths.map(|path| texts.at(path));
+        let [
+            empty,
+            file,
+            rooted,
+            in_a_file,
+            in_nothing,
+            new,
+            folder,
+            beside,
+        ] = paths.map(|path| texts.at(path));
         let name = "x".repeat(256);
         let longest_name = texts.at(&name);
         let long_folder = texts.at(&(name + "/"));
@@ -284,6 +293,8 @@ fn the_first_mistake_wins() {
                 open(HERE, file, 0),
                 Ok(FILE + 3),
             ),
+            ("a folder", open(HERE, folder, 0), Ok(FILE + 4)),
+            ("begin in a folder", open(FILE + 4, beside, 0), Ok(FILE + 5)),
         ];
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);

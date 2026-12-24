@@ -7,6 +7,9 @@ carrick_wire::mistakes! {
         says "each byte is read once"];
     /// What didn't fit in the program's memory is gone: its next read begins behind that.
     AHoleIsPassedOver => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back" says "goes on at the hole"];
+    /// The bytes before a hole count only if it's in the first stretch.
+    ALaterHoleTakesItsStretch => ["carrick-guest-linux read::tests::a_hole_behind_the_first_stretch"
+        says "what fitted into both stretches"];
     /// A reader that finds a hole undoes what somebody else has asked for since.
     ThePositionGoesBackAnyway => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back"
         says "somebody else has moved it"];
@@ -15,4 +18,7 @@ carrick_wire::mistakes! {
     /// `pread` changes where the next `read` begins.
     PreadMovesThePosition => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes"
         says "pread leaves it"];
+    /// `read` of a folder is EISDIR even where a file would say that it can't be so long.
+    AFolderHasNoFarPlaces => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes"
+        says "behind the last one"];
 }

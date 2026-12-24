@@ -4,7 +4,7 @@ extern crate std;
 use crate::{
     calls::{
         ANSWERS, DATA, ENDED, F_SETFL, PAGE, Texts, boot_on, call, file_with, forks, no, program,
-        runs_in,
+        runs_in, seek_far,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
 };
@@ -202,6 +202,33 @@ fn a_hole_sets_the_position_back() {
     })
 }
 
+/// The same, but there is a whole stretch before the hole, and 96 bytes of the next one.
+#[test]
+fn a_hole_behind_the_first_stretch() {
+    const LEN: u32 = 1 << 20;
+    const FITS: i64 = LEN as i64 + 96;
+    alone("read::tests::a_hole_behind_the_first_stretch", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let to = DATA + 2 * PAGE as u32 - 96;
+        let steps = [
+            call(SYS_OPEN, [path, 0]),
+            call(SYS_READ, [FILE, to, 2 * LEN]),
+            call(SYS_LSEEK, [FILE, 0, CUR]),
+            call(SYS_PREAD64, [FILE, to, 2 * LEN, 0]),
+        ];
+        let program = file_with(&steps, &texts.0, LEN as usize + 2 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(1);
+        let image = numbers(3 * LEN as usize / 8);
+        let there = host.map_image(image.file());
+        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program);
+        let want = [FILE.into(), FITS, FITS, FITS];
+        assert_eq!(answers, want, "what fitted into both stretches counts");
+        stop(host)
+    })
+}
+
 /// It reads 8 MiB. There is one CPU, so nobody hears of the kill unless the read gives way.
 #[test]
 fn a_long_read_is_killed() {
@@ -236,6 +263,8 @@ fn a_seek_says_where_it_goes() {
             |fd, by, whence| call(SYS_LSEEK, [fd, by, whence]),
             |fd, len| call(SYS_READ, [fd, to, len]),
         );
+        // Two pieces of 0 bytes. Nobody writes there.
+        let readv = |fd, pieces| call(SYS_READV, [fd, DATA + 2048, pieces]);
         let pread = |fd, len, from| call(SYS_PREAD64, [fd, to, len, from]);
         let fcntl = |fd, command, to| call(SYS_FCNTL, [fd, command, to]);
         let [bad, is_folder, pipe] = [Errno::EBADF, Errno::EISDIR, Errno::ESPIPE].map(no);
@@ -243,6 +272,9 @@ fn a_seek_says_where_it_goes() {
         const FOLDER: u32 = FILE + 1;
         const PLACE: u32 = FILE + 2;
         let size = i64::from(SIZE);
+        /// Nine bytes before the last place that there is.
+        const FAR: u64 = i64::MAX as u64 - 9;
+        let far = FAR as i64;
         let all = [
             ("a file", call(SYS_OPEN, [numbers_path, 0]), FILE.into()),
             ("from the start", seek(FILE, 100, SET), 100),
@@ -289,6 +321,17 @@ fn a_seek_says_where_it_goes() {
                 call(SYS_WRITE, [FILE, to, 8]),
                 bad,
             ),
+            ("no pieces of a folder", readv(FOLDER, 0), 0),
+            ("empty pieces of a folder", readv(FOLDER, 2), 0),
+            ("empty pieces of a place", readv(PLACE, 2), bad),
+            ("a folder has far places", seek_far(FOLDER, FAR), far),
+            ("up to the last one", read(FOLDER, 9), is_folder),
+            ("behind the last one", read(FOLDER, 10), invalid),
+            ("no pieces from there", readv(FOLDER, 2), 0),
+            ("a file has them too", seek_far(FILE, FAR), far),
+            ("nothing up to the last", read(FILE, 9), 0),
+            ("a file can't be so long", read(FILE, 10), invalid),
+            ("it's still there", seek(FILE, 0, CUR), far),
         ];
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);
