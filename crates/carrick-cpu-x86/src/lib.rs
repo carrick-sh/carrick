@@ -24,6 +24,8 @@ mod trap;
 pub use cpu::{Flushing, Root, X86};
 pub use note::note;
 pub use pte::Pte;
+#[cfg(target_arch = "x86_64")]
+pub use regs::features;
 pub use regs::{Extra, Regs};
 
 /// Where RAM starts, and the kernel file with it.

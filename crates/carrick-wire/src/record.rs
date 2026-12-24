@@ -27,6 +27,7 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
     Call = 0,
+    /// Nobody has written that call yet, or what it was asked for. Or a program should have handled a signal.
     UnknownCall,
     /// Page faults only, and none of the CPU's other complaints about a program.
     Fault,
