@@ -306,27 +306,40 @@ impl Machine {
     /// calls again. The answers.
     pub fn a_program_calls_its_own(&self) -> [u64; 2] {
         self.two_answers();
-        self.a_program_sees_its_own(at!(program_calls))
-    }
-    /// The same for what the page has.
-    pub fn a_program_reads_its_own(&self) -> [u64; 2] {
-        for (number, frame) in (1..).zip(FRAMES) {
-            self.put(frame, number);
-        }
-        self.a_program_sees_its_own(at!(program_reads))
-    }
-    fn a_program_sees_its_own(&self, program: u64) -> [u64; 2] {
         self.give_pages_to_programs();
-        let mut cpu = self.cpu(program);
+        let mut cpu = self.cpu(at!(program_calls));
         cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
         let mut answers = FRAMES.map(|_| 0);
         for (answer, frame) in answers.iter_mut().zip(FRAMES) {
             self.put(entry_of(WINDOW), leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
             go(&mut cpu, at!(flush_the_space), ExceptionLevel::El1);
-            go(&mut cpu, program, ExceptionLevel::El0);
+            go(&mut cpu, at!(program_calls), ExceptionLevel::El0);
             *answer = value(&cpu.state, 15);
         }
         answers
+    }
+    /// What a program reads in a page of its own, before and after the kernel gives that page another frame, and what each
+    /// frame then has from the program. The CPU never stops between them, because it may forget everything when it does.
+    pub fn a_program_reads_its_own(&self) -> [[u64; 2]; 2] {
+        for (number, frame) in (1..).zip(FRAMES) {
+            self.put(frame, number);
+        }
+        self.give_pages_to_programs();
+        let [first, second] = FRAMES.map(|frame| leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
+        let entry = entry_of(WINDOW);
+        self.put(entry, first);
+        // The kernel writes there, and may not touch a program's page.
+        let table = entry & !(PAGE - 1);
+        self.put(entry_of(table), leaf(table));
+        let mut cpu = self.cpu(at!(program_reads));
+        cpu.state.el1.vbar = VirtualAddress(at!(next_page_vectors));
+        for (number, with) in [(11, second), (12, entry), (14, 0)] {
+            cpu.state
+                .write_operand(register(number), RegisterValue(with));
+        }
+        go(&mut cpu, at!(program_reads), ExceptionLevel::El0);
+        let read = [13, 15].map(|number| value(&cpu.state, number));
+        [read, FRAMES.map(|frame| self.get(frame + 8))]
     }
     /// The kernel calls the window's global code in two spaces, gives that page its other frame, and flushes it in the second
     /// one. What do both of them hear before and after?

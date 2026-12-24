@@ -77,15 +77,7 @@ impl Cpu {
         let stop = loop {
             let left = blocks - ran;
             let turn = wrong!(CpusTakeTurns).then(|| TURN.lock());
-            {
-                use crate::trial::*;
-                is(id.0 as usize, COMES);
-                let since = std::time::Instant::now();
-                memory.come_in();
-                add(&COMING, since);
-                is(id.0 as usize, RUNS);
-                CPUS[id.0 as usize].ins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            memory.come_in();
             let report = run(
                 state,
                 monitor,
@@ -102,8 +94,6 @@ impl Cpu {
                 cache,
             );
             memory.go_out();
-            crate::trial::is(id.0 as usize, crate::trial::HOST);
-            crate::trial::BLOCKS.fetch_add(report.blocks, std::sync::atomic::Ordering::Relaxed);
             drop(turn);
             ran += report.blocks;
             work.accumulate(report.work);
@@ -119,7 +109,6 @@ impl Cpu {
                 Stop::GoOut => {}
                 Stop::GiveWay => {
                     work.gave_way += 1;
-                    crate::trial::CPUS[id.0 as usize].gave.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     std::thread::yield_now()
                 }
                 Stop::Event {
@@ -127,7 +116,6 @@ impl Cpu {
                     ..
                 } => {
                     memory.stop_others();
-                    crate::trial::STOPPED_FOR_WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     *window = Some(WINDOW_BLOCKS);
                 }
                 Stop::Budget if ran < blocks => {}

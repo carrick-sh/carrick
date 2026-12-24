@@ -401,7 +401,7 @@ fn a_space_flush_is_for_a_programs_code() {
 fn a_space_flush_is_for_a_programs_data() {
     let _one = one();
     let answers = Machine::new().a_program_reads_its_own();
-    assert_eq!(answers, [1, 2], "it read a page that was gone");
+    assert_eq!(answers, [[1, 2]; 2], "it used a page that was gone");
 }
 /// Each stop costs every CPU its turn, and only the `DSB` promises anything.
 #[test]

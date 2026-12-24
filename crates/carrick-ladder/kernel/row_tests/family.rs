@@ -164,7 +164,10 @@ fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
 /// There are so many processes in it that they aren't all killed in one hold, and the last one forks without a pause.
 /// Somebody ends the container, or its first process leaves. That process hears why, wherever it was in its fork.
 ///
-/// It goes on until a kill has come often enough in the middle of a commit, in each of the two ways.
+/// First the end comes at any moment. Then the process waits with some children that are ready until the end is about to begin,
+/// and commits them one by one. The lock goes to whoever is in line for it, so one of them comes between two holds. By then the
+/// container has ended, and the process, which is the last one in it, hasn't been told. It goes on until that has come often
+/// enough, in each of the two ways.
 fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
     for n in 0.. {
         let met = MET_IN_A_COMMIT.each_ref().map(|met| met.load(Relaxed));
@@ -173,6 +176,10 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
             shared().out[4].store(met[1].into(), Relaxed);
             break;
         }
+        let arranged = n >= rounds();
+        COMMITS_LATE.store(arranged, Relaxed);
+        HAS_CHILDREN.store(false, Relaxed);
+        ENDS_NOW.store(false, Relaxed);
         let first = launch_with(row, Kins::Crowd, n % 2);
         row.wait_for_turn(FIRST);
         turn().with(row.at, |turn, _| turn.0 = 0);
@@ -180,7 +187,13 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
         while Cpu::now().0 < until {
             spin_loop()
         }
+        if arranged {
+            spin_until_or("nobody has its children ready", || {
+                HAS_CHILDREN.load(Acquire)
+            })
+        }
         let (how, others) = if n % 2 == 0 {
+            ENDS_NOW.store(true, Release);
             first.container().end(row.at, Kill::OutOfMemory);
             (OUT_OF_MEMORY, How::OutOfMemory)
         } else {
@@ -201,9 +214,17 @@ const OUT_OF_MEMORY: End = End {
     how: How::OutOfMemory,
     code: 0,
 };
-/// How often a commit has refused though the parent was alive when it began, by who ended the container.
+/// How often a commit has refused though the parent was alive when it began, by who ended the container. The commit holds the
+/// kernel's one lock, so nobody kills the parent meanwhile: the container had ended before.
 static MET_IN_A_COMMIT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const MEETINGS: u32 = 8;
+/// Whether the one that forks waits for the end before it commits, whether it has its children ready, and whether the end is
+/// about to begin.
+static COMMITS_LATE: AtomicBool = AtomicBool::new(false);
+static HAS_CHILDREN: AtomicBool = AtomicBool::new(false);
+static ENDS_NOW: AtomicBool = AtomicBool::new(false);
+/// So many children it has ready. The end begins while it commits them, and one is hardly ever enough for that.
+const READY: usize = 16;
 /// Why the last process has ended that forked for ever.
 static FORKER: AtomicU32 = AtomicU32::new(0);
 /// How many children have gone that were never to run.
@@ -612,28 +633,37 @@ impl KinThread {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
         let too_late = too_late();
         loop {
-            let ready = match self.fork(cx, Kins::Leaves, |_| {}) {
-                Ok(ready) => ready,
-                Err(NoFork::Killed(_)) => return,
-                Err(NoFork::NoMemory) => panic!("no memory for a child"),
-            };
-            let mut lived = false;
-            let word = cx.me.word();
-            let made = self.kin.family.with(&mut cx.at, |_, at| {
-                ready.commit(at, |_| {
-                    lived = word.alive().is_ok();
-                    // It takes its time, so a kill often comes just now.
-                    let until = Cpu::now().0 + soon() / 20;
-                    while Cpu::now().0 < until {
-                        spin_loop()
-                    }
-                    Ok::<_, Killed>(())
-                })
-            });
-            if made.is_err() && lived {
-                MET_IN_A_COMMIT[self.how as usize].fetch_add(1, Relaxed);
+            let late = COMMITS_LATE.load(Relaxed);
+            let mut all = [const { None }; READY];
+            for ready in all.iter_mut().take(if late { READY } else { 1 }) {
+                *ready = match self.fork(cx, Kins::Leaves, |_| {}) {
+                    Ok(ready) => Some(ready),
+                    Err(NoFork::Killed(_)) => return,
+                    Err(NoFork::NoMemory) => panic!("no memory for a child"),
+                }
             }
-            if made.is_err() || cx.breathe().is_err() {
+            if late {
+                HAS_CHILDREN.store(true, Release);
+                spin_until_or("the container never ends", || ENDS_NOW.load(Acquire))
+            }
+            for ready in all.into_iter().flatten() {
+                let mut lived = false;
+                let word = cx.me.word();
+                let made = self.kin.family.with(&mut cx.at, |_, at| {
+                    ready.commit(at, |_| {
+                        lived = word.alive().is_ok();
+                        Ok::<_, Killed>(())
+                    })
+                });
+                if made.is_err() && lived {
+                    MET_IN_A_COMMIT[self.how as usize].fetch_add(1, Relaxed);
+                }
+                if made.is_err() {
+                    return;
+                }
+            }
+            // Not between two of them: somebody else may get the CPU then, and the end goes by meanwhile.
+            if cx.breathe().is_err() {
                 return;
             }
             assert!(Cpu::now() < too_late, "nobody has killed it")
@@ -697,7 +727,11 @@ impl ThreadRole<Machine> for KinThread {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts an alert")
     }
-    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+    fn ending(&self, _: &mut Exiting<'_, Machine>) {
+        if self.does == Kins::Crowd {
+            ENDS_NOW.store(true, Release)
+        }
+    }
 }
 struct KinProcess {
     does: Kins,

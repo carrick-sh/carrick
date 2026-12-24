@@ -32,7 +32,6 @@ extern crate alloc;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod cpu;
-pub mod trial;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

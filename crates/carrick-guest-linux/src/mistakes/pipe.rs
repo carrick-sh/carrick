@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// A short write takes the rest of a pipe's last page, and goes on in the next one.
     SmallWritesSplit => ["carrick-guest-linux pipe::tests::a_short_write_goes_in_whole_or_not_at_all" says "and a write of 6"];
+    /// A write takes one page more than it needs, and gives it back.
+    AWriteTakesASpare => ["carrick-ladder a_pipe_costs_exactly_this" says "100 rounds of pipe on 1 CPUs"];
     /// A short write waits for a free page, although it fits into the last one.
     NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
     /// Whoever comes to the front of the line sleeps, and doesn't look whether it can go.

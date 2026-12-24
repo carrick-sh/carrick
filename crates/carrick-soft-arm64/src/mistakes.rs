@@ -29,7 +29,7 @@ carrick_wire::mistakes! {
     /// A flush of an address space leaves the CPU's translations of its pages.
     SpaceFlushLeavesPages => [
         "carrick-soft-arm64 a_space_flush_is_for_a_programs_code" says "it called a page that was gone",
-        "carrick-soft-arm64 a_space_flush_is_for_a_programs_data" says "it read a page that was gone"] only_on "aarch64-linux";
+        "carrick-soft-arm64 a_space_flush_is_for_a_programs_data" says "it used a page that was gone"] only_on "aarch64-linux";
     /// A flush of one page names a space, and that a global page is in all of them is forgotten.
     PageFlushIsForOneSpace => ["carrick-soft-arm64 a_global_page_goes_from_every_space" says "it called a page that was gone"] only_on "aarch64-linux";
     /// Code on a large page counts as code on one small page of it.
@@ -45,7 +45,7 @@ carrick_wire::mistakes! {
     /// A CPU that waits for another one keeps its core until the host takes it away.
     SpinsForEver => ["carrick-soft-arm64 whoever_waits_gives_its_core_away" says "it gave its core away"] only_on "aarch64-linux";
     /// A flush of an address space leaves the pages that its translated code reads by itself.
-    SpaceFlushLeavesLoans => ["carrick-soft-arm64 a_space_flush_is_for_a_programs_data" says "it read a page that was gone"] only_on "aarch64-linux";
+    SpaceFlushLeavesLoans => ["carrick-soft-arm64 a_space_flush_is_for_a_programs_data" says "it used a page that was gone"] only_on "aarch64-linux";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.

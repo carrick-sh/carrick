@@ -1408,7 +1408,7 @@ pub fn run<'ram, X: ExecuteBlock>(
         if memory.inner.must_go_out() {
             break Stop::GoOut;
         }
-        if cpu.spins >= PATIENCE && *crate::trial::SPIN && !wrong!(SpinsForEver) {
+        if cpu.spins >= PATIENCE && !wrong!(SpinsForEver) {
             cpu.spins = 0;
             break Stop::GiveWay;
         }
@@ -1753,13 +1753,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                             ..
                         })
                     );
-                if let crate::Instruction::ExceptionGeneration(e) = i.instruction()
-                    && e.kind == crate::ExceptionKind::Svc
-                    && cpu.read_operand(crate::OperandRegister::Gpr(crate::Gpr::new(8).unwrap())).0 == 2
-                {
-                    let me = crate::trial::ME.get();
-                    crate::trial::CPUS[me].ended.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                }
                 let outcome = handler::execute(cpu, monitor, memory, &i);
                 if native_atomics {
                     // A store-exclusive the handler met with no reservation

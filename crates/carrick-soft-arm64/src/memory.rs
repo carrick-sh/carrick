@@ -263,7 +263,6 @@ pub struct Memory<'m> {
     cpu: usize,
     /// Between [`Self::come_in`] and [`Self::go_out`].
     inside: bool,
-    since: std::time::Instant,
     /// It has run these `TLBI`s, and the others haven't heard of them.
     owes: Vec<Flush>,
     /// A `DSB` came after them, so the others must hear of them now.
@@ -283,7 +282,6 @@ impl<'m> Memory<'m> {
             shared,
             cpu,
             inside: false,
-            since: std::time::Instant::now(),
             owes: Vec::new(),
             is_due: false,
             alone: None,
@@ -327,22 +325,12 @@ impl<'m> Memory<'m> {
     /// Until [`Self::let_others_go`], nobody else runs. The CPU is out.
     pub fn stop_others(&mut self) {
         if self.alone.is_none() {
-            use crate::trial::*;
-            use std::sync::atomic::Ordering::Relaxed;
-            is(self.cpu, STOPS);
-            let since = std::time::Instant::now();
             self.alone = Some(self.shared.everyone.stop(self.cpu));
-            LONGEST.fetch_max(add(&GATHER, since), Relaxed);
-            STOPPED.fetch_add(1, Relaxed);
-            self.since = std::time::Instant::now();
-            is(self.cpu, ALONE);
         }
     }
     pub fn let_others_go(&mut self) {
         if let Some(alone) = self.alone.take() {
             self.shared.everyone.go(alone);
-            crate::trial::add(&crate::trial::HELD, self.since);
-            crate::trial::is(self.cpu, crate::trial::HOST);
         }
     }
 
@@ -598,7 +586,7 @@ impl GuestMemory for Memory<'_> {
             self.owes.push(Flush::All);
         }
         self.owes.push(flush);
-        self.is_due |= !*crate::trial::DSB;
+        self.is_due |= wrong!(EachFlushStopsAll);
         Recorded::WhenOut
     }
     fn flushes_since(&self, seen: u64) -> Option<Vec<Flush>> {
