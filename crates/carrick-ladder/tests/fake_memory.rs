@@ -1326,6 +1326,9 @@ fn a_forks_own_check_stops_at_a_page_among_tables() {
     const DOWN: u32 = 3 + 1;
     let name = "a_forks_own_check_stops_at_a_page_among_tables";
     stops_at_a_page(name, |cx, space, page| {
+        // The first one closes the entries, and those after it leave that out.
+        drop(shared_tests::fork(cx, &space));
+        cx.drain();
         let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
         drop(child);
         cx.drain();
@@ -1757,7 +1760,20 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                 Ends,
             ];
             for childs in all {
-                for parents in [Writes(0), Writes(1), UnmapsAll, Forks, Ends] {
+                let parents = [
+                    Writes(0),
+                    Writes(1),
+                    Opens(0),
+                    Opens(1),
+                    UnmapsOne(0),
+                    UnmapsOne(1),
+                    UnmapsAll,
+                    MapsOver(0),
+                    MapsOver(1),
+                    Forks,
+                    Ends,
+                ];
+                for parents in parents {
                     for n in 0.. {
                         let name = format!("{parents:?} at look {n} of a child that {childs:?}");
                         cx.drain();
@@ -2313,6 +2329,187 @@ fn a_gap_is_found_beside_thousands() {
             let (chosen, given) = (middle(false), middle(true));
             println!("beside {MANY}: {chosen:?} to find a place, {given:?} with a given one");
             assert!(chosen < 50 * given, "it goes past all the others");
+        })
+    })
+}
+
+/// The pages that a family on several CPUs uses, in three blocks.
+const USED: [u64; 12] = [0, 1, 63, 64, 300, 511, 512, 513, 1023, 1024, 1025, 1535];
+/// What a relative should have in each of them: whether it may write there, and the byte. Or nothing is mapped.
+type Has = [Option<(bool, u8)>; USED.len()];
+/// One random step of a relative, `byte` if it writes. Then all of its pages are as they should be. Gives back a child, if that
+/// was the step.
+fn a_relatives_step(cx: &mut Cx, space: &Space, has: &mut Has, byte: u8) -> Option<Ref<Space>> {
+    let (a, b) = (cx.below(USED.len()), cx.below(USED.len()));
+    let all = cx.below(5) == 0;
+    let some = if all {
+        0..=USED.len() - 1
+    } else {
+        a.min(b)..=a.max(b)
+    };
+    let (first, last) = (USED[*some.start()], USED[*some.end()]);
+    let here = pages(first, (last + 1 - first) as usize);
+    let (no_memory, what) = (cx.below(3) == 0, cx.below(16));
+    let mut change = |cx: &mut Cx, change: &dyn Fn(&mut Cx) -> Result<(), MapError>, then| {
+        let done = if no_memory {
+            Refuse::From(0).during(|| change(cx)).0
+        } else {
+            change(cx)
+        };
+        match done {
+            Ok(()) => has[some.clone()].fill(then),
+            Err(e) => assert!(no_memory && e == MapError::NoMemory, "step {what}: {e:?}"),
+        }
+    };
+    let mut child = None;
+    match what {
+        0 | 1 => {
+            let writes = cx.below(5) > 0;
+            let rights = if writes { WRITE } else { READ };
+            let map =
+                |cx: &mut Cx| map(cx, space, Some(here.start), here.pages.0, rights).map(drop);
+            change(cx, &map, Some((writes, 0)))
+        }
+        2 | 3 => change(cx, &|cx| unmap(cx, space, here), None),
+        4 | 5 => {
+            // A hole in the range refuses it, and what comes before the hole may have changed.
+            let writes = cx.below(2) == 0;
+            let rights = if writes { WRITE } else { READ };
+            if has[some.clone()].iter().all(Option::is_some) {
+                match protect(cx, space, here, Some(rights)) {
+                    Ok(()) => {
+                        let some = has[some].iter_mut().flatten();
+                        some.for_each(|(may, _)| *may = writes)
+                    }
+                    Err(_) => {
+                        unmap(cx, space, pages(0, 3 * 512)).expect("room");
+                        has.fill(None)
+                    }
+                }
+            }
+        }
+        6 | 7 => child = Some(shared_tests::fork(cx, space)),
+        _ => {
+            for _ in 0..1 + cx.below(4) {
+                let n = cx.below(USED.len());
+                let at = pages(USED[n], 1).start;
+                // By the CPU's own copy, or by the kernel's.
+                let wrote = if cx.below(2) == 0 {
+                    shared_tests::write(cx, space, at, byte).is_ok()
+                } else {
+                    space_tests::put(cx, space, at.get(), &mut [byte]).is_ok()
+                };
+                let may = has[n].is_some_and(|(may, _)| may);
+                assert_eq!(wrote, may, "a write to page {}", USED[n]);
+                if let Some((true, was)) = &mut has[n] {
+                    *was = byte
+                }
+            }
+        }
+    }
+    for (page, has) in USED.into_iter().zip(has) {
+        let there = shared_tests::read(cx, space, pages(page, 1).start).ok();
+        assert_eq!(
+            there.map(|(byte, _)| byte),
+            has.map(|(_, byte)| byte),
+            "one of a family sees what another wrote: page {page} after step {what}"
+        )
+    }
+    child
+}
+/// Relatives on four CPUs at once, handed from one to another. Each does anything at all, beside a plain list of what it should
+/// have, and often there is no memory. No meeting is arranged: `a_parent_comes_in_at_any_look_of_its_child`
+/// does that. So this one notices a planted mistake only now and then, and no list names it.
+#[test]
+fn a_family_on_several_cpus() {
+    static AWAY: Mutex<Vec<(Ref<Space>, Has)>> = Mutex::new(Vec::new());
+    const CPUS: u32 = 4;
+    const STEPS: u32 = 400;
+    fn away<R>(f: impl FnOnce(&mut Vec<(Ref<Space>, Has)>) -> R) -> R {
+        f(&mut AWAY.lock().expect("a panic ends the process"))
+    }
+    alone("a_family_on_several_cpus", || {
+        on(CPUS, 64 << 20, 40, |cx| {
+            for round in 0..cx.rounds() {
+                if cx.cpu.0 == 0 {
+                    let first = Active::own(cx);
+                    let mut has: Has = [None; USED.len()];
+                    let all = pages(0, 3 * 512);
+                    map(cx, &first, Some(all.start), all.pages.0, WRITE).expect("room");
+                    for (n, page) in USED.into_iter().enumerate() {
+                        let byte = n as u8 + 1;
+                        let wrote = shared_tests::write(cx, &first, pages(page, 1).start, byte);
+                        wrote.expect("it may be written");
+                        has[n] = Some((true, byte))
+                    }
+                    for _ in 1..CPUS {
+                        let child = shared_tests::fork(cx, &first);
+                        away(|all| all.push((child, has)))
+                    }
+                    away(|all| all.push((first.leave(), has)))
+                }
+                cx.drain();
+                cx.meet();
+                let mut mine = vec![away(Vec::pop).expect("one for each")];
+                cx.meet();
+                for _ in 0..STEPS {
+                    if mine.is_empty() {
+                        mine.extend(away(Vec::pop))
+                    }
+                    if mine.is_empty() {
+                        break;
+                    }
+                    let (space, mut has) = mine.swap_remove(cx.below(mine.len()));
+                    let byte = (cx.below(250) + 1) as u8;
+                    let child = Active::with(cx, &space, |cx, space| {
+                        a_relatives_step(cx, space, &mut has, byte)
+                    });
+                    if let Some(child) = child {
+                        // One that finds no room ends here.
+                        let _ended = away(|all| {
+                            let has_room = all.len() < 6;
+                            if has_room {
+                                all.push((child, has));
+                                return None;
+                            }
+                            Some(child)
+                        });
+                    }
+                    // Some end, some go to another CPU, and somebody else's comes here.
+                    match cx.below(8) {
+                        0 => drop(space),
+                        1 | 2 => {
+                            let n = cx.below(6);
+                            mine.push(away(|all| {
+                                all.push((space, has));
+                                all.swap_remove(n % all.len())
+                            }))
+                        }
+                        _ => mine.push((space, has)),
+                    }
+                    if mine.len() < 3 && cx.below(4) == 0 {
+                        mine.extend(away(Vec::pop))
+                    }
+                    cx.drain()
+                }
+                drop(mine);
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    drop(away(mem::take))
+                }
+                cx.drain();
+                cx.meet();
+                let frames = out(Count::FrameOut, Count::FrameBack);
+                let pieces = out(Count::PieceOut, Count::PieceBack);
+                assert_eq!(
+                    (frames, pieces),
+                    (0, 0),
+                    "something of a family stayed behind after round {round}"
+                );
+                cx.meet();
+                cx.round_done()
+            }
         })
     })
 }
