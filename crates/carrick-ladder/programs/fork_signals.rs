@@ -7,6 +7,7 @@
 //!
 //! - `fork_signals` asks all of this.
 //! - `fork_signals queued` asks about a real-time signal, of which several can wait at once.
+//! - `fork_signals often` forks while signals come all the time. Whoever sends them has to sleep in between.
 
 mod shared;
 mod shared_signals;
@@ -229,11 +230,11 @@ fn main(start: Start) {
         b"" => {
             what_it_has();
             what_waits();
-            while_signals_come();
             in_a_handler();
             many_ends()
         }
         b"queued" => what_is_queued(),
+        b"often" => while_signals_come(),
         _ => no_such_part(),
     }
 }

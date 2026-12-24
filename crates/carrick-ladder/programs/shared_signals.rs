@@ -255,7 +255,8 @@ impl Together {
 }
 
 /// Gives up its turn and asks, again and again, until somebody else has done it. It gives up its turn at least once, so that nobody
-/// needs luck to make this call.
+/// needs luck to make this call. Under `refuses calls` the call waits for whoever listens there, and then a signal
+/// ends it.
 #[track_caller]
 pub fn until(is_so: impl Fn() -> bool) {
     until_some(|| is_so().then_some(()))
@@ -264,7 +265,7 @@ pub fn until(is_so: impl Fn() -> bool) {
 #[track_caller]
 pub fn until_some<T>(ask: impl Fn() -> Option<T>) -> T {
     loop {
-        must(call(SCHED_YIELD, []));
+        must(retried(|| call(SCHED_YIELD, [])));
         if let Some(answer) = ask() {
             break answer;
         }

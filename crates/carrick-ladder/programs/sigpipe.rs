@@ -194,8 +194,8 @@ fn while_one_waits() {
     // So the parent has the last reading end, and closes it when both are about to write. The answer is the same if one of them isn't
     // asleep yet, but then the question is an easier one. So they get some time.
     until(|| ready.get() == 2);
-    let some = [0u64, 2_000_000];
-    must(call(NANOSLEEP, [some.as_ptr() as u64]));
+    let end = time_by(MONOTONIC) + 2_000_000;
+    until(|| time_by(MONOTONIC) >= end);
     reader.close();
     for child in children {
         say(b"  a write has the error ", (end_of(child) >> 8).into());

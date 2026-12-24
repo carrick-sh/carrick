@@ -369,6 +369,11 @@ const SLICE_5: Early = Early {
         },
         Case::plain("fork_signals"),
         Case {
+            name: "fork_signals-often",
+            args: &["often"],
+            ..Case::plain("fork_signals")
+        },
+        Case {
             name: "fork_signals-queued",
             args: &["queued"],
             ..Case::plain("fork_signals")
