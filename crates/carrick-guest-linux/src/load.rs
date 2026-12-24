@@ -162,7 +162,7 @@ fn map<S: Sys>(
     };
     space.map(at, me, new).map(drop).map_err(no_map)
 }
-/// [`GUARD`], below `end`.
+/// [`GUARD`], below `end`. The program has nothing there: [`hole`] has looked.
 fn keep_free<S: Sys>(
     space: &Space<S>,
     at: &mut At<'_, Top>,
@@ -172,7 +172,7 @@ fn keep_free<S: Sys>(
     let start = end.get().checked_sub((GUARD.0 * PAGE) as u64);
     let start = start.and_then(UserVa::new).ok_or(StartError::NoMemory)?;
     let new = NewMapping {
-        at: Where::Over(start),
+        at: Where::IfFree(start),
         pages: GUARD,
         rights: None,
         promise: Promise::Waived,

@@ -51,15 +51,15 @@ pub enum Length {
 impl OnlyHere for Length {}
 impl FromAnyArg for Length {
     fn from_any_arg(raw: u64) -> Length {
-        let page = PAGE as u64;
-        let pages = if wrong!(AByteMoreIsNoPage) {
-            raw / page
+        const PAGE_LEN: u64 = PAGE as u64;
+        let raw = if wrong!(AByteMoreIsNoPage) {
+            raw.saturating_sub(PAGE_LEN.saturating_sub(1))
         } else {
-            raw.div_ceil(page)
+            raw
         };
-        match pages {
+        match raw.div_ceil(PAGE_LEN) {
             0 => Length::None,
-            some if some <= UserVa::END / page => Length::Pages(Pages(index(some))),
+            some if some <= UserVa::END.div_ceil(PAGE_LEN) => Length::Pages(Pages(index(some))),
             _ => Length::TooLong,
         }
     }
@@ -70,9 +70,8 @@ pub struct MapOffset(pub Pages);
 impl OnlyHere for MapOffset {}
 impl FromArg for MapOffset {
     fn from_arg(raw: u64) -> Option<MapOffset> {
-        let page = PAGE as u64;
-        let whole = raw.is_multiple_of(page) || wrong!(AnyOffsetWillDo);
-        whole.then_some(MapOffset(Pages(index(raw / page))))
+        let whole = raw.is_multiple_of(PAGE as u64) || wrong!(AnyOffsetWillDo);
+        whole.then_some(MapOffset(Pages(index(raw.div_ceil(PAGE as u64)))))
     }
 }
 /// The address that munmap(2) and mprotect(2) take. A program on arm64 may keep a mark of its own in the top byte, and these
@@ -120,6 +119,7 @@ pub enum MapPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapFlags<C: Cpu>(u32, PhantomData<C>);
 impl<C: Cpu> MapFlags<C> {
+    /// Bare: one or more flags as mmap(2) has them.
     const fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
     }

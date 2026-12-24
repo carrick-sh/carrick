@@ -982,6 +982,27 @@ pub fn unmap(cx: &mut Cx, space: &Space, range: VaRange) -> Result<(), MapError>
 pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
     change_rights(cx, &[Away::Unmapped], false)
 }
+/// Three pages with a letter each, and the middle one goes. The last still has its own letter, and may get other rights.
+fn a_hole_in_the_middle(cx: &mut Cx) {
+    let space = Active::own(cx);
+    let [first, middle, last] = [0, 1, 2].map(|page| va((1 << 21) + (page * PAGE) as u64));
+    map(cx, &space, Some(first), 3, WRITE).expect("room");
+    for (at, letter) in [(first, b'a'), (middle, b'b'), (last, b'c')] {
+        put(cx, &space, at.get(), &mut [letter]).expect("it may be written")
+    }
+    unmap(cx, &space, range(middle, 1)).expect("room");
+    let cut = "what the space says of the pages beside a hole";
+    assert_eq!(
+        protect(cx, &space, range(last, 1), Some(READ)),
+        Ok(()),
+        "{cut}"
+    );
+    let has = [first, middle, last].map(|at| {
+        let mut was = [0];
+        get(cx, &space, at.get(), &mut was).map(|()| was[0])
+    });
+    assert_eq!(has, [Ok(b'a'), Err(0), Ok(b'c')], "{cut}")
+}
 /// Many changes in a small place, against a plain list of what each page should be. Each cuts mappings wherever
 /// it begins and ends. A page without any rights looks as if it were gone. So if one is lost, the space says so only
 /// when the next change needs a gap, or finds one.
@@ -991,6 +1012,7 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
     const PAGES: usize = 24;
     const ALL: usize = 2 * PAGES;
     for _ in 0..cx.rounds() {
+        a_hole_in_the_middle(cx);
         let space = Active::own(cx);
         let place = |page: usize| va(UserVa::END - ((ALL - page) * PAGE) as u64);
         // The rights, and the byte that was written last.

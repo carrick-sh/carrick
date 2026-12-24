@@ -1044,7 +1044,9 @@ fn a_touch_without_memory_beside_a_fork() {
                         OneEach::during(has_a_frame, &mut || fork.stay(), || {
                             Refuse::From(1).during(|| match access {
                                 Access::Write => shared_tests::write(cx, space, at, 2).map(drop),
-                                _ => shared_tests::read(cx, space, at).map(drop),
+                                Access::Read | Access::Execute => {
+                                    shared_tests::read(cx, space, at).map(drop)
+                                }
                             })
                         })
                     });

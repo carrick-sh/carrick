@@ -93,6 +93,9 @@ carrick_wire::mistakes! {
         says "where the heap ends after step"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
+    /// A heap ends inside a page now, and what it still has there is gone.
+    TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
     /// Each time the heap grows, the list of mappings gets longer.
     EachPageOfAHeapIsAMapping => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
         says "a heap takes more for each page it grows by"];

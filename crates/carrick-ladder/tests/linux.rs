@@ -578,7 +578,7 @@ mod on_carrick {
     };
 
     /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 13] = [
+    const WRITTEN: [Named; 17] = [
         Named::Write,
         Named::Writev,
         Named::Read,
@@ -591,6 +591,10 @@ mod on_carrick {
         Named::Fcntl,
         Named::Poll,
         Named::Ppoll,
+        Named::Brk,
+        Named::Mmap,
+        Named::Munmap,
+        Named::Mprotect,
         Named::ExitGroup,
     ];
 

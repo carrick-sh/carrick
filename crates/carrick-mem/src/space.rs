@@ -706,9 +706,10 @@ impl<S: Sys> Space<S> {
             Where::Near(start) | Where::IfFree(start) | Where::Over(start) => Some(start),
         };
         let range = whole(given.unwrap_or(UserVa::LOWEST), m.pages);
-        let range = range.ok_or(match m.at {
-            Where::Anywhere if m.pages.0 > 0 => MapError::NoRoom,
-            _ => MapError::Refused,
+        let range = range.ok_or(if given.is_none() && m.pages.0 > 0 {
+            MapError::NoRoom
+        } else {
+            MapError::Refused
         })?;
         if m.rights.is_some_and(|rights| rights.write) {
             m.promise.can_be_kept::<S>(m.pages)?
@@ -781,7 +782,13 @@ impl<S: Sys> Space<S> {
         if to < heap.start {
             return Err(MapError::Refused);
         }
-        let up = |va: UserVa| UserVa::new(va.get().next_multiple_of(PAGE as u64));
+        // The bytes that the heap still has in its last page stay.
+        let up = |va: UserVa| {
+            let page = PAGE as u64;
+            let up = va.get().next_multiple_of(page);
+            let loses = va < heap.end && up > va.get() && wrong!(TheHeapsLastPageGoesToo);
+            UserVa::new(if loses { up - page } else { up })
+        };
         let (old, new) = (up(heap.end), up(to));
         let (old, new) = (old.ok_or(MapError::NoRoom)?, new.ok_or(MapError::NoRoom)?);
         let pages = Pages(index(old.get().abs_diff(new.get()) / PAGE as u64));

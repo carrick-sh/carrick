@@ -420,10 +420,10 @@ Counts and names must be the same, but for step 3's new file for `poll`, which h
 
 ### 2.1 Pages that come when they are touched (B)
 
-*Files:* `carrick-mem/src/{space,transfer}.rs`, and the tests of F2. **Partly built** (#4679). Not yet: `PROT_NONE` as below, `a_copy_beside_an_unmap`, `RepairForgetsTheRest`, and the measurement.
+*Files:* `carrick-mem/src/{space,transfer}.rs`, and the tests of F2. **Partly built** (#4679). Not yet: `a_copy_beside_an_unmap`, `RepairForgetsTheRest`, and the measurement.
 
 - **`map` takes addresses, and no memory for pages.** A page's place is empty until the first touch. The table of 512 places, too, comes with the first touch in its 2 MiB. `mmapcage` reserves 8 GiB, and its tables alone would take 16 MiB otherwise. A set has its tables in a map, so not even a list of them grows with the mapping, and whatever goes over a mapping leaves out what nobody has touched.
-- **`PROT_NONE` is a private mapping without rights,** not `Mapped::Reserved`, because a program may open it later with `mprotect`. Today `Reserved` refuses that *(code)*.
+- **`PROT_NONE` is a private mapping without rights,** not `Mapped::Reserved`, because a program may open it later with `mprotect`. `Reserved` refuses that, and only the loader makes one (2.2). Built with 2.2.
 - **Nothing is allocated under a lock.** `resolve` looks, lets go, takes what was missing, and looks again. Each round follows an allocation that worked.
 - **A copy into another space is made while the page is held,** as F2 does it for the CPU's own copies. `Transfer` makes the page present and moves the bytes through the kernel's own window, with the layout lock held and no spinlock:
 
@@ -437,7 +437,7 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 - **No memory for a page ends the program** that needed it, with `How::OutOfMemory` (section 4, item 6).
 - **What could never be there all at once isn't begun.** One writable private mapping that is larger than all of the machine's memory is refused, as `NoMemory`. Real Linux 7.0 does so: it refuses to start a program with 4,000 GB of zeros on a machine with less, and starts one with 1 GB *(record)*. What nobody can write to has no limit, there or here (#4701, fact 2). The loader has this rule, and not `Space::map`, because it's Linux's. A smaller program may start, and may end later as `OutOfMemory`. (Decided on 2026-12-23, in the review of #4679.)
 
-*Where it meets a fork:* rows 21 to 23 of section 5, and row 24 for two touches. A fork and a touch both hold the list alone. So a fork can only come between two rounds of a touch, and a touch never comes into a fork.
+*Where it meets a fork:* rows 21 to 23 of section 5, rows 25 and 26 if there is no memory, and row 24 for two touches. A fork and a touch both hold the list alone. So a fork can only come between two rounds of a touch, and a touch never comes into a fork.
 
 *Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `a_copy_in_pieces_into_another_space`, `memory_runs_out_at_a_touch`, `a_program_too_big_for_memory_is_not_started`, and the five of section 5. *Planted:* `TouchTakesTwoFrames`, `ZerosNotPublished`, `StartsWhatNeverFits`, `RefusesWhatIsOnlyRead`, `AStackAlwaysFits`, `ATouchLooksOnce`, `AnUntouchedSetGoesToBoth`, `AForkFlushesAlone`, `RepairForgetsTheRest`, `OnlyTheLastPieceCounts`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
 
@@ -447,16 +447,32 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 ### 2.2 Linux's memory calls (B)
 
-*Files:* `carrick-guest-linux/src/memory.rs`, and in `carrick-mem/src/space.rs` one function, `resize`.
+*Files:* `carrick-guest-linux/src/{memory,load}.rs`, `carrick-linux-abi/src/mapping.rs` for the types of the flags, and `carrick-mem/src/space.rs`. The programs `maps` (what is refused, and which mistake wins) and `mappings` (what happens otherwise) ask real Linux on both CPUs *(record)*, and #4701 has more facts.
 
-- **`mmap` refuses what could never be there all at once,** by 2.1's rule for the loader. `MAP_NORESERVE` and `PROT_NONE` are exempt. The exact limits are asked of Linux here *(record)*.
-- **`mmap`, `munmap`, `mprotect`, `brk`.** Private and anonymous only. `MAP_FIXED`, `MAP_NORESERVE` and hints work. `MAP_SHARED` and files are unwritten cases.
-- **`brk` grows one mapping** with `Space::resize`. With a new mapping for each call, a program that asks for a page at a time would get thousands of them.
-- **A file descriptor, a length of 0, an address that isn't a page's:** each has its error in mmap(2). Which of two wins is in 2.0's table *(record)*.
+- **`mmap`, `munmap`, `mprotect`, `brk`.** Private and anonymous only. `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `MAP_NORESERVE` and hints work.
+- **Unwritten cases (3.3):** a file, `MAP_SHARED`, `MAP_DROPPABLE`, `MAP_GROWSDOWN` and x86-64's `MAP_32BIT`. So is a program that sets `RLIMIT_DATA` or `RLIMIT_AS`, because no call here looks at them. `mremap` and `madvise` come in slice 3.
+- **What may be promised.** One mapping that a program may write to is at most as long as all of the machine's memory, and a page more is ENOMEM. Each is looked at by itself, so three of three quarters each are fine, and then a touch can find no memory (section 4, item 6). It counts when it's made and when `mprotect` opens it. `brk` has the same limit for what it adds. What nobody may write to has none, and neither has `MAP_NORESERVE`, which a mapping remembers *(record; the exact page in #4687)*. This is Linux's default, `overcommit_memory` 0.
+- **The heap is two numbers in the `Space`,** where it begins and where it ends, under the lock of the list of mappings. It isn't a mapping, because a program may take a page out of its heap, protect one, or map something there, and `brk` goes on by its two ends *(record)*. In the `Space`, because a fork then copies the numbers and the mappings in one moment, and two processes that share their memory (`CLONE_VM`, slice 4) share the heap too, as on Linux. A lock of its own would have to be held with the list's.
+- **`brk` grows the mapping that ends at the heap's end,** if that is a private one with the heap's rights. With a new mapping for each call, a program that asks for a page at a time would get thousands of them. A page's number in its set follows its address, so a mapping may simply be made longer. (`mremap` in slice 3 has to keep that.) One page stays free behind the heap. Bytes in the heap's last page stay, and whole pages come back as zeros.
+- **New mappings come from the top down:** the highest place that is long enough. A hint is taken if all of its place is free.
+- **256 pages below the stack are kept free,** as many as on Linux. Otherwise the first mapping would lie right below it, and a stack that grew too long would go on in there. The loader puts a `Mapped::Reserved` there, so the space needs no rule of its own.
+- **`mprotect` goes from the lowest page on,** and stops at the first hole, or at the first mapping that can't have these rights. What came before has them *(record)*.
 
-*Tests:* `what_mmap_refuses`, `the_heap_grows_and_shrinks`, `a_heap_that_meets_a_mapping`. *Planted:* `HeapKeepsOldBytes` (a heap that shrank and grew again shows what was there), `FixedKeepsTheOldPages`.
+**Where it differs from Linux on purpose:**
 
-*Yardstick:* `brkheapgrow`, and 2.1's. *Done when* a program of our own without a library, `maps`, gives Linux's answers. The listed programs need 2.4 as well.
+| | Linux | Here | Why |
+|---|---|---|---|
+| `mprotect` over two neighbours, each shorter than all memory and both together longer | ENOMEM if they are alike, because it keeps them as one | Each is looked at by itself | Neighbours aren't joined, but for the heap. Nobody can tell yet, but `/proc/self/maps` will show it |
+| `PROT_EXEC` alone | Can't be read on a CPU with protection keys, and can on others | Can be read | As on a CPU without them |
+| `MAP_FIXED_NOREPLACE` right below the stack | Works | EEXIST | The free pages are a mapping |
+| `MAP_FIXED_NOREPLACE` over another, and neither private nor shared | EEXIST | EINVAL | Two mistakes at once. The flags are read first |
+| `MAP_LOCKED`, `MAP_POPULATE` | The pages are there at once | They come when they are touched | Nothing is ever swapped out, so a program sees only the time |
+
+`MAP_HUGETLB` is ENOMEM, as on a Linux where nobody has set large pages aside.
+
+*Tests:* the ladder compares carrick's answers in `maps` and `mappings` with the records, `mappings-child` waits for F4's `clone`. In the space: `the_heap_grows_and_shrinks` (against a list that does what the record says), `a_heap_that_meets_a_mapping`, `a_mapping_is_cut_anywhere`, `a_stack_ends_at_a_hole`. In `carrick-linux-abi`: what each argument means, such as `what_the_flags_of_mmap_say`. The plan's `what_mmap_refuses` is the program `maps`. *Planted:* `HeapKeepsOldBytes` (a heap that shrank and grew again shows what was there) and its counterpart `TheHeapsLastPageGoesToo`, `TheHeapTouchesOthers`, `EachPageOfAHeapIsAMapping`, `AChildHasNoHeap`, `PromisesWhatNeverFits`, `IfFreeGoesOver`, `NoGuardBelow`, `ANullPointerIsAPlace`, and one for each type. The plan's `FixedKeepsTheOldPages` is 1.1e's, in `a_mapping_takes_anothers_place`.
+
+*Yardstick:* `brkheapgrow`, and 2.1's. *Done when* `maps` and `mappings` give Linux's answers. The listed programs need 2.4 as well.
 
 ### 2.3 Descriptors, the null device, and a `poll` that only looks (A)
 
@@ -694,6 +710,8 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **22** | A fork in the middle of a touch: another CPU has a frame for the page, and holds nothing | The touch looks again. If somebody else brought the page meanwhile and the child has it too, a write copies it into the frame that is there. If the page isn't needed any more, the frame goes back | Fake, Real: 2.1, `a_fork_in_the_middle_of_a_touch` |
 | **23** | A touch while a fork is about to flush | It waits. The fork holds the list from its first look at the pages until the child has them all. A new page in between would be in no block of the child's | Fake, Real: 2.1, `a_touch_waits_for_a_fork` |
 | **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
+| **25** | A new page after a fork that found no memory | It's as if nobody had forked: zeros for one fault, and no flush and no copy. The next fork has it | Fake, at each allocation of a fork: `a_new_page_after_a_fork_without_memory` |
+| **26** | A touch has a frame, a fork comes in, and then there is no memory left | If the frame is enough, the touch goes on with what is right by now, as in row 22. If it needs a list of pages or a table too, it finds none. Then its frame goes back, and neither the parent nor the child has changed | Fake: `a_touch_without_memory_beside_a_fork`, in nine ways |
 
 **One new model, `families`,** covers 9, 10, 14, 16 and 20. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
 

@@ -260,6 +260,8 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     const MAP_32BIT: u32;
 }
 /// Linux's [`Cpu::LOWEST`].
+///
+/// Bare: an address as Linux says it, and this makes a [`UserVa`] of it.
 const fn lowest(at: u64) -> UserVa {
     match UserVa::new(at) {
         Some(at) => at,

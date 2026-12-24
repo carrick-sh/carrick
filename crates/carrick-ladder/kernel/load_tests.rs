@@ -366,7 +366,7 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let more = &more[cx.below(2)..=count];
         let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, more);
         let (space, start) = start(cx, &[c"p"], &[], made.file());
-        let start = start.expect("there is room");
+        let start = start.expect("there is a place for its stack");
         let mut regs = Regs::start(start.pc, start.sp);
         // Its own pages come as it gets there.
         let (va, access) = loop {
