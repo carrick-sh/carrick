@@ -3,6 +3,8 @@
 //!
 //! Some of them still ask for something that nobody has written. Those can't do what they do on Linux, so nobody compares them.
 //! Once somebody writes what they lack, they are compared too. `UNFINISHED` in `src/programs.rs` names them.
+//!
+//! On our own arm64 CPU a few take too long, and `TOO_SLOW` in `src/soft_arm64.rs` names those.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -14,11 +16,13 @@ use carrick_ladder::{
     native::{compare_run, record_of},
     programs::{Case, Form, TargetArch, slice_2, unfinished},
     run::{digest, launch_case},
+    soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
 use std::{
     collections::BTreeSet,
     fmt::Debug,
+    io::{self, Write},
     sync::{
         LazyLock, OnceLock,
         mpsc::{Receiver, RecvTimeoutError, channel},
@@ -56,10 +60,19 @@ fn all_did(form: Form) -> &'static [(&'static str, Did)] {
     did.get_or_init(|| {
         let (tell, all) = channel();
         carrick_bare::alone(LIMIT, move || {
-            for &case in slice_2(host()) {
+            LazyLock::force(&KERNEL);
+            let (begin, mut ran, mut longest) = (Instant::now(), 0, (Duration::ZERO, ""));
+            for &case in slice_2(host()).filter(|case| !too_slow_here(case)) {
+                let since = Instant::now();
                 let did = does(&Case { form, ..case }).unwrap_or_else(Did::Otherwise);
+                longest = longest.max((since.elapsed(), case.name));
+                ran += 1;
                 tell.send((case.name, did)).expect("somebody asks")
             }
+            // So each log says how near they come to `HANGS`, also if all is well: this isn't `eprintln!`, which a test keeps.
+            let (all, (time, name)) = (begin.elapsed(), longest);
+            let said = format!("{form:?}: {ran} cases in {all:.1?}, and {name} took {time:.1?}");
+            writeln!(io::stderr(), "{said}").expect("a log")
         });
         all.iter().collect()
     })

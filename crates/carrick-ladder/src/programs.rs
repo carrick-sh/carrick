@@ -257,6 +257,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("clones"),
     linux("null"),
     linux("descriptors"),
+    linux("manyfiles"),
     linux("pages"),
     linux("sleepers"),
     linux("ends"),
@@ -539,6 +540,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
+    Case::plain("manyfiles"),
     Case::plain("pages"),
     Case::plain("sleepers"),
     Case {
