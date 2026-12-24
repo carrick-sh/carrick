@@ -307,15 +307,17 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
   So both are needed, and `hurry` takes a thread out of the queue without a walk. Smaller portions gain little: with one member in each, another CPU still waits 9 µs beside sleepers on KVM, and 1.0 µs on the M4.
   **The exception is a signal to many** (2.7): `kill(-1)`, `kill(0)` and a signal to a group reach everybody in one hold of `FamilyL`. That hold is what makes them complete beside a fork: a new child is there before it and gets the signal, or its fork sees that its parent has got it. In portions, a child could come behind the one that has just been told. So another CPU waits longer, sending included *(as above, 2,000 processes and the caller; the kernel that ships; the program measures itself, 41 runs)*:
 
-  | `kill(-1)`, one hold | KVM, median | KVM, 90 % |
-  |---|---|---|
-  | signal 0, so only the walk | 0.34 ms | 0.45 ms |
-  | SIGKILL or SIGTERM, all asleep | 1.15 ms | 1.27 ms |
-  | the same, all waiting for a CPU | 1.12 ms | 1.23 ms |
-  | SIGQUIT, which each takes itself, all asleep | 0.90 ms | 0.98 ms |
-  | the same, all waiting for a CPU | 1.10 ms | 1.47 ms |
+  | `kill(-1)`, one hold | KVM, median | KVM, 90 % | M4, median | M4, 90 % |
+  |---|---|---|---|---|
+  | signal 0, so only the walk, all asleep | 0.34 ms | 0.45 ms | 0.08 ms | 0.12 ms |
+  | SIGKILL or SIGTERM, all asleep | 1.15 ms | 1.27 ms | 0.14 ms | 0.19 ms |
+  | the same, all waiting for a CPU | 1.12 ms | 1.23 ms | 0.13 ms | 0.19 ms |
+  | SIGQUIT, which each takes itself, all asleep | 0.90 ms | 0.98 ms | 0.11 ms | 0.14 ms |
+  | the same, all waiting for a CPU | 1.10 ms | 1.47 ms | 0.11 ms | 0.15 ms |
 
-  *Not measured on a Mac yet.* The cost grows with the number of processes. That has to change when a container has a limit on them, or when the lock is split.
+  The `kill` call itself takes longer than the hold if the signal ends everybody as it's sent: 12.5 ms on the M4, and on KVM 33 ms in the runs of this table and 51 to 61 ms in a later series *(medians; nobody has looked why the two series differ)*. That isn't work for the signal: whoever is killed runs next, so the sender gives its CPU to all 2,000 and comes back when they have ended. Without that the call takes 2 ms on KVM. With SIGQUIT each takes the signal itself, the call returns after 0.2 ms (M4) or 1.2 to 1.9 ms (KVM), and they end afterwards.
+
+  The cost grows with the number of processes. That has to change when a container has a limit on them, or when the lock is split.
 - **A fork can find its parent alive in a marked container.** So `commit` looks at the mark too: it ends the parent there and then, and its look for a kill finds that. `commit`'s signature stays. A child that joined all the same wouldn't live on: its number is higher than its parent's, so the walk would still come to it *(the model `families`, #4636)*. But then the list could grow while somebody walks it. So nobody joins what is marked, and `add` checks that.
 - **Nobody ends a container under a lock.** The one kernel lock opens only with the outermost hold, so for such a caller the portions would be one long hold again. `end` takes an `At<Top>`, and no caller needs more: the embedder's `Kill`, the machine's stop, and a first process on its way out. Whoever kills process 1 under `FamilyL` ends that process, and the container goes with it.
 - **A launch makes a container, but that is no law.** A personality that makes an empty process and adds a thread to it (`DESIGN.md` 4.7) will want one in its maker's container. No launch needs that, and nothing in this slice does, so there is no function for it yet.
