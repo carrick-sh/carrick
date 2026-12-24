@@ -512,12 +512,12 @@ impl<S: Sys> Files<S> {
 
 | Open files | Before: one hold for all of them | One hold for 64 | All of a fork's copy, before | All of it in pieces |
 |---|---:|---:|---:|---:|
-| 1,024 | 264 µs, 59,468 steps | 12 µs, at most 4,044 steps | 0.33 ms | 0.32 ms |
-| 524,288 | 418 ms, 63,438,978 steps | 12 µs, at most 8,130 steps | 549 ms | 376 to 394 ms |
+| 1,024 | 291 µs, 59,468 steps | 12 µs, at most 4,044 steps | 0.36 ms | 0.30 ms |
+| 524,288 | 404 ms, 63,438,978 steps | 11 µs, at most 8,130 steps | 519 ms | 361 ms |
 
 `no_hold_is_long` keeps that, in steps and not in time: with 30,000 files, none of what a table does holds the lock for more than 20,000, but for the search below.
 
-**The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. Two searches still walk over all that are taken, in one hold: one from another number than 0, and the first one after a low number was free and is taken again. With 524,288 that is about 9.4 million steps and 80 to 110 ms. A program can get there today, because it may raise its own limit. #4652 has what shortens it, and it comes next.
+**The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. Two searches still walk over all that are taken, in one hold: one from another number than 0, and the first one after a low number was free and is taken again. With 524,288 that is about 9.4 million steps and 70 to 110 ms. A program can get there today, because it may raise its own limit. #4652 has what shortens it, and it comes next.
 
 *It has* `read`, `readv`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
 

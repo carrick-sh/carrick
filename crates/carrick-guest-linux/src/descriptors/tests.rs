@@ -1189,13 +1189,15 @@ fn short<R>(at: &mut At<'_, Top>, what: &str, does: impl FnOnce(&mut At<'_, Top>
 #[test]
 #[ignore = "it only measures"]
 fn how_long_the_lock_is_held() {
+    /// What takes less than a microsecond is done so often for each time.
+    const OFTEN: u32 = 1_000;
     let setup = Setup {
         cpus: 1,
         ram: 512 << 20,
         drain: own_errands,
     };
     Fake::run(setup, |_, at, _| {
-        for many in [1_024, 524_288] {
+        for many in [8, 1_024, 524_288] {
             let (files, _all) = with_files(at, 1);
             let below = Limit(u64::from(many) + 1);
             let numbers = |from| Numbers {
@@ -1218,7 +1220,8 @@ fn how_long_the_lock_is_held() {
                     table.copies_on(copying.nth, &mut copying.rooms)
                 });
                 let took = start.elapsed();
-                assert!(more.is_err(), "there is more to copy");
+                let whole = many as usize <= AT_ONCE;
+                assert_eq!(more.is_ok(), whole, "is there more to copy?");
                 let half = files
                     .table
                     .with(at, |table, _| table.copies.remove(&copying.nth));
@@ -1234,8 +1237,8 @@ fn how_long_the_lock_is_held() {
             });
             row(at, many, "dup and close at the end", |at| {
                 let start = Instant::now();
-                dup_and_close(at, 0, many);
-                start.elapsed()
+                (0..OFTEN).for_each(|_| dup_and_close(at, 0, many));
+                start.elapsed() / OFTEN
             });
             assert_eq!(files.close(at, fd(1)), Ok(()));
             row(at, many, "the same, from 2 on, and 1 is free", |at| {
@@ -1245,8 +1248,8 @@ fn how_long_the_lock_is_held() {
             });
             row(at, many, "dup and close of 1", |at| {
                 let start = Instant::now();
-                dup_and_close(at, 0, 1);
-                start.elapsed()
+                (0..OFTEN).for_each(|_| dup_and_close(at, 0, 1));
+                start.elapsed() / OFTEN
             });
             files.close_all(at);
             drain(at)

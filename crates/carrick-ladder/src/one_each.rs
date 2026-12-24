@@ -186,7 +186,9 @@ impl Sys for OneEach {
         crate::fake_cpu::may_allocate()
     }
     fn step() {
-        here().steps.fetch_add(1, Relaxed);
+        // Nobody else writes it. An atomic addition would take longer than what it counts.
+        let steps = &here().steps;
+        steps.store(steps.load(Relaxed) + 1, Relaxed)
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
