@@ -160,6 +160,53 @@ impl FromArg for ArchPrctl {
     }
 }
 
+/// What prctl(2) is asked for, as far as somebody has written it. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prctl {
+    /// `PR_GET_DUMPABLE`
+    Dumpable,
+    /// `PR_SET_DUMPABLE`
+    SetDumpable,
+    /// Nobody has written it, or Linux doesn't know it either.
+    Another,
+}
+impl OnlyHere for Prctl {}
+impl FromAnyArg for Prctl {
+    fn from_any_arg(raw: u64) -> Prctl {
+        match low_half(raw) {
+            3 => Prctl::Dumpable,
+            4 => Prctl::SetDumpable,
+            _ => Prctl::Another,
+        }
+    }
+}
+/// Whether a process may leave a core file: PR_SET_DUMPABLE(2const). Anything but 0 and 1 is EINVAL, and here the upper half counts.
+/// 2 is for Linux itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dumpable {
+    No,
+    Yes,
+}
+impl OnlyHere for Dumpable {}
+impl FromArg for Dumpable {
+    fn from_arg(raw: u64) -> Option<Dumpable> {
+        match raw {
+            0 => Some(Dumpable::No),
+            1 => Some(Dumpable::Yes),
+            2 if wrong!(TwoIsAYes) => Some(Dumpable::Yes),
+            _ => None,
+        }
+    }
+}
+impl From<Dumpable> for Answer {
+    fn from(may: Dumpable) -> Answer {
+        Answer::number(match may {
+            Dumpable::No => 0,
+            Dumpable::Yes => 1,
+        })
+    }
+}
+
 /// What getrandom(2) may be asked for: `GRND_NONBLOCK` (1), `GRND_RANDOM` (2), and `GRND_INSECURE` (4), which the man page
 /// doesn't have yet. Anything else is EINVAL, and so are the last two together.
 ///

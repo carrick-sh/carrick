@@ -109,6 +109,7 @@ calls! {
     SetRobustList,
     GetRobustList,
     Rseq,
+    Prctl,
     Prlimit64,
     Getrandom,
     Uname,
