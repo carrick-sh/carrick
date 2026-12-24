@@ -5,8 +5,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many" says "Process, meanwhile",
         "carrick-ladder a_signal_to_the_one_that_forks" says "there is no new child"];
     /// A signal to a whole group is there before a fork begins, and only what comes later counts. The child never hears of it.
-    AForkForgetsWhatWaits => ["carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many"
-        says "Many, before it begins"];
+    AForkForgetsWhatWaits => [
+        "carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many" says "Many, before it begins",
+        "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
     /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child would be interrupted.
     TheSignalComesFirst => ["carrick-guest-linux signal::tests::a_child_comes_before_its_signal"
         says "before the child is there, and after"];

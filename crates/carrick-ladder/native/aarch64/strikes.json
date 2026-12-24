@@ -1,7 +1,7 @@
 {
   "program": "strikes",
   "arch": "aarch64",
-  "program_sha256": "02171814e5e74268a7c2da83b03c666ec58aa7b5e1d72c8ef9618fd56439cd29",
+  "program_sha256": "2a6792b3196f4386e6e45abfc79c2aadebb00bbf51e984b938f71082aeae967c",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
