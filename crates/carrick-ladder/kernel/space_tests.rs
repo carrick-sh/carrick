@@ -1405,7 +1405,7 @@ fn places_that_come_and_go(cx: &mut Cx) {
     }
     // The heap gives back what it doesn't need any more.
     let start = va(1 << 40);
-    begin_heap(&space, &mut cx.at, &cx.me, start).expect("nobody kills it");
+    begin_heap(&space, &mut cx.at, &cx.me, start, UserVa::LOWEST).expect("nobody kills it");
     for len in [1 << 22, 0, 1 << 24, 0] {
         end_of_heap(cx, &space, start, va(start.get() + len));
         if len > 0 {
@@ -1463,7 +1463,7 @@ pub fn the_heap_grows_and_shrinks(cx: &mut Cx) {
     let place = |page: usize| va(start.get() + (page * PAGE) as u64);
     for _ in 0..cx.rounds() {
         let space = Active::own(cx);
-        begin_heap(&space, &mut cx.at, &cx.me, start).expect("nobody kills it");
+        begin_heap(&space, &mut cx.at, &cx.me, start, UserVa::LOWEST).expect("nobody kills it");
         // Behind the last page there is something else, and it stays.
         map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
         let mut end = 0_usize;
@@ -1549,7 +1549,7 @@ fn a_long_heap(cx: &mut Cx) {
     let place = |page: usize| va(start.get() + bytes(page));
     let Pages(all) = OneEach::memory().frames.all();
     let space = Active::own(cx);
-    begin_heap(&space, &mut cx.at, &cx.me, start).expect("nobody kills it");
+    begin_heap(&space, &mut cx.at, &cx.me, start, UserVa::LOWEST).expect("nobody kills it");
     map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
     assert_eq!(end_of_heap(cx, &space, start, place(1)), bytes(1));
     let one = pieces(cx);

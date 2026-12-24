@@ -46,6 +46,8 @@ carrick_wire::mistakes! {
     AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A program begins with a long string, and its stack counts as if that were a short one.
+    LongStringsAreOnePage => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The addresses that we keep free below a stack count too. On Linux nothing is mapped there.
     WhatIsKeptFreeCounts => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
     /// A mapping takes the place of another one, and both count.

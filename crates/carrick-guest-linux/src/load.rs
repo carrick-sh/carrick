@@ -135,9 +135,9 @@ pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
     for part in program.parts() {
         put_part(space, by, &part)?;
     }
-    let sp = put_stack(space, by, stack, strings)?;
+    let (sp, begins) = put_stack(space, by, stack, strings)?;
     if !wrong!(ANewProgramHasNoHeap) {
-        by.with(|at, me| begin_heap(space, at, me, behind(program)))
+        by.with(|at, me| begin_heap(space, at, me, behind(program), begins))
             .or(Err(StartError::Killed))?
     }
     let pc = program.entry;
@@ -194,13 +194,13 @@ fn put_part<S: Sys>(
     }
     allow(space, by, part.pages, rights)
 }
-/// Returns the program's `sp`.
+/// Returns the program's `sp`, and where the stack would begin on Linux.
 fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     space: &Space<S>,
     by: &mut L,
     stack: &FirstStack<'_>,
     strings: &mut F,
-) -> Result<UserVa, F::Error> {
+) -> Result<(UserVa, UserVa), F::Error> {
     let program = stack.program();
     let len = stack.len();
     // `execve` lets its strings have three quarters of that at most, so there is always some left.
@@ -241,7 +241,20 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
         rights.execute = true;
     }
     allow(space, by, range, Some(rights))?;
-    Ok(sp)
+    Ok((sp, begins_at(range, stack)))
+}
+/// On Linux a program's first stack has a page for each that its strings are in, and 32 below them. That is so whatever else it
+/// finds there *(record: `prlimit64-memory`)*.
+fn begins_at(range: VaRange, stack: &FirstStack<'_>) -> UserVa {
+    const BELOW: usize = 32;
+    let strings = if wrong!(LongStringsAreOnePage) {
+        1
+    } else {
+        stack.strings().div_ceil(PAGE)
+    };
+    let pages = Pages(strings.saturating_add(BELOW));
+    let begins = UserVa::new(range.end().saturating_sub(pages.bytes()));
+    begins.map_or(range.start, |begins| begins.max(range.start))
 }
 /// From wherever the strings are into the new space.
 struct Moves<'a, S: Sys, L, F> {

@@ -27,9 +27,9 @@ struct Layout<S: Sys> {
     mappings: Map<UserVa, Mapping, S, Gaps>,
     front: Front<S>,
 }
-/// Two addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
+/// Three addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
 /// nothing here. A copy of the space has the same.
-pub type Notes = Option<[UserVa; 2]>;
+pub type Notes = Option<[UserVa; 3]>;
 /// What a personality keeps with a mapping. It means nothing here, but two mappings with different ones never become one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mark(pub u8);

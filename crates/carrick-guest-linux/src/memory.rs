@@ -217,15 +217,13 @@ impl Has {
         may || wrong!(OnlyNewDataCounts)
     }
 }
-/// On Linux a stack begins short, with 32 pages that nobody has touched yet, and grows down to each page that somebody touches.
-/// Ours has all its addresses from the start. So this says where Linux's would begin by now. If there is no stack, it's
-/// anywhere.
+/// On Linux a stack begins short, and grows down to each page that somebody touches. Ours has all its addresses from the start. So
+/// this says where Linux's would begin by now. If there is no stack, it's anywhere.
 fn begin_of_the_stack<S: Sys>(
     all: &Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
 ) -> UserVa {
-    const AT_FIRST: u64 = Pages(33).bytes();
     let mut whole: Option<VaRange> = None;
     all.find(at, me, |part| {
         if Kept::of(part).grows_down {
@@ -238,9 +236,8 @@ fn begin_of_the_stack<S: Sys>(
         return UserVa::LOWEST;
     };
     let touched = all.lowest_page(at, me, whole);
-    let at_first = UserVa::new(whole.end().saturating_sub(AT_FIRST));
-    let least = at_first.unwrap_or(whole.start);
-    touched.map_or(least, |touched| touched.min(least))
+    let at_first = all.notes.map_or(whole.start, |[_, _, stack]| stack);
+    touched.map_or(at_first, |touched| touched.min(at_first))
 }
 /// Whether the process may have a new mapping there, or it's ENOMEM.
 ///
@@ -296,15 +293,17 @@ const HEAP: Rights = Rights {
 /// The program's heap is here from now on, with nothing in it.
 ///
 /// It's two numbers that the space keeps for us, where it begins and where it ends, and no mapping: a program may take a page
-/// out of its heap, or map something else there, and the end stays where it is.
+/// out of its heap, or map something else there, and the end stays where it is. A third number is `stack`: where its first stack
+/// would begin on Linux.
 pub fn begin_heap<S: Sys, H: MayWaitForever>(
     space: &Space<S>,
     at: &mut At<'_, H>,
     me: &Current<'_, S>,
     start: UserVa,
+    stack: UserVa,
 ) -> Result<(), Killed> {
     space.change(at, me, |all, _| {
-        *all.notes = Some([start, start]);
+        *all.notes = Some([start, start, stack]);
         Ok(())
     })
 }
@@ -324,7 +323,7 @@ pub fn move_heap<S: Sys, H: MayWaitForever>(
     most: Most,
 ) -> Result<UserVa, Killed> {
     space.change(at, me, |all, at| {
-        let [start, end] = must(
+        let [start, end, stack] = must(
             *all.notes,
             "a program's heap begins when the program is loaded",
         );
@@ -337,7 +336,7 @@ pub fn move_heap<S: Sys, H: MayWaitForever>(
         }
         match fit_heap(all, at, me, end, to, most) {
             Ok(()) => {
-                *all.notes = Some([start, to]);
+                *all.notes = Some([start, to, stack]);
                 Ok(to)
             }
             Err(MapError::Killed(why)) => Err(why),

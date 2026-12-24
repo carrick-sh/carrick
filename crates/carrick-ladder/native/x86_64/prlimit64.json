@@ -1,7 +1,7 @@
 {
   "program": "prlimit64",
   "arch": "x86_64",
-  "program_sha256": "58654ec0c83545a26d36effe436d63cc6b8a15cde6a7387bc4a61d70ab9198dd",
+  "program_sha256": "dcfc8d5eeba55de1b2aec7fcf59f5b554a1ac6e4d77786d6a5108bb2a97486fe",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

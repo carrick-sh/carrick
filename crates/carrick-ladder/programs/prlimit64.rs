@@ -14,6 +14,7 @@
 //! refused. `memory-more` asks the same about other kinds of memory.
 
 mod shared;
+use core::ffi::CStr;
 use shared::*;
 
 /// `struct rlimit`
@@ -614,11 +615,46 @@ fn no_data_at_all() {
         worked(mmap(0, 1, RW, MAP_PRIVATE)),
     );
 }
-fn memory() {
+/// A new program finds its arguments and its environment on the stack: execve(2). The page doesn't say how long that is at first, and
+/// it counts. Each new program here says how many addresses it has.
+fn long_strings(path: &CStr) {
+    const EXECVE: u64 = number(59, 221);
+    const MOST: u64 = 100_000;
+    title(b"a new program's stack, with a long string in its environment");
+    let text = new(MOST.div_ceil(PAGE as u64), RW);
+    let has_with = |bytes: u64| {
+        let child = fork();
+        if child == 0 {
+            for at in text..text + bytes {
+                // SAFETY: the pages are this program's own.
+                unsafe { (at as *mut u8).write_volatile(b'x') }
+            }
+            let args = [path.as_ptr() as u64, HOW_MANY.as_ptr() as u64, 0];
+            let env = [text, 0];
+            let [path, args, env] = [args[0], args.as_ptr() as u64, env.as_ptr() as u64];
+            must(call(EXECVE, [path, args, env]));
+        }
+        i64::from(end_of(child) >> 8)
+    };
+    let short = has_with(1);
+    for bytes in [5_000, 10_000, MOST - 1] {
+        say(b"  so many bytes ", bytes as i64);
+        say(b"    pages more than with one ", has_with(bytes) - short);
+    }
+}
+/// The argument that `long_strings` gives to a new program.
+const HOW_MANY: &CStr = c"how-many";
+/// Ends with the number of its addresses' pages, or with 0 if there are too many for that.
+fn how_many() -> ! {
+    let pages = has(RLIMIT_AS);
+    exit(if pages < 256 { pages } else { 0 })
+}
+fn memory(path: &CStr) {
     apart(what_counts);
     apart(addresses_run_out);
     apart(data_runs_out);
     apart(no_data_at_all);
+    apart(|| long_strings(path));
 }
 /// Shared memory, a mapping that grows, and one that moves: mmap(2) and mremap(2).
 fn more_memory() {
@@ -667,7 +703,8 @@ fn main(start: Start) {
         }
         b"each" => each(),
         b"others" => others(),
-        b"memory" => memory(),
+        b"memory" => memory(start.path),
+        part if part == HOW_MANY.to_bytes() => how_many(),
         b"memory-more" => more_memory(),
         _ => no_such_part(),
     }

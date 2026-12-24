@@ -2861,6 +2861,12 @@ fn a_limit_stops_no_stack_and_no_smaller_heap() {
     all.does(limit(Resource::Data.number(), TAKES, 0));
     all.asks([BRK, heap(101), 0], ends_at(100));
     all.asks([BRK, heap(90), 0], ends_at(90));
+    // Nor is there a new page if it only grows within its last one.
+    for less in [16, 8, 0] {
+        let to = heap(90) - less;
+        let end = UserVa::new(to).expect("a user address");
+        all.asks([BRK, to, 0], end.into());
+    }
     all.puts(&[PAGES, u64::MAX]);
     all.does(limit(Resource::AddressSpace.number(), TAKES, 0));
     all.asks([BRK, heap(91), 0], ends_at(90));
