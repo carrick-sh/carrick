@@ -81,10 +81,12 @@ fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
 }
 /// `rewrite` has 64 MiB, and it writes to all of them while its child still has the old pages. That's 128 MiB of its own, and with
-/// what the kernel needs it takes 146 on KVM.
+/// what the kernel needs it takes 146 on KVM. `exitfork` never waits for its 2,000 children. Mostly few live at once, but if the
+/// other CPU stands still, all may, and that's 354 MiB.
 fn memory_for(case: &Case) -> u64 {
     match case.name {
         "rewrite" => 160 << 20,
+        "exitfork" => 512 << 20,
         _ => 128 << 20,
     }
 }

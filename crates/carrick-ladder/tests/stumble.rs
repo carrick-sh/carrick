@@ -101,8 +101,9 @@ const AGAIN: &str = "again";
 /// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
 const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
-/// would have the only CPU for itself.
-const ON_TWO: &[&str] = &["init"];
+/// would have the only CPU for itself. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
+/// all are there, and they need more memory than [`machine`] has then.
+const ON_TWO: &[&str] = &["exitfork", "init", "kills", "packs", "strikes", "targets"];
 /// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
 /// one CPU it does as soon as they run, and with two it only nearly always does.
 const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
@@ -110,22 +111,22 @@ const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
 /// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end. `orphans` and
-/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own.
+/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and `targets`
+/// process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers write, and
+/// holds the writing end itself.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "pingpong", "regroup", "thousand",
+    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
+    "sleepers", "targets", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
-    // The rest of the pipes.
-    "exitfork", "pipes", "sleepers", "storm",
-    // Signals.
-    "clones", "kills", "kills-abort", "kills-sigpipe", "regroup-ignored", "waits",
-    // What no program needs yet: how much CPU time a child has used, one that ends with another signal, a parent that ignores
-    // SIGCHLD, limits that nobody holds, and what belongs to another process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-ignored", "wait4-options",
-    "wait4-usage",
+    // Threads, and a wait with a signal to its caller.
+    "clones", "waits",
+    // What no program needs yet: how much CPU time a child has used, one that ends with another signal,
+    // limits that nobody holds, and what belongs to another process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-options", "wait4-usage",
 ];
 
 /// A program, and all that each run of it needs.
@@ -169,8 +170,9 @@ impl Program {
 }
 fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    // `touches` has 100 MiB of its own.
-    let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+    // `touches` has 100 MiB of its own. All children of `exitfork` together take 354 MiB, in case one of two CPUs stands still.
+    let memory = u64::from(cpus) * (256 << 20);
+    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
     machine.start(LIMIT.time() / 4).expect("a machine")
 }
 
@@ -481,8 +483,10 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Umask
         | Call::Kill
         | Call::Tkill
+        | Call::Tgkill
         | Call::RtSigaction
         | Call::RtSigprocmask
+        | Call::RtSigpending
         | Call::Sigaltstack
         | Call::ArchPrctl
         | Call::SetTidAddress
@@ -504,7 +508,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 33] = [
+const AFTER: [(&str, &[End]); 48] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -515,8 +519,11 @@ const AFTER: [(&str, &[End]); 33] = [
     // These want a word from each child. If one is lost after that, they go on to their end.
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),
-    ("orphans-crowd", &[exits(1), exits(5)]),
+    // Before they have any children, these two try a pipe, and 92 says that it had no room for a byte.
+    ("orphans", &[exits(1), exits(92)]),
+    ("orphans-crowd", &[exits(1), exits(5), exits(92)]),
     ("deepstack", &[exits(0), exits(1)]),
+    ("exitfork", &[exits(0), exits(1)]),
     ("maps", &[exits(0), exits(1)]),
     ("orders", &[exits(0), exits(1)]),
     ("pages", &[exits(0), exits(1)]),
@@ -535,14 +542,28 @@ const AFTER: [(&str, &[End]); 33] = [
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
+    ("wait4-ignored", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
     ("regroup", &[exits(0), exits(1)]),
+    ("regroup-ignored", &[exits(0), exits(1)]),
+    ("storm", &[exits(0), exits(1)]),
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
+    // They say how each child has ended, and go on. With an argument the last thing is always 5.
+    ("kills", &[exits(0), exits(1)]),
+    ("carries", &[exits(0), exits(1)]),
+    ("packs", &[exits(0), exits(1)]),
+    ("pipes", &[exits(0), exits(1)]),
+    ("signals", &[exits(0), exits(1)]),
+    ("sleepers", &[exits(0), exits(1)]),
+    ("strikes", &[exits(0), exits(1)]),
+    ("targets", &[exits(0), exits(1)]),
+    ("kills-sigpipe", &[exits(1), exits(5)]),
+    ("kills-abort", &[exits(1), exits(5)]),
     // It says how its child has ended, and then does the same.
     ("kills-fault", &[exits(1), faults(11)]),
     // It goes on without a number for a file. Behind its `execve` is an instruction that no CPU has: signal 4 on x86-64, and 5 on
@@ -555,8 +576,9 @@ const OTHERS: &[End] = &[exits(1)];
 /// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
 /// there is no child. Otherwise they say what a call has answered, and go on.
 const WITH_A_LIBRARY: &[End] = &[exits(0), ABORTS];
-/// abort(3). On Linux it ends the program with SIGABRT. Carrick can't send that yet, so the program goes on to what comes next in
-/// `abort`, and no program may do that. Whoever builds signals makes this SIGABRT.
+/// abort(3). Here each program is process 1, and SIGABRT from inside its container doesn't end that one. So it goes on to what
+/// comes next in musl's `abort`, and no program may do that. Real Linux ends it with SIGSEGV too, and with SIGABRT only if it
+/// isn't process 1.
 const ABORTS: End = faults(11);
 const fn faults(signal: u32) -> End {
     End {

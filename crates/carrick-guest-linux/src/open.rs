@@ -266,7 +266,7 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
-    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, why))?;
+    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }
@@ -311,7 +311,7 @@ fn way_of<S: Sys>(
         None => itself(cx, me, folder)?,
     };
     let way = link.target(&mut cx.at, &cx.me, Until::default());
-    let way = way.map_err(|why| early(cx, why, Errno::ENOENT))?;
+    let way = way.map_err(|why| early(cx, me, why, Errno::ENOENT))?;
     put(cx, to.first(way.len())?, &way)
 }
 fn link_at<S: Sys>(

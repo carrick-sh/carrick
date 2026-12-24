@@ -768,8 +768,20 @@ type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
 fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
     at.lock().expect("a panic ends the process")
 }
+std::thread_local!(static AT_FLUSH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) });
+/// Does `f` on this thread, and `then` in the middle of its first flush of stacks: no CPU can use them any more, and one may
+/// still know them.
+pub fn at_stack_flush<R>(then: impl FnOnce() + 'static, f: impl FnOnce() -> R) -> R {
+    AT_FLUSH.set(Some(Box::new(then)));
+    let done = f();
+    assert!(AT_FLUSH.take().is_none(), "there was no flush of stacks");
+    done
+}
 /// No CPU knows the stacks at these places any more.
 fn stacks_are_gone(places: Vec<usize>) {
+    if let Some(then) = AT_FLUSH.take() {
+        then()
+    }
     for place in places {
         let pages = lock(&STACK_AT[place]).take();
         for frame in pages.expect("there was a stack at this place") {
