@@ -929,8 +929,6 @@ struct MeasuredMemory<'a, 'b, 'run> {
     retain_stage1: bool,
     inline_memory: bool,
     tlb: &'a mut PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
-    code_writes: Option<Vec<FrameGpa>>,
-    code_write_failed: bool,
 }
 
 impl MeasuredMemory<'_, '_, '_> {
@@ -1113,24 +1111,6 @@ impl MeasuredMemory<'_, '_, '_> {
         self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
             .map(|(pa, _, shift)| (pa, shift))
     }
-
-    fn record_code_write_range(&mut self, address: VirtualAddress, len: usize) {
-        if let Some(frames) = &mut self.code_writes
-            && len > 0
-            && let Some(last) = address.0.checked_add(len as u64 - 1)
-        {
-            // Only tracked pages can have links. Notify after the owner has
-            // handled the write and while no emitted code is running.
-            let first = address.0 & !(CODE_PAGE_BYTES - 1);
-            let last = last & !(CODE_PAGE_BYTES - 1);
-            frames.extend(
-                (first..=last)
-                    .step_by(CODE_PAGE_BYTES as usize)
-                    .map(FrameGpa::new)
-                    .filter(|frame| self.inner.code_generation(*frame).is_some()),
-            );
-        }
-    }
 }
 
 impl GuestMemory for MeasuredMemory<'_, '_, '_> {
@@ -1143,10 +1123,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
     }
 
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
-        self.record_code_write_range(address, bytes.len());
-        let result = self.inner.write(address, bytes);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.write(address, bytes)
     }
 
     fn atomic_load(
@@ -1165,10 +1142,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         value: u64,
         ordering: AtomicOrdering,
     ) -> Result<(), MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self.inner.atomic_store(address, width, value, ordering);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.atomic_store(address, width, value, ordering)
     }
 
     fn atomic_compare_exchange_value(
@@ -1180,12 +1154,8 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         success: AtomicOrdering,
         failure: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self
-            .inner
-            .atomic_compare_exchange_value(address, width, expected, desired, success, failure);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
     }
 
     fn atomic_rmw(
@@ -1196,10 +1166,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         operand: u64,
         ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self.inner.atomic_rmw(address, width, op, operand, ordering);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.atomic_rmw(address, width, op, operand, ordering)
     }
 
     fn exclusive_load(
@@ -1218,10 +1185,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         value: ExclusiveValue,
         ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        self.record_code_write_range(address, shape.bytes());
-        let result = self.inner.exclusive_store(address, shape, value, ordering);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.exclusive_store(address, shape, value, ordering)
     }
 
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
@@ -1229,9 +1193,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
-        let result = self.inner.invalidate_code_frame(frame);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.invalidate_code_frame(frame)
     }
 
     fn translate_stage1_with_type(
@@ -1375,8 +1337,6 @@ pub fn run<'ram, X: ExecuteBlock>(
         retain_stage1,
         inline_memory,
         tlb: &mut state.tlb,
-        code_writes: chaining.then(Vec::new),
-        code_write_failed: false,
     };
     let memory = &mut measured;
     let cache = &mut state.blocks;
@@ -1491,18 +1451,13 @@ pub fn run<'ram, X: ExecuteBlock>(
             }
         }
         let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
-        let code = if retain_blocks {
-            memory
-                .code_generation(frame)
-                .map(|generation| CodeIdentity { frame, generation })
-        } else {
-            None
-        };
+        let identified = |generation| CodeIdentity { frame, generation };
+        let known = memory.inner.known_code_generation(frame).map(identified);
         let uncached;
         let key_hash = block_cache_l1_hash(cpu.pc.0, u64::from(key.el1));
         let cached = cache.get_hashed(&key, key_hash);
         let (resident, (block, executable)) = if let Some(resident) =
-            cached.filter(|r| Some(r.identity) == code)
+            cached.filter(|r| Some(r.identity) == known)
         {
             (Some(resident), resident.prepared())
         } else {
@@ -1512,6 +1467,11 @@ pub fn run<'ram, X: ExecuteBlock>(
                 }
                 executor.forget(stale);
             }
+            let code = if retain_blocks {
+                memory.code_generation(frame).map(identified)
+            } else {
+                None
+            };
             let Ok(first) = read_word(memory, pa) else {
                 break Stop::Fetch(VirtualAddress(cpu.pc.0));
             };
@@ -1552,9 +1512,7 @@ pub fn run<'ram, X: ExecuteBlock>(
             if wrong!(LateVersion) {
                 carrick_soft::linger();
             }
-            let after = memory
-                .code_generation(frame)
-                .map(|generation| CodeIdentity { frame, generation });
+            let after = memory.code_generation(frame).map(identified);
             work.moved_under_a_block += u64::from(after != code);
             let tag = if wrong!(LateVersion) { after } else { code };
             let identity = tag.filter(|_| fetched_whole_block);
@@ -1746,27 +1704,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                         if unlink_executor_slots(executor, mask) {
                             work.chain.record_link_drop(Some(LinkDropCause::Tlb));
                         }
-                    }
-                }
-                if let Some(frames) = &mut memory.code_writes {
-                    let mut unlinked = false;
-                    for frame in frames.drain(..) {
-                        if executor.unlink(Some(frame)) {
-                            work.chain.record_link_drop(Some(LinkDropCause::Code));
-                            unlinked = true;
-                        }
-                    }
-                    if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
-                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                        let _ = chain_state.invalidate_all();
-                        unlinked = false;
-                    }
-                    // This CPU has only stored. If the count went up meanwhile, another CPU has new code somewhere, and
-                    // the next block has to find that out.
-                    if unlinked && wrong!(OthersCodeCountsAsOwn) {
-                        let new_code_epoch = memory.inner.code_epoch();
-                        let _ =
-                            chain_state.advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
                     }
                 }
                 match outcome {
@@ -2591,8 +2528,6 @@ mod tests {
             retain_stage1: true,
             inline_memory: true,
             tlb: &mut tlb,
-            code_writes: None,
-            code_write_failed: false,
         };
         let (slot0, _) = mm.sync_inline_regime(&cpu);
         mm.inline_banks[slot0][1]
@@ -2746,8 +2681,6 @@ mod tests {
             retain_stage1: true,
             inline_memory: true,
             tlb: &mut tlb,
-            code_writes: None,
-            code_write_failed: false,
         };
 
         let mut cpu = el1();
@@ -3474,6 +3407,10 @@ mod tests {
             );
             assert!(called, "{report}");
             assert_eq!(xreg(&cpu, 5), 2, "it ran old code after an ISB");
+            let beside = memory
+                .own
+                .known_code_generation(FrameGpa::new(BASE + 0x2000));
+            assert_eq!(beside, None, "a store has made its page one with code");
         }
     }
 
@@ -3791,8 +3728,6 @@ mod tests {
                 retain_stage1: true,
                 inline_memory: true,
                 tlb: &mut tlb,
-                code_writes: None,
-                code_write_failed: false,
             };
 
             // 1. Normal page requests inline loans for Read and Write.

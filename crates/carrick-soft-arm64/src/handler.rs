@@ -404,6 +404,11 @@ pub trait GuestMemory {
     fn code_generation(&self, _frame: FrameGpa) -> Option<CodeGeneration> {
         None
     }
+    /// The same, for somebody who has a block and only asks whether it is still right. It never makes the frame one with
+    /// code, so `None` can also mean that nobody has asked for it before.
+    fn known_code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+        self.code_generation(frame)
+    }
 
     /// Invalidate all resident translations for this frame, including aliases.
     /// False asks the dispatcher to discard its cache when the provider
