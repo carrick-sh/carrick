@@ -63,6 +63,11 @@ where
         Call::Getpid => answer(process::getpid(cx, me)),
         Call::Getppid => answer(process::getppid(cx, me)),
         Call::Gettid => answer(process::gettid(cx, me)),
+        Call::Setpgid => passed.to(|args| process::setpgid(cx, me, args)),
+        Call::Getpgid => passed.to(|args| process::getpgid(cx, me, args)),
+        Call::Getpgrp => answer(process::getpgrp(cx, me)),
+        Call::Setsid => answer(process::setsid(cx, me)),
+        Call::Getsid => passed.to(|args| process::getsid(cx, me, args)),
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),

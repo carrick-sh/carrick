@@ -10,7 +10,7 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     run::{launch, status},
 };
-use carrick_wire::{Count, Cursor, How, Out};
+use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
     array,
     io::{PipeReader, Read},
@@ -198,6 +198,54 @@ fn programs_that_only_need_children() {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }
+        }
+    })
+}
+/// Process groups and sessions, with every error of `setpgid` and `setsid`: 88 lines, each with an answer.
+#[test]
+fn groups_and_sessions_as_on_linux() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            as_on_linux(cpus, case("groups"));
+        }
+    })
+}
+/// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
+/// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
+/// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.
+#[test]
+fn waits_say_what_linux_says() {
+    let not_yet = [
+        (
+            "waitid, nowhere for its use -14\n  it's still there -10\n",
+            "waitid, nowhere for its use -38\n  it's still there 1\n",
+        ),
+        (
+            "wait4, nowhere for its use -14\n  status 768\n  it's still there -10\n",
+            "wait4, nowhere for its use -38\n  status 0\n  it's still there 1\n",
+        ),
+    ];
+    alone(move || {
+        let case = case("waits");
+        let linux = record_of(case, host()).expect("its record");
+        let mut want = linux.stdout.expect("it's short");
+        for (linux, here) in not_yet {
+            assert_eq!(want.matches(linux).count(), 1, "what Linux says: {linux}");
+            want = want.replace(linux, here);
+        }
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let here = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(here, want, "what the waits say, on {cpus} CPUs");
+            let end = End {
+                how: How::Exited,
+                code: 0,
+            };
+            assert_eq!(output.end, end, "how it ends");
+            stop(machine);
         }
     })
 }
