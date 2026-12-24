@@ -18,7 +18,7 @@ A program starts if its file is
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
-others in there are killed. Its stack doesn't grow.
+others in there are killed. Its stack can grow to 8 MiB.
 
 A page of its memory is there once the program touches it, so it may have more than the
 machine. A program isn't started, with `StartError::NoMemory`, if

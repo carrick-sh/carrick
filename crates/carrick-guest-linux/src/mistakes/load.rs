@@ -19,11 +19,17 @@ carrick_wire::mistakes! {
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A program gets 128 KiB for its stack, as it did when all of that had to be there from the start.
     StackHas128KiB => ["carrick-ladder a_stack_ends_at_a_hole" says "how far below its end a stack goes"];
+    /// A machine with less memory than a stack can have starts no program.
+    AStackIsPromisedWhole => ["carrick-ladder nothing_is_left_after_two_thousand_programs"
+        says "NotStarted(NoMemory)"];
     /// A place is large enough for the stack, but one of the program's own parts lies close below it.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole"
         says "there is a place for its stack: BadProgram"];
     /// A stack that grows too long goes on in the first thing that the program has mapped.
     NoGuardBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "how close a new mapping comes to the stack"];
+    /// Nothing can be behind a program that has the last page, so its heap begins at the lowest address and grows there.
+    NoRoomForAHeapIsNoMatter => ["carrick-ladder a_program_at_the_top_has_no_heap"
+        says "it has a heap somewhere else"];
     /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
         says "what carrick says that the CPU can do"] only_on "x86_64";

@@ -140,14 +140,17 @@ carrick_wire::mistakes! {
     AMappingPaysForItsLength => ["carrick-ladder rows::a_large_mapping_costs_nothing"
         says "a terabyte costs more than three pages"];
     /// A child has its parent's mappings, and none of the pages.
-    ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
-        says "what the child has in page 0"];
+    ChildGetsEmptyPages => [
+        "carrick-ladder rows::a_child_sees_what_was_there" says "what the child has in page 0",
+        "carrick-ladder rows::a_child_touches_what_its_parent_never_had"
+            says "one of them sees what the other wrote"];
     /// Whoever writes to a page never looks whether others have it too.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
     LastHolderCopies => [
         "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
+        "carrick-ladder rows::a_cut_mapping_forks_its_pages_once" says "it's the only one that has page 0",
         "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one"];
     /// Nobody asks whether a piece of the heap may be taken. So no test ever tries what happens without one.
     APieceComesUnasked => ["carrick-ladder whatever_is_taken_has_a_place"
@@ -288,6 +291,8 @@ carrick_wire::mistakes! {
     CodeNotPublished => ["carrick-ladder code_runs_once_it_may" says "a CPU ran old code"]
         only_on "aarch64";
     /// The same for a page that may be run from the start, or whose rights had all gone.
-    ShownCodeNotPublished => ["carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code"]
+    ShownCodeNotPublished => [
+        "carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code",
+        "carrick-ladder a_cut_mappings_code_is_published" says "a CPU doesn't run what is in page 1"]
         only_on "aarch64";
 }

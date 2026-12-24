@@ -9,7 +9,7 @@ use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Gate, Killed, LayoutL, Locked, MaySleep, MayWaitForever,
     Mutex, PagesL, RwMutex, State, TablesL, Top, Until,
 };
-use carrick_wire::{Count, Noted, Racy, check, index, must, stop, wrong};
+use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{iter, marker::PhantomData, mem, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -594,14 +594,15 @@ impl<S: Sys> Front<S> {
     /// them any more, and every CPU knows.
     ///
     /// It goes over places and not over addresses, because the last block has a place behind the user half.
-    fn share(&self, me: &Current<'_, S>, new: &mut Front<S>) -> Result<(), Killed> {
+    fn share(&mut self, me: &Current<'_, S>, new: &mut Front<S>) -> Result<(), Killed> {
         let mut next = BlockNr(0);
-        while let Some((&nr, ours)) = self.blocks.starting_at(&next) {
+        while let Some(nr) = self.block_from(next) {
+            let ours = must(self.blocks.get_mut(&nr), NO_SLOT);
             let theirs = must(new.blocks.get_mut(&nr), "PAGE: a child lacks a block");
-            let ours = ours.slots().chunks(AT_ONCE);
+            let ours = ours.slots_mut().chunks_mut(AT_ONCE);
             for (ours, theirs) in ours.zip(theirs.slots_mut().chunks_mut(AT_ONCE)) {
                 goes_on(me)?;
-                for (page, place) in ours.iter().zip(theirs) {
+                for (page, place) in ours.iter_mut().zip(theirs) {
                     *place = page.share()
                 }
             }
@@ -951,20 +952,16 @@ impl<S: Sys> Space<S> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes)?;
         #[cfg(carrick_planted)]
-        if wrong!(AForkFlushesAlone) {
+        if wrong!(AForkFlushesAlone) || wrong!(ForksGoTogether) {
             let theirs = self.share_in_two_holds(at, me)?;
             new.layout.write(at, me, |layout, _| *layout = theirs);
             return Ok(new);
         }
         // Alone, until every CPU has flushed. A second fork would find nothing to flush, and share pages that a CPU may
         // still write to. And whoever touched a new page in between would bring a block that the child hasn't got.
-        let theirs = if wrong!(ForksGoTogether) {
-            self.layout
-                .read(at, me, |layout, at| self.share_all(at, me, layout))
-        } else {
-            self.layout
-                .write(at, me, |layout, at| self.share_all(at, me, layout))
-        }?;
+        let theirs = self
+            .layout
+            .write(at, me, |layout, at| self.share_all(at, me, layout))?;
         // Nobody else has it yet.
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)
@@ -993,7 +990,7 @@ impl<S: Sys> Space<S> {
         &self,
         at: &mut At<'_, LayoutL>,
         me: &Current<'_, S>,
-        layout: &Layout<S>,
+        layout: &mut Layout<S>,
     ) -> Result<Layout<S>, NoFork> {
         let mut old = Shootdown::new(self);
         if wrong!(ForkLowersFirst) {
@@ -1219,7 +1216,7 @@ impl<S: Sys> Space<S> {
                 }
                 if wrong!(ACopyKeepsTheOldPage) {
                     #[expect(clippy::mem_forget, reason = "that's the mistake")]
-                    mem::forget(layout.front.slot(page).share());
+                    mem::forget(layout.front.slot_mut(page).share());
                 }
             }
             // Before any entry says that it may run.
@@ -1367,6 +1364,16 @@ pub enum MapError {
 impl From<Killed> for MapError {
     fn from(why: Killed) -> Self {
         MapError::Killed(why)
+    }
+}
+/// For whoever maps a program's parts where its file says.
+impl From<MapError> for StartError {
+    fn from(why: MapError) -> Self {
+        match why {
+            MapError::NoMemory => StartError::NoMemory,
+            MapError::Refused => StartError::BadProgram,
+            MapError::Killed(_) => StartError::Killed,
+        }
     }
 }
 impl From<NoMemory> for AccessError {

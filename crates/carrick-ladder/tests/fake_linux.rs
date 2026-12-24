@@ -141,6 +141,7 @@ const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
 const MPROTECT: u64 = 10;
 const MUNMAP: u64 = 11;
+const BRK: u64 = 12;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
 const READV: u64 = 19;
@@ -1666,6 +1667,47 @@ fn a_promise_is_for_one_mapping() {
     })
 }
 
+/// One of its parts is in the last page that a program can have, so nothing is behind that. Linux 6.12 says the same: `brk`
+/// answers one number, whatever it's asked for.
+#[test]
+fn a_program_at_the_top_has_no_heap() {
+    const LAST: u64 = UserVa::END - PAGE as u64;
+    let end = UserVa::new(UserVa::END - 1).expect("the last address");
+    let mut all = Family::new();
+    let begins = all.here();
+    for to in [
+        0,
+        end.get(),
+        UserVa::END,
+        UserVa::LOWEST.get() + PAGE as u64,
+    ] {
+        all.asks([BRK, to, 0], end.into())
+    }
+    all.ends();
+    let code = code(&all.0);
+    let part = |at, may, bytes| Part {
+        at,
+        may,
+        bytes,
+        len: PAGE,
+    };
+    let parts = [
+        part(AT, SegmentFlags::EXECUTE, &code[..]),
+        part(LAST, SegmentFlags::WRITE, &[]),
+    ];
+    let program = linux_program(Features::default(), &parts, AT + begins.0 * Step::LEN);
+    alone("a_program_at_the_top_has_no_heap", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "it has a heap somewhere else"
+        );
+        stop(host)
+    })
+}
 /// Linux's rules for what may be promised to a program, as a plain list. Each entry is three eighths of all memory, so two of
 /// them fit and three don't.
 ///

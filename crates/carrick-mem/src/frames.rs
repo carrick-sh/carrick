@@ -712,7 +712,9 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
     /// it could (PAGE).
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    ///
+    /// That's a change for this one as well, so whoever does it has the slot alone.
+    pub(crate) fn share(&mut self) -> PageSlot<S> {
         if let Some(frame) = self.counted() {
             S::memory().frames.share(frame)
         }
