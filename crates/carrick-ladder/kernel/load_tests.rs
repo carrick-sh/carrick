@@ -122,7 +122,8 @@ fn start(
     if let Ok(start) = &start {
         let program = Program::parse(file, Regs::MACHINE).expect("it runs");
         check_parts(cx, &space, &program);
-        let stack = FirstStack::new(&payload, &program, Regs::PLATFORM, RANDOM).expect("short");
+        let (platform, can) = (Regs::PLATFORM, Regs::can());
+        let stack = FirstStack::new(&payload, &program, platform, can, RANDOM).expect("short");
         check_stack(cx, &space, &stack, start.sp, program.stack());
     }
     (space, start)
