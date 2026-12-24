@@ -1,7 +1,7 @@
 {
   "program": "wait4",
   "arch": "x86_64",
-  "program_sha256": "213db27b06b6901799901b3112b5b4860f0d57f9b68c0f9815990e0a93f095c7",
+  "program_sha256": "14cff6b894ce62a0d289c50c91bf260c81e8b904499ae7c0321169523fde1bc9",
   "args": [
     "last-signals"
   ],

@@ -616,12 +616,19 @@ fn signals() {
     let child = ends_with(5);
     say_wait(b"  ", child, 0, child);
     say_heard(b"  heard ");
+    // From here on no end of a child interrupts a call. Under `refuses calls`, each one waits for whoever listens there.
+    Action::plain(DEFAULT).set(SIGCHLD);
     title(b"another signal comes again and again");
     let counts = Counts::new();
     counts.action(0).set(SIGUSR1);
     let living = Living::new(SIGCHLD, 6);
     let caller = Caller::new(SIGUSR1);
     let (answer, status) = wait(living.child, 0);
+    // Nor does this signal from here on, but it can still end this very call.
+    const EINTR: i64 = -4;
+    let goes_on = counts.action(SA_RESTART);
+    let goes_on = &raw const goes_on as u64;
+    while call(RT_SIGACTION, [SIGUSR1, goes_on, 0, SET_LEN]) == EINTR {}
     caller.enough();
     say(b"  ", answer);
     say(b"    the status ", status.into());
