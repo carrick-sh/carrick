@@ -51,6 +51,7 @@ const TESTS: &[Test] = &[
         forged::cannot_raise_privilege,
     ),
     ("stack_overflow_is_caught", overflow::is_caught),
+    ("a_stack_that_has_gone_is_named", overflow::has_gone),
     (
         "user_access_before_any_space_is_refused",
         boot_guard::user_access_refused,
@@ -62,6 +63,10 @@ const TESTS: &[Test] = &[
     (
         "concurrent_map_stack_loses_no_table",
         boot_guard::concurrent_map_stack,
+    ),
+    (
+        "a_stack_takes_anothers_place",
+        smp::a_stack_takes_anothers_place,
     ),
     ("wake_reaches_the_target", smp::wake_reaches_target),
     ("idle_never_misses_a_wake", smp::idle_never_misses_wake),

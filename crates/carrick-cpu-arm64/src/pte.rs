@@ -13,7 +13,7 @@ pub(crate) const ACCESSED: u64 = 1 << 10;
 pub(crate) const NOT_GLOBAL: u64 = 1 << 11;
 pub(crate) const NO_KERNEL_EXECUTE: u64 = 1 << 53;
 pub(crate) const NO_USER_EXECUTE: u64 = 1 << 54;
-const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
+pub(crate) const ADDRESS: u64 = 0x0000_ffff_ffff_f000;
 
 /// How this CPU writes an [`Entry`].
 pub struct Pte;

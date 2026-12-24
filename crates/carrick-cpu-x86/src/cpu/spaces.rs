@@ -1,9 +1,10 @@
 //! Which space each CPU has, and how to be sure that all of them forgot an old page.
 //!
 //! All ordering steps live in `crate::flush_protocol`, which `tests/flush_model.rs` also runs
-//! exhaustively. An idle CPU has no space, so nobody wakes it for a flush.
+//! exhaustively. An idle CPU has no space, so nobody wakes it for a flush. Only when stacks go away, every CPU has to
+//! forget them.
 use super::{CPUS, Cpu, DIRECT, here, interrupts, kernel_root, mask, unmask, window};
-use crate::flush_protocol::{self, FlushOps};
+use crate::flush_protocol::{self, FlushOps, Whose};
 #[cfg(feature = "programs")]
 use carrick_arch::CpuId;
 use carrick_arch::{Flush, Frame, Gpa, PAGE, VaRange};
@@ -74,7 +75,14 @@ fn load_table(at: u64) {
 }
 
 struct HardwareOps {
-    range: Option<VaRange>,
+    drops: Drops,
+}
+/// What a CPU that asks the others drops itself.
+enum Drops {
+    Nothing,
+    Pages(VaRange),
+    /// All that isn't global.
+    All,
 }
 impl FlushOps for HardwareOps {
     type Yield = Infallible;
@@ -137,8 +145,12 @@ impl FlushOps for HardwareOps {
     }
     #[inline(always)]
     fn flush_local(&self) {
-        if let Some(range) = self.range {
-            drop_here(range);
+        match self.drops {
+            Drops::Nothing => (),
+            Drops::Pages(range) => drop_here(range),
+            Drops::All => {
+                let Ok(()) = self.reload_current_table();
+            }
         }
     }
     #[inline(always)]
@@ -159,7 +171,13 @@ impl FlushOps for HardwareOps {
 
 fn arrive(at: Gpa) {
     let me = here().head.id.0 as usize;
-    let Ok(()) = flush_protocol::arrive(&HardwareOps { range: None }, me, at.0);
+    let Ok(()) = flush_protocol::arrive(
+        &HardwareOps {
+            drops: Drops::Nothing,
+        },
+        me,
+        at.0,
+    );
 }
 pub(super) fn activate(root: &Root) {
     arrive(root.0)
@@ -170,7 +188,12 @@ pub(super) fn activate_kernel() {
 /// Another CPU's request, in its interrupt.
 pub(super) fn answer() {
     let me = here().head.id.0 as usize;
-    let Ok(()) = flush_protocol::answer(&HardwareOps { range: None }, me);
+    let Ok(()) = flush_protocol::answer(
+        &HardwareOps {
+            drops: Drops::Nothing,
+        },
+        me,
+    );
 }
 /// How many flushes anybody has asked for so far. That is the last one's number.
 pub(super) fn asked() -> u64 {
@@ -227,17 +250,22 @@ pub(crate) fn flush_local_only(range: VaRange) {
 
 /// The CPUs that were interrupted, one bit for each, and what they have to reach.
 pub struct Flushing {
-    root: Gpa,
+    whose: Whose,
     asked: u64,
     number: u64,
 }
 pub(super) fn flush(root: &Root, range: VaRange) -> Flushing {
+    start(Drops::Pages(range), Whose::Space(root.0.0))
+}
+pub(super) fn flush_stacks() -> Flushing {
+    start(Drops::All, Whose::Kernel)
+}
+fn start(drops: Drops, whose: Whose) -> Flushing {
     let me = here().head.id.0 as usize;
     let cpus = CPU_COUNT.load(Relaxed);
-    let Ok((asked, number)) =
-        flush_protocol::start_flush(&HardwareOps { range: Some(range) }, me, root.0.0, cpus);
+    let Ok((asked, number)) = flush_protocol::start_flush(&HardwareOps { drops }, me, whose, cpus);
     Flushing {
-        root: root.0,
+        whose,
         asked,
         number,
     }
@@ -261,8 +289,10 @@ impl Flush for Flushing {
             return;
         }
         let Ok(()) = flush_protocol::wait_flush(
-            &HardwareOps { range: None },
-            self.root.0,
+            &HardwareOps {
+                drops: Drops::Nothing,
+            },
+            self.whose,
             self.asked,
             self.number,
             CPU_COUNT.load(Relaxed),
