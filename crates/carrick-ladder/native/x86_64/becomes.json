@@ -1,0 +1,19 @@
+{
+  "program": "becomes",
+  "arch": "x86_64",
+  "program_sha256": "46010bf61013994ff558a0e5f435b04137f04ffd1376ee99557d341c27392994",
+  "brings": {
+    "second_program": "46e8800bda32890322ae829387db9ee1cbbbe1679ab7df843ce5b81a320bdda4"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 7
+  },
+  "stdout_bytes": 167,
+  "stdout_sha256": "0e36ef341fca506e66387462ad0b347b4d40cdad26b98f93fef5e416c01daf70",
+  "stdout": "first: it goes on\nsecond: argument another name\nsecond: argument \nsecond: argument two words\nsecond: environment A=1\nsecond: environment B=\nsecond: its page has zeros\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
