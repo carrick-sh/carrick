@@ -1,0 +1,45 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a2c08e0f5d6c6cd4405ec2c041a0cf160949513b1464370380e0f3d7b512f269",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 925,
+  "stdout_sha256": "c5891750f492dce89884b635e54ac936413035834957f50b6767cf0188d139f7",
+  "stdout": "a thread\n  its process is this one 1\n  its parent is this one's 1\n  the answer is its number 1\n  the first thread has this number too 0\n  its thread register is the same 1\n  with CLONE_SETTLS, it's what one asks for 1\n    and this one's is still the old one 1\n  one that says SIGCHLD has another process 0\n    a wait for it -10\na thread asks for a child\n  the child's parent is the process 1\n  it has one thread, and that has its number 1\n  the first thread waits for its own children only -10\n  it waits for this child 1\nhow a process with threads ends, and its code\n  another thread says 7 with `exit_group` 7\n    signal 0\n  the first one says it, and the others sleep 7\n    signal 0\n  the first one has said 3 with `exit`. The process has ended 0\n    the last one says 5, and that is the end. Its code 5\n    signal 0\n  another one writes nowhere 0\n    signal 11\na thread runs another program\n  it's the first thread now 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      59,
+      61,
+      110,
+      157,
+      158,
+      186,
+      202,
+      218,
+      293
+    ],
+    "unnoticed": []
+  }
+}

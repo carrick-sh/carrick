@@ -197,6 +197,25 @@ impl Piece {
         self.len == 0
     }
 }
+/// All bytes of one file. They begin with a page of the data, so a program may map them.
+///
+/// Only [`Tables::what`] makes one. Any other [`Piece`] can be of the tables, and no program gets those:
+/// ```compile_fail,E0423
+/// use carrick_wire::image::{FileBytes, Piece};
+/// let _ = FileBytes(Piece::HEAD);
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_wire::image::{FileBytes, Piece};
+/// fn a_program_maps(_: FileBytes) {}
+/// a_program_maps(Piece::HEAD)
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileBytes(Piece);
+impl FileBytes {
+    pub fn piece(self) -> Piece {
+        self.0
+    }
+}
 
 /// What something is called in a folder: 1 to 255 bytes without a `/` or a zero, and neither `.` nor `..`. It needn't be
 /// UTF-8.
@@ -381,7 +400,7 @@ impl Tables {
             Kind::File => {
                 let bytes = self.data.bytes(node.at, node.size)?;
                 let whole = bytes.at.is_multiple_of(PAGE) || wrong!(AFileBeginsAnywhere);
-                What::File(whole.then_some(bytes)?)
+                What::File(FileBytes(whole.then_some(bytes)?))
             }
             Kind::Folder => {
                 let end = node.at.checked_add(node.size)?;
@@ -414,9 +433,9 @@ impl Tables {
 pub enum What {
     /// Its bytes, from the beginning of a page. **A file without any has a place too, but maybe no page:** the place may be
     /// the end of the image. That is no damage.
-    File(Piece),
+    File(FileBytes),
     Folder(Folder),
-    /// Where it leads: 1 to [`LONGEST_TARGET`] bytes.
+    /// Where it leads: 1 to [`LONGEST_TARGET`] bytes. In a damaged file there may be a zero among them.
     Link(Piece),
     /// A device or a named pipe. The owner's bytes say which.
     Special,
