@@ -5,8 +5,11 @@ use super::{
     rules::{Ours, Rule, rules},
     *,
 };
+use carrick_linux::{Device, WallTime};
 use carrick_oci::{Attributes, Digest, FileId, Kind, Packed, Tree, TreeLimits};
 use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
+
+const SECOND: i64 = 1_000_000_000;
 
 /// Every name but the root, as `docker/list.py` writes them.
 pub fn list(tree: &Tree<'_>) -> Vec<String> {
@@ -42,8 +45,8 @@ pub fn list(tree: &Tree<'_>) -> Vec<String> {
                 ('f', format!("{size},{}", digest.hex()))
             }
             (None, Kind::Link(text)) => ('l', plain(text)),
-            (None, Kind::Characters(it)) => ('c', format!("{},{}", it.major(), it.minor())),
-            (None, Kind::Blocks(it)) => ('b', format!("{},{}", it.major(), it.minor())),
+            (None, Kind::Characters(it)) => ('c', numbers(it)),
+            (None, Kind::Blocks(it)) => ('b', numbers(it)),
             (None, Kind::Pipe) => ('p', "-".into()),
         };
         let Attributes {
@@ -61,15 +64,18 @@ pub fn list(tree: &Tree<'_>) -> Vec<String> {
         });
         list.push(format!(
             "{kind} {:o} {}:{} {} {what} {capability} {}",
-            mode.bits(),
+            mode.0,
             user.0,
             group.0,
-            modified.seconds(),
+            modified.0 / SECOND,
             plain(&name)
         ));
     }
     assert_eq!(digests, BTreeMap::new(), "each of these has a name");
     list
+}
+fn numbers(device: Device) -> String {
+    device.numbers().map(|it| it.to_string()).join(",")
 }
 fn plain(text: &[u8]) -> String {
     let one = |&byte: &u8| match byte {
@@ -161,10 +167,7 @@ fn the_root_belongs_to_root() {
         let about = root.attributes();
         assert_eq!((root.name(), root.kind()), (&b""[..], Kind::Folder));
         assert_eq!(root.folder(), root.id());
-        assert_eq!(
-            (about.mode.bits(), about.user.0, about.group.0),
-            (0o755, 0, 0)
-        );
+        assert_eq!((about.mode.0, about.user.0, about.group.0), (0o755, 0, 0));
         assert_eq!(tree.walk().count(), 1);
     });
 }
@@ -192,14 +195,14 @@ fn attributes_are_all_there() {
             extended,
             [(&b"user.k"[..], &b"v\0=\n"[..]), (b"user.l", b"w")]
         );
-        assert_eq!(f.attributes().modified.seconds(), 6);
+        assert_eq!(f.attributes().modified, WallTime(6 * SECOND));
         assert_eq!(f.id(), tree.walk().nth(2).unwrap().id());
     });
     let fraction = file("f", "x").more("mtime", "5.7500000019");
     with(&image_with(&[tar(&[fraction])]), |image, _| {
         let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
         let time = tree.walk().nth(1).unwrap().attributes().modified;
-        assert_eq!((time.seconds(), time.billionths()), (5, 750_000_001));
+        assert_eq!(time, WallTime(5 * SECOND + 750_000_001));
     });
 }
 
@@ -247,8 +250,7 @@ fn a_folder_in_the_place_of_a_link_keeps_the_owner() {
 /// The same with who may look into it.
 #[test]
 fn a_folder_in_the_place_of_a_link_keeps_the_mode() {
-    let rights =
-        |files: &[One]| over_a_private_folder(files, |it| (it.mode.bits(), it.extended.len()));
+    let rights = |files: &[One]| over_a_private_folder(files, |it| (it.mode.0, it.extended.len()));
     let says = "it has other rights";
     assert_eq!(rights(&[file("l/x", "x")]), (0o2750, 1), "{says}");
     assert_eq!(rights(&[folder("l").mode(0o711)]), (0o711, 0), "{says}");
@@ -268,7 +270,7 @@ fn a_folder_in_the_place_of_a_link_to_no_folder_is_roots() {
     for name in ["to-a-file", "to-nothing"] {
         let files = [file(&format!("{name}/x"), "x")];
         let is = over_private_things(name, &files, |it| {
-            (it.mode.bits(), it.user.0, it.group.0, it.extended.len())
+            (it.mode.0, it.user.0, it.group.0, it.extended.len())
         });
         assert_eq!(is, (0o755, 0, 0, 0), "{name}");
     }

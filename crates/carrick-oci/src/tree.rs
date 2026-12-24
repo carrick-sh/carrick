@@ -10,6 +10,7 @@ use crate::{
     tar::{Archive, Head, LONGEST_PATH, What},
     unpack::{Allowed, Unpacked},
 };
+use carrick_linux::{Device, Gid, Mode, Uid, WallTime};
 use carrick_wire::wrong;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map, btree_set},
@@ -43,96 +44,22 @@ impl Default for TreeLimits {
     }
 }
 
-// `Mode`, `UserId` and `GroupId` are types of this crate, because it doesn't know `carrick-linux-abi`. Whoever packs a
-// tree for the machine turns them into `Mode`, `Uid` and `Gid` there, in one place, with a test that no value gets lost.
-/// Who may do what with a file: the lowest twelve bits that `stat` shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Mode(u16);
-
-impl Mode {
-    pub(crate) const LINK: Mode = Mode(0o777);
-    /// For a folder that no layer says anything about.
-    const FOLDER: Mode = Mode(0o755);
-    /// Old archives also have the kind of the file in there.
-    pub(crate) fn new(bits: u64) -> Mode {
-        Mode(u16::try_from(bits & 0o7777).unwrap_or_default())
-    }
-    /// The twelve bits.
-    pub fn bits(self) -> u16 {
-        self.0
-    }
-}
-
-/// The number of a user. It's never the highest one, because that is nobody's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UserId(pub u32);
-/// The number of a group. It's never the highest one, because that is nobody's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GroupId(pub u32);
-
-/// When a file was changed: seconds since 1970, and billionths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Time {
-    seconds: u64,
-    billionths: u32,
-}
-
-impl Time {
-    /// The last second that fits into 63 bits of billionths, in the year 2262. Docker makes 1970 of anything later, and
-    /// so do we.
-    const LAST: u64 = i64::MAX.unsigned_abs() / 1_000_000_000;
-    pub(crate) fn new(seconds: u64, billionths: u32) -> Time {
-        if seconds > Time::LAST {
-            return Time::default();
-        }
-        Time {
-            seconds,
-            billionths,
-        }
-    }
-    /// Whole seconds since 1970.
-    pub fn seconds(self) -> u64 {
-        self.seconds
-    }
-    /// Billionths of a second on top. There are fewer than a billion.
-    pub fn billionths(self) -> u32 {
-        self.billionths
-    }
-}
-
-/// The number of a device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Device {
-    major: u32,
-    minor: u32,
-}
-
-impl Device {
-    /// Linux has 12 bits for the first number and 20 for the second.
-    pub(crate) fn new(major: u32, minor: u32) -> Option<Device> {
-        (major < 1 << 12 && minor < 1 << 20).then_some(Device { major, minor })
-    }
-    /// Which driver.
-    pub fn major(self) -> u32 {
-        self.major
-    }
-    /// Which of its devices.
-    pub fn minor(self) -> u32 {
-        self.minor
-    }
-}
+/// Who may do what with a link. Nobody can change that on Linux.
+pub(crate) const ANYBODYS: Mode = Mode(0o777);
+/// Who may do what with a folder that no layer says anything about.
+const OPEN: Mode = Mode(0o755);
 
 /// All that a file has beside its names and its contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attributes {
-    /// Who may do what.
+    /// Who may do what: the lowest twelve bits that `stat` shows.
     pub mode: Mode,
-    /// Whose it is.
-    pub user: UserId,
-    /// Which group's it is.
-    pub group: GroupId,
+    /// Whose it is. It's never the highest number, because that is nobody's.
+    pub user: Uid,
+    /// Which group's it is. It's never the highest number either.
+    pub group: Gid,
     /// When it was last changed.
-    pub modified: Time,
+    pub modified: WallTime,
     /// Such as `security.capability`, by name.
     pub extended: BTreeMap<Box<[u8]>, Box<[u8]>>,
 }
@@ -141,10 +68,10 @@ impl Attributes {
     /// A folder that a layer only passes through. Docker says the same, and the time at which it unpacks.
     fn of_a_folder() -> Attributes {
         Attributes {
-            mode: Mode::FOLDER,
-            user: UserId(0),
-            group: GroupId(0),
-            modified: Time::default(),
+            mode: OPEN,
+            user: Uid(0),
+            group: Gid(0),
+            modified: WallTime(0),
             extended: BTreeMap::new(),
         }
     }
@@ -646,7 +573,7 @@ impl<'image> Tree<'image> {
             }
             extended.extend(new.extended);
             node.attributes = Attributes {
-                mode: if is_link { Mode::LINK } else { new.mode },
+                mode: if is_link { ANYBODYS } else { new.mode },
                 extended,
                 ..new
             };
@@ -797,14 +724,14 @@ impl<'image> Tree<'image> {
             return Ok(());
         };
         let mut rights = Attributes {
-            modified: Time::default(),
+            modified: WallTime(0),
             ..other.attributes.clone()
         };
         if wrong!(APrivateFolderIsRoots) {
-            (rights.user, rights.group) = (UserId(0), GroupId(0));
+            (rights.user, rights.group) = (Uid(0), Gid(0));
         }
         if wrong!(APrivateFolderIsOpen) {
-            rights.mode = Mode::FOLDER;
+            rights.mode = OPEN;
         }
         self.takes_extended(&rights)?;
         if let Some(node) = self.nodes.get_mut(id.0) {

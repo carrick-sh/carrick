@@ -50,10 +50,7 @@ pub use {
     reference::Reference,
     settings::Settings,
     store::{Freed, Image, Layer, Listed, Listing, Name, Store},
-    tree::{
-        Attributes, Content, Contents, Device, Entry, FileId, GroupId, Kind, Mode, Time, Tree,
-        TreeLimits, UserId, Walk,
-    },
+    tree::{Attributes, Content, Contents, Entry, FileId, Kind, Tree, TreeLimits, Walk},
 };
 
 use std::{ops::ControlFlow, path::Path, time::Duration};

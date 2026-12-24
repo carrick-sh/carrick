@@ -13,6 +13,7 @@ linted = ["library"]
 workspace = true
 
 [dependencies]
+carrick-linux.workspace = true
 carrick-wire.workspace = true
 # Unpacks gzip. It has no unsafe code, and needs only `adler2`, which has none either.
 miniz_oxide = "0.9"

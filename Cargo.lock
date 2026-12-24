@@ -278,6 +278,7 @@ dependencies = [
 name = "carrick-oci"
 version = "0.0.0"
 dependencies = [
+ "carrick-linux",
  "carrick-wire",
  "graviola",
  "miniz_oxide",

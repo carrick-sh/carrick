@@ -271,6 +271,27 @@ record! {
     pub struct Device(pub u64);
 }
 impl Device {
+    /// The first number says what kind of device it is, and has 12 bits. The second one says which of them, and has 20.
+    /// `None` if one of them has more.
+    ///
+    /// Bare: the two numbers of a device, as an image names them.
+    pub const fn new(major: u32, minor: u32) -> Option<Device> {
+        if major >= 1 << 12 || minor >= 1 << 20 {
+            return None;
+        }
+        let (major, minor) = (major as u64, minor as u64);
+        Some(Device(major << 8 | minor & 0xff | (minor & 0xf_ff00) << 12))
+    }
+    /// Both of its numbers, as `ls` shows them.
+    ///
+    /// Bare: the two numbers of a device, for a list.
+    pub fn numbers(self) -> [u32; 2] {
+        let Device(all) = self;
+        [
+            low_half(all >> 8 & 0xfff),
+            low_half(all & 0xff | all >> 12 & 0xf_ff00),
+        ]
+    }
     /// What a file has that is no device.
     pub const NONE: Device = Device(0);
     /// 1:3 in null(4).
