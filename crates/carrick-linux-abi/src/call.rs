@@ -97,8 +97,10 @@ calls! {
     // Signals.
     Kill,
     Tkill,
+    Tgkill,
     RtSigaction,
     RtSigprocmask,
+    RtSigpending,
     Sigaltstack,
     // What a C library does before `main`.
     /// Only x86-64 has it.
@@ -192,6 +194,7 @@ pub mod x86_64 {
         SYS_SETSID = 112 => Setsid,
         SYS_GETPGID = 121 => Getpgid,
         SYS_GETSID = 124 => Getsid,
+        SYS_RT_SIGPENDING = 127 => RtSigpending,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
         SYS_PRCTL = 157 => Prctl,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
@@ -204,6 +207,7 @@ pub mod x86_64 {
         SYS_CLOCK_GETTIME = 228 => ClockGettime,
         SYS_CLOCK_GETRES = 229 => ClockGetres,
         SYS_EXIT_GROUP = 231 => ExitGroup,
+        SYS_TGKILL = 234 => Tgkill,
         SYS_WAITID = 247 => Waitid,
         SYS_NEWFSTATAT = 262 => Newfstatat,
         SYS_FACCESSAT = 269 => Faccessat,
@@ -278,9 +282,11 @@ pub mod aarch64 {
         SYS_SCHED_YIELD = 124 => SchedYield,
         SYS_KILL = 129 => Kill,
         SYS_TKILL = 130 => Tkill,
+        SYS_TGKILL = 131 => Tgkill,
         SYS_SIGALTSTACK = 132 => Sigaltstack,
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
+        SYS_RT_SIGPENDING = 136 => RtSigpending,
         SYS_SETGID = 144 => Setgid,
         SYS_SETUID = 146 => Setuid,
         SYS_SETPGID = 154 => Setpgid,
@@ -362,6 +368,25 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     const O_LARGEFILE: u32;
     /// `MINSIGSTKSZ`, in bytes. A handler's frame is longer on arm64. sigaltstack(2) answers ENOMEM to less.
     const SHORTEST_SIGNAL_STACK: u64;
+    /// The lowest address that a program without privileges may map: `/proc/sys/vm/mmap_min_addr` in proc_sys_vm(5). It's a
+    /// setting, and this is what Ubuntu and Debian have.
+    const LOWEST: UserVa;
+    /// Bits of an address that munmap(2) and mprotect(2) don't look at.
+    const MARK: u64;
+    /// `MAP_32BIT` in mmap(2), or nothing.
+    const MAP_32BIT: u32;
+    /// The sizes of large pages, as powers of two, and first the one that a program gets if it names none: mmap(2) and Linux's
+    /// `hugetlbpage.rst`.
+    const LARGE_PAGES: &'static [u32];
+}
+/// Linux's [`Cpu::LOWEST`].
+///
+/// Bare: an address as Linux says it, and this makes a [`UserVa`] of it.
+const fn lowest(at: u64) -> UserVa {
+    match UserVa::new(at) {
+        Some(at) => at,
+        None => UserVa::LOWEST,
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X86_64 {}
@@ -370,6 +395,10 @@ impl Cpu for X86_64 {
     const O_DIRECT: u32 = 0o40000;
     const O_LARGEFILE: u32 = 0o100000;
     const SHORTEST_SIGNAL_STACK: u64 = 2048;
+    const LOWEST: UserVa = lowest(0x1_0000);
+    const MARK: u64 = 0;
+    const MAP_32BIT: u32 = 0x40;
+    const LARGE_PAGES: &'static [u32] = &[21, 30];
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aarch64 {}
@@ -378,6 +407,10 @@ impl Cpu for Aarch64 {
     const O_DIRECT: u32 = 0o200000;
     const O_LARGEFILE: u32 = 0o400000;
     const SHORTEST_SIGNAL_STACK: u64 = 5120;
+    const LOWEST: UserVa = lowest(0x8000);
+    const MARK: u64 = 0xff << 56;
+    const MAP_32BIT: u32 = 0;
+    const LARGE_PAGES: &'static [u32] = &[21, 16, 25, 30];
 }
 
 pub(crate) mod only_here {

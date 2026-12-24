@@ -1,8 +1,8 @@
 {
   "program": "regroup",
   "arch": "x86_64",
-  "program_sha256": "2cafbf538370f42ae501449b0ee021f4093cf154d041043c2c47387d4adffc3d",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "6b8492f46f750e9c646342f1e6fb891ed1e1f7a38c00b5be444cf76fff12664d",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 2

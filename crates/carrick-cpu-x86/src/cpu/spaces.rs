@@ -244,6 +244,10 @@ pub(crate) fn flushes_done() -> u64 {
     done()
 }
 #[cfg(feature = "programs")]
+pub(crate) fn has_a_table() -> bool {
+    here().active.active.load(SeqCst) != 0
+}
+#[cfg(feature = "programs")]
 pub(crate) fn flush_local_only(range: VaRange) {
     drop_here(range);
 }
