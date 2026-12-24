@@ -1,0 +1,45 @@
+{
+  "program": "timerfd_create",
+  "arch": "x86_64",
+  "program_sha256": "f0bec313cb132814df4cec90b5e958c593bef451124f098249e923837a54e1b1",
+  "args": [
+    "expires"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1247,
+  "stdout_sha256": "81d21301be6afc288b0fd5e242106c5afc71b118c51d1260179734f29a92267b",
+  "stdout": "once, after 20 milliseconds\n  read 1\n    too early 0\n  poll says that it has expired 1\n    nothing is left of its time 1\n    read 1\n    once more -11\n    poll 0\nat a time of its clock\n  read 1\n    too early 0\n  a time that has long passed: read 1\n  one of CLOCK_REALTIME 1\n  CLOCK_BOOTTIME, a millisecond 1\nevery millisecond\n  each read had some, until it was 20 1\n  all of them fit the time 1\n  its interval 1000000\n  what is left is no more than that 1\nevery 100 milliseconds since a second ago\n  the count fits the time 1\nit has expired, and is set again before anybody reads\n  1000 seconds: poll 0\n    read -11\n  never: poll 0\n    read -11\n  a wrong time -22\n    read 1\na read that goes nowhere\n  read -14\n    once more -11\n  room for 7 bytes -22\n  for 16 8\n    its count 1\n    the rest is as before 1\na child has the same timer\n  it reads 1\n  its parent reads -11\n  the child has set it\n    every so many seconds 5\n      and nanoseconds 7\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\na read waits, and somebody else sets the timer\n  read 1\n  it was set to 1000 seconds before 1\npoll waits for a millisecond\n  poll 1\n    found 1\n    read 1\na handler hears a signal again and again\n  without SA_RESTART -4\n  with SA_RESTART 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      24,
+      35,
+      39,
+      56,
+      61,
+      62,
+      228,
+      271,
+      283,
+      286,
+      287
+    ],
+    "unnoticed": []
+  }
+}

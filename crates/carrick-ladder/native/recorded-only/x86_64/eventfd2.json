@@ -1,0 +1,38 @@
+{
+  "program": "eventfd2",
+  "arch": "x86_64",
+  "program_sha256": "185fc1ada4183b86980d8e814acfaa3c70a1c6a9890a4505b1c5d1bcbe44d0bb",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2626,
+  "stdout_sha256": "5001059d19a9f44e54a4a02ad9f54a6d53da6d1cfd3d1f40b592d4d002573284",
+  "stdout": "flags\n  none 0\n    it waits 1\n    it's for reading and writing 1\n    a new program has it 1\n  EFD_NONBLOCK 0\n    it waits 0\n    it's for reading and writing 1\n    a new program has it 1\n  EFD_CLOEXEC 0\n    it waits 1\n    it's for reading and writing 1\n    a new program has it 0\n  EFD_SEMAPHORE 0\n    it waits 1\n    it's for reading and writing 1\n    a new program has it 1\n  all three 0\n    it waits 0\n    it's for reading and writing 1\n    a new program has it 0\neach other bit\n  bit 1\n    -22\n  bit 2\n    -22\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 7\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\nthe number at the beginning\n  0 -11\n      and gives 42405\n  5 8\n      and gives 5\n  2^32 - 1 8\n      and gives 4294967295\n  2^32 + 7 8\n      and gives 7\na child may have no more descriptors\n  a new one -24\n    and a wrong flag -22\nsome are added\n  poll 0\n  3 8\n  0 8\n  4 8\n  poll 1\n  read 8\n      and gives 7\n  once more -11\n      and gives 42405\n  0, and nothing else 8\n  poll 0\n  read -11\n      and gives 42405\nEFD_SEMAPHORE: one after the other\n  read 8\n      and gives 1\n  poll 1\n  read 8\n      and gives 1\n  poll 0\n  read -11\n      and gives 42405\nit's full\n  the largest 8\n    what one can do 1\n  0 more 8\n  1 more -11\n  read 8\n      and gives -2\n  one less than that 8\n    what one can do 5\n  2 more -11\n  1 more 8\n  read 8\n      and gives -2\n    what one can do 4\n  2^64 - 1, which is no number -22\n  read -11\n      and gives 42405\nfewer than 8 bytes\n  0 -22\n    to write -22\n  4 -22\n    to write -22\n  7 -22\n    to write -22\n  nothing is written 1\nroom for more than 8\n  16 8\n    it gives 6\n    the rest is as before 1\nplaces\n  from nowhere -14\n  from no address -14\n  from the kernel -14\n  half of it is in a hole -14\n  the number is as before 8\n      and gives 9\n  from an odd address 8\n  nothing is in it, and it goes nowhere -11\n  to nowhere -14\n    what is left of the number -11\n      and gives 42405\n  to the kernel -14\n    what is left of the number 8\n      and gives 2\n  where one may only read -14\n    what is left of the number -11\n      and gives 42405\n    written there 0\na second descriptor has the same number\n  read 8\n      and gives 2\n  the first one is closed 8\n      and gives 5\na child has the same number\n  read 8\n      and gives 8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      11,
+      32,
+      56,
+      61,
+      72,
+      271,
+      290,
+      302
+    ],
+    "unnoticed": []
+  }
+}

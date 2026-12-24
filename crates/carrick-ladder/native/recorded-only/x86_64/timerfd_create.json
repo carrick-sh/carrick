@@ -1,0 +1,40 @@
+{
+  "program": "timerfd_create",
+  "arch": "x86_64",
+  "program_sha256": "f0bec313cb132814df4cec90b5e958c593bef451124f098249e923837a54e1b1",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3915,
+  "stdout_sha256": "812a6f40ab55650aef4e5950023352621818f47e56dc8205af848fd3ffba4f09",
+  "stdout": "clocks\n  CLOCK_REALTIME 0\n  CLOCK_MONOTONIC 0\n  CLOCK_PROCESS_CPUTIME_ID -22\n  CLOCK_THREAD_CPUTIME_ID -22\n  CLOCK_MONOTONIC_RAW -22\n  CLOCK_REALTIME_COARSE -22\n  CLOCK_MONOTONIC_COARSE -22\n  CLOCK_BOOTTIME 0\n  100 -22\n  -1 -22\n  2^32 + 1 0\nflags\n  none 0\n    it waits 1\n    a new program has it 1\n  TFD_NONBLOCK 0\n    it waits 0\n    a new program has it 1\n  TFD_CLOEXEC 0\n    it waits 1\n    a new program has it 0\n  both 0\n    it waits 0\n    a new program has it 0\neach other bit\n  bit 0\n    -22\n  bit 1\n    -22\n  bit 2\n    -22\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 7\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\na child may have no more descriptors\n  a new one -24\n    of an unknown clock -22\na new timer\n    every so many seconds 0\n      and nanoseconds 0\n    nearly all of 1000 seconds is left 0\n    nothing is left 1\n  read -11\n  poll 0\n1000 seconds, and then every 5 seconds and 7 nanoseconds\n  set 0\n  it says how it was 1\n  how it is\n    every so many seconds 5\n      and nanoseconds 7\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\n  read -11\n  poll 0\nset again, and only once now\n  set 0\n    every so many seconds 5\n      and nanoseconds 7\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\nan interval alone sets nothing\n  set 0\n    its seconds 5\n    its nanoseconds 7\n    what is left 0\nat a time of its clock\n  set 0\n    every so many seconds 0\n      and nanoseconds 0\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\n  CLOCK_REALTIME 0\n    every so many seconds 0\n      and nanoseconds 0\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\nthe longest time that there is\n  set 0\n    more than 100 years are left 1\n  read -11\ntimes that there aren't\n  -1 second -22\n  -1 nanosecond -22\n  10^9 nanoseconds -22\n  every -1 second -22\n  every -1 nanosecond -22\n  every 10^9 nanoseconds -22\n  every -1 second, but never at first -22\nflags\n  bit 1\n    0\n  bit 2\n    -22\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 7\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 11\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 19\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\n  bits 0 and 1, by CLOCK_REALTIME 0\n    read -11\ndescriptors\n  a closed one -9\n    a wrong flag -22\n    a wrong time -22\n    from nowhere -14\n    gettime -9\n      to nowhere -9\n  -1 -9\n    a wrong flag -22\n    a wrong time -22\n    from nowhere -14\n    gettime -9\n      to nowhere -9\n  a pipe's -22\n    a wrong flag -22\n    a wrong time -22\n    from nowhere -14\n    gettime -22\n      to nowhere -22\n  2^32 more 0\n    a wrong flag -22\n    a wrong time -22\n    from nowhere -14\n    gettime 0\n      to nowhere -14\naddresses\n  from nowhere -14\n  from no address -14\n  from the kernel -14\n  a wrong time, and the old one goes nowhere -22\n  it is as before\n    every so many seconds 5\n      and nanoseconds 7\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\n  the old one goes nowhere -14\n    it's set all the same\n    every so many seconds 9\n      and nanoseconds 0\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\n  gettime, where one may only read -14\n    written there 0\n  to the kernel -14\n  to no address -14\nread and write\n  0 bytes -22\n    to write -22\n  7 -22\n    to write -22\n  8 -11\n    to write -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      32,
+      56,
+      61,
+      72,
+      228,
+      271,
+      283,
+      286,
+      287,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

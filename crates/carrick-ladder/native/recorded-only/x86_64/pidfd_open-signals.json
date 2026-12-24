@@ -1,0 +1,44 @@
+{
+  "program": "pidfd_open",
+  "arch": "x86_64",
+  "program_sha256": "487c2fabffe3c495bdf449deb0fcf3f4b10e8a546b1d686acc68edc48205eb0f",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1706,
+  "stdout_sha256": "f212eabbf6b9c49242ec34855916840c02a2eac25888d01043935b5aff939779",
+  "stdout": "to this process\n  SIGUSR1 0\n    heard 1\n    signal 10\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\n  0 0\n    heard 0\n  65 -22\n  -1 -22\n  2^32 + 10 0\n    heard 1\n      10\nflags\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 7\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 11\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 19\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\n    heard 0\nwith something to tell\n  a value 0\n    signal 10\n      errno 0\n      code -1\n      from whom it should be 1\n      from the right user 1\n      its value 1311768467139281697\n  another signal in it -22\n  its code is 0, as from kill 0\n  its code is 128, as from the kernel 0\n    heard 2\n      10\n      10\n  from nowhere -14\n    and signal 65 -14\n    and a wrong flag -22\n  from the kernel -14\n    and signal 65 -14\n    and a wrong flag -22\ndescriptors\n  a pipe's -9\n    signal 65 -9\n    a wrong flag -22\n  a closed one -9\n    signal 65 -9\n    a wrong flag -22\n  -1 -9\n    signal 65 -9\n    a wrong flag -22\nto a child\n  0 0\n  as if from kill -1\n  as if from the kernel -1\n  SIGTERM 0\n    its end 15\n  it has gone: 0 -3\n    SIGTERM -3\n    signal 65 -3\nto one that has ended, and nobody has waited for it\n  0 0\n  SIGTERM 0\n    its end 3\na child has the descriptor of its parent\n  SIGUSR1 0\n    waiting for the child 0\n    for its parent 1\n      10\n  its parent hears signal 10\n    from the child 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      13,
+      14,
+      32,
+      39,
+      56,
+      61,
+      102,
+      127,
+      157,
+      247,
+      293,
+      424,
+      434
+    ],
+    "unnoticed": []
+  }
+}

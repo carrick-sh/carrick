@@ -1,0 +1,41 @@
+{
+  "program": "pidfd_open",
+  "arch": "x86_64",
+  "program_sha256": "487c2fabffe3c495bdf449deb0fcf3f4b10e8a546b1d686acc68edc48205eb0f",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1866,
+  "stdout_sha256": "235aef6b6d9319c112b00db761dffa3d51320b2261893e63748a68e149c5e287",
+  "stdout": "this process\n  no flags 0\n    it waits 1\n    a new program has it 0\n    poll 0\n    read -22\n    write -22\n  PIDFD_NONBLOCK 0\n    it waits 0\n    a new program has it 0\n    poll 0\n    read -22\n    write -22\nflags that nobody knows\n  bit 0\n    -22\n  bit 1\n    -22\n  bit 2\n    -22\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 19\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\nwhich process\n  0 -22\n    and a wrong flag -22\n  -1 -22\n    and a wrong flag -22\n  the smallest number -22\n    and a wrong flag -22\n  nobody's number -3\n    and a wrong flag -22\n  one that has gone -3\n    and a wrong flag -22\n  2^32 more 0\n  a child may have no more descriptors\n    its parent -24\n    nobody -3\na child that lives\n  poll 0\n  waitid with WNOHANG 0\n    its signal 0\n  waitid with PIDFD_NONBLOCK -11\n    and WNOHANG 0\n  its brother waits for it -10\n    poll 0\nsomebody ends it, and poll waits for that\n  poll 1\n    one can read 1\n  waitid with WNOWAIT 0\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n  poll 1\n  waitid with PIDFD_NONBLOCK 0\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\nnobody has to wait for it any more\n  waitid -10\n  one can read 1\na new one for a child that has ended\n  pidfd_open 0\n    poll 1\n    its end 3\nwaitid waits\n  0\n    signal 17\n      errno 0\n      code 1\n      from whom it should be 1\n      from the right user 1\nwaitid with other descriptors\n  this process's own -10\n  a pipe's -9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      39,
+      56,
+      61,
+      62,
+      72,
+      102,
+      110,
+      247,
+      271,
+      293,
+      302,
+      434
+    ],
+    "unnoticed": []
+  }
+}

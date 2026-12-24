@@ -1,0 +1,47 @@
+{
+  "program": "poll",
+  "arch": "x86_64",
+  "program_sha256": "190d2a6c9fe7de71c0ea163f5d44379a7d3d7755fac66b3a57cc3b6c6641e571",
+  "args": [
+    "old-waits"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1245,
+  "stdout_sha256": "778a7bc2cb1c73880d4ba2cb9c596119cb7333adab1f55534d880069bde78e6e",
+  "stdout": "nothing comes for 20 milliseconds\n  a pipe with nothing in it 0\n    so much time has passed 1\n    found 0\n  no list 0\n    so much time has passed 1\n  -1 0\n    so much time has passed 1\n  a number is there, and nobody asks for it 0\n    so much time has passed 1\n    found 0\nit is there already\n  1,000 seconds 1\n    found 1\n  for ever 1\n    found 1\nfor ever, and a child does something about it\n  it writes 1\n    found 0\n    found 1\n    found 0\n  it reads all that there is 1\n    found 4\n  nobody asks for anything, and the last one who could write goes 1\n    found 16\n  the last one who could read goes 1\n    found 8\ntwo children wait for the same number\n  one has found 17\n  one has found 17\na handler hears a signal again and again\n  without SA_RESTART\n    for ever -4\n    1,000 seconds -4\n  with SA_RESTART\n    for ever -4\n    1,000 seconds -4\nnobody has a handler for the signal\n  20 milliseconds 0\nsomebody stops it again and again, and it goes on each time\n  for ever: it has found 17\na file that is open for reading\n    for everything 1\n      found 325\n    to read 1\n      found 1\n    to write 1\n      found 4\n    for nothing 0\n      found 0\nnumbers of milliseconds\n  2^32, and nothing comes 0\n  2^31 - 1 1\n  -2 1\n  the smallest number 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      13,
+      14,
+      24,
+      35,
+      39,
+      56,
+      61,
+      62,
+      72,
+      219,
+      228,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

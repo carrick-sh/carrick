@@ -1,0 +1,35 @@
+{
+  "program": "poll",
+  "arch": "x86_64",
+  "program_sha256": "190d2a6c9fe7de71c0ea163f5d44379a7d3d7755fac66b3a57cc3b6c6641e571",
+  "args": [
+    "old"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2533,
+  "stdout_sha256": "65ece7fd0cd5b2ec50837dc8d586e828559550b892633128ae804c8202fcc158",
+  "stdout": "nothing is in a pipe\n  its reading end\n    for everything 0\n      found 0\n    to read 0\n      found 0\n    to write 0\n      found 0\n    for nothing 0\n      found 0\n  its writing end\n    for everything 1\n      found 260\n    to read 0\n      found 0\n    to write 1\n      found 4\n    for nothing 0\n      found 0\nthere is a number\n  its reading end\n    for everything 1\n      found 65\n    to read 1\n      found 1\n    to write 0\n      found 0\n    for nothing 0\n      found 0\n  its writing end\n    for everything 1\n      found 260\n    to read 0\n      found 0\n    to write 1\n      found 4\n    for nothing 0\n      found 0\nit's full\n  its reading end\n    for everything 1\n      found 65\n    to read 1\n      found 1\n    to write 0\n      found 0\n    for nothing 0\n      found 0\n  its writing end\n    for everything 0\n      found 0\n    to read 0\n      found 0\n    to write 0\n      found 0\n    for nothing 0\n      found 0\nsomebody has read all of it\n  its reading end\n    for everything 0\n      found 0\n    to read 0\n      found 0\n    to write 0\n      found 0\n    for nothing 0\n      found 0\n  its writing end\n    for everything 1\n      found 260\n    to read 0\n      found 0\n    to write 1\n      found 4\n    for nothing 0\n      found 0\nnobody can write any more\n  there is a number\n    for everything 1\n      found 81\n    to read 1\n      found 17\n    to write 1\n      found 16\n    for nothing 1\n      found 16\n  nothing is left\n    for everything 1\n      found 16\n    to read 1\n      found 16\n    to write 1\n      found 16\n    for nothing 1\n      found 16\nnobody can read any more\n    for everything 1\n      found 268\n    to read 1\n      found 8\n    to write 1\n      found 12\n    for nothing 1\n      found 8\nnobody has it open\n    for everything 1\n      found 32\n    to read 1\n      found 32\n    to write 1\n      found 32\n    for nothing 1\n      found 32\na list\n  of eight 5\n    -1 0\n    one with a number 1\n    a closed one, for nothing 32\n    the first again, to write 0\n    and again, to read 1\n    one that has room 4\n    the smallest number 0\n    2^30 32\n    what was asked is as before 1\na list of 1,000 entries, and all but the last are for nobody\n  1\n    the last 1\n    the others are all 0 1\nno list\n  nowhere 0\n  no address 0\nhow many\n  2^32 + 2 1\n  2^32 0\n  -1 -22\n  20, and nobody may have more descriptors 1\n  21 -22\n  21, nowhere -22\na list at a wrong address\n  the end of a page 1\n  one more, which nobody has -14\n  half of one -14\n  nowhere -14\n  no address -14\n  in the kernel -14\n  where one may only read -14\n    written there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      11,
+      32,
+      72,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

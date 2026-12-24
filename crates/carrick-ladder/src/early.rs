@@ -252,8 +252,11 @@ const SLICE_5: Early = Early {
     slice: 5,
     programs: &[
         linux("epoll"),
+        linux("eventfd2"),
         linux("getitimer"),
         linux("kill"),
+        linux("pidfd_open"),
+        linux("poll"),
         linux("rt_sigaction"),
         linux("rt_sigprocmask"),
         linux("rt_sigqueueinfo"),
@@ -262,6 +265,7 @@ const SLICE_5: Early = Early {
         linux("select"),
         linux("sigaltstack"),
         linux("signalfd4"),
+        linux("timerfd_create"),
         linux("tkill"),
         linux("wait4"),
     ],
@@ -281,6 +285,17 @@ const SLICE_5: Early = Early {
             name: "epoll-wait",
             args: &["wait"],
             ..Case::plain("epoll")
+        },
+        Case::plain("eventfd2"),
+        Case {
+            name: "eventfd2-old",
+            args: &["old"],
+            ..Case::plain("eventfd2")
+        },
+        Case {
+            name: "eventfd2-waits",
+            args: &["waits"],
+            ..Case::plain("eventfd2")
         },
         Case::plain("getitimer"),
         Case {
@@ -312,6 +327,27 @@ const SLICE_5: Early = Early {
             name: "kill-stopped",
             args: &["stopped"],
             ..Case::plain("kill")
+        },
+        Case::plain("pidfd_open"),
+        Case {
+            name: "pidfd_open-signals",
+            args: &["signals"],
+            ..Case::plain("pidfd_open")
+        },
+        Case {
+            name: "poll-old-waits",
+            args: &["old-waits"],
+            ..Case::plain("poll")
+        },
+        Case {
+            name: "poll-signals",
+            args: &["signals"],
+            ..Case::plain("poll")
+        },
+        Case {
+            name: "poll-waits",
+            args: &["waits"],
+            ..Case::plain("poll")
         },
         Case {
             name: "rt_sigaction-children",
@@ -397,6 +433,12 @@ const SLICE_5: Early = Early {
             name: "signalfd4-read",
             args: &["read"],
             ..Case::plain("signalfd4")
+        },
+        Case::plain("timerfd_create"),
+        Case {
+            name: "timerfd_create-expires",
+            args: &["expires"],
+            ..Case::plain("timerfd_create")
         },
         Case::plain("tkill"),
         Case {

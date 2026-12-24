@@ -1,0 +1,33 @@
+{
+  "program": "eventfd2",
+  "arch": "x86_64",
+  "program_sha256": "185fc1ada4183b86980d8e814acfaa3c70a1c6a9890a4505b1c5d1bcbe44d0bb",
+  "args": [
+    "old"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 101,
+  "stdout_sha256": "5f75c52f8650c933fd5ebcabad41fb2b84fff9afc9a0759d78b34eca0dc0f261",
+  "stdout": "5, and what would be a wrong flag 0\n  it waits 1\n  a new program has it 1\n  read 8\n      and gives 5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      72,
+      284
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "program": "poll",
+  "arch": "x86_64",
+  "program_sha256": "190d2a6c9fe7de71c0ea163f5d44379a7d3d7755fac66b3a57cc3b6c6641e571",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 855,
+  "stdout_sha256": "8135baa98284e0ff188056e76a181fe9396ad7a7108300db4eb63572ff6d57f3",
+  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\nwrong sets, and no time\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  in the kernel -14\n  nowhere, and length 4 -22\n  nowhere, and the time too -14\n  length 4, and the time is nowhere -14\n  nowhere, and the list too -14\n  a good set, and the list is nowhere -14\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 has come, and there is something to read\n  for ever 1\n    found 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 comes again and again, and is blocked only meanwhile\n  20 milliseconds 0\n    blocked 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      35,
+      39,
+      56,
+      61,
+      62,
+      127,
+      271,
+      293
+    ],
+    "unnoticed": []
+  }
+}
