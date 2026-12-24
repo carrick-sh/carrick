@@ -98,8 +98,9 @@ carrick_wire::mistakes! {
     ATouchLooksOnce => ["carrick-ladder rows::two_cpus_touch_one_new_page" says "a write got lost",
         "carrick-ladder rows::a_fork_in_the_middle_of_a_touch" says "a write got lost"];
     /// The first touch of a page takes a frame that nobody needs. It comes back, so nothing is lost but time.
-    TouchTakesTwoFrames => ["carrick-ladder rows::a_page_comes_at_the_first_touch"
-        says "a page, a block and three tables"];
+    TouchTakesTwoFrames => [
+        "carrick-ladder rows::a_page_comes_at_the_first_touch" says "a page, a block and three tables",
+        "carrick-ladder a_fork_costs_exactly_this" says "100 rounds of fork [0, 0, 0, 0] on 1 CPUs"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
         says "what the child has in page 0"];
@@ -107,7 +108,9 @@ carrick_wire::mistakes! {
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
-    LastHolderCopies => ["carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's"];
+    LastHolderCopies => [
+        "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
+        "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one"];
     /// Every repair takes a frame before anybody has looked whether it needs one, and most give it back.
     AFrameJustInCase => ["carrick-ladder rows::whoever_writes_first_copies"
         says "ParentFirst: frames, unused ones, copies"];
@@ -183,8 +186,12 @@ carrick_wire::mistakes! {
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
     /// Whoever writes to a shared page gets a copy, and never lets go of the old one.
-    ACopyKeepsTheOldPage => ["carrick-ladder rows::a_fork_gives_back_every_frame"
-        says "a frame stayed behind"];
+    ACopyKeepsTheOldPage => [
+        "carrick-ladder rows::a_fork_gives_back_every_frame"
+            says "a frame stayed behind",
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+            says "what a process has after 1000 children",
+    ];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
     ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
         says "PAGE: nobody released a shootdown"];

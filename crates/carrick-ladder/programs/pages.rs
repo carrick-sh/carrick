@@ -155,6 +155,9 @@ impl Pipe {
     /// What poll(2) finds at the reading end, and at the writing end.
     fn say_look(&self) {
         say(b"    poll, reading end ", look(self.out));
+        self.say_look_at_writing_end();
+    }
+    fn say_look_at_writing_end(&self) {
         say(b"    poll, writing end ", look(self.into));
     }
     fn close(self) {
@@ -280,8 +283,15 @@ fn a_write_into_a_hole(before: usize, good: usize, len: usize) {
     say(b"a write into a hole, in the pipe ", before as i64);
     say(b"  good ", good as i64);
     say(b"  of ", len as i64);
-    say(b"  answers ", call(WRITE, [pipe.into, start, len as u64]));
-    pipe.say_look();
+    let answer = call(WRITE, [pipe.into, start, len as u64]);
+    say(b"  answers ", answer);
+    if before == 0 && answer < 0 {
+        // Linux 6.12 says that the empty pipe can be read, and 7.0 that it can't. So a record has no place for it.
+        // `a_write_that_fails_leaves_an_empty_pipe` in `tests/fake_linux.rs` says what carrick answers.
+        pipe.say_look_at_writing_end();
+    } else {
+        pipe.say_look();
+    }
     say(b"  then in the pipe ", pipe.read(FULL));
     pipe.close();
 }

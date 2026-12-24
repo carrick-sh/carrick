@@ -247,13 +247,21 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 
 - Only for this reason. Any other breaks the CPU at once.
-- After a few refusals the thread leaves that host CPU. `sched_yield` isn't enough: the thread waits for its turn on the same one. So the adapter takes the CPU out of the thread's mask with `sched_setaffinity`, and puts the old mask back at once. The mask is the embedder's, and the thread never runs outside it. If it has only this one CPU, the thread stays and yields. A kick between two tries counts.
+- After a few refusals the thread leaves that host CPU. `sched_yield` isn't enough: the thread waits for its turn on the same one. So the adapter takes the CPU out of the thread's mask with `sched_setaffinity`, and puts the old mask back at once. The mask is the embedder's, so ours is only ever smaller. Linux can't compare a mask and set it in one step, so a new one that comes in these microseconds may be lost: an embedder sets it before the CPU runs. If it has only this one CPU, the thread stays and yields. A kick between two tries counts.
 - A CPU that can't enter for one second is broken, and says how often it was refused, on which host CPUs, and how often its thread went to another one. This is the only place where a clock decides that a machine is dead.
 - `entry_refusals` counts them for each machine, and `entry_moves` how often a thread left. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
-**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So `GuestRam::wrote` tells whoever asked with `GuestRam::tell`: the soft engine, once, from its `create`. On hardware nobody asks. *(1.7b)*
+**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`. `GuestRam::write` copies the host's bytes and then calls it, on the thread that wrote. For bytes that come in another way, as with `read`, `GuestRam::wrote` calls it. On hardware nobody listens. *(1.7b)*
+
+- **Before the listener returns,** no CPU finds an old translation any more, and each CPU that was running one has left it. So the listener needs two things of the engine: which pages hold code, and what each CPU is doing.
+- **It doesn't hold the memory,** because the memory holds the listener. So a function is enough. This was to be a trait, with a weak reference to the whole engine.
+- **A CPU that rings the doorbell counts as out** until `Bell::ring` is back. That runs on the CPU's own thread. If somebody wrote there, and the listener waited for this CPU, it would wait for ever.
+- **Nobody calls `write` or `wrote` while holding a lock** that a CPU's thread may want, because the listener waits for the CPUs.
+- **The slot table and the rings do without it.** No code is ever there.
+
+A soft CPU also looks into the images by itself, with `Images::bytes`.
 
 **A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
 
@@ -316,7 +324,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
 | `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
 | `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
-| `GuestRam::wrote` | Called before the answer goes out. When it returns, no soft CPU still runs what was there before |
+| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -595,7 +603,7 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 
 **Commands.** The host answers `NextCommand` with a `Command` and its payload, in the buffer that came with the request: launch a job, kill it, or stop the machine. `Report` says what became of a job. A launch offers the host's streams by number, and the kernel names each one when it opens it. The same number twice in one launch is one stream, so stdout and stderr keep their order.
 
-**Host bytes.** The host's own `read` and `write` calls move a stream's bytes straight to and from guest RAM. Rust code copies only commands and captured output. So two host threads can touch the same bytes in two sizes (#4421) only if a captured kernel arranges it. That is a recorded limit until slice 8, when strangers' bytes come in and the copies move to assembly. Every write into a program's or a stream's memory ends with `GuestRam::wrote`. The slot table needs no such call, because no code is ever there.
+**Host bytes.** The host's own `read` and `write` calls move a stream's bytes straight to and from guest RAM. Rust code copies only commands and captured output. So two host threads can touch the same bytes in two sizes (#4421) only if a captured kernel arranges it. That is a recorded limit until slice 8, when strangers' bytes come in and the copies move to assembly. Every write into a program's or a stream's memory goes through `GuestRam::write`, or ends with `GuestRam::wrote`. The slot table needs no such call, because no code is ever there.
 
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
@@ -833,7 +841,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork: 1 flush, and 1 new frame for each page written afterwards. A byte through a pipe and back: 2 wakes, no request | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 13 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
@@ -842,7 +850,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | **8** | A round trip on loopback: no request. A download: 1 request for each 64 KiB at most | A compile. A download. Loopback HTTP |
 | **9** | The table in 4.10 | `git status` on 50,000 files. A compile in the folder |
 
-The counts beyond slice 1 are my predictions. The builder who first measures one puts the true number here, and explains a difference. **Soft CPUs have no such target.** They must finish the first proof, the compile included, inside a limit. We propose that limit to the owner when slice 6 closes, because that is the first slice with a compile-like build on both engines.
+The counts beyond slice 2 are my predictions. The builder who first measures one puts the true number here, and explains a difference. **Soft CPUs have no such target.** They must finish the first proof, the compile included, inside a limit. We propose that limit to the owner when slice 6 closes, because that is the first slice with a compile-like build on both engines.
 
 **Slice 0. A bare machine.** Two or three people, growing #4400's guest, which already boots on both.
 - *Built:* the interface of section 4, compiling with real users; the prototype's code as leaf crates and adapters; the wait primitive (#4403) with objects added. The ladder's missing native results are recorded.

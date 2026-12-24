@@ -118,4 +118,23 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// A program does fewer rounds on carrick than in Docker, writes as many bytes and ends well. Its time counts, and carrick looks
+    /// faster than it is.
+    TheLengthIsEnough => ["carrick-ladder times::tests::fewer_rounds_with_as_many_bytes_arent_the_same"
+        says "assertion `left == right` failed"];
+    /// Something else runs on the machine, and the times count all the same.
+    AnUnevenRunCounts => ["carrick-ladder times::tests::an_uneven_run_is_no_measure"
+        says "assertion `left == right` failed"];
+    /// Docker gets two CPUs that are the two halves of one core, and is slower there.
+    TwoOnOneCoreWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
+        says "assertion `left == right` failed"];
+    /// Docker gets two CPUs without a common cache although there are others, and is slower there.
+    AnyTwoCoresWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
+        says "assertion `left == right` failed"];
+    /// Nobody names a program, one of the slice isn't timed yet, and the slice could close.
+    NobodyMissesAProgram => ["carrick-ladder times::tests::only_all_of_them_close_a_slice"
+        says "assertion `left == right` failed"];
+    /// Carrick has all that a program asks for, and nobody hears that it should be timed now.
+    AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
+        says "hello lacks nothing"];
 }

@@ -1,11 +1,17 @@
 //! What can go wrong in `thread.rs`, and who notices.
 carrick_wire::mistakes! {
     /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
-    UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "STACK: the threads don't have the stacks that are out"];
+    UnusedStackIsLost => [
+        "carrick-ladder a_stop_before_a_child_has_a_thread"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+            says "what is out"];
     /// A thread is made, and never comes into the run queue.
-    NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
-        says "a thread could run, and nobody has queued it"];
+    NewThreadIsntQueued => [
+        "carrick-ladder a_thread_is_whole_on_the_next_cpu"
+            says "a thread could run, and nobody has queued it",
+        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+            says "a thread could run, and nobody has queued it"];
     /// The CPU that a process has left still has its space.
     CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
     /// A new program can read what the last one on its CPU has computed.
@@ -46,8 +52,11 @@ carrick_wire::mistakes! {
     ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
         says "how the copy left"];
     /// A child begins with its program, and only then looks whether it has been killed.
-    ChildSkipsTheLook => ["carrick-ladder a_child_killed_before_its_first_step"
-        says "a killed child runs its program"];
+    ChildSkipsTheLook => [
+        "carrick-ladder a_child_killed_before_its_first_step"
+            says "a killed child runs its program",
+        "carrick-kernel model::forks::one::the_end_of_the_container"
+            says "1 children, and so many made a step"];
     /// A personality changes its program's thread pointer, and the CPU never hears of it.
     ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
         says "how the program with another thread pointer left"];
