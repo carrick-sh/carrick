@@ -89,9 +89,16 @@ carrick_wire::mistakes! {
     /// `execve`.
     NobodyMarksAReservedNumber => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
         says "marked before its file was there"];
+    /// A call makes its files although there are too few numbers for them, and says EMFILE only then.
+    NoNumberIsHeardOfLate => ["carrick-guest-linux descriptors::tests::two_numbers_or_none"
+        says "a file without a number"];
     /// The files are made, and only then is there memory for their numbers, or not.
     FillNeedsMemory => ["carrick-guest-linux descriptors::tests::a_reserved_number_needs_no_more_memory"
         says "there is memory for a file"];
+    /// A new file is there before it is marked as close-on-exec, and a fork comes in between. The child hands it on to the
+    /// program that it starts.
+    AMarkComesAfterItsFile => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
+        says "a file without its mark"];
     /// One end of a pipe is there before the other, and a fork comes in between.
     FillsOneByOne => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
         says "a child has one of two files"];
