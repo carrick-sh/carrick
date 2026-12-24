@@ -517,7 +517,7 @@ impl<S: Sys> Files<S> {
         });
         next.map(|first| FdRange { first, last })
     }
-    /// So many descriptors are closed in one stretch, in less than 40 µs. A process may have 524,288 of them, and all in one
+    /// So many descriptors are closed in one stretch, in less than 50 µs. A process may have 524,288 of them, and all in one
     /// stretch took more than 130 ms.
     const IN_ONE_STRETCH: usize = 128;
     /// For each number that isn't free, from `first` up, in a hold of its own. After one stretch it says where the next one
