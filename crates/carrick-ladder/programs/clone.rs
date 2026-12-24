@@ -4,6 +4,7 @@
 //! clone(2) asks for a child, and says what it shares with whoever has asked. Real Linux says what the page leaves open.
 //!
 //! - `clone` asks for processes with a memory of their own.
+//! - `clone pidfd` asks for a descriptor that stands for the child: CLONE_PIDFD.
 //! - `clone shares` asks what two processes have together, and what they don't.
 //! - `clone parent` asks for a sibling: CLONE_PARENT.
 //! - `clone vfork` asks who has to wait: CLONE_VFORK.
@@ -195,7 +196,7 @@ fn numbers() {
         }
     }
 }
-fn descriptor_of_a_child() {
+fn pidfd() {
     const F_GETFD: u64 = 1;
     title(b"CLONE_PIDFD");
     let free = || {
@@ -270,6 +271,13 @@ fn descriptor_of_a_child() {
         );
     }
     say(b"  no descriptor has come of it ", (free() == next).into());
+    // Both are wrong: the flags, and the place.
+    let flags = CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD;
+    let child = clone(flags, NOWHERE, 0);
+    if child == 0 {
+        exit(0)
+    }
+    say(b"  nowhere, and with CLONE_PARENT_SETTID ", child);
 }
 fn without_effect() {
     title(b"flags that do nothing here");
@@ -836,9 +844,9 @@ fn main(start: Start) {
             mistakes();
             signal_at_the_end();
             numbers();
-            descriptor_of_a_child();
             without_effect();
         }
+        b"pidfd" => pidfd(),
         b"shares" => shares(),
         b"parent" => parent(),
         b"vfork" => vfork(start.path),
