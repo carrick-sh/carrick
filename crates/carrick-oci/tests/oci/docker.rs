@@ -119,6 +119,39 @@ fn new(line: &str) -> String {
     words.join(" ")
 }
 
+/// The end of an error. The first words are of the client, and a path of the host may be in there, with a number that is
+/// another one each time.
+fn short(why: &str) -> String {
+    let why = why.lines().last().unwrap_or_default();
+    let long = why.chars().count().saturating_sub(60);
+    let why: String = why.chars().skip(long).collect();
+    let number = |way: &str| {
+        let (_, rest) = why.split_once(way)?;
+        let rest = rest.trim_start_matches(|it: char| it.is_ascii_digit());
+        Some(rest.strip_prefix("/fs").unwrap_or(rest).to_owned())
+    };
+    let path = number("-mount").or_else(|| number("/snapshots/"));
+    path.map_or(why.clone(), |rest| format!("...{rest}"))
+}
+
+#[test]
+fn an_error_of_dockers_has_no_number_that_changes() {
+    let same = |why: &str, wanted: &str| assert_eq!(short(why), wanted);
+    let mount =
+        "failed to extract: openat /var/lib/containerd/tmpmounts/containerd-mount2682591355/f";
+    same(
+        &format!("{mount}: not a directory"),
+        ".../f: not a directory",
+    );
+    let link = "link /var/lib/docker/io.containerd.snapshotter.v1.overlayfs/snapshots/416/fs/h";
+    let nothing = "no such file or directory";
+    same(
+        &format!("{link}: {nothing}"),
+        ".../h: no such file or directory",
+    );
+    same("first line\nlast line", "last line");
+}
+
 #[test]
 #[ignore = "it needs Docker on this machine"]
 fn docker_still_does_the_same() {
@@ -136,19 +169,7 @@ fn docker_still_does_the_same() {
             Ok(lines) => lines
                 .iter()
                 .for_each(|line| writeln!(text, "{line}").unwrap()),
-            Err(why) => {
-                // The first words are of the client, and some errors have the path of a layer in them.
-                let why = why.lines().last().unwrap_or_default();
-                let short: String = why
-                    .chars()
-                    .rev()
-                    .take(60)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                writeln!(text, "refused: {short}").unwrap();
-            }
+            Err(why) => writeln!(text, "refused: {}", short(&why)).unwrap(),
         }
     }
     let new = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rules.txt");

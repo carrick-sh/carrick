@@ -203,6 +203,77 @@ fn attributes_are_all_there() {
     });
 }
 
+/// This layer lies over a private folder `d`, and three links: `l` leads to it, `to-a-file` to a private file, and
+/// `to-nothing` to nothing. What becomes of the first name that the layer has?
+fn over_a_private_folder<R>(files: &[One], look: impl FnOnce(&Attributes) -> R) -> R {
+    over_private_things("l", files, look)
+}
+fn over_private_things<R>(name: &str, files: &[One], look: impl FnOnce(&Attributes) -> R) -> R {
+    let private = |name: &str| {
+        let acl = [2, 0, 0, 0];
+        let folder = folder(name).mode(0o2750).owner(5, 6);
+        folder.more("SCHILY.xattr.system.posix_acl_access", &acl)
+    };
+    let below = [
+        private("d"),
+        private("d/sub"),
+        link("l", "d"),
+        file("f", "").mode(0o600).owner(5, 6),
+        link("to-a-file", "f"),
+        link("to-nothing", "nope"),
+    ];
+    with(&image_with(&[tar(&below), tar(files)]), |image, _| {
+        let tree = image.tree(&TreeLimits::default(), &mut on).unwrap();
+        let root = tree.walk().next().unwrap().id();
+        let mut all = tree.walk();
+        let it = all.find(|it| it.folder() == root && it.name() == name.as_bytes());
+        let it = it.expect("a new folder");
+        assert_eq!(it.kind(), Kind::Folder);
+        look(it.attributes())
+    })
+}
+/// Containerd puts a real folder in the place of a link, with whatever the link's folder says about its owner.
+#[test]
+fn a_folder_in_the_place_of_a_link_keeps_the_owner() {
+    let whose = |files: &[One]| over_a_private_folder(files, |it| (it.user.0, it.group.0));
+    let says = "it belongs to somebody else";
+    assert_eq!(whose(&[file("l/x", "x")]), (5, 6), "{says}");
+    // A mark is behind the link too.
+    assert_eq!(whose(&[file("l/.wh.x", "")]), (5, 6), "{says}");
+    // The layer itself says more, first or last.
+    let own = folder("l").owner(7, 8);
+    assert_eq!(whose(&[own, file("l/x", "x")]), (7, 8), "{says}");
+}
+/// The same with who may look into it.
+#[test]
+fn a_folder_in_the_place_of_a_link_keeps_the_mode() {
+    let rights =
+        |files: &[One]| over_a_private_folder(files, |it| (it.mode.bits(), it.extended.len()));
+    let says = "it has other rights";
+    assert_eq!(rights(&[file("l/x", "x")]), (0o2750, 1), "{says}");
+    assert_eq!(rights(&[folder("l").mode(0o711)]), (0o711, 0), "{says}");
+    // Such a folder is as new as one in no place at all.
+    let new = (0o755, 0);
+    let says = "the layer has removed the link";
+    for mark in [".wh.l", ".wh..wh..opq"] {
+        assert_eq!(rights(&[file(mark, ""), file("l/x", "x")]), new, "{says}");
+        assert_eq!(rights(&[file("l/x", "x"), file(mark, "")]), new, "{says}");
+    }
+}
+/// There is no folder whose owner it could have. Containerd makes one of root's with mode 755 in both cases, and
+/// Docker's record has both, as `in-a-lower-link-to-a-file` and `in-a-lower-link-to-nothing`. The file there is root's
+/// too. That containerd takes nothing from a private one either is only read in its code (`mkparent` in v2.2.0).
+#[test]
+fn a_folder_in_the_place_of_a_link_to_no_folder_is_roots() {
+    for name in ["to-a-file", "to-nothing"] {
+        let files = [file(&format!("{name}/x"), "x")];
+        let is = over_private_things(name, &files, |it| {
+            (it.mode.bits(), it.user.0, it.group.0, it.extended.len())
+        });
+        assert_eq!(is, (0o755, 0, 0, 0), "{name}");
+    }
+}
+
 /// Whoever reads the files may read some of one, or none, and still gets the right bytes of the next. What was removed
 /// or replaced never comes, and a file with two names comes once.
 #[test]
@@ -702,6 +773,39 @@ fn whoever_waits_is_asked_between_names() {
             assert!(matches!(contents.next(), Err(Error::Stopped)));
         }
     });
+}
+
+/// The layer is short, and each of its folders is in the place of a link with a long way behind it.
+#[test]
+fn whoever_waits_is_asked_between_links() {
+    let many = 100;
+    let mut below = vec![folder("d"), link("l0", &format!("{}d", "./".repeat(2000)))];
+    below.extend((1..40).map(|n| {
+        link(
+            &format!("l{n}"),
+            &format!("{}l{}", "./".repeat(2000), n - 1),
+        )
+    }));
+    below.extend((0..many).map(|n| link(&format!("m{n}"), "l38")));
+    let above: Vec<_> = (0..many).map(|n| file(&format!("m{n}/x"), "")).collect();
+    let above = tar(&above);
+    assert!(above.len() <= 128 << 10, "{}", above.len());
+    let alone = image_with(&[tar(&below), tar(&[])]);
+    let both = image_with(&[tar(&below), above]);
+    let heard = |made: &Made| {
+        with(made, |image, _| {
+            let mut heard = 0;
+            let mut counts = |_: Step<'_>| {
+                heard += 1;
+                ControlFlow::Continue(())
+            };
+            image.tree(&TreeLimits::default(), &mut counts).unwrap();
+            heard
+        })
+    };
+    // Each way costs 39 links with four kilobytes of text, so each hundred of them are 17 MiB of work.
+    let more = heard(&both) - heard(&alone);
+    assert!(more >= 15, "nobody was asked: {more}");
 }
 
 /// The store keeps such a layer, and nobody can read its files yet.

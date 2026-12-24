@@ -127,6 +127,19 @@ carrick_wire::mistakes! {
     /// Nobody is asked while the list of all files is made.
     NobodyAsksForTheList => ["carrick-oci tree::whoever_waits_is_asked_between_names"
         says "nobody was asked for the list"];
+    /// To follow the links of the layers below takes long, and nobody can stop it.
+    NobodyAsksForRights => ["carrick-oci tree::whoever_waits_is_asked_between_links" says "nobody was asked"];
+    /// A folder in the place of a link to a private one belongs to root.
+    APrivateFolderIsRoots => ["carrick-oci tree::a_folder_in_the_place_of_a_link_keeps_the_owner"
+        says "it belongs to somebody else"];
+    /// Everybody can look into it.
+    APrivateFolderIsOpen => [
+        "carrick-oci tree::a_folder_in_the_place_of_a_link_keeps_the_mode" says "it has other rights",
+        "carrick-oci random::random_layers_are_as_the_model_says" says "we alone have",
+    ];
+    /// A layer removes a link, and yet its new folder there gets the rights of what the link led to.
+    ARemovedLinkHasRights => ["carrick-oci tree::a_folder_in_the_place_of_a_link_keeps_the_mode"
+        says "the layer has removed the link"];
     /// An extended head stays in memory while the next one is read.
     TheOldHeadStays => ["carrick-oci the_worst_archives_take_what_they_may" says "it took"];
     /// `f` with the first part `p/q` is just `f`, unless there are two zeros behind `ustar`.

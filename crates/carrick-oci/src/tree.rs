@@ -290,6 +290,17 @@ struct Marks {
     names: BTreeSet<Box<[u8]>>,
 }
 
+/// A folder that a layer has, and what the same way led to until now.
+struct Passed {
+    new: FileId,
+    /// How many names are before its own, on the way from the root.
+    depth: usize,
+    name: Box<[u8]>,
+    old: FileId,
+    /// There is a link from below on this way. So the old folder stays where it is, and the new one is another.
+    by_link: bool,
+}
+
 const MARK: &[u8] = b".wh.";
 const MARK_FOR_ALL: &[u8] = b".wh..wh..opq";
 
@@ -415,6 +426,7 @@ impl<'image> Tree<'image> {
                     archive.ask()?;
                 }
             }
+            tree.keep_rights(&own, &mut archive)?;
             allowed = archive.finish()?;
             tree.lay_over(own);
         }
@@ -719,6 +731,87 @@ impl<'image> Tree<'image> {
             }
         }
         Ok(here.last().copied())
+    }
+
+    /// A folder that a layer only passes through may take the place of a link from below. Then it gets the owner and the
+    /// mode of the folder that the link led to, and the same goes for each folder in it. Else what the layer puts into a
+    /// private folder, by way of the link, would be in one that is open to everybody. Containerd does it too.
+    ///
+    /// All links lead to where they led before this layer. If that is no folder, nobody says anything about the new one.
+    fn keep_rights(&mut self, own: &Own, archive: &mut Archive<'_>) -> Result<(), Error> {
+        let mut open = vec![Passed {
+            new: own.root,
+            depth: 0,
+            name: Box::default(),
+            old: ROOT,
+            by_link: false,
+        }];
+        // The names from the root to here. The root's own is empty, and leads nowhere else.
+        let mut way: Vec<Box<[u8]>> = Vec::new();
+        while let Some(here) = open.pop() {
+            way.truncate(here.depth);
+            way.push(here.name);
+            let marks = own.marks.get(&here.new);
+            // What the layer removes says nothing about what comes after it.
+            let gone = |name: &[u8]| {
+                marks.is_some_and(|marks| marks.all || marks.names.contains(name))
+                    && !wrong!(ARemovedLinkHasRights)
+            };
+            let new = self.folder(here.new).into_iter().flatten();
+            let new = new.filter(|&(name, &id)| self.folder(id).is_some() && !gone(name));
+            let new: Vec<_> = new.map(|(name, &id)| (name.clone(), id)).collect();
+            for (name, new) in new {
+                let Some(&old) = self.folder(here.old).and_then(|all| all.get(&name)) else {
+                    continue;
+                };
+                let (old, by_link) = if self.folder(old).is_some() {
+                    (old, here.by_link)
+                } else {
+                    let whole: Vec<_> = way.iter().chain([&name]).map(|part| &**part).collect();
+                    match self.find(ROOT, &whole, Missing::Left) {
+                        Ok(Some(old)) => (old, true),
+                        Ok(None) => continue,
+                        Err(_) => return Err(self.names.too_many()),
+                    }
+                };
+                if by_link && !own.said.contains(&new) {
+                    self.has_rights_of(new, old)
+                        .map_err(|_| self.names.too_many())?;
+                }
+                if self.names.is_long() && !wrong!(NobodyAsksForRights) {
+                    archive.ask()?;
+                }
+                open.push(Passed {
+                    new,
+                    depth: way.len(),
+                    name,
+                    old,
+                    by_link,
+                });
+            }
+        }
+        Ok(())
+    }
+    /// It gets all that the other folder has, but not the time.
+    fn has_rights_of(&mut self, id: FileId, other: FileId) -> Result<(), Why> {
+        let Some(other) = self.nodes.get(other.0) else {
+            return Ok(());
+        };
+        let mut rights = Attributes {
+            modified: Time::default(),
+            ..other.attributes.clone()
+        };
+        if wrong!(APrivateFolderIsRoots) {
+            (rights.user, rights.group) = (UserId(0), GroupId(0));
+        }
+        if wrong!(APrivateFolderIsOpen) {
+            rights.mode = Mode::FOLDER;
+        }
+        self.takes_extended(&rights)?;
+        if let Some(node) = self.nodes.get_mut(id.0) {
+            node.attributes = rights;
+        }
+        Ok(())
     }
 
     /// Lays the tree of a layer over what is there: first it removes what the layer wants gone, and then comes what the
