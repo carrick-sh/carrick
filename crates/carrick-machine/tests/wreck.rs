@@ -1,6 +1,6 @@
 //! What a machine leaves behind. Its CPUs are host code that does what a dying kernel does.
 use carrick_machine::*;
-use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, Cursor, TraceRing};
+use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, Cursor, Event, TraceRing};
 use std::{
     sync::{
         Arc, Mutex,
@@ -224,4 +224,68 @@ fn counts_are_added_up_over_all_cpus() {
     let broken: &TraceRing = own(&ram, record().trace, CpuId(0));
     broken.counts[0].store(u64::MAX, Relaxed);
     assert_eq!(counts(&ram, &record())[0], u64::MAX);
+}
+
+/// As the kernel does it. Each part of a note says which one it is.
+fn note(ring: &TraceRing, number: u64) {
+    let entry = &ring.entries[number as usize % ring.entries.len()];
+    entry.time.store(number, Relaxed);
+    entry.event.store(Event::Switch as u32, Relaxed);
+    entry.thread.store(number as u32, Relaxed);
+    entry.a.store(number, Relaxed);
+    ring.next.store(number + 1, Release);
+}
+#[test]
+fn the_latest_notes_are_there_in_their_order() {
+    let ram = ram();
+    let ring: &TraceRing = own(&ram, record().trace, DYING);
+    let numbers = || {
+        let mut all = trace(&ram, &record());
+        assert_eq!(all.len(), CPUS as usize);
+        let its = all.remove(DYING.0 as usize);
+        assert!(all.iter().all(Vec::is_empty), "they are another CPU's");
+        its.iter().map(|noted| noted.number).collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(), []);
+    (0..3).for_each(|number| note(ring, number));
+    assert_eq!(numbers(), [0, 1, 2]);
+    (3..5_000).for_each(|number| note(ring, number));
+    // The ring has more. But the CPU could be writing over the first of those already, and we wouldn't know.
+    assert_eq!(numbers(), (3_081..5_000).collect::<Vec<_>>());
+    // Not one of ours. Whatever wrote that, the others are still right.
+    ring.entries[4_999 % ring.entries.len()]
+        .event
+        .store(0xbad, Relaxed);
+    assert_eq!(numbers(), (3_081..4_999).collect::<Vec<_>>());
+}
+/// A CPU writes on and on, and we look until it has written over what we were reading a thousand times.
+#[test]
+fn notes_are_whole_while_a_cpu_goes_on() {
+    let ram = ram();
+    let ring: &TraceRing = own(&ram, record().trace, DYING);
+    let enough = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let numbers = (0..).take_while(|_| !enough.load(Relaxed));
+            numbers.for_each(|number| note(ring, number))
+        });
+        let mut met = 0;
+        let mut whole = || {
+            while met < 1_000 {
+                let before = ring.next.load(Relaxed);
+                let notes = trace(&ram, &record()).remove(DYING.0 as usize);
+                met += u32::from(ring.next.load(Relaxed) > before + 1);
+                for noted in notes {
+                    let parts = [noted.time, noted.about, noted.thread.into()];
+                    if parts != [noted.number, noted.number, noted.number & 0xffff_ffff] {
+                        return Err(noted);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let whole = whole();
+        enough.store(true, Relaxed);
+        assert!(whole.is_ok(), "it's half of another note: {whole:?}")
+    })
 }

@@ -296,8 +296,14 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
         if case.name == "limits" {
             return as_its_cpu_says(&run, &kernel);
         }
-        let case = &case.recorded_as();
+        let (form, case) = (case.form, &case.recorded_as());
         let path = record_path(case.name, arch);
+        if !path.exists() && form != case.form {
+            // It may say something else than its case does as process 1. So this is no record of that.
+            let mut missing = missing.lock().expect("nobody panics with it");
+            missing.push(format!("{}, for {form:?}", path.display()));
+            return;
+        }
         if !path.exists() {
             let observed = record_from_run(case, arch, kernel.clone(), &run);
             let observed = observed.expect("its programs are committed");
