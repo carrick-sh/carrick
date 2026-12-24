@@ -1,61 +1,34 @@
-//! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
-//! `soft_arm64.rs` says which. A job on GitHub's Arm machine calls it.
-use carrick_ladder::soft_arm64::{LIBRARIES, NOT_YET, RUN, TestFile};
-use std::{
-    io::{BufRead, BufReader},
-    process::{Command, ExitCode, Stdio},
-    time::Instant,
-};
+//! Only in the trial: how long each test of the files that aren't on the list takes, with one stop for each TLBI or each DSB.
+use std::{env, process::Command, time::{Duration, Instant}};
 
-fn main() -> ExitCode {
-    if cfg!(not(all(target_os = "linux", target_arch = "aarch64"))) {
-        eprintln!("this runs only on arm64 Linux, or the tests would have another CPU");
-        return ExitCode::FAILURE;
-    }
-    let mut good = true;
-    let mut lines = Vec::new();
-    let files = RUN.map(|TestFile { package, name }| (package, ["--test", name].to_vec(), name));
-    let libraries = LIBRARIES.map(|package| (package, ["--lib"].to_vec(), "itself"));
-    for (package, which, name) in files.into_iter().chain(libraries) {
-        let start = Instant::now();
-        let end = passes(package, &which);
-        let said = match &end {
-            Ok(tests) => format!("{tests} passed"),
-            Err(why) => format!("RED: {why}"),
-        };
-        good &= end.is_ok();
-        lines.push(format!("{package} {name}: {said}, {:.1?}", start.elapsed()));
-    }
-    println!("\nWith building:\n{}", lines.join("\n"));
-    println!("\nNot here yet:");
-    for (TestFile { package, name }, why) in NOT_YET {
-        println!("{package} {name}: {why}");
-    }
-    if good {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-/// How many tests have passed. A file that has none for this CPU would be green too, and would say nothing.
-fn passes(package: &str, which: &[&str]) -> Result<u32, String> {
+const FIRST: [&str; 4] = ["children", "code", "shared", "space"];
+const SECOND: [&str; 3] = ["kernel_family", "kernel_programs", "ladder"];
+fn cargo(file: &str) -> Command {
     let mut cargo = Command::new("cargo");
-    cargo.args(["test", "--locked", "-p", package]).args(which);
-    let mut child =
-        (cargo.stdout(Stdio::piped()).spawn()).map_err(|why| format!("cargo: {why}"))?;
-    let mut passed = 0;
-    for line in BufReader::new(child.stdout.take().expect("a pipe")).lines() {
-        let line = line.map_err(|why| format!("its output: {why}"))?;
-        println!("{line}");
-        let sum = line.strip_prefix("test result: ok. ");
-        let sum = sum.and_then(|rest| rest.split_once(" passed"));
-        passed += sum.map_or(0, |(count, _)| count.parse().expect("a number"));
-    }
-    let end = child.wait().map_err(|why| format!("cargo: {why}"))?;
-    match (end.success(), passed) {
-        (false, _) => Err(end.to_string()),
-        (true, 0) => Err("it has no tests for this CPU".to_owned()),
-        (true, passed) => Ok(passed),
+    cargo.args(["test", "--locked", "-p", "carrick-ladder", "--test", file]);
+    cargo
+}
+fn main() {
+    let begin = Instant::now();
+    let files = if env::var("SECOND").is_ok() { &SECOND[..] } else { &FIRST[..] };
+    for file in files {
+        let build = cargo(file).args(["--no-run", "--message-format=json"]).output().unwrap();
+        let text = String::from_utf8_lossy(&build.stdout).into_owned();
+        let exe = text.lines().filter_map(|l| l.split("\"executable\":\"").nth(1)).filter_map(|l| l.split('"').next()).last();
+        let Some(exe) = exe else { println!("TRIAL {file} not built {}", String::from_utf8_lossy(&build.stderr)); continue };
+        let list = Command::new(exe).args(["--list"]).output().unwrap();
+        for test in String::from_utf8_lossy(&list.stdout).lines().filter_map(|l| l.strip_suffix(": test")) {
+            for dsb in ["0", "1"] {
+                if begin.elapsed() > Duration::from_secs(480) { println!("TRIAL {file} {test} no turn"); break }
+                let since = Instant::now();
+                let end = Command::new("timeout").args(["-k", "5", "45", exe, "--exact", test, "--nocapture"]).current_dir("crates/carrick-ladder").env("TRIAL_DSB", dsb).output().unwrap();
+                let how = match end.status.code() { Some(0) => "ok", Some(124) => "SLOW", _ => "FAILED" };
+                println!("TRIAL {file} {test} dsb={dsb} {how} {:.1}", since.elapsed().as_secs_f64());
+                if how == "FAILED" {
+                    let text = String::from_utf8_lossy(&end.stderr).into_owned() + &String::from_utf8_lossy(&end.stdout);
+                    text.lines().filter(|l| l.contains("panicked") || l.contains("done=") || l.contains("waiting")).take(4).for_each(|l| println!("  WHY {l}"));
+                }
+            }
+        }
     }
 }

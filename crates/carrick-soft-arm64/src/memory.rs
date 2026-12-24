@@ -586,7 +586,8 @@ impl GuestMemory for Memory<'_> {
             self.owes.push(Flush::All);
         }
         self.owes.push(flush);
-        self.is_due |= wrong!(EachFlushStopsAll);
+        static DSB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("TRIAL_DSB").as_deref() != Ok("0"));
+        self.is_due |= !*DSB;
         Recorded::WhenOut
     }
     fn flushes_since(&self, seen: u64) -> Option<Vec<Flush>> {
