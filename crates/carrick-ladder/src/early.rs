@@ -162,6 +162,8 @@ const fn four(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice4"))
 }
 const ANEW: &str = "it is left out, to be written anew from the manual pages";
+/// This slice also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit
+/// is refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[
