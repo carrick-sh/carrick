@@ -146,7 +146,7 @@ fn nothing_is_left_of_two_thousand_old_programs() {
 fn a_kill_ends_an_exec_anywhere() {
     const ROUNDS: u32 = 400;
     alone(|| {
-        let machine = with_memory(2, SMALL);
+        let machine = machine(2);
         for n in 0..ROUNDS {
             let endless = Case {
                 args: &["1000000000"],
