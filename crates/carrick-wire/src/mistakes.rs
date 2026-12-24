@@ -23,6 +23,10 @@ crate::mistakes! {
     /// A call says ENOMEM about something that isn't memory, and it counts as one that had none.
     EachEnomemIsNoted => ["carrick-ladder memory_may_run_out_anywhere"
         says "nobody has said that this may come of it"];
+    /// The kernel never finds the places of a program again. So whoever tries them one after another tries only a launch's.
+    OnlyLaunchesStumble => [
+        "carrick-ladder memory_may_run_out_anywhere" says "it never got there, and every run does",
+        "carrick-ladder every_wait_may_take_a_while" says "it never got there, and every run does"];
 
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.

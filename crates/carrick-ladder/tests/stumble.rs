@@ -188,6 +188,7 @@ fn machine(cpus: u32) -> Machine {
 
 /// One machine, and what it had when nobody had run in it yet.
 struct Stumbles {
+    cpus: u32,
     machine: Machine,
     launches: u32,
     had: [u64; HAS.len()],
@@ -210,6 +211,7 @@ struct Ran {
 impl Stumbles {
     fn new(cpus: u32) -> Stumbles {
         let mut new = Stumbles {
+            cpus,
             machine: machine(cpus),
             launches: 0,
             had: [0; HAS.len()],
@@ -371,6 +373,14 @@ impl Stumbles {
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
         let came = match (what, place) {
+            (_, Spots::At(place)) if ran.notes.is_empty() => {
+                ran.is_as_on_linux(program)?;
+                // With one CPU each run goes like the one before. With two it depends on who is faster.
+                if self.cpus == 1 || place.is_of_a_launch() {
+                    return Err("it never got there, and every run does".into());
+                }
+                Came::Missed
+            }
             (Stumble::NoMemory, Spots::At(place)) => ran.follows_from(program, place)?,
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
@@ -384,7 +394,7 @@ impl Stumbles {
                         return Err("nobody has queued for what was there".into());
                     }
                     Spots::Often { .. } | Spots::From(_) => Came::Often,
-                    Spots::At(_) | Spots::Nowhere { .. } if ran.queued == 0 => Came::Missed,
+                    Spots::At(_) | Spots::Nowhere { .. } if ran.queued == 0 => Came::Anyway,
                     Spots::At(_) | Spots::Nowhere { .. } => Came::Queued,
                 }
             }
@@ -419,7 +429,9 @@ enum Came {
     Part,
     /// A thread has queued, and gone on.
     Queued,
-    /// The run never got to that place. Or a thread had to wait there anyway, for something that wasn't there yet.
+    /// The thread had to wait there anyway, for something that wasn't there yet.
+    Anyway,
+    /// The run never got to that place.
     Missed,
     /// It was more than one stumble.
     Often,
@@ -520,12 +532,7 @@ impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
     fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
         let Some((first, came)) = self.notes.split_first() else {
-            self.is_as_on_linux(program)?;
-            return if place.is_of_a_launch() {
-                Err("it never got there, and every launch does".into())
-            } else {
-                Ok(Came::Missed)
-            };
+            return Err("nothing has happened".into());
         };
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
@@ -544,9 +551,12 @@ impl Ran {
                 let came = may.find(|may| match may {
                     Came::Refused => says_so,
                     Came::Nothing | Came::Part => answers,
-                    Came::NotStarted | Came::Ended | Came::Queued | Came::Missed | Came::Often => {
-                        false
-                    }
+                    Came::NotStarted
+                    | Came::Ended
+                    | Came::Queued
+                    | Came::Anyway
+                    | Came::Missed
+                    | Came::Often => false,
                 });
                 came.ok_or_else(|| format!("nobody has said that this may come of it: {self}"))?
             }
@@ -586,7 +596,7 @@ impl Ran {
                     || its.contains(&end)
                     || program.has_a_library && end.how != How::OutOfMemory
             }
-            Came::NotStarted | Came::Queued | Came::Missed | Came::Often => false,
+            Came::NotStarted | Came::Queued | Came::Anyway | Came::Missed | Came::Often => false,
         };
         is_right.then_some(()).ok_or(format!(
             "{came:?}, and then the program ends with {end:?}, which `AFTER` doesn't have"
