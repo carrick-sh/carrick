@@ -60,7 +60,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire, elf |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
-| `carrick-linux` | host side: Linux container builder | carrick, linux-abi |
+| `carrick-linux` | host side: Linux container builder, and the packer of images | carrick, linux-abi, wire |
 | `carrick-oci` | image pull and store *(#4693)*, unpack, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde` and `sha2` |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
@@ -287,6 +287,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn publish_entries();  // slice 1: after writing page-table entries that were absent
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;  // slice 1: which side is the program's is a type
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;  // both: bytes not copied; never sleeps
+    unsafe fn write_user_bytes(to: UserVa, from: &[u8]) -> usize;  // from bytes that nobody changes, such as an image's
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
     fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST | EARLIER), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
