@@ -10,7 +10,7 @@
 //! descriptors, which is more than the machine allows.
 //!
 //! Without an argument, it asks about its own limits. With `each`, it sets every limit that there is. With `others`, it asks about
-//! its child's limits, and about those of nobody.
+//! its children's limits, and about those of nobody.
 
 mod shared;
 use shared::*;
@@ -299,6 +299,21 @@ fn others() {
     go.give(0);
     ended(child, 0);
     say_get(b"the parent's own is as before ", RLIMIT_LOCKS);
+    // The page doesn't say what becomes of the limits of a process that has ended. On Linux it has them until somebody waits for it.
+    let child = fork();
+    if child == 0 {
+        must(set(RLIMIT_LOCKS, limit(12, 14)));
+        exit(0)
+    }
+    has_ended(child);
+    let (answer, its) = get_of(child, RLIMIT_LOCKS);
+    say(b"a child has ended, and nobody has waited for it ", answer);
+    say_limit(its);
+    let new = limit(7, 8);
+    let set = prlimit(child, RLIMIT_LOCKS, &raw const new as u64, 0);
+    say(b"  its parent sets it ", set);
+    say_limit(get_of(child, RLIMIT_LOCKS).1);
+    ended(child, 0);
     title(b"nobody has this number");
     let mut old = OLD;
     let place = &raw mut old as u64;

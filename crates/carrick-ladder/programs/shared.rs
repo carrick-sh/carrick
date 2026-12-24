@@ -310,3 +310,17 @@ impl Writer {
         must(call(CLOSE, [self.0]));
     }
 }
+/// Waits until this child has ended, and leaves it there: waitid(2). If this process doesn't want to hear of its children, there is
+/// none any more.
+pub fn has_ended(child: u64) {
+    const P_PID: u64 = 1;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 1 << 24;
+    const ECHILD: i64 = -10;
+    let mut info = [0u64; 16];
+    let at = info.as_mut_ptr() as u64;
+    let answer = call(WAITID, [P_PID, child, at, WEXITED | WNOWAIT]);
+    if answer != ECHILD {
+        must(answer);
+    }
+}

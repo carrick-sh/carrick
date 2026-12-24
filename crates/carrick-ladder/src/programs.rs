@@ -511,6 +511,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("wait4")
     },
     Case {
+        name: "wait4-last-signals",
+        args: &["last-signals"],
+        ..Case::plain("wait4")
+    },
+    Case {
         name: "wait4-options",
         args: &["options"],
         ..Case::plain("wait4")

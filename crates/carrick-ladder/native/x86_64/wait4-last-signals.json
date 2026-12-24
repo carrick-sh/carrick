@@ -1,0 +1,19 @@
+{
+  "program": "wait4",
+  "arch": "x86_64",
+  "program_sha256": "435412ca9cbe50e5b1f2755670992ed32a091db2ac713adbce8a9aeb59492554",
+  "args": [
+    "last-signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1064,
+  "stdout_sha256": "5e5235707fac7930353b5a1fe71c949719238f21b250358fc3fac58ff0eaca29",
+  "stdout": "a parent waits, and its child ends with a signal for it\n  signal 15\n    how that has ended 1\n    the status 15\n    and the child 256\n  signal 10\n    how that has ended 1\n    the status 10\n    and the child 256\n  signal 9\n    how that has ended 1\n    the status 9\n    and the child 256\n  signal 64\n    how that has ended 1\n    the status 64\n    and the child 256\n  signal 18\n    how that has ended 1\n    the status 1792\n    and the child 256\n  signal 23\n    how that has ended 1\n    the status 1792\n    and the child 256\n  signal 17\n    how that has ended 1\n    the status 1792\n    and the child 256\na parent ignores it, and sleeps in a wait for the child\n  1\n    the status 768\nboth are held back. One is ignored, and the child leaves an orphan\n  these wait 2\n      10\n      17\n  the child 1\n    the status 1024\n  the orphan 1280\nboth are ignored\n  these wait 0\n  a child 1\n    the status 1536\n  one with SIGCHLD -10\n  these wait 1\n      10\nprocess 1 of a container has no handler, and lives\n  1\n    the status 2048\n  1\n    the status 2048\n  1\n    the status 2048\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -9,8 +9,8 @@
 //!
 //! Without an argument, it waits for one child or for any, until that one ends. The other questions each have an argument: `options`,
 //! `groups`, `usage`, `ignored` for a parent that doesn't want to hear of its children, `clones` and `clones-usr1` for children that
-//! end without a signal or with another one than SIGCHLD, and `signals` for children that stop, go on or are killed, and for a wait
-//! that a handler interrupts.
+//! end without a signal or with another one than SIGCHLD, `last-signals` for what such a signal does to the parent, and `signals` for
+//! children that stop, go on or are killed, and for a wait that a handler interrupts.
 
 mod shared;
 mod shared_signals;
@@ -76,20 +76,6 @@ fn wait(whom: u64, options: u64) -> (i64, u32) {
     let mut status = OLD;
     let answer = call(WAIT4, [whom, &raw mut status as u64, options]);
     (answer, status)
-}
-/// Waits until this child has ended, and leaves it there: waitid(2). If this process doesn't want to hear of its children, there is
-/// none any more.
-fn has_ended(child: u64) {
-    const P_PID: u64 = 1;
-    const WEXITED: u64 = 4;
-    const WNOWAIT: u64 = 1 << 24;
-    const ECHILD: i64 = -10;
-    let mut info = [0u64; 16];
-    let at = info.as_mut_ptr() as u64;
-    let answer = call(WAITID, [P_PID, child, at, WEXITED | WNOWAIT]);
-    if answer != ECHILD {
-        must(answer);
-    }
 }
 /// A wait that must find nobody, while a child lives that only this process can let go. If a kernel finds that one all the same, this
 /// must not sleep. So it sleeps only after a wait that doesn't has found nobody.
@@ -506,8 +492,79 @@ fn has(child: u64, what: u64) {
     const WNOWAIT: u64 = 1 << 24;
     must(call(WAITID, [P_PID, child, 0, what | WNOWAIT]));
 }
+const WEXITED: u64 = 4;
+
+/// clone(2) says that a child can send its parent any signal when it ends, and not what that does. On real Linux it does what it would
+/// if `kill` had sent it. This process is the first one of its container, so it also gets the children that others leave behind.
+fn last_signals() {
+    let one = |signal: u64, code: u64| {
+        let child = clone(signal);
+        if child == 0 {
+            exit(code)
+        }
+        has(child, WEXITED | WALL);
+        child
+    };
+    block_only(NONE_AT_ALL);
+    title(b"a parent waits, and its child ends with a signal for it");
+    for signal in [
+        SIGTERM,
+        SIGUSR1,
+        SIGKILL,
+        LAST_SIGNAL,
+        SIGCONT,
+        SIGURG,
+        SIGCHLD,
+    ] {
+        let parent = clone(SIGCHLD);
+        if parent == 0 {
+            one(signal, 1);
+            exit(7)
+        }
+        say(b"  signal ", signal as i64);
+        say_wait(b"    how that has ended ", parent, 0, parent);
+        // Its own child, unless it has none any more.
+        say(b"    and the child ", wait(ANY, 0).1.into());
+    }
+    title(b"a parent ignores it, and sleeps in a wait for the child");
+    Action::plain(IGNORE).set(SIGUSR1);
+    let child = Living::new(SIGUSR1, 3).let_go();
+    say_wait(b"  ", child, WALL, child);
+    let both = only(SIGUSR1) | only(SIGCHLD);
+    block_only(both);
+    title(b"both are held back. One is ignored, and the child leaves an orphan");
+    let child = clone(SIGUSR1);
+    if child == 0 {
+        one(SIGCHLD, 5);
+        exit(4)
+    }
+    has(child, WEXITED | WALL);
+    say_set(b"  these wait ", waiting());
+    say_wait(b"  the child ", child, WALL, child);
+    say(b"  the orphan ", wait(ANY, 0).1.into());
+    title(b"both are ignored");
+    for signal in [SIGUSR1, SIGCHLD] {
+        Action::plain(IGNORE).set(signal)
+    }
+    say_set(b"  these wait ", waiting());
+    let child = one(SIGUSR1, 6);
+    say_wait(b"  a child ", child, WALL, child);
+    let child = clone(SIGCHLD);
+    if child == 0 {
+        exit(6)
+    }
+    say(b"  one with SIGCHLD ", wait(child, 0).0);
+    say_set(b"  these wait ", waiting());
+    title(b"process 1 of a container has no handler, and lives");
+    Action::plain(DEFAULT).set(SIGUSR1);
+    block_only(NONE_AT_ALL);
+    for signal in [SIGTERM, SIGKILL, SIGSTOP] {
+        let child = one(signal, 8);
+        say_wait(b"  ", child, WALL, child);
+    }
+}
+
 fn signals() {
-    const WEXITED: u64 = 4;
     let send = |child: u64, signal: u64| _ = must(call(KILL, [child, signal]));
     block_only(NONE_AT_ALL);
     for signal in [SIGTERM, SIGUSR1, LAST_SIGNAL, SIGCHLD] {
@@ -599,6 +656,7 @@ fn main(start: Start) {
             sigaction(SIGUSR1, SIG_IGN, 0);
             clones([(b"a child that ends with SIGUSR1", SIGUSR1)])
         }
+        b"last-signals" => last_signals(),
         b"signals" => signals(),
         _ => no_such_part(),
     }
