@@ -1,0 +1,35 @@
+{
+  "program": "escape",
+  "arch": "aarch64",
+  "program_sha256": "4ca42778be6259aa37e2dd49ecc7846fbe541d6c9dc789bb3423a7693a9a0de7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 853,
+  "stdout_sha256": "63f8f56e43df224fb27112c90aacc5f506600bb7f3ed69d074cd3a4e78611e5e",
+  "stdout": "dots\n  /.. 1\n  /../ 1\n  /../../../../../.. 1\n  dots behind a folder 1\n  dots and slashes 1\n  behind a folder that nobody may enter 1\n  and down again: a file of ours 1\n  and nothing that isn't ours -2\nlinks\n  to dots, more than there are folders 1\n  and dots behind it 1\n  to the folder above, and dots 1\n  to the root 1\n  and dots behind it 1\n  to a folder, and dots 1\n  from the root, to a file of ours 1\n  from the root and with dots, to a file of ours 1\nfrom an open folder\n  dots 1\n  more dots 1\n  dots from the root 1\n  dots from the root, which is open only as a path 1\n  a link to dots 1\n  what one opens above it, and above that 1\nfrom the folder where it is\n  above the root 1\n  and further 1\n  through a link 1\n  and further 1\n  it has a name of two bytes 2\n  and that is / 1\na child is in the same root\n  dots 1\n  dots from an open folder 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      17,
+      49,
+      56,
+      57,
+      64,
+      79,
+      80,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

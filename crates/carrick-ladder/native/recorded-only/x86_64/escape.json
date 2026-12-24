@@ -1,0 +1,35 @@
+{
+  "program": "escape",
+  "arch": "x86_64",
+  "program_sha256": "22476790a00a3e95087433342c87de1ed2e2ad36b7aeb6a0e20ef5875faf1d8b",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 853,
+  "stdout_sha256": "63f8f56e43df224fb27112c90aacc5f506600bb7f3ed69d074cd3a4e78611e5e",
+  "stdout": "dots\n  /.. 1\n  /../ 1\n  /../../../../../.. 1\n  dots behind a folder 1\n  dots and slashes 1\n  behind a folder that nobody may enter 1\n  and down again: a file of ours 1\n  and nothing that isn't ours -2\nlinks\n  to dots, more than there are folders 1\n  and dots behind it 1\n  to the folder above, and dots 1\n  to the root 1\n  and dots behind it 1\n  to a folder, and dots 1\n  from the root, to a file of ours 1\n  from the root and with dots, to a file of ours 1\nfrom an open folder\n  dots 1\n  more dots 1\n  dots from the root 1\n  dots from the root, which is open only as a path 1\n  a link to dots 1\n  what one opens above it, and above that 1\nfrom the folder where it is\n  above the root 1\n  and further 1\n  through a link 1\n  and further 1\n  it has a name of two bytes 2\n  and that is / 1\na child is in the same root\n  dots 1\n  dots from an open folder 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      5,
+      56,
+      61,
+      79,
+      80,
+      257,
+      262
+    ],
+    "unnoticed": []
+  }
+}

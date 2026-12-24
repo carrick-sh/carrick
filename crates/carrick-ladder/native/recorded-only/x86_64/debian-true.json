@@ -1,0 +1,41 @@
+{
+  "program": "bin/true",
+  "arch": "x86_64",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "80e362f1a89c3d0bf0e27f42b76d681df0b98ccd321ff6537412e36b348d658b",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 0,
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout": "",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      3,
+      5,
+      9,
+      10,
+      17,
+      158,
+      257
+    ],
+    "unnoticed": [
+      11,
+      12,
+      21,
+      218,
+      273,
+      302,
+      334
+    ]
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "program": "reads_input",
+  "arch": "aarch64",
+  "program_sha256": "8d9c1e54d0b2983faa68feab2691bf67d10f4acc6586abb0b23e5b04bba85eeb",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 660,
+  "stdout_sha256": "0e1ab075c4e3c5e745070acf75dde5e49b6cb1ab98e93391d8a3f3fa016978fd",
+  "stdout": "what it is\n  its kind 1\n  lseek -29\n  FIONREAD 0\n    so many 0\nmore 1\n  a letter, with room for more 97\nmore 3\n  a letter 98\n  a letter 99\n  a letter 100\nnothing is there\n  a read without room 0\n  one that doesn't want to wait -11\na child reads, and then its parent\nmore 2\n  the child 101\n  its parent 102\na child waits, and is killed\n  the signal that has ended it 9\nmore 1\n  the next letter 103\ntwo children wait, and each gets one of two letters\nmore 2\n  the first in the alphabet 104\n  and the other 105\na lot, however it comes\nmore 200000\n  bytes 200000\n  of them wrong 0\nthe end\n  nobody gives any more 0\n  and it stays so 0\n  without room 0\n  a child 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      24,
+      25,
+      29,
+      57,
+      59,
+      62,
+      63,
+      64,
+      80,
+      129,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

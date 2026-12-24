@@ -1,0 +1,36 @@
+{
+  "program": "whatfiles",
+  "arch": "aarch64",
+  "program_sha256": "a4e4947f2cf2dae0bb1c6757b6d6236d355900d898969f0ef7da7553150a7553",
+  "args": [
+    "lists"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "f40f773a891653ed35359ee9b46faec5fd35a0a4bd18498ecce25d93449eb6ba",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1971,
+  "stdout_sha256": "81fe0994ef6bfdccc80b1262ffdba6ed1936134248fe0b79d9997762928c3fc3",
+  "stdout": "which kind each thing is, in its folder and by itself\n  . 4\n    its number is the file's 1\n  .. 4\n  one 8\n    its number is the file's 1\n  two 8\n    its number is the file's 1\n  deeper 4\n    its number is the file's 1\nat the end of a folder\n  once more 0\n  and without room 0\n  and without a place 0\nwhole folders, whatever the room\n  an empty one\n    names 2\n    a sum of them 6601958925989373295\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\n  one with odd names\n    names 17\n    a sum of them 5734589818795074500\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\n  one with 3000 names\n    names 3002\n    a sum of them 287831367362476929\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\ntoo little room for the next name\n  room 0\n    the answer -22\n  room 1\n    the answer -22\n  room 23\n    the answer -22\n  room 24\n    the answer 24\n  room 25\n    the answer 24\n  room 47\n    the answer 24\n  room 48\n    the answer 48\nwhat one can't list\n  a file -20\n  a file, and no place -20\n  not open -9\n  no place -14\n  no place and no room -22\n  one may only read there -14\n  and it begins where it was 48\na hole in the buffer: 24 bytes for one entry each\n  behind both 48\n    and once more 0\n  behind the first 24\n    and once more 24\n  behind the first and 8 bytes 24\n    and once more 24\n  inside the first -14\n    and once more 48\nseeks in a folder\n  each mark leads to its name 1\ntwo descriptors of one opened folder\n  both are at the same place 1\n  one that was opened anew isn't 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      23,
+      56,
+      57,
+      61,
+      62,
+      64,
+      79
+    ],
+    "unnoticed": []
+  }
+}
