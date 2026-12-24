@@ -9,6 +9,9 @@
 //!
 //! **Some advice isn't here.** Guard pages (102 and 103) came with Linux 6.13. Whether huge pages and pages that are alike can be had
 //! (12 to 15, 25) depends on how a Linux was built. And 100 and 101 are for breaking a machine's memory on purpose.
+//!
+//! **Two answers don't follow from the page.** `WILLNEED` for memory without a file is 0, and the page has EBADF for "something that isn't
+//! a file". And `advice rare` needs a page that it may lock: root always may, and others up to a limit.
 
 mod shared;
 use shared::*;
@@ -87,6 +90,10 @@ fn which_there_is() {
         let at = area(1);
         say(b"  of ", advice as i64);
         say(b"    ", advise(at, P, advice));
+        // After `FREE`, Linux may have taken the page away or not.
+        if advice != FREE {
+            see(b"    there is ", at, 1);
+        }
         unmap(at, 1);
     }
     title(b"advice that Linux doesn't know");
@@ -105,8 +112,8 @@ fn which_mistake_wins() {
     say(b"  a length of 0 ", advise(at, 0, DONTNEED));
     say(b"  inside a page ", advise(at + 1, P, DONTNEED));
     say(
-        b"  longer than there are addresses ",
-        advise(at, u64::MAX, DONTNEED),
+        b"  whole pages, up to an end that goes round ",
+        advise(at, u64::MAX - P + 1, DONTNEED),
     );
     say(
         b"  a length that goes round to 0 ",
@@ -118,7 +125,6 @@ fn which_mistake_wins() {
     say(b"  the kernel's half ", advise(KERNELS, P, DONTNEED));
     title(b"unknown advice for two pages");
     say(b"  a length of 0 ", advise(at, 0, WRONG));
-    say(b"  inside a page ", advise(at + 1, P, WRONG));
     unmap(at, 2);
     title(b"nothing is there");
     say(b"  a length of 0 ", advise(at, 0, DONTNEED));
@@ -181,6 +187,9 @@ fn a_page_that_has_to_stay() {
 }
 fn in_memory_before_it_is_used() {
     title(b"POPULATE_WRITE");
+    let at = area(1);
+    say(b"  a page ", advise(at, P, POPULATE_WRITE));
+    see(b"  there is ", at, 1);
     let at = area(3);
     protect(at, 1, ONLY_READ);
     say(b"  one may only read there ", advise(at, P, POPULATE_WRITE));

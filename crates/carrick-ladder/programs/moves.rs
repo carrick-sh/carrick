@@ -129,9 +129,18 @@ fn refusals() {
     }
     see(b"  all is as it was: ", at, 4);
     title(b"two mistakes at once");
+    let nothing = room(1);
     say(
-        b"  inside a page, and a wrong flag ",
-        move_it(at + 1, P, P, WRONG, 0),
+        b"  a wrong flag, and nothing is there ",
+        move_it(nothing, P, P, WRONG, 0),
+    );
+    say(
+        b"  not unmapped, it may not move, and nothing is there ",
+        move_it(nothing, P, P, DONT_UNMAP, 0),
+    );
+    say(
+        b"  an old length of 0, and nothing is there ",
+        move_it(nothing, 0, P, MAY_MOVE, 0),
     );
     say(
         b"  inside a page, and nothing is there ",
@@ -139,7 +148,7 @@ fn refusals() {
     );
     say(
         b"  a new length of 0, and nothing is there ",
-        move_it(room(1), P, 0, 0, 0),
+        move_it(nothing, P, 0, 0, 0),
     );
     title(b"a hole in the second of four pages");
     unmap(at + P, 1);
@@ -179,6 +188,11 @@ fn where_it_is() {
     title(b"shorter: a page and a byte of four pages");
     let at = area(4);
     say(b"  it moves ", moved(move_it(at, 4 * P, P + 1, 0, 0), at));
+    see(b"  there is ", at, 4);
+    say(
+        b"  as long as before again ",
+        moved(move_it(at, 2 * P, 4 * P, 0, 0), at),
+    );
     see(b"  there is ", at, 4);
 
     title(b"as long, and it may move");
@@ -351,6 +365,7 @@ fn over_the_limit() {
             most = pages;
         }
     }
+    say(b"  more than 60 MiB fit ", (most * P > 60 << 20).into());
     let at = map(0, most - 1, NONE, 0);
     let len = (most - 1) * P;
     let answer = move_it(at, len, len + P, MAY_MOVE, 0);
