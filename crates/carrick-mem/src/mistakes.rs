@@ -150,8 +150,13 @@ carrick_wire::mistakes! {
     /// An entry stays as it is, and the CPUs flush it all the same.
     WhatStaysIsFlushed => ["carrick-ladder rows::each_step_costs_what_it_must" says "a second fork"];
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
-    ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
-        says "the parent lost a right"];
+    ForkLowersFirst => [
+        "carrick-ladder a_fork_without_memory_leaves_the_parent" says "the parent lost a right",
+        "carrick-ladder a_new_page_after_a_fork_without_memory"
+            says "a fork without memory took a right"];
+    /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
+    ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
+        says "something stayed behind"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.

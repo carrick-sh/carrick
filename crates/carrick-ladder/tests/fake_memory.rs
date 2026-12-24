@@ -14,7 +14,7 @@ use carrick_bare::{Meeting, Shared};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look},
-    one_each::{OwnSeat, own_errands},
+    one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
     About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoFork,
@@ -935,6 +935,166 @@ fn a_fork_without_memory_leaves_the_parent() {
                 pieces > 1,
                 "the space and its mappings are pieces of the heap"
             )
+        })
+    })
+}
+/// Then a new page is as new as ever: zeros, for one fault, and nobody flushes or copies. And the old ones need no repair.
+/// The next fork has them all.
+#[test]
+fn a_new_page_after_a_fork_without_memory() {
+    /// The same 2 MiB as the page that is there, and others.
+    const NEW: [u64; 2] = [3, 2 * 512];
+    alone("a_new_page_after_a_fork_without_memory", || {
+        once(16 << 20, |cx| {
+            let old = pages(0, 1).start;
+            for new in NEW.map(|page| pages(page, 1).start) {
+                let [frames, pieces] = each_refused(cx, |cx, refuse, now| {
+                    let space = Active::own(cx);
+                    map(cx, &space, Some(old), 3 * 512, WRITE).expect("room");
+                    shared_tests::write(cx, &space, old, 1).expect("it may be written");
+                    now(cx);
+                    let (child, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                    if !no {
+                        assert!(child.is_ok());
+                        return false;
+                    }
+                    assert!(matches!(child, Err(NoFork::NoMemory)));
+                    let done = |what: Count| Fake::counts()[what as usize];
+                    let before = [Count::Flush, Count::PageCopied].map(done);
+                    let was = shared_tests::read(cx, &space, new).expect("it may be read");
+                    assert_eq!(was, (0, 1), "a new page after a fork without memory");
+                    for at in [new, old] {
+                        let faults = shared_tests::write(cx, &space, at, 2);
+                        let faults = faults.expect("it may be written");
+                        assert_eq!(faults, 0, "a fork without memory took a right")
+                    }
+                    let after = [Count::Flush, Count::PageCopied].map(done);
+                    assert_eq!(after, before, "flushes and copies for nobody");
+                    let child = shared_tests::fork(cx, &space);
+                    Active::with(cx, &child, |cx, space| {
+                        for at in [new, old] {
+                            let was = shared_tests::read(cx, space, at).expect("it may be read");
+                            assert_eq!(was, (2, 1), "the next fork")
+                        }
+                    });
+                    true
+                });
+                assert!(
+                    frames >= 2 && pieces > 1,
+                    "{frames} frames, {pieces} pieces"
+                )
+            }
+        })
+    })
+}
+/// A thread touches a page, and has a frame for it. Meanwhile another one of the same program forks, and after that there
+/// is no memory left. If the touch needs any more, it finds none, and then it leaves nothing behind: no page, no frame,
+/// and no change that the parent or the child can see. If that one frame is enough, it goes on.
+#[test]
+fn a_touch_without_memory_beside_a_fork() {
+    static FORK: Meeting =
+        Meeting::new("a fork comes in the middle of a touch, and takes the last memory");
+    /// How the page is when the touch looks for the first time.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Page {
+        /// Nothing in its 2 MiB is there.
+        Alone,
+        /// Its neighbour is.
+        Beside,
+        /// It's there, and another child has it too.
+        Shared,
+    }
+    const ACCESS: [Access; 2] = [Access::Write, Access::Read];
+    // Whether the one that forks writes to the page just before.
+    let new = [Page::Alone, Page::Beside].into_iter().flat_map(|page| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |written| ACCESS.map(|access| (page, written, access)))
+    });
+    let ways: Vec<_> = new.chain([(Page::Shared, false, Access::Write)]).collect();
+    let turns = ways.len() as u32;
+    alone("a_touch_without_memory_beside_a_fork", || {
+        on(2, 16 << 20, 0, |cx| {
+            let mut touches = (cx.cpu.0 == 0).then(|| FORK.stays(turns));
+            let mut forks = (cx.cpu.0 == 1).then(|| FORK.comes(turns));
+            let at = pages(0, 1).start;
+            let [behind, neighbour] = [va(at.get() + 1), pages(1, 1).start];
+            for &(page, written, access) in &ways {
+                let name = format!("{page:?}, written meanwhile: {written}, {access:?}");
+                let space = Active::shared(cx).leave();
+                let first = (cx.cpu.0 == 0).then(|| {
+                    Active::with(cx, &space, |cx, space| {
+                        map(cx, space, Some(at), 2, WRITE).expect("room");
+                        if page == Page::Beside {
+                            shared_tests::write(cx, space, neighbour, 1)
+                                .expect("it may be written");
+                        }
+                        (page == Page::Shared).then(|| {
+                            shared_tests::write(cx, space, behind, 1).expect("it may be written");
+                            shared_tests::fork(cx, space)
+                        })
+                    })
+                });
+                cx.drain();
+                cx.meet();
+                let mut second = None;
+                if let Some(fork) = &mut touches {
+                    let (done, no) = Active::with(cx, &space, |cx, space| {
+                        let has_a_frame = Place::Counts(Count::FrameOut);
+                        OneEach::during(has_a_frame, &mut || fork.stay(), || {
+                            Refuse::From(1).during(|| match access {
+                                Access::Write => shared_tests::write(cx, space, at, 2).map(drop),
+                                _ => shared_tests::read(cx, space, at).map(drop),
+                            })
+                        })
+                    });
+                    assert_eq!(no, page == Page::Alone, "more than a frame: {name}");
+                    match done {
+                        Ok(()) => assert!(!no, "it had no memory: {name}"),
+                        Err(e) => {
+                            assert!(no && matches!(e, AccessError::NoMemory), "{e:?}: {name}")
+                        }
+                    }
+                } else if let Some(touch) = &mut forks {
+                    touch.wait();
+                    Active::with(cx, &space, |cx, space| {
+                        if written {
+                            shared_tests::write(cx, space, behind, 1).expect("it may be written");
+                        }
+                        second = Some(shared_tests::fork(cx, space))
+                    });
+                    touch.come()
+                }
+                cx.drain();
+                cx.meet();
+                let was_there = u8::from(written || page == Page::Shared);
+                let wrote = matches!(access, Access::Write) && page != Page::Alone;
+                let look = |cx: &mut Cx, space: &Ref<Space>, own: u8, who: &str| {
+                    Active::with(cx, space, |cx, space| {
+                        let was = [at, behind].map(|at| {
+                            shared_tests::read(cx, space, at)
+                                .expect("now there is memory")
+                                .0
+                        });
+                        assert_eq!(was, [own, was_there], "what the {who} has: {name}");
+                        shared_tests::write(cx, space, at, 3).expect("now there is memory");
+                    })
+                };
+                for child in [&first.flatten(), &second].into_iter().flatten() {
+                    look(cx, child, 0, "child")
+                }
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    look(cx, &space, if wrote { 2 } else { 0 }, "parent")
+                }
+                drop((space, second));
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, &name)
+                }
+                cx.meet()
+            }
         })
     })
 }

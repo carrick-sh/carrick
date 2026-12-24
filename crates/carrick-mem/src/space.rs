@@ -1316,7 +1316,13 @@ impl<S: Sys> Supplies<S> {
             self.page = Some(S::memory().frames.take(at)?)
         }
         if needs.block && self.block.is_none() {
-            self.block = Some(NewBlock::take(at)?)
+            let block = NewBlock::take(at);
+            #[cfg(carrick_planted)]
+            if block.is_err() && wrong!(ATouchLosesItsFrame) {
+                #[expect(clippy::mem_forget, reason = "that's the mistake")]
+                mem::forget(self.page.take())
+            }
+            self.block = Some(block?)
         }
         if !self.tables.covers(needs.tables) {
             self.tables = Spare::new(at, needs.tables)?
