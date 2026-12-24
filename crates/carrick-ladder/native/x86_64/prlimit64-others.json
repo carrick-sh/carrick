@@ -1,0 +1,33 @@
+{
+  "program": "prlimit64",
+  "arch": "x86_64",
+  "program_sha256": "b49568ec67d582532206daaedf0a54caaeeb8adff98bc18f413419477eaa0d0b",
+  "args": [
+    "others"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 571,
+  "stdout_sha256": "d3d9081d2fcf3dd118f4194391162fadea24e0706c609938497ed0336cde0663",
+  "stdout": "a child asks for its parent's 0\n    soft 300\n    hard 400\nthe parent asks for the child's 0\n    soft 300\n    hard 400\n  and sets it 0\n  the old one was\n    soft 300\n    hard 400\nthe parent has set the child's 0\n    soft 20\n    hard 30\nthe parent's own is as before 0\n    soft 200\n    hard 400\nnobody has this number\n  the child, which is gone -3\n  more than there can be -3\n  the largest number -3\n  a negative one -3\n  and no such limit -3\n  and a new limit from nowhere -14\n  and all of that -14\n  the place for the old one is as before 1\n  no place for the old one -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      39,
+      56,
+      61,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

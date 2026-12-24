@@ -1,0 +1,28 @@
+{
+  "program": "sysinfo",
+  "arch": "x86_64",
+  "program_sha256": "f01a33a41462cc5c89ee0cd31a64d2ec53554c0bb1f543c15c1f90a5e64f4518",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 726,
+  "stdout_sha256": "a4516a519103f376ce360c808244be2b5dad73f21a101fbe75fd78997f622c4e",
+  "stdout": "its length 112\nright before a hole 0\n  changed before it 0\n  something is written 1\na byte too far -14\nat an odd address 0\n  changed beside it 0\nseconds since the start, below 0 0\n  fewer than before 0\nany memory 1\n  another amount than before 0\n  how many bytes are in one unit 1\n  bytes beside whole pages 0\n  more is free than there is 0\n  more is shared 0\n  more is in buffers 0\n  more swap is free than there is 0\n  high memory 0\n  free high memory 0\nno process at all 0\nwith anything in the other registers 0\na place that is none\n  address 0 -14\n  nothing is there -14\n  a hole -14\n  the last address -14\n  the kernel's memory -14\n  one may only read there -14\n  the program's code -14\nchanged where one may only read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      99
+    ],
+    "unnoticed": []
+  }
+}

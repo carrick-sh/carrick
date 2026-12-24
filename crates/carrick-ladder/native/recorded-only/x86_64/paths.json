@@ -1,0 +1,44 @@
+{
+  "program": "paths",
+  "arch": "x86_64",
+  "program_sha256": "258a978a1ad4b3cb23932d4a432949d075ec75aac437f1e0453a8420fa4b2878",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 6290,
+  "stdout_sha256": "1ffad229c1a7a27359a5b35fd3488458a99b35fdfc82072ae03ef885e35e8520",
+  "stdout": "one mistake\n  a file 1\n  no path at all -2\n  no such file -2\n  no such folder -2\n  a file is no folder -20\n  not even for itself -20\n  nor for its folder -20\n  a file, and a slash -20\n  a folder, and a slash 1\n  many slashes 1\n  dots 1\n  no such folder, and back again -2\n  three dots are a name 1\n  nobody may read it, and this is root 1\n  nobody may enter it, and this is root 1\n  a name that is no text 1\n  capital letters are others -2\nlong ones\n  a name of 255 bytes 1\n  one that isn't there -2\n  a name of 256 bytes -36\n    behind a folder that isn't there -2\n    behind a file -20\n    in the middle -36\n  a path of 4095 bytes 1\n  a path of 4096 bytes -36\n    and no such folder -36\na link\n  to a file 1\n  and a slash -20\n  that ends with a slash itself -20\n  to a folder 1\n  that ends with a slash itself 1\n  to a folder, and back: that one's parent 1\n  and not the link's own -2\n  to nothing -2\n  to nothing, further on -2\n  to itself -40\n  in a circle -40\n  in a circle, and on -40\n  to where it is 1\n  to the folder above 1\n  from the root 1\n  with 4093 bytes 1\n  40 links 1\n  41 links -40\n  40 links to a folder 1\n  41 links to a folder -40\n  20 and 20 1\n  20 and 21 -40\n  one link 39 times, and another 1\n  one link 40 times, and another -40\na link itself: its kind, or the error\n  to a file 10\n  to a file, and a slash -20\n  to a folder 10\n  to a folder, and a slash 4\n  to a folder, and a dot 4\n  to nothing 10\n  to nothing, and a slash -2\n  to itself 10\n  to itself, and a slash -40\n  behind 40 others 10\nfrom a descriptor: `one`\n  a folder 1\n  a folder, only as a path 1\n  a file -20\n  a pipe -20\n  not open -9\n  -1 -9\n  the low half of its number counts 1\nfrom a descriptor: `..`\n  a folder 1\n  a folder, only as a path 1\n  a file -20\n  a pipe -20\n  not open -9\n  -1 -9\n  the low half of its number counts 1\nfrom a descriptor: an empty path\n  a folder -2\n  a folder, only as a path -2\n  a file -2\n  a pipe -2\n  not open -2\n  -1 -2\n  the low half of its number counts -2\nfrom a descriptor: a path from the root\n  a folder 1\n  a folder, only as a path 1\n  a file 1\n  a pipe 1\n  not open 1\n  -1 1\n  the low half of its number counts 1\ntwo mistakes: the descriptor isn't open\n  a name of 256 bytes -9\n  a path of 4096 bytes -36\nno number is left for a file\n  a file -24\n  no such file -24\n  an empty path -2\n  a path of 4096 bytes -36\n  a name of 256 bytes -24\n  no text -14\n  from no descriptor -24\n  flags that contradict each other -22\nflags that contradict each other\n  a folder -22\n  no such file -22\n  an empty path -22\n  no text -22\n  from no descriptor -22\nno text\n  no address -14\n  the kernel's memory -14\n  and from no descriptor -14\n  its zero is right before a hole 1\n  there is no zero before the hole -14\neach flag alone, for a file\n  O_WRONLY -30\n  O_RDWR -30\n  O_CREAT 1\n  O_EXCL 1\n  O_NOCTTY 1\n  O_TRUNC -30\n  O_APPEND 1\n  O_NONBLOCK 1\n  O_DSYNC 1\n  O_ASYNC 1\n  O_LARGEFILE 1\n  O_DIRECTORY -20\n  O_NOFOLLOW 1\n  O_NOATIME 1\n  O_CLOEXEC 1\n  O_SYNC 1\n  O_PATH 1\n  O_TMPFILE -22\n  half of O_TMPFILE -22\n  a bit that nobody knows 1\n  another one 1\n  one in the upper half 1\neach flag alone, for a folder\n  O_WRONLY -21\n  O_RDWR -21\n  O_CREAT -21\n  O_EXCL 1\n  O_NOCTTY 1\n  O_TRUNC -21\n  O_APPEND 1\n  O_NONBLOCK 1\n  O_DSYNC 1\n  O_ASYNC 1\n  O_LARGEFILE 1\n  O_DIRECTORY 1\n  O_NOFOLLOW 1\n  O_NOATIME 1\n  O_CLOEXEC 1\n  O_SYNC 1\n  O_PATH 1\n  O_TMPFILE -22\n  half of O_TMPFILE -22\n  a bit that nobody knows 1\n  another one 1\n  one in the upper half 1\neach flag alone, for a link to a file\n  O_WRONLY -30\n  O_RDWR -30\n  O_CREAT 1\n  O_EXCL 1\n  O_NOCTTY 1\n  O_TRUNC -30\n  O_APPEND 1\n  O_NONBLOCK 1\n  O_DSYNC 1\n  O_ASYNC 1\n  O_LARGEFILE 1\n  O_DIRECTORY -20\n  O_NOFOLLOW -40\n  O_NOATIME 1\n  O_CLOEXEC 1\n  O_SYNC 1\n  O_PATH 1\n  O_TMPFILE -22\n  half of O_TMPFILE -22\n  a bit that nobody knows 1\n  another one 1\n  one in the upper half 1\neach flag alone, for a link to a folder\n  O_WRONLY -21\n  O_RDWR -21\n  O_CREAT -21\n  O_EXCL 1\n  O_NOCTTY 1\n  O_TRUNC -21\n  O_APPEND 1\n  O_NONBLOCK 1\n  O_DSYNC 1\n  O_ASYNC 1\n  O_LARGEFILE 1\n  O_DIRECTORY 1\n  O_NOFOLLOW -40\n  O_NOATIME 1\n  O_CLOEXEC 1\n  O_SYNC 1\n  O_PATH 1\n  O_TMPFILE -22\n  half of O_TMPFILE -22\n  a bit that nobody knows 1\n  another one 1\n  one in the upper half 1\neach flag alone, and nothing is there\n  O_WRONLY -2\n  O_RDWR -2\n  O_CREAT -30\n  O_EXCL -2\n  O_NOCTTY -2\n  O_TRUNC -2\n  O_APPEND -2\n  O_NONBLOCK -2\n  O_DSYNC -2\n  O_ASYNC -2\n  O_LARGEFILE -2\n  O_DIRECTORY -2\n  O_NOFOLLOW -2\n  O_NOATIME -2\n  O_CLOEXEC -2\n  O_SYNC -2\n  O_PATH -2\n  O_TMPFILE -22\n  half of O_TMPFILE -22\n  a bit that nobody knows -2\n  another one -2\n  one in the upper half -2\ntwo flags\n  a link to a folder, O_NOFOLLOW and O_DIRECTORY -20\n  and a slash 1\n  a link to a folder and a slash, O_NOFOLLOW 1\n  a link to a file and a slash, O_NOFOLLOW -20\n  a link, O_NOFOLLOW and O_PATH 1\n  and O_DIRECTORY -20\n  a link to nothing, O_NOFOLLOW and O_PATH 1\n  a file, O_PATH and O_WRONLY 1\n  a file, O_PATH and O_CREAT and O_DIRECTORY -20\n  a file, O_PATH and a bit that nobody knows 1\nwhat one can do with O_PATH\n  a file\n    read -9\n    pread64 -9\n    write -9\n    lseek -9\n    mmap -9\n    getdents64 -9\n    its kind 8\n    dup 1\n    a path from it -20\n    readlink of it -2\n    close 0\n  a folder\n    read -9\n    pread64 -9\n    write -9\n    lseek -9\n    mmap -9\n    getdents64 -9\n    its kind 4\n    dup 1\n    a path from it 1\n    readlink of it -2\n    close 0\n  a link\n    read -9\n    pread64 -9\n    write -9\n    lseek -9\n    mmap -9\n    getdents64 -9\n    its kind 10\n    dup 1\n    a path from it -20\n    readlink of it 11\n    close 0\nthe folder where a process is\n  the root: `getcwd` answers 2\n  a folder 13\n  and up again 6\n  through a link: what it leads to 13\n  above the root 2\n  a folder that nobody may enter, and this is root 20\n  a name of 255 bytes 263\n  the one before is called\n/tree/folder/folder\n  with room for it and its zero 20\n  one byte less -34\n  no room -34\n  no place -14\n  no place and no room -34\n  right before a hole 20\n  a byte too near -14\n  bytes that it has written 20\nwhat `chdir` refuses\n  no path -2\n  no such folder -2\n  a file -20\n  a link to a file -20\n  a link to itself -40\n  no text -14\n  it is still where it was 1\na child begins where its parent is, and goes its own way\n  the child 6\n  the parent afterwards 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      8,
+      9,
+      17,
+      32,
+      56,
+      61,
+      79,
+      80,
+      217,
+      257,
+      262,
+      267,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

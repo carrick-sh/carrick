@@ -1,6 +1,7 @@
 //! How a kernel starts on this machine's real CPUs, and what it says when it can't go on.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 #[expect(dead_code, reason = "none of these comes to an end by itself")]
@@ -16,6 +17,7 @@ use std::{sync::LazyLock, time::Duration};
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
 
 /// The runner of the planted mistakes has to know that, or it would start these machines side by side.
+/// On arm64 Linux they have our own CPU, which is a program like any other, so none is linked there.
 #[test]
 fn this_binary_links_a_hypervisor() {
     let exe = std::env::current_exe().expect("this program");
@@ -23,8 +25,9 @@ fn this_binary_links_a_hypervisor() {
     let built = stub::built("kernel-has-a-machine", &exe, None, (limit, limit), None);
     let (twice, sums) = built.expect("a list of these tests");
     let known = twice.iter().map(|program| program.uses_vm);
-    assert_eq!(known.collect::<Vec<_>>(), [true; 2], "{}", exe.display());
-    assert_eq!(sums.vm_binaries, 2);
+    let real = cfg!(not(all(target_os = "linux", target_arch = "aarch64")));
+    assert_eq!(known.collect::<Vec<_>>(), [real; 2], "{}", exe.display());
+    assert_eq!(sums.vm_binaries, if real { 2 } else { 0 });
 }
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.

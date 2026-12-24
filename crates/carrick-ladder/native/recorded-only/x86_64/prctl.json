@@ -1,0 +1,30 @@
+{
+  "program": "prctl",
+  "arch": "x86_64",
+  "program_sha256": "5355f133a0bbf30d31e8ab4601eaced6b520888849b0cf927d855ed1d9581fe3",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2174,
+  "stdout_sha256": "ea13b5e9690d17171ece7c453e89b3b6f14c9218712160475accaeaedfc02cd7",
+  "stdout": "names\n  a short one 0\n    is there, with zeros behind it 1\n  15 bytes 0\n    are there 1\n  16 bytes 0\n    the last one is cut off 1\n  many more 0\n    are cut off too 1\n  a shorter one after that 0\n    leaves nothing of the old one 1\n  not only letters 0\n    is there 1\n  none 0\n    is one too 1\n  from where one may only read 0\n    is there 1\n  from address 0 -14\n  from nowhere -14\n  from the kernel's memory -14\n    it still has the old one 1\n  15 bytes, and then a hole 0\n  14 bytes, and then a hole -14\n  a child has its parent's 1\n    and gets one of its own 1\n    its parent keeps the old one 1\n  a place for the name\n    right before a hole 0\n    a byte too far -14\n    address 0 -14\n    nowhere -14\n    in the kernel's memory -14\n    where one may only read -14\nwhether there may be a core dump\n  at the start 1\n  0 0\n    now 0\n  1 0\n    now 1\n  2 -22\n    now 1\n  3 -22\n    now 1\n  the largest number -22\n    now 1\n  1 in the low half, and more above it -22\n    now 1\n  a child of one that may not 0\n  the parent, after its child has changed that 0\nhow late a timer may be, in nanoseconds\n  a child begins with its parent's 12345\n  1 0\n    now 1\n  2^32 0\n    now 4294967296\n  2^63 - 1 0\n    now 9223372036854775807\n  2^64 - 1 0\n    now -1\n  0 0\n    now 12345\n  the parent's is as before 12345\nhow its time is measured\n  at the start 0\n  0 0\n    now 0\n  1 -22\n    now 0\n  2 -22\n    now 0\n  the largest number -22\n    now 0\nno such operation\n  0 -22\n  1000 -22\n  the largest number -22\n  -1 -22\nPR_GET_TIMING by its low half 0\nsomething in an argument that nobody needs\n  PR_GET_DUMPABLE 1\n  PR_SET_DUMPABLE 0\n  PR_GET_TIMING 0\n  PR_SET_TIMING 0\n  PR_SET_KEEPCAPS 0\n  PR_GET_KEEPCAPS 0\n  PR_GET_NAME 0\n  PR_SET_NAME 0\n  PR_SET_PDEATHSIG 0\n  PR_SET_CHILD_SUBREAPER 0\n  PR_GET_NO_NEW_PRIVS, the first -22\n  PR_GET_NO_NEW_PRIVS, the last -22\n  PR_SET_NO_NEW_PRIVS, the second -22\n  PR_SET_NO_NEW_PRIVS, the last -22\n  PR_GET_THP_DISABLE, the first -22\n  PR_GET_THP_DISABLE, the last -22\n  PR_SET_THP_DISABLE, the last -22\n  PR_MCE_KILL_GET, the first -22\n  PR_MCE_KILL_GET, the last -22\n  PR_GET_MDWE, the first -22\n  PR_GET_MDWE, the last -22\n  PR_SET_MDWE, the last -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      56,
+      61,
+      157
+    ],
+    "unnoticed": []
+  }
+}

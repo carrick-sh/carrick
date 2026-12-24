@@ -1,0 +1,31 @@
+{
+  "program": "readonly",
+  "arch": "x86_64",
+  "program_sha256": "ff4f8fcbbc8ee5c0356f5e92813145d77a6f946a97531373c6110e64744af3ce",
+  "args": [
+    "running"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 116,
+  "stdout_sha256": "93af5000a8b51e32203557b9bc807d8b2697fd4b60d52c77d91133df55883ba9",
+  "stdout": "a program that runs\n  O_WRONLY -26\n  O_RDWR -26\n  O_TRUNC -30\n  O_WRONLY and O_TRUNC -30\n  O_CREAT and O_WRONLY -26\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      257
+    ],
+    "unnoticed": []
+  }
+}

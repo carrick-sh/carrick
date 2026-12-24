@@ -9,12 +9,22 @@ pub mod barrier;
 pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+#[cfg(not(target_os = "none"))]
+pub mod first;
+#[cfg(not(target_os = "none"))]
+pub mod folder;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
+#[cfg(not(target_os = "none"))]
+pub mod images;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(not(target_os = "none"))]
+pub mod layers;
+#[cfg(not(target_os = "none"))]
+pub mod meetings;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]
@@ -25,10 +35,16 @@ pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
 #[cfg(not(target_os = "none"))]
+pub mod refused;
+#[cfg(not(target_os = "none"))]
 pub mod run;
+#[cfg(not(target_os = "none"))]
+pub mod soft_arm64;
 #[cfg(not(target_os = "none"))]
 pub mod times;
 pub mod toy;
+#[cfg(not(target_os = "none"))]
+pub mod yardstick;
 
 /// The least that a pool can hold, for tests.
 pub struct Thing;

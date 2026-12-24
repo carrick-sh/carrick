@@ -1,0 +1,12 @@
+{
+  "debian": {
+    "name": "debian:13.8",
+    "x86_64": "sha256:44d3090379a2b9c3035efbb6c4176fcd8f10c4ee8cb929b545126f6dc320b02f",
+    "aarch64": "sha256:419b787bd9e8f8f0228a16dfcac9bf92cdeb73516777577dd78d8d2525af146c"
+  },
+  "alpine": {
+    "name": "alpine:3.25.1",
+    "x86_64": "sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1",
+    "aarch64": "sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a"
+  }
+}

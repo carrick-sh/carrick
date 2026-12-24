@@ -2,6 +2,8 @@
 
 For builders. You don't need the debates behind this. **D4.3** means section 4.3 of `DESIGN.md`, which has the signatures I don't repeat. `machine.md`, `core.md` and `host.md` have more detail; where they differ from `DESIGN.md`, it wins.
 
+The pieces of slice 2 are in `SLICE2.md`, and those of slice 3 in `SLICE3.md`. The rules below hold for them too.
+
 **What we're building.** A library that runs a small VM. Inside it, carrick's own kernel runs Linux programs. Slice 0 is the bare machine: both CPU types boot, take interrupts, switch, fault and flush, with no kernel. Slice 1 runs a static `hello` beside a toy program of another kind.
 
 ## Rules for every piece
@@ -1302,7 +1304,7 @@ pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};     
 // inside: link.rs
 pub(crate) struct Link;                     impl Bell for Link { fn ring(&self, cpu: CpuId); }
 pub(crate) struct ReplyTo;                  impl ReplyTo { pub(crate) fn send(self, reply: Reply); }   // dropped, it answers `Unanswered`
-pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, moves them, and calls `wrote`
+pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, and writes them with `GuestRam::write`
 pub(crate) struct Batch;                    // a `Send` from its first byte to its answer (#4570)
 // inside: question.rs
 pub(crate) struct Question;                 impl Question { fn kill(self, job: JobId) -> Killing;   fn stop(self) -> Ended; }
@@ -1370,13 +1372,16 @@ pub enum Status { Exited(ExitCode), Signalled(Signal) }      // from an `End`
 *Files:* `crates/carrick-linux-abi/src/{payload,program}.rs`. *Depends on:* 1.0a. It adds `carrick-elf` to its row.
 
 ```rust
-record! { struct Head { args: u32, env: u32, program_len: u64, } }          // then the strings, each with its zero, then the program
-pub struct Payload<'a> { strings: Cursor<'a>, args: u32, env: u32, pub program: &'a [u8] }
+record! { struct Head { args: u32, env: u32, features: FeatureWord, files: u64, } }   // then the strings, each with its zero, then the files
+record! { struct FileHead { may: May, len: u64, } }                         // then its path with a zero, then its bytes
+pub struct File<'a> { pub path: &'a CStr, pub runs: bool, pub bytes: &'a [u8] }
+pub struct Payload<'a> { pub features: Features, pub program: File<'a>, /* the strings, the files */ }   // the first file is the program
 impl<'a> Payload<'a> {                                                      // one definition for both sides
     pub fn read(from: &'a [u8]) -> Option<Payload<'a>>;                     // `None` if anything is missing or left over
     pub fn args(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;         pub fn env(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;
-    pub fn len(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Option<usize>;       // what `write` needs
-    pub fn write(args: &[&CStr], env: &[&CStr], program: &[u8], into: &mut [u8]) -> Option<usize>;
+    pub fn files(&self) -> impl Iterator<Item = File<'a>> + use<'a>;        // since F5: what `execve` finds
+    pub fn len(args: &[&CStr], env: &[&CStr], files: &[File]) -> Option<usize>;       // what `write` needs
+    pub fn write(features: Features, args: &[&CStr], env: &[&CStr], files: &[File], into: &mut [u8]) -> Option<usize>;
 }
 pub struct Program<'a> { pub entry: UserVa, elf: Elf<'a> }
 pub struct Part<'a> { pub at: UserVa, pub bytes: &'a [u8], pub pages: VaRange, pub rights: Option<Rights> }
@@ -1417,7 +1422,7 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 | the parts leave no room for a stack | `load.rs`, when it looks for a place, but such a program is too big for any machine that we have, so `Space::map` says it first | `NoMemory` |
 | code is in the last page of the user half | nobody has to: the stack goes below it | it runs, as on Linux |
 | there are no arguments | `stack.rs` | the program gets one that is empty, as on Linux |
-| a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` brings it in slice 3 with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |
+| a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` has it, with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |
 | two parts share a page | `Program::parse` | `SharedPage`, so that the embedder hears of the first real one |
 
 *Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself, and then it runs), `a_stack_ends_at_a_hole` (parts with any rights or none, and a stack that may run or not). Both read every byte of every part, and try on each page whether a program can read it, write it and run it. They try that on the stack too, up to the page with `sp`. Then `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`, `ranges_meet_where_both_have_a_page`; on Linux, `a_program_finds_what_linux_gives_it`, `a_launch_may_have_a_longer_string_than_execve`, `a_stack_runs_only_if_the_file_says_so` and `the_cpu_has_the_name_that_linux_gives_it`. *Planted:* `EveryPartRuns`, `NoRightsIsForgotten`, `StackAlwaysRuns`, `StackNeverRuns`, `NoHoleBelow`. **1.5b (C)** is the rest.
@@ -1645,6 +1650,7 @@ struct Alone<'m> { everyone: &'m Everyone }                     impl Everyone { 
 
 ```rust
 impl GuestRam { pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static); }  // once, from `Backend::create`. It must not own the memory
+impl GuestRam { pub fn write(&self, at: Gpa, parts: &[&[u8]]) -> Result<u64, OutsideRam>; }   // all or nothing, and then the listener hears of it
 impl Images { pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]>; }                      // no hypervisor looks into them for a soft CPU
 ```
 
@@ -1698,7 +1704,8 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | `carrick` picks a backend and its options | T5, `backend.rs` |
 | The fork check with a mapped image | **Slice 3,** when this API gets images. 1.4 checks it without one |
 | Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
-| No test notices an `open_new` that fills file by file *(found in slice 2)* | **Slice 4,** before `clone` makes threads: a fork in between gets one end of a pipe |
+| No test notices an `open_new` that fills file by file *(found in slice 2)* | **Done** in slice 2: `a_child_gets_both_files_or_none` goes through `open_new`, and another CPU forks as soon as it can |
+| No test notices a `pipe2` that calls `open_new` twice, once for each end *(found by the review of #4780)* | **Slice 4,** when `clone` makes threads: `pipe2` beside a fork. One thread calls `pipe2`, and another one forks meanwhile, also on a real CPU. Until then no program has two threads |
 | Nothing shows that a thread's saved registers reach the next CPU | Loom does, with the real `Word` (`ParkRelaxed`). The whole kernel would only in a short moment, because its one lock nearly always carries them over: 1.2 has the reasons |
 | No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
 | `stacks_2` read relaxed, `affinity` without a barrier | **Done:** 1.0d looked at both again, after #4414. `stacks_2` is written with `AcqRel` and read with `Acquire`. `affinity` is `SeqCst`, and there is a `dsb sy; isb` before the interrupt goes out |

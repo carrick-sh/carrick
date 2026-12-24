@@ -40,4 +40,7 @@ pub trait Sys: Platform {
     fn may_allocate() -> bool {
         true
     }
+    /// Called for each entry of a [`Map`] that somebody looks at. Only a test's machine counts them, to see how long a lock
+    /// is held.
+    fn step() {}
 }

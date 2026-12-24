@@ -1,0 +1,29 @@
+{
+  "program": "prlimit64",
+  "arch": "x86_64",
+  "program_sha256": "b49568ec67d582532206daaedf0a54caaeeb8adff98bc18f413419477eaa0d0b",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2820,
+  "stdout_sha256": "9365ce921a4b8585a95ee47761a8c67f0e6533475c00cefb06e11ed0fcc0f417",
+  "stdout": "one limit\n  set to 7000 and 9000 0\n  now 0\n    soft 7000\n    hard 9000\n  the soft one up to the hard one 0\n  the same call gave the old one\n    soft 7000\n    hard 9000\n  now 0\n    soft 9000\n    hard 9000\n  one place for the new and the old one 0\n    soft 9000\n    hard 9000\n  now 0\n    soft 1\n    hard 8999\n  both to 0 0\n  now 0\n    soft 0\n    hard 0\n  to the same again 0\nanother one, and the largest numbers. -1 is no limit\n  the largest number that is a limit 0\n  now 0\n    soft -2\n    hard -2\n  no soft limit, above the hard one -22\n  2^63 0\n  now 0\n    soft -9223372036854775808\n    hard -9223372036854775808\n  and down to 10 0\n  now 0\n    soft 10\n    hard 10\nby the caller's own number 0\n    soft 5\n    hard 6\nby the low half of its number 0\n    soft 5\n    hard 6\nby the low half of the limit's number 0\n    soft 5\n    hard 6\nthe first number that is no limit -22\n    soft 1515870810\n    hard 1515870811\nthe next one -22\n    soft 1515870810\n    hard 1515870811\nthe largest one -22\n    soft 1515870810\n    hard 1515870811\na negative one -22\n    soft 1515870810\n    hard 1515870811\nneither a new limit nor a place for the old 0\n  and a wrong number -22\na soft limit above the hard one -22\n  the place for the old one is as before 1\n  the limit is 0\n    soft 3\n    hard 4\ndescriptors, without a limit\n  no hard limit -1\n  no limit at all -1\n  no soft limit, above the hard one -22\n  the limit is 0\n    soft 100\n    hard 200\ndescriptors, where the highest is open\n  a limit of two more, dup 1\n    how far above the highest 1\n  one more, so that is the last -24\n  none is left -24\n  fewer than are open -24\n  no descriptor at all -24\n  as many as before 1\n    how far above the highest 1\nwhere nothing is\n  a new limit -14\n    the place for the old one is as before 1\n    the limit is 0\n    soft 30\n    hard 200\n  a place for the old one -14\n  the same, and a new limit -14\n    the limit is 0\n    soft 50\n    hard 200\n  a new limit, and no such limit -14\n  a place, and no such limit -22\nin the kernel's memory\n  a new limit -14\n    the place for the old one is as before 1\n    the limit is 0\n    soft 30\n    hard 200\n  a place for the old one -14\n  the same, and a new limit -14\n    the limit is 0\n    soft 50\n    hard 200\n  a new limit, and no such limit -14\n  a place, and no such limit -22\nwhere one may only read\n  a new limit 0\n    the place for the old one is as before 0\n    the limit is 0\n    soft 70\n    hard 200\n  a place for the old one -14\n  the same, and a new limit -14\n    the limit is 0\n    soft 50\n    hard 200\n  a new limit, and no such limit -22\n  a place, and no such limit -22\nchanged where one may only read 0\na child has its parent's limits\n  locks 0\n    soft 2\n    hard 3\n  descriptors 0\n    soft 50\n    hard 60\nthe child has lowered its own\n  the parent's is as before 0\n    soft 2\n    hard 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      32,
+      39,
+      56,
+      61,
+      302
+    ],
+    "unnoticed": []
+  }
+}
