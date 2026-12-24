@@ -288,11 +288,12 @@ fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
         as_on_linux(1, case("regroup-ignored"));
     })
 }
-/// `clone` with nothing that the child sends when it ends, or with a number that no signal has. A plain wait doesn't see such a child.
+/// `clone` with nothing that the child sends when it ends, or with the number of another signal than SIGCHLD. A plain wait doesn't see
+/// such a child. The parent is process 1, so it lives through the signal.
 ///
-/// That is three parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
+/// That is two parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
 #[test]
-fn a_child_that_sends_nothing_is_as_on_linux() {
+fn a_child_that_doesnt_send_sigchld_is_as_on_linux() {
     let part = |said: &str, first: &str| -> String {
         let lines = said.lines().skip_while(|line| !line.starts_with(first));
         lines.take(3).flat_map(|line| [line, "\n"]).collect()
@@ -306,7 +307,7 @@ fn a_child_that_sends_nothing_is_as_on_linux() {
             let running = machine.run(launch(case.spec(), case.args));
             let output = running.expect("a launch").wait_with_output();
             let here = output.expect("it runs").stdout.bytes;
-            for with in ["nobody", "it with 65", "it with 255"] {
+            for with in ["nobody", "it with SIGTERM's number"] {
                 let first = format!("a child that tells {with} ");
                 let want = part(&linux, &first);
                 assert_eq!(want.lines().count(), 3, "{first}");
@@ -377,10 +378,8 @@ fn programs_that_talk_through_pipes() {
 
 /// Cases that ask for something that carrick doesn't have yet, and what that is. It answers ENOSYS there, and `docs/linux.md` says
 /// so. The change that brings it takes the case from here.
-const NOT_YET: [(&str, &str); 3] = [
+const NOT_YET: [(&str, &str); 1] = [
     ("prlimit64-each", "the limits on data and on address space"),
-    ("wait4-options", "one question about the usage, until #4816"),
-    ("wait4-usage", "the usage, in slice 4"),
 ];
 /// Each asks one call, or a family of them, what its manual page promises. Every case is run, so none has only a record.
 /// `getrandom` has a buffer of 32 MiB.

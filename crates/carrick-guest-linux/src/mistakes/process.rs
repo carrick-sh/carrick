@@ -14,7 +14,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "getppid: not as on Linux"];
     /// `clone` makes a child that sends nothing when it ends. Its parent's plain wait gets it all the same.
     EveryCloneIsAFork => [
-        "carrick-ladder a_child_that_sends_nothing_is_as_on_linux" says "what carrick says",
+        "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
+        "carrick-ladder a_child_that_doesnt_send_sigchld_is_as_on_linux" says "what carrick says",
         "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
     /// `setpgid` for somebody who is no child of the caller says EPERM, as if the group were wrong. Linux says ESRCH.
     AStrangerIsForbidden => ["carrick-ladder groups_and_sessions_as_on_linux" says "groups: not as on Linux"];

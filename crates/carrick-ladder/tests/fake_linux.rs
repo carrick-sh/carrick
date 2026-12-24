@@ -973,6 +973,29 @@ fn a_childs_last_signal_does_what_a_kill_does() {
         stop(one.host)
     })
 }
+/// `clone` with 0, or with a number that no signal has: the child sends nothing, and a plain wait doesn't see it. Linux 6.12 and 7.0
+/// make such a child, and 7.3 refuses the two numbers above 64. So no program asks for them: its record would depend on the version.
+#[test]
+fn a_child_with_no_signals_number_sends_nothing() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    all.puts(&[u64::MAX]);
+    all.does(hold_back(TAKES, 0));
+    for (number, signal) in [(2, 0), (3, 65), (4, 255)] {
+        all.clones(child, signal, number);
+        all.does(looks_at(number));
+        all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+        all.finds(&[0]);
+        all.waits_for_nobody();
+        all.waits_for_any_sort(number)
+    }
+    all.ends();
+    alone("a_child_with_no_signals_number_sends_nothing", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+    })
+}
 /// A process holds back what its child sends at its end. It waits then, also if the process ignores it: only SIGCHLD isn't sent at
 /// all to somebody who ignores that. The child has left process 1 an orphan that had ended, so that one gets SIGCHLD as well.
 #[test]
