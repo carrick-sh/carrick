@@ -1,13 +1,15 @@
 //! Mistakes that are made on purpose, to see that a test notices them.
 //!
 //! They exist only in a build with `--cfg carrick_planted`. There every hook is in the code, and at most
-//! one is on. In every other build [`wrong!`](crate::wrong!) is `false`, and nobody compiles a list.
+//! one is on. In every other build [`wrong!`](crate::wrong!) is `false`, and only a test compiles a list.
 
 /// One mistake, and the tests that must notice it.
 #[derive(Clone, Copy, Debug)]
 pub struct Planted {
     /// `crate_name::Name`.
     pub name: &'static str,
+    /// The module that it's listed in, as `crate_name::mistakes` or `crate_name::mistakes::list`.
+    pub list: &'static str,
     /// All of them must notice.
     pub tests: &'static [Witness],
     /// The only kind of CPU where it shows, as in [`std::env::consts::ARCH`]. x86-64 makes up for many a
@@ -16,6 +18,9 @@ pub struct Planted {
     ///
     /// [`std::env::consts::ARCH`]: https://doc.rust-lang.org/std/env/consts/constant.ARCH.html
     pub only_on: Option<&'static str>,
+    /// The test only waits for a limit with this mistake, and keeps so many cores busy until then. The runner lets
+    /// such runs wait beside each other. It takes nobody's word for it, and names those that don't wait.
+    pub only_waits: Option<usize>,
 }
 impl Planted {
     /// What stands for it in a boot record.
@@ -96,7 +101,7 @@ mod build {
     #[macro_export]
     macro_rules! wrong {
         ($name:ident) => {
-            $crate::planted() == const { crate::mistakes::Mistake::$name.number() }
+            $crate::planted() == crate::mistakes::$name
         };
     }
 }
@@ -122,36 +127,77 @@ pub use build::*;
 #[macro_export]
 macro_rules! mistakes {
     ($($(#[$about:meta])* $name:ident =>
-        [$($test:literal says $words:literal),+ $(,)?] $(only_on $cpu:tt)?;)+) => {
+        [$($test:literal says $words:literal),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)?;)+) => {
         $($($crate::mistakes!(@known $cpu);)?)+
-        /// What [`wrong!`]($crate::wrong!) may name in this crate.
-        #[cfg(carrick_planted)]
-        #[derive(Clone, Copy, Debug)]
-        pub enum Mistake { $($(#[$about])* $name),+ }
-        #[cfg(carrick_planted)]
-        impl Mistake {
-            pub const fn number(self) -> u32 {
-                match self {
-                    $(Mistake::$name => const { $crate::mistake_number($crate::mistakes!(@name $name)) },)+
-                }
-            }
-        }
-        #[cfg(carrick_planted)]
-        pub const MISTAKES: &[$crate::Planted] = &[$($crate::Planted {
+        // What `wrong!` may name.
+        $(
+            $(#[$about])*
+            #[cfg(carrick_planted)]
+            #[expect(non_upper_case_globals, reason = "a mistake is called the same everywhere")]
+            pub const $name: u32 = $crate::mistake_number($crate::mistakes!(@name $name));
+        )+
+        #[cfg(any(carrick_planted, test))]
+        pub const MISTAKES: &[&[$crate::Planted]] = &[&[$($crate::Planted {
             name: $crate::mistakes!(@name $name),
+            list: module_path!(),
             tests: &[$($crate::Witness { test: $test, says: $words }),+],
             only_on: $crate::mistakes!(@cpu $($cpu)?),
-        }),+];
+            only_waits: $crate::mistakes!(@waits $($cores)?),
+        }),+]];
     };
     (@name $name:ident) => { concat!(env!("CARGO_CRATE_NAME"), "::", stringify!($name)) };
     (@cpu) => { None };
     (@cpu $cpu:tt) => { Some($cpu) };
+    (@waits) => { None };
+    (@waits $cores:literal) => { Some($cores) };
     (@known "aarch64") => {};
     (@known "aarch64-linux") => {};
     (@known "x86_64") => {};
     (@known "miri") => {};
     (@known $cpu:tt) => {
         compile_error!("a mistake shows only on \"aarch64\", on \"aarch64-linux\", on \"x86_64\", or under \"miri\"");
+    };
+}
+
+/// The mistakes of one of the lists that [`mistakes_of!`](crate::mistakes_of!) joins. If that joins others itself, it
+/// doesn't compile, because all of them but one would get lost:
+/// ```compile_fail,E0080
+/// const BOTH: &[carrick_wire::Planted] = carrick_wire::not_joined(&[&[], &[]]);
+/// ```
+#[expect(
+    clippy::panic,
+    reason = "it stops the build, and nothing calls it later"
+)]
+pub const fn not_joined(list: &'static [&'static [Planted]]) -> &'static [Planted] {
+    match list {
+        [all] => all,
+        _ => panic!("this list joins others itself: join those here instead"),
+    }
+}
+
+/// The mistakes of a crate that has a list for each part of its code. [`wrong!`](crate::wrong!) finds a name in any of
+/// them, and a mistake is called the same whichever list it's in.
+///
+/// ```
+/// mod mistakes {
+///     mod ring {
+///         carrick_wire::mistakes! {
+///             /// The tail is published before what it points to.
+///             TailRelaxed => ["carrick-wire a_ring_keeps_its_order" says "read before it was written"];
+///         }
+///     }
+///     carrick_wire::mistakes_of!(ring);
+/// }
+/// # fn main() {
+/// assert!(!carrick_wire::wrong!(TailRelaxed));
+/// # }
+/// ```
+#[macro_export]
+macro_rules! mistakes_of {
+    ($($list:ident),+ $(,)?) => {
+        $(#[cfg(carrick_planted)] pub use $list::*;)+
+        #[cfg(any(carrick_planted, test))]
+        pub const MISTAKES: &[&[$crate::Planted]] = &[$($crate::not_joined($list::MISTAKES)),+];
     };
 }
 
