@@ -320,7 +320,7 @@ The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machi
 - **Inside the VM nobody can.** Two things keep them from it, and each has a test of its own: the host maps the file for reading only, and the backend gives the guest no right to write there.
 - **On the host, whoever may write to the file can,** and no backend can stop them. That is the embedder's to prevent, and `Image::open` says so. What happens then:
   - *Other bytes:* each program of the image may see them, at any moment. The kernel copies a record before it looks at it, so it never decides by one value and uses another. What makes no sense is `Damaged`.
-  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, the system ends it with SIGBUS. So does any read by the host itself. Hypervisor.framework: a Mac has to show it.
+  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, Linux ends it with SIGBUS. So does any read by the host itself. **A Mac differs:** macOS 27.0.1 goes on giving that process the old bytes, also of pages that weren't in its memory. Nobody promises that. The tests in `carrick-machine/tests/ram.rs` say what may happen on each. Nobody has asked yet what a guest sees under Hypervisor.framework.
 - *Not chosen:* a copy of the image in the VM's memory. It would stop all this, and give up what makes images cheap.
 
 Only `carrick-files` calls `piece`. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident. That line comes with the crate, in 3.3.

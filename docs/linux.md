@@ -184,10 +184,11 @@ each one until it ends, also if no program uses it any more, and one that is lau
 
 **Nobody may change a packed file while a machine uses it, or make it shorter.** Programs can't: for everything in
 the machine it can only be read. But whoever may write to the file on the host could. If its bytes change, every
-program of that image may find the new ones, at any moment. If it gets shorter, the machine breaks when somebody
-reads what is gone, and on some hosts the process that runs the machine ends with SIGBUS, with all its other
-machines. `Image::pack` and `Image::of` write a file that has no name, so nobody else can open it. For one that you
-keep, see to it that only you can write to it. You may delete it at any time.
+program of that image may find the new ones, at any moment. If it gets shorter, the machine may break when somebody
+reads what is gone, or the process that runs the machine may end with SIGBUS, with all its other machines. A Mac may
+also go on with the old bytes, so that nobody notices at first. `Image::pack` and `Image::of` write a file that has no
+name, so nobody else can open it. For one that you keep, see to it that only you can write to it. You may delete it at
+any time.
 
 ## Different on purpose
 
