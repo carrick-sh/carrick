@@ -30,6 +30,8 @@ const UNLOCK_PI: u64 = 7;
 const TRYLOCK_PI: u64 = 8;
 const WAIT_BITSET: u64 = 9;
 const WAKE_BITSET: u64 = 10;
+const WAIT_REQUEUE_PI: u64 = 11;
+const CMP_REQUEUE_PI: u64 = 12;
 const LOCK_PI2: u64 = 13;
 const PRIVATE: u64 = 128;
 const CLOCK_REALTIME: u64 = 256;
@@ -823,6 +825,109 @@ fn pi() {
     say(b"  FUTEX_TRYLOCK_PI ", does(TRYLOCK_PI));
 }
 
+/// A thread sleeps on a number, and is moved to a lock from there.
+fn moves_to_a_lock() {
+    static LOCK: Word = Word::new(0);
+    static ANSWER: AtomicU32 = AtomicU32::new(0);
+    static OWNS: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn sleeps(_: u64) {
+        let does = WAIT_REQUEUE_PI | PRIVATE;
+        let answer = call(FUTEX, [FROM.at(), does, 0, FOR_EVER, LOCK.at()]);
+        ANSWER.store(answer as u32, Ordering::SeqCst);
+        let me = must(call(GETTID, [])) as u32;
+        let owns = LOCK.get() as u32 & TID == me;
+        OWNS.store(owns.into(), Ordering::SeqCst);
+        if owns {
+            must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
+        }
+    }
+    let requeue = |wake: u64, to: u64, value: u64| {
+        let does = CMP_REQUEUE_PI | PRIVATE;
+        call(FUTEX, [FROM.at(), does, wake, ALL, to, value])
+    };
+    // Whoever is moved sleeps, so nobody has to know since when.
+    let until_it_sleeps = |does: &dyn Fn() -> i64| loop {
+        match does() {
+            0 => must(call(SCHED_YIELD, [])),
+            answer => break answer,
+        };
+    };
+    let end = |thread: Thread| {
+        thread.join();
+        let answer = ANSWER.load(Ordering::SeqCst) as i32;
+        say(b"    the sleeper's answer ", answer.into());
+        say(
+            b"      it has the lock ",
+            OWNS.load(Ordering::SeqCst).into(),
+        );
+    };
+    title(b"FUTEX_CMP_REQUEUE_PI, and nobody sleeps");
+    say(b"  ", requeue(1, LOCK.at(), 0));
+    say(b"  the number is another one ", requeue(1, LOCK.at(), 1));
+    say(b"  to wake 0 ", requeue(0, LOCK.at(), 0));
+    say(b"  to wake 2 ", requeue(2, LOCK.at(), 0));
+    say(b"  from there to there ", requeue(1, FROM.at(), 0));
+    say(b"  to nowhere ", requeue(1, NOWHERE, 0));
+    say(
+        b"  to an address that is no multiple of 4 ",
+        requeue(1, LOCK.at() + 2, 0),
+    );
+    title(b"FUTEX_WAIT_REQUEUE_PI, and nobody comes");
+    let wait = |value: u64, until: u64, to: u64| {
+        call(
+            FUTEX,
+            [FROM.at(), WAIT_REQUEUE_PI | PRIVATE, value, until, to],
+        )
+    };
+    let (over, bad) = ([0, 0], [-1, 0]);
+    say(b"  its time is over ", wait(0, time(&over), LOCK.at()));
+    say(
+        b"  the number is another one ",
+        wait(1, time(&over), LOCK.at()),
+    );
+    say(b"  -1 second ", wait(0, time(&bad), LOCK.at()));
+    say(b"  from there to there ", wait(0, time(&over), FROM.at()));
+    say(b"  to nowhere ", wait(0, time(&over), NOWHERE));
+    say(
+        b"  to an address that is no multiple of 4 ",
+        wait(0, time(&over), LOCK.at() + 2),
+    );
+    title(b"a thread sleeps. The lock is free");
+    let thread = Thread::new(sleeps, 0);
+    say(
+        b"  so many are moved or woken ",
+        until_it_sleeps(&|| requeue(1, LOCK.at(), 0)),
+    );
+    end(thread);
+    title(b"a thread sleeps, and this one has the lock");
+    must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
+    let thread = Thread::new(sleeps, 0);
+    say(
+        b"  so many are moved or woken ",
+        until_it_sleeps(&|| requeue(1, LOCK.at(), 0)),
+    );
+    say(
+        b"    FUTEX_WAITERS ",
+        (LOCK.get() as u32 & FUTEX_WAITERS != 0).into(),
+    );
+    say(
+        b"  FUTEX_UNLOCK_PI ",
+        call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]),
+    );
+    end(thread);
+    title(b"a thread sleeps, and somebody uses FUTEX_WAKE");
+    let thread = Thread::new(sleeps, 0);
+    let woken = until_it_sleeps(&|| FROM.wake(1));
+    say(b"  ", woken);
+    if woken < 0 {
+        say(
+            b"  it sleeps still. So many are moved or woken ",
+            until_it_sleeps(&|| requeue(1, LOCK.at(), 0)),
+        );
+    }
+    end(thread);
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -835,7 +940,10 @@ fn main(start: Start) {
         b"processes" => processes(),
         b"signals" => signals(),
         b"robust" => robust(),
-        b"pi" => pi(),
+        b"pi" => {
+            pi();
+            moves_to_a_lock();
+        }
         _ => no_such_part(),
     }
 }
