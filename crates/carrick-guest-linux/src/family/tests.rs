@@ -345,7 +345,8 @@ fn whom_a_call_means() {
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
                 let (mut lives, mut left) = (Vec::new(), Vec::new());
                 let anybody = me.means(at, whom, |_, pid, found| match found {
-                    Found::Lives { member, .. } => {
+                    Found::Lives { member, runs } => {
+                        assert!(runs.is_none(), "nobody here has a thread");
                         assert_eq!(member.pid, pid);
                         lives.push(pid.get())
                     }

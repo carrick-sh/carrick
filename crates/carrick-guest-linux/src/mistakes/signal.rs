@@ -1,23 +1,23 @@
-//! What can go wrong in `signal.rs`, and who notices.
+//! What can go wrong in `signal.rs` and `signal/state.rs`, and who notices.
 carrick_wire::mistakes! {
     /// A signal for one process stops its fork. So with a timer that is faster than its fork it never has a child.
     ATimerStopsAFork => [
-        "carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many" says "Process, meanwhile",
+        "carrick-guest-linux signal::state::tests::a_fork_looks_for_signals_to_many" says "Process, meanwhile",
         "carrick-ladder a_signal_to_the_one_that_forks" says "there is no new child"];
     /// A signal to a whole group is there before a fork begins, and only what comes later counts. The child never hears of it.
     AForkForgetsWhatWaits => [
-        "carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many" says "Many, before it begins",
+        "carrick-guest-linux signal::state::tests::a_fork_looks_for_signals_to_many" says "Many, before it begins",
         "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
     /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child would be interrupted.
-    TheSignalComesFirst => ["carrick-guest-linux signal::tests::a_child_comes_before_its_signal"
+    TheSignalComesFirst => ["carrick-guest-linux signal::state::tests::a_child_comes_before_its_signal"
         says "before the child is there, and after"];
     /// A signal that a process ignores is thrown away although it is held back. Linux keeps it, because the process may want
     /// something else by the time it lets it through.
     IgnoredBeforeHeldBack => [
-        "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
         "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
     /// A process ignores a signal that waits, and later that one still ends it.
-    AnIgnoredOneStillWaits => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    AnIgnoredOneStillWaits => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after"];
     /// A thread sleeps in a call, and a signal that should end that doesn't wake it.
     AWaitThatHearsNothing => [
         "carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place",
@@ -26,19 +26,19 @@ carrick_wire::mistakes! {
     LongCallIsDeafToSignals => ["carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end"];
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
     UnblockDoesntLook => [
-        "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
         "carrick-ladder random_signals_do_what_linux_says" says "a signal has ended a call, and the program goes on"];
     /// A thread takes what waits for its process before what waits for itself.
-    ProcessBeforeThread => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what has ended it"];
+    ProcessBeforeThread => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what has ended it"];
     /// SIGSEGV and SIGHUP wait, and the thread takes SIGHUP first, because its number is lower.
-    TheLowestIsAlwaysFirst => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what has ended it"];
+    TheLowestIsAlwaysFirst => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what has ended it"];
     /// SIGTSTP comes while SIGCONT waits, and then both wait.
-    AStopKeepsTheContinue => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    AStopKeepsTheContinue => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after"];
     /// A signal from inside its container ends process 1.
-    ProcessOneDies => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    ProcessOneDies => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after"];
     /// What waits for a parent also waits for the child that it makes.
     ChildInheritsWhatWaits => [
-        "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
         "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
     /// A process ignores SIGCHLD and holds it back, and finds it waiting after its child's end.
     IgnoredSigchldWaits => ["carrick-ladder an_ignored_sigchld_isnt_kept" says "carrick's answers to"];

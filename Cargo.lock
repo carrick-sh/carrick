@@ -157,6 +157,7 @@ name = "carrick-kernel"
 version = "0.0.0"
 dependencies = [
  "carrick-arch",
+ "carrick-linux-abi",
  "carrick-mem",
  "carrick-model",
  "carrick-sync",

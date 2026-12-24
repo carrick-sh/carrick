@@ -18,23 +18,52 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::a_row_keeps_its_order" says "whom a wait takes",
         "carrick-ladder orphans_come_after_the_others" says "in the order in which they came"];
     /// A parent ends before its child, and nobody ever waits for that one. Process 1 should.
-    OrphansAreNobodys => ["carrick-ladder programs_that_only_need_children"
-        says "subshell: not as on Linux"];
+    OrphansAreNobodys => [
+        "carrick-ladder programs_that_only_need_children" says "subshell: not as on Linux",
+        "carrick-kernel model::exits::many::a_wait_for_a_parent_and_then_its_child"
+            says "a wait for just one",
+        "carrick-kernel model::exits::one::a_wait_for_a_parent_and_then_its_child"
+            says "a wait for just one"];
     /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [
         "carrick-ladder a_sleeper_gets_the_parent_before_its_orphans"
-        says "in the order in which they came"];
+            says "in the order in which they came",
+        "carrick-kernel model::exits::many::a_wait_beside_a_parent_and_its_child"
+            says "whom it hears of first",
+        "carrick-kernel model::exits::one::a_wait_beside_a_parent_and_its_child"
+            says "whom it hears of first"];
+    /// A wait that finds nobody to take asks "not yet, or nobody?" without the family's lock. Process 1 has seen a process's child
+    /// already, and the parent of that process hears that it's still there. Only a lock for each gate can show it.
+    AnswersBesideTheFamily => ["carrick-kernel model::exits::many::what_one_has_seen_is_so_for_all"
+        says "what its parent hears"];
     /// Two processes end at one moment, and the second begins to leave its children to process 1 before the first is done.
-    TwoLeaveAtOnce => ["carrick-guest-linux family::tests::leaving_is_one_step" says "two children have one turn"];
+    TwoLeaveAtOnce => [
+        "carrick-ladder two_parents_end_at_the_same_moment" says "two children have one turn",
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "two children have one turn",
+        "carrick-kernel model::exits::many::a_wait_beside_two_parents" says "two children have one turn",
+        "carrick-kernel model::exits::one::a_wait_beside_two_parents" says "two children have one turn"];
+    /// A process leaves while nobody would wait for its dead children, because process 1 has gone or is just going. They keep their
+    /// numbers for ever.
+    TheDeadStayBehind => [
+        "carrick-ladder a_run_ends_with_its_first_process" says "a number is still taken",
+        "carrick-kernel model::exits::many::process_1_ends_beside_a_parent"
+            says "a number is still taken",
+        "carrick-kernel model::exits::one::process_1_ends_beside_a_parent"
+            says "a number is still taken"];
     /// A parent leaves process 1 more children than go in one hold of the lock. Process 1 forks in between, when it can still see that
     /// the parent hasn't ended, and its new child stands behind the orphans.
-    AForkMeanwhileComesLast => ["carrick-guest-linux family::tests::leaving_is_one_step"
-        says "what a wait hears"];
+    AForkMeanwhileComesLast => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "what a wait hears",
+        "carrick-kernel model::exits::many::a_fork_beside_orphans"
+            says "a fork before the parent's end, and a wait gets [2, 3, 4]",
+        "carrick-kernel model::exits::one::a_fork_beside_orphans"
+            says "a fork before the parent's end, and a wait gets [2, 3, 4]"];
     /// While any parent leaves process 1 its children, no wait of that one finds anybody. If one parent ends after the other, it never
     /// gets its own child (#4722).
-    WaitsStandStillMeanwhile => ["carrick-guest-linux family::tests::leaving_is_one_step"
-        says "what process 1 sees"];
+    WaitsStandStillMeanwhile => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "what process 1 sees",
+        "carrick-ladder two_parents_end_at_the_same_moment" says "nobody is there"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => [
         "carrick-ladder the_first_child" says "a number is still taken",
@@ -143,6 +172,14 @@ carrick_wire::mistakes! {
     AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears"];
     /// SIGQUIT comes to a whole group while one of them forks. The process takes it, and its new child never hears of it.
     GroupMissesTheNewChild => [
+        "carrick-kernel model::forks::many::a_signal_to_a_group" says "how each of the group has ended",
+        "carrick-kernel model::forks::one::a_signal_to_a_group" says "how each of the group has ended",
         "carrick-ladder a_signal_to_everybody_beside_a_fork" says "there is a new child",
         "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
+    /// A child is there, and its family hears of it only in the next hold of its lock.
+    FamilyHearsLater => [
+        "carrick-kernel model::forks::many::a_kill_of_everybody"
+            says "1 children, and so many made a step",
+        "carrick-kernel model::forks::one::a_kill_of_everybody"
+            says "1 children, and so many made a step"];
 }

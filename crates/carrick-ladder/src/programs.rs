@@ -251,6 +251,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("exitfork"),
     linux("subshell"),
     linux("inherits"),
+    linux("orphans"),
     linux("rewrite"),
     linux("untouched"),
     linux("pipes"),
@@ -466,6 +467,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("exitfork"),
     Case::plain("subshell"),
     Case::plain("inherits"),
+    Case::plain("orphans"),
+    Case {
+        name: "orphans-crowd",
+        args: &["crowd"],
+        ..Case::plain("orphans")
+    },
     Case::plain("rewrite"),
     Case::plain("untouched"),
     Case::plain("pipes"),

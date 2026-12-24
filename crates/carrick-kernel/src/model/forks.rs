@@ -1,9 +1,10 @@
-//! A fork beside whatever ends its parent, and beside a signal to everybody (`SLICE2.md` 5, meetings 9, 10 and 20).
+//! A fork beside whatever ends its parent, and beside a signal to a group (`SLICE2.md` 5, meetings 9, 10 and 20).
 //!
 //! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
-    family::{Family, Its, NoChild, Told, add, knows_of_its_end, launch, leaves},
+    family::{Its, add, end_all, knows_of_its_end, launch, leaves, quit_all, runs_where},
+    linux_family::{Got, Member, NotNow},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
         start, wait_for,
@@ -11,6 +12,7 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill, Process};
+use carrick_linux_abi::{FromArg, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::Ref;
 use carrick_sync::{At, Top};
 use loom::sync::atomic::{
@@ -27,19 +29,13 @@ scenarios! {
     the_end_and_a_kill = a_fork_beside::<EndsAndKills, false, ONE>, Some(3);
     the_first_one_leaves = the_first_one_leaves::<0, false, ONE>, Some(3);
     the_first_one_leaves_beside_a_kill = the_first_one_leaves::<0, true, ONE>, Some(2);
+    a_signal_to_a_group = a_signal_to_a_group::<ONE>, Some(3);
     a_large_container_ends = the_first_one_leaves::<FULL, false, ONE>, Some(3);
-    a_signal_to_everybody = a_signal_to_everybody::<ONE>, None;
 }
 
 std::thread_local! {
     /// How many children were committed in this order, and how many of them made a step in their program.
     static CHILDREN: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
-    /// How many threads took a signal.
-    static HEARD: Cell<u32> = const { Cell::new(0) };
-}
-/// A thread takes its signal.
-pub(super) fn hears() {
-    HEARD.set(HEARD.get() + 1)
 }
 /// A child's program.
 fn makes_a_step<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
@@ -52,7 +48,7 @@ type Parent<const ONE: bool> = Ref<Process<Loom<ONE>>>;
 /// What others can reach of a parent that forks.
 struct Forks<const ONE: bool> {
     parent: Parent<ONE>,
-    family: &'static Family<Loom<ONE>>,
+    member: Ref<Member<Loom<ONE>>>,
     /// Somebody has ended the parent. Whoever finds this set knows all that was done before it.
     ended: Arc<AtomicBool>,
 }
@@ -61,7 +57,7 @@ impl<const ONE: bool> Forks<ONE> {
     fn ends(&self, how: impl FnOnce(&Self, &mut At<'_, Top>) + 'static) {
         let this = Forks {
             parent: self.parent.clone(),
-            family: self.family,
+            member: self.member.clone(),
             ended: self.ended.clone(),
         };
         beside::<ONE>(move || {
@@ -89,7 +85,7 @@ struct KillsEverybody;
 impl Meets for KillsEverybody {
     const ENDS_ALL: bool = true;
     fn begin<const ONE: bool>(forks: &Forks<ONE>) {
-        forks.ends(|it, at| it.family.end_all(at))
+        forks.ends(|it, at| end_all(&it.member, at))
     }
 }
 /// The embedder, or the machine's stop.
@@ -121,12 +117,12 @@ fn a_fork_beside<W: Meets, const GOES_FIRST: bool, const ONE: bool>() {
         let child = its.fork(cx, makes_a_step::<ONE>);
         let forks = Forks {
             parent: cx.process().clone(),
-            family: its.family,
+            member: its.member().clone(),
             ended: Arc::new(AtomicBool::new(false)),
         };
         W::begin(&forks);
         let ended = forks.ended.load(Acquire);
-        if its.family.commit(&mut cx.at, child).is_ok() {
+        if its.commit(&mut cx.at, child).is_ok() {
             assert!(!ended, "a process forks after its end");
             CHILDREN.set([1, 0]);
             join_all::<ONE>();
@@ -157,14 +153,14 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
     let first = launch(kernel::<ONE>(), |cx, its| {
         let mut forks = |program| {
             let child = its.fork(cx, program);
-            let child = its.family.commit(&mut cx.at, child);
+            let child = its.commit(&mut cx.at, child);
             child.expect("nobody has ended anybody yet")
         };
-        (0..OTHERS).for_each(|_| drop(forks(makes_a_step::<ONE>)));
+        (0..OTHERS).for_each(|_| _ = forks(makes_a_step::<ONE>));
         let second = forks(|cx, its| {
             let child = its.fork(cx, makes_a_step::<ONE>);
             reach::<ONE>(1);
-            if its.family.commit(&mut cx.at, child).is_ok() {
+            if its.commit(&mut cx.at, child).is_ok() {
                 CHILDREN.set([1, 0])
             } else {
                 knows_of_its_end(cx)
@@ -176,7 +172,8 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
         beside::<ONE>(run_the_last::<ONE>);
         wait_for::<ONE>(1);
         if KILL {
-            beside::<ONE>(move || second.process.end(&mut top(), Kill::Asked))
+            let second = runs_where(its.member(), second).process;
+            beside::<ONE>(move || second.end(&mut top(), Kill::Asked))
         }
         leaves(cx, its)
     });
@@ -191,39 +188,43 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
     everybody_has_left(first, true)
 }
 
-/// Somebody sends everybody a signal while the first process forks. That ends nobody: a process counts as alive until its own thread
-/// has taken the signal. So nothing but the family's look stops a child that would never hear of it.
-fn a_signal_to_everybody<const ONE: bool>() {
+/// Process 1 sends its group a signal while its child 2 forks 3. No signal from in here does anything to process 1 itself. It ends
+/// nobody as it's sent: 2 counts as alive until its own thread has taken it, so [`commit`](Its::commit) looks for it. Otherwise 3
+/// would never hear of it.
+fn a_signal_to_a_group<const ONE: bool>() {
+    const ALL_IS_READY: u32 = 1;
+    const IT_IS_SENT: u32 = 2;
     CHILDREN.take();
-    HEARD.take();
     start::<ONE>(add);
-    let parent = launch(kernel::<ONE>(), |cx, its| {
-        let family = its.family;
-        let child = its.fork(cx, makes_a_step::<ONE>);
-        beside::<ONE>(|| family.tells_all(&mut top()));
-        let all = match family.commit(&mut cx.at, child) {
-            Ok(_) => vec![Told(1); 2],
-            Err(NoChild::Signal) => vec![Told(1)],
-            Err(NoChild::Killed) => unreachable!("nobody ends anybody"),
-        };
+    let first = launch(kernel::<ONE>(), |cx, its| {
+        its.forks(cx, |cx, its| {
+            let child = its.fork(cx, makes_a_step::<ONE>);
+            reach::<ONE>(ALL_IS_READY);
+            match its.commit(&mut cx.at, child) {
+                Ok(_) => CHILDREN.set([1, 0]),
+                Err(NotNow::Signal) => {}
+                Err(NotNow::Killed(_)) => unreachable!("nobody ends anybody as it's sent"),
+            }
+            wait_for::<ONE>(IT_IS_SENT)
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        wait_for::<ONE>(ALL_IS_READY);
+        quit_all(its.member(), &mut cx.at);
+        reach::<ONE>(IT_IS_SENT);
         join_all::<ONE>();
-        let told = family.who_was_told(&mut cx.at);
-        assert_eq!(told, all, "how often each of them was told");
-        if all.len() > 1 {
-            CHILDREN.set([1, 0]);
-            beside::<ONE>(run_the_last::<ONE>);
-            join_all::<ONE>()
+        beside::<ONE>(run_all::<ONE>);
+        join_all::<ONE>();
+        let [there, _] = CHILDREN.get();
+        for number in 2..=2 + there {
+            let pid = Pid::new(number).expect("a number");
+            let got = its.waits(cx, Whom::One(pid), WaitOptions::from_arg(0).expect("none"));
+            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT));
+            assert_eq!(got, of_it, "how each of the group has ended")
         }
         leaves(cx, its)
     });
-    run_all::<ONE>();
-    let [there, _] = CHILDREN.get();
-    assert_eq!(
-        HEARD.get(),
-        there,
-        "a child takes the signal before its first step"
-    );
-    everybody_has_left(parent, false)
+    run_the_first::<ONE>();
+    everybody_has_left(first, true)
 }
 
 /// As a job asks, which waits for that.

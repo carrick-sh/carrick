@@ -81,7 +81,7 @@ const SETUP: Setup = Setup {
 #[test]
 fn a_fork_looks_for_signals_to_many() {
     const IT: Signal = Signal::SIGQUIT;
-    alone("signal::tests::a_fork_looks_for_signals_to_many", || {
+    alone("signal::state::tests::a_fork_looks_for_signals_to_many", || {
         Fake::run(SETUP, |_, at, _| {
             for (to, stops) in [(To::Many, true), (To::Process, false), (To::Thread, false)] {
                 let it = OfProcess::<Fake>::new(at, Whose::Another).expect("memory");
@@ -135,7 +135,7 @@ impl Law for Nobody {
 /// The signal counts at the moment when a handler for it would run. By then the child has entered.
 #[test]
 fn a_child_comes_before_its_signal() {
-    alone("signal::tests::a_child_comes_before_its_signal", || {
+    alone("signal::state::tests::a_child_comes_before_its_signal", || {
         Fake::run(SETUP, |_, at, _| {
             let handlers = || Fake::counts()[Count::UnknownCall as usize];
             let it = OfProcess::<Fake>::new(at, Whose::First).expect("memory");
@@ -163,7 +163,7 @@ fn a_child_comes_before_its_signal() {
 /// `random_signals_do_what_linux_says` in the ladder runs the whole program.
 #[test]
 fn random_steps_do_what_linux_says() {
-    alone("signal::tests::random_steps_do_what_linux_says", || {
+    alone("signal::state::tests::random_steps_do_what_linux_says", || {
         // Both CPUs say the same, and the ladder checks that.
         let arch = TargetArch::X86_64;
         let case = slice_2(arch).find(|case| case.name == "signals");

@@ -1,10 +1,9 @@
 //! The model `families` of `SLICE2.md` section 5: processes that fork, become another program, end and are ended. Each
-//! scenario in `forks.rs` and `execs.rs` takes all orders of what it lets meet, or those with a few forced switches: its
-//! line there says which.
+//! scenario takes all orders of what it lets meet, or those with a few forced switches: its line says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
-//! `carrick-mem`'s own memory. Only the CPU, the scheduler and the personality are the model's: `machine.rs` and
-//! `family.rs`. Each loom thread is a CPU.
+//! `carrick-mem`'s own memory, and with Linux's own `family.rs` and `signal/state.rs`, compiled in here by their paths. Only the
+//! CPU, the scheduler and what is around those two are the model's: `machine.rs` and `family.rs`. Each loom thread is a CPU.
 //!
 //! **What it can't see:** memory's atomics, which aren't loom's, and an alert that is posted or read with a too weak order.
 //! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
@@ -13,8 +12,8 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to everybody beside a fork | `forks.rs` |
-//! | 14, an exit beside a fork, an exit or a wait of a relative | comes with F4, and so does Linux's own family |
+//! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to a group beside a fork | `forks.rs` |
+//! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | `execs.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -39,9 +38,35 @@ macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
     mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
 } }
 
+/// What `linux_family` and `signal` take from their own crate.
+mod instead {
+    /// As in `carrick_wire`, but its mistakes are in the list of `carrick-guest-linux`.
+    macro_rules! wrong {
+        ($name:ident) => {
+            carrick_wire::planted()
+                == carrick_wire::mistake_number(concat!("carrick_guest_linux::", stringify!($name)))
+        };
+    }
+    /// They need a fake CPU.
+    macro_rules! tests_beside {
+        () => {};
+    }
+    /// One at a time, so that others come in between.
+    macro_rules! fewer_in_the_model {
+        ($how_many:expr) => {
+            if $how_many > 1 { 1 } else { $how_many }
+        };
+    }
+    pub(super) use {fewer_in_the_model, tests_beside, wrong};
+}
+use instead::{fewer_in_the_model, tests_beside, wrong};
+
 mod execs;
+mod exits;
 mod family;
 mod forks;
+#[path = "../../../carrick-guest-linux/src/family.rs"]
+mod linux_family;
 mod machine;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(
@@ -51,6 +76,9 @@ mod machine;
     reason = "`carrick-sync`'s own scenarios use more of it"
 )]
 mod platform;
+#[path = "../../../carrick-guest-linux/src/signal/state.rs"]
+mod signal;
+use linux_family::Remains;
 
 /// Whoever is queued sees what was done before it.
 fn queues() -> Ordering {
