@@ -1,5 +1,6 @@
 //! What Docker makes of layers: `src/layers.rs`. And whether our own image is the same in each of its forms: `src/yardstick.rs`.
 
+#[cfg(target_os = "linux")]
 use carrick_ladder::{
     early::{Image, SLICES},
     folder::Folder,
@@ -8,6 +9,7 @@ use carrick_ladder::{
     programs::{self, TargetArch},
     yardstick,
 };
+#[cfg(target_os = "linux")]
 use std::{fs, io, io::Read, sync::Mutex};
 
 #[test]
@@ -29,6 +31,7 @@ fn docker_says_what_the_list_says() {
 }
 
 /// An image of [`BELOW`] and this layer, as Docker has it.
+#[cfg(target_os = "linux")]
 fn asked(odd: &Odd, arch: TargetArch) -> Result<(), String> {
     let docker = Linux::of_layers(arch, &[entries(BELOW), entries(odd.layer)]);
     match (docker, odd.docker) {
@@ -46,6 +49,7 @@ fn asked(odd: &Odd, arch: TargetArch) -> Result<(), String> {
 }
 
 /// All that is in it but for Docker's own, as [`Docker::Shows`] has it.
+#[cfg(target_os = "linux")]
 fn shown(image: &Linux) -> io::Result<String> {
     let folder = Folder::new("export")?;
     let path = folder.join("tar");
@@ -79,6 +83,7 @@ fn shown(image: &Linux) -> io::Result<String> {
     all.sort();
     Ok(all.join(" "))
 }
+#[cfg(target_os = "linux")]
 fn text_of(all: &[String], name: &str) -> String {
     let mut texts = all
         .iter()
@@ -166,7 +171,9 @@ fn a_folder_has_what_our_image_has() {
             let (what, mode, number) = &found[&entry.path];
             match &entry.what {
                 What::Same(first) => assert_eq!(*number, found[first].2, "{name} is another file"),
-                ours => assert_eq!(what, ours, "{name}"),
+                What::Folder | What::File(_) | What::Link(_) => {
+                    assert_eq!(what, &entry.what, "{name}")
+                }
             }
             let rights = mode & entry.mode.0;
             assert_eq!(rights, entry.mode.0, "{name} has the rights {mode:o}");

@@ -480,6 +480,10 @@ fn mark(path: &str) -> Entry {
 /// Linux can keep the rest. A Mac can't: its file system wants names that are text, and takes `Upper` and `upper` for one. So there only an
 /// [`archive`] has it all.
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it goes into an image, and nobody runs it from here"
+)]
 pub fn into_folder(entries: &[Entry], root: &Path) -> io::Result<()> {
     let at = |path: &[u8]| root.join(OsStr::from_bytes(path));
     for entry in entries {
