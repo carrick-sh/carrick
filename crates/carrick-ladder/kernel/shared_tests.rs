@@ -9,7 +9,7 @@ use crate::{
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
 use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{AccessError, NoFork, Ref};
+use carrick_mem::{AccessError, MapError, NoFork, Ref};
 use carrick_wire::Count;
 use core::{
     array,
@@ -58,6 +58,9 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "what_goes_in_one_stays_in_the_other" => alone(cx, what_goes_in_one_stays_in_the_other),
         "two_that_leave_one_list_at_once" => two_that_leave_one_list_at_once(cx),
         "two_neighbours_change_one_list_at_once" => two_neighbours_change_one_list_at_once(cx),
+        "a_child_reads_before_it_has_flushed" => a_child_reads_before_it_has_flushed(cx),
+        "three_generations_in_any_order" => alone(cx, three_generations_in_any_order),
+        "a_family_does_anything" => a_family_does_anything(cx),
         _ => return false,
     }
     true
@@ -1446,7 +1449,11 @@ pub fn a_fork_finds_each_open_page(cx: &mut Cx) {
     let at = |n: usize| place(n * 512 + 3);
     for round in 0..cx.rounds() {
         let parent = Active::own(cx);
+        // Another mapping in the same 2 MiB, written to each time as well.
+        let beside = |n: usize| place(n * 512 + 400);
         for n in 0..ALL.len() {
+            map(cx, &parent, Some(beside(n)), 1, WRITE).expect("room");
+            write(cx, &parent, beside(n), 1).expect("it may be written");
             map(cx, &parent, Some(at(n)), 2, WRITE).expect("room");
             // So the list isn't empty before the first of them.
             write(cx, &parent, va(at(n).get() + PAGE as u64), 1).expect("it may be written");
@@ -1469,30 +1476,36 @@ pub fn a_fork_finds_each_open_page(cx: &mut Cx) {
             if matches!(since, Right | RightWithoutAnEntry) {
                 protect(cx, &parent, one, Some(WRITE)).expect("it's mapped")
             }
-            write(cx, &parent, at(n), 2).expect("it may be written");
-            assert!(dares(at(n), 3), "it remembers that it may")
+            for at in [at(n), beside(n)] {
+                write(cx, &parent, at, 2).expect("it may be written");
+                assert!(dares(at, 3), "it remembers that it may")
+            }
         }
         let child = fork(cx, &parent);
         for (n, since) in ALL.into_iter().enumerate() {
-            assert!(
-                !dares(at(n), 4),
-                "a fork has left a page open since {since:?}"
-            );
-            write(cx, &parent, at(n), 5).expect("it may be written");
+            for at in [at(n), beside(n)] {
+                assert!(!dares(at, 4), "a fork has left a page open since {since:?}");
+                write(cx, &parent, at, 5).expect("it may be written");
+            }
         }
         drop(parent);
         let child = Active::new(child);
         for (n, since) in ALL.into_iter().enumerate() {
-            let was = read(cx, &child, at(n)).expect("it may be read").0;
-            assert_eq!(was, 3, "what the child has since {since:?}")
+            for at in [at(n), beside(n)] {
+                let was = read(cx, &child, at).expect("it may be read").0;
+                assert_eq!(was, 3, "what the child has since {since:?}")
+            }
         }
         drop(child);
         cx.drain();
         cx.round_done()
     }
 }
-/// One of two spaces takes pages away that both have, and the other one keeps them, with what is in them. It takes them out,
-/// maps something over them, or closes them, and does so with a part of 2 MiB, or with more than that.
+/// One of two spaces takes pages away that both have, and the other one keeps them, with what is in them. It takes them out, or
+/// maps something over them, in a part of 2 MiB, in all of it, or in more than that.
+///
+/// It needs a list of its own only where something stays beside them. What goes whole costs nothing, and gives back its page
+/// tables.
 fn what_goes_in_one_stays_in_the_other(cx: &mut Cx) {
     #[derive(Debug)]
     #[expect(dead_code, reason = "to say which it was")]
@@ -1511,13 +1524,17 @@ fn what_goes_in_one_stays_in_the_other(cx: &mut Cx) {
         out(Count::FrameOut, Count::FrameBack)
     };
     let nothing = frames(cx);
-    // Where it begins, how long it is, and how many of the lists have a page there.
-    for (first, len, lists) in [
-        (0, 1, 1),
-        (1, 511, 1),
-        (511, 2, 2),
-        (0, ALL, 3),
-        (2, 509, 0),
+    // Where it begins, how long it is, how many lists of its own that takes, and how many page tables go if there are any.
+    for (first, len, lists, tables) in [
+        (0, 1, 1, 0),
+        (1, 511, 1, 0),
+        (511, 2, 2, 0),
+        (2, 509, 0, 0),
+        // A whole one, one with a page on either side, two and a part, and all of them with the tables above theirs.
+        (512, 512, 0, 1),
+        (511, 514, 2, 1),
+        (0, 1025, 1, 2),
+        (0, ALL, 0, 5),
     ] {
         for over in [false, true] {
             for in_child in [false, true] {
@@ -1543,6 +1560,7 @@ fn what_goes_in_one_stays_in_the_other(cx: &mut Cx) {
                 };
                 Active::with(cx, changes, |cx, space| {
                     let gone = range(place(first), len);
+                    let there = frames(cx);
                     let copied = OneEach::counts()[Count::ListCopied as usize];
                     if over {
                         map(cx, space, Some(gone.start), len, WRITE).expect("room");
@@ -1551,6 +1569,13 @@ fn what_goes_in_one_stays_in_the_other(cx: &mut Cx) {
                     }
                     let copied = OneEach::counts()[Count::ListCopied as usize] - copied;
                     assert_eq!(copied, lists, "lists of its own: {name:?}");
+                    // The child has touched nothing, so it has no tables. All pages are the other one's too.
+                    let less = if in_child { 0 } else { tables };
+                    assert_eq!(
+                        frames(cx) + less,
+                        there + lists,
+                        "frames for that: {name:?}"
+                    );
                     for page in PAGES {
                         let was = read(cx, space, place(page)).ok().map(|(byte, _)| byte);
                         let want = match (goes(page), over) {
@@ -1669,6 +1694,224 @@ fn two_neighbours_change_one_list_at_once(cx: &mut Cx) {
         cx.meet();
         drop(child);
         cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// The child copies a page that its parent has too, or gives back all of its 2 MiB, and is about to flush. The parent writes to
+/// the page at that moment, on another CPU. Then the child runs there too, and still remembers the old page. It may not see what
+/// its parent has written. So the parent may not find yet that it has the page alone.
+fn a_child_reads_before_it_has_flushed(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("a parent writes while its child is about to flush");
+    let space = Active::shared(cx).leave();
+    let at = place(0);
+    let mut stays = (cx.cpu.0 == 0).then(|| FLUSH.stays(2 * cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| FLUSH.comes(2 * cx.rounds()));
+    for round in 0..2 * cx.rounds() {
+        let gives_back = round % 2 == 1;
+        let made = (cx.cpu.0 == 0).then(|| shared_page(cx, &space, 1));
+        let child = from_the_first(cx, made);
+        // Both CPUs know the page as the child has it.
+        let was = Active::with(cx, &child, |cx, space| see(cx, space, [0]));
+        assert_eq!(was, [1]);
+        cx.meet();
+        if let Some(flush) = &mut stays {
+            let there = Place::Counts(Count::Flush);
+            Active::with(cx, &child, |cx, space| {
+                OneEach::during(there, &mut || flush.stay(), || {
+                    if gives_back {
+                        unmap(cx, space, range(at, 1)).expect("room")
+                    } else {
+                        write(cx, space, at, 3).expect("it may be written");
+                    }
+                })
+            })
+        }
+        if let Some(flush) = &mut comes {
+            flush.wait();
+            fence(Acquire);
+            Active::with(cx, &space, |cx, space| {
+                write(cx, space, at, 2).expect("it may be written")
+            });
+            let was = Active::with(cx, &child, |_, _| glances(at));
+            flush.come();
+            let old = was.is_none_or(|was| was == 1);
+            assert!(old, "the child reads what its parent wrote")
+        }
+        cx.meet();
+        for (space, want) in [(&space, Some(2)), (&child, (!gives_back).then_some(3))] {
+            let was = Active::with(cx, space, |cx, space| read(cx, space, at).ok());
+            assert_eq!(was.map(|(byte, _)| byte), want, "a write got lost")
+        }
+        cx.meet();
+        drop(child);
+        cx.drain();
+        cx.meet();
+        if gives_back {
+            cx.round_done()
+        }
+    }
+}
+/// Every order of three.
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+/// A parent, its child, and the child's child have one list. Each writes to a page that all have and to one that only it writes
+/// to, and then they end, in every order. Nobody sees what another one wrote, not even when others have ended, and nothing stays
+/// behind.
+fn three_generations_in_any_order(cx: &mut Cx) {
+    let frames = |cx: &mut Cx| {
+        cx.drain();
+        out(Count::FrameOut, Count::FrameBack)
+    };
+    let nothing = frames(cx);
+    for writes in ORDERS {
+        for ends in ORDERS {
+            let first = Active::own(cx).leave();
+            let second = Active::with(cx, &first, |cx, space| {
+                map(cx, space, Some(place(0)), 4, WRITE).expect("room");
+                for page in 0..4 {
+                    write(cx, space, place(page), 1).expect("it may be written");
+                }
+                fork(cx, space)
+            });
+            let third = Active::with(cx, &second, |cx, space| fork(cx, space));
+            let mut all = [Some(first), Some(second), Some(third)];
+            // The first page is everybody's, and each has one of the other three.
+            let mut has = [[1; 4]; 3];
+            for who in writes {
+                let space = all[who].as_ref().expect("nobody has ended");
+                Active::with(cx, space, |cx, space| {
+                    for page in [0, who + 1] {
+                        has[who][page] = who as u8 + 2;
+                        write(cx, space, place(page), has[who][page]).expect("it may be written");
+                    }
+                })
+            }
+            for gone in ends {
+                for (space, has) in all.iter().zip(has) {
+                    let Some(space) = space else { continue };
+                    let was = Active::with(cx, space, |cx, space| see(cx, space, [0, 1, 2, 3]));
+                    assert_eq!(was, has, "written {writes:?}, ended {ends:?}");
+                }
+                all[gone] = None
+            }
+            assert_eq!(
+                frames(cx),
+                nothing,
+                "frames, written {writes:?}, ended {ends:?}"
+            )
+        }
+    }
+}
+/// Up to four spaces of one family, each beside a plain list of what it should have. Again and again one of them does something:
+/// it writes, forks, ends, or takes away, maps or closes any part of three times 2 MiB. In the end nothing is left.
+pub fn a_family_does_anything(cx: &mut Cx) {
+    family(cx, |cx, f| {
+        f(cx).expect("room");
+        true
+    })
+}
+/// Where `family` looks and writes: on both sides of each border that somebody may stop at.
+const LOOKS: [usize; 14] = [
+    0, 1, 63, 64, 300, 511, 512, 513, 700, 1023, 1024, 1025, 1500, 1535,
+];
+/// The same, and `during` says how each change is made, and whether it was. If there was no memory for one, nothing has changed.
+pub fn family(
+    cx: &mut Cx,
+    mut during: impl FnMut(&mut Cx, &mut dyn FnMut(&mut Cx) -> Result<(), MapError>) -> bool,
+) {
+    /// Whether it may be written, and what is in it. `None` if it isn't mapped.
+    type Has = [Option<(bool, u8)>; LOOKS.len()];
+    let steps = if cfg!(miri) { 12 } else { 60 };
+    for round in 0..cx.rounds() {
+        let first = Active::own(cx).leave();
+        let mut all: [Option<(Ref<Space>, Has)>; 4] =
+            [Some((first, [None; LOOKS.len()])), None, None, None];
+        for step in 1..=steps {
+            let who = cx.below(all.len());
+            let Some((space, mut has)) = all[who].take() else {
+                continue;
+            };
+            let new = cx.below(all.len());
+            let [one, other] = [(); 2].map(|()| cx.below(LOOKS.len()));
+            let (from, to) = (one.min(other), one.max(other));
+            // From one place that it looks at to behind another one, or all of it.
+            let (from, to) = if cx.below(4) == 0 {
+                (0, LOOKS.len() - 1)
+            } else {
+                (from, to)
+            };
+            let here = range(place(LOOKS[from]), LOOKS[to] + 1 - LOOKS[from]);
+            let what = cx.below(12);
+            let made = Active::with(cx, &space, |cx, space| {
+                match what {
+                    0..=2 => {
+                        let writes = cx.below(4) > 0;
+                        let rights = if writes { WRITE } else { READ };
+                        let done = during(cx, &mut |cx| {
+                            map(cx, space, Some(here.start), here.pages.0, rights).map(drop)
+                        });
+                        if done {
+                            has[from..=to].fill(Some((writes, 0)))
+                        }
+                    }
+                    3 | 4 => {
+                        if during(cx, &mut |cx| unmap(cx, space, here)) {
+                            has[from..=to].fill(None)
+                        }
+                    }
+                    // Only what is mapped as a whole, so that it doesn't stop in the middle.
+                    5 if has[from..=to].iter().all(Option::is_some) => {
+                        let writes = cx.below(2) == 0;
+                        let rights = if writes { WRITE } else { READ };
+                        // Between two of these places others may have cut a hole.
+                        let done = protect(cx, space, here, Some(rights));
+                        if done.is_ok() {
+                            let these = has[from..=to].iter_mut().flatten();
+                            these.for_each(|(may, _)| *may = writes)
+                        } else {
+                            // It has changed the first ones. What that is, `the_heap_grows_and_shrinks` asks.
+                            unmap(cx, space, range(place(0), 1536)).expect("room");
+                            has.fill(None)
+                        }
+                    }
+                    _ => {
+                        for _ in 0..1 + cx.below(4) {
+                            let n = cx.below(LOOKS.len());
+                            let wrote = write(cx, space, place(LOOKS[n]), step).is_ok();
+                            let may = has[n].is_some_and(|(may, _)| may);
+                            assert_eq!(wrote, may, "page {}, step {step} of {round}", LOOKS[n]);
+                            if let Some((true, byte)) = &mut has[n] {
+                                *byte = step
+                            }
+                        }
+                    }
+                }
+                for (n, page) in LOOKS.into_iter().enumerate() {
+                    let was = read(cx, space, place(page)).ok().map(|(byte, _)| byte);
+                    let want = has[n].map(|(_, byte)| byte);
+                    assert_eq!(was, want, "page {page} after step {step} of round {round}")
+                }
+                (new != who).then(|| fork(cx, space))
+            });
+            if let Some(made) = made {
+                all[new] = Some((made, has))
+            }
+            if cx.below(8) > 0 || all.iter().all(Option::is_none) {
+                all[who] = Some((space, has))
+            }
+        }
+        drop(all);
+        cx.drain();
+        cx.meet();
+        let left = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(left, 0, "a frame stayed behind in round {round}");
         cx.meet();
         cx.round_done()
     }

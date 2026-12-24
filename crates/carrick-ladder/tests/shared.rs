@@ -132,3 +132,15 @@ fn two_that_leave_one_list_at_once() {
 fn two_neighbours_change_one_list_at_once() {
     passes("two_neighbours_change_one_list_at_once", 5_000);
 }
+#[test]
+fn a_child_reads_before_it_has_flushed() {
+    passes("a_child_reads_before_it_has_flushed", 2_000);
+}
+#[test]
+fn three_generations_in_any_order() {
+    passes("three_generations_in_any_order", 20);
+}
+#[test]
+fn a_family_does_anything() {
+    passes("a_family_does_anything", 200);
+}

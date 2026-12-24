@@ -32,4 +32,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("what_goes_in_one_stays_in_the_other"),
     each_cpu("two_that_leave_one_list_at_once"),
     each_cpu("two_neighbours_change_one_list_at_once"),
+    each_cpu("a_child_reads_before_it_has_flushed"),
+    each_cpu("three_generations_in_any_order"),
+    each_cpu("a_family_does_anything"),
 ];
