@@ -1,0 +1,20 @@
+{
+  "program": "costs",
+  "arch": "aarch64",
+  "program_sha256": "f56ef7bd26003cef46221155eab4818114c954b74944910b57b498676c71d304",
+  "args": [
+    "pipe",
+    "100"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 22,
+  "stdout_sha256": "8eb725304389e99e8d2d65c23595709ff0322be643e034fade49323b6d6bc840",
+  "stdout": "every round went well\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
