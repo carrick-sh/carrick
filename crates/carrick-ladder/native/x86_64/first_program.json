@@ -15,5 +15,15 @@
   "stdout": "child: no such program is -2\nsecond: argument second_program\nsecond: argument one\nsecond: argument and two\nsecond: environment A=1\nsecond: its page has zeros\nparent: the child ended with 7\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      56,
+      59,
+      61
+    ],
+    "unnoticed": []
+  }
 }

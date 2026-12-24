@@ -174,20 +174,20 @@ fn read_for_ever(pipe: [u64; 2]) -> ! {
 fn child(busy: Busy, signal: u64, ready: u64, go_on: u64, never: [u64; 2]) -> ! {
     match busy {
         Computes => {
-            give(ready);
+            must(give(ready));
             loop {
                 core::hint::spin_loop()
             }
         }
         Reads => {
-            give(ready);
+            must(give(ready));
             read_for_ever(never)
         }
         Waits => {
             let grandchild = fork();
             if grandchild == 0 {
                 // It ends when process 1 closes its end.
-                give(ready);
+                must(give(ready));
                 take(go_on);
                 exit(4)
             }
@@ -204,7 +204,7 @@ fn child(busy: Busy, signal: u64, ready: u64, go_on: u64, never: [u64; 2]) -> ! 
         }
         Ignores => ignore(signal),
     }
-    give(ready);
+    must(give(ready));
     take(go_on);
     exit(3)
 }
@@ -236,7 +236,8 @@ fn kill_one(words: &[u8], busy: Busy, signal: u64) {
             [P_PID, it, info.as_mut_ptr() as u64, WEXITED_WNOWAIT],
         ));
     }
-    let answer = call(KILL, [it, signal]);
+    // Without it, a child that computes would never end.
+    let answer = must(call(KILL, [it, signal])) as i64;
     let told = |end| {
         told(words, signal, end);
         say(b"  kill answers ", answer);

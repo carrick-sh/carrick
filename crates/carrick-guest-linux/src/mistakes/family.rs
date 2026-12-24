@@ -7,6 +7,10 @@ carrick_wire::mistakes! {
     LivingIsNobody => ["carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
     /// A parent waits for one child, and gets the end of another one that ended first.
     AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
+    /// Two children have ended, and the first wait gets one of them with the other one's end.
+    TwoSwapTheirEnds => ["carrick-ladder storm" says "not how this one ended"];
+    /// A child ends, and its parent doesn't wake. Once another one ends it does, and then it sees both.
+    AnEndIsntSeen => ["carrick-ladder storm" says "somebody waits for what is there"];
     /// Several children have ended, and a wait for any of them takes the one that ended first. Linux takes the one that came
     /// to this parent first.
     WhoeverEndsFirstIsFirst => [
@@ -24,7 +28,8 @@ carrick_wire::mistakes! {
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [
         "carrick-ladder a_sleeper_gets_the_parent_before_its_orphans"
-        says "in the order in which they came"];
+            says "in the order in which they came",
+        "carrick-ladder storm" says "two children have one turn"];
     /// A process sees that it has no child left, and leaves in the next hold of the lock. In between it gets an orphan, whose
     /// number nobody gets back.
     LeavesAfterItsLastLook => ["carrick-guest-linux family::tests::two_that_leave_at_once"

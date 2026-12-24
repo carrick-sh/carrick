@@ -12,5 +12,23 @@
   "stdout": "output 1\n  mode 4480\n  links 1\n  user 0\n  group 0\n  which device 0\n  size 0\n  a block 4096\n  blocks 0\n  flags 1\n  closes on exec 0\n  the same file each time 1\n  the same file as the input 0\noutput 2\n  mode 4480\n  links 1\n  user 0\n  group 0\n  which device 0\n  size 0\n  a block 4096\n  blocks 0\n  flags 1\n  closes on exec 0\n  the same file each time 1\n  the same file as the input 0\nboth outputs are one file 0\nfstat, nowhere to tell -14\nfstat, missing -9\ndup 3\ndup 4\n  the first is the output 1\ndup, missing -9\nclose 3 0\nclose it again -9\ndup finds it again 3\nfrom 10 on 10\nfrom 3 on 5\nfrom 10 on 11\nfrom the limit on -22\nfrom the limit on, missing -9\ndup3 1 over 20 20\ndup3 1 over 10 10\n  now 10 is the output 1\ndup3 over itself -22\ndup3 over itself, missing -22\ndup3, missing -9\ndup3 over the limit -9\ndup3, no numbers at all -9\ndup3 over itself, by its low half -22\nfrom 30 on, by its low half 30\nfrom below 0 on -22\ndup3, wrong flags -22\nthe last number 1023\n  and then -24\n  from 500 on -24\n  dup, missing -9\n  dup3 1 over 700 700\n  close 600 0\n  from 601 on -24\n  from 500 on 600\ndup, with all closed 3\nclose_range, none are open 0\nclose_range, backwards -22\nclose_range, wrong flags -22\nclose_range 11 to 12, on exec 0\n  0\n  1\n  1\n  0\n  0\n  0\nclose_range 12 to 13 0\n  0\n  1\n  -9\n  -9\n  0\n  0\nclose_range 10, unshared 0\nclose_range from 15 on 0\n  -9\n  1\n  -9\n  -9\n  0\n  -9\nclose_range, no numbers at all 0\nclose_range from 3 on 0\n  -9\n  -9\n  -9\n  -9\n  -9\n  -9\nF_SETFD 0\n  now 1\n  a dup has 0\nF_DUPFD_CLOEXEC 4\n  has 1\ndup3 5\n  has 1\ndup3 over it 5\n  has 0\nF_SETFD, all but its bit 0\n  now 0\nF_SETFD, missing -9\nF_GETFD, missing -9\nthe input's flags 0\nF_SETFL 0\n  the input's flags 3072\nF_SETFL, an access mode 0\n  its dup's flags 0\nF_SETFL, missing -9\nF_SETFL, past the page cache -22\n  the input's flags 0\nF_SETFL, a signal when it's ready 0\nF_SETFL, an output 0\n  its flags 2049\n  and back 0\nan unknown command -22\nan unknown command, missing -9\nread, in the kernel's half -14\nread from an output -9\nread nothing from an output -9\nread, missing -9\ntwo pieces, one line\nwritev 21\nwritev, no pieces 0\nwritev, too many -22\nwritev, no list -14\nwritev, missing -9\nwritev to the input -9\nwritev, the last piece is nowhere -14\nwritev, a negative length -22\npoll finds 3\n  325\n  0\n  260\n  0\n  32\n  0\npoll, nobody 0\npoll, no list -14\npoll, over the limit -22\npoll, no time -14\npoll, no such time -22\npoll, a mask too short -22\npoll, no such time, and no mask -22\npoll, without a mask any length will do 0\npoll, nowhere for the rest of the time 0\npoll for a time 1\n  most of it is left 1\npoll, no mask -14\ndup2 1 over 7 7\n  F_SETFD 0\ndup2 over itself 7\n  closes on exec 1\ndup2 over itself, missing -9\ndup2 over the limit -9\npoll 1\n  finds 1\nclose the errors 0\nwrite there -9\nclose, missing -9\nclose, no number at all -9\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      7,
+      20,
+      32,
+      33,
+      72,
+      271,
+      292,
+      436
+    ],
+    "unnoticed": []
+  }
 }

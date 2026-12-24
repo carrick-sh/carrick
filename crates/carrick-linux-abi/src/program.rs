@@ -3,9 +3,10 @@
 //! The rules are the ELF specification's (System V ABI, chapter 5) and what real Linux does with a file.
 //! `tests/program.rs` asks it. Linux also runs some files that we refuse:
 //!
+//! - One that isn't ELF, and begins with `#!` and the path of an interpreter. Those come in slice 3.
 //! - One that doesn't say that it is 64-bit and little-endian, and one that really is for the 32-bit CPU of
 //!   the same family.
-//! - One that wants an interpreter. Those come with exec, in slice 3.
+//! - One that wants an interpreter. Those come in slice 3 too.
 //! - One that can go anywhere, and has addresses above 46 bits all the same. Linux puts its lowest part where it
 //!   likes. We add the same to all its addresses, whatever they are.
 //! - One where two parts have the same address, or share a page. There Linux gives the page the rights of

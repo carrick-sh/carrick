@@ -1,0 +1,44 @@
+{
+  "program": "schedaffinitysibling",
+  "arch": "x86_64",
+  "program_sha256": "4dd0b8316d4eb99445e2c9ed5fdb79c13df411705140794340afd6f116e2ca59",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 358,
+  "stdout_sha256": "c3b432be07935c3ff42aff735a748df5f00a2d1921ec53624aa47e6988f1cd94",
+  "stdout": "sibling_affinity_ok=true\ndistinct_masks_exercised=true\ncaller_mask_unchanged=true\nsibling_mask_from_caller=true\nsibling_mask_from_sibling=true\nleader_mask_from_sibling=true\ncaller_get_errno=0\nsibling_get_errno=0\nsame_mask_set_errno=0\nchanged_set_errno=0\ncaller_after_errno=0\nsibling_after_errno=0\nworker_get_errno=0\nworker_initial_errno=0\nleader_get_errno=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      39,
+      56,
+      158,
+      186,
+      203,
+      204
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      202,
+      218
+    ]
+  }
+}

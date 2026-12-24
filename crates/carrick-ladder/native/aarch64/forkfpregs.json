@@ -1,7 +1,7 @@
 {
   "program": "forkfpregs",
   "arch": "aarch64",
-  "program_sha256": "6ad1e723181bcd852694331c2a1d39667cde918456a117d1910d349254b592b2",
+  "program_sha256": "7c96f1121a13c6c1bec2af2f4aa7589393f7172e88647b8316a771bb580b7271",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,27 @@
   "stdout": "parent_low_ok=true\nparent_high_ok=true\nchild_low_preserved=true\nchild_high_preserved=true\nchild_ended_well=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }

@@ -1,6 +1,7 @@
 //! Threads and processes on this machine's real CPUs: `kernel/row_tests/threads.rs` says what each test does.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod machine;
@@ -28,6 +29,10 @@ fn two_threads_pass_a_token() {
     );
     // It's half and half. But a busy host may take one of the two CPUs away again and again.
     assert!(asleep.min(awake) > 1_000, "they never met in between");
+}
+#[test]
+fn a_sleeping_cpu_is_woken_once() {
+    passes("a_sleeping_cpu_is_woken_once", 10_000);
 }
 #[test]
 fn a_load_that_fails_ends_the_process() {

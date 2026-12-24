@@ -23,6 +23,12 @@ pub(crate) fn trace<S: Sys>(event: Event, a: u64, b: u64) {
     entry.b.store(b, Relaxed);
     ring.next.store(n + 1, Release);
 }
+/// How many notes this CPU has made.
+///
+/// Bare: a count, and the number of the next one.
+pub(crate) fn noted<S: Sys>() -> u64 {
+    ring(ThisCpu::<S>::mine()).next.load(Relaxed)
+}
 /// One more. If the thread moves meanwhile, it counts for the other CPU, and every sum is still right.
 pub(crate) fn count<S: Sys>(what: Count) {
     let counts = &ring(ThisCpu::<S>::mine()).counts;

@@ -4,14 +4,14 @@
 use carrick_machine::{GuestRam, OutsideRam};
 use carrick_wire::Gpa;
 use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         mpsc::{Receiver, TryRecvError, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BLOCK: u64 = 2 << 20;
@@ -201,6 +201,14 @@ impl Toy {
             }
         }
     }
+    /// Until one is in.
+    fn waits_for_a_cpu(&self) {
+        let start = Instant::now();
+        while self.stays.iter().all(|cpu| cpu.load(SeqCst) % 2 == 0) {
+            assert!(start.elapsed() < NEVER, "no CPU comes in any more");
+            thread::yield_now();
+        }
+    }
     /// A CPU comes in, translates what is there now, runs that, and leaves. `run` gets the version and the translation.
     fn stay<const N: usize>(
         &self,
@@ -274,11 +282,11 @@ fn wrote_returns_once_nobody_runs_the_old_code() {
 /// The same in whatever order it comes: two CPUs start and leave again and again, and two threads write. A CPU never
 /// runs what was there before a write that `wrote` has seen to.
 ///
-/// Whether a CPU gets in between is up to the host. So this notices a listener that doesn't wait only now and then, and
-/// the test above does each time.
+/// Where they meet is up to the host. So a writer waits until a CPU is in, and the writers go on until it has happened
+/// often enough that a write came while a CPU was running a translation. The test above has each step for certain.
 #[test]
 fn a_cpu_never_runs_what_was_replaced() {
-    const WRITES: u64 = 5_000;
+    const MEETINGS: u64 = 50;
     let code = [page(5), page(6)];
     let (ram, toy) = (ram(), Arc::new(Toy::default()));
     let its = toy.clone();
@@ -286,16 +294,26 @@ fn a_cpu_never_runs_what_was_replaced() {
     // For each writer, the last of its numbers that `wrote` has seen to.
     let done = [const { AtomicU64::new(0) }; 2];
     let over = AtomicBool::new(false);
-    let stale = AtomicU64::new(0);
-    thread::scope(|s| {
-        let (ram, toy, done, over, stale) = (&ram, &toy, &done, &over, &stale);
+    let (met, stale) = (AtomicU64::new(0), AtomicU64::new(0));
+    let writes = thread::scope(|s| {
+        let (ram, toy, done, over) = (&ram, &toy, &done, &over);
+        let (met, stale) = (&met, &stale);
         let writers = [0, 1].map(|w| {
             s.spawn(move || {
-                for n in 1..=WRITES {
+                let mut n = 0;
+                while met.load(SeqCst) < MEETINGS {
+                    toy.waits_for_a_cpu();
+                    n += 1;
+                    let version = toy.version.load(SeqCst);
                     put(ram, code[w], n);
                     ram.wrote(code[w], 8);
+                    let heard = toy.version.load(SeqCst) > version;
+                    assert!(heard, "not each was heard");
                     done[w].store(n, SeqCst);
+                    // A host with one CPU lets the others go on here, and below.
+                    thread::yield_now();
                 }
+                n
             })
         });
         for cpu in [0, 1] {
@@ -307,21 +325,24 @@ fn a_cpu_never_runs_what_was_replaced() {
                             let old = (translation.iter().zip(wanted)).any(|(&n, d)| n < d);
                             stale.fetch_add(old.into(), SeqCst);
                             if toy.version.load(SeqCst) != version {
+                                met.fetch_add(1, SeqCst);
                                 break;
                             }
+                            thread::yield_now();
                         }
                     });
                     thread::yield_now();
                 }
             });
         }
-        for writer in writers {
-            writer.join().unwrap();
-        }
+        let writes = writers.map(|writer| writer.join());
+        // Also if one has failed, or the CPUs would go on for ever.
         over.store(true, SeqCst);
+        writes.map(|n| n.unwrap_or_else(|why| resume_unwind(why)))
     });
-    assert_eq!(code.map(|at| get(&ram, at)), [WRITES; 2]);
-    assert_eq!(toy.version.load(SeqCst), 2 * WRITES, "not each was heard");
+    assert_eq!(code.map(|at| get(&ram, at)), writes);
+    let heard = toy.version.load(SeqCst);
+    assert_eq!(heard, writes[0] + writes[1], "not each was heard");
     let stale = stale.into_inner();
     assert_eq!(stale, 0, "so often a CPU ran what was replaced");
 }

@@ -166,7 +166,7 @@ fn try_to_launch<S: Sys>(
     payload: Result<Bytes<S>, NoMemory>,
     stdio: &mut Stdio<S>,
 ) -> Result<Ref<Process<S>>, StartError> {
-    let payload = payload?;
+    let payload = payload?.share(at)?;
     open(at, kernel, command.stdio, stdio)?;
     let what = Launch {
         personality: command.personality,
