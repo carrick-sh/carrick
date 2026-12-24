@@ -5,7 +5,7 @@
 //! other flags than TIMER_ABSTIME.
 //!
 //! - `clock_nanosleep` asks about sleeps that nobody disturbs.
-//! - `clock_nanosleep threads` asks about the clock of the process, which only goes on while a thread of it works.
+//! - `clock_nanosleep threads` asks about the clocks of processes and threads, which only go on while somebody works.
 //! - `clock_nanosleep signals` asks what a handler makes of a sleep, and what the time that is left is.
 //!
 //! How long a sleep has been is only asked against the least: nobody knows how much longer it takes. The clocks that wake a machine
@@ -35,6 +35,14 @@ const THREAD: u64 = 3;
 const BOOTTIME: u64 = 7;
 const TAI: u64 = 11;
 const ABSOLUTE: u64 = 1;
+/// The clock of a process, as clock_getcpuclockid(3) gives it. The pages don't say what is in the number. Real Linux with glibc does.
+const fn of_process(process: u64) -> u64 {
+    !process << 3 | 2
+}
+/// The clock of a thread, as pthread_getcpuclockid(3) gives it.
+const fn of_thread(thread: u64) -> u64 {
+    !thread << 3 | 6
+}
 const EACH: [(&[u8], u64); 4] = [
     (b"  CLOCK_REALTIME ", REALTIME),
     (b"  CLOCK_MONOTONIC ", MONOTONIC),
@@ -133,6 +141,29 @@ fn clocks() {
         );
     }
 }
+fn clocks_of_processes() {
+    title(b"clocks of processes and threads, and no time");
+    let (process, thread) = (must(call(GETPID, [])), must(call(GETTID, [])));
+    let child = fork();
+    if child == 0 {
+        exit(0)
+    }
+    ended(child, 0);
+    for (words, clock) in [
+        (&b"  this process "[..], of_process(process)),
+        (b"  process 0, which is this one ", of_process(0)),
+        (b"  a process that has gone ", of_process(child)),
+        (b"  this thread ", of_thread(thread)),
+        (b"  thread 0, which is this one ", of_thread(0)),
+        (b"  a thread that has gone ", of_thread(child)),
+    ] {
+        say(words, sleep(clock, ABSOLUTE, &[0, 0], 0));
+        say(
+            b"    a time that there isn't ",
+            sleep(clock, ABSOLUTE, &[-1, 0], 0),
+        );
+    }
+}
 fn flags() {
     title(b"each other flag, for a time that is over by the clock, and not from now on");
     // Whoever takes it for a time from now on sleeps for a millisecond, and says so.
@@ -183,7 +214,19 @@ fn mistakes() {
     );
 }
 
-/// One thread sleeps, and another one works.
+/// This thread sleeps for 5 milliseconds of this clock, and then until it's so late by it.
+fn sleeps_by(clock: u64) {
+    let begin = now(clock);
+    say(b"  ", sleep(clock, 0, &time(5 * MILLISECOND), 0));
+    say(
+        b"    so much has passed ",
+        (now(clock) - begin >= 5 * MILLISECOND).into(),
+    );
+    let end = now(clock) + 5 * MILLISECOND;
+    say(b"  TIMER_ABSTIME ", sleep(clock, ABSOLUTE, &time(end), 0));
+    say(b"    it's so late ", (now(clock) >= end).into());
+}
+/// One thread sleeps, and another one works. Then it's a child that works.
 fn threads() {
     static WORKS: AtomicU32 = AtomicU32::new(1);
     extern "C" fn works(_: u64) {
@@ -193,17 +236,23 @@ fn threads() {
     }
     title(b"another thread works, and this one sleeps for 5 milliseconds of its process's time");
     let thread = Thread::new(works, 0);
-    let begin = now(PROCESS);
-    say(b"  ", sleep(PROCESS, 0, &time(5 * MILLISECOND), 0));
-    say(
-        b"    so much has passed ",
-        (now(PROCESS) - begin >= 5 * MILLISECOND).into(),
-    );
-    let end = now(PROCESS) + 5 * MILLISECOND;
-    say(b"  TIMER_ABSTIME ", sleep(PROCESS, ABSOLUTE, &time(end), 0));
-    say(b"    it's so late ", (now(PROCESS) >= end).into());
+    sleeps_by(PROCESS);
+    title(b"by the clock of that thread");
+    sleeps_by(of_thread(thread.id));
     WORKS.store(0, Ordering::Relaxed);
     thread.join();
+    title(b"a child works, and this one sleeps by its clock");
+    let enough = Together::new();
+    let child = fork();
+    if child == 0 {
+        while enough.get() == 0 {
+            core::hint::spin_loop();
+        }
+        exit(0)
+    }
+    sleeps_by(of_process(child));
+    enough.add();
+    ended(child, 0);
 }
 
 /// So long that a signal comes before for sure.
@@ -221,7 +270,11 @@ fn signals() {
             ..Action::heard(flags)
         }
         .set(SIGUSR1);
-        for (words, clock) in EACH {
+        // Nobody works, so the clock of this process stands still.
+        for (words, clock) in EACH
+            .into_iter()
+            .chain([(&b"  CLOCK_PROCESS_CPUTIME_ID "[..], PROCESS)])
+        {
             title(words);
             let disturbed = |flags: u64, time: Time, left: u64| {
                 let caller = Caller::new(SIGUSR1);
@@ -235,8 +288,10 @@ fn signals() {
                 disturbed(0, LONG, &raw mut left as u64),
             );
             // Linux gives each sleep some slack. So a moment after its beginning, a bit more may be left than anybody has asked for.
-            let whole = (900..=1000).contains(&left[0]) && (0..SECOND).contains(&left[1]);
-            say(b"      nearly all of it is left ", whole.into());
+            let whole = |left: Time| {
+                ((900..=1000).contains(&left[0]) && (0..SECOND).contains(&left[1])).into()
+            };
+            say(b"      nearly all of it is left ", whole(left));
             say(
                 b"    nobody wants to know what is left ",
                 disturbed(0, LONG, 0),
@@ -245,6 +300,13 @@ fn signals() {
                 b"    what is left goes nowhere ",
                 disturbed(0, LONG, NOWHERE),
             );
+            let mut both = LONG;
+            let place = &raw mut both as u64;
+            let caller = Caller::new(SIGUSR1);
+            let answer = call(CLOCK_NANOSLEEP, [clock, 0, place, place]);
+            caller.enough();
+            say(b"    both times have one place ", answer);
+            say(b"      nearly all of it is left ", whole(both));
             let mut left = UNKNOWN;
             let end = time(now(clock) + 1000 * SECOND);
             say(
@@ -312,6 +374,7 @@ fn main(start: Start) {
         b"" => {
             each_clock();
             clocks();
+            clocks_of_processes();
             flags();
             mistakes();
         }
