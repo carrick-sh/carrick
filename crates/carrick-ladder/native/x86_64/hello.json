@@ -14,7 +14,7 @@
   "stderr_sha256": "92ee5f57107a584f0d09245e5c699ab70b5b1d0a31bb663bc0e471cdef852c25",
   "stderr": "hello stderr\n",
   "refused": {
-    "by_sha256": "6a50d85c73d59e7b07dd4c82717cc7f20235826727f7819d7b2eee7cea5728a5",
+    "by_sha256": "553ad994ef2e4cb4187e8f540f2b7a79edbfdfb0cead5e1c329d7a5779934749",
     "noticed": [
       1
     ],

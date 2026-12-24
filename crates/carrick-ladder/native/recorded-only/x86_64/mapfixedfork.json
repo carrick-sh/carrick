@@ -2,9 +2,9 @@
   "program": "mapfixedfork",
   "arch": "x86_64",
   "program_sha256": "43cc9913ede40098c9a459971b0d9e10633084acb6acfdbd352c81c0f92b49a2",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
-    "runner_sha256": "3b872779ea7f48575f1b35427f000b4d962ecd9f9689a22a803294a369b0d332",
+    "runner_sha256": "7c68819c64ceace8d86680d1b1f5346f3d53802c21f4b3063260a7b894356cf3",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "6a50d85c73d59e7b07dd4c82717cc7f20235826727f7819d7b2eee7cea5728a5",
+    "by_sha256": "553ad994ef2e4cb4187e8f540f2b7a79edbfdfb0cead5e1c329d7a5779934749",
     "noticed": [
       0,
       1,
