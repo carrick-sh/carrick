@@ -97,8 +97,9 @@ pub fn no_lock_is_held(what: &str) {
 pub struct Seat {
     pub(super) saved: UnsafeCell<Option<Thread>>,
     pub(super) queued: AtomicBool,
-    /// Another thread may run between the gate's lock opening and `queue`.
-    run_queue: AtomicUsize,
+    /// Another thread may run between the gate's lock opening and `queue`, and right after `queue`. By then this thread may
+    /// have ended, and its seat with it.
+    run_queue: Arc<AtomicUsize>,
     /// Each CPU, for this thread's sake. An interrupt that comes to another than the thread's helps nobody.
     interrupted: [AtomicBool; 2],
     on: OnCpu<Number>,
@@ -115,7 +116,7 @@ impl Seat {
         Seat {
             saved: UnsafeCell::new(None),
             queued: AtomicBool::new(false),
-            run_queue: AtomicUsize::new(0),
+            run_queue: Arc::new(AtomicUsize::new(0)),
             interrupted: [(); 2].map(|_| AtomicBool::new(false)),
             on: OnCpu::new(Number(AtomicU32::new(0))),
             thread: OnceCell::new(),
@@ -221,17 +222,18 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
     }
     unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
-        // SAFETY: here a word lives as long as its `World`.
+        // SAFETY: whoever is claimed or new doesn't run before `queued` below says that it may, so it can't have ended.
         let seat = unsafe { &*seat };
-        seat.run_queue.fetch_add(1, AcqRel);
+        let run_queue = seat.run_queue.clone();
+        run_queue.fetch_add(1, AcqRel);
         // SAFETY: loom checks it.
         let thread = seat.saved.with(|s| unsafe { (*s).clone() });
         let thread = thread.expect("I5: queued before its registers were saved");
         // From here on it may run, and save them again.
         assert!(!seat.queued.swap(true, queues()), "I5: queued twice");
         thread.unpark();
-        // It may run, and wait again, before we go on.
-        seat.run_queue.fetch_add(1, AcqRel);
+        // It may run, and wait again or end, before we go on.
+        run_queue.fetch_add(1, AcqRel);
     }
     fn nudge(seat: &Seat) {
         let CpuId(cpu) = seat.on.to_interrupt();

@@ -600,6 +600,7 @@ fn passes_enforces_every_test_rule() {
     // TestRule::Fatal: passes refuses tests that are meant to halt with FATAL.
     for fatal in [
         "stack_overflow_is_caught",
+        "a_stack_that_has_gone_is_named",
         "null_write_before_any_space_faults",
         "control_flush_without_flush",
         "control_code_without_publish",

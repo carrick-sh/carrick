@@ -614,7 +614,7 @@ impl<S: Sys> Space<S> {
             S::A::cpu().set_space((&raw const *self).cast());
         }
     }
-    /// This CPU has no user addresses now, so nobody needs to interrupt it for a flush.
+    /// This CPU has no user addresses now, so no program's flush needs to interrupt it.
     pub fn deactivate() {
         S::A::activate_kernel();
         // SAFETY: that was just now, on this CPU.
