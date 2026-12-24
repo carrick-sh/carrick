@@ -410,6 +410,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
+                    Err(AccessError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
                         // Only a test wants that. Somebody else ends the process just before this thread can.

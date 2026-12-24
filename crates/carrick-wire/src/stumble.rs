@@ -53,6 +53,8 @@ pub enum Noted {
     NoPage,
     /// This thread's process was ended because there was no memory.
     Ended,
+    /// This thread's process was to be ended because there was no memory, and somebody else had ended it before.
+    EndedBefore,
     /// This thread's call has answered that there is no memory, and that was so. A call may say ENOMEM about something else,
     /// and that is no note.
     Refused,
@@ -70,6 +72,7 @@ impl Noted {
             Noted::Stumbled,
             Noted::NoPage,
             Noted::Ended,
+            Noted::EndedBefore,
             Noted::Refused,
             Noted::Answered,
         ];
@@ -84,6 +87,7 @@ impl Noted {
             Noted::Refused => 4,
             Noted::Answered => 5,
             Noted::Queued => 6,
+            Noted::EndedBefore => 7,
         }
     }
 }
@@ -372,7 +376,7 @@ struct Row {
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 5);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 104 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
+    size_of::<Stumbling>() == 112 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}

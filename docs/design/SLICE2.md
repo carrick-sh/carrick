@@ -834,7 +834,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 | Who asks | What may come of it |
 |---|---|
 | a launch | `StartError::NoMemory` |
-| a fault, or a call that needs a page of its program | that process ends as `OutOfMemory`, and no other |
+| a fault, or a call that needs a page of its program | that process ends as `OutOfMemory`, and no other. If a signal has ended it just before, the kernel notes that, and the run is as on Linux |
 | `clone`, `poll` | ENOMEM |
 | `pipe`, `dup`, `fcntl` | ENOMEM. A call that fails anyway, or that copies a number over itself, says what it always says |
 | a write into a pipe | ENOMEM, or the count of what has gone in already |
@@ -851,7 +851,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 - **`try_now` is left out,** though D3 names it. Its "no" is an answer that a program sees, such as `wait4` with `WNOHANG`. So only programs that go on asking can take it, and `exitfork` is one. `wait_any` has no hook either. So far only its own tests use it.
 - **What runs out and isn't memory** has no hook: the numbers of threads, streams and requests, and the addresses for stacks.
 
-*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `whatever_is_taken_has_a_place`, over what `costs` does. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `OnlyLaunchesStumble`, `NamesOfTheFirstLaunch`, `APieceComesUnasked`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`, `GrantOutsideLock`.
+*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `a_signal_may_come_before_the_end`, over children of `carries`. `whatever_is_taken_has_a_place`, over what `costs` does. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `OnlyLaunchesStumble`, `NamesOfTheFirstLaunch`, `APieceComesUnasked`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryEndsNobody`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`, `GrantOutsideLock`.
 
 *Done when* both tests pass, on KVM in each pull request and on the m4. If that takes too long, every place runs at night and a sample from a printed seed in the pull request.
 

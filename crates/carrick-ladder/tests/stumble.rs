@@ -15,8 +15,9 @@
 //! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
 //!
 //! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
-//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. A call says ENOMEM, if it's one that
-//! may, and has done nothing. How the program goes on after that is in [`AFTER`].
+//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. If a signal has ended it just before, the
+//! kernel says that too, and then the run is as on Linux. A call says ENOMEM, if it's one that may, and has done nothing. How the
+//! program goes on after that is in [`AFTER`].
 //!
 //! **More than once in one run.** Each program also runs with memory that is missing for good, from one place on. And with
 //! waits that take a while at every place, and at one of 8, of 64 or of 512. A long program has time for only one of these, by
@@ -258,7 +259,7 @@ impl Stumbles {
         let is_lost = |note: Note| match note.what {
             Noted::Ended | Noted::Refused => true,
             Noted::Answered => does_a_part(note.doing),
-            Noted::Stumbled | Noted::NoPage | Noted::Queued => false,
+            Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };
         let mut notes = self.test().notes();
         notes.any(|note| note.who > 1 && is_lost(note))
@@ -422,6 +423,8 @@ enum Came {
     NotStarted,
     /// A program needed the page, so it was ended.
     Ended,
+    /// A program needed the page, and somebody else had just ended it. So that's an end which it has on Linux too.
+    EndedBefore,
     /// A call has said ENOMEM.
     Refused,
     /// The call answers what it always does. It had asked for memory in case it needs some.
@@ -590,6 +593,8 @@ impl Ran {
         let Note { who, doing, .. } = *first;
         let same = |what| Note { what, ..*first };
         let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        // Without the last word, a program goes on without its page.
+        let was_ended = came == [same(Noted::NoPage), same(Noted::EndedBefore)];
         // `execve` can also lack a page of the new program, and the old one goes on.
         let of_the_new_one =
             is_an_execve(doing) && came == [same(Noted::NoPage), same(Noted::Refused)];
@@ -601,6 +606,7 @@ impl Ran {
                 Came::NotStarted
             }
             Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
@@ -609,6 +615,7 @@ impl Ran {
                     Came::Nothing | Came::Part => answers,
                     Came::NotStarted
                     | Came::Ended
+                    | Came::EndedBefore
                     | Came::Queued
                     | Came::Anyway
                     | Came::Missed
@@ -641,7 +648,7 @@ impl Ran {
         };
         let is_right = match came {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
-            Came::Nothing => return self.is_as_on_linux(program),
+            Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
@@ -1119,6 +1126,10 @@ fn a_signal_may_come_before_the_end() {
             *came_of_it.entry((came, who % 2)).or_insert(0) += 1
         }
         println!("{came_of_it:?}");
+        for (signal, odd) in [("SIGTERM", 0), ("SIGKILL", 1)] {
+            let has_come = came_of_it.contains_key(&(Came::EndedBefore, odd));
+            assert!(has_come, "{signal} never came first: {came_of_it:?}")
+        }
     })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.

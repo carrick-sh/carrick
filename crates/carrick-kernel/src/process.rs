@@ -388,13 +388,18 @@ impl<S: Sys> Members<S> {
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
-        let Some(thread) = self.thread.as_ref().filter(|_| first) else {
+        let Some(thread) = &self.thread else {
             return;
         };
         if end.how == How::OutOfMemory {
-            thread.errand.note(Noted::Ended)
+            let noted = if first {
+                Noted::Ended
+            } else {
+                Noted::EndedBefore
+            };
+            thread.errand.note(noted)
         }
-        if !wrong!(KillTellsNobody) {
+        if first && !wrong!(KillTellsNobody) {
             thread.kill(at)
         }
     }
