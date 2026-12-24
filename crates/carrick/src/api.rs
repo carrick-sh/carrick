@@ -691,6 +691,7 @@ mod tests {
     use super::*;
     use crate::jobs::Pipe;
     use carrick_bare::{
+        HangLimit,
         peer::{COMMAND_LEN, Step, data},
         zeros,
     };
@@ -700,7 +701,7 @@ mod tests {
 
     const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
-    const LIMIT: Duration = Duration::from_secs(20);
+    const LIMIT: HangLimit = HangLimit::secs(20);
 
     static KERNEL: LazyLock<Vec<u8>> =
         LazyLock::new(|| carrick_bare::build_kernel("carrick-bare", "peer"));
@@ -708,7 +709,7 @@ mod tests {
         Machine::builder(System::from_kernel_file(KERNEL.clone())).memory(RAM)
     }
     fn machine() -> Machine {
-        builder().start(LIMIT / 2).expect("a machine")
+        builder().start(LIMIT.time() / 2).expect("a machine")
     }
     /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
     /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.
@@ -799,7 +800,9 @@ mod tests {
     fn a_panic_in_the_bell_is_an_error() {
         alone(|| {
             let start = |rings| {
-                builder().start_with(LIMIT, |link| Arc::new(Loose(link, Mutex::new(rings))))
+                builder().start_with(LIMIT.time(), |link| {
+                    Arc::new(Loose(link, Mutex::new(rings)))
+                })
             };
             // Before the kernel is up.
             fell_off(start(0).err().expect("nobody has rung"));
@@ -864,7 +867,7 @@ mod tests {
     #[test]
     fn a_machine_can_have_so_much_memory_and_no_more() {
         alone(|| {
-            let with = |bytes| builder().memory(bytes).start(LIMIT / 2);
+            let with = |bytes| builder().memory(bytes).start(LIMIT.time() / 2);
             let most = |bytes| match with(bytes).err() {
                 Some(Error::TooMuchMemory { most }) => most,
                 other => panic!("{bytes:#x} bytes: {other:?}"),
@@ -891,7 +894,7 @@ mod tests {
         };
         alone(move || {
             handle(nothing as extern "C" fn(i32) as usize);
-            let why = builder().start(LIMIT / 2).err();
+            let why = builder().start(LIMIT.time() / 2).err();
             handle(libc::SIG_DFL);
             assert!(
                 matches!(why, Some(Error::SignalInUse(libc::SIGSTKFLT))),
@@ -906,7 +909,7 @@ mod tests {
     fn a_second_machine_is_refused_by_name() {
         alone(|| {
             let first = machine();
-            let why = builder().start(LIMIT / 2).err();
+            let why = builder().start(LIMIT.time() / 2).err();
             assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
             first.shutdown(Duration::ZERO).expect("it stops");
             machine().shutdown(Duration::ZERO).expect("it stops");
