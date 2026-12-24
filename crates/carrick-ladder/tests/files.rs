@@ -129,7 +129,9 @@ fn folder_of_links(packer: &mut Packer<'_>, path: &str, names: &[String]) {
 fn mapped(file: &File) -> ImageBytes {
     let there = FakeCpu::map_image(file);
     let len = there.end.0 - there.start.0;
-    ImageBytes::new::<Fake>(there.start, len).expect("it's in its area")
+    // SAFETY: it was mapped just now.
+    let bytes = unsafe { ImageBytes::new::<Fake>(there.start, len) };
+    bytes.expect("it's in its area")
 }
 fn root_of(image: &Image) -> Node {
     Node::root_of(mapped(image.file())).expect("a good image")
@@ -213,7 +215,8 @@ impl Many {
     fn mapped(&self) -> impl Iterator<Item = ImageBytes> {
         let first = FakeCpu::map_image(&self.file).start.0;
         (0..self.many).map(move |nr| {
-            let image = ImageBytes::new::<Fake>(Gpa(first + nr * BLOCK), BLOCK);
+            // SAFETY: the file has `many` blocks, and all of it was mapped just now.
+            let image = unsafe { ImageBytes::new::<Fake>(Gpa(first + nr * BLOCK), BLOCK) };
             image.expect("it's in its area")
         })
     }
@@ -816,8 +819,8 @@ fn a_zero_in_a_link_is_damage() {
 /// Programs compare the numbers of two files' trees to see whether they are one file.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
-fn each_image_has_another_number() {
-    in_the_kernel("each_image_has_another_number", |cx| {
+fn a_tree_has_its_images_number() {
+    in_the_kernel("a_tree_has_its_images_number", |cx| {
         let long = vec![1; BLOCK as usize];
         let first = root_of(&packed(|packer| {
             packer.file(&at("/long"), ABOUT, here(&long)).expect("new")

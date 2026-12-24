@@ -199,24 +199,23 @@ fn a_program_reads_its_image() {
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
-/// The CPUs are in the middle of programs that never call the kernel, and none of them has to leave the guest for it. Each
-/// image is there before its program can look.
+/// One CPU is in the middle of a program that never calls the kernel, and it goes on while the machine gets more and more
+/// images. Each is there before a program on the other CPU can look. That CPU has to be free: nobody takes one away from a
+/// program that computes.
 #[test]
 fn an_image_comes_while_programs_run() {
     alone(|| {
         let machine = machine();
-        let all = busy(&machine);
+        let computes = machine.run(program("toy_spins")).expect("a launch");
+        computes.loaded().expect("it runs");
         for n in 0..20 {
             let text = format!("image number {n}\n");
             let running = machine.run(reads(&image(text.as_bytes())));
             let output = running.expect("a launch").wait_with_output();
             is(&output.expect("it ends").stdout.bytes, text.as_bytes());
         }
-        for running in all {
-            running.kill().expect("the kernel hears it");
-            let output = running.wait_with_output().expect("it was running");
-            assert_eq!(output.end, KILLED);
-        }
+        computes.kill().expect("the kernel hears it");
+        assert_eq!(computes.wait().expect("it was running"), KILLED);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }

@@ -318,10 +318,10 @@ pub struct LaunchSpec {
     /// Its descriptor 2.
     pub stderr: Stdio,
     /// The files that it starts with: a packed image, as `carrick-linux` makes them. Programs of the same file share it, and
-    /// none of them can change it.
+    /// none of them can change it. No Linux program finds it yet: that comes with the calls that open files.
     ///
-    /// The machine maps the file, and keeps it mapped until it stops, also after the last program of the image. All images of
-    /// a machine have 16 GiB together.
+    /// The machine maps the file, and keeps it mapped until it stops, also after the last program of the image, and if the launch
+    /// fails. All images of a machine have 16 GiB together.
     ///
     /// **Nobody may write to the file or shorten it in all that time.** That can end this whole process. The file may be
     /// deleted.
@@ -536,7 +536,8 @@ pub enum Error {
         /// In bytes. For a Linux program, that is its file, its arguments and its environment together.
         most: usize,
     },
-    /// The file isn't a packed image: those are whole blocks of 2 MiB.
+    /// The file isn't a packed image: those are whole blocks of 2 MiB. Or it has another length than when this machine mapped
+    /// it. Nobody has looked at its bytes for this: whether they are an image is for the kernel to say.
     BadImage,
     /// This image doesn't fit into the machine beside the others that it has. Together they can have so much.
     ImagesTooBig {
@@ -606,7 +607,7 @@ impl fmt::Display for Error {
             Error::BadKernel(why) => write!(f, "the kernel file is no good: {why:?}"),
             Error::TooBig { most } => write!(f, "the payload has more than {most} bytes"),
             Error::BadImage => {
-                f.write_str("the image is no packed file: it isn't whole blocks of 2 MiB")
+                f.write_str("the image isn't whole blocks of 2 MiB, or its length has changed")
             }
             Error::ImagesTooBig { most } => {
                 write!(
@@ -695,7 +696,7 @@ mod tests {
     };
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
-    use std::sync::LazyLock;
+    use std::{env, fs, process, sync::LazyLock};
 
     const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
@@ -1007,6 +1008,28 @@ mod tests {
             };
             assert!(most <= 16 << 30, "{most:#x}");
             drop(with(2 << 20).expect("it was launched"));
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+    /// Whoever changes a file that is mapped breaks a promise. If the length tells, the next launch does too.
+    #[test]
+    fn a_file_that_has_changed_is_an_error() {
+        alone(|| {
+            let machine = machine();
+            let path = env::temp_dir().join(format!("carrick-changes-{}", process::id()));
+            let mut new = File::options();
+            let file = new.read(true).write(true).create_new(true).open(&path);
+            let file = file.expect("a new file");
+            fs::remove_file(path).expect("its name");
+            file.set_len(2 << 20).expect("a file with a hole");
+            machine.image_at(&file).expect("there's room");
+            // A longer one takes nothing away from the machine.
+            file.set_len(4 << 20).expect("a longer hole");
+            let why = machine.image_at(&file).err();
+            assert!(
+                matches!(why, Some(Error::BadImage)),
+                "it has another length, and is taken: {why:?}"
+            );
             machine.shutdown(Duration::ZERO).expect("it stops");
         });
     }

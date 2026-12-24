@@ -16,10 +16,11 @@ pub(crate) struct Place {
 #[derive(Default)]
 pub(crate) struct Images(Mutex<BTreeMap<(u64, u64), Place>>);
 impl Images {
-    /// Maps the file, unless it is there already. `None` once every CPU has left.
+    /// Maps the file, unless it is there already. If it is, it still has to have the same length, or somebody has changed it.
+    /// `None` once every CPU has left.
     pub fn place(&self, file: &File, link: &Link) -> Option<Result<Place, Error>> {
-        let known = match file.metadata() {
-            Ok(it) => (it.dev(), it.ino()),
+        let (known, len) = match file.metadata() {
+            Ok(it) => ((it.dev(), it.ino()), it.len()),
             Err(why) => return Some(Err(Error::Host(why))),
         };
         // Whoever starts another program of this image meanwhile waits here, and finds it.
@@ -27,7 +28,12 @@ impl Images {
         if let Some(there) = all.get(&known)
             && !wrong!(AnImageIsMappedTwice)
         {
-            return Some(Ok(*there));
+            let same = there.len == len || wrong!(ALongerFileIsTheSame);
+            return Some(if same {
+                Ok(*there)
+            } else {
+                Err(Error::BadImage)
+            });
         }
         let image = match ImageFile::open(file) {
             Ok(image) => image,

@@ -127,7 +127,8 @@ fn an_image_is_in_its_area() {
         on_one_cpu(|| {
             let there = FakeCpu::map_image(image(b"some").file());
             let (at, len) = (there.start.0, there.end.0 - there.start.0);
-            let is_one = |at, len| ImageBytes::new::<Fake>(Gpa(at), len).is_some();
+            // SAFETY: there is one at `at`, and nobody looks into any other.
+            let is_one = |at, len| unsafe { ImageBytes::new::<Fake>(Gpa(at), len) }.is_some();
             assert!(is_one(at, len));
             let wrong = [
                 (at - BLOCK, BLOCK, "in RAM"),
@@ -141,6 +142,29 @@ fn an_image_is_in_its_area() {
             for (at, len, what) in wrong {
                 assert!(!is_one(at, len), "an image that is {what}")
             }
+        })
+    })
+}
+
+/// The host maps it, and the kernel hears where.
+fn mapped(image: Image) -> (Gpa, ImageBytes) {
+    let there = FakeCpu::map_image(image.file());
+    let len = there.end.0 - there.start.0;
+    // SAFETY: it was mapped just now.
+    let bytes = unsafe { ImageBytes::new::<Fake>(there.start, len) };
+    (there.start, bytes.expect("it's in its area"))
+}
+/// So a program can tell two files of two images apart, whatever the images call them.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn each_image_has_another_number() {
+    alone("each_image_has_another_number", || {
+        on_one_cpu(|| {
+            // The first one takes two blocks: one for its tables, and one for the file.
+            let long = vec![1; BLOCK as usize];
+            let all = [&long[..], b"short", b"other"].map(|bytes| mapped(image(bytes)).1);
+            let numbers = all.map(|image| image.number::<Fake>());
+            assert_eq!(numbers, [1, 3, 4], "one for each block of 2 MiB");
         })
     })
 }
@@ -173,12 +197,6 @@ fn the_file(image: &ImageBytes) -> (Tables, FileBytes) {
 fn a_piece_ends_with_its_image() {
     alone("a_piece_ends_with_its_image", || {
         on_one_cpu(|| {
-            let mapped = |image: Image| {
-                let there = FakeCpu::map_image(image.file());
-                let len = there.end.0 - there.start.0;
-                let bytes = ImageBytes::new::<Fake>(there.start, len);
-                (there.start, bytes.expect("it's in its area"))
-            };
             let long: Vec<u8> = (0..BLOCK as usize + 5000)
                 .map(|n| (n % 251) as u8)
                 .collect();
