@@ -108,6 +108,8 @@ carrick_wire::mistakes! {
     AnExecHoldsNothingBack => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// A signal waits for a process that holds it back, and a new program never hears of it.
     AnExecForgetsWhatWaits => ["carrick-ladder a_new_program_has_the_signals_that_wait" says "carries: not as on Linux"];
+    /// SIGQUIT comes during an `execve`. The thread is told to take it, and the new program begins without a look.
+    AnExecForgetsItsAlert => ["carrick-ladder sigquit_during_an_execve" says "the new program runs"];
     /// The same for a signal that waits for the thread alone.
     AnExecForgetsWhatWaitsForItsThread => ["carrick-ladder a_new_program_has_the_signals_that_wait" says "carries: not as on Linux"];
 }
