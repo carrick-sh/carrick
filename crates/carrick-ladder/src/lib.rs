@@ -17,6 +17,8 @@ pub mod hosted;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(target_os = "linux")]
+pub mod listen;
 #[cfg(not(target_os = "none"))]
 pub mod meetings;
 #[cfg(carrick_planted)]

@@ -123,6 +123,10 @@ carrick_wire::mistakes! {
         says "`done` can stay"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
+    /// Whoever listens to a program's calls goes before the program has been ended. Linux refuses it every call from then on, and it goes
+    /// on with that.
+    TheListenerLetsGoFirst => ["carrick-ladder listen::tests::a_filter_stays_until_the_program_has_been_ended"
+        says "the filter went before the program"] only_on "x86_64";
     /// A test's folder is still there when the test is over.
     AFolderStays => ["carrick-ladder folder::tests::nothing_is_left_of_a_folder" says "stays behind"];
     /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.

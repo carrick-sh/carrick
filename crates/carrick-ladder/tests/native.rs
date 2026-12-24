@@ -785,3 +785,65 @@ fn x86_limits_table_distinguishes_both_paging_kinds() {
     let diff = first_diff_line(&four, &five);
     assert!(diff.contains("top47_plus1_zero"), "{diff}");
 }
+
+/// `refuses` leaves nothing behind that a program could see: no child, no open file, no process number used, no other group, and no
+/// signal that waits. These ask for all of that, and say the same whether each of their calls is heard or `refuses` isn't there.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn who_is_heard_says_the_same() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, SURROUNDINGS, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let names = [
+            SURROUNDINGS.name,
+            "descriptors",
+            "groups",
+            "wait4",
+            "regroup",
+        ];
+        for case in names.map(Case::plain) {
+            let name = case.name;
+            let plain = linux
+                .run(&case, std::time::Duration::from_secs(60))
+                .expect("it runs");
+            let (run, heard) = linux.run_heard(&case).expect("somebody hears it");
+            assert_eq!(run, plain, "{name}");
+            assert!(!heard.late && !heard.calls.is_empty(), "{name}: {heard:?}");
+        }
+    }
+}
+
+/// `refuses` calls `sendmsg` itself, and its filter lets that through. It mustn't do so for the program.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_programs_own_sendmsg_is_refused() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::{Linux, linux_kernel_release, record_from_run},
+            programs::{Case, SENDS, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let kernel = linux_kernel_release().expect("read kernel release");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let case = Case::plain(SENDS.name);
+        let run = linux
+            .run(&case, std::time::Duration::from_secs(60))
+            .expect("it runs");
+        assert_eq!(run.stdout.as_deref(), Some("sendmsg answers -88\n"));
+        let record = record_from_run(&case, arch, kernel, &run).expect("it is committed");
+        let refused = linux
+            .refuse_each(&case, arch, &record)
+            .expect("each run ends");
+        let sendmsg = match arch {
+            TargetArch::X86_64 => 46,
+            TargetArch::Aarch64 => 211,
+        };
+        assert!(refused.noticed.contains(&sendmsg), "{refused:?}");
+    }
+}

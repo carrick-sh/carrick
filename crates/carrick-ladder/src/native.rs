@@ -4,6 +4,10 @@ use crate::{
     early::{self, Early},
     folder::Folder,
     programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+};
+#[cfg(target_os = "linux")]
+use crate::{
+    listen::{self, Ear, Heard},
     refused,
 };
 use carrick_wire::wrong;
@@ -426,8 +430,10 @@ const LIMITS: [&str; 15] = [
 const IN_TURN: usize = 10;
 const AT_ONCE: usize = 10;
 /// How long a program may go on without one of its calls. Those that end take as long as ever.
+#[cfg(target_os = "linux")]
 const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
 /// A number that no call has. A program that is refused only this one has to say what its record says.
+#[cfg(target_os = "linux")]
 const NO_CALL: u32 = 99_999;
 
 /// New records take long, and a job on GitHub that takes too long is ended before it has said a word. So a test begins
@@ -631,6 +637,7 @@ impl Linux {
     }
 
     /// Refuses it each of its calls, one after the other, and compares what it says with its record.
+    #[cfg(target_os = "linux")]
     pub fn refuse_each(
         &self,
         case: &Case,
@@ -640,21 +647,19 @@ impl Linux {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
-        let heard = self.run_by(&[REFUSES.name, "calls"], case, RUN_TIMEOUT)?;
-        let calls = heard.stdout.unwrap_or_default();
-        let calls = match calls.strip_suffix("late\n") {
-            None if heard.status == record.status => &calls,
-            None => return Err(RecordError::EndedOtherwise(heard.status)),
-            Some(calls) if refused::MILLIONS.contains(&case.name) => calls,
-            Some(_) => return Err(RecordError::TooManyCalls),
-        };
+        let (run, heard) = self.run_heard(case)?;
+        if heard.late && !refused::MILLIONS.contains(&case.name) {
+            return Err(RecordError::TooManyCalls);
+        }
+        if !heard.late && run.status != record.status {
+            return Err(RecordError::EndedOtherwise(run.status));
+        }
+        let calls = heard.calls;
         let mut refused = Refused {
             by_sha256: refuses_sha256(arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
-        let calls: Result<Vec<u32>, _> = calls.lines().map(str::parse).collect();
-        let calls = calls.map_err(io::Error::other)?;
         if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
             return Err(RecordError::LostCalls(calls));
         }
@@ -675,15 +680,49 @@ impl Linux {
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
         self.run_by(&[START.name], case, most)
     }
+    /// Once, and somebody hears of each call. If it still makes some when nobody listens any more, it is ended.
+    #[cfg(target_os = "linux")]
+    pub fn run_heard(&self, case: &Case) -> io::Result<(RunDigest, Heard)> {
+        let ear = Ear::new()?;
+        let socket = format!(
+            "type=bind,source={},target={}",
+            ear.path().display(),
+            listen::IN_THE_CONTAINER
+        );
+        let name = container(case);
+        let (tx, rx) = mpsc::channel();
+        let ends = name.clone();
+        thread::spawn(move || {
+            _ = tx.send(ear.listen(listen::MOST, || {
+                // If it has ended by itself, there is nothing to end.
+                _ = docker(Command::new("docker").args(["kill", &ends]))
+            }))
+        });
+        let more = ["--mount", &socket];
+        let run = self.run_in(&name, &more, &[REFUSES.name, "calls"], case, RUN_TIMEOUT);
+        // Nobody of the container is there any more, so this is over at once.
+        let heard = rx.recv_timeout(DOCKER_TIMEOUT).map_err(io::Error::other)?;
+        // What went wrong for the listener is why the program ended as it did.
+        let heard = heard?;
+        Ok((run?, heard))
+    }
     /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
     fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Relaxed);
-        let name = format!("carrick-ladder-{}-{number}-{}", process::id(), case.name);
+        self.run_in(&container(case), &[], first, case, most)
+    }
+    fn run_in(
+        &self,
+        name: &str,
+        more: &[&str],
+        first: &[&str],
+        case: &Case,
+        most: Duration,
+    ) -> io::Result<RunDigest> {
         let mut create = Command::new("docker");
         create
-            .args(["create", "--name", &name])
+            .args(["create", "--name", name])
             .args(&self.create)
+            .args(more)
             .arg(&self.image)
             .arg(format!("/{}", first[0]))
             .args(&first[1..])
@@ -694,12 +733,12 @@ impl Linux {
         // nothing to stop.
         docker(&mut create)?;
         let mut start = Command::new("docker");
-        start.args(["start", "--attach", &name]);
+        start.args(["start", "--attach", name]);
         let run = watch(start, most);
         let why_not =
-            docker(Command::new("docker").args(["inspect", "--format", "{{.State.Error}}", &name]));
+            docker(Command::new("docker").args(["inspect", "--format", "{{.State.Error}}", name]));
         // This also ends what still runs.
-        docker(Command::new("docker").args(["rm", "--force", &name]))?;
+        docker(Command::new("docker").args(["rm", "--force", name]))?;
         let (run, why_not) = (run?, why_not?);
         let said = run.stderr.as_deref().unwrap_or_default();
         if !why_not.is_empty() {
@@ -712,6 +751,12 @@ impl Linux {
             .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
         Ok(RunDigest { status, ..run })
     }
+}
+/// A name that no other container has.
+fn container(case: &Case) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Relaxed);
+    format!("carrick-ladder-{}-{number}-{}", process::id(), case.name)
 }
 impl Drop for Linux {
     fn drop(&mut self) {
