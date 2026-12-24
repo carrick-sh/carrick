@@ -17,7 +17,7 @@ use carrick_ladder::{
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, Signal, Umask,
+    Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, Pid, Signal, Umask,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -137,6 +137,7 @@ const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
+const RT_SIGPENDING: u64 = 127;
 const DUP: u64 = 32;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
@@ -152,6 +153,7 @@ const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
 const PRLIMIT64: u64 = 302;
 const SIGCHLD: u64 = 17;
+const WAITID: u64 = 247;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -736,6 +738,156 @@ fn what_a_child_sends_is_counted() {
             assert_eq!(gaps(true, false), 0, "{name}, and it's held back");
         }
         stop(one.host)
+    })
+}
+/// A program has a handler for a signal that somebody sends. It doesn't run before slice 5: the signal does what it would do without
+/// one, and that is counted once, when the handler would run. SIGQUIT counts only when the process takes it, and SIGTERM when it's
+/// sent. SIGWINCH does nothing.
+#[test]
+fn a_handler_for_a_sent_signal_is_counted() {
+    const CHILD: u32 = 2;
+    const NOTHING: u64 = 0;
+    let rows = [
+        (Signal::SIGTERM, SIGTERM),
+        (Signal::SIGQUIT, SIGQUIT),
+        (Signal::SIGWINCH, NOTHING),
+    ];
+    alone("a_handler_for_a_sent_signal_is_counted", || {
+        let mut one = OneByOne::new();
+        for (signal, ends_it) in rows {
+            let mut gaps = |holds_it_back, lets_it_through| {
+                let mut all = Family::new();
+                let child = all.here();
+                all.puts(&[0x1111, 0, 0, 0]);
+                all.does(action(signal, TAKES, 0));
+                all.puts(&[1 << (signal.get() - 1)]);
+                if holds_it_back {
+                    all.does(hold_back(TAKES, 0))
+                }
+                // Nobody reads the answer if the signal ends it.
+                all.0
+                    .push(Step::Call([KILL, CHILD.into(), signal.get().into()]));
+                if lets_it_through {
+                    all.0.push(Step::Call(let_through(TAKES)))
+                }
+                all.ends();
+                let begins = all.here();
+                all.forks(child, CHILD);
+                let lives = holds_it_back && !lets_it_through;
+                all.waits_for_one_that(CHILD, if lives { 0 } else { ends_it });
+                all.ends();
+                one.gaps_of(&all, begins)
+            };
+            assert_eq!(gaps(false, false), 1, "{signal:?}, and it's sent");
+            assert_eq!(gaps(true, true), 1, "{signal:?}, once it's let through");
+            assert_eq!(gaps(true, false), 0, "{signal:?}, and it's held back");
+        }
+        stop(one.host)
+    })
+}
+/// Nothing stops a process here. So `kill` answers ENOSYS for a signal that would, and that is counted, and the process goes on. One
+/// that is held back or ignored doesn't stop anybody, and nothing from its own container stops process 1. If a process lets one
+/// through that waits, nobody is there to hear ENOSYS, but it's counted all the same.
+#[test]
+fn a_signal_that_stops_is_unwritten() {
+    const IGNORE: u64 = 1;
+    let (stop_it, tstp) = (Signal::SIGSTOP, Signal::SIGTSTP);
+    let sends = |whom, signal: Signal| [KILL, whom, signal.get().into()];
+    let unwritten: Answer = Errno::ENOSYS.into();
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(sends(2, stop_it), unwritten);
+    all.asks(sends(2, tstp), unwritten);
+    all.puts(&[1 << (tstp.get() - 1)]);
+    all.does(hold_back(TAKES, 0));
+    all.does(sends(2, tstp));
+    // Now it's counted, and the child goes on.
+    all.does(let_through(TAKES));
+    all.puts(&[IGNORE, 0, 0, 0]);
+    all.does(action(tstp, TAKES, 0));
+    all.does(sends(2, tstp));
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.does(sends(1, stop_it));
+    all.does(sends(1, tstp));
+    all.ends();
+    alone("a_signal_that_stops_is_unwritten", || {
+        assert_eq!(gaps_of(&all, begins), 3, "stops were counted")
+    })
+}
+/// Linux writes as much of the set as `rt_sigpending` is asked for: it's an unwritten case, and nothing is written. A set that is too
+/// long is a mistake on Linux too: sigpending(2), and `random_signals_do_what_linux_says` has a whole one.
+#[test]
+fn half_a_set_is_unwritten() {
+    let waits = |len| [RT_SIGPENDING, GIVES.into(), len];
+    let mut all = Family::new();
+    let begins = all.here();
+    all.0.push(Step::Store(GIVES.into(), 7));
+    for len in [0, 4, 7] {
+        all.asks(waits(len), Errno::ENOSYS.into());
+        all.finds(&[7])
+    }
+    all.asks(waits(9), Errno::EINVAL.into());
+    all.finds(&[7]);
+    all.does(waits(SET.into()));
+    all.finds(&[0]);
+    all.ends();
+    alone("half_a_set_is_unwritten", || {
+        assert_eq!(gaps_of(&all, begins), 3, "short sets were counted")
+    })
+}
+/// A child asks its own child to say its end with another signal than SIGCHLD: `clone`. That is unwritten, and there is no child.
+/// With none it's written: `an_orphan_that_had_ended_is_heard` has one.
+#[test]
+fn a_child_with_another_last_signal_is_unwritten() {
+    let mut all = Family::new();
+    let begins = all.here();
+    for signal in [SIGKILL, SIGTERM, 64] {
+        all.asks([CLONE, signal, 0], Errno::ENOSYS.into())
+    }
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_child_with_another_last_signal_is_unwritten", || {
+        assert_eq!(gaps_of(&all, begins), 3, "clones were counted")
+    })
+}
+/// Process 1 gets an orphan that ended before its parent did, and hears of it by a SIGCHLD of its own (#4694, fact 13). The parent
+/// sends none here, so that one can't be mistaken for it. `a_signal_reaches_whom_it_means` asks real Linux.
+#[test]
+fn an_orphan_that_had_ended_is_heard() {
+    const PID: u64 = 1;
+    const WEXITED_WNOWAIT: u64 = 4 | 0x0100_0000;
+    const WCLONE: u64 = 0x8000_0000;
+    let mut all = Family::new();
+    let orphan = all.here();
+    all.ends();
+    let parent = all.here();
+    all.forks(orphan, 3);
+    // It looks, and leaves it.
+    all.does([
+        WAITID,
+        with_a_third(PID as u32, 0),
+        with_a_fourth(3, WEXITED_WNOWAIT as u32),
+    ]);
+    all.ends();
+    let begins = all.here();
+    all.puts(&[1 << (SIGCHLD - 1)]);
+    all.does(hold_back(TAKES, 0));
+    all.0.push(Step::Call([CLONE, 0, 0]));
+    all.back(parent, 2);
+    all.asks(
+        [WAIT4, with_a_third(2, WCLONE as u32), 0],
+        Pid::new(2).into(),
+    );
+    all.does([RT_SIGPENDING, GIVES.into(), SET.into()]);
+    all.finds(&[1 << (SIGCHLD - 1)]);
+    all.waits_for_a_good_one(3);
+    all.waits_for_nobody();
+    all.ends();
+    alone("an_orphan_that_had_ended_is_heard", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
 /// SIGQUIT ends a process, and it may leave a core file: `RLIMIT_CORE`. Linux writes one and says so in the status, core(5), and

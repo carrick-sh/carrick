@@ -192,13 +192,11 @@ impl<S: Sys> Known<S> {
         };
         let parent = parent.and_then(|parent| self.living(parent));
         let stays = parent.is_some_and(|parent| {
-            // The signal first: whoever gets the status finds it there (#4694, fact 12).
-            let at_its_end = parent.children.with(at, |all, _| all.at_its_end(pid));
-            if at_its_end == Some(Signal::SIGCHLD) {
-                parent.signals.child_has_ended(at)
-            }
-            let remains = parent.signals.what_remains(at);
-            (parent.children).with(at, |all, _| all.ends(pid, how, remains))
+            // Only an orphan's changes, and this one's parent lives.
+            let sends = parent.children.with(at, |all, _| all.at_its_end(pid));
+            (parent.signals).hears_of_a_child(at, sends, |at, remains| {
+                (parent.children).with(at, |all, _| all.ends(pid, how, remains))
+            })
         });
         if !stays {
             drop(self.people.remove(&pid))
@@ -254,10 +252,6 @@ impl<'a, S: Sys> Leaving<'a, S> {
         // It may have gone since the last hold.
         let first = (!is_first).then_some(Pid::FIRST);
         let first = first.and_then(|first| known.living(first).cloned());
-        let keeps = |first: &Ref<Member<S>>| {
-            first.signals.what_remains(at) == Remains::Status || wrong!(IgnoredOrphanStays)
-        };
-        let dead_stay = first.as_ref().is_some_and(keeps);
         for _ in 0..AT_ONCE {
             let Some((pid, place, child)) = who.children.with(at, |all, _| all.loses_one()) else {
                 #[cfg(carrick_planted)]
@@ -267,39 +261,55 @@ impl<'a, S: Sys> Leaving<'a, S> {
                 }
                 return Some(self.goes(known, at));
             };
-            // Its new parent hears of it too, though it ended before (#4694, fact 13).
-            if let (Life::Over(_), Some(first)) = (child.life, &first) {
-                first.signals.child_has_ended(at)
-            }
-            match known.people.get_mut(&pid) {
-                Some(Person::Lives { parent, .. }) => {
+            let stays = match (known.people.get_mut(&pid), &first) {
+                (Some(Person::Lives { parent, .. }), first) => {
                     *parent = first.as_ref().map(|first| first.pid);
-                }
-                Some(Person::Left) if dead_stay => {}
-                Some(Person::Left) => {
-                    drop(known.people.remove(&pid));
-                    continue;
-                }
-                Some(Person::Comes) | None => stop("a child that nobody knows"),
-            }
-            if let Some(first) = &first {
-                let (_, before) = self.heir.get_or_insert_with(|| {
-                    let so_many = who.children.with(at, |all, _| all.came);
-                    let begin = |all: &mut Children<S>, _: &mut At<'_, _>| all.one_leaves(so_many);
-                    (first.clone(), first.children.with(at, begin))
-                });
-                let turn = before.and(child.turn);
-                let child = Child { turn, ..child }.of_another();
-                first.children.with(at, |all, _| {
-                    if wrong!(OrphansStandApart) {
-                        let turn = all.next_turn();
-                        return all.puts(place, pid, Child { turn, ..child });
+                    if let Some(first) = first {
+                        self.gives(at, first, (pid, place, child))
                     }
-                    all.puts(place, pid, child)
-                })
+                    true
+                }
+                // Its new parent hears of it too, though it ended before (#4694, fact 13).
+                (Some(Person::Left), Some(first)) => {
+                    let sends = (!wrong!(NobodyHearsOfADeadOrphan)).then_some(Signal::SIGCHLD);
+                    first.signals.hears_of_a_child(at, sends, |at, remains| {
+                        let stays = remains == Remains::Status || wrong!(IgnoredOrphanStays);
+                        if stays {
+                            self.gives(at, first, (pid, place, child))
+                        }
+                        stays
+                    })
+                }
+                (Some(Person::Left), None) => false,
+                (Some(Person::Comes) | None, _) => stop("a child that nobody knows"),
+            };
+            if !stays {
+                drop(known.people.remove(&pid))
             }
         }
         None
+    }
+    /// The first process gets this child, dead or alive.
+    fn gives<H: Level>(
+        &mut self,
+        at: &mut At<'_, H>,
+        first: &Ref<Member<S>>,
+        (pid, place, child): (Pid, Place<S>, Child),
+    ) {
+        let (_, before) = self.heir.get_or_insert_with(|| {
+            let so_many = self.who.children.with(at, |all, _| all.came);
+            let begin = |all: &mut Children<S>, _: &mut At<'_, _>| all.one_leaves(so_many);
+            (first.clone(), first.children.with(at, begin))
+        });
+        let turn = before.and(child.turn);
+        let child = Child { turn, ..child }.of_another();
+        first.children.with(at, |all, _| {
+            if wrong!(OrphansStandApart) {
+                let turn = all.next_turn();
+                return all.puts(place, pid, Child { turn, ..child });
+            }
+            all.puts(place, pid, child)
+        })
     }
 }
 

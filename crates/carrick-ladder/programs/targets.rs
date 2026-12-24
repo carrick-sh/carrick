@@ -50,6 +50,7 @@ const WAIT4: u64 = number(61, 260);
 const KILL: u64 = number(62, 129);
 const TKILL: u64 = number(200, 130);
 const TGKILL: u64 = number(234, 131);
+const PRCTL: u64 = number(157, 167);
 const EXIT_GROUP: u64 = number(231, 94);
 const WAITID: u64 = number(247, 95);
 
@@ -311,6 +312,27 @@ fn an_orphan() {
     told(first + 2);
 }
 
+/// It had ended before its parent did, so it's process 1's child now, dead already. Process 1 gets a SIGCHLD for it: the parent sends
+/// none, because `clone` was asked for none.
+fn a_dead_orphan() {
+    const WCLONE: u64 = 0x8000_0000;
+    mask(BLOCK, SIGCHLD);
+    let parent = must(call(CLONE, []));
+    if parent == 0 {
+        let orphan = fork();
+        if orphan == 0 {
+            exit(4)
+        }
+        looks_at(orphan);
+        exit(3)
+    }
+    must(call(WAIT4, [parent, 0, WCLONE]));
+    let sigchld = waiting() >> (SIGCHLD - 1) & 1;
+    say(b"a dead orphan's SIGCHLD waits ", sigchld as i64);
+    mask(UNBLOCK, SIGCHLD);
+    told(EVERYBODY)
+}
+
 /// Each signal that doesn't stop a process, to one that sleeps and to one that computes. Behind it comes SIGKILL, for those that
 /// live on.
 ///
@@ -363,13 +385,23 @@ fn the_first_process() {
     say(b"process 1 goes on ", 1)
 }
 
+/// Nobody writes a core file for this program or for its children: prctl(2). Some machines start another program for each,
+/// also with a limit of 0, and then a run takes minutes: core(5).
+fn leaves_no_core() {
+    const PR_SET_DUMPABLE: u64 = 4;
+    // It's all the same to this program whether the kernel knows that. Only the time depends on it.
+    call(PRCTL, [PR_SET_DUMPABLE, 0]);
+}
+
 extern "C" fn main(_: *const u64) -> ! {
+    leaves_no_core();
     mask(BLOCK, SIGUSR1);
     alone();
     one_child();
     many();
     a_zombie();
     an_orphan();
+    a_dead_orphan();
     every_signal();
     deaf();
     the_first_process();

@@ -66,7 +66,7 @@ arguments! {
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
 /// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another, and with a child that sends
-/// nothing when it ends. Another signal than SIGCHLD comes with the signals (2.7).
+/// nothing when it ends. Nobody has written another signal than SIGCHLD.
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
 /// The child writes `child_tid` itself, in its own memory.
@@ -83,7 +83,9 @@ where
 {
     let flags = args.flags.read();
     let at_its_end = flags.at_its_end();
-    if !flags.is_a_fork() || !matches!(at_its_end, None | Some(Signal::SIGCHLD)) {
+    let is_written =
+        matches!(at_its_end, None | Some(Signal::SIGCHLD)) || wrong!(AnyLastSignalWillDo);
+    if !flags.is_a_fork() || !is_written {
         return Err(Early::Unwritten);
     }
     let mut regs = cx.regs().clone();

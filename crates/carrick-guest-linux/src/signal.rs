@@ -110,19 +110,23 @@ impl<S: Sys> Signals<S> {
         })
     }
     /// What it does to this process once nothing holds it back. A handler doesn't run before slice 5. So the signal does what it
-    /// would do without one, and counts as something that nobody has written.
+    /// would do without one, and whoever goes by that says so: [`a_handler_would_run`](Signals::a_handler_would_run).
     fn does(&mut self, signal: Signal) -> Does {
-        let handler = self.actions.of(signal).handler;
-        if handler == SigAction::IGNORE {
+        if self.actions.of(signal).handler == SigAction::IGNORE {
             return Does::Nothing;
-        }
-        if handler != SigAction::DEFAULT {
-            S::count(Count::UnknownCall)
         }
         if self.whose == Whose::First && !wrong!(ProcessOneDies) {
             return Does::Nothing;
         }
         signal.does()
+    }
+    /// The process has just got the signal, and nothing holds it back. If the program has a handler, that would run now, and nobody
+    /// has written it. So that counts, once for each signal.
+    fn a_handler_would_run(&mut self, signal: Signal) {
+        let its = wrong!(OnlySigchldsHandlerCounts) && signal != Signal::SIGCHLD;
+        if self.has_handler(signal) && !its {
+            S::count(Count::UnknownCall)
+        }
     }
     /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one
     /// waits too, because by the time it is let through, the process may want something else.
@@ -131,12 +135,21 @@ impl<S: Sys> Signals<S> {
         let now = if self.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
             Now::Nothing
         } else {
-            match self.does(signal) {
-                Does::Nothing => return Now::Nothing,
-                Does::Ends => return Now::Ends(signal),
+            let now = match self.does(signal) {
+                Does::Nothing => Now::Nothing,
+                Does::Ends => Now::Ends(signal),
                 Does::EndsWithACore => Now::TakeIt,
-                Does::Stops => return Now::Stops,
+                Does::Stops if wrong!(AStopDoesNothing) => Now::Nothing,
+                Does::Stops => Now::Stops,
+            };
+            // The others count when the thread takes them, or as a stop.
+            if matches!(now, Now::Nothing | Now::Ends(_)) || wrong!(AHandlerCountsTwice) {
+                self.a_handler_would_run(signal)
             }
+            if now != Now::TakeIt {
+                return now;
+            }
+            now
         };
         let waiting = match to {
             To::Process => &mut self.for_process,
@@ -171,6 +184,15 @@ impl<S: Sys> Signals<S> {
         let now = self.gets(Signal::SIGCHLD, To::Process);
         check(now == Now::Nothing, "SIGCHLD does something")
     }
+    /// What a child leaves behind that ends now and sends SIGCHLD.
+    fn what_remains(&mut self) -> Remains {
+        let action = self.actions.of(Signal::SIGCHLD);
+        if action.handler == SigAction::IGNORE || action.flags.has(SigActionFlag::NOCLDWAIT) {
+            Remains::Nothing
+        } else {
+            Remains::Status
+        }
+    }
     /// What the thread holds back from now on. What it no longer does, it takes before it goes on.
     fn changes_mask(&mut self, how: MaskChange, these: SignalSet) -> Now {
         self.held_back = how.of(self.held_back, these);
@@ -199,10 +221,16 @@ impl<S: Sys> Signals<S> {
             };
             let next = mistakes.lowest().or_else(|| all.lowest())?;
             *waits = waits.without(next.into());
-            match self.does(next) {
-                Does::Nothing => {}
-                Does::Ends | Does::EndsWithACore => return Some(next),
-                Does::Stops => S::count(Count::UnknownCall),
+            let does = self.does(next);
+            if does == Does::Stops {
+                if !wrong!(AStopThatWaitedIsForgotten) {
+                    S::count(Count::UnknownCall)
+                }
+                continue;
+            }
+            self.a_handler_would_run(next);
+            if does != Does::Nothing {
+                return Some(next);
             }
         }
     }
@@ -265,23 +293,29 @@ impl<S: Sys> OfProcess<S> {
         let all = Locked::new(copy);
         Ok(OfProcess { all })
     }
-    /// Its child sends it SIGCHLD. By default that does nothing, and so it disturbs nobody.
-    pub(crate) fn child_has_ended(&self, at: &mut At<'_, FamilyL>) {
-        self.all.with(at, |all, _| all.child_has_ended())
+    /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
+    /// one hold of this lock: SIGCHLD, if the child sends that, and `enters`, which puts the child among its children, or doesn't if
+    /// nothing remains. So whoever finds the signal finds the child too (#4694, fact 12).
+    ///
+    /// By default the signal does nothing, and so it disturbs nobody. What remains counts at this moment, and never before or after
+    /// (#4694, fact 6).
+    pub(crate) fn hears_of_a_child<T>(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        sends: Option<Signal>,
+        enters: impl FnOnce(&mut At<'_, SignalsL>, Remains) -> T,
+    ) -> T {
+        self.all.with(at, |all, at| {
+            if sends == Some(Signal::SIGCHLD) {
+                all.child_has_ended()
+            }
+            let remains = all.what_remains();
+            enters(at, remains)
+        })
     }
     /// The process wants this done with the signal from now on. Gives back what it wanted before.
     pub(crate) fn wants(&self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
         self.all.with(at, |all, _| all.wants(signal, new))
-    }
-    /// What a child leaves behind that ends now and sends SIGCHLD. It counts when the child ends, and never before or after (#4694,
-    /// fact 6).
-    pub(crate) fn what_remains<H: Level>(&self, at: &mut At<'_, H>) -> Remains {
-        let action = self.all.with(at, |all, _| *all.actions.of(Signal::SIGCHLD));
-        if action.handler == SigAction::IGNORE || action.flags.has(SigActionFlag::NOCLDWAIT) {
-            Remains::Nothing
-        } else {
-            Remains::Status
-        }
     }
     /// Whether the thread has any to take before it goes on.
     pub(crate) fn has_any<H: Level>(&self, at: &mut At<'_, H>) -> bool {
@@ -510,8 +544,8 @@ arguments! {
 /// Linux's order: how long the mask is (EINVAL), the new action (EFAULT), the signal (EINVAL). If the place for the old
 /// action is bad, it's EFAULT, and the new one is set all the same.
 ///
-/// For SIGCHLD only the default is written. A child that ends sends that signal, and here nobody hears it before 2.7. Whoever
-/// ignores it has no children to wait for once they have ended, and here each stays until 2.6: wait(2).
+/// Every action is written, but no handler runs before slice 5. For SIGCHLD an action also says what remains of a child that ends:
+/// [`Remains`].
 pub(crate) fn rt_sigaction<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -592,6 +626,7 @@ pub(crate) fn rt_sigpending<S: Sys>(
 ) -> Result<(), Early> {
     match args.len.read() {
         Fits::Whole => {}
+        Fits::Shorter if wrong!(AShortSetIsWhole) => {}
         Fits::Shorter => return Err(Early::Unwritten),
         Fits::Longer => return Err(Errno::EINVAL.into()),
     }

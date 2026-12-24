@@ -7,6 +7,10 @@
 //! before: if the child was faster, the next signal comes sooner, and otherwise later. So the two meet again and again, on a
 //! fast machine and on a slow one, and a program that met too seldom says so. It needs two CPUs.
 //!
+//! Nobody takes a CPU from a program that computes: carrick has no time slices before slice 4. So process 1 doesn't sleep between
+//! the birth of its child and the signal, and beside it one process at most computes for ever. Otherwise the others could keep
+//! every CPU, and process 1 would never come to its `kill`.
+//!
 //! Each round has to end in one of the ways that kill(2), fork(2) and wait(2) leave open, and nobody may be left after it. The
 //! program prints only how many rounds there were, so that is the same each time.
 
@@ -48,6 +52,7 @@ const GETPID: u64 = number(39, 172);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const KILL: u64 = number(62, 129);
+const PRCTL: u64 = number(157, 167);
 const EXIT_GROUP: u64 = number(231, 94);
 const WAITID: u64 = number(247, 95);
 const GETRANDOM: u64 = number(318, 278);
@@ -352,7 +357,16 @@ fn each_other(signal: u64) {
     moment.ends(b"each other, signal ", signal)
 }
 
+/// Nobody writes a core file for this program or for its children: prctl(2). Some machines start another program for each,
+/// also with a limit of 0, and then a run takes minutes: core(5).
+fn leaves_no_core() {
+    const PR_SET_DUMPABLE: u64 = 4;
+    // It's all the same to this program whether the kernel knows that. Only the time depends on it.
+    call(PRCTL, [PR_SET_DUMPABLE, 0]);
+}
+
 extern "C" fn main(_: *const u64) -> ! {
+    leaves_no_core();
     for signal in DEADLY {
         beside(b"beside an exit, signal ", signal, || {});
         beside(b"beside a mask, signal ", signal, || {

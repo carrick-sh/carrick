@@ -65,6 +65,9 @@ carrick_wire::mistakes! {
     IgnoredChildStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "a number after an ignored end"];
     /// Process 1 ignores SIGCHLD and gets an orphan that has ended already. Nobody waits for that one either.
     IgnoredOrphanStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "an orphan that had ended"];
+    /// Process 1 gets an orphan that has ended already, and no SIGCHLD for it. A program that waits only once that signal has come
+    /// never waits for this one.
+    NobodyHearsOfADeadOrphan => ["carrick-ladder an_orphan_that_had_ended_is_heard" says "how the parent ended"];
     /// SIGCHLD is ignored, and a child leaves nothing behind that sends another signal or none.
     AnySignalIsIgnored => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "one that sends no SIGCHLD"];
     /// A process has made a child with `clone` that sends no signal, and ends. Process 1's plain wait never sees that child.

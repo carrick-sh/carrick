@@ -59,6 +59,7 @@ const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const KILL: u64 = number(62, 129);
 const TKILL: u64 = number(200, 130);
+const PRCTL: u64 = number(157, 167);
 const EXIT_GROUP: u64 = number(231, 94);
 
 /// What isn't given is 0.
@@ -190,7 +191,16 @@ fn acts(chance: &mut Chance, me: u64) {
     waits()
 }
 
+/// Nobody writes a core file for this program or for its children: prctl(2). Some machines start another program for each,
+/// also with a limit of 0, and then a run takes minutes: core(5).
+fn leaves_no_core() {
+    const PR_SET_DUMPABLE: u64 = 4;
+    // It's all the same to this program whether the kernel knows that. Only the time depends on it.
+    call(PRCTL, [PR_SET_DUMPABLE, 0]);
+}
+
 extern "C" fn main(_: *const u64) -> ! {
+    leaves_no_core();
     wants(SIGTSTP, IGNORE);
     let mut chance = Chance(1);
     for line in 1..=LINES {

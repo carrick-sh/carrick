@@ -46,6 +46,16 @@ carrick_wire::mistakes! {
     /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
     AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
         says "handlers were counted"];
+    /// Somebody sends a signal for which the program has a handler. It doesn't run, and nobody hears of that, unless it's SIGCHLD.
+    OnlySigchldsHandlerCounts => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
+    /// A handler for a signal that may leave a core file counts when the signal is sent, and again when it's taken.
+    AHandlerCountsTwice => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
+    /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
+    AStopDoesNothing => ["carrick-ladder a_signal_that_stops_is_unwritten" says "how the parent ended"];
+    /// A process has held SIGTSTP back and lets it through. It goes on, and nobody hears that it should have stopped.
+    AStopThatWaitedIsForgotten => ["carrick-ladder a_signal_that_stops_is_unwritten" says "stops were counted"];
+    /// A program has room for half a set of signals, and `rt_sigpending` writes a whole one over whatever comes behind.
+    AShortSetIsWhole => ["carrick-ladder half_a_set_is_unwritten" says "how the parent ended"];
     /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
     ChildrenEndUnheard => ["carrick-ladder what_a_child_sends_is_counted" says "a handler for SIGCHLD"];
     /// A process may leave a core file and ends of SIGQUIT. There is none, its parent isn't told of one, and nobody hears of that.

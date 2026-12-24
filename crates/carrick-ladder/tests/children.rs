@@ -165,7 +165,7 @@ fn a_signal_reaches_whom_it_means() {
     alone(|| {
         let counts = as_on_linux(2, case("targets"));
         let unknown = counts.kernel[Count::UnknownCall as usize];
-        assert_eq!(unknown, 0, "somebody has written all of this")
+        assert_eq!(unknown, 1, "only `prctl` isn't written")
     })
 }
 /// Signals come at any moment: as the one that they mean ends, forks, waits or lets them through. Nobody misses one, and nobody

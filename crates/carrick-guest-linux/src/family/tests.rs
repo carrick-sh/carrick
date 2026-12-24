@@ -635,10 +635,10 @@ fn ignored_children_leave_nothing() {
             first.forgets(at, silent.pid);
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
-            assert!(
-                parent.signals.what_remains(at) == Remains::Nothing,
-                "what a child has of its parent"
-            );
+            let remains = parent.family.known.with(at, |_, at| {
+                (parent.signals).hears_of_a_child(at, None, |_, remains| remains)
+            });
+            assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
             leaves_behind(at, &parent, Remains::Status);
             let [dead, lives] = [(); 2].map(|_| has_a_child(at, &parent));
             ends(at, &dead);
