@@ -1,0 +1,43 @@
+{
+  "program": "vforkexecthread",
+  "arch": "aarch64",
+  "program_sha256": "a2b47885339f56d07457767b4213292823d2a6e3b6f314a8b672de59ba019125",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 104,
+  "stdout_sha256": "c0fcf84c8df39d1a71897c285c4ba56a81d40139bf65e05c8ebf8026a6c17b3d",
+  "stdout": "vfork_exec_stage2_reached=true\nvfork_child_still_ran=true\nvfork_child_told=true\nvfork_child_reaped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      59,
+      63,
+      64,
+      73,
+      134,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

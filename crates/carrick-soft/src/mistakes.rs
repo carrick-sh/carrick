@@ -31,6 +31,16 @@ carrick_wire::mistakes! {
     /// A CPU that comes in serves what it owes, and doesn't wake who waits for that.
     ServesAndTellsNobody => ["carrick-soft-x86 first_run" says "got no further"] only_on "x86_64";
 
+    // Another space.
+    /// `MOV CR3` leaves the pages that translated code loads from.
+    SpaceFlushLeavesLoads => [
+        "carrick-soft-x86 a_space_flush_is_for_a_programs_data" says "it used a page that was gone",
+        "carrick-soft-x86 a_flush_of_everything_is_for_a_programs_data" says "it used a page that was gone"] only_on "x86_64";
+    /// And those that it stores into.
+    SpaceFlushLeavesStores => [
+        "carrick-soft-x86 a_space_flush_is_for_a_programs_data" says "it used a page that was gone",
+        "carrick-soft-x86 a_flush_of_everything_is_for_a_programs_data" says "it used a page that was gone"] only_on "x86_64";
+
     // Storing.
     /// A helper stores the same bytes twice, as C's `memcpy` does with a short piece (bug 6).
     StoresTwice => [

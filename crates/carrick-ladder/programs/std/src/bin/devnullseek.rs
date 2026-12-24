@@ -11,7 +11,7 @@
 //!  * devnull_lseek_cur0: lseek(/dev/null, 0, SEEK_CUR) succeeds and says 0.
 //!  * devnull_lseek_set:  lseek(/dev/null, 0, SEEK_SET) succeeds and says 0.
 
-use conformance_probes::report;
+use conformance_probes::{must, report};
 
 fn main() {
     unsafe {
@@ -26,6 +26,6 @@ fn main() {
             devnull_lseek_cur0 = (cur == 0),
             devnull_lseek_set = (set == 0)
         );
-        libc::close(fd);
+        must(libc::close(fd));
     }
 }

@@ -1,10 +1,10 @@
 {
   "program": "rlimitnofile",
   "arch": "x86_64",
-  "program_sha256": "3fd9abc033d92e660ed1ed1ac4b0023be7cd9a3a1b8221d3eb43d2abcc380ba2",
+  "program_sha256": "313a088eca48825adac96e287f55ef557cdeb7517a17661237879ecccf9246a8",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20
   },
   "status": {
@@ -18,9 +18,11 @@
   "stderr_sha256": "05a4fdffa5b02445ae9e17e5ee9d5731fef4510cad082c928680a22bdfe47373",
   "stderr": "set_rc=0 soft_after=1600 opened=1500/1500 last_errno=0\n",
   "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
     "noticed": [
       1,
       2,
+      3,
       7,
       9,
       10,
@@ -28,7 +30,6 @@
       158
     ],
     "unnoticed": [
-      3,
       11,
       12,
       14,

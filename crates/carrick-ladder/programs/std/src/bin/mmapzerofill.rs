@@ -10,7 +10,7 @@
 //! post-munmap mmap, then dereferenced a 0x7878787878787878 pointer) was exactly
 //! this. INVARIANT: after fill+munmap+remap, the remapped region reads as zero.
 
-use conformance_probes::report;
+use conformance_probes::{must, report};
 
 const LEN: usize = 4 * 1024 * 1024; // 4 MiB — large enough to be its own arena
 // region and exercise the bump-then-reclaim
@@ -31,9 +31,7 @@ unsafe fn map_fill_unmap(fill: u8) -> usize {
         return 0;
     }
     core::ptr::write_bytes(p as *mut u8, fill, LEN);
-    if libc::munmap(p, LEN) != 0 {
-        return 0;
-    }
+    must(libc::munmap(p, LEN));
     p as usize
 }
 
@@ -72,7 +70,7 @@ fn main() {
             // Reuse confirmation is incidental (allocators may or may not reuse);
             // the load-bearing invariant is the zero-fill, asserted above.
             let _reused_same_addr = first != 0 && (p as usize) == first;
-            libc::munmap(p, LEN);
+            must(libc::munmap(p, LEN));
         }
 
         report!(

@@ -1,0 +1,38 @@
+{
+  "program": "threadrecycle",
+  "arch": "aarch64",
+  "program_sha256": "e40339f82479950b528e010cdda3f928e6095aa6c14dff45ac31bf52acbd1573",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 18,
+  "stdout_sha256": "d3c96b664d9bd98512460f9120fec8748117e4f4b65edc9ed7e4643596a82c85",
+  "stdout": "recycle ok ran=40\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      215
+    ]
+  }
+}

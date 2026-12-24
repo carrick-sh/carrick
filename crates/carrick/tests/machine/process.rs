@@ -734,8 +734,8 @@ fn no_signal_comes_to_our_threads() {
     went_well(child.stdout(To::null()).spawn().unwrap());
 }
 
-/// A CPU is kicked with this signal, whoever handles it by then.
-#[cfg(target_os = "linux")]
+/// A CPU is kicked with this signal, whoever handles it by then. Only KVM needs one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn a_handler_installed_later_never_runs_for_a_kick() {
     const SIGNAL: i32 = libc::SIGUSR2;

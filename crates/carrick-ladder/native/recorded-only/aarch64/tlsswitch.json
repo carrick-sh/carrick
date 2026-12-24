@@ -1,0 +1,41 @@
+{
+  "program": "tlsswitch",
+  "arch": "aarch64",
+  "program_sha256": "5cbe47cc8a9067d15efb82e74f4e27205543ff41452ab36eb2c491f27bf30474",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 84,
+  "stdout_sha256": "2b2b8a2054c5a84b022d773c45612886942b05c402359687ab84476925631a44",
+  "stdout": "thread_pointer_changed=0\nstack_changed=0\nother_threads_tid=0\njoined=24\nlooked=48000\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      178,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      124,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

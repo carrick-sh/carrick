@@ -393,6 +393,8 @@ struct Children<S: Sys> {
     ///
     /// Bare: a count of processes.
     leaving: u32,
+    #[cfg(carrick_planted)]
+    planted: planted::Unseen,
 }
 /// How many children came to this parent before this one. An orphan comes to its new parent when it gets that one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -459,6 +461,8 @@ impl<S: Sys> Children<S> {
             row: Map::new(),
             came: Turn(0),
             leaving: 0,
+            #[cfg(carrick_planted)]
+            planted: planted::Unseen::new(),
         }
     }
     /// Another parent begins to leave its children here. So many have ever come to it, and there is a turn for each. Says how
@@ -516,6 +520,10 @@ impl<S: Sys> Children<S> {
         Some((*must(self.all.get(&pid), NOT_IN_THE_ROW), pid))
     }
     fn ends(&mut self, pid: Pid, how: WaitStatus) {
+        #[cfg(carrick_planted)]
+        if wrong!(AnEndIsntSeen) {
+            self.planted.one_more_ends()
+        }
         const NOT_ITS: &str = "a child ends that isn't its parent's";
         if wrong!(WhoeverEndsFirstIsFirst) {
             let (place, _) = must(self.loses(pid), NOT_ITS);
@@ -553,6 +561,10 @@ impl<S: Sys> State for Children<S> {
     type Got = Got;
     const NAME: &'static str = "the end of a child";
     fn ready(&self, who: &Who) -> bool {
+        #[cfg(carrick_planted)]
+        if self.planted.looks_away() {
+            return false;
+        }
         let nobody = !self.has(*who) || wrong!(LivingIsNobody);
         let is_there = self.over(*who).is_some() || nobody && !wrong!(NobodyIsForgotten);
         self.leaving == 0 && is_there
@@ -566,10 +578,50 @@ impl<S: Sys> State for Children<S> {
         match self.over(who) {
             Some((pid, how)) => {
                 drop(self.loses(pid));
+                #[cfg(carrick_planted)]
+                let how = planted::may_swap(self, how);
                 Got::Child(pid, how)
             }
             None => Got::Nobody,
         }
+    }
+}
+/// What only planted mistakes need.
+#[cfg(carrick_planted)]
+mod planted {
+    use super::*;
+    use core::cell::Cell;
+
+    /// Whoever looks next after every eighth end doesn't see it.
+    pub(super) struct Unseen {
+        /// Bare: a count of ends.
+        ends: u32,
+        now: Cell<bool>,
+    }
+    impl Unseen {
+        pub(super) const fn new() -> Self {
+            Unseen {
+                ends: 0,
+                now: Cell::new(false),
+            }
+        }
+        pub(super) fn one_more_ends(&mut self) {
+            self.ends = self.ends.wrapping_add(1) % 8;
+            self.now.set(self.ends == 0)
+        }
+        pub(super) fn looks_away(&self) -> bool {
+            self.now.replace(false)
+        }
+    }
+    /// This one's end goes to the next one that is over too, and that one's comes back.
+    pub(super) fn may_swap<S: Sys>(all: &mut Children<S>, how: WaitStatus) -> WaitStatus {
+        let next = all.over(Who::Any).filter(|_| wrong!(TwoSwapTheirEnds));
+        let Some((next, its)) = next else {
+            return how;
+        };
+        let next = must(all.all.get_mut(&next), "it is over");
+        next.life = Life::Over(how);
+        its
     }
 }
 

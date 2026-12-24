@@ -1,0 +1,19 @@
+{
+  "program": "becomes",
+  "arch": "aarch64",
+  "program_sha256": "4eb9edc02d17686cf3aed75a433bac41cfa8c9e93584f03f03a95c43285472b4",
+  "brings": {
+    "second_program": "2ed8214c632ad1387a67195be638e8992b236f8221624e7c8fb2f783ceee30c1"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 7
+  },
+  "stdout_bytes": 167,
+  "stdout_sha256": "0e36ef341fca506e66387462ad0b347b4d40cdad26b98f93fef5e416c01daf70",
+  "stdout": "first: it goes on\nsecond: argument another name\nsecond: argument \nsecond: argument two words\nsecond: environment A=1\nsecond: environment B=\nsecond: its page has zeros\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -12,7 +12,7 @@
 //!  * crossend_eq: F_SETPIPE_SZ(write_end, want) then F_GETPIPE_SZ(read_end)
 //!    returns `want`.
 
-use conformance_probes::report;
+use conformance_probes::{must, report};
 
 const F_SETPIPE_SZ: i32 = 1031;
 const F_GETPIPE_SZ: i32 = 1032;
@@ -42,7 +42,7 @@ fn main() {
 
         report!(crossend_eq = (set_rc == want && read_get == want));
 
-        libc::close(rd);
-        libc::close(wr);
+        must(libc::close(rd));
+        must(libc::close(wr));
     }
 }

@@ -12,5 +12,22 @@
   "stdout": "reserved_oversized_prot_none=true\ntrimmed_head=true\ntrimmed_tail=true\naligned_region_survives=true\ncommitted_inside_reservation=true\ncommitted_reads_zero=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      215,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
 }

@@ -3,17 +3,25 @@
 
 use carrick_ladder::{
     early::{self, SLICES},
-    native::{Linux, RecordError, Taken, early_record_of, early_record_path},
-    programs::{TargetArch, slice_2},
+    native::{
+        Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
+    },
+    programs::{ProgramKind, TargetArch, slice_2},
+    refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
-/// We have every program that the page gives a slice, or say why not.
+/// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
 fn the_lists_are_the_page() {
     for early in SLICES {
         let query = super::on_the_page(early.slice);
-        let cases = early.cases(TargetArch::Aarch64).map(|case| case.program);
+        let cases = early.cases(TargetArch::Aarch64);
+        let old = cases.filter(|case| matches!(case.spec().kind, ProgramKind::Std(_)));
+        let cases = old.map(|case| case.program);
         let not_ready = early.not_ready.iter().map(|&(name, _)| name);
         let ours: BTreeSet<&str> = cases.chain(not_ready).collect();
         assert_eq!(ours, query, "slice {}: ours, and the page's", early.slice);
@@ -114,13 +122,12 @@ fn both_cpus_say_the_same_early() {
 fn the_early_programs_are_built_from_their_source() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use carrick_ladder::programs::{self, ProgramKind, committed_bytes, source_path};
+        use carrick_ladder::programs::{self, committed_bytes, source_path};
         use std::process::Command;
 
-        let dir = super::unique_temp_dir("early");
+        let dir = carrick_ladder::folder::Folder::new("early").expect("a folder");
         let ours: Vec<_> = early::all().collect();
         super::side_by_side(&ours, |spec| {
-            assert!(matches!(spec.kind, ProgramKind::Std(_)), "{spec:?}");
             let source = source_path(spec);
             let mut fmt = Command::new("rustfmt");
             fmt.args(["--edition", "2024", "--check"]).arg(&source);
@@ -140,35 +147,82 @@ fn the_early_programs_are_built_from_their_source() {
                 );
             }
         });
-        fs::remove_dir_all(&dir).expect("it is ours");
     }
 }
 
-/// The records say it. Linux was asked when they were made: [`the_records_are_what_linux_says`].
+/// The records say it, of the early programs and of those that must pass. Linux was asked when they were made.
 #[test]
 fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
+    // The CPUs where nobody has refused a case of slice 2 its calls.
+    let mut lacking = BTreeMap::new();
     for arch in TargetArch::ALL {
         let now = Linux::taken(arch).expect("the runner's files are committed");
-        for case in SLICES.iter().flat_map(|early| early.cases(arch)) {
-            let record = early_record_of(case, arch, &now).expect("its record");
-            let refused = record.refused.expect("nobody has refused it anything");
-            assert!(!refused.noticed.is_empty(), "{} needs nothing", case.name);
+        for case in slice_2(arch) {
+            let cpus: &mut Vec<_> = lacking.entry(case.name).or_default();
+            if record_of(case, arch).expect("its record").refused.is_none() {
+                cpus.push(arch.name())
+            }
+        }
+        let refuses = refuses_sha256(arch).expect("it is committed");
+        let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
+        let early = SLICES.iter().flat_map(|early| early.cases(arch));
+        let early = early.map(|case| (case, early_record_of(case, arch, &now)));
+        for (case, record) in must.chain(early) {
+            let (name, on) = (case.name, arch.name());
+            let record = record.expect("its record");
+            let Some(refused) = record.refused else {
+                if lacking.contains_key(name) {
+                    continue;
+                }
+                wrong.push(format!("nobody has refused {name} anything on {on}"));
+                continue;
+            };
+            assert_eq!(refused.by_sha256, refuses, "{name}: `refuses` is another");
+            let nothing = refused.noticed.is_empty();
+            if nothing != NEED_NOTHING.contains(&name) {
+                wrong.push(format!("{name} on {on} notices {:?}", refused.noticed))
+            }
+            let calls = [&refused.noticed[..], &refused.unnoticed].concat();
+            if record.stdout_bytes > 0 && lost_the_last(&calls, arch) {
+                wrong.push(format!(
+                    "{name} on {on} prints, and nobody heard it: {calls:?}"
+                ))
+            }
             for call in refused.unnoticed {
-                if !early::needs_no_notice(case.name, call, arch) {
-                    let (name, arch) = (case.name, arch.name());
+                if !needs_no_notice(case, call, arch).expect("its source") {
                     wrong.push(format!(
-                        "{name} prints its record without call {call} of {arch}"
+                        "{name} prints its record without call {call} of {on}"
                     ))
                 }
             }
         }
     }
+    wrong.extend(not_asked_yet(NOT_ASKED_YET, &lacking));
     assert!(wrong.is_empty(), "{wrong:#?}");
-    // It did just that once: `fork` failed, and it said that the recursion had fitted.
-    for (arch, fork) in [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)] {
-        let fine = early::needs_no_notice("recursionguard", fork, arch);
-        assert!(!fine, "recursionguard didn't notice a missing fork");
+    // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
+    let fork = [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)];
+    let close = [(TargetArch::X86_64, 3), (TargetArch::Aarch64, 57)];
+    for (name, calls) in [("recursionguard", fork), ("pidnsroot", close)] {
+        for (arch, call) in calls {
+            let mut all = slice_2(arch).chain(SLICES.iter().flat_map(|early| early.cases(arch)));
+            let case = all.find(|case| case.name == name).expect("it is ours");
+            let fine = needs_no_notice(case, call, arch).expect("its source");
+            assert!(!fine, "{name} didn't notice a missing call {call}");
+        }
+    }
+}
+
+/// `refuses` listens in a process of its own, and that one goes when the program ends. It once let each call go first, and
+/// wrote its number afterwards. So a program that ended at once sometimes took its last call with it.
+#[test]
+fn a_lost_call_is_seen() {
+    // `threadbarrier` prints once, at its very end. These are its calls on each CPU, without the last.
+    for (arch, calls) in [
+        (TargetArch::X86_64, [9, 10, 56, 202]),
+        (TargetArch::Aarch64, [222, 226, 220, 98]),
+    ] {
+        assert!(lost_the_last(&calls, arch), "nobody misses `write`");
     }
 }
 
@@ -204,7 +258,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
 /// A program that is on no list is never run.
 #[test]
 fn every_source_is_on_a_list() {
-    use carrick_ladder::programs::{ProgramKind, programs_dir};
+    use carrick_ladder::programs::programs_dir;
     let ours = carrick_ladder::programs::all().chain(early::all());
     let ours: BTreeSet<String> = ours
         .filter(|spec| matches!(spec.kind, ProgramKind::Std(_)))
@@ -226,7 +280,9 @@ fn every_source_is_on_a_list() {
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::native::{self, NativeRecord, compare_run, record_from_run};
+        use carrick_ladder::native::{
+            self, NativeRecord, NewRecords, compare_run, record_from_run,
+        };
         use std::{
             sync::{
                 Mutex,
@@ -242,6 +298,7 @@ fn the_records_are_what_linux_says() {
         let wrong = Mutex::new(Vec::new());
         let say = |what: String| wrong.lock().expect("nobody panics with it").push(what);
         let compared = AtomicUsize::new(0);
+        let time = NewRecords::begin();
         let mut cases = 0;
         for early in SLICES {
             let all: Vec<_> = early.cases(arch).collect();
@@ -260,6 +317,11 @@ fn the_records_are_what_linux_says() {
                     }
                     return;
                 }
+                if time.time_is_up() {
+                    let later = "only in the next run, once those above are committed";
+                    return say(format!("{}: {later}", case.name));
+                }
+                native::say_now(&format!("a new record of {} begins", case.name));
                 let record = linux.run_often(case).and_then(|run| {
                     let record = NativeRecord {
                         taken: Some(now.clone()),
@@ -272,7 +334,8 @@ fn the_records_are_what_linux_says() {
                     Ok(record) => {
                         let json = serde_json::to_string(&record).expect("a record");
                         // One line, because other tests write to the same log.
-                        eprintln!("EARLY RECORD {} {} {json}", arch.name(), case.name);
+                        let on = arch.name();
+                        native::say_now(&format!("EARLY RECORD {on} {} {json}", case.name));
                         say(format!("{}: its new record is above", case.name))
                     }
                     Err(why) => say(format!("{}: {why:?}", case.name)),
