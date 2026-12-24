@@ -1,0 +1,44 @@
+{
+  "program": "clonefsumask",
+  "arch": "x86_64",
+  "program_sha256": "cc8c04385197d01a56f81d18bc72f4f3a200a6777d231b87bc93bddf1d60a82f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 100,
+  "stdout_sha256": "84ab1a51502571a512f7ac46559d377c86a650a6bfc91b15b0105c8fea534777",
+  "stdout": "clone_fs_thread_change_visible=true\nfork_child_inherited_umask=true\nfork_child_change_isolated=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      57,
+      61,
+      95,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

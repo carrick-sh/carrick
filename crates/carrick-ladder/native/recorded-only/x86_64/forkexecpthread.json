@@ -1,0 +1,43 @@
+{
+  "program": "forkexecpthread",
+  "arch": "x86_64",
+  "program_sha256": "496671fc1f288e5cfaba5df349414416866afd6e0550632056652bc761dc2c35",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 188,
+  "stdout_sha256": "87c450547001a31c2f38fd0af5b8fd9e99ad05a270baccf833c152d1ff0b89ee",
+  "stdout": "fork_exec_stage2_reached=true\npost_exec_pthread_create_ok=true\npost_exec_pthread_create_errno=0\npost_exec_worker_ran=true\npost_exec_pthread_join_ok=true\nparent_observed_child_success=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      57,
+      59,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      202,
+      218
+    ]
+  }
+}

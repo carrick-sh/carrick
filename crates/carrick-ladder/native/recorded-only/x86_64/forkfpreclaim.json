@@ -1,0 +1,45 @@
+{
+  "program": "forkfpreclaim",
+  "arch": "x86_64",
+  "program_sha256": "55bd9422a6e44e5cfc19cd2b76aa9c2b3db43a49d7ba8a2d262bf28d8efc0e74",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 50,
+  "stdout_sha256": "bf14b39ce16c5a151a08c40d89988ef2cdb6fbac3fc0460ff4f4d226d64d8496",
+  "stdout": "workers_ok=180 forks_reaped=30\nFORKFPRECLAIM_DONE\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      57,
+      61,
+      158,
+      230
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      24,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

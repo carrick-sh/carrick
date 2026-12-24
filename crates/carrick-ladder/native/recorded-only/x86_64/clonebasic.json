@@ -1,0 +1,40 @@
+{
+  "program": "clonebasic",
+  "arch": "x86_64",
+  "program_sha256": "74391e2e71297a78f7e357cfe22e00e5ed2d112a8ea5fd9d1dd5c27e44753e83",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 131,
+  "stdout_sha256": "b1d9d14a08940dfe7171a8880913c9c9e9226b6a43a6a06270bea1c42144d6c8",
+  "stdout": "clone_basic_rc_positive=true\nclone_basic_child_reaped=true\nclone_thread_alone_rc_neg_one=true\nclone_thread_alone_errno_einval=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

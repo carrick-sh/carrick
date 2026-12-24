@@ -1,0 +1,42 @@
+{
+  "program": "futexprivatewakeexact",
+  "arch": "x86_64",
+  "program_sha256": "79894897e7394ba48ea4e56dce8d9b9e27dcda8496777117391f812f98b613f4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 79,
+  "stdout_sha256": "a915e13eb9ae87aa55034a253dda3ed7c50bc61ce51588983f67bb6544c7694a",
+  "stdout": "entered_wait=true\nfirst_wake_returned=1\nsecond_wake_returned=0\nwait_returned=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      158,
+      202
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      24,
+      131,
+      186,
+      218
+    ]
+  }
+}

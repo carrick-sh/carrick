@@ -1,0 +1,42 @@
+{
+  "program": "futexextra",
+  "arch": "x86_64",
+  "program_sha256": "1d636368f031196b93e7dea2fdbc1ed34d0c42248664c66b773fdbd6b70342cc",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 229,
+  "stdout_sha256": "d835631e60abf9962b8fedc7169ea6f0d7ad305235d266907d1b30d308359ae5",
+  "stdout": "wait_mismatch_rc_is_minus_one=true\nwait_mismatch_errno_is_eagain=true\nwaitbitset_mismatch_rc_is_minus_one=true\nwaitbitset_mismatch_errno_is_eagain=true\nwake_no_waiters_rc_is_zero=true\nxthread_wake_returned=1\nxthread_sibling_rc=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      158,
+      202
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      24,
+      131,
+      186,
+      218
+    ]
+  }
+}

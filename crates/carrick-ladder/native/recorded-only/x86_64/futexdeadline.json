@@ -1,0 +1,39 @@
+{
+  "program": "futexdeadline",
+  "arch": "x86_64",
+  "program_sha256": "2552f4913fc87e719c93c7fd13276a644d00de41cb9603dc5886c5ded78912f4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 43,
+  "stdout_sha256": "ff7b337f09d6ea9432cd9bd6e671642c15ffaaf85ce49f9bec75bae80c25f6d4",
+  "stdout": "timed_out=true\nblocked_until_deadline=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      202
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

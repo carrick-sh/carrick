@@ -1,0 +1,44 @@
+{
+  "program": "forkstackstorm",
+  "arch": "x86_64",
+  "program_sha256": "21864ced06a6e51e32eb7fc3118dcd2f2b3e30bef41d83c6f2498d3c36aa2585",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "134a4b8706c25bf0a1848857e2492312a49541e5ff6a12faab3f824a5cfb1267",
+  "stdout": "forks_completed_all=true\nchild_stacks_intact=true\nparent_stacks_intact=true\nwaits_clean=true\njoined_all=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      24,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}
