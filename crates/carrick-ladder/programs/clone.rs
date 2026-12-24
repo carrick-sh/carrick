@@ -34,6 +34,7 @@ const CLONE_DETACHED: u64 = 0x40_0000;
 const CLONE_UNTRACED: u64 = 0x80_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const CLONE_IO: u64 = 0x8000_0000;
+const F_GETFD: u64 = 1;
 /// Options of `wait4`: only a child that sends no SIGCHLD, and any child.
 const WCLONE: u64 = 0x8000_0000;
 const WALL: u64 = 0x4000_0000;
@@ -205,7 +206,6 @@ fn numbers() {
     }
 }
 fn pidfd() {
-    const F_GETFD: u64 = 1;
     title(b"CLONE_PIDFD");
     let free = || {
         let free = must(call(DUP, [1]));
@@ -325,6 +325,29 @@ extern "C" fn changes_all(_: u64) {
     Action::plain(IGNORE).set(SIGUSR2);
     block_only(only(SIGUSR2));
 }
+/// A new program has descriptors of its own, whoever its process had them together with.
+fn until_a_new_program(path: &CStr) {
+    title(b"CLONE_FILES, and the child runs another program");
+    must(call(DUP3, [1, FOR_LATER, 0]));
+    must(call(DUP3, [1, FOR_LATER + 1, O_CLOEXEC]));
+    let child = forks(CLONE_FILES | SIGCHLD, || again(path, c"closes"));
+    ended(must(child), 0);
+    let there = |descriptor: u64| call(FCNTL, [descriptor, F_GETFD]).min(0);
+    say(b"  its parent has the first one ", there(FOR_LATER));
+    say(b"    and the second one ", there(FOR_LATER + 1));
+}
+fn closes() {
+    let there = |descriptor: u64| call(FCNTL, [descriptor, F_GETFD]).min(0);
+    say(
+        b"  the new program has a descriptor of before ",
+        there(FOR_LATER),
+    );
+    say(
+        b"    and one that goes with an `execve` ",
+        there(FOR_LATER + 1),
+    );
+    must(call(CLOSE, [FOR_LATER]));
+}
 fn shares() {
     let mut old = Action::UNKNOWN;
     for (words, flags) in [
@@ -351,8 +374,7 @@ fn shares() {
             b"  memory that the child has changed ",
             CHANGED.load(Ordering::SeqCst).into(),
         );
-        // F_GETFD: whether the descriptor is there.
-        let there = |number: u64| (call(FCNTL, [number, 1]) >= 0).into();
+        let there = |number: u64| (call(FCNTL, [number, F_GETFD]) >= 0).into();
         // The call has no use for the page, and can't write there if it has gone.
         let page = PLACE.load(Ordering::SeqCst);
         say(
@@ -489,12 +511,6 @@ fn vfork(path: &CStr) {
     writer.close();
     ended(child as u64, 0);
     title(b"  another thread goes on meanwhile. The child waits for it");
-    /// It gives the child what that waits for.
-    extern "C" fn gives(writer: u64) {
-        // SAFETY: the first thread keeps it until this one has gone.
-        let writer = unsafe { &*(writer as *const Writer) };
-        writer.give(3);
-    }
     let (reader, writer) = Pipe::new().ends();
     // Only the first thread asks for a child, so the other one begins before.
     let ready = Pipe::new().ends();
@@ -502,11 +518,12 @@ fn vfork(path: &CStr) {
         ready: Reader,
         writer: Writer,
     }
+    /// It gives the child what that waits for.
     extern "C" fn waits_and_gives(both: u64) {
         // SAFETY: the first thread keeps it until this one has gone.
         let both = unsafe { &*(both as *const Both) };
         both.ready.take();
-        gives(&raw const both.writer as u64);
+        both.writer.give(3);
     }
     let both = Both {
         ready: ready.0,
@@ -869,7 +886,11 @@ fn main(start: Start) {
             without_effect();
         }
         b"pidfd" => without_children(pidfd),
-        b"shares" => shares(),
+        b"shares" => {
+            shares();
+            until_a_new_program(start.path);
+        }
+        b"closes" => closes(),
         b"parent" => parent(),
         b"vfork" => vfork(start.path),
         b"later" => later(),
