@@ -1,10 +1,10 @@
 {
   "program": "mapfixedfork",
   "arch": "x86_64",
-  "program_sha256": "d5387f36f2f9fc5d7a9c8d2f8c852df3c1d467f45201af5348743e8cfe983c72",
+  "program_sha256": "43cc9913ede40098c9a459971b0d9e10633084acb6acfdbd352c81c0f92b49a2",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20
   },
   "status": {
@@ -18,9 +18,11 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
     "noticed": [
       0,
       1,
+      3,
       7,
       9,
       10,
@@ -31,7 +33,6 @@
       158
     ],
     "unnoticed": [
-      3,
       11,
       12,
       14,

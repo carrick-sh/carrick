@@ -31,7 +31,9 @@ const STUCK: Duration = Duration::from_secs(10);
 pub const LIMIT: Duration = Duration::from_secs(120);
 
 const RAM: u64 = 64 << 20;
-const PML4: u64 = 0x1000;
+pub const PML4: u64 = 0x1000;
+/// The first table of a second space. It has the page behind [`D0`] at `DATA`, and everything else as the first one.
+pub const OTHER: u64 = 0x5_0000;
 const GDT: u64 = 0x8000;
 const IDT: u64 = 0x9000;
 /// CPU 0's stack begins below this, and each next one's a page higher.
@@ -40,7 +42,7 @@ const STACK: u64 = 0xb000;
 const TSS: u64 = 0xe000;
 const FRAME: u64 = 0x4_6000;
 /// The page that the guest finds at `DATA`, first of two.
-const D0: u64 = 0x3_2000;
+pub const D0: u64 = 0x3_2000;
 const POOL: u64 = 0x40_0000;
 const LAPIC: u64 = 0xfee0_0000;
 const POISON: u32 = 0xdead_0000;
@@ -54,7 +56,7 @@ impl Ram {
     pub fn word(&self, at: u64) -> &AtomicU32 {
         self.0.bytes(Gpa(at), 4).unwrap().view(0).unwrap()
     }
-    fn put(&self, at: u64, value: u64) {
+    pub fn put(&self, at: u64, value: u64) {
         let all = self.0.bytes(Gpa(at), 8).unwrap();
         all.write(0, &value).unwrap();
     }
@@ -89,6 +91,17 @@ impl Ram {
         }
         self.put(0x5000, 0x3_0000 | 3);
         self.put(0x5008, D0 | 3);
+        for (table, like) in [(0, PML4), (1, 0x2000), (2, 0x3000)] {
+            for entry in (0..4096).step_by(8) {
+                let value = self.0.bytes(Gpa(like + entry), 8).unwrap().read(0).unwrap();
+                self.put(OTHER + table * 0x1000 + entry, value);
+            }
+        }
+        self.put(OTHER, (OTHER + 0x1000) | 3);
+        self.put(OTHER + 0x1000, (OTHER + 0x2000) | 3);
+        self.put(OTHER + 0x2008, (OTHER + 0x3000) | 3);
+        self.put(OTHER + 0x3000, 0x3_0000 | 3);
+        self.put(OTHER + 0x3008, (D0 + 0x1000) | 3);
         self.put(0x6000 + ((LAPIC >> 21) & 0x1ff) * 8, 0x7000 | 3);
         // Present, writable, and not to be cached.
         self.put(0x7000 + ((LAPIC >> 12) & 0x1ff) * 8, LAPIC | 0x1b);
@@ -226,8 +239,10 @@ impl Machine {
             assert!(extents.install(ExtentRecord::new(FrameGpa::new(from), to - from, GEN)));
         }
         assert!(extents.install(data_frame()));
-        let root = RootGpa::page_aligned(FrameGpa::new(PML4)).unwrap();
-        assert!(extents.set_root_generation(root, GEN));
+        for table in [PML4, OTHER] {
+            let root = RootGpa::page_aligned(FrameGpa::new(table)).unwrap();
+            assert!(extents.set_root_generation(root, GEN));
+        }
         let (base, len) = ram.0.mapping();
         // SAFETY: `Vm` keeps the RAM.
         let place = unsafe { LinearPlacement::with_x86_defaults(base.as_ptr().addr(), len) };

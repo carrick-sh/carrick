@@ -42,8 +42,8 @@ use carrick_soft_x86::{
 };
 use carrick_wire::{Cursor, Gpa, Racy, bytes_of};
 use iced_x86::{
-    CodeSize, Decoder, DecoderOptions, EncodingKind, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register, RflagsBits, UsedMemory,
+    Code, CodeSize, Decoder, DecoderOptions, EncodingKind, Instruction, InstructionInfoFactory,
+    Mnemonic, OpAccess, OpKind, Register, RflagsBits, UsedMemory,
 };
 use std::{
     arch::asm,
@@ -593,8 +593,6 @@ fn comparable(case: &Case) -> bool {
         // `LOCK VERW` with memory is `#GP`, and `LOCK MOV CR0` is `MOV CR8`. Both should be `#UD`.
         [0x0f, 0x00, modrm, ..] => case.insn.is_invalid() && modrm >> 3 & 7 == 5,
         [0x0f, 0x20 | 0x22, modrm, ..] => case.insn.is_invalid() && modrm >> 3 & 7 == 0,
-        // `MOVSXD` to 16 bits reads 32 from memory. It should be 16.
-        [0x63, modrm, ..] => case.insn.op0_register().size() == 2 && *modrm < 0xc0,
         _ => false,
     };
     if amd {
@@ -1059,6 +1057,31 @@ fn a_quadword_came_first(
         data,
     })
 }
+/// `MOVSXD` to 16 bits takes two bytes from memory, and that's what the engine reads. **AMD's CPUs read four.** So they raise
+/// a page fault if one of the two behind the operand is on a page that is missing, and leave everything as it was. Nothing
+/// else differs.
+fn read_two_more(
+    case: &Case,
+    before: (&Regs, &Data),
+    soft: &After,
+    real: &After,
+    by: Maker,
+) -> bool {
+    if case.insn.code() != Code::Movsxd_r16_rm16 || by == Maker::Intel || soft.fault.is_some() {
+        return false;
+    }
+    let at = (case.insn).virtual_address(1, 0, |r, _, _| Some(value(before.0, r)));
+    let fault = Fault {
+        vector: 14,
+        error: 4,
+        cr2: Some(HOLE),
+        rip: case.at,
+    };
+    at.is_some_and(|at| at + 2 <= HOLE && HOLE < at + 4)
+        && real.fault == Some(fault)
+        && is_undone(&real.regs, before.0)
+        && *real.data == *before.1
+}
 fn stores_ten_bytes(case: &Case) -> bool {
     matches!(case.insn.mnemonic(), Mnemonic::Fstp | Mnemonic::Fbstp)
         && case.insn.memory_size().size() == 10
@@ -1085,6 +1108,9 @@ fn compare(
     let masked = mnemonic == Mnemonic::Maskmovdqu;
     if masked && soft.fault.is_none() && real.fault.is_some() {
         // A CPU may look at a page although the mask leaves it out.
+        return Ok(Alike::Otherwise);
+    }
+    if read_two_more(case, before, &soft, &real, by) {
         return Ok(Alike::Otherwise);
     }
     // If the engine has the right fault and has undone everything, there may be a second answer. Otherwise there is only one.

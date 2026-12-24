@@ -186,19 +186,29 @@ pub struct ActiveSpace<S: Sys> {
     here: PhantomData<*mut ()>,
 }
 impl<S: Sys> ActiveSpace<S> {
-    /// The thread, and the CPU that it's on, use the process's space from now on.
+    /// The thread, and the CPU that it's on, use the process's space from now on. If the thread has had another one,
+    /// whoever has that keeps it until this is back.
     fn enter(thread: &Thread<S>, at: &mut At<'_, Top>, process: &Process<S>) -> Self {
         let space = process.current_space(at).into_raw();
+        let stays = wrong!(OldSpaceStaysActive) && !thread.space.load(Relaxed).is_null();
         thread.space.store(space.as_ptr(), Relaxed);
         let (cpu, _) = ThisCpu::here(at);
-        // SAFETY: the count goes into `space` here, and `leave` clears `Thread::space` before it goes.
+        // SAFETY: the count goes into `space` here, and `leave` clears `Thread::space` before it goes. An exec puts the
+        // next one there first.
         unsafe {
-            cpu.enter(space);
+            if !stays {
+                cpu.enter(space)
+            }
             ActiveSpace {
                 space: Ref::from_raw(space),
                 here: PhantomData,
             }
         }
+    }
+    /// A count of its own on the same space, for a piece of work that goes on while others get turns, such as the load of
+    /// a program. A call doesn't need one.
+    pub fn share(&self) -> Ref<Space<S>> {
+        self.space.clone()
     }
     /// Neither uses it any more.
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
@@ -281,6 +291,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
+    }
+    /// The one that the process has now. The thread's count on the old one goes after that.
+    pub(crate) fn enter_new_space(&mut self) {
+        self.space = ActiveSpace::enter(self.thread, &mut self.at, &self.program.process)
     }
     /// What is out of the kernel's memory, if nobody but this thread does anything just now: every other CPU sleeps, and no
     /// thread waits for one. Otherwise `None`, because somebody may be in the middle of something. So a test can say that a
