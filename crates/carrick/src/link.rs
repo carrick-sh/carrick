@@ -8,7 +8,7 @@
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
     backend::Vm,
-    jobs::{Board, Sent, TAKEN},
+    jobs::{Board, Sent},
     lock,
 };
 use carrick_machine::{
@@ -182,15 +182,13 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Open { stream, offer } => board.open(stream, offer),
-            Request::Close { stream, after } => match board.close(stream, after) {
-                Ok(Some(way)) => {
-                    way.close(reply);
-                    return Ok(());
-                }
-                Ok(None) => Ok(TAKEN),
-                Err(why) => Err(why),
-            },
-            Request::Recv { stream, ring, .. } => wire.bytes(ring).and_then(|_| board.recv(stream)),
+            Request::Close { stream, after } => return board.close(stream, after, reply),
+            Request::Recv {
+                stream,
+                ring,
+                first,
+                room,
+            } => return board.recv(stream, Room::new(ring, first, room, reply)?),
             Request::Send {
                 stream,
                 ring,
@@ -539,6 +537,64 @@ impl Batch {
     }
 }
 
+/// Where bytes for a program may go, and the right to say once how many have come. It's what is free of its ring, and that may go on
+/// where the ring begins.
+pub(crate) struct Room {
+    pieces: [GuestBuf; 2],
+    reply: ReplyTo,
+}
+impl Room {
+    /// There is some, and no more than the ring holds, or it would be no request.
+    pub fn new(ring: Span, first: u64, room: u32, reply: ReplyTo) -> Result<Room, Bad> {
+        if let Err(why) = reply.wire.bytes(ring) {
+            let reply = Some(reply);
+            return Err(Bad { why, reply });
+        }
+        let start = ring.piece(first, room.into());
+        let rest = Span {
+            at: ring.at,
+            len: room.saturating_sub(start.len),
+        };
+        let ram = &reply.wire.ram;
+        let pieces = [start, rest].map(|span| GuestBuf {
+            ram: ram.clone(),
+            span,
+        });
+        Ok(Room { pieces, reply })
+    }
+    /// As many of these as there is room for, and that's the answer. Says how many. None at all are the end of the stream.
+    ///
+    /// Hold no lock that a CPU's thread may want, or only one that a CPU can want while it calls this: a soft CPU's listener waits
+    /// for the others.
+    pub fn fill(self, bytes: &[u8]) -> usize {
+        let mut left = bytes;
+        for piece in &self.pieces {
+            let (some, more) = left.split_at(left.len().min(piece.len() as usize));
+            if piece.fill([some, &[]]).is_none() {
+                break;
+            }
+            left = if wrong!(OnlyToTheEndOfTheRing) {
+                &[]
+            } else {
+                more
+            }
+        }
+        let count = bytes.len().saturating_sub(left.len());
+        self.answer(Reply {
+            count: count as u64,
+            error: None,
+        });
+        count
+    }
+    pub fn answer(self, reply: Reply) {
+        self.reply.send(reply)
+    }
+    /// For whoever says what is wrong with the request.
+    pub fn into_reply(self) -> ReplyTo {
+        self.reply
+    }
+}
+
 /// The bytes of a request. They are in RAM, which stays for as long as this does.
 pub(crate) struct GuestBuf {
     ram: Arc<GuestRam>,
@@ -742,6 +798,21 @@ pub(crate) mod fake {
         pub fn claim(&mut self, written: u64) {
             self.written = written;
             self.kernel.0.slot(SlotId(self.slot)).wrote(written)
+        }
+        /// Asks us for bytes from number `first` on.
+        pub fn room(&self, first: u64, room: u32) -> Room {
+            let room = Room::new(self.ring, first, room, self.kernel.reply_to(self.slot));
+            room.unwrap_or_else(|bad| panic!("the kernel {}", bad.why))
+        }
+        /// So many bytes from number `first` on.
+        pub fn holds(&self, first: u64, len: usize) -> Vec<u8> {
+            let bytes = (first..).take(len).map(|n| {
+                let mut one = Vec::new();
+                let place = self.kernel.0.bytes(self.ring.piece(n, 1)).unwrap();
+                place.copy_to(&mut one).unwrap();
+                one[0]
+            });
+            bytes.collect()
         }
         /// Asks us to take what there is from number `first` on.
         pub fn send(&self, first: u64) -> Batch {

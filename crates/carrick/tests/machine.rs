@@ -163,6 +163,80 @@ fn good() -> Script {
     script().loaded(1).ended(1)
 }
 
+/// The kernel asks for a program's bytes twice, and gets the rest and the end. The program's number for its input comes before those
+/// for its outputs.
+#[test]
+fn a_program_gets_its_bytes() {
+    alone(|| {
+        let bytes = b"what the program reads";
+        let machine = machine();
+        let ring = span(0, 16);
+        let recv = |first, room| Request::Recv {
+            stream: StreamId(4),
+            ring,
+            first,
+            room,
+        };
+        let send = |first, all: u64| {
+            let stream = StreamId(5);
+            slot_after(
+                first + all,
+                Request::Send {
+                    stream,
+                    ring,
+                    first,
+                },
+            )
+        };
+        let all = script().loaded(1).open(4, 1).open(5, 2);
+        let mut all = all.call(recv(0, 16), 16, None);
+        all = all
+            .step(Step::WRITE, 6, &send(0, 16))
+            .push(6)
+            .ring()
+            .wait(1)
+            .expect(6, 16, None);
+        all = all.call(recv(16, 16), 6, None);
+        all = all
+            .step(Step::WRITE, 6, &send(16, 6))
+            .push(6)
+            .ring()
+            .wait(1)
+            .expect(6, 6, None);
+        all = all.call(recv(22, 16), 0, None).call(recv(22, 16), 0, None);
+        let spec = LaunchSpec {
+            stdin: Stdin::Bytes(bytes.to_vec()),
+            ..all.close(4).close(5).ended(1).end()
+        };
+        let output = machine.run(spec).unwrap().wait_with_output().unwrap();
+        assert_eq!(output.stdout, all_of(bytes));
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// One CPU closes the input, and the `Recv` before that lies in another one's outbox.
+#[test]
+fn a_close_comes_before_the_recv() {
+    alone(|| {
+        let machine = machine();
+        let stream = StreamId(4);
+        let recv = Request::Recv {
+            stream,
+            ring: span(0, 16),
+            first: 0,
+            room: 16,
+        };
+        let close = Request::Close { stream, after: 2 };
+        let all = script().loaded(1).open(4, 1).on(1).ask(10, close).ring();
+        let all = all.on(0).call(recv, 0, Some(HostError::Closed));
+        let all = all.on(1).wait(1).expect(10, 0, None).ended(1);
+        let spec = LaunchSpec {
+            stdin: Stdin::Bytes(b"nobody gets these".to_vec()),
+            ..all.end()
+        };
+        assert_eq!(machine.run(spec).unwrap().wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
 /// `peer` stops if a reply comes for a slot that isn't out, comes to the wrong CPU, or never comes. Many
 /// slots are out at once, on both CPUs, and between two launches the kernel sleeps until this process wakes
 /// it.
@@ -281,6 +355,7 @@ fn a_malformed_slot_stops_the_machine() {
             ("sending what has gone already", sends_after(4), "has less than nothing in a ring of 8 bytes"),
             ("sending to nowhere", script().ask(5, send_all(2, span(0, 1))), "stream 2, which isn't open"),
             ("reading from nowhere", script().ask(5, recv(2)), "stream 2, which isn't open"),
+            ("reading an output", script().open(2, 1).ask(5, recv(2)), "stream 2, which is an output"),
             ("closing twice", script().open(2, 1).close(2).ask(5, close(2, 1)), "stream 2, which isn't open"),
             ("closing before all has come", script().open(2, 1).ask(5, close(2, 2)), "closes stream 2 after 2 requests, and 1 have come"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
@@ -418,15 +493,8 @@ fn an_error_of_a_program_is_only_its_own() {
                 "{why}"
             );
         }
-        // A captured stream has nothing to read. And whoever offers nothing uses up no number.
-        let recv = Request::Recv {
-            stream: StreamId(2),
-            ring: span(0, 1),
-            first: 0,
-            room: 1,
-        };
-        let all = script().loaded(2).open(2, 1);
-        let all = all.call(recv, 0, Some(HostError::Unsupported)).close(2);
+        // Whoever offers nothing uses up no number.
+        let all = script().loaded(2).open(2, 1).close(2);
         let program = machine.run(all.ended(2).end()).unwrap();
         program.loaded().unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
@@ -480,7 +548,11 @@ fn a_kernel_that_never_stops_sending() {
         });
         let all = script().open(2, 1).step(Step::WRITE, 5, &recv);
         let all = all.on(1).step(Step::FLOOD, 5, &[]);
-        let over = machine.run(all.end()).unwrap().wait();
+        let spec = LaunchSpec {
+            stdin: Stdin::Bytes(Vec::new()),
+            ..all.end()
+        };
+        let over = machine.run(spec).unwrap().wait();
         let Err(Error::Kernel(wreck)) = over else {
             panic!("the machine went on: {over:?}")
         };

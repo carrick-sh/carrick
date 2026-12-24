@@ -164,6 +164,7 @@ impl Program {
         machine.run(LaunchSpec {
             payload: self.launch.payload.clone(),
             image: self.launch.image.clone(),
+            stdin: self.launch.stdin.clone(),
             ..self.launch
         })
     }

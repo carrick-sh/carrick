@@ -41,6 +41,16 @@ carrick_wire::mistakes! {
     /// A stream is closed while a request about it is still on its way, and the host forgets it all the same.
     ClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
         says "1 have come, and it says 2"];
+    /// The same for an input. There it's no mistake of the kernel's: its `Recv` may be in another CPU's outbox.
+    AnInputClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_waits_for_a_recv_that_is_still_to_come"
+        says "the stream is gone, and a `Recv` is to come"];
+    /// The host has seen every request of an input, and answered it. It waits for one more, which never comes.
+    ACloseWaitsForAnAnswerOnItsWay => ["carrick jobs::tests::an_input_closes_at_once_or_waits_or_is_nonsense"
+        says "0 are missing"];
+    /// The host is just bringing bytes for a program, and the kernel hears first that the stream is closed.
+    TheCloseIsAnsweredFirst => ["carrick jobs::tests::a_close_beside_a_recv_that_copies" says "nobody told it"];
+    /// The free part of a ring goes on where the ring begins, and nothing comes there.
+    OnlyToTheEndOfTheRing => ["carrick jobs::tests::bytes_that_are_here_already" says "left: (1, 10, None)"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
     KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.

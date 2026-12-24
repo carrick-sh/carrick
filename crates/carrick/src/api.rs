@@ -76,7 +76,7 @@ impl Machine {
         let what = what.into();
         let image = what.image.as_deref();
         let image = image.map(|file| self.image_at(file)).transpose()?;
-        let (job, output) = self.0.board.launch(&what, image)?;
+        let (job, output) = self.0.board.launch(what, image)?;
         Ok(Running {
             board: self.0.board.clone(),
             job,
@@ -313,7 +313,9 @@ pub struct LaunchSpec {
     pub personality: PersonalityName,
     /// Only the personality can read it.
     pub payload: Vec<u8>,
-    /// Its descriptor 1, if it is a Linux program.
+    /// Its descriptor 0, if it is a Linux program.
+    pub stdin: Stdin,
+    /// Its descriptor 1.
     pub stdout: Stdio,
     /// Its descriptor 2.
     pub stderr: Stdio,
@@ -333,11 +335,22 @@ impl LaunchSpec {
         LaunchSpec {
             personality,
             payload,
+            stdin: Stdin::Null,
             stdout: Stdio::Null,
             stderr: Stdio::Null,
             image: None,
         }
     }
+}
+/// Where a program's input comes from. What the program has started reads from the same one, and each byte goes to whoever is
+/// first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stdin {
+    /// Nowhere. The program finds the end at once.
+    #[default]
+    Null,
+    /// These, and then the end.
+    Bytes(Vec<u8>),
 }
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1150,7 +1163,8 @@ mod tests {
                 board.report(job, News::Loaded).expect("it was launched");
                 board.report(job, over).expect("it was loaded");
                 assert_eq!(board.sizes(), [0, 0, 1]);
-                board.close(StreamId(9), 1).expect("it is open");
+                let reply = crate::link::fake::Kernel::new().reply_to(1);
+                assert!(board.close(StreamId(9), 1, reply).is_ok(), "it is open");
                 assert_eq!(board.sizes(), [0, 0, 0]);
             }
             machine.shutdown(Duration::ZERO).expect("it stops");

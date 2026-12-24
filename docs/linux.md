@@ -39,7 +39,8 @@ machine. A program isn't started, with `StartError::NoMemory`, if
 Linux starts a program with too large a part, or without room for a stack, and then kills
 it.
 
-Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
+Descriptor 0 is its input: the bytes that whoever starts it gives it, and then the end. If
+they give none, it's `/dev/null`. 1 and 2 are its outputs.
 
 How far a program with a C library gets depends on the library, because `mmap` and
 `brk` aren't written yet:
@@ -74,7 +75,7 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `read` | both | From a pipe, and from descriptor 0, which is at its end at once. An output can't be read (EBADF), and there is nothing else |
+| `read` | both | From a pipe, and from the program's input. With `O_NONBLOCK`, a `read` that would wait answers EAGAIN. An output can't be read (EBADF), and there is nothing else |
 | `readv` | both | Like one `read` that fills one buffer after the other |
 | `pipe` | x86-64 | All of it |
 | `pipe2` | both | With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets |
@@ -86,7 +87,7 @@ These work:
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
-| `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
+| `fstat` | both | An input or an output is a pipe that belongs to root, or the null device if there is none. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
@@ -207,6 +208,8 @@ keep, see to it that only you can write to it. You may delete it at any time.
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
+| **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
+| **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
@@ -246,8 +249,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 ## Missing, and often wanted
 
-- **Input and files.** A program's input is empty, and it can't open anything. There is no
-  `/proc`, `/dev` or `/tmp`.
+- **Files.** A program can't open anything. There is no `/proc`, `/dev` or `/tmp`.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
