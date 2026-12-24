@@ -110,7 +110,8 @@ pub(crate) fn read<S: Sys>(
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
 }
-/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order.
+/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order. If the
+/// buffers have no bytes, it's 0, also for a folder. There `read` of 0 bytes is EISDIR.
 pub(crate) fn readv<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -120,6 +121,9 @@ pub(crate) fn readv<S: Sys>(
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
+    if len == 0 && !wrong!(NoBytesOfAFolder) {
+        return Ok(ByteCount::capped(0));
+    }
     take(cx, &file, len, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for reading.
@@ -161,7 +165,7 @@ fn take<S: Sys>(
             got.map(ByteCount::capped).map_err(|why| why.early(cx))
         }
         What::File(file, next) => read::on(cx, file, next, asked, len, buffers),
-        What::Folder(..) => Err(Errno::EISDIR.into()),
+        What::Folder(_, next) => Err(read::of_a_folder(cx, next, asked).into()),
         // Slice 3: standard input. The other two are never open for reading.
         What::Stream(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }

@@ -169,6 +169,7 @@ fn begin<S: Sys>(
     };
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     let folder = match file.what() {
+        What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => return Err(Errno::ENOTDIR),
         // The walk says ENOTDIR if it's no folder.
         What::File(node, _) | What::Folder(node, _) | What::Place(node) => node.clone(),
         What::Null | What::Stream(_) | What::Reading(_) | What::Writing(_) => {

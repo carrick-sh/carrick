@@ -150,6 +150,7 @@ fn opened<S: Sys, C: Cpu>(
     Ok(OpenFile::opened(what, access, now, kept))
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
+/// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
 fn at_the_end<C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
