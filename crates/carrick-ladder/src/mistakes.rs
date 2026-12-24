@@ -144,9 +144,24 @@ carrick_wire::mistakes! {
     /// faster than it is.
     TheLengthIsEnough => ["carrick-ladder times::tests::fewer_rounds_with_as_many_bytes_arent_the_same"
         says "assertion `left == right` failed"];
-    /// Something else runs on the machine, and the times count all the same.
+    /// The turns differ so much that they settle nothing, and the medians decide all the same.
     AnUnevenRunCounts => ["carrick-ladder times::tests::an_uneven_run_is_no_measure"
         says "assertion `left == right` failed"];
+    /// Docker's times are taken for carrick's, so a slow carrick is good.
+    TheSidesAreSwapped => ["carrick-ladder times::tests::each_side_is_who_it_is"
+        says "carrick is slower"];
+    /// One program is good, and nobody hears of the one before it that was too slow.
+    OneGoodOneIsEnough => ["carrick-ladder times::tests::the_worst_answer_is_the_tools"
+        says "one is too slow"];
+    /// Two copies of the tool run side by side, and each slows the other down.
+    TwoMayTimeAtOnce => ["carrick-ladder times::tests::only_one_times_at_once"
+        says "two of them time at once"];
+    /// The tree isn't the one that the result names, and the result doesn't say so.
+    NobodySaysWhatChanged => ["carrick-ladder times::tests::a_result_names_its_commit"
+        says "WITH CHANGES"];
+    /// Docker is tied to two CPUs, and carrick runs on whichever is free.
+    CarrickRunsAnywhere => ["carrick-ladder cpus::tests::a_tied_thread_ties_those_that_it_starts"
+        says "nobody is tied"] only_on "x86_64";
     /// Docker gets two CPUs that are the two halves of one core, and is slower there.
     TwoOnOneCoreWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
         says "assertion `left == right` failed"];

@@ -850,16 +850,30 @@ On four CPUs, one storm begins after the other until two exits, two forks, a for
 
 **Timed against Docker:** `forks` with 45,000 children, `pingpong` with 300,000 bytes, and `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4. A test of the same programs does far less.
 
-`against-docker` fails if a run doesn't say what is asked:
+`against-docker` has three answers. If there are several programs, the worst one counts, and too slow is worse than no measure:
 
-| What | Why it's no measure |
-|---|---|
-| carrick doesn't write what the program writes in Docker, byte for byte, or doesn't end with 0 | `pingpong` with fewer rounds is faster, ends with 0 too, and may write just as many bytes |
-| it takes less than a second in Docker | the start counts for too much. The tool says how many rounds would do. Start it again with that number: `forks=90000` |
-| on one side the slowest of the ten turns took over 1.5 times as long as the fastest | something else ran on the machine |
-| a program of the slice isn't timed yet, and nobody has named the ones to time | the slice would close without it |
+| Answer | Ends with | When |
+|---|---|---|
+| good | 0 | carrick's slowest turn took at most twice as long as Docker's fastest |
+| too slow | 1 | carrick's fastest turn took more than twice as long as Docker's slowest |
+| no measure | 2 | anything else, and the cases below |
 
-*Two CPUs on each side.* carrick's machine has two. Docker gets two of its Linux's, on two cores that share a cache if there are such (`--cpuset-cpus`), and the output names them. `--cpus 2` would only limit the time: Linux then moves each new child to any CPU of the host, and that alone made `forks` up to 1.7 times as slow there. What carrick's own threads do on the host comes on top of its two CPUs, and is in its CPU time.
+*Why the turns and not only the medians:* good and too slow each say the same as the medians would, and every single turn agrees. In between, the next run could say the other thing. If Docker takes 1.0 s once and 1.5 s nine times, and carrick 3.0 s, then the ratio of the medians is 2.00, and that isn't good. A limit for how much the turns may differ isn't needed: far from 2 no noise matters, and near 2 a little is too much.
+
+It's no measure either if
+
+- the program takes less than a second in Docker, because then its start counts for too much. The tool says how many rounds would do. Start it again with that number: `forks=90000`;
+- a program of the slice isn't timed yet, and nobody has named the ones to time;
+- another container runs, or another copy of the tool, which `/tmp/carrick-against-docker.lock` shows;
+- on Linux, Docker's kernel isn't the host's, or carrick may not run on the two CPUs.
+
+If carrick doesn't write what the program writes in Docker, byte for byte, or doesn't end with 0, the tool stops with a panic, which is none of the three. `pingpong` with fewer rounds is faster, ends with 0 too, and may write just as many bytes.
+
+*The same two CPUs for both sides.* On Linux that's two cores which share a cache if there are such. Docker gets them with `--cpuset-cpus`, and the tool ties itself to them before it starts a machine, with all of carrick's own threads. So whatever else runs there slows both sides down. `--cpus 2` would only limit Docker's time: Linux then moves each new child to any CPU of the host, and that alone made `forks` up to 1.7 times as slow there. On a Mac nobody can be tied, and macOS moves the CPUs of Docker's machine and of carrick's alike. The tool doesn't measure what else runs: it prints the load at the start.
+
+The output begins with the date, carrick's commit, and what in the tree has changed since then.
+
+*Planted:* `AnUnevenRunCounts`, `TheSidesAreSwapped`, `OneGoodOneIsEnough`, `TwoMayTimeAtOnce`, `NobodySaysWhatChanged`, `CarrickRunsAnywhere`.
 
 ### 3.4 Programs on the list that I doubted
 

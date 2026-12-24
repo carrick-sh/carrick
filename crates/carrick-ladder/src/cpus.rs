@@ -1,5 +1,5 @@
-//! Which two CPUs Docker gets, when `against-docker` times it. carrick's machine has two, so Docker's Linux mustn't choose among all
-//! that a host has.
+//! Which two CPUs each side gets, when `against-docker` times them. carrick's machine has two, so Docker's Linux mustn't choose
+//! among all that a host has. And if only Docker were tied to two, whatever else runs there would slow only Docker down.
 use carrick_wire::wrong;
 use std::{fmt, fs, io, path::Path};
 
@@ -61,6 +61,31 @@ impl TwoCpus {
             known,
         })
     }
+    /// From here on this thread runs on no others, and neither does any thread or process that it starts. Threads that are there
+    /// already stay where they are: sched_setaffinity(2). Only Linux can do this.
+    pub fn tie(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if !wrong!(CarrickRunsAnywhere) {
+            let most = 8 * size_of::<libc::cpu_set_t>();
+            // SAFETY: it's a set of bits, and none is in it.
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            for CpuNumber(number) in self.numbers {
+                let number = number as usize;
+                assert!(number < most, "Linux has a set for {most} CPUs");
+                // SAFETY: the set is ours, and has a bit for this one.
+                unsafe { libc::CPU_SET(number, &mut set) }
+            }
+            // SAFETY: it reads the set, which is ours, and it's about this thread.
+            let done = unsafe { libc::sched_setaffinity(0, size_of_val(&set), &raw const set) };
+            if done != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::ErrorKind::Unsupported.into());
+        #[cfg(target_os = "linux")]
+        Ok(())
+    }
     /// The first two of a Linux that isn't this host.
     pub fn of_a_virtual_machine() -> TwoCpus {
         TwoCpus {
@@ -68,6 +93,28 @@ impl TwoCpus {
             known: Known::Virtual,
         }
     }
+}
+
+/// Where each thread of this process may run: proc_pid_status(5), `Cpus_allowed_list`. For each such list once.
+pub fn of_our_threads() -> io::Result<Vec<Vec<CpuNumber>>> {
+    let mut all = Vec::new();
+    for thread in fs::read_dir("/proc/self/task")? {
+        let status = match fs::read_to_string(thread?.path().join("status")) {
+            // It has ended just now.
+            Err(why) if why.kind() == io::ErrorKind::NotFound => continue,
+            Err(why) if why.raw_os_error() == Some(libc::ESRCH) => continue,
+            status => status?,
+        };
+        let may = allowed(&status).ok_or_else(|| io::Error::other(status.clone()))?;
+        if !all.contains(&may) {
+            all.push(may)
+        }
+    }
+    Ok(all)
+}
+fn allowed(status: &str) -> Option<Vec<CpuNumber>> {
+    let mut lines = status.lines();
+    list(lines.find_map(|line| line.strip_prefix("Cpus_allowed_list:\t"))?)
 }
 
 /// All CPUs of this Linux that run: sysfs(5).
@@ -168,6 +215,39 @@ mod tests {
         assert_eq!(two_of(&alone), Some(("0,2".into(), Known::ShareNothing)));
         assert_eq!(two_of(&[("0-1", "0-1"), ("0-1", "0-1")]), None);
         assert_eq!(two_of(&[("0", "0")]), None)
+    }
+    /// carrick's machine starts its threads from the one that is tied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tied_thread_ties_those_that_it_starts() {
+        use std::thread;
+        let may = || {
+            let status = fs::read_to_string("/proc/thread-self/status").expect("Linux says");
+            allowed(&status).expect("a list")
+        };
+        let before = may();
+        let (first, last) = (before[0], before[before.len() - 1]);
+        assert_ne!(first, last, "with one CPU nobody can see this");
+        let two = TwoCpus {
+            numbers: [first, last],
+            known: Known::ShareNothing,
+        };
+        // In a thread of its own, so no other test is tied.
+        let (tied, started) = thread::spawn(move || {
+            two.tie().expect("they are ours");
+            let ours = of_our_threads().expect("Linux says");
+            assert!(
+                ours.contains(&vec![first, last]),
+                "nobody is tied: {ours:?}"
+            );
+            let started = thread::spawn(may).join().expect("it only looks");
+            (may(), started)
+        })
+        .join()
+        .expect("a thread that is tied");
+        assert_eq!(tied, [first, last]);
+        assert_eq!(started, [first, last]);
+        assert_eq!(may(), before, "somebody else is tied");
     }
     #[cfg(target_os = "linux")]
     #[test]

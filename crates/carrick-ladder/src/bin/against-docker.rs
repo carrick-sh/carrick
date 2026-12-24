@@ -8,17 +8,28 @@
 //! ```
 //!
 //! It needs Docker, and nothing from the internet. Nothing else may run beside it.
+//!
+//! | It ends with | which means |
+//! |---|---|
+//! | 0 | good: carrick took at most twice as long |
+//! | 1 | too slow |
+//! | 2 | no measure: nobody knows, and it says why |
+//!
+//! A panic, with 101, is a fault of carrick's, of Docker's or of the tool's.
 use carrick::{LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     cpus::{self, Known, TwoCpus},
     programs::{self, Rounds, Spec, TIMED, TIMES, TargetArch, Timed, committed_path, programs_dir},
     run::{launch, status},
-    times::{Asked, Right, Run, TURNS, Times, judge},
+    times::{
+        Alone, Answer, Asked, InDocker, OnCarrick, Right, Run, TURNS, by_turns, commit_of, judge,
+    },
 };
 use std::{
-    array, env,
+    env,
     num::NonZeroU32,
+    path::Path,
     process::{Command, ExitCode, Stdio as Pipe, exit},
     sync::mpsc::{RecvTimeoutError, channel},
     thread,
@@ -31,88 +42,83 @@ const CPUS: u32 = 2;
 const LIMIT: Duration = Duration::from_secs(600);
 
 fn main() -> ExitCode {
+    let answer = times_them().unwrap_or_else(|why| {
+        eprintln!("{}: {why}", Answer::NoMeasure);
+        Answer::NoMeasure
+    });
+    ExitCode::from(answer.code())
+}
+/// An error is why this can't be a measure.
+fn times_them() -> Result<Answer, String> {
     if cfg!(debug_assertions) {
-        eprintln!(
-            "Only a build with `--release` is a measure. In this one carrick's own threads are slow."
-        );
-        return ExitCode::FAILURE;
+        return Err("carrick's own threads are slow without `--release`".into());
     }
     let asked: Result<Vec<Timed>, String> = env::args().skip(1).map(|word| timed(&word)).collect();
-    let asked = match asked {
-        Ok(asked) => Asked::new(asked),
-        Err(why) => {
-            eprintln!("{why}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let asked = Asked::new(asked?);
+    let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
     let others = docker(&["ps", "--quiet"]);
     if !others.is_empty() {
-        eprintln!("Another container runs here, and takes time from both sides:\n{others}");
-        return ExitCode::FAILURE;
+        return Err(format!(
+            "another container runs here, and takes time from both sides:\n{others}"
+        ));
     }
 
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    println!("{}", said(Command::new("date").arg("-u")).trim());
+    println!("carrick {}", commit_of(&root).expect("git"));
     println!("{}", said(Command::new("uname").arg("-srm")).trim());
     println!("{}", cpu().trim());
     println!("{}", said(&mut Command::new("uptime")).trim());
     let about = "Docker {{.ServerVersion}} on Linux {{.KernelVersion}} with {{.NCPU}} CPUs";
     println!("{}", docker(&["info", "--format", about]).trim());
     let options = docker(&["info", "--format", "{{.SecurityOptions}}"]);
-    let two = two_cpus();
+
+    // Before anybody is tied to two CPUs, because it takes all that there are.
+    let ships = "carrick-kernel-linux";
+    let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
+    let two = two_cpus()?;
     let what = match two.known {
         Known::ShareACache => "two cores of this host with one cache",
         Known::ShareNothing => "two cores of this host, and no two here share a cache",
         Known::Virtual => "the first two of its virtual machine",
     };
+    println!("Each side has {CPUS} CPUs. Docker's are {two}: {what}.");
     println!(
-        "Each side has {CPUS} CPUs. Docker's are {two}: {what}.
-carrick's are those of its machine. They run wherever this host puts them, and its own threads come on top.
-Docker runs its containers as it does for everybody: {}.
+        "{}",
+        if two.known == Known::Virtual {
+            "The threads of that machine and of carrick's run wherever this host puts them."
+        } else {
+            "carrick runs on the same two, with all threads of its own. So what else runs there slows both down."
+        }
+    );
+    println!(
+        "Docker runs its containers as it does for everybody: {}.
 Where that has `seccomp`, and not `unconfined`, Linux looks at each of their calls first.",
         options.trim()
     );
 
-    let ships = "carrick-kernel-linux";
-    let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
     let image = Image::new(two);
-    let mut good = true;
+    let mut answers = Vec::new();
     for timed in asked.programs() {
-        let name = said_as(&timed);
         let right = image.right(&timed);
-        println!("\n{name}, {TURNS} times each, by turns:");
-        let turns: [_; TURNS] = array::from_fn(|turn| {
-            // Whoever goes second has a warmer CPU, so each does that as often as the other.
-            let sides = if turn.is_multiple_of(2) {
-                let docker = image.run(&timed, &right);
-                [docker, on_carrick(&kernel, &timed, &right)]
-            } else {
-                let carrick = on_carrick(&kernel, &timed, &right);
-                [image.run(&timed, &right), carrick]
-            };
-            let [docker, carrick] = sides.map(|run| run.took);
-            println!("  Docker {docker:.3?}, carrick {carrick:.3?}");
-            sides
-        });
-        let took = [0, 1].map(|side| Times::new(turns.map(|sides| sides[side].took)));
-        let cpu = [0, 1].map(|side| Times::new(turns.map(|sides| sides[side].cpu)));
-        let [docker, carrick] = &took;
-        let (ratio, verdict) = judge(carrick, docker, timed.rounds);
-        println!("  Docker:  {docker}\n  carrick: {carrick}\n  {ratio:.2} times Docker's median");
-        let [docker, carrick] = &cpu;
-        println!("  CPU time in Docker:  {docker}\n  CPU time on carrick: {carrick}");
-        if let Err(why) = verdict {
-            println!("  NOT GOOD ENOUGH: {why}");
-            good = false
-        }
+        println!("\n{}, {TURNS} times each, by turns:", said_as(&timed));
+        let turns = by_turns(
+            || image.run(&timed, &right),
+            || on_carrick(&kernel, &timed, &right, two),
+            |turn| println!("  {turn}"),
+        );
+        let judged = judge(&turns, timed.rounds);
+        println!("{judged}");
+        answers.push(judged.answer)
     }
     for (name, why) in asked.missing() {
         println!("\n{name} isn't timed yet, because {why}. So no slice can close with this.");
-        good = false
+        answers.push(Answer::NoMeasure)
     }
-    if good {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    if let Asked::These(_) = asked {
+        println!("\nThese are only some. A slice closes when all of them are good.")
     }
+    Ok(Answer::of_all(&answers))
 }
 
 /// `forks`, or `forks=90000`.
@@ -137,13 +143,25 @@ fn timed(word: &str) -> Result<Timed, String> {
         ..timed
     })
 }
-/// On a Mac Docker's Linux is in a virtual machine of its own.
-fn two_cpus() -> TwoCpus {
+/// For both sides. On Linux this thread is tied to them, and with it all that it starts from here on, carrick's machines too.
+fn two_cpus() -> Result<TwoCpus, String> {
     if cfg!(target_os = "macos") {
-        return TwoCpus::of_a_virtual_machine();
+        // Docker's Linux is in a virtual machine of its own.
+        return Ok(TwoCpus::of_a_virtual_machine());
     }
-    let all = cpus::of_this_linux().expect("Linux says what its CPUs are");
-    TwoCpus::of(&all).unwrap_or_else(|| panic!("this host has only one core: {all:?}"))
+    let here = said(Command::new("uname").arg("-r"));
+    let dockers = docker(&["info", "--format", "{{.KernelVersion}}"]);
+    if here.trim() != dockers.trim() {
+        return Err(format!(
+            "Docker's Linux is another one, {}, so its CPUs aren't ours",
+            dockers.trim()
+        ));
+    }
+    let all = cpus::of_this_linux().map_err(|why| format!("Linux doesn't say its CPUs: {why}"))?;
+    let two = TwoCpus::of(&all).ok_or("this host has only one core")?;
+    let tied = two.tie();
+    tied.map_err(|why| format!("carrick may not run on CPUs {two}: {why}"))?;
+    Ok(two)
 }
 /// The same for people.
 fn said_as(timed: &Timed) -> String {
@@ -160,11 +178,16 @@ fn args(timed: &Timed) -> Vec<String> {
 
 /// On a machine of its own, so that nothing of ours runs while it is Docker's turn. Starting and stopping that
 /// isn't in the time, as starting a container isn't.
-fn on_carrick(kernel: &System, timed: &Timed, right: &Right) -> Run {
+fn on_carrick(kernel: &System, timed: &Timed, right: &Right, two: TwoCpus) -> OnCarrick {
     let name = said_as(timed);
     within(&format!("carrick, with `{name}`,"), || {
         let machine = Machine::builder(kernel.clone()).cpus(CPUS);
         let machine = machine.start(LIMIT).expect("a machine");
+        if two.known != Known::Virtual {
+            // The one that watches for a machine that hangs is among them.
+            let ours = cpus::of_our_threads().expect("Linux says where they may run");
+            assert_eq!(ours, [two.numbers], "a thread of carrick's isn't tied");
+        }
         let args = args(timed);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let launch = LaunchSpec {
@@ -181,12 +204,12 @@ fn on_carrick(kernel: &System, timed: &Timed, right: &Right) -> Run {
         if let Err(why) = right.is(status, &output.stdout.bytes) {
             panic!("{name} on carrick: {why}")
         }
-        Run {
+        OnCarrick(Run {
             took,
             cpu,
             status,
             bytes: output.stdout.bytes.len() as u64,
-        }
+        })
     })
 }
 
@@ -246,7 +269,7 @@ impl Image {
         Right::new(self.says(&words).into_bytes())
     }
     /// `times` starts it and reads what it writes, all inside the container.
-    fn run(&self, timed: &Timed, right: &Right) -> Run {
+    fn run(&self, timed: &Timed, right: &Right) -> InDocker {
         let (times, program) = (file(&TIMES), file(programs::named(timed.program)));
         let (times, program) = (format!("/{times}"), format!("/{program}"));
         let args = args(timed);
@@ -254,6 +277,7 @@ impl Image {
         let words = [times.as_str(), &program].into_iter().chain(args);
         let words = self.says(&words.collect::<Vec<_>>());
         let run = Run::read(&words).unwrap_or_else(|| panic!("`times` said {words:?}"));
+        let run = InDocker(run);
         if let Err(why) = right.is_as_long(&run) {
             panic!("{} in Docker: {why}", said_as(timed))
         }
@@ -283,7 +307,7 @@ fn within<T>(who: &str, step: impl FnOnce() -> T) -> T {
         all.spawn(move || {
             if over.recv_timeout(LIMIT) == Err(RecvTimeoutError::Timeout) {
                 eprintln!("{who} hasn't come back after {LIMIT:?}");
-                exit(1)
+                exit(Answer::NoMeasure.code().into())
             }
         });
         let did = step();
