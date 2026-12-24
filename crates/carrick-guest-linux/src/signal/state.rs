@@ -396,9 +396,23 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>) -> SignalSet {
         self.all.with(at, |all, _| all.waiting())
     }
-    /// The thread takes what waits for it, until one ends the process: that one.
-    pub(crate) fn takes(&self, at: &mut At<'_, Top>) -> Option<Signal> {
-        self.all.with(at, |all, _| all.takes())
+    /// The thread takes what waits for it, until one ends its process: that one.
+    ///
+    /// Taking it and ending the process is one step. Slice 4: another thread of the process finds either the signal, or that the
+    /// process has ended. In between, one that begins a fork would have a child that never hears of the signal, and one whose call
+    /// the signal has ended would find no reason for that.
+    pub(crate) fn takes(&self, at: &mut At<'_, Top>, process: &Process<S>) -> Option<Signal> {
+        let end = |signal| Status::Signalled(signal).into();
+        if wrong!(TakenBeforeItEnds) {
+            let signal = self.all.with(at, |all, _| all.takes())?;
+            process.end_as(at, end(signal));
+            return Some(signal);
+        }
+        self.all.with(at, |all, at| {
+            let signal = all.takes()?;
+            process.end_as(at, end(signal));
+            Some(signal)
+        })
     }
     /// Gives back what the thread has held back until now. If one waits that it no longer does, it takes that before it goes on.
     pub(crate) fn changes_mask(

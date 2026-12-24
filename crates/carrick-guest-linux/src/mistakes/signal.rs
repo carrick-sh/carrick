@@ -12,6 +12,10 @@ carrick_wire::mistakes! {
     AGroupIsOneProcess => [
         "carrick-ladder a_signal_to_the_own_group_beside_a_fork" says "there is a new child",
         "carrick-ladder a_signal_to_another_group_beside_a_fork" says "there is a new child"];
+    /// A thread takes a deadly signal, and its process ends only in the next hold. A second thread could begin a fork in between.
+    TakenBeforeItEnds => [
+        "carrick-kernel model::forks::many::a_signal_is_taken" says "a signal was taken, and its process goes on",
+        "carrick-kernel model::forks::one::a_signal_is_taken" says "a signal was taken, and its process goes on"];
     /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child would be interrupted.
     TheSignalComesFirst => ["carrick-guest-linux signal::state::tests::a_child_comes_before_its_signal"
         says "before the child is there, and after"];

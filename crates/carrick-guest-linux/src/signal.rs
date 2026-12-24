@@ -28,22 +28,23 @@ impl From<Unwritten> for Early {
         Early::Unwritten
     }
 }
-/// The thread takes the signals that wait for it. If one of them ends the process, no more are taken.
+/// The thread takes the signals that wait for it. If one of them ends the process, it has done so after this, and no more are taken.
 pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
-    if let Some(signal) = me.signals().takes(&mut cx.at) {
-        ends_of(cx, me, signal)
+    let process = cx.process();
+    if let Some(signal) = me.signals().takes(&mut cx.at, process) {
+        leaves_no_core(cx, me, signal)
     }
 }
-/// The signal ends the process here and now. Linux also writes what the program had in its memory into a file, if it's such a
-/// signal and `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
-fn ends_of<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
+/// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
+/// `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
+fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
     let may = me.process.start.may_leave_a_core(&mut cx.at);
     if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
         S::count(Count::UnknownCall)
     }
-    cx.end_process(Status::Signalled(signal).into())
 }
-/// A call can't go on because of a signal. Whoever tells the thread of one does so only if it ends the process.
+/// A call can't go on because of a signal. Whoever tells the thread of one does so only if it ends the process. Slice 4: if another
+/// thread has taken it by now, the process has ended by now too.
 pub(crate) fn ends_it<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
     look(cx, me);
     let ends = cx.me.word().alive().is_err();
@@ -76,7 +77,8 @@ pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal
     if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
         S::count(Count::UnknownCall)
     }
-    ends_of(cx, me, signal)
+    leaves_no_core(cx, me, signal);
+    cx.end_process(Status::Signalled(signal).into())
 }
 /// Whoever writes, for the moment when nobody reads any more.
 pub(crate) struct Writer<'a, S: Sys> {
