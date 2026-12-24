@@ -605,6 +605,10 @@ impl Pipe {
     }
 }
 impl Reader {
+    /// For a call that is asked about the end of a pipe.
+    pub fn descriptor(&self) -> u64 {
+        self.0
+    }
     /// What `read` answers for eight bytes.
     pub fn read_to(&self, number: &mut u64) -> i64 {
         call(READ, [self.0, &raw mut *number as u64, 8])
@@ -733,3 +737,51 @@ pub fn say_must(words: &[u8], answer: i64) {
     say(words, answer);
     must(answer);
 }
+
+pub const RT_SIGTIMEDWAIT: u64 = number(128, 137);
+pub const RT_SIGQUEUEINFO: u64 = number(129, 138);
+pub const RT_SIGSUSPEND: u64 = number(130, 133);
+/// Signals that have come, for this thread or its process, and that are blocked.
+#[track_caller]
+pub fn waiting() -> u64 {
+    let mut set = 0u64;
+    must(call(RT_SIGPENDING, [&raw mut set as u64, SET_LEN]));
+    set
+}
+/// This process sends itself a signal.
+#[track_caller]
+pub fn send(signal: u64) {
+    let me = must(call(GETPID, []));
+    must(call(KILL, [me, signal]));
+}
+/// Sends a process a signal with this value, as sigqueue(3) does.
+pub fn queue(process: u64, signal: u64, value: u64) -> i64 {
+    const SI_QUEUE: i32 = -1;
+    let info = Info {
+        code: SI_QUEUE,
+        pid: call(GETPID, []) as i32,
+        uid: call(GETUID, []) as u32,
+        value,
+        ..Info::EMPTY
+    };
+    call(RT_SIGQUEUEINFO, [process, signal, &raw const info as u64])
+}
+
+pub const PPOLL: u64 = number(271, 73);
+pub const FCNTL: u64 = number(72, 25);
+/// Whether somebody could read there without waiting, as `poll` says it: 0 or its bits.
+#[track_caller]
+pub fn poll(descriptor: u64) -> i64 {
+    const POLLIN: u64 = 1;
+    // `struct pollfd`: the descriptor, and in the upper half what one asks for. The answer is in the upper quarter.
+    let mut one = descriptor & 0xffff_ffff | POLLIN << 32;
+    let at_once = [0u64; 2];
+    must(call(
+        PPOLL,
+        [&raw mut one as u64, 1, at_once.as_ptr() as u64],
+    ));
+    (one >> 48) as i64
+}
+pub const SIGNALFD4: u64 = number(289, 74);
+pub const O_NONBLOCK: u64 = 0x800;
+pub const O_CLOEXEC: u64 = 0x8_0000;

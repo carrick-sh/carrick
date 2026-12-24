@@ -241,9 +241,6 @@ fn say_where() {
         }
     });
 }
-fn send(signal: u64) {
-    must(call(KILL, [must(call(GETPID, [])), signal]));
-}
 extern "C" fn looks(_: i32) {
     say_where();
     now().say();

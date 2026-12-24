@@ -55,9 +55,6 @@ fn say_action(action: &Action) {
 fn me() -> u64 {
     must(call(GETPID, []))
 }
-fn send(signal: u64) {
-    must(call(KILL, [me(), signal]));
-}
 
 fn what_it_gives_back() {
     let two = only(1) | only(LAST_SIGNAL);
@@ -453,11 +450,6 @@ fn say_child(info: &Info, child: u64) {
 }
 /// Waits for a signal that is blocked now, and comes for sure.
 fn wait_for_signals(count: i64) {
-    const RT_SIGSUSPEND: u64 = if cfg!(target_arch = "x86_64") {
-        130
-    } else {
-        133
-    };
     while how_many() < count {
         let none = NONE_AT_ALL;
         if call(RT_SIGSUSPEND, [&raw const none as u64, SET_LEN]) != -4 {
