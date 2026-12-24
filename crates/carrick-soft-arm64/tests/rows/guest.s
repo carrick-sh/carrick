@@ -794,6 +794,33 @@ program_reads:
         .endr
         svc     #0
         b       program_reads
+// A program uses X24 pages that are X10 apart, X19 times by turns. It adds up what it loads (X21) and what the code there
+// answers (X22), and stores X23 into a word for each of them. Then it calls the kernel, and does it all again. X27 and X28
+// are the sums of the time before.
+        .globl  program_goes_round
+program_goes_round:
+        mov     x26, x19
+1:      mov     x9, x3
+        mov     x20, x24
+        mov     x17, #16
+2:      ldr     x15, [x9, #8]
+        add     x21, x21, x15
+        str     x23, [x9, x17]
+        blr     x9
+        add     x22, x22, x15
+        add     x17, x17, #8
+        add     x9, x9, x10
+        sub     x20, x20, #1
+        cbnz    x20, 2b
+        sub     x26, x26, #1
+        cbnz    x26, 1b
+        svc     #0
+        mov     x27, x21
+        mov     x28, x22
+        mov     x21, #0
+        mov     x22, #0
+        add     x23, x23, #1
+        b       program_goes_round
 // X0 turns of a loop that waits for somebody.
         .globl  wait_loop
 wait_loop:
@@ -868,17 +895,47 @@ flush_the_page:
         dsb     nsh
         isb
         hvc     #2
-// At the program's first call, which has X14 = 0, the kernel puts X11 into the table at X12 and flushes the space. X13 is what
-// the program had read.
+// The kernel puts X11 into the table at X12, and flushes what X2 names. 1 is the X24 pages that are X10 apart, one by one, 2 is
+// the space, and 3 is everything. \cpus is `is` if the flush is for every CPU. A CPU stops for such a flush, and gives back all
+// the pages that its translated code uses by itself. If the flush is only its own, it has to find them.
+        .macro  change_and_flush, cpus
+        str     x11, [x12]
+        dsb     ishst
+        cmp     x2, #2
+        b.eq    3f
+        b.hi    4f
+        mov     x16, x3
+        mov     x18, x24
+2:      lsr     x25, x16, #12
+        tlbi    vae1\cpus, x25
+        add     x16, x16, x10
+        sub     x18, x18, #1
+        cbnz    x18, 2b
+        b       5f
+3:      tlbi    aside1\cpus, xzr
+        b       5f
+4:      tlbi    vmalle1\cpus
+5:      dsb     ish
+        isb
+        .endm
+        .globl  change_the_page
+change_the_page:
+        change_and_flush is
+        hvc     #2
+// At the program's first call, which has X14 = 0, the kernel puts X11 into the table at X12 and flushes this CPU's space, or
+// what X2 names if that isn't 0. X13 is what the program had read.
         .balign 1024
         cbnz    x14, 1f
         mov     x14, #1
         mov     x13, x15
+        cbnz    x2, 6f
         str     x11, [x12]
         dsb     ishst
         tlbi    aside1, xzr
         dsb     nsh
         isb
+        eret
+6:      change_and_flush
         eret
 1:      hvc     #2
         .balign 4096

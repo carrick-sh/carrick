@@ -70,5 +70,19 @@ carrick_wire::mistakes! {
     LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
     /// The same, for the address spaces that aren't running.
     LinksKeepBlocksElsewhere => ["carrick-soft-arm64 a_block_goes_from_every_address_space" says "links hold what has gone"] only_on "aarch64-linux";
+    /// Each page has one place among the CPU's translations, and two pages throw each other out.
+    PagesHaveOnePlace => ["carrick-soft-arm64 pages_with_the_same_places_stay" says "it walked the tables for them"] only_on "aarch64-linux";
+    /// A flush of one page looks at the first of its places.
+    PageFlushLeavesOtherPlaces => [
+        "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of a page left some",
+        "carrick-soft-arm64 another_cpus_flush_reaches_every_place" says "a flush of a page left some"] only_on "aarch64-linux";
+    /// The same for a flush of an address space.
+    SpaceFlushLeavesOtherPlaces => [
+        "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of a space left some",
+        "carrick-soft-arm64 another_cpus_flush_reaches_every_place" says "a flush of a space left some"] only_on "aarch64-linux";
+    /// And for a flush of everything.
+    FullFlushLeavesOtherPlaces => [
+        "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of everything left some",
+        "carrick-soft-arm64 another_cpus_flush_reaches_every_place" says "a flush of everything left some"] only_on "aarch64-linux";
     KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";
 }
