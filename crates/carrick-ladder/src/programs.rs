@@ -13,12 +13,15 @@ use std::{
     process::Command,
 };
 
-/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` asks a running kernel for all the
-/// others, and `docs/linux.md` has a line for each of these.
+/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` and `tests/features.rs` ask a running
+/// kernel for all the others, the second one without a real machine, and `docs/linux.md` has a line for each of these.
 pub const WRITTEN: &[Call] = &[
     Call::Write,
     Call::Writev,
     Call::Read,
+    Call::Readv,
+    Call::Pipe,
+    Call::Pipe2,
     Call::Close,
     Call::CloseRange,
     Call::Fstat,
@@ -196,6 +199,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_meets",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_counts",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
@@ -239,6 +246,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("descriptors"),
     linux("pages"),
     linux("sleepers"),
+    linux("ends"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -397,6 +405,11 @@ const SLICE_2: &[Case] = &[
     Case::plain("descriptors"),
     Case::plain("pages"),
     Case::plain("sleepers"),
+    Case {
+        name: "ends-exit",
+        args: &["exit", "2000"],
+        ..Case::plain("ends")
+    },
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

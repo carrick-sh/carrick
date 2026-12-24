@@ -192,7 +192,11 @@ impl ExecuteBlock for HostBlockRunner {
         }
         // It has one place in each table, and only blocks of its own kind are in the same ones.
         let index = self.bits.place(pc.0);
-        for regime in self.links.iter_mut().flatten() {
+        for (slot, regime) in self.links.iter_mut().enumerate() {
+            if slot != self.active_slot && wrong!(LinksKeepBlocksElsewhere) {
+                continue;
+            }
+            let Some(regime) = regime else { continue };
             let bank = &mut regime[usize::from(gone.is_el1())][usize::from(code.simd)];
             bank.unlink_if(&SEAL, index, pc.0, entry);
         }

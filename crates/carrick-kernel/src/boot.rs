@@ -9,13 +9,14 @@ use crate::{
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{Desk, Real, RunQueue, give_way, hurry, may_run, prepare},
+    sched::{Desk, Real, RunQueue, give_way, hurry, may_run, out_if_alone, prepare},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top};
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, check, index, must, wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, check, index, must,
+    wrong,
 };
 use core::{
     ptr::NonNull,
@@ -132,9 +133,15 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, Top>),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
+    /// Only in a checked build. So the kernel that ships has none of it.
+    pub(crate) checks: Option<Checks<S>>,
+}
+/// What only a check asks for, or a test.
+pub(crate) struct Checks<S: Sys> {
     /// For the idle check, and so is the next one.
     pub(crate) has_stack: fn(&S::Seat) -> bool,
     pub(crate) is_started: fn(&S::Seat) -> bool,
+    pub(crate) out_if_alone: fn(&mut At<'_, Top>) -> Option<Out>,
 }
 struct LastId {
     id: ThreadId,
@@ -159,8 +166,15 @@ impl<A: Arch> Real<A> {
         unused_stack: Seat::unused_stack,
         give_way: give_way::<A>,
         hurry: hurry::<A>,
-        has_stack: Seat::has_stack,
-        is_started: Seat::is_started,
+        checks: if cfg!(debug_assertions) {
+            Some(Checks {
+                has_stack: Seat::has_stack,
+                is_started: Seat::is_started,
+                out_if_alone: out_if_alone::<A>,
+            })
+        } else {
+            None
+        },
     };
 }
 impl<S: Sys> Kernel<S> {

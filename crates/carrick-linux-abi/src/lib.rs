@@ -44,7 +44,7 @@ pub use call::{
 pub use errno::{Errno, Refusal, or};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
-    OpenFlags, PipeFlags,
+    OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use payload::Payload;

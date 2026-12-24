@@ -158,8 +158,10 @@ version = "0.0.0"
 dependencies = [
  "carrick-arch",
  "carrick-mem",
+ "carrick-model",
  "carrick-sync",
  "carrick-wire",
+ "loom",
 ]
 
 [[package]]

@@ -108,6 +108,12 @@ carrick_wire::mistakes! {
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
     LastHolderCopies => ["carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's"];
+    /// Every repair takes a frame before anybody has looked whether it needs one, and most give it back.
+    AFrameJustInCase => ["carrick-ladder rows::whoever_writes_first_copies"
+        says "ParentFirst: frames, unused ones, copies"];
+    /// A frame that was taken for nothing looks like one that was needed.
+    UnusedIsntCounted => ["carrick-ladder rows::whoever_writes_first_copies"
+        says "ParentBetween: frames, unused ones, copies"];
     /// Whoever writes to a shared page gets only a part of it.
     ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and the CPUs aren't told.
@@ -144,6 +150,10 @@ carrick_wire::mistakes! {
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
+    /// A block has its frame, and only then there is no memory for its place in the list. So the frame goes back, and nobody
+    /// counts it as unused.
+    ABlocksFrameComesFirst => ["carrick-ladder a_first_touch_without_memory_changes_nothing"
+        says "all that was taken for it is unused"];
     /// The CPUs still have the old code of the frame that a copied page gets.
     CopiedCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
         says "it runs other code"];
@@ -173,8 +183,12 @@ carrick_wire::mistakes! {
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
     /// Whoever writes to a shared page gets a copy, and never lets go of the old one.
-    ACopyKeepsTheOldPage => ["carrick-ladder rows::a_fork_gives_back_every_frame"
-        says "a frame stayed behind"];
+    ACopyKeepsTheOldPage => [
+        "carrick-ladder rows::a_fork_gives_back_every_frame"
+            says "a frame stayed behind",
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+            says "what a process has after 1000 children",
+    ];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
     ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
         says "PAGE: nobody released a shootdown"];
