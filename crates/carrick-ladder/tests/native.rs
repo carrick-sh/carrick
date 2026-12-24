@@ -182,6 +182,21 @@ fn the_list_is_the_query() {
     assert_eq!(ours, on_the_page(2), "ours, and the page's");
 }
 
+/// GitHub's job `records` asks for two tests by name, and is green if they aren't there or are ignored.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn the_tests_that_ask_linux_are_here() {
+    use carrick_ladder::part::{ASK_LINUX, gone};
+    let list = |more: &[&str]| {
+        let exe = std::env::current_exe().expect("this program");
+        let mut listed = std::process::Command::new(exe);
+        let listed = listed.arg("--list").args(more).output();
+        String::from_utf8(listed.expect("it lists its tests").stdout).expect("names")
+    };
+    assert_eq!(gone(&list(&[])), [""; 0], "no test has this name");
+    assert_eq!(gone(&list(&["--ignored"])), ASK_LINUX, "one is ignored");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {

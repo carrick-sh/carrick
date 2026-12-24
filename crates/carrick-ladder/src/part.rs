@@ -6,11 +6,21 @@
 use carrick_wire::wrong;
 use std::env;
 
-/// The two tests that ask Linux about every case. The job `records` runs only these.
+/// The two tests that ask Linux about every case. The job `records` runs only these, by their names. If there is no test of a name,
+/// it runs none, and says that all is well. So `tests/native.rs` looks whether they are there.
 pub const ASK_LINUX: [&str; 2] = [
     "native_linux_agrees_with_the_record",
     "early::the_records_are_what_linux_says",
 ];
+
+/// Those of [`ASK_LINUX`] that a test program doesn't have, by what it says to `--list`.
+pub fn gone(list: &str) -> Vec<&'static str> {
+    let has_gone = |name: &&str| {
+        let mut tests = list.lines().filter_map(|line| line.strip_suffix(": test"));
+        !tests.any(|test| test == *name) && !wrong!(ATestThatAsksHasGone)
+    };
+    ASK_LINUX.into_iter().filter(has_gone).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -84,6 +94,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_test_that_has_gone_is_missed() {
+        let list = |names: &[&str]| -> String {
+            names.iter().map(|name| format!("{name}: test\n")).collect()
+        };
+        let [first, second] = ASK_LINUX;
+        assert_eq!(gone(&list(&["other", first, second])), [""; 0]);
+        assert_eq!(gone(&list(&[first, "early::renamed"])), [second], "renamed");
+        let longer = format!("{first}_too");
+        assert_eq!(gone(&list(&[&longer, second])), [first], "a longer name");
+    }
+
     /// The jobs of a workflow, each with its lines.
     fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
         let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -105,8 +127,20 @@ mod tests {
     }
     /// What is wrong with a workflow in which some job leaves the questions to another one.
     fn nobody_asks(workflow: &str) -> Vec<String> {
+        const PART: &str = "CARRICK_PART: ${{ matrix.part }}";
+        const CONDITION: &str = "if: needs.what.outputs.code == 'true'";
         let jobs = jobs(workflow);
         let sends_away = |its: &Vec<&str>| its.contains(&"CARRICK_PART: elsewhere");
+        // Whoever writes it in another way isn't understood below, so nobody may.
+        let code = workflow.lines().map(str::trim);
+        let odd: Vec<String> = code
+            .filter(|line| !line.starts_with('#') && line.contains("CARRICK_PART"))
+            .filter(|line| ![PART, "CARRICK_PART: elsewhere"].contains(line))
+            .map(|line| format!("what is `{line}`?"))
+            .collect();
+        if !odd.is_empty() {
+            return odd;
+        }
         if !jobs.iter().any(|(_, its)| sends_away(its)) {
             return Vec::new();
         }
@@ -120,7 +154,8 @@ mod tests {
         let mut lacks: Vec<String> = [
             "runs-on: ${{ matrix.machine }}",
             "machine: [ubuntu-24.04, ubuntu-24.04-arm]",
-            "CARRICK_PART: ${{ matrix.part }}",
+            PART,
+            CONDITION,
             "fail-fast: false",
             &asks,
         ]
@@ -128,6 +163,14 @@ mod tests {
         .filter(|line| !its.contains(line))
         .map(|line| format!("`records` lacks `{line}`"))
         .collect();
+        // With these it needn't run, or needn't be right.
+        let excuses = ["if:", "continue-on-error:", "exclude:"];
+        for line in its.iter().filter(|line| **line != CONDITION) {
+            let key = line.trim_start_matches("- ");
+            if excuses.iter().any(|excuse| key.starts_with(excuse)) {
+                lacks.push(format!("`records` has `{line}`"))
+            }
+        }
         let parts = its
             .iter()
             .find_map(|line| line.strip_prefix("part: [")?.strip_suffix(']'));
@@ -163,6 +206,8 @@ jobs:
     env:
       CARRICK_PART: elsewhere
   records:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ${{{{ matrix.machine }}}}
     strategy:
       fail-fast: false
@@ -185,8 +230,25 @@ jobs:
             (ASK_LINUX[1], ""),
             ("  records:", "  others:"),
             ("fail-fast: false", "fail-fast: true"),
+            ("code == 'true'", "code == 'false'"),
+            ("    if: needs.what.outputs.code == 'true'\n", ""),
+            ("    needs: what\n", "    if: false\n"),
+            ("    needs: what\n", "    continue-on-error: true\n"),
+            ("      - run:", "      - if: false\n        run:"),
+            (
+                "      - run:",
+                "      - continue-on-error: true\n        run:",
+            ),
+            (
+                "        part:",
+                "        exclude: [{part: 1/2}]\n        part:",
+            ),
+            ("PART: elsewhere", "PART: \"elsewhere\""),
+            ("PART: elsewhere", "PART: 1/2"),
+            ("jobs:", "env: {CARRICK_PART: elsewhere}\njobs:"),
         ] {
             let bad = good.replace(part, instead);
+            assert_ne!(bad, good, "{part:?} isn't there");
             assert_ne!(
                 nobody_asks(&bad),
                 [""; 0],

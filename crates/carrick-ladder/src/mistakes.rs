@@ -130,6 +130,9 @@ carrick_wire::mistakes! {
     /// The parts in which GitHub asks Linux aren't all cases, so nobody asks about some.
     ThePartsLeaveOneOut => ["carrick-ladder part::tests::the_parts_are_all_cases"
         says "in 1 parts"];
+    /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
+    ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
+        says "renamed"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
