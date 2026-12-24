@@ -11,11 +11,12 @@ record! {
     /// How `programs/in_a_child.rs` begins on x86-64.
     struct FrontX86 {
         jump: [u8; 8],
+        /// So that the offset lies where a number of its size has to.
+        nothing: [u8; 3],
         /// A `jmp` to the program.
         opcode: u8,
-        /// From the instruction behind it.
-        offset: [u8; 4],
-        rest: [u8; 3],
+        /// How far that is from the instruction behind this one. If it's backwards, it wraps.
+        offset: u32,
     }
     /// The same on arm64.
     struct FrontArm64 {
@@ -32,9 +33,9 @@ fn aimed(front: &[u8], at: Address, program: Address, arch: TargetArch) -> Vec<u
     let mut all = match arch {
         TargetArch::X86_64 => {
             let begins: FrontX86 = rest.take().expect("it is longer than its beginning");
-            let offset = far(offset_of!(FrontX86, rest));
+            let offset = far(size_of::<FrontX86>());
             let offset = i32::try_from(offset).expect("they are in one file");
-            let offset = offset.to_le_bytes();
+            let offset = offset.cast_unsigned();
             bytes_of(&FrontX86 { offset, ..begins }).to_vec()
         }
         TargetArch::Aarch64 => {

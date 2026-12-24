@@ -1,7 +1,7 @@
 {
   "program": "storm",
   "arch": "x86_64",
-  "program_sha256": "972fa89fd11744a3a34171b76c7a150446804ef9e7034954a33eac0f0fad69ba",
+  "program_sha256": "44319da2f8585b7c81ab1c3ca2e72e3678fe3d8ba0f673fd0348137fa42a84a2",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
