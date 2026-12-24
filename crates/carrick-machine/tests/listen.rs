@@ -1,7 +1,7 @@
 //! Who hears of the host's writes. The soft CPUs have to, because they keep translations of the guest's code. Their own
 //! tests run code. Here a [`Toy`] takes their place, so these need no engine: its code is one number in RAM, and its
 //! translation is a copy of that number.
-use carrick_machine::GuestRam;
+use carrick_machine::{GuestRam, OutsideRam};
 use carrick_wire::Gpa;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -59,7 +59,13 @@ fn a_write_is_heard() {
     });
     assert_eq!(heard.lock().unwrap().len(), 0, "it hears what came before");
     let end = Gpa(page(0).0 + BLOCK - 8);
-    let writes = [(page(0), 8), (page(1), 4096), (page(2), 0), (end, 8)];
+    let writes = [
+        (page(0), 8),
+        (page(1), 4096),
+        (page(2), 0),
+        (page(3), 3 * 4096 + 5),
+        (end, 8),
+    ];
     for (code, (at, len)) in (1..).zip(writes) {
         put(&ram, at, code);
         ram.wrote(at, len);
@@ -68,6 +74,30 @@ fn a_write_is_heard() {
         let heard = std::mem::take(&mut *heard.lock().unwrap());
         assert_eq!(heard, once, "a write isn't heard as it was made");
     }
+}
+
+/// All of the parts are heard as one. If they don't all fit, nothing is written, so there is nothing to hear.
+#[test]
+fn a_write_is_whole_or_none() {
+    let ram = ram();
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let told = heard.clone();
+    ram.listen(move |at, len| told.lock().unwrap().push((at, len)));
+    let at = Gpa(page(0).0 + BLOCK - 16);
+    let parts: [&[u8]; 3] = [&[1; 11], &[], &[2; 5]];
+    assert_eq!(ram.write(at, &parts), Ok(16));
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), [(at, 16)]);
+    let there = || {
+        let mut bytes = [0; 16];
+        ram.bytes(at, 16).unwrap().copy_to(&mut bytes);
+        bytes
+    };
+    let before = there();
+    assert_eq!(before[..], parts.concat());
+    let too_long = ram.write(at, &[&[3; 11], &[4; 6]]);
+    assert_eq!(too_long, Err(OutsideRam));
+    assert_eq!(there(), before, "some of it is there");
+    assert_eq!(heard.lock().unwrap().len(), 0, "nothing was written");
 }
 
 #[test]
@@ -243,6 +273,9 @@ fn wrote_returns_once_nobody_runs_the_old_code() {
 
 /// The same in whatever order it comes: two CPUs start and leave again and again, and two threads write. A CPU never
 /// runs what was there before a write that `wrote` has seen to.
+///
+/// Whether a CPU gets in between is up to the host. So this notices a listener that doesn't wait only now and then, and
+/// the test above does each time.
 #[test]
 fn a_cpu_never_runs_what_was_replaced() {
     const WRITES: u64 = 5_000;

@@ -253,7 +253,15 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
-**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`, and `GuestRam::wrote` calls it on the thread that wrote. On hardware nobody listens. The listener is a function, and it holds only the engine's list of pages with code. It was to be a trait and a weak reference to the whole engine, because the engine holds the memory, and a strong one would have kept both for ever. The list doesn't hold the memory, so it needs neither. The soft CPU also looks into the images by itself, with `Images::bytes`. *(1.7b)*
+**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`. `GuestRam::write` copies the host's bytes and then calls it, on the thread that wrote. For bytes that come in another way, as with `read`, `GuestRam::wrote` calls it. On hardware nobody listens. *(1.7b)*
+
+- **Before the listener returns,** no CPU finds an old translation any more, and each CPU that was running one has left it. So the listener needs two things of the engine: which pages hold code, and what each CPU is doing.
+- **It doesn't hold the memory,** because the memory holds the listener. So a function is enough. This was to be a trait, with a weak reference to the whole engine.
+- **A CPU that rings the doorbell counts as out** until `Bell::ring` is back. That runs on the CPU's own thread. If somebody wrote there, and the listener waited for this CPU, it would wait for ever.
+- **Nobody calls `write` or `wrote` while holding a lock** that a CPU's thread may want, because the listener waits for the CPUs.
+- **The slot table and the rings do without it.** No code is ever there.
+
+A soft CPU also looks into the images by itself, with `Images::bytes`.
 
 **A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
 
@@ -316,7 +324,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
 | `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
 | `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
-| `GuestRam::wrote` | Called before the answer goes out. It returns when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
+| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -595,7 +603,7 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 
 **Commands.** The host answers `NextCommand` with a `Command` and its payload, in the buffer that came with the request: launch a job, kill it, or stop the machine. `Report` says what became of a job. A launch offers the host's streams by number, and the kernel names each one when it opens it. The same number twice in one launch is one stream, so stdout and stderr keep their order.
 
-**Host bytes.** The host's own `read` and `write` calls move a stream's bytes straight to and from guest RAM. Rust code copies only commands and captured output. So two host threads can touch the same bytes in two sizes (#4421) only if a captured kernel arranges it. That is a recorded limit until slice 8, when strangers' bytes come in and the copies move to assembly. Every write into a program's or a stream's memory ends with `GuestRam::wrote`. The slot table needs no such call, because no code is ever there.
+**Host bytes.** The host's own `read` and `write` calls move a stream's bytes straight to and from guest RAM. Rust code copies only commands and captured output. So two host threads can touch the same bytes in two sizes (#4421) only if a captured kernel arranges it. That is a recorded limit until slice 8, when strangers' bytes come in and the copies move to assembly. Every write into a program's or a stream's memory goes through `GuestRam::write`, or ends with `GuestRam::wrote`. The slot table needs no such call, because no code is ever there.
 
 ### 4.9 Embedding (`carrick`, `carrick-linux`)
 
