@@ -4,7 +4,7 @@ use carrick_arch::{CpuId, Frame};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Host, Setup, Step},
-    hosted::{CODE, HERE, LEAVE, PAGE, Slow, boot, code, launch_in, short, stop, write},
+    hosted::{CODE, LEAVE, PAGE, Slow, boot, code, launch_in, short, stop, write},
     one_each::own_errands,
     toy::{FORK, READ_FIRST, START_BESIDE, TOY},
 };
@@ -31,7 +31,9 @@ fn image(bytes: &[u8]) -> Image {
     file.expect("nobody has that name");
     Image::of(packer).expect("room for a small file")
 }
-const READ: Step = Step::Call([READ_FIRST, HERE, 1024]);
+/// The toy's stack, behind its code. No step uses it, and nobody may write to the code.
+const STACK: u64 = CODE + PAGE as u64;
+const READ: Step = Step::Call([READ_FIRST, STACK, 1024]);
 
 /// Two images are mapped, and each program finds the file of its own, also one that has started another, or goes on twice.
 /// One without an image finds nothing.
@@ -42,7 +44,7 @@ fn each_program_reads_its_own_image() {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
         let (first, second) = (b"this is the first image\n", b"and this is another one\n");
         let len = first.len();
-        let reads = [READ, write(HERE, len), LEAVE];
+        let reads = [READ, write(STACK, len), LEAVE];
         let mut says = |host: &mut Host, image: Option<&Range<Gpa>>, job, code: &[u8]| {
             launch_in(host, TOY, image, job, [0, job, 0], code);
             slow.serve(host, |_, _| ());
@@ -157,7 +159,7 @@ fn the_file(image: &ImageBytes) -> (Tables, Piece) {
         let name: PackedName = record(image, tables.name(root.name(n)?));
         match what(name.node())? {
             What::File(bytes) => Some(bytes),
-            _ => None,
+            What::Folder(_) | What::Link(_) | What::Special => None,
         }
     });
     (tables, files.next().expect("the file"))
