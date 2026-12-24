@@ -78,14 +78,14 @@ pub(crate) fn payload(features: Features, files: &[File<'_>]) -> Vec<u8> {
     Payload::write(features, &[c"it"], &[], files, &mut payload).unwrap();
     payload
 }
-/// A file with these steps, and with a page of data. Then it ends with 0.
+/// A file with these steps, and with this data and zeros up to a page's end, or with one page of them. Then it ends with 0.
 pub(crate) fn file(steps: &[Step], data: &[u8]) -> Vec<u8> {
-    file_with(steps, data, PAGE)
+    file_with(steps, data, data.len().next_multiple_of(PAGE).max(PAGE))
 }
 /// The same with more zeros behind the data, so many bytes in all. Nobody has touched the pages that have only zeros.
 pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8> {
     let code = code(&[steps, &[call(SYS_EXIT_GROUP, [0])]].concat());
-    assert!(code.len() <= PAGE && data.len() <= PAGE);
+    assert!(code.len() <= PAGE && data.len() <= in_memory);
     let segment = |at: u32, flags, offset, len: usize, in_memory: usize| Segment {
         kind: SegmentKind::LOAD,
         flags: SegmentFlags(flags),
@@ -112,7 +112,7 @@ pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8
         section_count: 0,
         section_names: 0,
     };
-    let mut file = vec![0; 3 * PAGE];
+    let mut file = vec![0; 2 * PAGE + data.len().next_multiple_of(PAGE)];
     let mut to = Writer::new(&mut file);
     to.put(&header).unwrap();
     let segments = [

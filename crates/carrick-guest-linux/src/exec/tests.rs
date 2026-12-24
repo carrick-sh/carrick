@@ -9,7 +9,7 @@ use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, launch_as, stop},
+    hosted::{ROOM, Slow, boot_with, kill, launch_as, only_one_is_at, stop},
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, as_dyn};
@@ -67,6 +67,7 @@ impl ThreadRole<Fakes> for ShortThread {
             hoard.push(frame).ok().expect("there aren't that many")
         }
         (0..left).for_each(|_| drop(hoard.pop()));
+        drain_here::<Fakes>(&mut cx.at.lend());
         let all = |cx: &mut Cx<'_, Fakes>| {
             let mut extra = 0;
             cx.extra(|now| extra = now.0);
@@ -232,6 +233,109 @@ fn whose_page_it_is_decides() {
         }
         assert!(ends > 0, "it never ends");
         assert!(goes_on > 0, "it goes on as it was: {goes_on} times");
+        stop(host)
+    })
+}
+
+/// Launches it and kills it at the last of these places. It comes to each of them in turn. Then it goes on, and must not come
+/// as far as `soon`.
+fn killed_at(
+    host: &mut Host,
+    job: u32,
+    program: &[u8],
+    places: &[u32],
+    soon: u32,
+    what: &str,
+) -> Vec<News> {
+    let mut slow = Slow::new(ROOM);
+    let mut held = None;
+    for &place in places {
+        host.hold(place.into());
+        match held.replace(place) {
+            None => launch_as(host, LINUX, job, [0, 1, 0], program),
+            Some(before) => host.let_go(before.into()),
+        }
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, place.into());
+    }
+    host.hold(soon.into());
+    kill(host, job);
+    host.let_go(held.expect("a place").into());
+    slow.serve(host, |_, _| ());
+    assert_eq!(host.held(), [], "{what}: it goes on and on");
+    host.let_go(soon.into());
+    slow.news.into_iter().map(|(_, news)| news).collect()
+}
+const KILLED: End = End {
+    how: How::Killed,
+    code: 0,
+};
+/// More than anybody may do in one stretch: 256 steps.
+const SOON: usize = 300;
+/// The `n`-th page of the first program's data.
+const fn page(n: usize) -> u32 {
+    DATA + (n * PAGE) as u32
+}
+/// A program gives 6,000 strings to a new one, and is killed in the middle: while they are counted, while they are measured
+/// from the last to the first, and while they are copied from the first to the last. There is one CPU, so nobody even hears
+/// of the kill unless the call gives way. It has to do so soon, and not only when it's done with all of them.
+#[test]
+fn a_kill_ends_a_long_exec() {
+    const N: usize = 6_000;
+    /// The list has 12 pages, and nothing else is on them. A step looks at 16 pointers.
+    const LIST: usize = 1;
+    const LIST_SOON: usize = LIST + SOON * 16 * 8 / PAGE + 1;
+    /// These strings have a page each, and all the others are one and the same.
+    const ALONE: [usize; 5] = [0, 1, SOON, N - SOON, N - 1];
+    const OTHERS: usize = LIST + (N * 8).div_ceil(PAGE);
+    /// The program comes here before its `execve`. Its load has been at all the other places too.
+    const LOADED: usize = OTHERS + ALONE.len() + 1;
+    let its_page = |n: usize| {
+        let alone = ALONE.iter().position(|one| *one == n);
+        page(OTHERS + alone.map_or(0, |nth| 1 + nth))
+    };
+    let mut data = b"/other\0".to_vec();
+    data.resize(LIST * PAGE, 0);
+    for n in 0..N {
+        data.extend(bytes_of(&u64::from(its_page(n))))
+    }
+    let steps = [
+        Step::Load(page(LOADED).into()),
+        call(SYS_EXECVE, [DATA, page(LIST)]),
+    ];
+    let first = file_with(&steps, &data, (LOADED + 1) * PAGE);
+    let second = file(&[], b"new");
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&second)
+    };
+    let program = payload(Features::default(), &[File::unnamed(&first), other]);
+    alone("exec::tests::a_kill_ends_a_long_exec", || {
+        let mut host = boot();
+        for (job, (what, places, soon)) in (1..).zip([
+            ("counting", vec![page(LIST)], page(LIST_SOON)),
+            ("measuring", vec![its_page(N - 1)], its_page(N - SOON)),
+            // At the first one all have been measured, so whoever comes to the second one copies it.
+            ("copying", vec![its_page(0), its_page(1)], its_page(SOON)),
+        ]) {
+            let places = [vec![page(LOADED)], places].concat();
+            let news = killed_at(&mut host, job, &program, &places, soon, what);
+            assert_eq!(news, [News::Loaded, News::Ended(KILLED)], "{what}");
+        }
+        stop(host)
+    })
+}
+/// The same for the launch of a large program. A step copies 512 bytes.
+#[test]
+fn a_kill_ends_a_long_load() {
+    const PAGES: usize = 100;
+    let large = file(&[], &vec![1; PAGES * PAGE]);
+    let program = payload(Features::default(), &[File::unnamed(&large)]);
+    alone("exec::tests::a_kill_ends_a_long_load", || {
+        let mut host = boot();
+        let soon = page(1 + SOON * 512 / PAGE);
+        let news = killed_at(&mut host, 1, &program, &[page(1)], soon, "loading");
+        assert_eq!(news, [News::NotStarted(StartError::Killed)]);
         stop(host)
     })
 }
