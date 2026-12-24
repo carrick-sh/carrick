@@ -86,14 +86,7 @@ fn put_part<S: Sys>(
             .or(wrong!(StartsWhatNeverFits).then_some(Promise::Given))
             .ok_or(StartError::NoMemory)?
     }
-    map(
-        space,
-        at,
-        me,
-        part.pages,
-        Mapped::Private(None),
-        promise.into(),
-    )?;
+    map(space, at, me, part.pages, promise.into())?;
     #[expect(
         clippy::disallowed_methods,
         reason = "where a part goes comes from the program's file, and from no call"
@@ -142,7 +135,7 @@ where
         promise: promise.ok_or(StartError::NoMemory)?,
         grows_down: true,
     };
-    map(space, at, me, range, Mapped::Private(None), kept)?;
+    map(space, at, me, range, kept)?;
     if !wrong!(NoGuardBelow) {
         keep_free(space, at, me, range.start)?
     }
@@ -167,19 +160,18 @@ where
     allow(space, at, me, range, Some(rights))?;
     Ok(sp)
 }
-/// If it has pages, they can be written.
+/// New pages that can be written.
 fn map<S: Sys>(
     space: &Space<S>,
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     range: VaRange,
-    what: Mapped<S>,
     kept: Kept,
 ) -> Result<(), StartError> {
     let new = NewMapping {
         rights: Some(WRITE),
         mark: kept.mark(),
-        what,
+        what: Mapped::Private(None),
     };
     let done = space.change(at, me, |all, at| all.map(at, me, range, new));
     done.map_err(no_map)
@@ -215,14 +207,18 @@ fn keep_free<S: Sys>(
         start,
         pages: GUARD,
     };
-    map(
-        space,
-        at,
-        me,
-        range,
-        Mapped::Reserved,
-        Promise::Waived.into(),
-    )
+    let done = space.change(at, me, |all, at| {
+        if all.first_in(at, me, range).is_some() {
+            return Err(MapError::Refused);
+        }
+        let new = NewMapping {
+            rights: None,
+            mark: Kept::from(Promise::Waived).mark(),
+            what: Mapped::Reserved,
+        };
+        all.map(at, me, range, new)
+    });
+    done.map_err(no_map)
 }
 /// Bare: a part of the file or of the stack, which means something only to the program.
 fn put<S: Sys>(
