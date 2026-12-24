@@ -88,8 +88,10 @@ fn has_ended(child: u64) {
         must(answer);
     }
 }
-/// A wait that must find nobody. If a kernel finds somebody all the same, that child may live until this program lets it go. So this
-/// sleeps only after a wait that doesn't sleep has found nobody.
+/// A wait that must find nobody, while a child lives that only this process can let go. If a kernel finds that one all the same, this
+/// must not sleep. So it sleeps only after a wait that doesn't has found nobody.
+///
+/// Without an argument, the program does without WNOHANG. There, all other children have been let go before such a wait.
 fn wait_for_nobody(whom: u64, options: u64) -> (i64, u32) {
     match wait(whom, options | WNOHANG) {
         (..0, _) => wait(whom, options),
@@ -145,59 +147,55 @@ fn which_one() {
     let first = ends_with(2);
     title(b"two children, and only the second one ends");
     say_wait(b"  a wait for any tells the second ", ANY, 0, first);
-    say_nobody(b"  once more for the second ", first, 0);
     let last = last.let_go();
-    say_wait(b"  the first ends too, and a wait for any ", ANY, 0, last);
-    say_nobody(b"  once more for any ", ANY, 0);
+    title(b"the first one ends too");
+    say_wait(b"  once more for the second ", first, 0, first);
+    say_wait(b"  a wait for any ", ANY, 0, last);
+    say_wait(b"  once more for any ", ANY, 0, last);
     title(b"two children, and both end");
     let (one, other) = (ends_with(3), ends_with(4));
     say_wait(b"  a wait for the second ", other, 0, other);
     say_wait(b"  a wait for the first ", one, 0, one);
+    title(b"one child");
     let child = ends_with(5);
-    say_wait(
-        b"a child by the low half of its number ",
-        HIGH | child,
-        0,
-        child,
-    );
+    say_wait(b"  by the low half of its number ", HIGH | child, 0, child);
     let child = ends_with(6);
     let answer = call(WAIT4, [child]);
-    say(b"a wait without a place for the status ", is(answer, child));
-    say_nobody(b"  once more ", child, 0);
+    say(b"  without a place for the status ", is(answer, child));
+    say_wait(b"  once more ", child, 0, child);
 }
 /// Who is no child of a process that has one.
 fn no_child() {
     let (numbers, go) = (Pipe::new(), Pipe::new());
     let me = must(call(GETPID, []));
-    let sibling = Living::new(SIGCHLD, 7);
+    let sibling = ends_with(7);
     let child = clone(SIGCHLD);
     if child == 0 {
         let (numbers, go) = (numbers.writer(), go.reader());
-        let its = Living::new(SIGCHLD, 8);
+        let its = ends_with(8);
         title(b"a child waits, and has a child of its own");
-        say_nobody(b"  for its parent ", me, 0);
-        say_nobody(b"  for its parent's other child ", sibling.child, 0);
-        numbers.give(its.child as i64);
+        say_wait(b"  for its parent ", me, 0, me);
+        say_wait(b"  for its parent's other child ", sibling, 0, sibling);
+        numbers.give(its as i64);
         go.take();
-        let its = its.let_go();
-        say_wait(
-            b"  the child's child has ended for its parent ",
-            its,
-            0,
-            its,
-        );
+        say_wait(b"  for its own child ", its, 0, its);
         exit(9)
     }
     let (numbers, go) = (numbers.reader(), go.writer());
     let its = numbers.take() as u64;
     title(b"a process waits, and has two children");
-    say_nobody(b"  for its child's child ", its, 0);
-    say_nobody(b"  for itself ", me, 0);
-    say_nobody(b"  for a number that nobody can have ", NOBODY, 0);
-    say_nobody(b"  for the largest number ", i32::MAX as u64, 0);
+    say_wait(
+        b"  for its child's child, which is still there ",
+        its,
+        0,
+        its,
+    );
     go.give(0);
+    // The child writes one more line, and this process must not write then.
     say_wait(b"  for its child ", child, 0, child);
-    let sibling = sibling.let_go();
+    say_wait(b"  for itself ", me, 0, me);
+    say_wait(b"  for a number that nobody can have ", NOBODY, 0, NOBODY);
+    say_wait(b"  for the largest number ", i32::MAX as u64, 0, 0);
     say_wait(b"  for its other child ", sibling, 0, sibling);
 }
 fn wrong_places() {
@@ -211,7 +209,7 @@ fn wrong_places() {
         let child = ends_with(1);
         let answer = call(WAIT4, [child, bad]);
         say(b"  a wait for a child that ends ", is(answer, child));
-        say_nobody(b"  and then once more for it ", child, 0);
+        say_wait(b"  and then once more for it ", child, 0, child);
         say(b"  a wait without a child ", call(WAIT4, [ANY, bad]));
     }
     // SAFETY: it is always there.
@@ -404,7 +402,7 @@ fn usage() {
         let answer = call(WAIT4, [child, &raw mut status as u64, 0, bad]);
         say(words, is(answer, child));
         say(b"  the status ", status.into());
-        say_nobody(b"  and then once more for this child ", child, 0);
+        say_wait(b"  and then once more for this child ", child, 0, child);
         usage = OLD_USAGE;
         let child = ends_with(4);
         let answer = call(WAIT4, [child, bad, 0, usage.as_mut_ptr() as u64]);
