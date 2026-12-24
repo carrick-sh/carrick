@@ -1,0 +1,19 @@
+{
+  "program": "mappings",
+  "arch": "aarch64",
+  "program_sha256": "832f6b7334fba0185bd252953d6492166e68ba351fa57a8806dde510108ca721",
+  "args": [
+    "child"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 100,
+  "stdout_sha256": "92e8117cedbc4be27b7f35cee547fc88798f6191c9b269639385be8a6f06d51f",
+  "stdout": "the parent's heap 4096\nthe child's 4096\n  now: p\n  it grows 12288\nthe parent's again 4096\n  now: p-\n",
+  "stderr_bytes": 2,
+  "stderr_sha256": "d53315bea08cec50d2591fcaf3b32dc5d289cdc6c16b7e8bed8c8e3f7ceaa34e",
+  "stderr": "pp"
+}
