@@ -1,22 +1,22 @@
 {
   "program": "whatfiles",
   "arch": "x86_64",
-  "program_sha256": "129bb4cabf600a31a6e607b4515ca5e52c5c635fd9314eed46fe1f9b4ff53766",
+  "program_sha256": "ca9396f0a325372e3b4f179a9a87a2e263c19f72d7274cf774160162fd10f4ae",
   "args": [
     "lists"
   ],
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
     "runs": 20
   },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 2002,
-  "stdout_sha256": "613d85c49bd37610aa879f300085d84b9f23046190291bbe41f81ec33055c29e",
-  "stdout": "which kind each thing is, in its folder and by itself\n  . 4\n    its number is the file's 1\n  .. 4\n    its number is the file's 1\n  one 8\n    its number is the file's 1\n  two 8\n    its number is the file's 1\n  deeper 4\n    its number is the file's 1\nat the end of a folder\n  once more 0\n  and without room 0\n  and without a place 0\nwhole folders, whatever the room\n  an empty one\n    names 2\n    a sum of them 6601958925989373295\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\n  one with odd names\n    names 17\n    a sum of them 5734589818795074500\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\n  one with 3000 names\n    names 3002\n    a sum of them 287831367362476929\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\ntoo little room for the next name\n  room 0\n    the answer -22\n  room 1\n    the answer -22\n  room 23\n    the answer -22\n  room 24\n    the answer 24\n  room 25\n    the answer 24\n  room 47\n    the answer 24\n  room 48\n    the answer 48\nwhat one can't list\n  a file -20\n  a file, and no place -20\n  not open -9\n  no place -14\n  no place and no room -22\n  one may only read there -14\n  and it begins where it was 48\na hole in the buffer: 24 bytes for one entry each\n  behind both 48\n    and once more 0\n  behind the first 24\n    and once more 24\n  behind the first and 8 bytes 24\n    and once more 24\n  inside the first -14\n    and once more 48\nseeks in a folder\n  each mark leads to its name 1\ntwo descriptors of one opened folder\n  both are at the same place 1\n  one that was opened anew isn't 0\n",
+  "stdout_bytes": 1971,
+  "stdout_sha256": "81fe0994ef6bfdccc80b1262ffdba6ed1936134248fe0b79d9997762928c3fc3",
+  "stdout": "which kind each thing is, in its folder and by itself\n  . 4\n    its number is the file's 1\n  .. 4\n  one 8\n    its number is the file's 1\n  two 8\n    its number is the file's 1\n  deeper 4\n    its number is the file's 1\nat the end of a folder\n  once more 0\n  and without room 0\n  and without a place 0\nwhole folders, whatever the room\n  an empty one\n    names 2\n    a sum of them 6601958925989373295\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\n  one with odd names\n    names 17\n    a sum of them 5734589818795074500\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\n  one with 3000 names\n    names 3002\n    a sum of them 287831367362476929\n    all entries are right 1\n    with room for 280\n      the same names 1\n    with room for 1000\n      the same names 1\n    with room for 4096\n      the same names 1\n    with room for 65536\n      the same names 1\ntoo little room for the next name\n  room 0\n    the answer -22\n  room 1\n    the answer -22\n  room 23\n    the answer -22\n  room 24\n    the answer 24\n  room 25\n    the answer 24\n  room 47\n    the answer 24\n  room 48\n    the answer 48\nwhat one can't list\n  a file -20\n  a file, and no place -20\n  not open -9\n  no place -14\n  no place and no room -22\n  one may only read there -14\n  and it begins where it was 48\na hole in the buffer: 24 bytes for one entry each\n  behind both 48\n    and once more 0\n  behind the first 24\n    and once more 24\n  behind the first and 8 bytes 24\n    and once more 24\n  inside the first -14\n    and once more 48\nseeks in a folder\n  each mark leads to its name 1\ntwo descriptors of one opened folder\n  both are at the same place 1\n  one that was opened anew isn't 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",

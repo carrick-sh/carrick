@@ -4,7 +4,7 @@
   "program_sha256": "ff4f8fcbbc8ee5c0356f5e92813145d77a6f946a97531373c6110e64744af3ce",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
     "runs": 20
   },
   "status": {

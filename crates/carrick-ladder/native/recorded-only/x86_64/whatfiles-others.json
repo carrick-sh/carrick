@@ -1,13 +1,13 @@
 {
   "program": "whatfiles",
   "arch": "x86_64",
-  "program_sha256": "129bb4cabf600a31a6e607b4515ca5e52c5c635fd9314eed46fe1f9b4ff53766",
+  "program_sha256": "ca9396f0a325372e3b4f179a9a87a2e263c19f72d7274cf774160162fd10f4ae",
   "args": [
     "others"
   ],
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "df5b3aa9e5783b1b81cbe4998c6275db9c6e27064403869ff27f237e340bc6bc",
+    "runner_sha256": "33a5356d546e2709fbea8a88b95c9ff447094f9cd7e5aa40aa862352d9046ef3",
     "runs": 20
   },
   "status": {
