@@ -1,16 +1,12 @@
 {
   "program": "costs",
-  "arch": "aarch64",
-  "program_sha256": "d27d59416f59154a403894a20fd78cbf035ffe77ba4397cd6cbf2adcd9f06e7b",
+  "arch": "x86_64",
+  "program_sha256": "94472f4ce342f453569c810f7ea798ac888505adb943a5d9d7c53e1c7aa219c0",
   "args": [
-    "fork",
-    "100",
-    "3",
-    "2",
-    "4",
-    "1"
+    "yield",
+    "100"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0

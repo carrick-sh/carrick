@@ -47,6 +47,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
+    Call::SchedYield,
     Call::SetTidAddress,
     Call::Exit,
     Call::ExitGroup,
@@ -420,6 +421,11 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "costs-pipe",
         args: &["pipe", "100"],
+        ..Case::plain("costs")
+    },
+    Case {
+        name: "costs-yield",
+        args: &["yield", "100"],
         ..Case::plain("costs")
     },
     // From here on the old carrick's.
