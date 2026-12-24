@@ -24,7 +24,8 @@ carrick_wire::mistakes! {
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [
         "carrick-ladder a_sleeper_gets_the_parent_before_its_orphans"
-        says "in the order in which they came"];
+            says "in the order in which they came",
+        "carrick-ladder storm" says "two children have one turn"];
     /// A process sees that it has no child left, and leaves in the next hold of the lock. In between it gets an orphan, whose
     /// number nobody gets back.
     LeavesAfterItsLastLook => ["carrick-guest-linux family::tests::two_that_leave_at_once"

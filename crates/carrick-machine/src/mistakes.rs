@@ -17,4 +17,6 @@ carrick_wire::mistakes! {
     MemoryOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "up to 0x1000000000000"];
     /// Its images may lie where the kernel can't reach them.
     ImagesOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "room up to 0x1000000000000"];
+    /// Somebody reads what a CPU has noted, and it writes over that meanwhile. So a note is half old and half new.
+    OldNotesCount => ["carrick-machine notes_are_whole_while_a_cpu_goes_on" says "it's half of another note"];
 }

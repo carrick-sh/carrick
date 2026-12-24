@@ -744,6 +744,8 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
+**The storm has to be one.** A storm that is too small for two CPUs to do anything at the same moment shows nothing, and passes. So the test counts. Each CPU notes in its trace ring when a program leaves for the kernel, from where, and when it goes on. Our program `storm` makes each kind of call from one place, and `storm places` says which. While it runs on four CPUs, the test reads the rings, and works out which calls were in the kernel at the same moment. It begins again until two exits, two forks, a fork and an exit, a wait and an exit, and a wait and a fork have each met a thousand times. A call that sleeps has no CPU, so it meets nobody then. Nothing in the kernel is different for this. `storm` has 2,000 children in four kinds: one ends, one leaves an orphan to process 1, one is killed, and one becomes another program. The first two run now (`storm-exit-orphan`). The others join with `kill` and `execve`, and then those calls have to meet too.
+
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 
 ### 3.4 Programs on the list that I doubted

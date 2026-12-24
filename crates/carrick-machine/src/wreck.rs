@@ -1,9 +1,9 @@
 //! What a machine leaves behind: how its kernel died, and what it had counted.
 use crate::{CpuId, Gpa, GuestRam};
-use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, TraceRing, index};
+use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, Event, TraceRing, index, wrong};
 use std::{
     fmt,
-    sync::atomic::{AtomicU8, AtomicU32, Ordering::*},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering::*, fence},
 };
 
 /// One CPU's last words.
@@ -98,6 +98,54 @@ pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL] {
         }
     }
     all
+}
+/// What a CPU has noted in its [`TraceRing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Noted {
+    /// How many notes this CPU made before.
+    pub number: u64,
+    /// By the machine's one counter.
+    pub time: u64,
+    /// What has happened.
+    pub event: Event,
+    /// The low half of the kernel's own number for the thread.
+    pub thread: u32,
+    /// What it is about. Whoever enters or leaves a program notes where the program is.
+    pub about: u64,
+}
+/// The latest notes of each CPU, the oldest first. Good at any time. A CPU that goes on writes over its oldest ones, so those that it
+/// may have reached meanwhile are left out.
+///
+/// # Panics
+/// As for [`crashes`].
+pub fn trace(ram: &GuestRam, record: &BootRecord) -> Vec<Vec<Noted>> {
+    let all = one_each::<TraceRing>(ram, record.trace, record.cpus);
+    all.map(|(_, ring)| latest(ring)).collect()
+}
+fn latest(ring: &TraceRing) -> Vec<Noted> {
+    /// We may see a note before we see that `next` has gone up, because a CPU's stores may become visible in another order. No
+    /// CPU has as many of them on their way as these notes have.
+    const EARLY: u64 = 128;
+    let all = ring.entries.len() as u64;
+    let next = ring.next.load(Acquire);
+    let note = |number: u64| {
+        let entry = ring.entries.get(index(number.checked_rem(all)?))?;
+        Some(Noted {
+            number,
+            time: entry.time.load(Relaxed),
+            event: Event::of(entry.event.load(Relaxed))?,
+            thread: entry.thread.load(Relaxed),
+            about: entry.a.load(Relaxed),
+        })
+    };
+    let mut notes: Vec<_> = (next.saturating_sub(all)..next).filter_map(note).collect();
+    // What we have read was there before this says how far the CPU has come.
+    fence(Acquire);
+    let reached = ring.next.load(Relaxed).saturating_add(EARLY);
+    if !wrong!(OldNotesCount) {
+        notes.retain(|noted| noted.number.saturating_add(all) > reached)
+    }
+    notes
 }
 /// What a guest has written into `text`, if it wrote the length last. Anything goes, so it may come out
 /// cut short or with replacement characters, but never as an error.

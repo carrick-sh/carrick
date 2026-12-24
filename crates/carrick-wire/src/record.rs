@@ -20,6 +20,25 @@ pub enum Event {
     ReplySeen,
     Fatal,
 }
+impl Event {
+    /// `None` if nothing was written yet, or by somebody else.
+    pub fn of(number: u32) -> Option<Event> {
+        use Event::*;
+        let all = [
+            EnterUser,
+            LeaveUser,
+            Switch,
+            Wake,
+            Idle,
+            FlushSent,
+            FlushDone,
+            RequestSent,
+            ReplySeen,
+            Fatal,
+        ];
+        all.into_iter().find(|event| *event as u32 == number)
+    }
+}
 
 /// What each CPU counts, for tests that want exact numbers. One that says "back" or "ended" pairs
 /// with the one before it, and the difference over all CPUs is what is out.

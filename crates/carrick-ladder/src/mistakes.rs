@@ -115,6 +115,12 @@ carrick_wire::mistakes! {
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
+    /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.
+    ANewChildForks => ["carrick-ladder meetings::tests::a_new_childs_first_fault_is_no_fork"
+        says "it has only begun"];
+    /// Whoever waits in a call and sleeps has no CPU, and meets everybody all the same.
+    SleepersAreStillAtIt => ["carrick-ladder meetings::tests::a_call_ends_where_its_caller_falls_asleep"
+        says "from when until when it was at it"];
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
