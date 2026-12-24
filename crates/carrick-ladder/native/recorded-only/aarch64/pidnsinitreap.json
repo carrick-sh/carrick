@@ -1,0 +1,44 @@
+{
+  "program": "pidnsinitreap",
+  "arch": "aarch64",
+  "program_sha256": "fb8dd1b5092bdce387bbca40f15c6ece58444dffab74093c770536db4949cb9d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 120,
+  "stdout_sha256": "6a664d64c21572a5273f8d04d72554d257c12b8532f4af2ca2ffd8567a1e8e40",
+  "stdout": "we_are_init=true\nchild_ended_well=true\ngrandchild_report_ok=true\norphan_reparented_to_init=true\ninit_reaped_orphan=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      172,
+      173,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

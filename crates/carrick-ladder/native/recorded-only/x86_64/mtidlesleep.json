@@ -1,0 +1,42 @@
+{
+  "program": "mtidlesleep",
+  "arch": "x86_64",
+  "program_sha256": "1b672bbd97b255ac808d12e9c2616a300c7282aeb42c6a8305656a91f5c4ea48",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 45,
+  "stdout_sha256": "b8fc2a619a86d1c67869515a50c648cfc3df49147b4477990b78281e55603d88",
+  "stdout": "main_slept_whole=true\nother_slept_whole=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      35,
+      56,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

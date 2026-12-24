@@ -706,6 +706,32 @@ impl FakeCpu {
         back.expect("a panic ends the process")
     }
 }
+/// The frames of the stack at each place, until a flush after its end is over.
+static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
+type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
+fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
+    at.lock().expect("a panic ends the process")
+}
+/// No CPU knows the stacks at these places any more.
+fn stacks_are_gone(places: Vec<usize>) {
+    for place in places {
+        let pages = lock(&STACK_AT[place]).take();
+        for frame in pages.expect("there was a stack at this place") {
+            machine().kept[machine().number(frame)].store(false, Relaxed)
+        }
+    }
+}
+/// What may be done with the memory of a stack.
+///
+/// # Safety
+/// It is one's whole place, or the gap below it. Whoever uses it can do so afterwards.
+#[cfg(not(miri))]
+unsafe fn may(lowest: *mut u8, what: libc::c_int) {
+    // SAFETY: the caller's.
+    let done = unsafe { libc::mprotect(lowest.cast(), KernelStack::LEN, what) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
 // SAFETY: `cpu` finds the record of the CPU that this host thread has, and only one thread has it at a time.
 // `window` is where the RAM is, for ever. A flush answers for itself in `memory`.
 unsafe impl Arch for FakeCpu {
@@ -733,8 +759,8 @@ unsafe impl Arch for FakeCpu {
         threads::prepare_stack(s, entry, arg)
     }
     const STACKS: usize = 1024;
-    /// A stack is beside RAM. But as on a real CPU, its frames are gone for good, and so is one table for every 64
-    /// places.
+    /// A stack is beside RAM. But as on a real CPU, nobody else may use its frames meanwhile, and one table for every 64
+    /// places is gone for good.
     unsafe fn map_stack(
         place: usize,
         pages: [Frame; KernelStack::PAGES],
@@ -742,13 +768,11 @@ unsafe impl Arch for FakeCpu {
     ) -> (KernelStack, Option<Frame>) {
         const PLACES: usize = 64;
         machine().stop_if_held(Host::NEW_STACK, 1);
-        static MAPPED: [AtomicBool; FakeCpu::STACKS] =
-            [const { AtomicBool::new(false) }; FakeCpu::STACKS];
         static TABLES: [AtomicBool; FakeCpu::STACKS / PLACES] =
             [const { AtomicBool::new(false) }; FakeCpu::STACKS / PLACES];
         let lowest = Self::stack_at(place);
-        let again = MAPPED[place].swap(true, Relaxed);
-        assert!(!again, "there is a stack at place {place} already");
+        let there = lock(&STACK_AT[place]).replace(pages);
+        assert!(there.is_none(), "there is a stack at place {place} already");
         let unused = TABLES[place / PLACES].swap(true, Relaxed) || wrong!(NoStackKeepsATable);
         for frame in pages.into_iter().chain((!unused).then_some(table)) {
             let again = machine().kept[machine().number(frame)].swap(true, Relaxed);
@@ -760,12 +784,25 @@ unsafe impl Arch for FakeCpu {
         // SAFETY: the gap below this stack, which nobody uses.
         unsafe {
             let gap = lowest.sub(KernelStack::LEN).as_ptr();
-            let shut = libc::mprotect(gap.cast(), KernelStack::LEN, libc::PROT_NONE);
-            assert_eq!(shut, 0, "{}", std::io::Error::last_os_error());
+            may(gap, libc::PROT_NONE);
+            may(lowest.as_ptr(), libc::PROT_READ | libc::PROT_WRITE);
         }
-        // SAFETY: nobody had the place before, and nobody ever gives the memory back.
+        // SAFETY: the place was free, and it's the caller's until `unmap_stack`.
         let stack = unsafe { KernelStack::new(lowest) };
         (stack, unused.then_some(table))
+    }
+    /// From here on nobody can use it. But its frames and its place stay taken until the flush is over.
+    unsafe fn unmap_stack(place: usize) -> [Frame; KernelStack::PAGES] {
+        let pages = *lock(&STACK_AT[place]);
+        #[cfg(not(miri))]
+        // SAFETY: the caller's.
+        unsafe {
+            may(Self::stack_at(place).as_ptr(), libc::PROT_NONE)
+        }
+        pages.expect("there is a stack at this place")
+    }
+    fn flush_stacks(places: &[usize]) -> FakeFlush {
+        FakeFlush::Stacks(places.to_vec())
     }
     fn stack_at(place: usize) -> NonNull<u8> {
         assert!(
@@ -807,6 +844,8 @@ unsafe impl Arch for FakeCpu {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         looks();
+        let kept = &machine().kept[machine().number(frame)];
+        assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");
         place(frame)
     }
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {

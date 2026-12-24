@@ -134,6 +134,9 @@ global_asm!(
 /// unless it says so, and the CPU has nothing to write back to it.
 const GLOBAL: u64 = 1 << 8;
 const BLOCK: u64 = 1 << 7;
+/// A thread's stack can go away, so its pages aren't global: a CPU forgets them whenever it loads a table. That is how
+/// it answers a flush.
+const STACK: u64 = KERNEL & !GLOBAL;
 const KERNEL: u64 =
     pte::PRESENT | pte::WRITE | pte::ACCESSED | pte::DIRTY | GLOBAL | pte::NO_EXECUTE;
 global_asm!(
@@ -229,6 +232,11 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     spaces::init(record);
     interrupts::init();
     unmask();
+    // From here on a flush of the stacks asks this CPU too. It hasn't been on any yet, and the table that it loads now
+    // brings none from before.
+    if !wrong!(BootLoadsNoTable) {
+        spaces::activate_kernel()
+    }
     // SAFETY: this is the call it was declared for.
     unsafe { kernel_main(record, CpuId(id)) }
 }
@@ -273,12 +281,21 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
         Some(cpu) if place % SLOT < TRAP_STACK_END => cpu,
         _ => here(),
     };
-    let overflow = matches!(frame.cause, trap::PAGE_FAULT | trap::DOUBLE_FAULT)
-        && address.wrapping_sub(STACKS as u64) < (ALL_PLACES * SLOT) as u64;
-    let why = if overflow {
-        "a kernel stack overflowed"
-    } else {
-        "a fault in the kernel"
+    let into = address.wrapping_sub(STACKS as u64);
+    // The lowest bit says that there is a page, and that it refuses.
+    let nothing_there = frame.error & 1 == 0;
+    let why = match frame.cause {
+        trap::PAGE_FAULT | trap::DOUBLE_FAULT
+            if into < (ALL_PLACES * SLOT) as u64 && nothing_there =>
+        {
+            // The lower half of a place is below its stack, and nothing is ever mapped there but a CPU's trap stack.
+            if into % (SLOT as u64) < (SLOT - KernelStack::LEN) as u64 {
+                "a kernel stack overflowed"
+            } else {
+                "a kernel stack was used that isn't there"
+            }
+        }
+        _ => "a fault in the kernel",
     };
     let cause = frame.cause << 32 | frame.error;
     crash::write(cpu.head.id, [frame.rip, frame.sp, rbp, cause, address], why);
@@ -475,20 +492,43 @@ unsafe impl Arch for X86 {
         let new = table.start().0 | pte::PRESENT | pte::WRITE | pte::ACCESSED;
         let (table, spare) = match entry.compare_exchange(0, new, AcqRel, Acquire) {
             Ok(_) => (table, None),
-            Err(there) => (
-                Frame((there & 0x000f_ffff_ffff_f000) / PAGE as u64),
-                Some(table),
-            ),
+            Err(there) => (Frame((there & pte::ADDRESS) / PAGE as u64), Some(table)),
         };
         // SAFETY: a table is one frame of entries, and all its uses are atomic.
         let entries = unsafe { window(table.start()).cast::<[AtomicU64; 512]>().as_ref() };
         let first = place % PLACES * (SLOT / PAGE) + KernelStack::PAGES;
+        let kind = if wrong!(StacksAreGlobal) {
+            KERNEL
+        } else {
+            STACK
+        };
         for (entry, page) in entries[first..].iter().zip(pages) {
-            entry.store(page.start().0 | KERNEL, Release);
+            entry.store(page.start().0 | kind, Release);
         }
         let lowest = lowest(place);
         // SAFETY: mapped just now, out of frames that are nobody else's.
         (unsafe { KernelStack::new(lowest) }, spare)
+    }
+    unsafe fn unmap_stack(place: usize) -> [Frame; KernelStack::PAGES] {
+        let place = place + MAX_CPUS;
+        // SAFETY: the assembler made it, and all its uses are atomic.
+        let table = unsafe { &stacks_2[place / PLACES] }.load(Acquire);
+        check(table != 0, "there is no stack in this place");
+        // SAFETY: a table is one frame of entries, and all its uses are atomic.
+        let entries = unsafe {
+            window(Gpa(table & pte::ADDRESS))
+                .cast::<[AtomicU64; 512]>()
+                .as_ref()
+        };
+        let first = place % PLACES * (SLOT / PAGE) + KernelStack::PAGES;
+        core::array::from_fn(|page| {
+            let old = entries[first + page].swap(0, AcqRel);
+            check(old != 0, "there is no stack in this place");
+            Frame((old & pte::ADDRESS) / PAGE as u64)
+        })
+    }
+    fn flush_stacks(_: &[usize]) -> spaces::Flushing {
+        spaces::flush_stacks()
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {

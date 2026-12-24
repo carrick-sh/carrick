@@ -131,9 +131,14 @@ fn write_to_pipe(buf: u64, len: u64) -> i64 {
     // SAFETY: `fds[1]` is the live write end of the pipe created above.
     let ret = unsafe { sc(SYS_WRITE, fds[1] as u64, buf, len) };
     // SAFETY: both descriptors belong to this call and are closed once.
-    unsafe {
-        let _ = sc(SYS_CLOSE, fds[0] as u64, 0, 0);
-        let _ = sc(SYS_CLOSE, fds[1] as u64, 0, 0);
+    let closed = unsafe {
+        [
+            sc(SYS_CLOSE, fds[0] as u64, 0, 0),
+            sc(SYS_CLOSE, fds[1] as u64, 0, 0),
+        ]
+    };
+    if closed != [0, 0] {
+        die();
     }
     ret
 }

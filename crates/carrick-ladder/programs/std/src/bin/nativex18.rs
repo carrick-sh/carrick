@@ -2,7 +2,7 @@
 //! a guarded 4K-on-16K data access. macOS normally reserves and clears x18 on
 //! kernel returns, so this catches a missing custom-x18 ABI boundary.
 
-use conformance_probes::report;
+use conformance_probes::{must, report};
 
 fn main() {
     const HOST_PAGE: usize = 16 * 1024;
@@ -85,6 +85,6 @@ fn main() {
             x18_preserved = passed != 0,
             iterations = iterations,
         );
-        libc::munmap(raw, 2 * HOST_PAGE);
+        must(libc::munmap(raw, 2 * HOST_PAGE));
     }
 }
