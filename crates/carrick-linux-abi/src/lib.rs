@@ -47,7 +47,7 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
-pub use payload::Payload;
+pub use payload::{File, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,
@@ -55,7 +55,7 @@ pub use pid::{
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
 pub use signal::{MaskChange, Signal, SignalSet};
-pub use stack::{Aux, AuxKey, FirstStack};
+pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
 /// What a launch asks for, and what a kernel file says it has.

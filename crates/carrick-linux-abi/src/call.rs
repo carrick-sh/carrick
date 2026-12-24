@@ -6,15 +6,39 @@
 use crate::{Errno, Fd, FileInfo, Group, Pid, Session, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
-use core::fmt::Debug;
+use core::fmt::{self, Debug, Formatter};
 
-/// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Call {
+/// Declares [`Call`], and how `{:?}` writes each: from a table. With a derived `Debug` there is a `match` with an arm for each
+/// call, and `clippy::large_stack_frames` adds up what all of them have on the stack.
+macro_rules! calls {
+    ($($(#[$says:meta])* $name:ident,)+) => {
+        /// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Call {
+            $($(#[$says])* $name,)+
+            Unknown(
+                /// Bare: the call's number, which is no call of ours.
+                u32,
+            ),
+        }
+        impl Debug for Call {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                const NAMES: &[(Call, &str)] = &[$((Call::$name, stringify!($name)),)+];
+                match (self, NAMES.iter().find(|(call, _)| call == self)) {
+                    (_, Some((_, name))) => f.write_str(name),
+                    (Call::Unknown(number), None) => write!(f, "Unknown({number})"),
+                    (_, None) => f.write_str("a call without a name"),
+                }
+            }
+        }
+    };
+}
+calls! {
     // Processes and threads.
     Clone,
     /// Only x86-64 has it.
     Fork,
+    Execve,
     Wait4,
     Waitid,
     Exit,
@@ -70,10 +94,6 @@ pub enum Call {
     Prlimit64,
     Getrandom,
     Uname,
-    Unknown(
-        /// Bare: the call's number, which is no call of ours.
-        u32,
-    ),
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.
@@ -118,6 +138,7 @@ pub mod x86_64 {
         SYS_GETPID = 39 => Getpid,
         SYS_CLONE = 56 => Clone,
         SYS_FORK = 57 => Fork,
+        SYS_EXECVE = 59 => Execve,
         SYS_EXIT = 60 => Exit,
         SYS_WAIT4 = 61 => Wait4,
         SYS_KILL = 62 => Kill,
@@ -214,6 +235,7 @@ pub mod aarch64 {
         SYS_BRK = 214 => Brk,
         SYS_MUNMAP = 215 => Munmap,
         SYS_CLONE = 220 => Clone,
+        SYS_EXECVE = 221 => Execve,
         SYS_MMAP = 222 => Mmap,
         SYS_MPROTECT = 226 => Mprotect,
         SYS_WAIT4 = 260 => Wait4,

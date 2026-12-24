@@ -19,16 +19,6 @@ use crate::Cx;
 use carrick_linux_abi::{ExitCode, FromArg, Pid, Status, WaitOptions, WaitidOptions, Whom};
 use std::any::Any;
 
-/// Runs each with a lock for each gate, and with the one lock that the kernel has. Each has its own limit.
-macro_rules! scenarios { ($($name:ident = $order:expr, $many:expr, $one:expr;)*) => {
-    /// One order of each.
-    struct Holds<const ONE: bool>;
-    impl<const ONE: bool> Holds<ONE> {
-        $(fn $name() { whole($order) })*
-    }
-    mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $many;)* } }
-    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $one;)* } }
-} }
 scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, ONE>, Some(2), Some(2);
     a_wait_for_a_parent_and_then_its_child = a_parent_and_its_child::<ByNumber, ONE>, Some(2), Some(2);

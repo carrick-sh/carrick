@@ -25,6 +25,14 @@ pub fn leaves<S: Sys>(cx: &mut Cx<'_, S>, _: &Its<S>) {
 pub fn leaves_with<S: Sys>(cx: &mut Cx<'_, S>, code: u32) {
     cx.end_process(Status::Exited(ExitCode::new(code).expect("a small one")).into())
 }
+/// Somebody has ended this program's process, and it's still in its call.
+pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
+    let alive = cx.me.word().alive().is_ok();
+    assert!(
+        !alive,
+        "a process was ended, and its thread hasn't heard of it"
+    )
+}
 
 type Later = dyn FnOnce(&mut At<'_, Drain>);
 /// The last part of an exit: its family hears of it.
@@ -74,7 +82,9 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     assert!(twice.is_ok(), "there is one launch in each order");
     let what = Launch {
         personality: KIN,
-        payload: Bytes::new(at, &[]).expect("there is memory"),
+        payload: Bytes::new(at, &[])
+            .and_then(|payload| payload.share(at))
+            .expect("there is memory"),
         stdio: [None, None, None],
     };
     kernel.launch(at, what).expect("nobody stops it")
