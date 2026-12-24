@@ -466,7 +466,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("pipes"),
     Case::plain("thousand"),
     Case {
-        brings: Some("storm"),
+        brings: &["storm"],
         ..Case::plain("storm")
     },
     // Without what still needs `kill` or `execve`.
