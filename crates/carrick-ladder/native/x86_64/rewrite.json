@@ -1,7 +1,7 @@
 {
   "program": "rewrite",
   "arch": "x86_64",
-  "program_sha256": "882444dc341c9a876f3c42dab79a34e55cc18325cddb801fd0df8a8e276a07a7",
+  "program_sha256": "0b355b5943a26132a6d77032ab2665ac240735fe20824132df7f3c5ec9040b0f",
   "args": [
     "6"
   ],
@@ -15,5 +15,18 @@
   "stdout": "child: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
 }

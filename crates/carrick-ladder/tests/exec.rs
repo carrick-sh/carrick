@@ -1,0 +1,172 @@
+//! Linux programs that become other programs, on carrick. What each says and how it ends is what real Linux has said and
+//! done.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use carrick::{Counts, Machine, System};
+use carrick_bare::build_kernel;
+use carrick_ladder::{
+    native::{RunDigest, compare_run, record_of},
+    programs::{self, Case, TargetArch},
+    run::{launch_case, status},
+};
+use carrick_wire::{Count, How};
+use std::{
+    hint::spin_loop,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+/// It checks its own laws.
+static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+/// Far longer than any test takes.
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn alone(test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(LIMIT, test)
+}
+fn machine(cpus: u32) -> Machine {
+    with_memory(cpus, 64 << 20)
+}
+fn with_memory(cpus: u32, bytes: u64) -> Machine {
+    let kernel = System::from_kernel_file(KERNEL.clone());
+    let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
+    machine.start(LIMIT / 2).expect("a machine")
+}
+/// How many frames, pieces of the heap and kernel stacks are still out in the end.
+fn left(counts: &Counts) -> [u64; 3] {
+    let count = |what: Count| counts.kernel[what as usize];
+    [
+        (Count::FrameOut, Count::FrameBack),
+        (Count::PieceOut, Count::PieceBack),
+        (Count::StackOut, Count::StackBack),
+    ]
+    .map(|(out, back)| count(out) - count(back))
+}
+/// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
+fn stop(machine: Machine) -> Counts {
+    let stopped = machine.shutdown_counted(Duration::ZERO);
+    stopped.expect("every CPU halts")
+}
+fn host() -> TargetArch {
+    TargetArch::host().expect("one of our two CPUs")
+}
+fn case(name: &str) -> &'static Case {
+    let case = programs::slice_2(host()).find(|case| case.name == name);
+    case.expect("it is on the list")
+}
+/// It does what it does on Linux.
+fn as_on_linux(machine: &Machine, case: &Case) {
+    let running = machine.run(launch_case(case)).expect("a launch");
+    let output = running.wait_with_output().expect("it runs");
+    let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+    let linux = record_of(case, host()).expect("its record");
+    let here = RunDigest::of(status(output.end), out, err);
+    if let Err(why) = compare_run(&linux, &linux.kernel, &here) {
+        panic!(
+            "{}: not as on Linux: {why:?}\n{}{}",
+            case.name,
+            String::from_utf8_lossy(out),
+            String::from_utf8_lossy(err)
+        )
+    }
+}
+
+/// It asks for programs that aren't there, goes on, and becomes one that is.
+#[test]
+fn a_program_becomes_another_one() {
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            for _ in 0..20 {
+                as_on_linux(&machine, case("becomes"))
+            }
+            stop(machine);
+        }
+    })
+}
+/// A child asks for a program that isn't there, and then becomes one that is. Its parent waits for it meanwhile, and gets what
+/// the new program ends with.
+#[test]
+fn a_child_becomes_another_program() {
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            for _ in 0..20 {
+                as_on_linux(&machine, case("first_program"))
+            }
+            stop(machine);
+        }
+    })
+}
+/// Every mistake that a call can make, which of two is found, and how much there may be of everything. None of these calls
+/// changes the program that makes it.
+#[test]
+fn what_an_exec_refuses() {
+    alone(|| {
+        let machine = machine(1);
+        as_on_linux(&machine, case("execs"));
+        stop(machine);
+    })
+}
+/// It becomes itself four times. Each time it finds the strings that it was given, and nothing in its registers and among its
+/// descriptors that it shouldn't have. The last time it gets as much as a program can.
+#[test]
+fn what_a_new_program_finds() {
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            as_on_linux(&machine, case("fresh"));
+            stop(machine);
+        }
+    })
+}
+/// The smallest machine that has room for a program, as in `tests/ladder.rs`. Less than 4 MiB are free, and that is 2 KiB for
+/// each of 2,000 programs.
+const SMALL: u64 = 20 << 20;
+/// The same process becomes the same program again and again. If anything stayed of each old one, the machine would run out.
+/// If it stayed until the process ends, too.
+#[test]
+fn nothing_is_left_of_two_thousand_old_programs() {
+    alone(|| {
+        let after = |case: &Case| {
+            let machine = with_memory(2, SMALL);
+            as_on_linux(&machine, case);
+            left(&stop(machine))
+        };
+        assert_eq!(after(case("often")), [0; 3], "frames, pieces and stacks");
+    })
+}
+/// It would become itself for hours, and is killed somewhere in the middle, later each time. Nothing stays of the old program,
+/// and nothing of the one that isn't finished yet.
+///
+/// Nobody holds it at a place, but nearly every kill comes in an `execve`: with `AKilledExecKeepsItsNewSpace` planted, about
+/// 376 of the 400 leave 15 frames each. All of them together have room here, so the test always comes to its last line.
+#[test]
+fn a_kill_ends_an_exec_anywhere() {
+    const ROUNDS: u32 = 400;
+    alone(|| {
+        let machine = machine(2);
+        for n in 0..ROUNDS {
+            let endless = Case {
+                args: &["1000000000"],
+                ..*case("often")
+            };
+            let running = machine.run(launch_case(&endless)).expect("a launch");
+            running.loaded().expect("it starts");
+            // All of the 2,000 in the test above take less than a second together.
+            let until = Instant::now() + Duration::from_micros(1) * n;
+            while Instant::now() < until {
+                spin_loop()
+            }
+            running.kill().expect("a kill");
+            let output = running.wait_with_output().expect("it ends");
+            assert_eq!(output.end.how, How::Killed, "after {n} µs");
+        }
+        assert_eq!(left(&stop(machine)), [0; 3], "frames, pieces and stacks");
+    })
+}

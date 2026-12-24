@@ -1,0 +1,39 @@
+{
+  "program": "clockgetres",
+  "arch": "x86_64",
+  "program_sha256": "fdf08d4350657f9bbcb642efe8a4f2a05b13117db4bdacf77ccff60219fb283c",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 180,
+  "stdout_sha256": "4aa89747879f585952a478baaee82b599da8e3244b0a7b2abf11ef812fcb5a9c",
+  "stdout": "realtime_rc_zero=true\nrealtime_sec_zero=true\nmonotonic_rc_zero=true\nmonotonic_sec_zero=true\nmonoraw_rc_zero=true\nmonoraw_sec_zero=true\nboottime_rc_zero=true\nboottime_sec_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      229
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

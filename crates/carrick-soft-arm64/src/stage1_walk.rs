@@ -245,29 +245,32 @@ impl Aarch64Regime {
                 bits: tcr & TCR_UNIMPLEMENTED,
             });
         }
+        // Nothing reads the size and the granule of a range that is off (D5.2.6).
+        let lower = tcr & tcr::EPD0 == 0;
+        let upper = tcr & tcr::EPD1 == 0;
         let tg0 = field(tcr, tcr::TG0_SHIFT, 2);
-        if tg0 != tcr::TG0_4K {
+        if lower && tg0 != tcr::TG0_4K {
             return Err(UnsupportedRegime::Granule {
                 upper: false,
                 encoding: tg0 as u8,
             });
         }
         let tg1 = field(tcr, tcr::TG1_SHIFT, 2);
-        if tg1 != tcr::TG1_4K {
+        if upper && tg1 != tcr::TG1_4K {
             return Err(UnsupportedRegime::Granule {
                 upper: true,
                 encoding: tg1 as u8,
             });
         }
         let t0sz = field(tcr, tcr::T0SZ_SHIFT, 6) as u8;
-        if t0sz < MIN_TNSZ || t0sz > MAX_TNSZ {
+        if lower && (t0sz < MIN_TNSZ || t0sz > MAX_TNSZ) {
             return Err(UnsupportedRegime::InputSize {
                 upper: false,
                 tnsz: t0sz,
             });
         }
         let t1sz = field(tcr, tcr::T1SZ_SHIFT, 6) as u8;
-        if t1sz < MIN_TNSZ || t1sz > MAX_TNSZ {
+        if upper && (t1sz < MIN_TNSZ || t1sz > MAX_TNSZ) {
             return Err(UnsupportedRegime::InputSize {
                 upper: true,
                 tnsz: t1sz,
@@ -547,10 +550,14 @@ impl Stage1Walker for Aarch64Walker {
         let raw = va.raw();
         let (range, tbi) = regime.select(raw);
         let (ttbr, tnsz, disabled) = regime.range_config(range);
+        // A failed range check or a disabled walk is a level-0 translation
+        // fault (D5.2.6, D5.8.2). `tnsz` means nothing if the walk is disabled.
+        if disabled {
+            return Err(fault(Aarch64FaultKind::Translation, Aarch64Level::L0));
+        }
         let input_bits = 64 - u32::from(tnsz);
         // Every bit from AddrTop down to the input size must equal the range
-        // bit. A failed range check or a disabled walk is a level-0
-        // translation fault (D5.2.6, D5.8.2).
+        // bit.
         let top = if tbi { 55 } else { 63 };
         let width = top + 1 - input_bits;
         let checked = (raw >> input_bits) & ((1u64 << width) - 1);
@@ -558,7 +565,7 @@ impl Stage1Walker for Aarch64Walker {
             VaRange::Lower => 0,
             VaRange::Upper => (1u64 << width) - 1,
         };
-        if checked != expected || disabled {
+        if checked != expected {
             return Err(fault(Aarch64FaultKind::Translation, Aarch64Level::L0));
         }
         // D5.2.6: levels resolve 9 input bits each above the 12-bit page

@@ -27,18 +27,45 @@ carrick_wire::mistakes! {
     /// A second number for a file is closed on exec because the first one is.
     DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
         says "close on exec"];
-    /// A child gets as many descriptors as there were when the fork began, although more have come since.
+    /// A child gets as many descriptors as there were at the last look, although more have come since.
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
-    /// A child's copy looks at one descriptor after the other, and others change the table in between.
-    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+    /// A child's copy looks at some descriptors after the others, and hears nothing of what has changed in between.
+    CopyInSteps => [
+        "carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy" says "a child has lost a file",
+        "carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment" says "the child's"];
+    /// While a fork copies the table, somebody closes a descriptor that it already has. The child has it all the same.
+    ACopyKeepsWhatWasClosed => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
-    /// The same, but it has got all its memory before it looks at the first one.
-    CopyInManyHolds => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
-        says "a child has lost a file"];
+    /// The same, if somebody only changes whether it closes on exec.
+    ACopyMissesTheMark => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+        says "close on exec, in the child"];
+    /// The same again, if a number was only reserved then and has its file by now.
+    ACopyPassesOverWhatIsReserved => ["carrick-guest-linux descriptors::tests::a_file_comes_beside_a_fork"
+        says "a reserved number stays"];
+    /// A fork fails in the middle, for want of memory. Its unfinished copy stays, and every change goes into it too.
+    AFailedForkLeavesItsCopy => [
+        "carrick-guest-linux descriptors::tests::no_memory_for_a_descriptor" says "left behind, with",
+        "carrick-guest-linux descriptors::tests::each_fork_has_its_own_number" says "after one that failed"];
+    /// The numbers of the forks that copy one table only go up. So they run out some day, although hardly any is taken.
+    NoCopysNumberIsFreeAgain => ["carrick-guest-linux descriptors::tests::each_fork_has_its_own_number"
+        says "after one that is whole"];
+    /// However many there are, a fork copies all of them in one hold of the lock.
+    CopyInOneHold => [
+        "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps"];
+    /// A new program has the old one's input and outputs, and nothing else. Nobody could give it a pipe.
+    OnlyThreeSurviveAnExec => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
     /// What has close-on-exec stays open.
-    ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
-        says "open after an exec"];
+    ExecClosesNothing => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_child_becomes_another_beside_its_parent" says "the new program can't have the output",
+        "carrick-ladder a_pipe_says_that_a_child_is_another_program" says "the new program and its parent"];
+    /// An `execve` closes a descriptor that a fork has already copied. The child has it all the same.
+    NoCopyHearsOfAnExec => ["carrick-guest-linux descriptors::tests::two_copies_beside_any_change"
+        says "the child's, step"];
     /// `close_range` goes on behind its last number.
     RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
         says "on exec"];
@@ -71,9 +98,16 @@ carrick_wire::mistakes! {
     /// `execve`.
     NobodyMarksAReservedNumber => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
         says "marked before its file was there"];
+    /// A call makes its files although there are too few numbers for them, and says EMFILE only then.
+    NoNumberIsHeardOfLate => ["carrick-guest-linux descriptors::tests::two_numbers_or_none"
+        says "a file without a number"];
     /// The files are made, and only then is there memory for their numbers, or not.
     FillNeedsMemory => ["carrick-guest-linux descriptors::tests::a_reserved_number_needs_no_more_memory"
         says "there is memory for a file"];
+    /// A new file is there before it is marked as close-on-exec, and a fork comes in between. The child hands it on to the
+    /// program that it starts.
+    AMarkComesAfterItsFile => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
+        says "a file without its mark"];
     /// One end of a pipe is there before the other, and a fork comes in between.
     FillsOneByOne => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
         says "a child has one of two files"];

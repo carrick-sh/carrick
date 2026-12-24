@@ -159,7 +159,8 @@ extern "C" fn main(stack: *const u64) -> ! {
         exit(7)
     }
     close(back[1]);
-    let came = (0..rounds).filter(|_| give(there[1]) == 1 && take(back[0]) == 1);
+    // It ends with the first byte that doesn't. The pipe would be full some time, and it would wait for ever.
+    let came = (0..rounds).take_while(|_| give(there[1]) == 1 && take(back[0]) == 1);
     say(b"times that the byte came back: ", came.count() as i64);
     close(there[1]);
     say(b"the child ended with ", (end_of(child) >> 8).into());

@@ -1,7 +1,7 @@
 {
   "program": "pingpong",
   "arch": "x86_64",
-  "program_sha256": "0274133c758d084e6b374d260283dbfb4cd16ac6605ffab3fb0cddcfb561fc4e",
+  "program_sha256": "67ce4b7dbdd1789e038791a45e5358aa34ca487d8d74da28f1563b017b3b54cc",
   "args": [
     "5000"
   ],
@@ -15,5 +15,17 @@
   "stdout": "times that the byte came back: 5000\nthe child ended with 7\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
 }

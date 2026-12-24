@@ -9,21 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "native/early.rs"]
 mod early;
 
-#[cfg(target_os = "linux")]
-fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
-    use std::{
-        fs,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("carrick-ladder-{tag}-{}-{id}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
 /// Calls `what` with each of them, on four threads. A panic ends only the thread that it is in.
 #[cfg(target_os = "linux")]
 fn side_by_side<T: Sync>(all: &[T], what: impl Fn(&T) + Sync) {
@@ -48,11 +33,14 @@ fn side_by_side<T: Sync>(all: &[T], what: impl Fn(&T) + Sync) {
 fn the_programs_are_built_from_their_source() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::programs::{self, ProgramKind, TargetArch};
-        use std::{fs, process::Command};
+        use carrick_ladder::{
+            folder::Folder,
+            programs::{self, ProgramKind, TargetArch},
+        };
+        use std::process::Command;
 
-        let dir1 = unique_temp_dir("repro-a");
-        let dir2 = unique_temp_dir("repro-b");
+        let dir1 = Folder::new("repro-a").expect("a folder");
+        let dir2 = Folder::new("repro-b").expect("a folder");
         let rustc = programs::rustc_version(&dir1);
         let specs: Vec<_> = programs::all().collect();
         side_by_side(&specs, |spec| {
@@ -122,8 +110,6 @@ fn the_programs_are_built_from_their_source() {
                 }
             }
         });
-        let _ = fs::remove_dir_all(&dir1);
-        let _ = fs::remove_dir_all(&dir2);
     }
 }
 
@@ -211,8 +197,11 @@ fn native_linux_agrees_with_the_record() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            native::{self, Linux, record_from_run, record_of, record_path},
+            native::{
+                self, Linux, NewRecords, record_from_run, record_of, record_path, refuses_sha256,
+            },
             programs::{Case, TargetArch},
+            refused::NOT_ASKED_YET,
         };
         use std::sync::Mutex;
 
@@ -225,7 +214,30 @@ fn native_linux_agrees_with_the_record() {
         if arch == TargetArch::X86_64 {
             cases.push(Case::plain("limits"))
         }
+        let refuses = refuses_sha256(arch).expect("it is committed");
         let missing = Mutex::new(Vec::new());
+        // Refuses it each of its calls too, and prints what the record has to be.
+        let time = NewRecords::begin();
+        let new_record = |case: &Case, observed: NativeRecord| {
+            let path = record_path(case.name, arch).display().to_string();
+            if time.time_is_up() {
+                let later = format!("{path}: only in the next run, once those above are committed");
+                return missing.lock().expect("nobody panics with it").push(later);
+            }
+            native::say_now(&format!("a new record of {} begins", case.name));
+            let refused = linux
+                .refuse_each(case, arch, &observed)
+                .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
+            let refused = Some(refused);
+            let json = serde_json::to_string(&NativeRecord {
+                refused,
+                ..observed
+            });
+            let json = json.expect("serialize record");
+            // One line, because other tests write to the same log.
+            native::say_now(&format!("MISSING RECORD {path} {json}"));
+            missing.lock().expect("nobody panics with it").push(path);
+        };
         let check = |case: &Case| {
             let run = linux
                 .run_three_times(case)
@@ -247,17 +259,17 @@ fn native_linux_agrees_with_the_record() {
             if !path.exists() {
                 let observed = record_from_run(case, arch, kernel.clone(), &run);
                 let observed = observed.expect("its programs are committed");
-                let json = serde_json::to_string(&observed).expect("serialize record");
-                // One line, because other tests write to the same log.
-                eprintln!("MISSING RECORD {} {json}", path.display());
-                let mut missing = missing.lock().expect("nobody panics with it");
-                missing.push(path.display().to_string());
-                return;
+                return new_record(case, observed);
             }
             let record = record_of(case, arch)
                 .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
             compare_run(&record, &kernel, &run)
                 .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
+            let refused = record.refused.as_ref();
+            let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
+            if !later && refused.is_none_or(|refused| refused.by_sha256 != refuses) {
+                new_record(case, record)
+            }
         };
         // Each has a container of its own.
         side_by_side(&cases, check);
@@ -605,11 +617,11 @@ fn a_record_of_another_case_is_refused() {
                 ..first
             },
             Case {
-                brings: None,
+                brings: &[],
                 ..second
             },
             Case {
-                brings: Some("hello"),
+                brings: &["hello"],
                 ..second
             },
         ] {
