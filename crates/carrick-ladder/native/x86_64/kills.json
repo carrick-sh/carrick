@@ -1,7 +1,7 @@
 {
   "program": "kills",
   "arch": "x86_64",
-  "program_sha256": "ab0f417fc06c56a921affba4da5049f81104168dc8411497b8ea0c155bc50b00",
+  "program_sha256": "7de4be4a527073dc91caa03fc08a8fcd0d3b45ce107b3ca4cc30edc1274847ed",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -12,5 +12,22 @@
   "stdout": "a child that computes, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that reads, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that waits, signal 15\n  it was ended by signal 15\n  kill answers 0\n  process 1 inherits its child, which ends with 4\na child that has ended, signal 15\n  it ended with 3\n  kill answers 0\na child that blocks it, signal 15\n  it ended with 3\n  kill answers 0\na child that ignores it, signal 15\n  it ended with 3\n  kill answers 0\na child that computes, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that reads, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that waits, signal 9\n  it was ended by signal 9\n  kill answers 0\n  process 1 inherits its child, which ends with 4\na child that has ended, signal 9\n  it ended with 3\n  kill answers 0\na child that blocks it, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that ignores it, signal 9\n  it was ended by signal 9\n  kill answers 0\na child kills process 1: 0\na child kills process 1: 0\nprocess 1 kills itself: 0\nprocess 1 kills itself: 0\nkill nobody: -3\nkill with signal 65: -22\nkill with signal 0: 0\nprocess 1 goes on: 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      39,
+      56,
+      61,
+      62,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
 }

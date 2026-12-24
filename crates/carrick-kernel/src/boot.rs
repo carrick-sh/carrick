@@ -286,7 +286,7 @@ struct Home<A: Arch> {
     owners: Owners,
     requests: Requests<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
-    /// Never written before the first check: zeros will do.
+    /// Zeros will do.
     checker: Checker,
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.

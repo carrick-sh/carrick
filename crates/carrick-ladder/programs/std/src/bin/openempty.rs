@@ -1,6 +1,7 @@
 //! open("")/openat(AT_FDCWD,"") must return ENOENT (no AT_EMPTY_PATH on open).
 //! carrick's resolver used to treat "" as the dirfd's directory and succeed;
 //! test_ctypes' libc.open(b"",0) expects -1/ENOENT. Deterministic booleans.
+use conformance_probes::must;
 use std::ffi::CString;
 fn main() {
     let empty = CString::new("").unwrap();
@@ -18,7 +19,7 @@ fn main() {
     println!("nonempty_open_ok={}", fd3 >= 0);
     if fd3 >= 0 {
         unsafe {
-            libc::close(fd3);
+            must(libc::close(fd3));
         }
     }
 }

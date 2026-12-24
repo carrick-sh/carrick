@@ -1,0 +1,45 @@
+{
+  "program": "forkcowwaitoutput",
+  "arch": "x86_64",
+  "program_sha256": "1a7190414456e3f4a3aaa2db5572bcb5756aa34f88d58d3d14ad837d6fbe480b",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 470,
+  "stdout_sha256": "6bbd0dc0e004db1068a1faf940606722f521c2d7991f429d9dbc77837d0706f2",
+  "stdout": "map_ok=true\npipes_ok=true\nready_rc=0\nready_errno=0\nready_named=true\nparked_rc=0\nparked_errno=0\nparked_named=true\ncloser_ended_well=true\nnowait_rc=0\nnowait_errno=0\nnowait_named=true\nnowait_wait4_errno=0\nnowait_wait4_exit=7\nnohang_rc=0\nnohang_errno=0\nnohang_empty=true\nnohang_child_ended_well=true\nstraddle_rc=0\nstraddle_errno=0\nstraddle_named=true\nwait4_named_child=true\nwait4_errno=0\nwait4_status_exit=7\nrusage_written=true\nholder_kept_pre_fork_bytes=true\nholder_exit=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      57,
+      61,
+      158,
+      247
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      35,
+      131,
+      218
+    ]
+  }
+}

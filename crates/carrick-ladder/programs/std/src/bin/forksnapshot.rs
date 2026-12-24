@@ -4,15 +4,15 @@
 //! fork gives the child the pre-fork value; a shared guest-RAM implementation
 //! leaks the parent's later write into the child.
 
-use conformance_probes::{Child, pipe2, report};
+use conformance_probes::{Child, must, pipe2, report};
 
 unsafe fn child_observes_after_parent_write(slot: *mut i32, parent_value: i32) -> Option<i32> {
     let (ready_r, ready_w) = pipe2();
     let (result_r, result_w) = pipe2();
     let pid = libc::fork();
     if pid == 0 {
-        libc::close(ready_w);
-        libc::close(result_r);
+        must(libc::close(ready_w));
+        must(libc::close(result_r));
         let mut byte = 0u8;
         let _ = libc::read(ready_r, (&mut byte as *mut u8).cast(), 1);
         let observed = core::ptr::read_volatile(slot);
@@ -25,12 +25,12 @@ unsafe fn child_observes_after_parent_write(slot: *mut i32, parent_value: i32) -
     }
     let child = Child::of(pid);
 
-    libc::close(ready_r);
-    libc::close(result_w);
+    must(libc::close(ready_r));
+    must(libc::close(result_w));
     core::ptr::write_volatile(slot, parent_value);
     let byte = 1u8;
     let _ = libc::write(ready_w, (&byte as *const u8).cast(), 1);
-    libc::close(ready_w);
+    must(libc::close(ready_w));
 
     let mut observed = 0i32;
     let got = libc::read(
@@ -63,7 +63,7 @@ fn main() {
         } else {
             core::ptr::write_volatile(page, 1);
             let observed = child_observes_after_parent_write(page, 2);
-            let _ = libc::munmap(page.cast(), 4096);
+            must(libc::munmap(page.cast(), 4096));
             observed
         };
 

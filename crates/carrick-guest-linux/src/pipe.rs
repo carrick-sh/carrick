@@ -87,7 +87,7 @@ impl<S: Sys> Pipes<S> {
 
 struct Pipe<S: Sys> {
     id: PipeId,
-    /// Whoever has it only looks and copies. It never waits for a reader or a writer.
+    /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Side::sleeps`].
     turn: Mutex<Ring<S>, SizeL, S>,
     readers: Side<S>,
     writers: Side<S>,
@@ -140,6 +140,16 @@ impl<S: Sys> Side<S> {
     }
     fn others_go(&self, at: &mut At<'_, Drain>) {
         self.seen.with(at, |seen, _| seen.others_gone = true)
+    }
+    /// Sleeps until [`Something`], which may be for ever. Only this waits at `seen`, and only the first in line has a token of
+    /// this level. Whoever has the pipe's turn hasn't, so a wait through this with that turn doesn't build.
+    fn sleeps(
+        &self,
+        at: &mut At<'_, PositionL>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<(), Ended> {
+        self.seen.wait(at, me, Something, until)
     }
     /// What poll(2) finds.
     fn look<H: Level>(&self, at: &mut At<'_, H>, there: PollEvents, gone: PollEvent) -> PollEvents {
@@ -196,14 +206,14 @@ impl<S: Sys> Pipe<S> {
         };
         side.line.with(at, me, until, |(), at| {
             if wrong!(TheNextOneDoesntLook) {
-                side.seen.wait(at, me, Something, until)?
+                side.sleeps(at, me, until)?
             }
             loop {
                 match self.turn(at, me, &mut turn)? {
                     Turn::Ends(rest) => return Ok(rest),
                     Turn::FoundNothing(until) => {
                         let until = until.ok_or(Errno::EAGAIN)?;
-                        side.seen.wait(at, me, Something, until)?
+                        side.sleeps(at, me, until)?
                     }
                 }
             }

@@ -1,7 +1,7 @@
 {
   "program": "kills",
   "arch": "aarch64",
-  "program_sha256": "a66158f26fb33c451453c4bda22ce014e398e24b59853c1a85d5fc5a00b2e00e",
+  "program_sha256": "7604384577cf7fce5a8cf7032ad89de7133327f894d72681a56e0b60e66d47ce",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,22 @@
   "stdout": "a child that computes, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that reads, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that waits, signal 15\n  it was ended by signal 15\n  kill answers 0\n  process 1 inherits its child, which ends with 4\na child that has ended, signal 15\n  it ended with 3\n  kill answers 0\na child that blocks it, signal 15\n  it ended with 3\n  kill answers 0\na child that ignores it, signal 15\n  it ended with 3\n  kill answers 0\na child that computes, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that reads, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that waits, signal 9\n  it was ended by signal 9\n  kill answers 0\n  process 1 inherits its child, which ends with 4\na child that has ended, signal 9\n  it ended with 3\n  kill answers 0\na child that blocks it, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that ignores it, signal 9\n  it was ended by signal 9\n  kill answers 0\na child kills process 1: 0\na child kills process 1: 0\nprocess 1 kills itself: 0\nprocess 1 kills itself: 0\nkill nobody: -3\nkill with signal 65: -22\nkill with signal 0: 0\nprocess 1 goes on: 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      129,
+      134,
+      135,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }

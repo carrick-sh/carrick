@@ -21,4 +21,5 @@ carrick-machine.workspace = true
 carrick-soft.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+carrick-elf.workspace = true
 libc = "0.2"

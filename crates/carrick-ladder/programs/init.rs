@@ -41,6 +41,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 }
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
+const CLOSE: u64 = number(3, 57);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const EXIT_GROUP: u64 = number(231, 94);
@@ -138,13 +139,23 @@ extern "C" fn main(_: *const u64) -> ! {
             continue;
         }
         if which == 2 {
+            // Process 1 can't see whether this one waits. So it waits first for a child that ends, and nobody hears of it
+            // unless that works.
+            let first = fork();
+            if first == 0 {
+                exit(7)
+            }
+            if end_of(first) != 7 << 8 {
+                exit(98)
+            }
             let grandchild = fork();
             if grandchild != 0 {
                 end_of(grandchild);
                 exit(98)
             }
         }
-        give(ready[1]);
+        must(give(ready[1]));
+        must(call(CLOSE, [ready[1]]));
         if which == 0 {
             loop {
                 core::hint::spin_loop()
@@ -155,8 +166,12 @@ extern "C" fn main(_: *const u64) -> ! {
         say(b"somebody goes on: ", which);
         exit(98)
     }
+    // Now the data ends if a child does before it has said that it is ready.
+    must(call(CLOSE, [ready[1]]));
     for _ in 0..3 {
-        take(ready[0]);
+        if take(ready[0]) != 1 {
+            exit(1)
+        }
     }
     say(b"process 1 ends, and its children don't: ", 3);
     exit(5)

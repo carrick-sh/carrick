@@ -10,7 +10,7 @@
 //! fork-snapshotted AND the stage-1 repoint being inherited via the cloned
 //! page tables. Run under `--fs host`. Bidirectional cross-fork sentinels.
 
-use conformance_probes::{Child, errno, report};
+use conformance_probes::{Child, errno, must, report};
 
 fn main() {
     unsafe {
@@ -59,8 +59,8 @@ fn main() {
         let pid = libc::fork();
         if pid == 0 {
             // The parent's ends of the pipes, so that neither waits for ever for one that has died.
-            libc::close(c2p[0]);
-            libc::close(p2c[1]);
+            must(libc::close(c2p[0]));
+            must(libc::close(p2c[1]));
             let child_saw = *cell; // expect 0xBB (inherited parent's private value)
             *cell = 0xCC; // child's private write
             let b = [child_saw];
@@ -77,8 +77,8 @@ fn main() {
             libc::_exit(0);
         }
         let child = Child::of(pid);
-        libc::close(c2p[1]);
-        libc::close(p2c[0]);
+        must(libc::close(c2p[1]));
+        must(libc::close(p2c[0]));
 
         // Parent: read child_saw, observe its own page is unaffected by the
         // child's write, then write 0xDD and let the child re-check.

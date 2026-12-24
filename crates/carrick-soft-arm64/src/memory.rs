@@ -7,26 +7,33 @@
 //! |---|---|
 //! | `TLBI` for every CPU | it stops the others before its next instruction. They come back without any old translation |
 //! | `IC` | the page gets a new version. Whoever runs an `ISB` after it finds that its blocks are old |
+//! | The host writes to a page with code | the page gets a new version. A CPU finds it when it next leaves its blocks |
 //! | a load-exclusive that can't be copied | it stops the others until the store-exclusive, or for a while |
+//!
+//! Beside RAM, a guest's physical addresses lead to the images, which nobody writes, and to the interrupt controller.
+//! Only Rust goes to the controller. Code runs from an image as it does from RAM.
 //!
 //! `TLBI` is only complete at the `DSB` after it, and `IC` changes nothing for a CPU that hasn't run an `ISB`. So both
 //! are early here, never late.
 use crate::AtomicRmwOp;
 use crate::handler::{
     AtomicOrdering, AtomicWidth, CodeGeneration, ExclusiveRefusal, ExclusiveShape, ExclusiveValue,
-    GuestMemory, MemoryFault, RunMemory, apply_atomic_rmw,
+    Flush, GuestMemory, MemoryFault, Recorded, RunMemory, apply_atomic_rmw,
 };
+use crate::interrupts::Interrupts;
 use crate::state::VirtualAddress;
-use alloc::boxed::Box;
-use carrick_machine::GuestRam;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use carrick_machine::{CpuCount, GuestRam, Images};
 use carrick_soft::budget::{CpuBudget, TranslationBudget};
 use carrick_soft::everyone::{Alone, Everyone};
-use carrick_soft::{Checked, FrameGpa, InlineRamPage, PAGE_SIZE_4K};
+use carrick_soft::{Checked, FrameGpa, GuestVa, InlineRamPage, LeafAccess, PAGE_SIZE_4K};
 use carrick_wire::{Gpa, wrong};
 use core::num::{NonZeroU64, NonZeroUsize};
+use core::ptr::NonNull;
 use core::sync::atomic::{
     AtomicU8, AtomicU16, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    fence,
 };
 
 /// Whose memory a translation is of. No two machines in a process ever have the same.
@@ -45,83 +52,226 @@ impl MachineId {
 /// comes back.
 struct Versions {
     all: AtomicU64,
+    /// 0 for a page that nobody has made a block from.
     pages: Box<[AtomicU64]>,
+    /// Where the first page is.
+    base: u64,
     /// Goes up with any version.
     epoch: AtomicU64,
 }
 impl Versions {
-    fn of(&self, page: usize) -> Option<u64> {
-        // `Acquire`: whoever sees a version sees the code that it is for.
+    /// The number of a page in RAM.
+    fn page(&self, at: u64) -> Option<usize> {
+        let page = at.checked_sub(self.base)? / PAGE_SIZE_4K;
+        usize::try_from(page)
+            .ok()
+            .filter(|&page| page < self.pages.len())
+    }
+    /// Its version, if somebody has made a block from it.
+    fn known(&self, page: usize) -> Option<u64> {
         let own = self.pages.get(page)?.load(Acquire);
+        (own != 0).then(|| own.checked_add(self.all.load(Acquire)))?
+    }
+    /// For whoever makes a block from the page.
+    fn of(&self, page: usize) -> Option<u64> {
+        let own = self.pages.get(page)?;
+        // `Acquire`: whoever sees a version sees the code that it is for.
+        let own = match own.compare_exchange(0, 1, SeqCst, Acquire) {
+            Ok(_) => 1,
+            Err(own) => own,
+        };
+        // Beside the fence in `host_wrote`: either the host finds this version, or we see the host's code.
+        fence(SeqCst);
         own.checked_add(self.all.load(Acquire))
     }
     fn next(&self, count: &AtomicU64) {
         count.fetch_add(1, AcqRel);
         self.epoch.fetch_add(1, AcqRel);
     }
+    /// The host has written there. Most of what it writes is data, so only a page with code gets a new version.
+    fn host_wrote(&self, at: Gpa, len: u64) {
+        fence(SeqCst);
+        let Some(last) = len.checked_sub(1).and_then(|len| at.0.checked_add(len)) else {
+            return;
+        };
+        let (Some(first), Some(last)) = (self.page(at.0), self.page(last)) else {
+            return;
+        };
+        for page in &self.pages[first..=last] {
+            if page.load(SeqCst) != 0 && !wrong!(HostWritesTellNobody) {
+                self.next(page);
+            }
+        }
+    }
 }
 
 /// See the top of this file.
-pub struct Shared<'m> {
+pub struct Shared {
     id: MachineId,
-    ram: &'m GuestRam,
+    ram: Arc<GuestRam>,
+    images: Images,
+    pub interrupts: Interrupts,
     everyone: Everyone,
-    /// How many `TLBI` there were, from 1.
-    flushes: AtomicU64,
-    versions: Versions,
+    flushes: Flushes,
+    versions: Arc<Versions>,
     cpus: NonZeroUsize,
     budget: CpuBudget,
 }
 
-impl<'m> Shared<'m> {
+/// How many flushes there were, and which the last ones were. A CPU that comes in drops what they name. Whoever adds one
+/// is alone, so nobody reads meanwhile.
+struct Flushes {
+    /// From 1.
+    count: AtomicU64,
+    last: [[AtomicU64; 2]; KEPT_FLUSHES],
+}
+/// A CPU that has missed more drops everything.
+const KEPT_FLUSHES: usize = 64;
+impl Default for Flushes {
+    fn default() -> Self {
+        Flushes {
+            count: AtomicU64::new(1),
+            last: [const { [const { AtomicU64::new(0) }; 2] }; KEPT_FLUSHES],
+        }
+    }
+}
+impl Flushes {
+    const ALL: u64 = 0;
+    const SPACE: u64 = 1;
+    const PAGE: u64 = 2;
+    const PAGE_EVERYWHERE: u64 = 3;
+    fn add(&self, flush: Flush) {
+        let (what, va) = match flush {
+            Flush::All => (Self::ALL, 0),
+            Flush::Space(asid) => (Self::SPACE | u64::from(asid) << 8, 0),
+            Flush::Page { va, asid: None } => (Self::PAGE_EVERYWHERE, va.raw()),
+            Flush::Page {
+                va,
+                asid: Some(asid),
+            } => (Self::PAGE | u64::from(asid) << 8, va.raw()),
+        };
+        let count = self.count.load(Relaxed);
+        let place = &self.last[count as usize % KEPT_FLUSHES];
+        place[0].store(what, Relaxed);
+        place[1].store(va, Relaxed);
+        self.count.store(count + 1, Release);
+    }
+    fn since(&self, seen: u64) -> Option<Vec<Flush>> {
+        let now = self.count.load(Acquire);
+        let missed = now.checked_sub(seen)?;
+        if missed > KEPT_FLUSHES as u64 && !wrong!(OldFlushesAreForgotten) {
+            return None;
+        }
+        let first = seen.max(now.saturating_sub(KEPT_FLUSHES as u64));
+        let flush = |count: u64| {
+            let [what, va] = self.last[count as usize % KEPT_FLUSHES]
+                .each_ref()
+                .map(|word| word.load(Relaxed));
+            let (va, asid) = (GuestVa::new(va), (what >> 8) as u16);
+            match what & 0xff {
+                Self::SPACE => Flush::Space(asid),
+                Self::PAGE => Flush::Page {
+                    va,
+                    asid: Some(asid),
+                },
+                Self::PAGE_EVERYWHERE => Flush::Page { va, asid: None },
+                _ => Flush::All,
+            }
+        };
+        Some((first..now).map(flush).collect())
+    }
+}
+
+impl Shared {
     /// For a machine with so many CPUs, which share `budget` evenly. `None` if one of them couldn't run with its share.
     pub fn new(
-        ram: &'m GuestRam,
-        cpus: NonZeroUsize,
+        ram: Arc<GuestRam>,
+        images: Images,
+        cpus: CpuCount,
         budget: TranslationBudget,
-    ) -> Option<Shared<'m>> {
+    ) -> Option<Shared> {
+        let interrupts = Interrupts::new(cpus.get());
+        let cpus = NonZeroUsize::new(cpus.get() as usize)?;
         let pages = ram.len() / PAGE_SIZE_4K;
+        let budget = budget.share(cpus)?;
+        let versions = Arc::new(Versions {
+            all: AtomicU64::new(1),
+            pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+            base: ram.base().0,
+            epoch: AtomicU64::new(1),
+        });
+        let changed = versions.clone();
+        ram.listen(move |at, len| changed.host_wrote(at, len));
         Some(Shared {
-            budget: budget.share(cpus)?,
+            budget,
             cpus,
             id: MachineId::new(),
             ram,
+            images,
+            interrupts,
             everyone: Everyone::default(),
-            flushes: AtomicU64::new(1),
-            versions: Versions {
-                all: AtomicU64::new(1),
-                pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
-                epoch: AtomicU64::new(1),
-            },
+            flushes: Flushes::default(),
+            versions,
         })
     }
     /// What each CPU may take for translated code.
     pub fn budget(&self) -> CpuBudget {
         self.budget
     }
-    /// The number of a page in RAM.
-    fn page(&self, at: u64) -> Option<usize> {
-        let page = at.checked_sub(self.ram.base().0)? / PAGE_SIZE_4K;
-        usize::try_from(page)
-            .ok()
-            .filter(|&page| page < self.versions.pages.len())
+    pub fn ram(&self) -> &Arc<GuestRam> {
+        &self.ram
+    }
+    pub fn images(&self) -> &Images {
+        &self.images
+    }
+
+    /// A load from a place that isn't RAM.
+    fn read_elsewhere(&self, at: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        if let Some(image) = self.images.bytes(Gpa(at.0), bytes.len() as u64) {
+            bytes.copy_from_slice(image);
+            return Ok(());
+        }
+        let value = self.interrupts.read(at.0, bytes.len());
+        let value = value.ok_or(MemoryFault {
+            access: LeafAccess::Read,
+            address: at,
+        })?;
+        // It knows only registers of 4 and 8 bytes.
+        bytes.copy_from_slice(&value.to_le_bytes()[..bytes.len()]);
+        Ok(())
+    }
+    fn write_elsewhere(&self, at: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        let mut value = [0; 8];
+        let done = match value.get_mut(..bytes.len()) {
+            Some(part) => {
+                part.copy_from_slice(bytes);
+                let value = u64::from_le_bytes(value);
+                self.interrupts.write(at.0, bytes.len(), value)
+            }
+            None => None,
+        };
+        done.ok_or(MemoryFault {
+            access: LeafAccess::Write,
+            address: at,
+        })
     }
 }
 
 /// One CPU's way to the memory. It is the only one that a CPU has.
 pub struct Memory<'m> {
-    shared: &'m Shared<'m>,
+    shared: &'m Shared,
     cpu: usize,
-    /// It has run a `TLBI` that the others haven't heard of.
-    owes_flush: bool,
+    /// Between [`Self::come_in`] and [`Self::go_out`].
+    inside: bool,
+    /// It has run this `TLBI`, and the others haven't heard of it.
+    owes_flush: Option<Flush>,
     alone: Option<Alone>,
-    /// What the last load-exclusive saw. Only a planted mistake looks at it.
-    #[cfg(carrick_planted)]
+    /// What the last load-exclusive saw.
     saw: Option<ExclusiveValue>,
 }
 
 impl<'m> Memory<'m> {
-    pub fn new(shared: &'m Shared<'m>, cpu: usize) -> Memory<'m> {
+    pub fn new(shared: &'m Shared, cpu: usize) -> Memory<'m> {
         assert!(
             cpu < shared.cpus.get().min(carrick_soft::everyone::MOST_CPUS),
             "this machine has no CPU {cpu}"
@@ -129,30 +279,32 @@ impl<'m> Memory<'m> {
         Memory {
             shared,
             cpu,
-            owes_flush: false,
+            inside: false,
+            owes_flush: None,
             alone: None,
-            #[cfg(carrick_planted)]
             saw: None,
         }
     }
 
     /// The CPU may use addresses that it looks up from now on.
-    pub fn come_in(&self) {
+    pub fn come_in(&mut self) {
         self.shared.everyone.come_in(self.cpu);
+        self.inside = true;
     }
-    pub fn go_out(&self) {
+    pub fn go_out(&mut self) {
         self.shared.everyone.go_out(self.cpu);
+        self.inside = false;
     }
     /// Tells the other CPUs what this one has changed. The CPU is out.
     pub fn pay(&mut self) {
-        if !core::mem::take(&mut self.owes_flush) || wrong!(FlushTellsNobody) {
+        let Some(flush) = self.owes_flush.take().filter(|_| !wrong!(FlushTellsNobody)) else {
             return;
-        }
+        };
         let was_alone = self.alone.is_some();
         if !wrong!(FlushWaitsForNobody) {
             self.stop_others();
         }
-        self.shared.flushes.fetch_add(1, AcqRel);
+        self.shared.flushes.add(flush);
         if !was_alone {
             self.let_others_go();
         }
@@ -177,22 +329,13 @@ impl<'m> Memory<'m> {
         self.alone.is_some() || wrong!(WindowStopsNobody)
     }
 
-    /// The parts of an access that each lie in one page.
-    fn places(
-        &self,
-        at: VirtualAddress,
-        len: usize,
-    ) -> Result<impl Iterator<Item = Checked<'_>>, MemoryFault> {
-        let nowhere = MemoryFault { address: at };
-        let bytes = self
-            .shared
-            .ram
-            .bytes(Gpa(at.0), len as u64)
-            .map_err(|_| nowhere)?;
+    /// The parts of an access that each lie in one page. `None` if it isn't in RAM.
+    fn places(&self, at: VirtualAddress, len: usize) -> Option<impl Iterator<Item = Checked<'m>>> {
+        let bytes = self.shared.ram.bytes(Gpa(at.0), len as u64).ok()?;
         let page = PAGE_SIZE_4K as usize;
         let first = page - at.0 as usize % page;
         let mut done = 0;
-        Ok(core::iter::from_fn(move || {
+        Some(core::iter::from_fn(move || {
             let left = len - done;
             let n = left.min(if done == 0 { first } else { page });
             let part = (n != 0).then(|| bytes.part(done, n)).flatten()?;
@@ -203,19 +346,44 @@ impl<'m> Memory<'m> {
     }
 }
 
-/// Runs `$body` with `$cell`, the host's atomic of the access's own width, whose number is a `$t`.
+/// If the engine panics in the middle of a block, the others go on until somebody tells them. Without this they would wait for
+/// this CPU, and hear no kick.
+impl Drop for Memory<'_> {
+    fn drop(&mut self) {
+        if wrong!(PanicStaysInside) {
+            return;
+        }
+        if self.inside {
+            self.go_out();
+        }
+        self.let_others_go();
+    }
+}
+
+fn only_in_ram(at: VirtualAddress) -> MemoryFault {
+    MemoryFault {
+        access: LeafAccess::Write,
+        address: at,
+    }
+}
+
+/// Runs `$body` with `$cell`, the host's atomic of the access's own width, whose number is a `$t`. `$nowhere` says what
+/// becomes of an access outside RAM.
 macro_rules! with_cell {
-    ($memory:expr, $at:expr, $width:expr, |$cell:ident: $t:ident| $body:expr) => {{
-        let nowhere = MemoryFault { address: $at };
-        let bytes = $memory.shared.ram.bytes(Gpa($at.0), $width.bytes() as u64).map_err(|_| nowhere)?;
-        with_cell!(@each bytes, nowhere, $width, $cell, $t, $body, U8 AtomicU8 u8, U16 AtomicU16 u16, U32 AtomicU32 u32,
+    ($memory:expr, $at:expr, $width:expr, else $nowhere:expr, |$cell:ident: $t:ident| $body:expr) => {{
+        let Ok(bytes) = $memory.shared.ram.bytes(Gpa($at.0), $width.bytes() as u64) else {
+            return $nowhere;
+        };
+        // The handler has seen to it that the address is a multiple of the width, so there is a view.
+        let odd = only_in_ram($at);
+        with_cell!(@each bytes, odd, $width, $cell, $t, $body, U8 AtomicU8 u8, U16 AtomicU16 u16, U32 AtomicU32 u32,
             U64 AtomicU64 u64)
     }};
-    (@each $bytes:ident, $nowhere:ident, $width:expr, $cell:ident, $t:ident, $body:expr, $($name:ident $atomic:ident $number:ident),+) => {
+    (@each $bytes:ident, $odd:ident, $width:expr, $cell:ident, $t:ident, $body:expr, $($name:ident $atomic:ident $number:ident),+) => {
         match $width {
             $(AtomicWidth::$name => {
                 type $t = $number;
-                let $cell: &$atomic = $bytes.view(0).ok_or($nowhere)?;
+                let $cell: &$atomic = $bytes.view(0).ok_or($odd)?;
                 $body
             })+
         }
@@ -228,8 +396,11 @@ macro_rules! with_cell {
 )]
 impl GuestMemory for Memory<'_> {
     fn read(&mut self, at: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        let Some(places) = self.places(at, bytes.len()) else {
+            return self.shared.read_elsewhere(at, bytes);
+        };
         let mut rest = bytes;
-        for place in self.places(at, rest.len())? {
+        for place in places {
             let (now, later) = rest.split_at_mut(place.len());
             place.load(now);
             rest = later;
@@ -237,8 +408,11 @@ impl GuestMemory for Memory<'_> {
         Ok(())
     }
     fn write(&mut self, at: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        let Some(places) = self.places(at, bytes.len()) else {
+            return self.shared.write_elsewhere(at, bytes);
+        };
         let mut rest = bytes;
-        for place in self.places(at, rest.len())? {
+        for place in places {
             let (now, later) = rest.split_at(place.len());
             place.store(now);
             if wrong!(SlowStoreTwice) {
@@ -257,9 +431,15 @@ impl GuestMemory for Memory<'_> {
         width: AtomicWidth,
         _: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        with_cell!(self, at, width, |cell: T| Ok(<u64 as From<T>>::from(
-            cell.load(SeqCst)
-        )))
+        let elsewhere = || {
+            let mut value = [0; 8];
+            let bytes = &mut value[..width.bytes()];
+            self.shared.read_elsewhere(at, bytes)?;
+            Ok(u64::from_le_bytes(value))
+        };
+        with_cell!(self, at, width, else elsewhere(), |cell: T| Ok(
+            <u64 as From<T>>::from(cell.load(SeqCst))
+        ))
     }
     fn atomic_store(
         &mut self,
@@ -268,7 +448,11 @@ impl GuestMemory for Memory<'_> {
         value: u64,
         _: AtomicOrdering,
     ) -> Result<(), MemoryFault> {
-        with_cell!(self, at, width, |cell: T| {
+        let elsewhere = || {
+            let bytes = &value.to_le_bytes()[..width.bytes()];
+            self.shared.write_elsewhere(at, bytes)
+        };
+        with_cell!(self, at, width, else elsewhere(), |cell: T| {
             cell.store(value as T, SeqCst);
             Ok(())
         })
@@ -282,7 +466,7 @@ impl GuestMemory for Memory<'_> {
         _: AtomicOrdering,
         _: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        with_cell!(self, at, width, |cell: T| {
+        with_cell!(self, at, width, else Err(only_in_ram(at)), |cell: T| {
             let (Ok(old) | Err(old)) =
                 cell.compare_exchange(expected as T, desired as T, SeqCst, SeqCst);
             Ok(<u64 as From<T>>::from(old))
@@ -296,7 +480,7 @@ impl GuestMemory for Memory<'_> {
         operand: u64,
         _: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        with_cell!(self, at, width, |cell: T| {
+        with_cell!(self, at, width, else Err(only_in_ram(at)), |cell: T| {
             let next =
                 |old| Some(apply_atomic_rmw(width, op, <u64 as From<T>>::from(old), operand) as T);
             let (Ok(old) | Err(old)) = cell.fetch_update(SeqCst, SeqCst, next);
@@ -326,10 +510,7 @@ impl GuestMemory for Memory<'_> {
                 ExclusiveValue::PairU128(half(0, AtomicWidth::U64)?, half(8, AtomicWidth::U64)?)
             }
         };
-        #[cfg(carrick_planted)]
-        {
-            self.saw = Some(value);
-        }
+        self.saw = Some(value);
         Ok(value)
     }
     fn exclusive_store(
@@ -339,28 +520,26 @@ impl GuestMemory for Memory<'_> {
         value: ExclusiveValue,
         order: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        #[cfg(carrick_planted)]
-        if wrong!(ExclusivesCompareValues)
-            && let (
-                ExclusiveShape::Scalar(width),
-                Some(ExclusiveValue::Scalar(saw)),
-                ExclusiveValue::Scalar(new),
-            ) = (shape, self.saw, value)
-        {
-            return Ok(
-                self.atomic_compare_exchange_value(at, width, saw, new, order, order)? == saw,
-            );
-        }
         // The others run again, so somebody may have stored there. The guest has to try once more.
-        if self.alone.is_none() && !wrong!(WindowStopsNobody) {
+        if !self.may_hold_a_window() {
             return Ok(false);
         }
         let mut half = |skip: u64, width, value| {
             self.atomic_store(VirtualAddress(at.0.wrapping_add(skip)), width, value, order)
         };
         match (shape, value) {
-            (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(value)) => {
+            (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(value))
+                if wrong!(WindowStopsNobody) =>
+            {
                 half(0, width, value)?
+            }
+            (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(value)) => {
+                // The host's threads run on, and may have stored there. They never store a pair.
+                let Some(ExclusiveValue::Scalar(saw)) = self.saw else {
+                    return Ok(false);
+                };
+                let found = self.atomic_compare_exchange_value(at, width, saw, value, order, order);
+                return Ok(found? == saw);
             }
             (ExclusiveShape::PairU64, ExclusiveValue::PairU64(low, high)) => {
                 half(0, AtomicWidth::U32, low.into())?;
@@ -381,19 +560,40 @@ impl GuestMemory for Memory<'_> {
     fn code_epoch(&self) -> u64 {
         self.shared.versions.epoch.load(Acquire)
     }
-    fn tlb_generation(&self) -> u64 {
-        self.shared.flushes.load(Acquire)
+    fn code_epoch_place(&self) -> Option<&AtomicU64> {
+        Some(&self.shared.versions.epoch)
     }
-    fn record_tlbi(&mut self) {
-        self.owes_flush = true;
+    fn tlb_generation(&self) -> u64 {
+        self.shared.flushes.count.load(Acquire)
+    }
+    fn record_tlbi(&mut self, flush: Flush) -> Recorded {
+        self.owes_flush = Some(flush);
+        Recorded::WhenOut
+    }
+    fn flushes_since(&self, seen: u64) -> Option<Vec<Flush>> {
+        self.shared.flushes.since(seen)
     }
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
-        let page = self.shared.page(frame.raw())?;
-        self.shared.versions.of(page).map(CodeGeneration)
+        let versions = &self.shared.versions;
+        match versions.page(frame.raw()) {
+            Some(page) => versions.of(page).map(CodeGeneration),
+            // An image has no page that ever changes.
+            None => {
+                let image = self.shared.images.bytes(Gpa(frame.raw()), PAGE_SIZE_4K);
+                image.map(|_| CodeGeneration(versions.all.load(Acquire)))
+            }
+        }
+    }
+    fn known_code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+        let versions = &self.shared.versions;
+        let Some(page) = versions.page(frame.raw()) else {
+            return self.code_generation(frame);
+        };
+        versions.known(page).map(CodeGeneration)
     }
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
         let versions = &self.shared.versions;
-        match self.shared.page(frame.raw()) {
+        match versions.page(frame.raw()) {
             Some(_) if wrong!(CodeChangeTellsNobody) => {}
             Some(page) => versions.next(&versions.pages[page]),
             // Outside RAM there is no code, and so nothing old. But the CPU counts each `IC` as one step.
@@ -413,12 +613,15 @@ impl GuestMemory for Memory<'_> {
 
 impl<'m> RunMemory<'m> for Memory<'m> {
     fn inline_ram_page(&self, frame: FrameGpa, writable: bool) -> Option<InlineRamPage<'m>> {
-        let page = self
-            .shared
-            .ram
-            .bytes(Gpa(frame.raw()), PAGE_SIZE_4K)
-            .ok()?
-            .as_ptr();
+        let (at, len) = (Gpa(frame.raw()), PAGE_SIZE_4K);
+        let Ok(page) = self.shared.ram.bytes(at, len) else {
+            let image = self.shared.images.bytes(at, len).filter(|_| !writable)?;
+            // SAFETY: a page of an image, which stays there for as long as `'m`. Nobody writes it.
+            return Some(unsafe {
+                InlineRamPage::from_pinned_read_only(NonNull::from(image).cast())
+            });
+        };
+        let page = page.as_ptr();
         // SAFETY: a page of RAM, which stays there for as long as `'m`. Other CPUs write it at the same moment, but only
         // translated code uses this address, with the guest's own instructions.
         Some(unsafe {
@@ -430,6 +633,50 @@ impl<'m> RunMemory<'m> for Memory<'m> {
         })
     }
     fn must_go_out(&self) -> bool {
-        self.owes_flush || self.shared.everyone.somebody_else_is_alone(self.cpu)
+        self.owes_flush.is_some() || self.shared.everyone.somebody_else_is_alone(self.cpu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc::channel,
+        thread,
+        time::Duration,
+    };
+
+    /// One CPU panics while it is in, or while it is alone. Another one must still be able to stop everybody, and to come in.
+    #[test]
+    fn whoever_gives_up_holds_up_nobody() {
+        for alone in [false, true] {
+            let ram = Arc::new(GuestRam::new(Gpa(0x4000_0000), 2 << 20).unwrap());
+            let images = Images::after(0, 1 << 40).unwrap();
+            let cpus = CpuCount::new(2).unwrap();
+            let shared = Shared::new(ram, images, cpus, TranslationBudget::DEFAULT);
+            let shared = Arc::new(shared.unwrap());
+            let end = catch_unwind(AssertUnwindSafe(|| {
+                let mut memory = Memory::new(&shared, 0);
+                if alone {
+                    memory.stop_others();
+                } else {
+                    memory.come_in();
+                }
+                panic!("the engine gives up")
+            }));
+            assert!(end.is_err());
+            let (tell, news) = channel();
+            thread::spawn(move || {
+                let mut memory = Memory::new(&shared, 1);
+                memory.stop_others();
+                memory.let_others_go();
+                memory.come_in();
+                memory.go_out();
+                tell.send(()).unwrap();
+            });
+            let through = news.recv_timeout(Duration::from_secs(10));
+            assert_eq!(through, Ok(()), "it still waits for a CPU that is gone");
+        }
     }
 }

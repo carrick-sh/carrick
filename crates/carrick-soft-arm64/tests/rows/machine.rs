@@ -1,27 +1,26 @@
 //! What a row needs around the engine: memory with the guest in it, a thread for each CPU, and somebody who watches them.
 use crate::{BLOB, at};
-use carrick_machine::GuestRam;
+use carrick_machine::{CpuCount, CpuId, GuestRam, Images};
 use carrick_soft::budget::TranslationBudget;
 use carrick_soft_arm64::{
     Gpr, Immediate16, OperandRegister,
     cpu::Cpu,
-    dispatch::{RunControl, Stop},
+    dispatch::Stop,
     exception::Syndrome,
     handler::Event,
     memory::Shared,
     state::{
-        CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect, SystemValue,
-        VirtualAddress,
+        CounterSource, CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+        SystemValue, VirtualAddress,
     },
 };
 use carrick_wire::{Gpa, Racy};
 use std::{
     fmt::Write as _,
     hint,
-    num::NonZeroUsize,
     ptr::NonNull,
     sync::{
-        Barrier,
+        Arc, Barrier,
         atomic::{
             AtomicU64,
             Ordering::{Relaxed, SeqCst},
@@ -59,7 +58,7 @@ const MAIR: u64 = 0xff;
 const SCTLR: u64 = 1 | (1 << 2) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 26);
 
 pub struct Machine {
-    pub ram: GuestRam,
+    pub ram: Arc<GuestRam>,
     /// Where the guest sees its RAM.
     base: u64,
 }
@@ -77,6 +76,20 @@ pub struct Said {
 /// A page that EL1 may write and run, and that every CPU shares.
 fn leaf(at: u64) -> u64 {
     at | (1 << 10) | (0b11 << 8) | 0b11
+}
+/// In a page's entry: EL0 may use it too, and only one space has it.
+const FOR_PROGRAMS: u64 = 1 << 6;
+const NOT_GLOBAL: u64 = 1 << 11;
+/// Runs a CPU from here to its next `hvc`.
+fn go(cpu: &mut Cpu, entry: u64, el: ExceptionLevel) {
+    cpu.state.pc = ProgramCounter(entry);
+    cpu.state.pstate.el = el;
+    cpu.state.pstate.sp = match el {
+        ExceptionLevel::El0 => StackSelect::El0,
+        ExceptionLevel::El1 => StackSelect::El1,
+    };
+    let (_, stop) = cpu.run(PART);
+    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
 }
 fn entry_of(at: u64) -> u64 {
     TABLES + 8 * ((at - BASE) / PAGE)
@@ -121,7 +134,7 @@ impl Machine {
         unsafe extern "C" {
             static guest_start: u8;
         }
-        let ram = GuestRam::new(Gpa(BASE), RAM).unwrap();
+        let ram = Arc::new(GuestRam::new(Gpa(BASE), RAM).unwrap());
         let base = base(&ram);
         let machine = Machine { ram, base };
         let len = at!(guest_end) - BLOB;
@@ -139,8 +152,8 @@ impl Machine {
             machine.put(entry_of(page), if page == WINDOW { 0 } else { leaf(page) });
         }
 
-        let mut words = vec![0x1400_0010_u32]; // b .+64
-        words.resize(16, 0);
+        let mut words = vec![0xc8df_fc09_u32, 0xd503_3fdf, 0x1400_0010]; // ldar x9, [x0]; isb; b .+64
+        words.resize(2 + 16, 0);
         for number in 0..64 {
             words.extend([0x5280_000f | number << 5, 0xd65f_03c0]); // movz w15, #number; ret
         }
@@ -180,7 +193,7 @@ impl Machine {
             (5, leaf(FRAMES[0])),
             (6, leaf(FRAMES[1])),
             (7, self.seen(FRAMES[0])),
-            (8, self.seen(CODE)),
+            (8, self.seen(CODE + 8)),
             (28, rounds),
         ]
     }
@@ -196,6 +209,7 @@ impl Machine {
         cpu.el1.tcr = SystemValue(TCR);
         cpu.el1.sctlr = Sctlr(SCTLR);
         cpu.named.ttbr0 = SystemValue(BASE);
+        cpu.counter = CounterSource::host();
         for (number, value) in self.registers(id, rounds) {
             cpu.write_operand(register(number), RegisterValue(value));
         }
@@ -207,15 +221,19 @@ impl Machine {
         let even = self.seen(BASE + RAM / 2);
         [even, even + 8]
     }
-    /// Runs one of the faulting programs at EL0. Which exception ended it, and where?
-    pub fn fault(&self, entry: u64) -> (Syndrome, u64) {
-        // EL0 may use every page but the one with the vectors, and only that one may run at EL1.
+    /// EL0 may use every page but the one with the vectors, and only that one may run at EL1.
+    fn give_pages_to_programs(&self) {
         let vectors = at!(fault_vectors);
         for page in (BASE..BASE + RAM).step_by(PAGE as usize) {
             if page != vectors {
-                self.put(entry_of(page), leaf(page) | 1 << 6);
+                self.put(entry_of(page), leaf(page) | FOR_PROGRAMS);
             }
         }
+    }
+    /// Runs one of the faulting programs at EL0. Which exception ended it, and where?
+    pub fn fault(&self, entry: u64) -> (Syndrome, u64) {
+        self.give_pages_to_programs();
+        let vectors = at!(fault_vectors);
         let mut cpu = self.start(0, entry, 0);
         cpu.pstate.el = ExceptionLevel::El0;
         cpu.pstate.sp = StackSelect::El0;
@@ -225,8 +243,7 @@ impl Machine {
         for (number, stack) in (0..).zip(self.stacks()) {
             cpu.write_operand(register(number), RegisterValue(stack));
         }
-        let (shared, control) = (self.shared(1), RunControl::default());
-        let mut cpu = Cpu::new(&shared, 0, &control, cpu).unwrap();
+        let mut cpu = Cpu::new(self.shared(1), CpuId(0), cpu).unwrap();
         let (_, stop) = cpu.run(PART);
         let Stop::Event {
             event: Event::ProviderExit(exit),
@@ -239,27 +256,167 @@ impl Machine {
         (cpu.state.el1.esr, cpu.state.el1.elr.0 - BASE)
     }
 
+    /// Runs a program at EL1 to its `hvc`. Gives its CPU then, and how often it left translated code.
+    pub fn alone(&self, entry: u64) -> (CpuState, u64) {
+        let mut cpu = self.cpu(entry);
+        let (_, stop) = cpu.run(PART);
+        assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+        (cpu.state.clone(), cpu.work.dispatches)
+    }
+    /// The only CPU, about to run this.
+    pub fn cpu(&self, entry: u64) -> Cpu {
+        let start = self.start(0, entry, 0);
+        Cpu::new(self.shared(1), CpuId(0), start).unwrap()
+    }
+    /// A CPU has the window's old page, and is away while another one changes that and flushes `others` more pages. Does the
+    /// first one see the new page then?
+    pub fn sees_the_new_page(&self, others: u64) -> bool {
+        let shared = self.shared(2);
+        let cpu = |id: usize, entry| {
+            let start = self.start(id, entry, 0);
+            Cpu::new(shared.clone(), CpuId(id as u32), start).unwrap()
+        };
+        self.put(entry_of(WINDOW), leaf(FRAMES[0]));
+        self.put(FRAMES[0], 1);
+        self.put(FRAMES[1], 2);
+        let (mut one, mut other) = (cpu(0, at!(look)), cpu(1, at!(flush_often)));
+        (other.state).write_operand(register(0), RegisterValue(others));
+        let mut look = || {
+            assert!(matches!(one.run(PART).1, Stop::Event { .. }));
+            one.state.read_operand(register(9)).0
+        };
+        assert_eq!(look(), 1);
+        assert!(matches!(other.run(PART).1, Stop::Event { .. }));
+        look() == 2
+    }
+    /// What two calls of the window's code answer, with a new page and a flush of its space between them.
+    pub fn calls_its_own(&self) -> [u64; 2] {
+        self.two_answers();
+        let (cpu, _) = self.alone(at!(call_own));
+        [11, 12].map(|number| cpu.read_operand(register(number)).0)
+    }
+    /// Two functions in the frames for the window. They answer 1 and 2.
+    fn two_answers(&self) {
+        for (number, frame) in (1..).zip(FRAMES) {
+            // movz w15, #number; ret
+            self.put(frame, 0xd65f_03c0 << 32 | 0x5280_000f | number << 5);
+        }
+    }
+    /// A program calls the window's code, the kernel gives that page its other frame and flushes the space, and the program
+    /// calls again. The answers.
+    pub fn a_program_calls_its_own(&self) -> [u64; 2] {
+        self.two_answers();
+        self.give_pages_to_programs();
+        let mut cpu = self.cpu(at!(program_calls));
+        cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+        let mut answers = FRAMES.map(|_| 0);
+        for (answer, frame) in answers.iter_mut().zip(FRAMES) {
+            self.put(entry_of(WINDOW), leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
+            go(&mut cpu, at!(flush_the_space), ExceptionLevel::El1);
+            go(&mut cpu, at!(program_calls), ExceptionLevel::El0);
+            *answer = value(&cpu.state, 15);
+        }
+        answers
+    }
+    /// What a program reads in a page of its own, before and after the kernel gives that page another frame, and what each
+    /// frame then has from the program. The CPU never stops between them, because it may forget everything when it does.
+    pub fn a_program_reads_its_own(&self) -> [[u64; 2]; 2] {
+        for (number, frame) in (1..).zip(FRAMES) {
+            self.put(frame, number);
+        }
+        self.give_pages_to_programs();
+        let [first, second] = FRAMES.map(|frame| leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
+        let entry = entry_of(WINDOW);
+        self.put(entry, first);
+        // The kernel writes there, and may not touch a program's page.
+        let table = entry & !(PAGE - 1);
+        self.put(entry_of(table), leaf(table));
+        let mut cpu = self.cpu(at!(program_reads));
+        cpu.state.el1.vbar = VirtualAddress(at!(next_page_vectors));
+        for (number, with) in [(11, second), (12, entry), (14, 0)] {
+            cpu.state
+                .write_operand(register(number), RegisterValue(with));
+        }
+        go(&mut cpu, at!(program_reads), ExceptionLevel::El0);
+        let read = [13, 15].map(|number| value(&cpu.state, number));
+        [read, FRAMES.map(|frame| self.get(frame + 8))]
+    }
+    /// The kernel calls the window's global code in two spaces, gives that page its other frame, and flushes it in the second
+    /// one. What do both of them hear before and after?
+    pub fn two_spaces_call(&self) -> [[u64; 2]; 2] {
+        self.two_answers();
+        let mut cpu = self.cpu(at!(kernel_calls));
+        let spaces = [0, 1].map(|asid| BASE | asid << 48);
+        let call = |cpu: &mut Cpu| {
+            spaces.map(|space| {
+                cpu.state.named.ttbr0 = SystemValue(space);
+                go(cpu, at!(kernel_calls), ExceptionLevel::El1);
+                value(&cpu.state, 15)
+            })
+        };
+        self.put(entry_of(WINDOW), leaf(FRAMES[0]));
+        let before = call(&mut cpu);
+        self.put(entry_of(WINDOW), leaf(FRAMES[1]));
+        (cpu.state).write_operand(register(10), RegisterValue(1 << 48 | WINDOW >> 12));
+        go(&mut cpu, at!(flush_the_page), ExceptionLevel::El1);
+        [before, call(&mut cpu)]
+    }
+    /// Three loads that aren't aligned: twice with the check for that off, and then with it on. What was the exception of each?
+    pub fn odd_loads(&self) -> [Syndrome; 3] {
+        let mut cpu = self.cpu(at!(odd_look));
+        cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+        (cpu.state).write_operand(register(11), RegisterValue(self.seen(SH) + 1));
+        [0, 0, 1].map(|check| {
+            cpu.state.el1.sctlr = Sctlr(SCTLR | check << 1);
+            cpu.state.el1.esr = Syndrome(0);
+            go(&mut cpu, at!(odd_look), ExceptionLevel::El1);
+            cpu.state.el1.esr
+        })
+    }
+    /// How often a CPU leaves translated code while it flushes a space so many times.
+    pub fn leaves_beside_flushes(&self, flushes: u64) -> u64 {
+        let mut cpu = self.cpu(at!(flush_space));
+        (cpu.state).write_operand(register(0), RegisterValue(flushes));
+        assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
+        cpu.work.dispatches
+    }
+    /// How often a CPU gives its core away in so many turns of a loop that waits.
+    pub fn gives_way(&self, turns: u64) -> u64 {
+        let mut cpu = self.cpu(at!(wait_loop));
+        (cpu.state).write_operand(register(0), RegisterValue(turns));
+        assert!(matches!(cpu.run(2 * turns).1, Stop::Event { .. }));
+        cpu.work.gave_way
+    }
+    /// How often a CPU walks the tables while it flushes another page so many times.
+    pub fn walks_beside_flushes(&self, flushes: u64) -> u64 {
+        self.put(entry_of(WINDOW), leaf(FRAMES[0]));
+        let mut cpu = self.cpu(at!(flush_beside));
+        (cpu.state).write_operand(register(0), RegisterValue(flushes));
+        assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
+        cpu.work.stage1_walks
+    }
     /// What so many CPUs share.
-    fn shared(&self, cpus: usize) -> Shared<'_> {
-        let cpus = NonZeroUsize::new(cpus).unwrap();
-        Shared::new(&self.ram, cpus, TranslationBudget::DEFAULT).unwrap()
+    fn shared(&self, cpus: usize) -> Arc<Shared> {
+        let no_images = Images::after(0, 1 << 40).unwrap();
+        let cpus = CpuCount::new(cpus as u32).unwrap();
+        let budget = TranslationBudget::DEFAULT;
+        Arc::new(Shared::new(self.ram.clone(), no_images, cpus, budget).unwrap())
     }
 
     /// Until every CPU is through, or one doesn't get on. Then it says why.
     pub fn run(&self, cpus: &[u64], rounds: u64) -> Result<Vec<Said>, String> {
         let shared = self.shared(cpus.len());
-        let controls: Vec<RunControl> = cpus.iter().map(|_| RunControl::default()).collect();
         let places: Vec<[AtomicU64; 2]> = cpus.iter().map(|_| Default::default()).collect();
         let ready = Barrier::new(cpus.len());
         let (tell, news) = channel();
         thread::scope(|s| {
             for (id, &entry) in cpus.iter().enumerate() {
-                let (shared, control, place) = (&shared, &controls[id], &places[id]);
+                let (shared, place) = (shared.clone(), &places[id]);
                 let (ready, tell) = (&ready, tell.clone());
                 let start = self.start(id, entry, rounds);
                 s.spawn(move || {
                     stay_apart(id, cpus.len());
-                    let mut cpu = Cpu::new(shared, id, control, start).unwrap();
+                    let mut cpu = Cpu::new(shared, CpuId(id as u32), start).unwrap();
                     ready.wait();
                     let end = run_cpu(&mut cpu, place);
                     // Whoever watches may have given up on us.
@@ -267,27 +424,29 @@ impl Machine {
                 });
             }
             drop(tell);
-            let kick_all = || controls.iter().for_each(RunControl::kick);
+            let kick_all = || (0..cpus.len()).for_each(|id| kick(&shared, id));
             watch(cpus, &places, &news, &kick_all)
         })
     }
 
     /// Kicks a CPU and then enters it. How many blocks did it run, and did it move?
     pub fn enter_kicked(&self, entry: u64) -> (u64, bool) {
-        let (shared, control) = (self.shared(1), RunControl::default());
-        let mut cpu = Cpu::new(&shared, 0, &control, self.start(0, entry, 1000)).unwrap();
-        control.kick();
+        let shared = self.shared(1);
+        let start = self.start(0, entry, 1000);
+        let mut cpu = Cpu::new(shared.clone(), CpuId(0), start).unwrap();
+        kick(&shared, 0);
         let (blocks, _) = cpu.run(PART);
         (blocks, cpu.state.pc.0 != entry)
     }
 
     /// Kicks a CPU that is in a loop without an end. It has to come back.
     pub fn kick_a_loop(&self, entry: u64) -> String {
-        let (shared, control) = (self.shared(1), RunControl::default());
+        let shared = self.shared(1);
         let rounds = AtomicU64::new(0);
         thread::scope(|s| {
             let cpu = s.spawn(|| {
-                let mut cpu = Cpu::new(&shared, 0, &control, self.start(0, entry, 0)).unwrap();
+                let start = self.start(0, entry, 0);
+                let mut cpu = Cpu::new(shared.clone(), CpuId(0), start).unwrap();
                 let _ = cpu.run(1_000);
                 rounds.store(value(&cpu.state, 19), SeqCst);
                 let (_, stop) = cpu.run(u64::MAX);
@@ -296,20 +455,23 @@ impl Machine {
             while rounds.load(SeqCst) == 0 && !cpu.is_finished() {
                 hint::spin_loop();
             }
-            control.kick();
+            kick(&shared, 0);
             cpu.join().unwrap()
         })
     }
 }
 
-fn register(number: u8) -> OperandRegister {
+fn kick(shared: &Shared, cpu: usize) {
+    shared.interrupts.door(CpuId(cpu as u32)).control.kick();
+}
+pub fn register(number: u8) -> OperandRegister {
     OperandRegister::Gpr(Gpr::new(number).unwrap())
 }
 fn value(cpu: &CpuState, number: u8) -> u64 {
     cpu.read_operand(register(number)).0
 }
 
-fn run_cpu(cpu: &mut Cpu<'_>, place: &[AtomicU64; 2]) -> Result<Said, String> {
+fn run_cpu(cpu: &mut Cpu, place: &[AtomicU64; 2]) -> Result<Said, String> {
     loop {
         let (_, stop) = cpu.run(PART);
         place[0].store(value(&cpu.state, 19), Relaxed);
@@ -331,7 +493,9 @@ fn run_cpu(cpu: &mut Cpu<'_>, place: &[AtomicU64; 2]) -> Result<Said, String> {
             other @ (Stop::Reschedule
             | Stop::SgiSent
             | Stop::GoOut
+            | Stop::GiveWay
             | Stop::Fetch(_)
+            | Stop::Tables(_)
             | Stop::Event { .. }
             | Stop::Translate(_)
             | Stop::Execute(_)

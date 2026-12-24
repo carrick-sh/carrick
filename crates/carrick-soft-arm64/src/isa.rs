@@ -114,6 +114,10 @@ mod closure {
         IccEoir1El1,
         /// DDI0487G.a D12.3 Table D12-2, system-register encodings (GIC register space).
         IccSgi1rEl1,
+        /// IHI 0069H 12.2: the CPU interface's own switches.
+        IccSreEl1,
+        IccPmrEl1,
+        IccIgrpen1El1,
         Unnamed(crate::SystemRegister),
     }
     impl NamedSystemRegister {
@@ -140,6 +144,9 @@ mod closure {
                 (3, 0, 12, 12, 0) => Self::IccIar1El1,
                 (3, 0, 12, 12, 1) => Self::IccEoir1El1,
                 (3, 0, 12, 11, 5) => Self::IccSgi1rEl1,
+                (3, 0, 12, 12, 5) => Self::IccSreEl1,
+                (3, 0, 4, 6, 0) => Self::IccPmrEl1,
+                (3, 0, 12, 12, 7) => Self::IccIgrpen1El1,
                 _ => Self::Unnamed(r),
             }
         }

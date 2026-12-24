@@ -193,7 +193,6 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(registers.collect::<Vec<_>>(), [(7, 0x70), (9, 0x90)]);
 }
 
-/// A linker makes a segment of notes for each alignment, so ours needn't be in the first.
 /// A soft CPU has to hear of each byte, and once it is there. Otherwise it could go on with what was there before.
 #[test]
 fn the_loader_tells_of_all_that_it_writes() {
@@ -235,6 +234,7 @@ fn the_loader_tells_of_all_that_it_writes() {
     );
 }
 
+/// A linker makes a segment of notes for each alignment, so ours needn't be in the first.
 #[test]
 fn our_note_is_found_in_any_segment_of_notes() {
     let ours = || note_segment(one_note(b"carrick\0", bytes_of(&note())));
