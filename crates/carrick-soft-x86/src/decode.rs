@@ -602,7 +602,8 @@ pub(crate) fn supported_body(insn: &Instruction) -> bool {
     if insn.mnemonic() == Mnemonic::Cmpsd && !insn.is_string_instruction() { return false; }
     // With `66`, `ENTER` saves 16 bits. Intel's manual then sets all of RBP, and AMD's only its lower 16 bits.
     if insn.code() == Code::Enterw_imm16_imm8 { return false; }
-    // `0F 18` to `0F 1F` are reserved for hints, and do nothing where nobody knows the hint. `0F 0D` is `PREFETCHW`'s.
+    // `0F 18` to `0F 1F` are reserved for hints, and do nothing where nobody knows the hint. `0F 0D` is `PREFETCHW`'s, and
+    // with a register AMD's CPUs refuse it.
     if insn.mnemonic() == Mnemonic::Reservednop {
         return !matches!(insn.code(),
             Code::Reservednop_rm16_r16_0F0D | Code::Reservednop_rm32_r32_0F0D | Code::Reservednop_rm64_r64_0F0D);
@@ -643,7 +644,8 @@ pub(crate) fn supported_body(insn: &Instruction) -> bool {
         | Mnemonic::Punpckldq | Mnemonic::Punpcklqdq | Mnemonic::Pshufd | Mnemonic::Pshufhw
         | Mnemonic::Pshuflw | Mnemonic::Pshufw | Mnemonic::Pmovmskb | Mnemonic::Pinsrw | Mnemonic::Maskmovdqu
         | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence | Mnemonic::Prefetchnta
-        | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2
+        | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2 | Mnemonic::Prefetch | Mnemonic::Prefetchw
+        | Mnemonic::Prefetchwt1
         | Mnemonic::Rdfsbase | Mnemonic::Rdgsbase | Mnemonic::Wrfsbase | Mnemonic::Wrgsbase
     )
 }

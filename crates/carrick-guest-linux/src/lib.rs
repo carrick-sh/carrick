@@ -41,6 +41,7 @@ pub use args::{
 #[doc(hidden)]
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
-pub use load::{Brought, Loader, Start, Strings, parse, place};
+pub use load::{Brought, Loader, ROOM as STACK_ROOM, Start, Strings, parse, place};
 use regs::CpuOf;
 pub use regs::{Base, LinuxRegs};
+pub use start::first_limit;

@@ -56,13 +56,16 @@ pub struct Layer {
 /// What an image is called here. A name may stand for one image on each kind of CPU.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Name {
+    /// With its registry, also if nobody has written one.
     pub name: Reference,
+    /// The kind of CPU that this image is for.
     pub platform: Platform,
 }
 
 /// One line of a list of images.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Listed {
+    /// What it's called. An image with two names has two lines.
     pub name: Name,
     /// The digest of its manifest.
     pub id: Digest,
@@ -73,6 +76,7 @@ pub struct Listed {
 /// All that the store has.
 #[derive(Debug)]
 pub struct Listing {
+    /// Those that are whole.
     pub images: Vec<Listed>,
     /// Those that can't be read. No clean-up is possible while there is one.
     pub damaged: Vec<Error>,
@@ -81,7 +85,9 @@ pub struct Listing {
 /// What a clean-up has deleted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Freed {
+    /// How many files have gone.
     pub files: usize,
+    /// How many bytes they had together.
     pub bytes: u64,
 }
 
@@ -104,6 +110,7 @@ impl Image<'_> {
     pub fn id(&self) -> &Digest {
         &self.id
     }
+    /// How its author wants it to be started.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -118,9 +125,11 @@ impl Layer {
     pub fn digest(&self) -> &Digest {
         &self.digest
     }
+    /// How many bytes the file has, packed.
     pub fn size(&self) -> u64 {
         self.size
     }
+    /// Whoever unpacks the layer needs to know.
     pub fn packed(&self) -> Packed {
         self.packed
     }
@@ -128,6 +137,7 @@ impl Layer {
     pub fn unpacked(&self) -> &Digest {
         &self.unpacked
     }
+    /// The file as it came, still packed. Nobody checks its digest again.
     pub fn open(&self) -> Result<File, Error> {
         File::open(&self.file).map_err(disk("open", &self.file))
     }

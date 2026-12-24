@@ -219,7 +219,10 @@ impl Drop for Machine {
     fn drop(&mut self) {
         let refusals = self.kvm.entry_refusals();
         if refusals > 0 {
-            println!("kvm test machine: host refused entry {refusals} time(s)");
+            let moves = self.kvm.entry_moves();
+            println!(
+                "kvm test machine: host refused entry {refusals} time(s), threads went to another host CPU {moves}"
+            );
         }
     }
 }

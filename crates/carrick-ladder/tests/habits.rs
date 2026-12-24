@@ -302,6 +302,24 @@ fn every_line_can_fail() {
     }
 }
 
+/// Whoever uses a library sees only its names. So each crate that says it is one wants a text for every public name, and the
+/// script stops at one without.
+#[test]
+fn a_library_explains_its_names() {
+    let says = says();
+    let all = says
+        .iter()
+        .filter(|(_, says)| says.iter().any(|w| w == "library"));
+    let all: Vec<_> = all.map(|(krate, _)| krate).collect();
+    assert!(!all.is_empty(), "nobody says that it is a library");
+    for krate in all {
+        let top = root().join("crates").join(krate).join("src/lib.rs");
+        let text = fs::read_to_string(&top).unwrap();
+        let wants = text.lines().any(|line| line == "#![deny(missing_docs)]");
+        assert!(wants, "{} needs `#![deny(missing_docs)]`", top.display());
+    }
+}
+
 /// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean. What others
 /// wrote, in `third_party`, has a list of its own in its `Cargo.toml`.
 #[test]

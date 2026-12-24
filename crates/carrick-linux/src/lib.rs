@@ -26,6 +26,7 @@
 //! ```
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
+#![deny(missing_docs)]
 use carrick::LaunchSpec;
 use carrick_linux_abi::{self as abi, LINUX, Payload};
 pub use carrick_linux_abi::{Feature, Features, MissingNeed};
@@ -61,9 +62,11 @@ pub struct Program {
 /// A file that a program can run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct File {
+    /// Where programs find it. They have to say exactly this.
     pub path: CString,
     /// May it be run? If not, `execve` says EACCES.
     pub runs: bool,
+    /// All that is in it.
     pub bytes: Vec<u8>,
 }
 
@@ -89,6 +92,7 @@ pub fn without(off: impl IntoIterator<Item: AsRef<str>>) -> Result<Features, Bad
 pub enum BadFeatures {
     /// Nothing in the list has this name.
     Unknown(String),
+    /// One of them is on, and something that it needs is off.
     Missing(MissingNeed),
 }
 impl fmt::Display for BadFeatures {

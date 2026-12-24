@@ -2960,6 +2960,176 @@ mod linux {
         assert!(DESIGN.contains(&lines), "DESIGN.md should say:\n{lines}");
     }
 
+    /// What `docs/linux.md` should say of the calls and the features, and doesn't.
+    #[cfg(test)]
+    fn not_on_the_page(page: &str) -> Vec<String> {
+        use carrick_arch::UserVa;
+        use carrick_guest_linux::{STACK_ROOM, first_limit};
+        use carrick_kernel::{COMMAND_ROOM, WHOLE};
+        use carrick_ladder::programs::WRITTEN;
+        use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, Resource, aarch64, x86_64};
+        let name = |call: &Call| {
+            let mut name = String::new();
+            for c in format!("{call:?}").chars() {
+                if c.is_ascii_uppercase() && !name.is_empty() {
+                    name.push('_');
+                }
+                name.push(c.to_ascii_lowercase());
+            }
+            name
+        };
+        let on_arm = |call: &Call| aarch64::CALLS.iter().any(|(_, one)| one == call);
+        let mut wrong = Vec::new();
+
+        const WORK: &str = "| Call | CPU | What works, and with which limits |\n|---|---|---|\n";
+        let rows = page.split_once(WORK).map_or("", |(_, rows)| rows);
+        let mut rows: Vec<_> = rows.lines().take_while(|row| !row.is_empty()).collect();
+        for call in WRITTEN {
+            let cpu = if on_arm(call) { "both" } else { "x86-64" };
+            let start = format!("| `{}` | {cpu} | ", name(call));
+            let says = |row: &&str| row.strip_prefix(&start).is_some_and(|it| it.len() > 2);
+            match rows.iter().position(says) {
+                Some(at) => drop(rows.remove(at)),
+                None => wrong.push(format!("add to the calls that work: {start}<its limits> |")),
+            }
+        }
+        wrong.extend(rows.iter().map(|row| format!("no such call works: {row}")));
+
+        let all = x86_64::CALLS.iter().chain(aarch64::CALLS);
+        let mut left: Vec<_> = all.map(|(_, call)| call).collect();
+        left.retain(|call| !WRITTEN.contains(call));
+        let (both, only): (Vec<_>, Vec<_>) = left.into_iter().partition(|c| on_arm(c));
+        for (cpu, calls) in [("On both CPUs", both), ("Only on x86-64", only)] {
+            let mut names: Vec<_> = calls.into_iter().map(name).collect();
+            names.sort();
+            names.dedup();
+            let line = format!("- {cpu}: {}\n", code_list(names.iter().map(String::as_str)));
+            if !names.is_empty() && !page.contains(&line) {
+                wrong.push(format!("of the calls without code, say: {line}"));
+            }
+        }
+
+        const FEATURES: &str = "| Feature | What it is | Needs | Its calls |\n|---|---|---|---|\n";
+        let table = page.split_once(FEATURES).map_or("", |(_, table)| table);
+        let table = table.split_once("\n\n").map_or(table, |(table, _)| table);
+        let lines = Feature::ALL.iter().map(|feature| {
+            let entry = feature.entry();
+            let cells = [
+                code_list([entry.name]),
+                entry.what.trim_end_matches('.').to_owned(),
+                code_list(entry.needs.iter().map(|one| one.entry().name)),
+                code_list(entry.calls.iter().map(|call| call.name)),
+            ];
+            format!("| {} |", cells.join(" | "))
+        });
+        let lines = lines.collect::<Vec<_>>().join("\n");
+        if table != lines {
+            wrong.push(format!("the table of features should be:\n{lines}"));
+        }
+
+        let kib = |bytes: u64| {
+            assert_eq!(bytes % 1024, 0, "write {bytes} in another unit");
+            match bytes / 1024 {
+                kib if kib % 1024 == 0 => format!("{} MiB", kib / 1024),
+                kib => format!("{kib} KiB"),
+            }
+        };
+        let files = first_limit(Resource::OpenFiles);
+        let bits = UserVa::END.next_power_of_two().ilog2();
+        for (what, much) in [
+            (
+                "All files of a launch, its arguments and its environment together, less a few bytes",
+                kib(COMMAND_ROOM as u64),
+            ),
+            (
+                "Stack, beside what is on it at the start",
+                kib(STACK_ROOM as u64),
+            ),
+            ("Open files of a program", files.soft.0.to_string()),
+            (
+                "Open files, if it asks for more with `prlimit64`",
+                files.hard.0.to_string(),
+            ),
+            ("Segments in the program's file", MOST_SEGMENTS.to_string()),
+            ("Addresses", format!("{bits} bits")),
+            (
+                "Lowest address that a program may have",
+                kib(UserVa::LOWEST.get()),
+            ),
+            (
+                "A `write` or `writev` that nobody else's bytes can split, at most",
+                kib(WHOLE as u64),
+            ),
+        ] {
+            let line = format!("| {what} | {much} |");
+            if !page.lines().any(|one| one == line) {
+                wrong.push(format!("the limits should say: {line}"));
+            }
+        }
+        wrong
+    }
+    #[cfg(test)]
+    const LINUX: &str = include_str!("../../../../docs/linux.md");
+
+    /// The page for whoever runs programs has a line for each call and each feature. What a call can't do yet is for its
+    /// author to say, in the same line.
+    #[test]
+    fn the_page_has_every_call_and_every_feature() {
+        let wrong = not_on_the_page(LINUX);
+        assert!(wrong.is_empty(), "docs/linux.md: {}", wrong.join("\n"));
+    }
+    #[test]
+    fn a_line_that_the_page_lacks_is_named() {
+        let line = |start: &str| {
+            let line = LINUX.lines().find(|line| line.starts_with(start));
+            format!("{}\n", line.expect("the page has it"))
+        };
+        let write = line("| `write` | both | ");
+        for (from, to, says) in [
+            (
+                write.clone(),
+                String::new(),
+                "add to the calls that work: | `write` | both |",
+            ),
+            (
+                write.clone(),
+                "| `write` | both | |\n".into(),
+                "add to the calls that work: | `write`",
+            ),
+            (
+                write.clone(),
+                write.replace("both", "x86-64"),
+                "add to the calls that work: | `write`",
+            ),
+            (
+                write.clone(),
+                format!("{write}| `openat` | both | All |\n"),
+                "no such call works: | `openat`",
+            ),
+            (
+                line("- On both CPUs: "),
+                String::new(),
+                "of the calls without code, say: - On both CPUs",
+            ),
+            (
+                line("| `epoll` | "),
+                String::new(),
+                "the table of features should be:",
+            ),
+            (
+                "| 73 |".to_owned(),
+                "| 74 |".to_owned(),
+                "the limits should say: | Segments in the program's file | 73 |",
+            ),
+        ] {
+            let wrong = not_on_the_page(&LINUX.replacen(&from, &to, 1));
+            assert!(
+                wrong.iter().any(|one| one.starts_with(says)),
+                "{says}: {wrong:?}"
+            );
+        }
+    }
+
     /// The numbers after each "row" or "rows": "rows 2 to 4, 6 and 9" are five.
     #[cfg(test)]
     fn rows_in(text: &str) -> Vec<u32> {

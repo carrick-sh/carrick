@@ -121,3 +121,5 @@ pub use msr::{
     MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_SFMASK, MSR_IA32_STAR, MSR_IA32_TSC,
     MSR_IA32_TSC_DEADLINE, MsrCapabilities, MsrError, MsrFile, MsrIndex, MsrWriteEffects,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use segment::{Ring, Selector};
