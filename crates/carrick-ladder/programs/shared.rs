@@ -377,12 +377,17 @@ pub fn block_only(set: u64) {
         [SET, &raw const set as u64, 0, SET_LEN],
     ));
 }
-/// Who came of a set, one line for each: the number of a signal.
+/// How many signals are in a set, and then which. If those are most of them, which are not.
 pub fn say_set(words: &[u8], set: u64) {
     say(words, set.count_ones().into());
+    let (which, those) = if set.count_ones() > 32 {
+        (&b"      without "[..], !set)
+    } else {
+        (&b"      "[..], set)
+    };
     for signal in 1..=LAST_SIGNAL {
-        if set & only(signal) != 0 {
-            say(b"      ", signal as i64);
+        if those & only(signal) != 0 {
+            say(which, signal as i64);
         }
     }
 }
@@ -519,4 +524,89 @@ pub fn heard(mut each: impl FnMut(&Info, u64)) {
 pub fn say_heard(words: &[u8]) {
     say(words, how_many());
     heard(|info, _| say(b"      ", info.signal.into()));
+}
+
+pub const EXECVE: u64 = number(59, 221);
+/// Runs this program again, in this process, with this argument. Nobody comes back.
+#[track_caller]
+pub fn again(path: &CStr, part: &CStr) -> ! {
+    let arguments = [path.as_ptr(), part.as_ptr(), core::ptr::null()];
+    let environment = [core::ptr::null::<u8>()];
+    let answer = call(
+        EXECVE,
+        [
+            path.as_ptr() as u64,
+            arguments.as_ptr() as u64,
+            environment.as_ptr() as u64,
+        ],
+    );
+    stop(b"  it can't run itself again: ", answer)
+}
+
+/// A number that a process has together with its children.
+#[derive(Clone, Copy)]
+pub struct Together(&'static AtomicUsize);
+impl Together {
+    #[track_caller]
+    pub fn new() -> Together {
+        const READ_WRITE: u64 = 3;
+        const SHARED_ANONYMOUS: u64 = 0x21;
+        let args = [0, PAGE as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0];
+        let at = must(call(MMAP, args));
+        // SAFETY: the page is there from now on, it's all 0, and everybody uses it as this number.
+        Together(unsafe { &*(at as *const AtomicUsize) })
+    }
+    pub fn get(self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+    pub fn add(self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+pub const NANOSLEEP: u64 = number(35, 101);
+/// A child that sends its parent a signal every millisecond, until its parent has had enough. So nobody has to know when a call has
+/// begun to sleep: if a signal has come too early, the next one comes. In between, the parent gets on.
+pub struct Caller {
+    child: u64,
+    enough: Together,
+}
+impl Caller {
+    #[track_caller]
+    pub fn new(signal: u64) -> Caller {
+        let enough = Together::new();
+        let parent = must(call(GETPID, []));
+        // Without that, the parent would sleep forever.
+        must(call(KILL, [parent, 0]));
+        let child = fork();
+        if child == 0 {
+            while enough.get() == 0 {
+                must(call(KILL, [parent, signal]));
+                let millisecond = [0u64, 1_000_000];
+                must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+            }
+            exit(0)
+        }
+        Caller { child, enough }
+    }
+    #[track_caller]
+    pub fn enough(self) {
+        self.enough.add();
+        ended(self.child, 0)
+    }
+}
+/// A handler that does nothing. Its signal only ends a sleep.
+pub extern "C" fn nothing(_: i32) {}
+impl Pipe {
+    /// For a `read` that waits forever: this process has the other end itself, and never writes.
+    #[track_caller]
+    pub fn silent() -> Reader {
+        Reader(Pipe::new().out)
+    }
+}
+impl Reader {
+    /// What `read` answers for eight bytes.
+    pub fn read_to(&self, number: &mut u64) -> i64 {
+        call(READ, [self.0, &raw mut *number as u64, 8])
+    }
 }
