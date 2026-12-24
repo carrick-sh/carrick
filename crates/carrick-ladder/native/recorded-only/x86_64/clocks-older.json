@@ -1,11 +1,11 @@
 {
   "program": "clocks",
   "arch": "x86_64",
-  "program_sha256": "8d693d518e90724e651e0668fba99033e956bab5ca680bcc522202cdf9bb3334",
+  "program_sha256": "e76bd353e207dfe64cc5482f173820fbf1e200d41f17ad0fc565dfcc8f5c3cea",
   "args": [
     "older"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "7.0.0-1018-aws",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20
