@@ -158,6 +158,7 @@ const GETRANDOM: u64 = 318;
 const KILL: u64 = 62;
 const FCNTL: u64 = 72;
 const UMASK: u64 = 95;
+const SETPGID: u64 = 109;
 const GETPPID: u64 = 110;
 const SIGALTSTACK: u64 = 131;
 const EXIT_GROUP: u64 = 231;
@@ -2084,6 +2085,22 @@ fn a_signal_to_everybody_beside_a_fork() {
         assert_eq!(quits_beside_a_fork(EVERYBODY), none, "there is a new child")
     })
 }
+/// The same with process 1's own group, in which the new child would be too.
+#[test]
+fn a_signal_to_the_own_group_beside_a_fork() {
+    alone("a_signal_to_the_own_group_beside_a_fork", || {
+        let none: [u64; 0] = [];
+        assert_eq!(quits_beside_a_fork(0), none, "there is a new child")
+    })
+}
+/// The same with a group that the process has made which forks.
+#[test]
+fn a_signal_to_another_group_beside_a_fork() {
+    alone("a_signal_to_another_group_beside_a_fork", || {
+        let none: [u64; 0] = [];
+        assert_eq!(quits_beside_a_fork(ITS_GROUP), none, "there is a new child")
+    })
+}
 /// The same signal goes only to the one that forks. That doesn't disturb the fork, and the new child lives.
 #[test]
 fn a_signal_to_the_one_that_forks() {
@@ -2092,6 +2109,8 @@ fn a_signal_to_the_one_that_forks() {
     })
 }
 const LATER: u64 = SECOND + 8;
+/// `kill`'s -2, which is the group that process 2 has made.
+const ITS_GROUP: u64 = -2i32 as u32 as u64;
 /// Where the new child is after that, if there is one. Process 1 doesn't end before that, or it would take the child along.
 fn quits_beside_a_fork(whom: u64) -> Vec<u64> {
     const LAST: u64 = LATER + 8;
@@ -2100,6 +2119,9 @@ fn quits_beside_a_fork(whom: u64) -> Vec<u64> {
     all.comes_to(LATER);
     all.ends();
     let child = all.here();
+    if whom == ITS_GROUP {
+        all.asks([SETPGID, 0, 0], ().into())
+    }
     all.comes_to(FIRST);
     all.forks(grandchild, 3);
     all.ends();

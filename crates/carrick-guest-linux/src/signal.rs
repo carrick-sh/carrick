@@ -156,6 +156,7 @@ pub(crate) fn kill<S: Sys>(
     let whom = args.whom.read()?;
     let to = match whom {
         Whom::One(_) => To::Process,
+        Whom::OwnGroup | Whom::Group(_) if wrong!(AGroupIsOneProcess) => To::Process,
         Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => To::Many,
     };
     send(cx, me, whom, args.signal.read(), to)
