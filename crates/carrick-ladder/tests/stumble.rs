@@ -109,11 +109,10 @@ const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-/// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end. `orphans` and
-/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own.
+/// `orphans` and its crowd want a word from each child too, and `regroup` waits until its child has one of its own.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "pingpong", "regroup", "thousand",
+    "costs-pipe", "init", "orphans", "orphans-crowd", "pingpong", "regroup", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
@@ -121,9 +120,9 @@ const NOT_YET: &[&str] = &[
     // The rest of the pipes.
     "exitfork", "pages", "pipes", "sleepers", "storm",
     // Signals.
-    "clones", "kills", "kills-abort", "kills-sigpipe", "regroup-ignored", "waits",
+    "clones", "kill", "kills", "kills-abort", "kills-sigpipe", "regroup-ignored", "waits",
     // Memory calls.
-    "maps", "rewrite", "untouched",
+    "maps", "mprotect", "rewrite", "untouched",
     // Whatever comes with a C library needs those too.
     "bigallocfree", "bigread", "brkheapgrow", "budget_two_proc", "clonestack", "ctrel0", "dsrconstantpool",
     "dupclosestdin", "execpermitchurn", "execpermitchurn-execve", "exitstatus127", "fcntlstdio", "forkaltstack",
@@ -131,10 +130,8 @@ const NOT_YET: &[&str] = &[
     "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
     "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
     "syscallregpreserve", "waitexitstorm", "waitpgid",
-    // What no program needs yet: how much CPU time a child has used, one that ends with another signal, a parent that ignores
-    // SIGCHLD, limits that nobody holds, and what belongs to another process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-ignored", "wait4-options",
-    "wait4-usage",
+    // What no program needs yet: a child that ends with another signal, a parent that ignores SIGCHLD, limits that nobody holds, and what belongs to another process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1", "wait4-ignored",
 ];
 
 /// A program, and all that each run of it needs.
@@ -498,7 +495,7 @@ const fn exits(code: u32) -> End {
     }
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 21] = [
+const AFTER: [(&str, &[End]); 23] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -513,7 +510,9 @@ const AFTER: [(&str, &[End]); 21] = [
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
+    ("wait4-clones", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
+    ("wait4-options", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.

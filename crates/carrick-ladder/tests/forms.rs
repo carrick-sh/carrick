@@ -15,7 +15,7 @@ use carrick::{Machine, Running, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     native::{compare_run, record_of},
-    programs::{Case, Form, TargetArch, slice_2, unfinished},
+    programs::{Case, Form, TargetArch, does_without, slice_2, unfinished},
     run::{digest, launch_case},
     soft_arm64::{takes_longer_here, too_slow_here},
 };
@@ -49,7 +49,7 @@ enum Did {
     TheSame,
     /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
     Otherwise(String),
-    /// It has asked for something that nobody has written.
+    /// It has asked for something that nobody has written, and that it needs.
     Unwritten,
 }
 /// All of them, each once, however many tests ask.
@@ -96,10 +96,11 @@ fn does(case: &Case) -> Result<Did, String> {
     } else {
         HANGS
     };
+    let without = does_without(case);
     let hangs = thread::scope(|all| {
         let (over, ended) = channel();
         let (machine, program) = (&machine, &running);
-        let watcher = all.spawn(move || watches(machine, program, &ended, limit));
+        let watcher = all.spawn(move || watches(machine, program, &ended, limit, without));
         let end = running.wait();
         drop(over);
         watcher.join().expect("it only looks")?;
@@ -109,8 +110,14 @@ fn does(case: &Case) -> Result<Did, String> {
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
     let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
-    if counts.kernel[Count::UnknownCall as usize] > 0 {
+    let unwritten = counts.kernel[Count::UnknownCall as usize];
+    if unwritten > without {
         return Ok(Did::Unwritten);
+    }
+    if unwritten < without {
+        let why =
+            format!("only {unwritten} of its calls are unwritten, so `DOES_WITHOUT` is wrong");
+        return Err(why);
     }
     let linux = record_of(&case.recorded_as(), host()).map_err(says)?;
     let did = digest(case, &output)?;
@@ -127,6 +134,7 @@ fn watches(
     program: &Running,
     ended: &Receiver<()>,
     limit: Duration,
+    without: u64,
 ) -> Result<(), String> {
     let since = Instant::now();
     let mut killed = false;
@@ -137,7 +145,7 @@ fn watches(
                 machine.give_up()
             ));
         }
-        if !killed && machine.count_so_far(Count::UnknownCall) > 0 {
+        if !killed && machine.count_so_far(Count::UnknownCall) > without {
             program.kill().map_err(says)?;
             killed = true
         }

@@ -6,7 +6,7 @@ use carrick_ladder::{
     native::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
-    programs::{Case, ProgramKind, TargetArch, slice_2},
+    programs::{Case, MANUALS, ProgramKind, Spec, TargetArch, slice_2},
     refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
 use std::{
@@ -43,16 +43,39 @@ fn the_lists_are_the_page() {
     }
 }
 
-/// A program must pass, or it is only recorded. Never both.
+/// A case must pass, or it is only recorded. Never both. One program can have cases of both kinds.
 #[test]
 fn what_must_pass_isnt_only_recorded() {
-    let must: BTreeSet<&str> = slice_2(TargetArch::Aarch64)
-        .map(|case| case.program)
-        .collect();
-    let both: Vec<_> = early::all()
-        .filter(|spec| must.contains(spec.name))
-        .collect();
-    assert!(both.is_empty(), "{both:?}");
+    for arch in TargetArch::ALL {
+        let must: BTreeSet<&str> = slice_2(arch).map(|case| case.name).collect();
+        let early = SLICES.iter().flat_map(|early| early.cases(arch));
+        let both: Vec<_> = early.filter(|case| must.contains(case.name)).collect();
+        assert!(
+            both.is_empty(),
+            "these must pass, and are only recorded: {both:?}"
+        );
+    }
+}
+
+/// A program is on a list of programs, and what it is asked is on a list of cases. Without the second, it's only built.
+#[test]
+fn every_program_of_ours_has_a_case() {
+    let mut without = Vec::new();
+    let mut look = |slice: u8, programs: &[Spec], run: BTreeSet<&str>| {
+        let all = programs.iter().map(|spec| spec.name);
+        without.extend(
+            all.filter(|name| !run.contains(name))
+                .map(|name| (slice, name)),
+        )
+    };
+    for arch in TargetArch::ALL {
+        look(2, MANUALS, slice_2(arch).map(|case| case.program).collect());
+        for early in SLICES {
+            let run = early.cases(arch).map(|case| case.program).collect();
+            look(early.slice, early.programs, run)
+        }
+    }
+    assert!(without.is_empty(), "nobody runs these: {without:?}");
 }
 
 /// Also, no file is left behind by a case that has gone.

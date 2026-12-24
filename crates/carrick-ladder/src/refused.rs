@@ -228,6 +228,12 @@ pub const EXCEPTIONS: &[Exception] = &[
         ]),
     },
     Exception {
+        name: "prctl",
+        call: both(157, 167),
+        why: "prctl: without it the machine may make core dumps, and nobody reads them",
+        whose: Cases(&["mprotect", "mprotect-file", "mprotect-kinds"]),
+    },
+    Exception {
         name: "pipe2",
         call: Number {
             x86_64: Some(293),

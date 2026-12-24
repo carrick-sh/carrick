@@ -294,8 +294,13 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("getppid"),
     linux("getrandom"),
+    linux("kill"),
+    linux("mprotect"),
     linux("prlimit64"),
     linux("robust_list"),
+    linux("rt_sigaction"),
+    linux("rt_sigprocmask"),
+    linux("sigaltstack"),
     linux("wait4"),
 ];
 
@@ -478,7 +483,11 @@ pub fn named(name: &str) -> &'static Spec {
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "pidnsroot";
+    let forgotten = |case: &Case| match case.program {
+        "pidnsroot" => wrong!(ListForgetsOne),
+        "getppid" => wrong!(AProgramHasNoCase),
+        _ => false,
+    };
     let cases = SLICE_2.iter().filter(move |case| !forgotten(case));
     cases.filter(move |case| case.spec().is_for(arch))
 }
@@ -602,6 +611,8 @@ const SLICE_2: &[Case] = &[
     // What the manuals promise: `MANUALS`.
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case::plain("kill"),
+    Case::plain("mprotect"),
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",
@@ -619,10 +630,18 @@ const SLICE_2: &[Case] = &[
         args: &["others"],
         ..Case::plain("robust_list")
     },
+    Case::plain("rt_sigaction"),
+    Case::plain("rt_sigprocmask"),
+    Case::plain("sigaltstack"),
     Case::plain("wait4"),
     Case {
         name: "wait4-clones",
         args: &["clones"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-clones-usr1",
+        args: &["clones-usr1"],
         ..Case::plain("wait4")
     },
     Case {
@@ -638,11 +657,6 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "wait4-options",
         args: &["options"],
-        ..Case::plain("wait4")
-    },
-    Case {
-        name: "wait4-usage",
-        args: &["usage"],
         ..Case::plain("wait4")
     },
     // From here on the old carrick's.
@@ -712,6 +726,17 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
     let names = slice_2(arch).map(|case| case.name);
     names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
 }
+/// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
+/// takes the case off here.
+const DOES_WITHOUT: &[(&str, u64)] = &[
+    // `prctl`, in slice 3: `programs/mprotect.rs` has the reason.
+    ("mprotect", 1),
+];
+/// How many calls that nobody has written this case can make, and still say what it says on Linux.
+pub fn does_without(case: &Case) -> u64 {
+    let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);
+    its.map_or(0, |(_, calls)| *calls)
+}
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
@@ -736,10 +761,11 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
-    ("wait4-clones", Lacks::Everywhere),
+    // `prctl` is one that it does without: `DOES_WITHOUT`.
+    ("mprotect", Lacks::Everywhere),
+    ("kill", Lacks::Everywhere),
+    ("wait4-clones-usr1", Lacks::Everywhere),
     ("wait4-ignored", Lacks::Everywhere),
-    ("wait4-options", Lacks::Everywhere),
-    ("wait4-usage", Lacks::Everywhere),
     ("bigallocfree", Lacks::Everywhere),
     ("bigread", Lacks::Everywhere),
     ("brkheapgrow", Lacks::Everywhere),
