@@ -619,6 +619,50 @@ fn nothing_is_left_after_two_thousand_children() {
         }
     })
 }
+/// Only to measure, and never to land: how many frames are missing after each of four programs, on as many machines as there is
+/// time for. It always fails, so that everybody sees the numbers.
+fn what_stays(cpus: u32) {
+    alone(move || {
+        let (since, mut said) = (Instant::now(), String::new());
+        while since.elapsed() < Duration::from_secs(80) {
+            let machine = machine(cpus, 128 << 20);
+            let before = count(&machine);
+            for pipes in ["0", "1000", "0", "1000"] {
+                let launch = LaunchSpec {
+                    stdout: Stdio::Piped,
+                    ..launch(programs::named("takes"), &[pipes])
+                };
+                let mut running = machine.run(launch).expect("a launch");
+                let mut out = running.take_stdout().expect("a pipe");
+                out.read_exact(&mut [0; 6]).expect("it says so");
+                running.kill().expect("it is still there");
+                running.wait().expect("it ends");
+                let after = count(&machine);
+                let missing = before.free as i64 - after.free as i64;
+                said += &format!("{missing} ")
+            }
+            // Once more, when the host has surely answered.
+            thread::sleep(Duration::from_millis(200));
+            let after = count(&machine);
+            let missing = before.free as i64 - after.free as i64;
+            let stacks = stop(machine).kernel[Count::StackOut as usize];
+            said += &format!("| later {missing} | {stacks} stacks\n")
+        }
+        panic!("MEASURED on {cpus} CPUs:\n{said}")
+    })
+}
+#[test]
+fn what_stays_on_one() {
+    what_stays(1)
+}
+#[test]
+fn what_stays_on_two() {
+    what_stays(2)
+}
+#[test]
+fn what_stays_on_four() {
+    what_stays(4)
+}
 /// Kernel memory comes back after a program has ended. One program after the other takes all that its machine has, once with
 /// children alone and once with as many pipes as it may have too, and the host kills it. Each time as many frames are free again
 /// as before, but for the few that the kernel keeps for whoever comes next. Then there is room for a program that
