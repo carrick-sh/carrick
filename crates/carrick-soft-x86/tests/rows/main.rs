@@ -308,7 +308,7 @@ const N: u32 = 10_000;
 /// wrong answer.
 const CUT: u32 = 10;
 /// So often a CPU must find a page half way to code. If it doesn't wait there, it may run what another CPU still changes. That
-/// needs luck, but not much: each run of 40 noticed it.
+/// needs luck, but not much: 100 runs of 100 noticed it.
 const HALF_WAY: u32 = 100;
 /// And of those where it hides between two instructions of the host.
 const MANY: u32 = 250_000;
