@@ -159,6 +159,10 @@ impl Folder {
     /// They have flags and a profile of their own in their variables too.
     fn cargo(&self, what: &str) -> Command {
         let mut flags = "-C overflow-checks=off".to_owned();
+        if cfg!(target_arch = "aarch64") {
+            // Without it our kernel says that it can't be built, and nobody sees which flags it got.
+            flags += " -C target-feature=+lse";
+        }
         if cfg!(carrick_planted) {
             flags += " --cfg carrick_planted";
         }
