@@ -180,11 +180,19 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours starts with the umask of whoever runs the tests.
-        // SAFETY: umask(2) is safe after a fork.
+        // What a program starts with. Ours starts with the umask of whoever runs the tests, and with the signals that they ignore or
+        // hold back: `nohup` ignores SIGHUP.
+        // SAFETY: umask(2), signal(2) and sigprocmask(2) are safe after a fork, and the set is whole before it's used.
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o022);
+                for signal in 1..=libc::SIGRTMAX() {
+                    // It refuses those that nobody can ignore, and those of the C library.
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                let mut nothing = std::mem::zeroed();
+                libc::sigemptyset(&mut nothing);
+                libc::sigprocmask(libc::SIG_SETMASK, &nothing, std::ptr::null_mut());
                 Ok(())
             })
         };
