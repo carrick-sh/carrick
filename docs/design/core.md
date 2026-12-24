@@ -452,6 +452,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 |---:|---|---|---|---|
 | 0 | `Top` | — | nothing held | |
 | 10 | `ClaimL` | sleeping, wait forever | a file position, one name in one directory, one file's size | per object |
+| 15 | `ChangeL` | sleeping, wait forever | who may change what is mapped in a space, however long that takes | per space |
 | 20 | `LayoutL` | sleeping, prompt | an address space's mappings | per space |
 | 30 | `FamilyL` (Linux) | spin | parents, groups, sessions, pid tables | per Linux family |
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
@@ -459,7 +460,6 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 50 | `MembersL` | spin gate | threads of a process | per process |
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
 | 65 | `ObserverL` | spin gate | epoll ready lists | per epoll |
-| 70 | `FrontL` | spin gate | private pages of a mapping | per mapping |
 | 75 | `PagesL` | spin gate | pages of a memory object | per object |
 | 80 | `TablesL` | spin | page-table entries | per space |
 | 90 | `CpuL` | spin | run queue and timers | per CPU |
@@ -529,14 +529,14 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
 - **`Page`**: one 4 KiB frame with a count and a dirty bit. `PageRef` owns one count.
 - **`PageMap`**: a radix tree from page index to `Slot { Absent, Busy, Present(PageRef) }`. `host.md` 3.5 gives the finer states of a file page. They live in the slot.
 - **`MemObject`**: a `Gate<PageMap, PagesL>`, a size, and an optional source (a host file). It is a file's page cache, and shared memory when it has no source.
-- **`Front`**: a `Gate<PageMap, FrontL>` with the private pages of one mapping.
+- **`Front`**: the private pages of one space, by address. It has no lock, because it belongs to the list of mappings, and whoever changes a page has that alone (SLICE2.md, section 4, item 1). With one for each mapping, as this plan had it at first, whoever cuts or joins mappings would have to move pages.
 - **`Mapping`**: `{ range, prot, max_prot, kind, tag: u64 }`. The tag belongs to the process's personality. The kind is one of:
   - `Reserved`
   - `Shared(Ref<MemObject>, offset)`
-  - `Private(Ref<Front>, Option<(Ref<MemObject>, offset)>)`
-- **`Space`**: `{ layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`.
+  - `Private(Option<(Ref<MemObject>, offset)>)`
+- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are two addresses for the personality.
 
-A private mapping is two levels deep at most: its front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.
+A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.
 
 ### 6.3 A page fault
 
@@ -545,7 +545,7 @@ A private mapping is two levels deep at most: its front, then its back. I reject
 Then, with the layout lock held for reading:
 
 1. Find the mapping. If there is none, or the access isn't allowed, return a typed `Fault` to the personality. The *mapping* decides which fault it is, never the page table.
-2. Lock the front, and under it the back if needed. If the page is there, `fill` in the same hold.
+2. Look into the front, and lock the back if needed. If the page is there, `fill` in the same hold.
 3. **Copy-on-write.** If this front holds the only count, raise the entry to writable. Otherwise mark the slot `Busy`, remove the old translation, run its `Shootdown`, copy into the spare page, set the slot `Present`, and fill.
 4. If the slot is `Busy` or must come from the host: let go of the layout lock, wait on that slot, and start again from 1.
 
@@ -591,7 +591,7 @@ The futex check under a bucket lock uses `peek_u32`, which reads only if the ent
 **`Space::duplicate`**, with the layout lock held for writing:
 
 1. Lower the parent's writable private entries to read-only, and flush.
-2. For each mapping, clone the `Ref`s. For each front, make a new front that shares its pages.
+2. For each mapping, clone the `Ref`s. Make a new front that shares the pages of the old one.
 3. Return a space with **empty page tables**.
 
 If memory runs out, drop the half-made child. The parent needs no repair, because its lowered entries just fault again. Pages that are `PROT_NONE`, untouched or shared need no special case. *The price* is a fault for each page the child touches: a handful for fork-then-exec, about 16,000 for fork-and-compute over 64 MiB (risk 3).
@@ -669,7 +669,7 @@ A thread in steps 1 to 3 is a member, and exec waits for it. That is the whole r
 
 ### 7.3 A Linux process, seen by its parent
 
-The parent's `Gate<Children>` holds each child's state. Changes happen under `FamilyL`, then the parent's gate, then `SIGCHLD`, in that order.
+The parent's `Gate<Children>` holds each child's state. Changes happen under `FamilyL`, then the parent's `SignalsL` for `SIGCHLD`, and in that same hold its gate.
 
 | State | Event | Next | Who is woken |
 |---|---|---|---|

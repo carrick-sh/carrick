@@ -4,8 +4,9 @@
 //! order of its man page.
 use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, arguments,
-    family::{Belongs, Got, Member, NoChild, Stays, Wants},
+    family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
+    memory, signal,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -15,7 +16,7 @@ use carrick_linux_abi::{
     Whom, Word,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
-use carrick_sync::{Ended, Killed};
+use carrick_sync::Killed;
 use carrick_wire::{stop, wrong};
 
 pub(crate) struct OfProcess<S: Sys> {
@@ -43,12 +44,11 @@ impl From<NoFork> for Early {
     }
 }
 /// fork(2)
-impl From<NoChild> for Early {
-    fn from(why: NoChild) -> Self {
-        match why {
-            NoChild::NoMemory => NoMemory.into(),
-            NoChild::NoNumber => Errno::EAGAIN.into(),
-        }
+fn no_child<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NoChild) -> Early {
+    match why {
+        NoChild::NoMemory => NoMemory.into(),
+        NoChild::NoNumber => Errno::EAGAIN.into(),
+        NoChild::Signal => signal::ends_it(cx, me),
     }
 }
 
@@ -66,7 +66,7 @@ arguments! {
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
 /// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another, and with a child that sends
-/// nothing when it ends. Another signal than SIGCHLD comes with the signals (2.7).
+/// nothing when it ends. Nobody has written another signal than SIGCHLD.
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
 /// The child writes `child_tid` itself, in its own memory.
@@ -83,7 +83,9 @@ where
 {
     let flags = args.flags.read();
     let at_its_end = flags.at_its_end();
-    if !flags.is_a_fork() || !matches!(at_its_end, None | Some(Signal::SIGCHLD)) {
+    let is_written =
+        matches!(at_its_end, None | Some(Signal::SIGCHLD)) || wrong!(AnyLastSignalWillDo);
+    if !flags.is_a_fork() || !is_written {
         return Err(Early::Unwritten);
     }
     let mut regs = cx.regs().clone();
@@ -114,8 +116,10 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
+    memory::can_be_promised_twice(cx)?;
     let member = &me.process.family.member;
-    let child = member.expects(&mut cx.at, at_its_end)?;
+    let child = member.expects(&mut cx.at, at_its_end);
+    let child = child.map_err(|why| no_child(cx, me, why))?;
     let roles = me.copy(&mut cx.at, child.member());
     let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
         Ok(Ok(ready)) => ready,
@@ -135,7 +139,11 @@ where
             }));
         }
     };
-    Ok(member.commit(&mut cx.at, ready, child)?)
+    let done = member.commit(&mut cx.at, ready, child);
+    done.map_err(|why| match why {
+        NotNow::Killed(why) => why.into(),
+        NotNow::Signal => signal::ends_it(cx, me),
+    })
 }
 arguments! {
     pub(crate) struct Wait4Args {
@@ -186,12 +194,10 @@ fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result
         carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
     }
     let got = me.process.family.member.waits(&mut cx.at, &cx.me, wants);
-    got.map_err(|why| match why {
-        Ended::Killed(why) => why.into(),
-        Ended::Attention(_) | Ended::TimedOut => {
-            stop("a wait for a child ends early only with its thread")
-        }
-    })
+    if got.is_ok() && wrong!(AWaitForgetsTheSignal) {
+        cx.me.word().take_attention();
+    }
+    got.map_err(|why| signal::ended(cx, me, why))
 }
 arguments! {
     pub(crate) struct WaitidArgs {
