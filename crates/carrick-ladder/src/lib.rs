@@ -6,6 +6,8 @@
 pub mod alone;
 pub mod barrier;
 #[cfg(not(target_os = "none"))]
+pub mod cpus;
+#[cfg(not(target_os = "none"))]
 pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
@@ -57,6 +59,23 @@ impl carrick_mem::Pooled for Thing {
 /// called, because a wrong lock order only fails in a full build.
 #[cfg(doctest)]
 pub mod must_not_compile {
+    /// ```compile_fail,E0308
+    /// use carrick_ladder::times::{InDocker, OnCarrick, Turn};
+    /// fn f(docker: InDocker, carrick: OnCarrick) -> Turn {
+    ///     Turn { docker: carrick, carrick: docker }
+    /// }
+    /// let _: fn(InDocker, OnCarrick) -> Turn = f;
+    /// ```
+    /// Each in its place:
+    /// ```
+    /// use carrick_ladder::times::{InDocker, OnCarrick, Turn};
+    /// fn f(docker: InDocker, carrick: OnCarrick) -> Turn {
+    ///     Turn { docker, carrick }
+    /// }
+    /// let _: fn(InDocker, OnCarrick) -> Turn = f;
+    /// ```
+    pub mod carricks_time_for_dockers {}
+
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
