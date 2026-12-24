@@ -38,6 +38,9 @@ carrick_wire::mistakes! {
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"] only_waits 0;
     /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
+    /// A stream is closed while a request about it is still on its way, and the host forgets it all the same.
+    ClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
+        says "1 have come, and it says 2"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
     KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.

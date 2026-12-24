@@ -4,6 +4,8 @@ crate::mistakes! {
     SpareWordPasses => ["carrick-wire every_malformed_slot_is_refused" says "a spare word passes"];
     /// A request may name more than the host does in one go.
     AnyLengthPasses => ["carrick-wire every_malformed_slot_is_refused" says "in piece 12 passes"];
+    /// The kernel asks for more than its ring holds, or for nothing. The host would write past the ring.
+    MoreRoomThanTheRing => ["carrick-wire every_malformed_slot_is_refused" says "in piece 4 passes"];
     /// The other side claims to have sent more than there are slots, and is believed.
     TailTooFarPasses => ["carrick-wire a_ring_that_makes_no_sense_is_refused" says "waiting after"];
     /// The other side sends a slot that isn't there.

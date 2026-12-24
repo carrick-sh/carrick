@@ -117,6 +117,8 @@ struct Sink {
     sending: u32,
     /// The kernel uses it no more, and wants to hear when all of that has been answered.
     closing: bool,
+    /// How many requests about it have come, its `Open` among them. It may wrap, as the kernel's own number does.
+    asked: u32,
 }
 enum To {
     /// Its other end is the [`Running`](crate::Running), which may have gone.
@@ -572,6 +574,7 @@ impl Now {
                 to,
                 sending: 0,
                 closing: false,
+                asked: 0,
             };
             sinks.push((offer.0, sink));
         }
@@ -620,10 +623,12 @@ impl Now {
             }
         }
     }
-    /// The stream, if the kernel may use it.
+    /// The stream that a request is about, if the kernel may use it. It counts the request.
     fn stream(&mut self, id: StreamId) -> Result<&mut Sink, String> {
         let sink = self.streams.get_mut(&id.0).filter(|it| !it.closing);
-        sink.ok_or_else(|| format!("uses stream {}, which isn't open", id.0))
+        let sink = sink.ok_or_else(|| format!("uses stream {}, which isn't open", id.0))?;
+        sink.asked = sink.asked.wrapping_add(1);
+        Ok(sink)
     }
     /// Lets go of whatever nobody needs of a program that is over.
     fn clear(&mut self, job: JobId) {
@@ -661,17 +666,30 @@ impl Board {
         if now.streams.contains_key(&stream.0) {
             return Err(format!("opens stream {}, which is open already", stream.0));
         }
-        let Some(sink) = now.offers.remove(&offer.0) else {
+        let Some(mut sink) = now.offers.remove(&offer.0) else {
             return Err(format!("opens {}, which nobody offers", offer.0));
         };
+        sink.asked = 1;
         now.streams.insert(stream.0, sink);
         Ok(TAKEN)
     }
     /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most. Whoever is in
     /// the way answers instead.
-    pub fn close(&self, stream: StreamId) -> Result<Option<Way>, String> {
+    ///
+    /// `after` requests about the stream went out before this one. Until programs read, the kernel closes a stream only once
+    /// it has an answer to each of them, so all have come (#4862).
+    pub fn close(&self, stream: StreamId, after: u32) -> Result<Option<Way>, String> {
         let mut now = self.now();
         let sink = now.stream(stream)?;
+        let come = sink.asked.wrapping_sub(1);
+        // Both numbers may have wrapped, and then the later one is the smaller.
+        let missing = after.wrapping_sub(come).cast_signed();
+        if missing > 0 && !wrong!(ClosesBeforeAllHasCome) {
+            return Err(format!(
+                "closes stream {} after {after} requests, and {come} have come",
+                stream.0
+            ));
+        }
         if let To::Thread(way) = &sink.to {
             let way = way.clone();
             now.streams.remove(&stream.0);
@@ -1051,6 +1069,7 @@ mod tests {
             to: To::Thread(way),
             sending: 0,
             closing: false,
+            asked: 1,
         };
         board.now().streams.insert(6 + job.0, sink);
         (known, reader)
@@ -1159,6 +1178,7 @@ mod tests {
             to: To::Memory(its),
             sending: 0,
             closing: false,
+            asked: 1,
         };
         board.now().streams.insert(stream.0, sink);
         let answered = Arc::new(AtomicBool::new(false));
@@ -1179,7 +1199,7 @@ mod tests {
             thread::yield_now();
         }
         let closes = Waits::new(&board, move |board| {
-            board.close(stream).unwrap();
+            board.close(stream, 2).unwrap();
             answered.load(Relaxed)
         });
         // Until it waits, or has been wrong.
@@ -1188,7 +1208,7 @@ mod tests {
             thread::yield_now();
         }
         // Meanwhile nobody else may use it.
-        let again = Waits::new(&board, move |board| board.close(stream));
+        let again = Waits::new(&board, move |board| board.close(stream, 2));
         assert!(again.hears().is_err(), "it was closed twice");
         drop(copying);
         assert!(closes.hears(), "it was closed before its bytes came");
@@ -1196,6 +1216,36 @@ mod tests {
         assert_eq!(sends.hears(), Reply { count, error });
         assert_eq!(lock(&pipe.kept).bytes.len(), MOST_BYTES as usize);
         assert_eq!(board.now().streams.len(), 0);
+    }
+
+    /// It says how many requests came before it, and one may still be on its way. The host mustn't forget the stream then.
+    #[test]
+    fn a_close_says_how_many_came_before_it() {
+        let stream = StreamId(2);
+        for (come, after, missing) in [
+            (1, 1, false),
+            (2, 2, false),
+            (1, 2, true),
+            (3, 5, true),
+            // The kernel's number has wrapped, and the host's hasn't yet.
+            (u32::MAX, 0, true),
+            (0, 0, false),
+        ] {
+            let board = board();
+            let sink = Sink {
+                job: JOB,
+                to: To::Memory(Weak::new()),
+                sending: 0,
+                closing: false,
+                asked: come,
+            };
+            board.now().streams.insert(stream.0, sink);
+            let closed = board.close(stream, after);
+            let what = format!("{come} have come, and it says {after}");
+            assert_eq!(closed.is_err(), missing, "{what}");
+            let known = board.now().streams.contains_key(&stream.0);
+            assert_eq!(known, missing, "{what}");
+        }
     }
 
     /// The machine goes while the pipes' thread still has something to write. Whoever hears that it's over finds that

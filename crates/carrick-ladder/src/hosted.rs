@@ -502,7 +502,7 @@ impl Slow {
             Request::Open { stream, .. } => {
                 self.open.insert(stream.0, Vec::new());
             }
-            Request::Close { stream } => self.closed.extend(self.open.remove(&stream.0)),
+            Request::Close { stream, .. } => self.closed.extend(self.open.remove(&stream.0)),
             Request::Send { stream, .. } => {
                 self.sent += 1;
                 return self.sends.push((stream, asked));

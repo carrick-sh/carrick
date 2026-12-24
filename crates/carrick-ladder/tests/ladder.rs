@@ -540,6 +540,37 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
+        | Call::Open
+        | Call::Openat
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Readlink
+        | Call::Readlinkat
+        | Call::Getcwd
+        | Call::Chdir
+        | Call::Lseek
+        | Call::Pread64
+        | Call::Getdents64
+        | Call::Fadvise64
+        | Call::Ioctl
+        | Call::Mremap
+        | Call::Madvise
+        | Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::SchedGetaffinity
+        | Call::Sysinfo
+        | Call::Prctl
         | Call::Unknown(_) => false,
     }
 }

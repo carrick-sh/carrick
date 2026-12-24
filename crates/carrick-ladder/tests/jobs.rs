@@ -1117,7 +1117,7 @@ impl Crowd {
                 }
                 reply = took(taken)
             }
-            Request::Close { stream } => {
+            Request::Close { stream, .. } => {
                 let (job, all) = self.open.remove(&stream.0).expect("a stream that is open");
                 let known = &self.jobs[job as usize - 1];
                 // Also those of a program that was killed.

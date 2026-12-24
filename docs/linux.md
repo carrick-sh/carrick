@@ -120,7 +120,8 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `tkill`
+- On both CPUs: `brk`, `chdir`, `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getcwd`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `kill`, `lseek`, `madvise`, `mmap`, `mprotect`, `mremap`, `munmap`, `newfstatat`, `openat`, `prctl`, `pread64`, `readlinkat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`, `tkill`
+- Only on x86-64: `access`, `lstat`, `open`, `readlink`, `stat`
 
 ## Features that you can switch off
 

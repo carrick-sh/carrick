@@ -118,9 +118,11 @@ impl Script {
         let (stream, offer) = (StreamId(stream), Offer(offer));
         self.call(Request::Open { stream, offer }, 0, None)
     }
+    /// A script may not know how often it has sent something, so it speaks only of the `Open`. The host doesn't mind if more
+    /// has come.
     fn close(self, stream: u32) -> Script {
-        let stream = StreamId(stream);
-        self.call(Request::Close { stream }, 0, None)
+        let (stream, after) = (StreamId(stream), 1);
+        self.call(Request::Close { stream, after }, 0, None)
     }
     fn report(self, job: u32, news: News) -> Script {
         let job = JobId(job);
@@ -208,6 +210,7 @@ fn a_malformed_slot_stops_the_machine() {
         let unknown = {
             let mut bytes = slot(Request::Close {
                 stream: StreamId(2),
+                after: 1,
             });
             bytes[0] = 99;
             bytes
@@ -228,6 +231,16 @@ fn a_malformed_slot_stops_the_machine() {
         let report = |job, news| Request::Report {
             job: JobId(job),
             news,
+        };
+        let recv = |stream| Request::Recv {
+            stream: StreamId(stream),
+            ring: span(0, 1),
+            first: 0,
+            room: 1,
+        };
+        let close = |stream, after| Request::Close {
+            stream: StreamId(stream),
+            after,
         };
         let last_byte = Gpa(RAM_END - 1);
         let outside = |at, len| send_all(2, Span { at, len });
@@ -265,8 +278,9 @@ fn a_malformed_slot_stops_the_machine() {
             ("sending more than there is room for", sends_after(5 + 9), "a ring of 8 bytes, or more than fits"),
             ("sending what has gone already", sends_after(4), "has less than nothing in a ring of 8 bytes"),
             ("sending to nowhere", script().ask(5, send_all(2, span(0, 1))), "stream 2, which isn't open"),
-            ("reading from nowhere", script().ask(5, Request::Recv { stream: StreamId(2), into: span(0, 1) }), "stream 2, which isn't open"),
-            ("closing twice", script().open(2, 1).close(2).ask(5, Request::Close { stream: StreamId(2) }), "stream 2, which isn't open"),
+            ("reading from nowhere", script().ask(5, recv(2)), "stream 2, which isn't open"),
+            ("closing twice", script().open(2, 1).close(2).ask(5, close(2, 1)), "stream 2, which isn't open"),
+            ("closing before all has come", script().open(2, 1).ask(5, close(2, 2)), "closes stream 2 after 2 requests, and 1 have come"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
             ("an end before the start", script().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Launched"),
             ("two ends", good().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Ended"),
@@ -405,7 +419,9 @@ fn an_error_of_a_program_is_only_its_own() {
         // A captured stream has nothing to read. And whoever offers nothing uses up no number.
         let recv = Request::Recv {
             stream: StreamId(2),
-            into: span(0, 1),
+            ring: span(0, 1),
+            first: 0,
+            room: 1,
         };
         let all = script().loaded(2).open(2, 1);
         let all = all.call(recv, 0, Some(HostError::Unsupported)).close(2);
@@ -456,7 +472,9 @@ fn a_kernel_that_never_stops_sending() {
         // The answer comes at once, so the slot may be sent again.
         let recv = slot(Request::Recv {
             stream: StreamId(2),
-            into: span(0, 1),
+            ring: span(0, 1),
+            first: 0,
+            room: 1,
         });
         let all = script().open(2, 1).step(Step::WRITE, 5, &recv);
         let all = all.on(1).step(Step::FLOOD, 5, &[]);

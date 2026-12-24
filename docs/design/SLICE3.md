@@ -260,7 +260,7 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 ### 3.1 The signatures that several pieces share (C)
 
-**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls.
+**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls (#4862).
 
 *Files:* the new crate `carrick-files`; in `carrick-mem` the types of 3.4; `carrick-wire/src/{boot,command,slot,record,end}.rs`; `carrick-kernel/src/{control,role}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `signal.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,payload}.rs`; the ladder's `tests/interface/`, `tests/stumble.rs`; and the lines elsewhere that name `Recv` or `Close` and wouldn't build otherwise (`stream.rs`, `jobs.rs`, the tests' hosts).
 

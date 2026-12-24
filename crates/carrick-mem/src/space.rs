@@ -1,6 +1,6 @@
 //! Address spaces, and the objects they map.
 use crate::{
-    About, Counted, Map, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     frames::PageSlot,
     tables::{Missing, Shootdown, Spare, Tables},
 };
@@ -1271,20 +1271,20 @@ pub struct NewMapping<S: Sys> {
     pub rights: Rights,
     pub what: Mapped<S>,
 }
-/// Offsets are in pages.
 pub enum Mapped<S: Sys> {
     /// Takes up addresses, and nothing else.
     Reserved,
     /// Private pages over an object, or over zeros.
-    Private(
-        /// Bare until #4616: an offset in the object, in pages.
-        Option<(Ref<MemObject<S>>, u64)>,
-    ),
-    Shared(
-        Ref<MemObject<S>>,
-        /// Bare until #4616: an offset in the object, in pages.
-        u64,
-    ),
+    Private(Option<Source<S>>),
+    Shared(Source<S>),
+}
+/// Which pages of an object a mapping shows.
+pub struct Source<S: Sys> {
+    pub object: Ref<MemObject<S>>,
+    /// The first of them.
+    pub first: PageNr,
+    /// `protect` can't give more than this. A shared mapping of a file that is only open for reading has no `write`.
+    pub most: Rights,
 }
 
 /// Pages that spaces can map: a file's, or shared memory.

@@ -750,6 +750,7 @@ fn left_over(ram: u64, cpus: u32) -> u64 {
         cpus: CpuCount::new(cpus).expect("a possible number"),
         facts: &HostFacts {
             counter_hz: NonZeroU64::MIN,
+            wall: WallTime(0),
             max_ram: ram,
             images_base: RAM_BASE,
             images_len: 0,

@@ -75,13 +75,18 @@ impl<A: Shared<u64>> Written<'_, A> {
 pub enum Request {
     /// Gives the host's stream this id.
     Open { stream: StreamId, offer: Offer },
-    /// The host forgets the id. It answers everything else that it has taken for this stream first, each with
-    /// what had moved. If something is still in another CPU's outbox, the host may see it too late, and then
-    /// that stream isn't open.
-    Close { stream: StreamId },
-    /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
-    /// the end of the stream.
-    Recv { stream: StreamId, into: Span },
+    /// The host forgets the id. `after` requests about this stream went out before this one, its `Open` among them, and the
+    /// number may wrap. The host waits until it has seen them all, because one may still lie in another CPU's outbox. Then
+    /// it answers each with what had moved, a `Recv` of which nothing has come with [`HostError::Closed`], and this one last.
+    Close { stream: StreamId, after: u32 },
+    /// The bytes from number `first` on go into this ring, at most `room` of them, and `room` is never 0. Answered when there
+    /// are some, and `count` is how many came. A `count` of 0 without an error is the end of the stream.
+    Recv {
+        stream: StreamId,
+        ring: Span,
+        first: u64,
+        room: u32,
+    },
     /// The stream's bytes from number `first` on lie in this ring, as far as [`Slot::waiting`] says. That may be more
     /// each time that the host looks, until it answers.
     ///
@@ -134,8 +139,15 @@ impl Request {
             Request::Open { stream, offer } => {
                 Words::new(OPEN, stream, [offer.0.into(), 0, 0, 0], None)
             }
-            Request::Close { stream } => Words::new(CLOSE, stream, [0; 4], None),
-            Request::Recv { stream, into } => Words::new(RECV, stream, [0; 4], Some(into)),
+            Request::Close { stream, after } => {
+                Words::new(CLOSE, stream, [after.into(), 0, 0, 0], None)
+            }
+            Request::Recv {
+                stream,
+                ring,
+                first,
+                room,
+            } => Words::new(RECV, stream, [first, room.into(), 0, 0], Some(ring)),
             Request::Send {
                 stream,
                 ring,
@@ -171,11 +183,24 @@ impl Request {
                 stream,
                 offer: offer?,
             },
-            CLOSE => Request::Close { stream },
-            RECV => Request::Recv {
+            CLOSE => Request::Close {
                 stream,
-                into: span?,
+                after: low_half(first),
             },
+            RECV => {
+                let ring = span?;
+                let [room, ..] = news;
+                let room = low_half(room);
+                if !(1..=ring.len).contains(&room) && !crate::wrong!(MoreRoomThanTheRing) {
+                    return None;
+                }
+                Request::Recv {
+                    stream,
+                    ring,
+                    first,
+                    room,
+                }
+            }
             SEND => Request::Send {
                 stream,
                 ring: span?,

@@ -30,7 +30,7 @@ use carrick_mem::{Mapped, NewMapping, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
-use carrick_wire::{BootRecord, MAX_CPUS, REACH, index, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, REACH, WallTime, index, wrong};
 use std::{
     cell::Cell,
     fs::File,
@@ -695,6 +695,8 @@ impl FakeCpu {
     /// How many ticks a second has. It isn't one for each nanosecond, for a kernel that takes one for the other
     /// would be right only here.
     pub const HZ: u64 = 24_000_000;
+    /// What the wall clock said when the counter was 0. It's always the same, so no test hangs on the host's clock.
+    pub const WALL: WallTime = WallTime(1_600_000_000_123_456_789);
     /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
     /// an interrupt of the host may come there.
     pub fn dawdle() {
