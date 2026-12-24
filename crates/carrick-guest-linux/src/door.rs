@@ -28,8 +28,29 @@ where
         reason = "the one time that a call's registers are read"
     )]
     let (call, all) = cx.regs().call();
-    let passed = Passed::new(all);
-    let answer = match call {
+    let answer = match goes_to(cx, me, call, &Passed::new(all)) {
+        Ok(answer) => answer,
+        Err(Early::Refused(why)) => why.into(),
+        Err(Early::Unwritten) => {
+            if !wrong!(UnknownCallNotCounted) {
+                S::count(Count::UnknownCall)
+            }
+            Errno::ENOSYS.into()
+        }
+        Err(Early::Dying) => return,
+    };
+    cx.regs().answer(answer)
+}
+fn goes_to<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
         Call::Clone => passed.to(|args| family::clone(cx, me, args)),
         Call::Fork => answer(family::fork(cx, me)),
         Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
@@ -80,19 +101,7 @@ where
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| family::exit_group(cx, me, args)),
         Call::Unknown(_) => Err(Early::Unwritten),
-    };
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(Early::Refused(why)) => why.into(),
-        Err(Early::Unwritten) => {
-            if !wrong!(UnknownCallNotCounted) {
-                S::count(Count::UnknownCall)
-            }
-            Errno::ENOSYS.into()
-        }
-        Err(Early::Dying) => return,
-    };
-    cx.regs().answer(answer)
+    }
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {

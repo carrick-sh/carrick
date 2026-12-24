@@ -88,6 +88,28 @@ pub(crate) fn execve<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    let (space, start) = all_that_can_fail(cx, me, args)?;
+    let sole = cx.narrow().or(Err(Early::Dying))?;
+    // Nothing has changed so far, and from here on nothing fails.
+    let old = cx.commit_space(&sole, space);
+    me.process.files.open.close_for_exec(&mut cx.at);
+    *cx.regs() = UserRegs::start(start.pc, start.sp);
+    if !wrong!(OldVectorsStay) {
+        cx.extra(|extra| *extra = Default::default())
+    }
+    cx.reopen(sole);
+    old.release(&mut cx.at);
+    Ok(())
+}
+/// Up to the new program in its own space. The old one doesn't change.
+fn all_that_can_fail<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ExecveArgs,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let path = path(cx, args.path.read())?;
     let path = text_of(&path);
     if path.is_empty() {
@@ -106,19 +128,7 @@ where
     if wrong!(ClosesTooEarly) {
         me.process.files.open.close_for_exec(&mut cx.at)
     }
-    let (space, start) = new_program(cx, &file, &lists, told)?;
-
-    let sole = cx.narrow().or(Err(Early::Dying))?;
-    // Nothing has changed so far, and from here on nothing fails.
-    let old = cx.commit_space(&sole, space);
-    me.process.files.open.close_for_exec(&mut cx.at);
-    *cx.regs() = UserRegs::start(start.pc, start.sp);
-    if !wrong!(OldVectorsStay) {
-        cx.extra(|extra| *extra = Default::default())
-    }
-    cx.reopen(sole);
-    old.release(&mut cx.at);
-    Ok(())
+    new_program(cx, &file, &lists, told)
 }
 /// All of the new program, in a space that nobody runs in yet.
 fn new_program<S: Sys>(
