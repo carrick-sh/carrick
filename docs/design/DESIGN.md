@@ -525,7 +525,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 | Fork, exec | `duplicate`, `narrow`, `commit_space` | none. It creates an empty process, then adds a thread |
 | Killed by the other kind | parent sees SIGKILL | its own choice |
 
-**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed.
+**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699).
 
 ### 4.8 Host requests (`carrick-wire`, `carrick-kernel::host`, `carrick`)
 
@@ -617,6 +617,8 @@ pub trait Net: Send + Sync + 'static { fn connect(&self, to: SocketAddr) -> Resu
 Its handlers run on its own threads. Those that we start hear no signals, nor does the one that Apple's library starts for a machine: it takes over what is blocked where the machine is made (seen on an M4, #4559).
 
 *One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
+
+**A program can be started without some of Linux** (charter, decision 14). `Program::features` in `carrick-linux` says what it has, and the default is everything. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
 
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
@@ -770,6 +772,34 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
+**The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first.
+
+**One place in the door asks,** before it looks which call it is, so it holds for a call that nobody has written, too. What is off isn't counted as a gap. Flags and files have no such place: whoever writes a call or a file that the table names asks `Features::has` there. The same goes for `io_uring`: it opens a socket or changes an epoll set without a call that the door could see, so these operations are under the feature that they belong to. The set is in `LinuxProcess` from its first moment, and nothing changes it.
+
+| Feature | What it is | Needs | Calls | In other calls | Files |
+|---|---|---|---|---|---|
+| `sockets` | Sockets, between programs and to other machines |  | `socket`, `connect`, `accept`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `bind`, `listen`, `getsockname`, `getpeername`, `socketpair`, `setsockopt`, `getsockopt`, `accept4`, `recvmmsg`, `sendmmsg` | `IORING_OP_SOCKET`, `IORING_OP_BIND`, `IORING_OP_LISTEN`, `IORING_OP_ACCEPT`, `IORING_OP_CONNECT`, `IORING_OP_SHUTDOWN`, `IORING_OP_SEND`, `IORING_OP_SENDMSG`, `IORING_OP_SEND_ZC`, `IORING_OP_SENDMSG_ZC`, `IORING_OP_RECV`, `IORING_OP_RECVMSG`, `IORING_OP_RECV_ZC` in `io_uring_enter`: open | `/proc/sys/net/core/somaxconn` |
+| `internet` | Sockets of the internet: TCP and UDP, over IPv4 and IPv6 | `sockets` |  | `AF_INET`, `AF_INET6` in `socket`: EAFNOSUPPORT; `AF_INET`, `AF_INET6` in `io_uring_enter`: EAFNOSUPPORT | `/proc/net/igmp6` |
+| `terminals` | Terminals, and pairs of them that a program makes itself |  |  |  | `/dev/ptmx`, `/dev/pts`, `/dev/tty`, `/dev/tty0` |
+| `epoll` | Waiting for many descriptors with epoll |  | `epoll_ctl`, `epoll_pwait`, `epoll_create1`, `epoll_pwait2`, `epoll_create`, `epoll_wait` | `IORING_OP_EPOLL_CTL`, `IORING_OP_EPOLL_WAIT` in `io_uring_enter`: open |  |
+| `event-fds` | Counters, signals and timers that are descriptors |  | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4`, `eventfd2`, `signalfd`, `eventfd` |  |  |
+| `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: open; `CLONE_PIDFD` in `clone3`: open; `P_PIDFD` in `waitid`: open; `P_PIDFD` in `io_uring_enter`: open |  |
+| `inotify` | News of changed files |  | `inotify_add_watch`, `inotify_rm_watch`, `inotify_init1`, `inotify_init` |  | `/proc/sys/fs/inotify` |
+| `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW` in `fcntl`: open | `/proc/locks` |
+| `file-handles` | Files by a handle instead of a name |  | `name_to_handle_at`, `open_by_handle_at` |  |  |
+| `ptrace` | Looking into another process and steering it, as a debugger does |  | `ptrace`, `process_vm_readv`, `process_vm_writev` | `CLONE_PTRACE` in `clone`: open; `CLONE_PTRACE` in `clone3`: open | `/proc/<pid>/mem` |
+| `seccomp` | Filters for a program's own calls |  | `seccomp` | `PR_SET_SECCOMP` in `prctl`: EINVAL; `PR_GET_SECCOMP` in `prctl`: open | `/proc/sys/kernel/seccomp` |
+| `io-uring` | Calls that go through a ring in shared memory |  | `io_uring_setup`, `io_uring_enter`, `io_uring_register` |  |  |
+| `sysv-ipc` | Shared memory, semaphores and messages of System V |  | `shmget`, `shmat`, `shmctl`, `semget`, `semop`, `semctl`, `shmdt`, `msgget`, `msgsnd`, `msgrcv`, `msgctl`, `semtimedop` | `CLONE_NEWIPC` in `clone`: EINVAL; `CLONE_SYSVSEM` in `clone`: open; `CLONE_NEWIPC` in `clone3`: EINVAL; `CLONE_SYSVSEM` in `clone3`: open; `CLONE_NEWIPC` in `unshare`: EINVAL; `CLONE_SYSVSEM` in `unshare`: open | `/proc/sysvipc` |
+| `cgroups` | Groups of processes with limits, and their files |  |  | `CLONE_NEWCGROUP` in `clone`: open; `CLONE_NEWCGROUP`, `CLONE_INTO_CGROUP` in `clone3`: open; `CLONE_NEWCGROUP` in `unshare`: open | `/proc/<pid>/cgroup`, `/proc/cgroups`, `/sys/fs/cgroup` |
+| `rseq` | Short pieces of code that begin again if another thread gets the CPU |  | `rseq` |  |  |
+
+**What can be left out of the build** is a feature with a crate of its own. There is none yet, so there is no switch for it either. The first will probably be the network. It brings all of this:
+
+- one Cargo feature with the name from the list, on the dependency in `carrick-guest-linux`, and one `const` there that says what the build has. No other `cfg(feature)`;
+- the default is then everything that the build has. So the payload also says which features somebody has asked for by name, and `Linux::admit` compares them with the build's. If one is missing, the start fails and names it;
+- the smallest kernel, without any of them, built and run beside the full one.
+
 **The old carrick's Linux test programs,** 564 in `conformance-probes/` on `old`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
 
 - **The records are taken as carrick will run the program:** as process 1 of its own PID namespace, because eight programs answer differently there; with `/dev/null` as standard input; with files that root really owns, on a read-only root until slice 6; and with fixed limits.
@@ -908,7 +938,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **The interface has one keeper,** the core lane's owner. It compiles against stubs, hosted and for both bare targets, before anyone builds on it. Reading it isn't enough: seven signatures of slice 1 looked right and couldn't be built.
 - **Models:** loom runs the real `carrick-sync` and the real ring of 4.8, through one harness, `carrick-model`. It is a corrected copy, because loom 0.7.3 skips orders (#4444). A result says how many orders were tried, and up to which limit. The old explorer comes only for the x86 flush, which depends on what the CPU does and not on Rust's atomics.
 - **A checker is checked with cases whose answer we know, before anything rests on it:** a model checker, a lint, a test runner, a script that counts.
-- **An import is two commits,** copy then trim. Whoever writes the Linux part doesn't read the old `kernel/src/dispatch`.
+- **An import is two commits,** copy then trim. Whoever writes the Linux part may look things up in the old `kernel/src/dispatch`, but its shape is no model (owner, 2026-12-23).
 
 **What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
 
@@ -918,9 +948,9 @@ A lane is work that goes on beside the others for good, with its own files, test
 
 | Lane | From | Owns | Not without the core lane | It does well if |
 |---|---|---|---|---|
-| **Core:** scheduling, waiting, memory, and the shared interfaces. Small | now | `carrick-wire`, `-arch`, `-sync`, `-mem`, `-kernel`, `-elf`, `-machine`, the CPU leaves, `-cpu-model`, `-kvm`, `-hvf`, `carrick`, `-kernel-linux`, `-bare`, `-model`, and `carrick-linux-abi`, where other lanes add files of their own. In `carrick-guest-linux`: `door`, `linux`, `regs`, `load`, `start`, `memory`, `family`, `signal`, `pipe`. In the ladder: the fake CPU, the toy, the runners, `layers.rs`. `scripts/`, `checks.yml` | – | The idle check finds nothing, CLEAN holds, and no trait changes three times after it was settled |
+| **Core:** scheduling, waiting, memory, and the shared interfaces. Small | now | `carrick-wire`, `-arch`, `-sync`, `-mem`, `-kernel`, `-elf`, `-machine`, the CPU leaves, `-cpu-model`, `-kvm`, `-hvf`, `carrick`, `-kernel-linux`, `-bare`, `-model`, and `carrick-linux-abi`, where other lanes add files of their own. In `carrick-guest-linux`: `args`, `door`, `linux`, `regs`, `load`, `start`, `memory`, `family`, `signal`, `pipe`. In the ladder: the fake CPU, the toy, the runners, `layers.rs`. `scripts/`, `checks.yml` | – | The idle check finds nothing, CLEAN holds, and no trait changes three times after it was settled |
 | **Soft CPUs,** one builder for each engine | x86-64: when 1.7b has landed. arm64: the import may start when 1.7a has | *`carrick-soft`, `-soft-x86`, `-soft-arm64`*, with their harnesses | `carrick-machine`'s traits and `GuestRam`; `carrick/src/backend.rs`, which picks the engine | Every row of `carrick-bare`, then every ladder program, in parallel. Never two slices behind the table in section 7 |
-| **Files** | slice 3 | *`carrick-files`*, *`carrick-oci`*, `carrick-linux`. In `carrick-guest-linux`: `files`, `write`, and new files for paths | How a page of an image gets into a space; exec; whatever waits, such as `poll` and pipes | Its programs do what the record of real Linux says. No request for opening or reading an image's file, nor for `stat` or create on scratch |
+| **Files** | slice 3 | *`carrick-files`*, *`carrick-oci`*, `carrick-linux`. In `carrick-guest-linux`: `descriptors`, `files`, `write`, and new files for paths | How a page of an image gets into a space; exec; whatever waits, such as `poll` and pipes | Its programs do what the record of real Linux says. No request for opening or reading an image's file, nor for `stat` or create on scratch |
 | **Other syscalls:** sockets, terminals, users and rights, `/proc` | after slice 5 | *`carrick-net`*, and a file for each family in `carrick-guest-linux` | A new kind of wait, signals, process groups | Its programs do what the record says. Its unwritten census calls get fewer in every slice |
 | **Kernel speed** | counts: slice 2, by whoever builds 2.10. A lane: after slice 5 | *The ladder's timed programs, their exact counts, and `against-docker`* (1.6b). No kernel crate | Every change to the kernel. It lands them small, one cause each, with the count before and after, and that crate's lane reviews | Each timed program takes at most twice Docker's time, and no count goes up unexplained |
 
@@ -1006,7 +1036,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
-- **Also:** all NT code; 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
+- **Also:** all NT code but the trial after slice 2 (#4699); 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
 
 ## 12. Answers to the critique
 

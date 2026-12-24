@@ -142,14 +142,21 @@ pub fn protect(
 ) -> Result<(), MapError> {
     space.protect(&mut cx.at, &cx.me, range, to)
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test says itself where its bytes are"
+)]
+fn range_of(at: u64, len: usize) -> Option<UserRange> {
+    UserRange::new(at, len)
+}
 /// Whether all of it was written. If not, how much was.
 pub fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
-    let range = UserRange::new(at, bytes.len()).expect("in the user half");
+    let range = range_of(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).put(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
 }
 pub fn get(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
-    let range = UserRange::new(at, bytes.len()).expect("in the user half");
+    let range = range_of(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).get(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
 }
@@ -468,7 +475,7 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
         let (first, past) = [(before_hole, cx.below(5000)), (top, 0)][round % 2];
         let whole = 1 + cx.below(LEN);
         let start = first + (LEN - whole) as u64;
-        let range = UserRange::new(start, whole + past).expect("in the user half");
+        let range = range_of(start, whole + past).expect("in the user half");
         for writes in [true, false] {
             let mut transfer = Transfer::new(&*space, range);
             let mut done = 0;
@@ -501,7 +508,7 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
         cx.round_done();
     }
     // A range that is used up may end where the user half does.
-    let nothing = UserRange::new(UserVa::END, 0).expect("in the user half");
+    let nothing = range_of(UserVa::END, 0).expect("in the user half");
     let mut transfer = Transfer::new(&*space, nothing);
     let end = transfer.put(&mut cx.at, &cx.me, &Racy::of(&mut []));
     assert_eq!(end.map_err(how_far), Ok(()));
@@ -517,7 +524,7 @@ pub fn a_copy_carries_on_where_it_stopped(cx: &mut Cx) {
         let start = at + (PAGE - before) as u64;
         let mut bytes = [0; 100];
         (bytes.iter_mut().enumerate()).for_each(|(n, byte)| *byte = text(round, n));
-        let user = UserRange::new(start, bytes.len()).expect("in the user half");
+        let user = range_of(start, bytes.len()).expect("in the user half");
         let mut copy = Transfer::new(&*space, user);
         let end = copy.put(&mut cx.at, &cx.me, &Racy::of(&mut bytes));
         assert_eq!(end.map_err(how_far), Err(before));
@@ -544,9 +551,9 @@ pub fn control_copy_into_another_space(cx: &mut Cx) {
 
 /// What a program may ask for by mistake is an answer, and changes nothing.
 pub fn what_a_space_refuses(cx: &mut Cx) {
-    assert!(UserRange::new(UserVa::END, 0).is_some());
+    assert!(range_of(UserVa::END, 0).is_some());
     for (at, len) in [(UserVa::END - 1, 2), (UserVa::END, 1), (u64::MAX, 2)] {
-        assert_eq!(UserRange::new(at, len), None);
+        assert_eq!(range_of(at, len), None);
     }
     a_range_splits_inside_itself();
     for _ in 0..cx.rounds() {
@@ -626,7 +633,8 @@ pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
     change_rights(cx, &[Away::Unmapped], false)
 }
 /// Many changes in a small place, against a plain list of what each page should be. Each cuts mappings wherever
-/// it begins and ends.
+/// it begins and ends. A page without any rights looks as if it were gone. So if one is lost, the space says so only
+/// when the next change needs a gap, or finds one.
 pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
     const PAGES: usize = 24;
     for _ in 0..cx.rounds() {
@@ -651,7 +659,11 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
                     let free = |at: &usize| want.iter().skip(*at).take(pages).all(Option::is_none);
                     let lowest = (0..).find(free).expect("behind all the others");
                     let at = map(cx, &space, None, pages, rights);
-                    assert_eq!(at, Ok(place(lowest)), "not the lowest gap");
+                    assert_eq!(
+                        at,
+                        Ok(place(lowest)),
+                        "what the space says of its lowest gap after step {step}"
+                    );
                     let inside = PAGES.min(lowest + pages);
                     want[lowest.min(inside)..inside].fill(new);
                     // What lies behind the place that this test looks at.
@@ -666,7 +678,11 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
                     let these = &mut want[first..first + pages];
                     let all = these.iter().all(Option::is_some);
                     let answer = if all { Ok(()) } else { Err(MapError::Refused) };
-                    assert_eq!(protect(cx, &space, here, to), answer);
+                    assert_eq!(
+                        protect(cx, &space, here, to),
+                        answer,
+                        "what the space says of a change of rights in step {step}"
+                    );
                     if all {
                         these
                             .iter_mut()
@@ -1012,7 +1028,7 @@ pub fn ids_are_reused_safely(cx: &mut Cx) {
 
 fn a_range_splits_inside_itself() {
     let start = UserVa::END - 8;
-    let range = |at, len| UserRange::new(at, len).expect("in the user half");
+    let range = |at, len| range_of(at, len).expect("in the user half");
     let all = range(start, 8);
     for n in 0..=8 {
         let parts = (range(start, n), range(start + n as u64, 8 - n));
