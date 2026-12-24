@@ -29,7 +29,9 @@ pub struct Entry {
 /// Bare: `x86_64` and `aarch64` are the call's numbers on each CPU.
 #[derive(Clone, Copy, Debug)]
 pub struct Numbered {
+    /// As its man page has it.
     pub name: &'static str,
+    /// Every one of them is there on x86-64.
     pub x86_64: u32,
     /// `None` if only x86-64 has it.
     pub aarch64: Option<u32>,
@@ -38,7 +40,9 @@ pub struct Numbered {
 /// here once for each call that takes it. Whoever writes the call asks [`Features::has`] before it takes one of these.
 #[derive(Clone, Copy, Debug)]
 pub struct Flag {
+    /// Which call takes it.
     pub call: &'static str,
+    /// As the call's man page has it.
     pub name: &'static str,
     /// What the call says to it if the feature is off. `None` if no man page tells, so somebody has to ask a real Linux.
     pub refusal: Option<Errno>,
@@ -56,7 +60,9 @@ macro_rules! features {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Feature { $($(#[doc = $what])+ $feature,)+ }
         impl Feature {
+            /// In the order of the table in `docs/linux.md`.
             pub const ALL: &[Feature] = &[$(Feature::$feature,)+];
+            /// Its name, what it is, and what belongs to it.
             pub const fn entry(self) -> &'static Entry {
                 match self {
                     $(Feature::$feature => const { &Entry {
@@ -297,7 +303,9 @@ pub struct Features(
 /// Something would be on without what it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingNeed {
+    /// This one is on.
     pub feature: Feature,
+    /// And this one is off.
     pub needs: Feature,
 }
 impl fmt::Display for MissingNeed {
@@ -315,6 +323,7 @@ impl Features {
         let off = off.into_iter().fold(0, |all, one| all | one.bit());
         Features(off).whole()
     }
+    /// Whether it is on. That doesn't say that carrick has any of it yet: `docs/linux.md` does.
     #[inline]
     pub const fn has(self, feature: Feature) -> bool {
         self.0 & feature.bit() == 0

@@ -9,6 +9,7 @@ use std::{
 /// One CPU's last words.
 #[derive(Clone, Debug)]
 pub struct Crash {
+    /// Which CPU it was.
     pub cpu: CpuId,
     /// The kernel's own number for the thread that was running.
     pub thread: u64,
@@ -44,6 +45,7 @@ pub struct RegisterFile(pub Vec<(&'static str, u64)>);
 pub struct Wreck {
     /// What ended it, in the words of whoever noticed.
     pub why: String,
+    /// Empty if no CPU had the time to say anything.
     pub crashes: Vec<Crash>,
     /// Those of the CPUs that somebody asked in time.
     pub registers: Vec<(CpuId, RegisterFile)>,

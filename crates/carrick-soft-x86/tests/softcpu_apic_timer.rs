@@ -27,7 +27,7 @@ use carrick_soft_x86::{
     LAPIC_TIMER_DCR_OFFSET, LAPIC_TIMER_ICR_OFFSET, LAPIC_TPR_OFFSET, LAPIC_VERSION_DEFAULT,
     LinearPlacement, LocalApic, MSR_IA32_APIC_BASE, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
     ManualTscClock, MmioHoles, OwnerGeneration, PF_ERR_INSTR, PF_ERR_WRITE, RootGpa,
-    SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftCpuContext, SoftMachine, SoftMachineExit,
+    SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, Selector, SoftCpuContext, SoftMachine, SoftMachineExit,
     SoftMmuMemory, SoftSegment, X86Exception, reg,
 };
 
@@ -4561,7 +4561,7 @@ fn setup_user_and_kernel_machine(
     let ctx = machine.context_mut();
     ctx.gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA);
     ctx.tr = SoftSegment {
-        selector: 0x28,
+        selector: Selector::new(0x28),
         base: DATA_VA + tss_offset,
         limit: 0x67,
         ar: 0x008b,

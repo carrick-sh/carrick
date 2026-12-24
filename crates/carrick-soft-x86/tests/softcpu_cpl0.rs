@@ -16,8 +16,8 @@ use carrick_soft_x86::{
     MSR_IA32_FS_BASE, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR,
     MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_STAR, MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE,
     MmioHoles, MsrCapabilities, MsrError, MsrFile, MsrIndex, OwnerGeneration, RootGpa,
-    SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftCpu,
-    SoftCpuContext, SoftCpuExit, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment,
+    SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, Selector, SoftAccessKind,
+    SoftCpu, SoftCpuContext, SoftCpuExit, SoftMachine, SoftMachineExit, SoftMmuMemory, SoftSegment,
     X86Exception, reg, translate_va,
 };
 
@@ -676,7 +676,10 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
     step_ok(&mut cpu, &mut mem, USER_CODE_VA);
     assert_eq!(cpu.context().cpl, 3);
     assert_eq!(
-        (cpu.context().cs.selector, cpu.context().ss.selector),
+        (
+            cpu.context().cs.selector.bits(),
+            cpu.context().ss.selector.bits()
+        ),
         (0x23, 0x1b)
     );
     assert_eq!(cpu.context().rflags, 0x202);
@@ -1518,12 +1521,18 @@ fn lldt_loads_what_the_gdt_says_of_an_ldt() {
     cpu.context_mut().rip = CODE_VA + 3;
     step_ok(&mut cpu, &mut mem, CODE_VA + 6);
     let ldtr = cpu.context().ldtr;
-    assert_eq!((ldtr.selector, ldtr.base, ldtr.limit), (0x28, table, 0xf));
+    assert_eq!(
+        (ldtr.selector.bits(), ldtr.base, ldtr.limit),
+        (0x28, table, 0xf)
+    );
     assert_eq!(mem.read_gpa(entry, 16), ldt, "nobody marks an LDT as busy");
     cpu.context_mut().gpr[reg::RCX] = 7;
     step_ok(&mut cpu, &mut mem, CODE_VA + 8);
     let ds = cpu.context().ds;
-    assert_eq!((ds.selector, ds.limit, ds.ar), (7, 0xffff_ffff, 0xc0f3));
+    assert_eq!(
+        (ds.selector.bits(), ds.limit, ds.ar),
+        (7, 0xffff_ffff, 0xc0f3)
+    );
     assert_eq!(
         mem.read_u64(data.raw() + 0x400),
         segment | 1 << 40,
@@ -1649,7 +1658,7 @@ fn a_segment_register_takes_what_its_descriptor_allows() {
             }
             assert_eq!(exit, SoftCpuExit::Continue { next_rip: at + 2 }, "{what}");
             let got = [ctx.ss, ctx.ds, ctx.es, ctx.fs, ctx.gs][which as usize / 4];
-            assert_eq!(got.selector, sel, "{what}");
+            assert_eq!(got.selector.bits(), sel, "{what}");
             // No interrupt comes between this and the next instruction, which loads RSP.
             assert_eq!(ctx.interrupt_shadow, which == SS, "{what}");
             let base = if sel & !3 == 0 { 0 } else { 0x1234_5678 };
@@ -1691,8 +1700,8 @@ fn a_program_may_read_segment_registers() {
     enter_cpl3(ctx, USER_CODE_VA);
     ctx.gpr = [all; 16];
     ctx.gpr[reg::RBX] = USER_CODE_VA + 0x1000;
-    (ctx.ds.selector, ctx.es.selector) = (0x11, 0x22);
-    (ctx.fs.selector, ctx.gs.selector) = (0x33, 0x44);
+    (ctx.ds.selector, ctx.es.selector) = (Selector::new(0x11), Selector::new(0x22));
+    (ctx.fs.selector, ctx.gs.selector) = (Selector::new(0x33), Selector::new(0x44));
     let mut at = USER_CODE_VA;
     for len in [2, 2, 3, 3, 3, 3] {
         at += len;
@@ -1750,7 +1759,7 @@ fn a_program_may_ask_what_it_can_do_with_a_segment() {
         let at = if cpl == 0 { CODE_VA } else { USER_CODE_VA };
         cpu.context_mut().gdtr = DescriptorTablePtr::new(0x7f, DATA_VA);
         cpu.context_mut().ldtr = SoftSegment {
-            selector: 0x50,
+            selector: Selector::new(0x50),
             base: DATA_VA + 0x400,
             limit: 8 * 24 - 1,
             ar: 0x82,
@@ -1880,7 +1889,7 @@ fn a_selector_in_memory_is_two_bytes() {
     assert_eq!(gpr[reg::RAX], 0x9300);
     assert_eq!(gpr[reg::RCX], 0xffff_ffff_ffff_9b00);
     assert_eq!(gpr[reg::RSI], 0);
-    assert_eq!(cpu.context().ds.selector, 0x10);
+    assert_eq!(cpu.context().ds.selector.bits(), 0x10);
     for at in [0, 7, 11, 14] {
         cpu.context_mut().gpr[reg::RBX] = DATA_VA + 0xfff;
         cpu.context_mut().rip = CODE_VA + at;

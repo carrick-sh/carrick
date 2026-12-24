@@ -24,6 +24,7 @@ use crate::mmu::{
     SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory, SoftPageFault, SoftSeatError, SoftTlb,
     SoftTlbStats, SoftVcpuSeat, SoftWalker, is_canonical_va,
 };
+use crate::segment::{Ring, Selector};
 use crate::span::{Pieces, Place, Source, Span};
 
 #[derive(Clone, Copy)]
@@ -268,7 +269,7 @@ impl DescriptorTablePtr {
 /// Hidden segment descriptor cache (`CS`, `SS`, `DS`, `ES`, `FS`, `GS`, `LDTR`, `TR`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SoftSegment {
-    pub selector: u16,
+    pub selector: Selector,
     pub base: u64,
     pub limit: u32,
     /// VMX-formatted access rights: bits `[7:0]` = Type/S/DPL/P, bits `[15:12]` = AVL/L/DB/G, bit 16 = unusable.
@@ -281,7 +282,7 @@ impl SoftSegment {
     #[must_use]
     pub const fn unusable() -> Self {
         Self {
-            selector: 0,
+            selector: Selector::new(0),
             base: 0,
             limit: 0,
             ar: Self::UNUSABLE_BIT,
@@ -289,22 +290,21 @@ impl SoftSegment {
     }
 
     /// IA-32e NULL stack segment loaded on an inter-privilege IDT stack switch
-    /// (SDM Vol. 3A §6.14.2), preserving `RPL == DPL == cpl` for VMX guest-state checks.
+    /// (SDM Vol. 3A §6.14.2), preserving `RPL == DPL == CPL` for VMX guest-state checks.
     #[must_use]
-    pub fn null_stack(cpl: u8) -> Self {
-        let rpl = u16::from(cpl & 3);
+    pub fn null_stack(ring: Ring) -> Self {
         Self {
-            selector: rpl,
+            selector: Selector::new(ring.number().into()),
             base: 0,
             limit: 0,
-            ar: Self::UNUSABLE_BIT | (u32::from(cpl & 3) << 5),
+            ar: Self::UNUSABLE_BIT | (u32::from(ring.number()) << 5),
         }
     }
 
     #[must_use]
     pub const fn kernel_code64(selector: u16) -> Self {
         Self {
-            selector: selector & !3,
+            selector: Selector::new(selector & !3),
             base: 0,
             limit: 0xffff_ffff,
             ar: 0xa09b,
@@ -314,7 +314,7 @@ impl SoftSegment {
     #[must_use]
     pub const fn kernel_data(selector: u16) -> Self {
         Self {
-            selector: selector & !3,
+            selector: Selector::new(selector & !3),
             base: 0,
             limit: 0xffff_ffff,
             ar: 0xc093,
@@ -324,7 +324,7 @@ impl SoftSegment {
     #[must_use]
     pub const fn user_code64(selector: u16) -> Self {
         Self {
-            selector: selector | 3,
+            selector: Selector::new(selector | 3),
             base: 0,
             limit: 0xffff_ffff,
             ar: 0xa0fb,
@@ -334,7 +334,7 @@ impl SoftSegment {
     #[must_use]
     pub const fn user_data(selector: u16) -> Self {
         Self {
-            selector: selector | 3,
+            selector: Selector::new(selector | 3),
             base: 0,
             limit: 0xffff_ffff,
             ar: 0xc0f3,
@@ -344,7 +344,7 @@ impl SoftSegment {
     #[must_use]
     pub const fn tss64_busy(selector: u16, base: u64, limit: u32) -> Self {
         Self {
-            selector: selector & !3,
+            selector: Selector::new(selector & !3),
             base,
             limit,
             ar: 0x008b,
@@ -362,8 +362,8 @@ impl SoftSegment {
     }
 
     #[must_use]
-    pub const fn dpl(self) -> u8 {
-        ((self.ar >> 5) & 3) as u8
+    pub const fn dpl(self) -> Ring {
+        Ring::new((self.ar >> 5) as u8)
     }
 
     #[must_use]
@@ -501,6 +501,7 @@ pub struct SoftCpuContext {
     /// Instructions the complex-step helper ran for this CPU.
     complex_steps: u64,
     pub(crate) moved_under_a_block: u64,
+    pub(crate) found_half_way: u64,
     virt_rsp_spill: u64,
     /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
     /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
@@ -687,6 +688,7 @@ impl SoftCpuContext {
             helper_resume: 0,
             complex_steps: 0,
             moved_under_a_block: 0,
+            found_half_way: 0,
             virt_rsp_spill: 0,
             block_uses_simd: 1,
             x87_code_selector: 0,
@@ -707,7 +709,7 @@ impl SoftCpuContext {
             gs: SoftSegment::unusable(),
             ldtr: SoftSegment::unusable(),
             tr: SoftSegment {
-                selector: 0,
+                selector: Selector::new(0),
                 base: 0,
                 limit: 0xffff,
                 ar: 0x008b,
@@ -1116,6 +1118,11 @@ impl SoftCpuContext {
     pub fn moved_under_a_block(&self) -> u64 {
         self.moved_under_a_block
     }
+    /// How often this CPU wanted to translate a page while another one was still making it into code.
+    #[must_use]
+    pub fn found_half_way(&self) -> u64 {
+        self.found_half_way
+    }
 
     /// Instructions that left translated code for the complex-step helper.
     #[must_use]
@@ -1276,9 +1283,9 @@ impl SoftCpuContext {
     /// user-mode stack access for `target_cpl == 3`).
     #[inline]
     #[must_use]
-    pub const fn stack_push_access_mode(&self, target_cpl: u8) -> CpuAccessMode {
+    pub const fn stack_push_access_mode(&self, target_cpl: Ring) -> CpuAccessMode {
         CpuAccessMode {
-            cpl: if target_cpl < 3 {
+            cpl: if target_cpl.number() < 3 {
                 Cpl::Ring0
             } else {
                 Cpl::Ring3
@@ -1305,6 +1312,11 @@ impl SoftCpuContext {
     #[inline]
     pub fn sync_tlb_tag_bits(&mut self) {
         self.tlb_tag_bits = self.tlb.active_tag_bits(self.access_mode());
+    }
+
+    /// The ring that this CPU is in.
+    pub(crate) const fn ring(&self) -> Ring {
+        Ring::new(self.cpl)
     }
 
     #[inline]
@@ -1995,6 +2007,10 @@ fn step_x87(
     // The destination is looked up first, because the instruction pops only if it can store.
     let mut destination = None;
     if memory && store {
+        if wrong!(PopsBeforeItFaults) {
+            // As after `FNINIT`: no register holds anything.
+            ctx.fxsave.0[4] = 0;
+        }
         let span = operand(ctx, ea, len, SoftAccessKind::Write, ip, true)?;
         destination = Some(span.leave());
     } else if memory {

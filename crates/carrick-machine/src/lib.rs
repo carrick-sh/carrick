@@ -11,6 +11,7 @@ mod loader;
 pub mod mistakes;
 mod ram;
 mod roster;
+#[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod wreck;
 
 pub use kick::{AlreadyListening, Kick};
@@ -60,6 +61,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn kick(&self, cpu: CpuId);
     /// How many times the host refused to enter a guest and the backend entered again.
     fn entry_refusals(&self) -> u64;
+    /// How many times a CPU's thread went to another CPU of the host, because the one that it was on kept refusing.
+    fn entry_moves(&self) -> u64;
     /// How many times a CPU came back from the guest, whatever for: also when the backend saw to it and went on by
     /// itself. A refused entry isn't one, because no guest ran.
     fn exits(&self) -> u64;
