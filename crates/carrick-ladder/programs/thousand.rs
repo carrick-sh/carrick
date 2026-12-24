@@ -2,7 +2,8 @@
 #![no_main]
 
 //! A thousand children live at once, each blocked in `read` on the same pipe. Then process 1 closes it, all of them wake, and each
-//! ends with a code that says that it has read the end of the data.
+//! that has read the end of the data ends with a code of its own. Process 1 knows whose code it has to be, by the number that
+//! `fork` gave it.
 
 use core::{arch::asm, panic::PanicInfo};
 
@@ -106,11 +107,11 @@ const SIGCHLD: u64 = 17;
 fn fork() -> u64 {
     must(call(CLONE, [SIGCHLD]))
 }
-/// How some child ended.
-fn end_of_any() -> u32 {
+/// Some child, and how it ended.
+fn end_of_any() -> (u64, u32) {
     let mut status = 0;
-    must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
-    status
+    let child = must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
+    (child, status)
 }
 /// Its reading end, and its writing end.
 fn pipe() -> [u64; 2] {
@@ -130,15 +131,23 @@ fn give(to: u64) -> i64 {
     call(WRITE, [to, b".".as_ptr() as u64, 1])
 }
 
-const CHILDREN: i64 = 1000;
+const CHILDREN: usize = 1000;
+/// Of the child with this place in the row.
+fn code_of(child: usize) -> u32 {
+    1 + child as u32 % 100
+}
 
 extern "C" fn main(_: *const u64) -> ! {
     let (ready, gate) = (pipe(), pipe());
-    for _ in 0..CHILDREN {
-        if fork() == 0 {
+    // What `fork` said, until somebody has waited for that one.
+    let mut all = [0; CHILDREN];
+    for (child, pid) in all.iter_mut().enumerate() {
+        *pid = fork();
+        if *pid == 0 {
             close(gate[1]);
             give(ready[1]);
-            exit(if take(gate[0]) == 0 { 7 } else { 1 })
+            let over = take(gate[0]) == 0;
+            exit(if over { code_of(child).into() } else { 255 })
         }
     }
     let mut alive = 0;
@@ -147,8 +156,18 @@ extern "C" fn main(_: *const u64) -> ! {
     }
     say(b"children that live at once: ", alive);
     close(gate[1]);
-    let ended = (0..CHILDREN).filter(|_| end_of_any() == 7 << 8);
-    say(b"children that ended with 7: ", ended.count() as i64);
+    let ended = (0..CHILDREN).filter(|_| {
+        let (pid, status) = end_of_any();
+        let child = all.iter().position(|one| *one == pid);
+        child.is_some_and(|child| {
+            all[child] = 0;
+            status == code_of(child) << 8
+        })
+    });
+    say(
+        b"children that ended with their own code: ",
+        ended.count() as i64,
+    );
     say(b"the last wait answers ", call(WAIT4, [u64::MAX]));
     exit(0)
 }

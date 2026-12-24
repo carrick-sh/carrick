@@ -9,7 +9,13 @@
 //! - `kill`: sends a line and sleeps, until process 1 kills it.
 //! - `exec`: becomes another program, which is this one with other arguments. That one sends the line.
 //!
-//! All lines go through one pipe, and process 1 collects every end. `storm KIND...` has only these kinds.
+//! All lines go through one pipe, and process 1 collects every end. It knows which child it was by the number that `fork` gave it,
+//! and each child ends with a code that follows from its own number. If the two don't belong together it says so, and ends with 1.
+//!
+//! After every 32 children it reads all that they have said, and waits until nobody is left. So the last of them has to wake it, and
+//! no other one can do that by accident.
+//!
+//! `storm KIND...` has only these kinds.
 //!
 //! `storm places` says where in this file the calls are that should meet each other. Each has only one place, so whoever sees where a
 //! program has left for the kernel knows what it wants there.
@@ -137,7 +143,9 @@ fn close(end: u64) {
 
 const CHILDREN: u64 = 2000;
 /// So many children of process 1 live at once. It has to wait for one then, before it forks again.
-const AT_ONCE: u64 = 16;
+const AT_ONCE: usize = 16;
+/// After so many it waits for all of them.
+const UNTIL_DRY: u64 = 32;
 const SIGKILL: u64 = 9;
 /// What a grandchild ends with. A child ends with less.
 const INHERITED: u64 = 101;
@@ -164,7 +172,7 @@ fn code_of(child: u64) -> u64 {
     child % 100
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Exits,
     LeavesAnOrphan,
@@ -227,9 +235,18 @@ fn child(kind: Kind, number: u64, lines: u64) -> ! {
     exit(code_of(number))
 }
 
+/// A child of process 1 that nobody has waited for.
+#[derive(Clone, Copy)]
+struct Own {
+    /// What `fork` said.
+    pid: u64,
+    kind: Kind,
+    number: u64,
+}
 /// What process 1 has seen.
 #[derive(Default)]
 struct Seen {
+    own: [Option<Own>; AT_ONCE],
     lines: [i64; 6],
     /// All the numbers in them.
     numbers: u64,
@@ -269,12 +286,28 @@ impl Seen {
         self.numbers += number;
         number
     }
+    /// `None` if there are as many as there may be.
+    fn room(&mut self) -> Option<&mut Option<Own>> {
+        self.own.iter_mut().find(|own| own.is_none())
+    }
     /// Waits for whoever ends next. The answer of the call.
     fn end(&mut self) -> i64 {
         let mut end = 0u32;
         let answer = call::<WAIT4>(&[u64::MAX, &raw mut end as u64]);
         if answer > 0 {
             let code = u64::from(end >> 8);
+            let mut all = self.own.iter_mut();
+            let own = all.find(|own| own.is_some_and(|own| own.pid == answer as u64));
+            let right = match own.and_then(Option::take) {
+                Some(own) if own.kind == IsKilled => u64::from(end) == SIGKILL,
+                Some(own) => u64::from(end) == code_of(own.number) << 8,
+                None => u64::from(end) == INHERITED << 8,
+            };
+            if !right {
+                say(b"not how this one ended: ", answer);
+                say(b"  its status would be ", end.into());
+                exit(1)
+            }
             if u64::from(end) == SIGKILL {
                 self.killed += 1;
             } else if code == INHERITED {
@@ -286,9 +319,15 @@ impl Seen {
         }
         answer
     }
-    /// How many of its own children process 1 has collected.
-    fn collected(&self) -> u64 {
-        (self.ended + self.killed) as u64
+    /// Reads until it has so many lines, and then waits until so many have ended.
+    fn all(&mut self, lines: u64, sent: i64) {
+        while self.lines.iter().sum::<i64>() < sent {
+            self.line(lines);
+        }
+        // Each has said one line.
+        while self.ended + self.killed + self.inherited < sent {
+            must(self.end());
+        }
     }
 }
 
@@ -297,12 +336,18 @@ fn storm(kinds: &[Kind]) -> ! {
     let mut seen = Seen::default();
     let mut sent = 0;
     for (number, &kind) in (0..CHILDREN).zip(kinds.iter().cycle()) {
-        while number - seen.collected() == AT_ONCE {
+        if number % UNTIL_DRY == 0 {
+            seen.all(lines[0], sent)
+        }
+        while seen.room().is_none() {
             must(seen.end());
         }
-        let it = fork();
-        if it == 0 {
+        let pid = fork();
+        if pid == 0 {
             child(kind, number, lines[1])
+        }
+        if let Some(room) = seen.room() {
+            *room = Some(Own { pid, kind, number })
         }
         sent += match kind {
             LeavesAnOrphan => 2,
@@ -311,18 +356,11 @@ fn storm(kinds: &[Kind]) -> ! {
         if matches!(kind, IsKilled) {
             // Once it sleeps, or a little before.
             while seen.line(lines[0]) != number {}
-            must(call::<KILL>(&[it, SIGKILL]));
+            must(call::<KILL>(&[pid, SIGKILL]));
         }
     }
-    while seen.lines.iter().sum::<i64>() < sent {
-        seen.line(lines[0]);
-    }
-    let last = loop {
-        let answer = seen.end();
-        if answer < 0 {
-            break answer;
-        }
-    };
+    seen.all(lines[0], sent);
+    let last = seen.end();
     let words: [&[u8]; 6] = [
         b"lines of children: ",
         b"lines of children that leave one: ",
