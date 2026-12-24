@@ -52,6 +52,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 /// let _ = BlockMemory {
 ///     read_tlb: None,
 ///     write_tlb: None,
+///     code: None,
 /// };
 /// ```
 #[derive(Default)]
