@@ -1,6 +1,6 @@
 //! Free memory, linked through itself, and the poison in the rest of it.
-use carrick_wire::{check, wrong};
-use core::ptr::NonNull;
+use carrick_wire::{check, low_byte, wrong};
+use core::{ptr::NonNull, slice};
 
 /// The first bytes of a free piece.
 struct Link {
@@ -116,7 +116,8 @@ unsafe fn write(piece: NonNull<Link>, next: Option<NonNull<Link>>, before: Optio
     unsafe { piece.write(link) }
 }
 
-const POISON: usize = 0xf4ee_dead_f4ee_dead;
+/// All its bytes are the same, so that one call fills a whole run. No pointer looks like it.
+const POISON: usize = 0xf4f4_f4f4_f4f4_f4f4;
 const WRITTEN: &str = "PAGE: somebody wrote to memory after it was given back";
 
 /// Fills what nobody has, so that whoever still writes there is found out. Only in test builds.
@@ -127,10 +128,8 @@ const WRITTEN: &str = "PAGE: somebody wrote to memory after it was given back";
 /// Bare: a count of bytes.
 pub(crate) unsafe fn poison(piece: NonNull<u8>, len: usize) {
     if cfg!(debug_assertions) {
-        for i in (0..len).step_by(8) {
-            // SAFETY: the caller's.
-            unsafe { piece.add(i).cast().write(POISON) }
-        }
+        // SAFETY: the caller's.
+        unsafe { piece.write_bytes(low_byte(POISON as u64), len) }
     }
 }
 /// Nobody has written there since. Before anything else is, and only in test builds.
@@ -141,11 +140,15 @@ pub(crate) unsafe fn poison(piece: NonNull<u8>, len: usize) {
 /// Bare: a count of bytes.
 pub(crate) unsafe fn check_poison(piece: NonNull<u8>, len: usize) {
     if cfg!(debug_assertions) {
-        for i in (0..len).step_by(8) {
-            #[expect(clippy::disallowed_methods, reason = "it looks for a wrong write")]
-            // SAFETY: the caller's.
-            let word = unsafe { piece.add(i).cast::<usize>().read_volatile() };
-            check(word == POISON, WRITTEN)
-        }
+        let (first, n) = (piece.cast::<usize>(), len / size_of::<usize>());
+        #[expect(clippy::disallowed_methods, reason = "it looks for a wrong write")]
+        // SAFETY: the caller's.
+        let words = unsafe { slice::from_raw_parts(first.as_ptr(), n) };
+        // Each word is as the one before it. Miri compares all of them at once, and takes minutes one by one.
+        let whole = match (words.split_first(), words.split_last()) {
+            (Some((first, rest)), Some((_, most))) => *first == POISON && rest == most,
+            _ => true,
+        };
+        check(whole, WRITTEN)
     }
 }
