@@ -20,14 +20,26 @@ It gets its arguments, its environment and 16 random bytes, as on Linux. It runs
 root. Its stack doesn't grow.
 
 A page of its memory is there once the program touches it, so it may have more than the
-machine. Only a single writable part that is larger than the whole machine is refused,
-with `StartError::NoMemory`. Linux 7.0 does the same.
+machine. A program isn't started, with `StartError::NoMemory`, if
+
+- a single writable part is larger than the whole machine,
+- there is no memory for what its file brings along,
+- or its parts leave no room for a stack.
+
+Linux starts a program with too large a part, or without room for a stack, and then kills
+it.
 
 Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
 
-A program with a C library starts, but doesn't get far: `mmap` and `brk` aren't written
-yet. Five were tried on x86-64, with musl and Rust's standard library, and each ended
-with SIGSEGV. For arm64 there is no record of a try.
+How far a program with a C library gets depends on the library, because `mmap` and
+`brk` aren't written yet:
+
+- **C with musl:** nobody has run one on carrick. On real Linux, with only the calls
+  below allowed, one that calls `printf` runs to its end.
+- **C with glibc:** nobody has run one on carrick. On real Linux, with only the calls
+  below allowed, it gives up before `main`.
+- **Rust's standard library with musl:** five were run on carrick on x86-64, and each
+  ended with SIGSEGV.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
 
@@ -59,8 +71,8 @@ These work:
 | `dup` | both | All of it |
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
-| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. ENOSYS for `O_ASYNC` and `O_DIRECT` on an output, for `O_NOATIME`, for locks, and for the other commands that Linux knows |
-| `fstat` | both | An output is a pipe that belongs to root. All times are 1970 |
+| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. ENOSYS for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on an output that is a pipe, for locks, and for the other commands that Linux knows |
+| `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
@@ -121,7 +133,7 @@ the table above.
 | **Zeros around the parts of a program** | A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there | A part is mapped as if it were alone. The specification leaves this open |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
-| **An output is always a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal | A container's output is one under Docker too |
+| **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **A pipe can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -133,7 +145,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **No SIGPIPE** | If nobody reads its output any more, `write` answers EPIPE, and the program goes on. Linux also sends a signal, which ends most programs |
 | **No memory left** | The program that touches a new page then is ended, and you get `How::OutOfMemory`. Linux chooses which program to end, and that may be another one |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`. Linux runs it, and gives the page the rights of the last part |
-| **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`. Linux runs some of these. The other way round, Linux 6.12 on x86-64 kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
+| **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
 | **A full disk** | With `Stdio::Inherit` into a file, a `write` succeeds before the bytes are on the disk. If that fails, a later `write` answers EIO, whatever the reason was. If there is no later one, the program never hears of it. On Linux the `write` itself answers ENOSPC |
 | **Code that may only be executed** | A program can read it. On Linux that is a fault, if the CPU can tell the two apart |
 | **Old ways into the kernel on x86-64** | `int 0x80`, a jump to 32-bit code, and a call into the vsyscall page each end the program with SIGSEGV. Linux takes all three |

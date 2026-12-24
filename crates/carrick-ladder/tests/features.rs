@@ -4,8 +4,9 @@ use carrick_ladder::{
     alone::alone,
     fake_cpu::{Host, Step},
     hosted::{EXITED, PAGE, Slow, boot_linux, launch_as, linux_payload, stop},
+    programs::WRITTEN,
 };
-use carrick_linux_abi::{Answer, Errno, Feature, Features, LINUX, x86_64};
+use carrick_linux_abi::{Answer, Call, Errno, Feature, Features, LINUX, x86_64};
 use carrick_wire::{Count, News, StartError, Writer};
 
 fn payload(features: Features, steps: &[Step]) -> Vec<u8> {
@@ -66,6 +67,26 @@ fn a_call_that_is_off_is_no_gap() {
         // What nobody knows is still a gap.
         let nobodys = asks_for([0x7fff]);
         assert_eq!(count(without(Feature::ALL), &nobodys), 1, "nobody's call");
+        stop(host)
+    })
+}
+/// Whatever is on the list of calls that work does something. Without this, a name on that list and in `docs/linux.md`
+/// would be enough. Each call gets a first argument that is senseless, so most of them only find that out.
+#[test]
+fn a_call_that_works_is_no_gap() {
+    alone("a_call_that_works_is_no_gap", || {
+        let mut host = boot_linux(2);
+        let end = Step::Call([x86_64::SYS_EXIT_GROUP.into(), 0, 0]);
+        // `exit_group` is in every program anyway.
+        for (job, call) in (1..).zip(WRITTEN.iter().filter(|call| **call != Call::ExitGroup)) {
+            let (n, _) = x86_64::CALLS
+                .iter()
+                .find(|(_, one)| one == call)
+                .expect("x86-64 has all of them");
+            let steps = [Step::Call([(*n).into(), u64::MAX, 0]), end];
+            let gaps = missing(&mut host, job, Features::default(), &steps);
+            assert_eq!(gaps, 0, "nobody has written {call:?}");
+        }
         stop(host)
     })
 }
