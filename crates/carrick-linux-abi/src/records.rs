@@ -160,6 +160,51 @@ impl FromArg for ArchPrctl {
     }
 }
 
+/// What prctl(2) may be asked for. It has some 70 options, and we have written two. Linux says EINVAL to one that it doesn't
+/// know. We can't tell that from one that it knows, so whoever asks for another hears that it's unwritten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessOption {
+    /// `PR_GET_DUMPABLE`
+    LeavesACore,
+    /// `PR_SET_DUMPABLE`
+    SetLeavesACore,
+    Another,
+}
+impl OnlyHere for ProcessOption {}
+impl FromAnyArg for ProcessOption {
+    fn from_any_arg(raw: u64) -> Self {
+        match low_half(raw) {
+            3 => ProcessOption::LeavesACore,
+            4 => ProcessOption::SetLeavesACore,
+            _ => ProcessOption::Another,
+        }
+    }
+}
+/// Whether a process may leave a core file, as it says itself. Linux has a third answer, for programs that change their user, and
+/// nobody can ask for that one: prctl(2). All 64 bits count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeavesACore {
+    No,
+    Yes,
+}
+impl OnlyHere for LeavesACore {}
+impl FromArg for LeavesACore {
+    fn from_arg(raw: u64) -> Option<Self> {
+        match raw {
+            0 => Some(LeavesACore::No),
+            1 => Some(LeavesACore::Yes),
+            _ => None,
+        }
+    }
+}
+impl From<LeavesACore> for Answer {
+    fn from(leaves: LeavesACore) -> Answer {
+        Answer::number(match leaves {
+            LeavesACore::No => 0,
+            LeavesACore::Yes => 1,
+        })
+    }
+}
 /// What getrandom(2) may be asked for: `GRND_NONBLOCK` (1), `GRND_RANDOM` (2), and `GRND_INSECURE` (4), which the man page
 /// doesn't have yet. Anything else is EINVAL, and so are the last two together.
 ///

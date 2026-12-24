@@ -37,6 +37,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Mprotect,
     Call::Getrandom,
     Call::ArchPrctl,
+    Call::Prctl,
     Call::RtSigaction,
     Call::RtSigprocmask,
     Call::RtSigpending,
@@ -709,10 +710,7 @@ pub fn unfinished(arch: TargetArch) -> impl Iterator<Item = &'static str> {
 const UNFINISHED: &[&str] = &[
     "waits",
     "clones",
-    "signals",
     "orders",
-    "strikes",
-    "targets",
     "ctrel0",
     "mailboxregs",
     "nativex18",

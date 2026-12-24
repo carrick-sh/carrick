@@ -9,6 +9,13 @@ carrick_wire::mistakes! {
     /// A program asks about a number that nobody has, and hears that carrick can't say.
     NobodyIsSomebody => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "carrick's answers to"];
+    /// A program says that it leaves no core file, a signal ends it, and carrick admits that it hasn't written one.
+    NoCoreIsCountedToo => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
+    /// A program says that it leaves no core file, and its child may leave one.
+    AChildLeavesACore => ["carrick-ladder a_child_begins_as_its_parent_is" says "carrick's answers to"];
+    /// A program says that it leaves no core file, and the next one in its process has said so too.
+    ANewProgramLeavesNoCore => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep"
+        says "carrick's answers to"];
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
         says "carrick's answers to"];

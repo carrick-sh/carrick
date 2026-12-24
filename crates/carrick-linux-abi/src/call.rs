@@ -60,6 +60,7 @@ pub enum Call {
     // What a C library does before `main`.
     /// Only x86-64 has it.
     ArchPrctl,
+    Prctl,
     SetTidAddress,
     SetRobustList,
     GetRobustList,
@@ -125,6 +126,7 @@ pub mod x86_64 {
         SYS_GETPPID = 110 => Getppid,
         SYS_RT_SIGPENDING = 127 => RtSigpending,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
+        SYS_PRCTL = 157 => Prctl,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
         SYS_TKILL = 200 => Tkill,
@@ -201,6 +203,7 @@ pub mod aarch64 {
         SYS_RT_SIGPENDING = 136 => RtSigpending,
         SYS_UNAME = 160 => Uname,
         SYS_UMASK = 166 => Umask,
+        SYS_PRCTL = 167 => Prctl,
         SYS_GETPID = 172 => Getpid,
         SYS_GETPPID = 173 => Getppid,
         SYS_GETTID = 178 => Gettid,

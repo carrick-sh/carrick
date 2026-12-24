@@ -100,6 +100,7 @@ where
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 
         Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
+        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
         Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),

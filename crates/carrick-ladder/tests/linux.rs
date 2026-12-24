@@ -1047,6 +1047,34 @@ fn a_umask_is_remembered() {
     everywhere([all.case()]);
 }
 
+/// `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE`
+const CORE: u64 = 3;
+const SET_CORE: u64 = 4;
+/// prctl(2): whether a program leaves a core file, `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`. Only 0 and 1 will do, with all 64 bits.
+/// Of the option only the lower half counts.
+#[test]
+fn a_program_says_whether_it_leaves_a_core() {
+    let mut all = Steps::default();
+    all.call(host::SYS_PRCTL, [CORE, 9, 9, 9, 9], 1);
+    let mut now = 1;
+    for (new, answer) in [
+        (2, EINVAL),
+        (0, 0),
+        (2, EINVAL),
+        (MINUS, EINVAL),
+        (HIGH, EINVAL),
+        (HIGH | 1, EINVAL),
+        (0, 0),
+        (1, 0),
+    ] {
+        all.call(host::SYS_PRCTL, [SET_CORE, new, 9, 9, 9], answer);
+        if answer == 0 {
+            now = new as i64
+        }
+        all.call(host::SYS_PRCTL, [HIGH | CORE], now);
+    }
+    everywhere([all.case()]);
+}
 /// Whatever a program has said before a fork, its child has too, but for the robust list: fork(2), umask(2), getrlimit(2),
 /// sigaltstack(2). And each has a copy: what the child says then, its parent never hears.
 ///
@@ -1075,6 +1103,7 @@ fn a_child_begins_as_its_parent_is() {
         all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
         all.finds(old, &[robust, 24]);
         all.call(host::SYS_UMASK, [0o77], 0o77);
+        all.call(host::SYS_PRCTL, [CORE], 0);
         dup(&mut all, EMFILE);
         all
     };
@@ -1091,6 +1120,7 @@ fn a_child_begins_as_its_parent_is() {
     }
     all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
     all.call(host::SYS_UMASK, [0o77], 0o22);
+    all.call(host::SYS_PRCTL, [SET_CORE, 0], 0);
     dup(&mut all, 3);
 
     let mut child = holds(0);
@@ -1106,6 +1136,7 @@ fn a_child_begins_as_its_parent_is() {
     }
     child.call(host::SYS_SET_ROBUST_LIST, [old, 24], 0);
     child.call(host::SYS_UMASK, [0], 0o77);
+    child.call(host::SYS_PRCTL, [SET_CORE, 1], 0);
     dup(&mut child, 4);
     dup(&mut child, EMFILE);
     all.child(child, 0);
@@ -1146,6 +1177,7 @@ fn a_new_program_keeps_what_linux_lets_it_keep() {
     }
     all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
     all.call(host::SYS_UMASK, [0o77], 0o22);
+    all.call(host::SYS_PRCTL, [SET_CORE, 0], 0);
     all.call(host::SYS_DUP, [0], 3);
 
     all.again();
@@ -1166,6 +1198,7 @@ fn a_new_program_keeps_what_linux_lets_it_keep() {
     all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
     all.finds(old, &[0, 24]);
     all.call(host::SYS_UMASK, [0], 0o77);
+    all.call(host::SYS_PRCTL, [CORE], 1);
     all.call(host::SYS_DUP, [0], EMFILE);
     everywhere([all.case()]);
 }

@@ -159,6 +159,8 @@ const KILL: u64 = 62;
 const FCNTL: u64 = 72;
 const UMASK: u64 = 95;
 const GETPPID: u64 = 110;
+const PRCTL: u64 = 157;
+const SET_LEAVES_A_CORE: u64 = 4;
 const SIGALTSTACK: u64 = 131;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
@@ -963,7 +965,7 @@ fn an_orphan_that_had_ended_is_heard() {
         assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
-/// SIGQUIT ends a process, and it may leave a core file: `RLIMIT_CORE`. Linux writes one and says so in the status, core(5), and
+/// SIGQUIT ends a process, and it may leave a core file, if `RLIMIT_CORE` and `PR_SET_DUMPABLE` let it. Linux writes one and says so in the status, core(5), and
 /// we do neither. So that is counted. Nobody counts a process that may not leave one, or a signal that never does.
 #[test]
 fn a_core_that_nobody_writes_is_counted() {
@@ -973,7 +975,7 @@ fn a_core_that_nobody_writes_is_counted() {
     let segv = Signal::SIGSEGV.get().into();
     alone("a_core_that_nobody_writes_is_counted", || {
         let mut one = OneByOne::new();
-        let got = [0, u64::MAX].map(|longest| {
+        let got = [(0, 1), (u64::MAX, 1), (u64::MAX, 0)].map(|(longest, leaves)| {
             let fault = (Step::Load(NOWHERE), segv);
             [sends(SIGQUIT), sends(SIGTERM), fault].map(|(ends, status)| {
                 let mut all = Family::new();
@@ -983,13 +985,14 @@ fn a_core_that_nobody_writes_is_counted() {
                 let begins = all.here();
                 all.puts(&[longest, u64::MAX]);
                 all.does(limit(CORE, TAKES, 0));
+                all.asks([PRCTL, SET_LEAVES_A_CORE, leaves], ().into());
                 all.forks(child, CHILD);
                 all.waits_for_one_that(CHILD, status);
                 all.ends();
                 one.gaps_of(&all, begins)
             })
         });
-        assert_eq!(got, [[0, 0, 0], [1, 0, 1]], "cores were counted");
+        assert_eq!(got, [[0, 0, 0], [1, 0, 1], [0, 0, 0]], "cores were counted");
         stop(one.host)
     })
 }

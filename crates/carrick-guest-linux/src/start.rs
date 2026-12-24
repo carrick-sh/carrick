@@ -13,8 +13,8 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ArchPrctl, ByteCount, Errno, GetrandomFlags, Limit, Limits, Resource, Rlimit, RobustList, Tid,
-    UtsText, Utsname, Whom, Word,
+    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, LeavesACore, Limit, Limits, ProcessOption,
+    Resource, Rlimit, RobustList, Tid, UtsText, Utsname, Whom, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -23,6 +23,13 @@ use core::ffi::CStr;
 
 pub(crate) struct OfProcess<S: Sys> {
     limits: Locked<AllLimits, ObjectL, S>,
+    core: Locked<Core, ObjectL, S>,
+}
+/// What the process has said about its core file. At first it leaves one, if the limit for it lets it.
+struct Core(LeavesACore);
+impl Law for Core {
+    /// Either will do.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 struct AllLimits(Limits);
 impl Law for AllLimits {
@@ -44,12 +51,20 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
         self.limits.with(at, |all, _| all.0.of(of))
     }
-    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, core(5).
+    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, prctl(2), core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
-        self.limits
-            .with(at, |all, _| all.0.of(Resource::Core).soft != Limit(0))
+        let says = self.core.with(at, |now, _| now.0);
+        let may = says == LeavesACore::Yes || wrong!(NoCoreIsCountedToo);
+        may && self.limit(at, Resource::Core).soft != Limit(0)
     }
-    /// For a child: getrlimit(2).
+    /// For the next program. It may leave a core file again, whatever the old one has said. No man page says so, but real Linux
+    /// does. Its limits stay: getrlimit(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ANewProgramLeavesNoCore) {
+            self.core.with(at, |now, _| now.0 = LeavesACore::Yes)
+        }
+    }
+    /// For a child: getrlimit(2). That it has what its parent has said about a core file is in no man page, but real Linux says so.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasTheFirstLimits) {
             return OfProcess::default();
@@ -58,14 +73,22 @@ impl<S: Sys> OfProcess<S> {
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let limits = Locked::new(AllLimits(limits));
-        OfProcess { limits }
+        let mut core = self.core.with(at, |now, _| now.0);
+        if wrong!(AChildLeavesACore) {
+            core = LeavesACore::Yes
+        }
+        OfProcess {
+            limits: Locked::new(AllLimits(limits)),
+            core: Locked::new(Core(core)),
+        }
     }
 }
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {
-        let limits = Locked::new(AllLimits(Limits::new(first_limit)));
-        OfProcess { limits }
+        OfProcess {
+            limits: Locked::new(AllLimits(Limits::new(first_limit))),
+            core: Locked::new(Core(LeavesACore::Yes)),
+        }
     }
 }
 /// The limits that a program begins with: what the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
@@ -179,6 +202,33 @@ where
         }
         ArchPrctl::Cpuid | ArchPrctl::States | ArchPrctl::ShadowStack => Err(Early::Unwritten),
     }
+}
+arguments! {
+    pub(crate) struct PrctlArgs {
+        option: ProcessOption,
+        with: Arg,
+    }
+}
+/// prctl(2), but only for `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`. Linux doesn't look at the arguments that these don't need.
+///
+/// There is no core file yet. So this only says whether carrick has to admit that: `ends_of` in `signal.rs`.
+pub(crate) fn prctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PrctlArgs,
+) -> Result<Answer, Early> {
+    let PrctlArgs { option, with } = args;
+    let (option, with) = (option.read(), with.read());
+    let core = &me.process.start.core;
+    Ok(match option {
+        ProcessOption::LeavesACore => core.with(&mut cx.at, |now, _| now.0).into(),
+        ProcessOption::SetLeavesACore => {
+            let new = with.read(Errno::EINVAL)?;
+            core.with(&mut cx.at, |now, _| now.0 = new);
+            ().into()
+        }
+        ProcessOption::Another => return Err(Early::Unwritten),
+    })
 }
 arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }
