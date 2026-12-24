@@ -843,8 +843,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("regroup", Lacks::As(Form::First)),
     ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("wait4-last-signals", Lacks::As(Form::First)),
 ];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
