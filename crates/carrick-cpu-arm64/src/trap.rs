@@ -49,7 +49,9 @@ pub(crate) fn from_user(syndrome: u64, address: u64, sp: u64) -> Option<Trap> {
 /// itself. The space, and that a CPU with FEAT_IDST reports each such read like this: DDI 0601, `ID_AA64MMFR2_EL1.IDS`.
 /// `carrick_wire::arm64` has every backend look for that.
 fn reads_id(syndrome: u64) -> Option<ReadsId> {
-    let field = |from: u32, bits: u32| syndrome >> from & ((1 << bits) - 1);
+    // What the class says is in the lowest 25 bits.
+    let details = (syndrome & 0x1ff_ffff) as u32;
+    let field = |from: u32, bits: u32| details >> from & ((1 << bits) - 1);
     let is_read = field(0, 1) == 1 || wrong!(AWriteIsARead);
     // The syndrome has the five numbers of a register in an order of its own: DDI 0601, `ESR_EL1`, "ISS encoding for an
     // exception from MSR, MRS, or System instruction execution in AArch64 state".
@@ -63,8 +65,8 @@ fn reads_id(syndrome: u64) -> Option<ReadsId> {
     let describes = op0 == 3 && matches!(op1, 0 | 1 | 3) && crn == 0 && crm < 8;
     let register = op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2;
     (is_read && describes).then_some(ReadsId {
-        from: IdRegister(register as u32),
-        into: field(5, 5) as u8,
+        from: IdRegister(register),
+        into: (details >> 5 & 0x1f) as u8,
     })
 }
 fn refused(syndrome: u64, va: u64, access: Access) -> Option<Trap> {

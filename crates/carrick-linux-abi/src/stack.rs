@@ -173,10 +173,12 @@ impl<'a> FirstStack<'a> {
 
         to(bytes_of(&(args(self.payload).count() as u64)))?;
         self.lists(Word(first), &mut to)?;
-        let about = self.about(Word(random_at), Word(platform_at));
-        let about = about.map(|(key, value)| Aux { key, value });
-        for entry in self.can.entries().chain(about) {
+        for entry in self.can.entries() {
             to(bytes_of(&entry))?;
+        }
+        for (key, value) in &self.about(Word(random_at), Word(platform_at)) {
+            let (key, value) = (*key, *value);
+            to(bytes_of(&Aux { key, value }))?;
         }
         to(zeros(self.zeros))?;
         to(&self.random)?;
