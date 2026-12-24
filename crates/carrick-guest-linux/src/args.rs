@@ -291,14 +291,11 @@ impl TextList {
             let all = [Word::ZERO; Texts::AT_ONCE];
             return Ok(Texts { all, n });
         };
-        let bytes = |n: usize| n.checked_mul(size_of::<Word>());
-        let before = bytes(which.start).ok_or(NOT_THERE)?;
-        let len = bytes(n).ok_or(NOT_THERE)?;
-        let from = first.0.checked_add(before as u64).ok_or(NOT_THERE)?;
-        let from = range(from, len).ok_or(NOT_THERE)?;
+        let from = pointers(first, which.start, n).ok_or(NOT_THERE)?;
+        let mut from = Transfer::new(space, from);
         let all = received(|to| {
-            let to = must(to.part(0, len), "no more than there is room for");
-            Transfer::new(space, from).get(at, me, &to)
+            let to = to.part(0, from.left());
+            from.get(at, me, &must(to, "no more than there is room for"))
         })?;
         Ok(Texts { all, n })
     }
@@ -310,7 +307,8 @@ impl TextList {
         let first = self.first.as_ref().map_or(0, |first| first.0);
         let before = (from as u64).saturating_mul(size_of::<Word>() as u64);
         let left = left_in_its_page(first.saturating_add(before));
-        let n = (left / size_of::<Word>()).clamp(1, Texts::AT_ONCE);
+        let n = left.checked_div(size_of::<Word>()).unwrap_or(1);
+        let n = n.clamp(1, Texts::AT_ONCE);
         from..from.saturating_add(n)
     }
 }
@@ -331,7 +329,7 @@ impl Texts {
     /// So many cross the kernel's own stack at once.
     ///
     /// Bare: a count of pointers.
-    pub(crate) const AT_ONCE: usize = 64;
+    pub(crate) const AT_ONCE: usize = 16;
     fn all(&self) -> &[Word] {
         must(self.all.get(..self.n), "at most all of them")
     }
@@ -351,7 +349,16 @@ impl Texts {
 const NOT_THERE: AccessError = AccessError::Fault { done: 0 };
 /// Bare: an address as a program passed it, and a count of bytes.
 fn left_in_its_page(at: u64) -> usize {
-    PAGE.saturating_sub(index(at % PAGE as u64))
+    let into = at.checked_rem(PAGE as u64).map_or(0, index);
+    PAGE.saturating_sub(into)
+}
+/// Where so many pointers of a list are, from the `start`-th on. `None` if they aren't all in the user half.
+///
+/// Bare: two counts of pointers.
+fn pointers(first: &Arg, start: usize, n: usize) -> Option<UserRange> {
+    let bytes = |n: usize| n.checked_mul(size_of::<Word>());
+    let from = first.0.checked_add(bytes(start)? as u64)?;
+    range(from, bytes(n)?)
 }
 /// `None` if it isn't all in the user half.
 ///

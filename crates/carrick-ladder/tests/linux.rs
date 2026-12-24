@@ -579,7 +579,7 @@ mod on_carrick {
     };
 
     /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 2] = [Named::Write, Named::ExitGroup];
+    const WRITTEN: [Named; 3] = [Named::Write, Named::ExitGroup, Named::Execve];
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);

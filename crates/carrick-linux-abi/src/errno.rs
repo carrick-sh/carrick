@@ -23,13 +23,13 @@ macro_rules! errors {
     ($($name:ident = $number:literal,)+) => {
         impl Errno { $(pub const $name: Errno = Errno($number);)+ }
         /// Each error as a type, for a declaration that says which one a call answers to an argument that means nothing.
+        #[expect(
+            clippy::upper_case_acronyms,
+            reason = "these are the names that every man page has for them"
+        )]
         pub mod or {
             use super::{Errno, Refusal};
-            $(#[expect(
-                clippy::upper_case_acronyms,
-                reason = "these are the names that every man page has for them"
-            )]
-            #[doc = concat!("[`Errno::", stringify!($name), "`]")]
+            $(#[doc = concat!("[`Errno::", stringify!($name), "`]")]
             pub enum $name {}
             impl Refusal for $name {
                 const WHY: Errno = Errno::$name;

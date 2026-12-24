@@ -1369,13 +1369,16 @@ pub enum Status { Exited(ExitCode), Signalled(Signal) }      // from an `End`
 *Files:* `crates/carrick-linux-abi/src/{payload,program}.rs`. *Depends on:* 1.0a. It adds `carrick-elf` to its row.
 
 ```rust
-record! { struct Head { args: u32, env: u32, program_len: u64, } }          // then the strings, each with its zero, then the program
-pub struct Payload<'a> { strings: Cursor<'a>, args: u32, env: u32, pub program: &'a [u8] }
+record! { struct Head { args: u32, env: u32, features: FeatureWord, files: u64, } }   // then the strings, each with its zero, then the files
+record! { struct FileHead { may: May, len: u64, } }                         // then its path with a zero, then its bytes
+pub struct File<'a> { pub path: &'a CStr, pub runs: bool, pub bytes: &'a [u8] }
+pub struct Payload<'a> { pub features: Features, pub program: File<'a>, /* the strings, the files */ }   // the first file is the program
 impl<'a> Payload<'a> {                                                      // one definition for both sides
     pub fn read(from: &'a [u8]) -> Option<Payload<'a>>;                     // `None` if anything is missing or left over
     pub fn args(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;         pub fn env(&self) -> impl Iterator<Item = &'a CStr> + use<'a>;
-    pub fn len(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Option<usize>;       // what `write` needs
-    pub fn write(args: &[&CStr], env: &[&CStr], program: &[u8], into: &mut [u8]) -> Option<usize>;
+    pub fn files(&self) -> impl Iterator<Item = File<'a>> + use<'a>;        // since F5: what `execve` finds
+    pub fn len(args: &[&CStr], env: &[&CStr], files: &[File]) -> Option<usize>;       // what `write` needs
+    pub fn write(features: Features, args: &[&CStr], env: &[&CStr], files: &[File], into: &mut [u8]) -> Option<usize>;
 }
 pub struct Program<'a> { pub entry: UserVa, elf: Elf<'a> }
 pub struct Part<'a> { pub at: UserVa, pub bytes: &'a [u8], pub pages: VaRange, pub rights: Option<Rights> }
@@ -1416,7 +1419,7 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 | the parts leave no room for a stack | `load.rs`, when it looks for a place, but such a program is too big for any machine that we have, so `Space::map` says it first | `NoMemory` |
 | code is in the last page of the user half | nobody has to: the stack goes below it | it runs, as on Linux |
 | there are no arguments | `stack.rs` | the program gets one that is empty, as on Linux |
-| a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` brings it in slice 3 with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |
+| a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` has it, with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |
 | two parts share a page | `Program::parse` | `SharedPage`, so that the embedder hears of the first real one |
 
 *Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself, and then it runs), `a_stack_ends_at_a_hole` (parts with any rights or none, and a stack that may run or not). Both read every byte of every part, and try on each page whether a program can read it, write it and run it. They try that on the stack too, up to the page with `sp`. Then `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`, `ranges_meet_where_both_have_a_page`; on Linux, `a_program_finds_what_linux_gives_it`, `a_launch_may_have_a_longer_string_than_execve`, `a_stack_runs_only_if_the_file_says_so` and `the_cpu_has_the_name_that_linux_gives_it`. *Planted:* `EveryPartRuns`, `NoRightsIsForgotten`, `StackAlwaysRuns`, `StackNeverRuns`, `NoHoleBelow`. **1.5b (C)** is the rest.

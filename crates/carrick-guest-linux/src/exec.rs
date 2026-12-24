@@ -28,7 +28,7 @@
 //!   another place in its page than in the file's;
 //! - no part at all, or an entry where nothing is or nothing may run.
 use crate::{
-    LinuxRegs, Strings, Text, TextList,
+    LinuxRegs, Start, Strings, Text, TextList,
     args::{Texts, not_copied},
     arguments,
     linux::{Early, LinuxThread},
@@ -100,16 +100,7 @@ where
         env: args.env.read(),
     };
     let told = lists.measure(cx, path)?;
-    let program = parse::<S>(file.bytes).map_err(not_started)?;
-
-    let space = Space::new(&mut cx.at).or(Err(Errno::ENOMEM))?;
-    let stack = first_stack(cx, told, path, &program).map_err(not_started)?;
-    let mut strings = Again::new(&cx.space, &lists, told);
-    let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
-    let start = start.map_err(|why| match why {
-        Failed::New(why) => not_started(why),
-        Failed::Old(why) => not_copied(cx, why).into(),
-    })?;
+    let (space, start) = new_program(cx, &file, &lists, told)?;
 
     let sole = cx.narrow().or(Err(Early::Dying))?;
     // Nothing has changed so far, and from here on nothing fails.
@@ -119,6 +110,27 @@ where
     cx.reopen(sole);
     old.release(&mut cx.at);
     Ok(())
+}
+/// All of the new program, in a space that nobody runs in yet.
+fn new_program<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    file: &File<'_>,
+    lists: &Lists,
+    told: Told,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let program = parse::<S>(file.bytes).map_err(not_started)?;
+    let stack = first_stack(cx, told, file.path, &program).map_err(not_started)?;
+    let space = Space::new(&mut cx.at).or(Err(Errno::ENOMEM))?;
+    let mut strings = Again::new(&cx.space, lists, told);
+    let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
+    let start = start.map_err(|why| match why {
+        Failed::New(why) => not_started(why),
+        Failed::Old(why) => not_copied(cx, why).into(),
+    })?;
+    Ok((space, start))
 }
 /// Why there is no new program, once its strings have been counted.
 enum Failed {
@@ -193,33 +205,51 @@ impl Lists {
         let env = count(cx, &self.env)?;
         // A program without any argument gets an empty one, and that counts like the others.
         let strings = args.max(1).saturating_add(env);
-        let fixed = strings.saturating_mul(size_of::<u64>());
-        let fixed = fixed.saturating_add(path.to_bytes_with_nul().len());
-        let fits = |bytes: usize| {
-            let fits = bytes.saturating_add(fixed) <= LONGEST;
-            fits.then_some(()).ok_or(Errno::E2BIG)
-        };
-        fits(0)?;
-        let mut bytes = 0usize;
+        let mut all = Total(path.to_bytes_with_nul().len());
+        all.add(strings.saturating_mul(size_of::<u64>()))?;
+        let Total(before) = all;
         // Of two mistakes Linux finds the one that comes later.
-        for (list, n) in [(&self.env, env), (&self.args, args)] {
-            let mut end = n;
-            while end > 0 {
-                let start = end.saturating_sub(Texts::AT_ONCE);
-                let some = list.some(&cx.space, &mut cx.at, &cx.me, start..end);
-                let some = some.map_err(|why| not_copied(cx, why))?;
-                for text in some.each().rev() {
-                    bytes = bytes.saturating_add(length(cx, text)?);
-                    fits(bytes)?
-                }
-                end = start;
-                cx.breathe().or(Err(Early::Dying))?
-            }
-        }
+        all.add_strings(cx, &self.env, env)?;
+        all.add_strings(cx, &self.args, args)?;
+        let bytes = all.0.saturating_sub(before);
         if args == 0 {
-            fits(bytes.saturating_add(1))?
+            all.add(1)?
         }
         Ok(Told { args, env, bytes })
+    }
+}
+/// How much there is so far, and never more than [`LONGEST`].
+///
+/// Bare: a count of bytes.
+struct Total(usize);
+impl Total {
+    /// Bare: a count of bytes.
+    fn add(&mut self, more: usize) -> Result<(), Errno> {
+        self.0 = self.0.saturating_add(more);
+        let fits = self.0 <= LONGEST;
+        fits.then_some(()).ok_or(Errno::E2BIG)
+    }
+    /// The first `n` strings of `list`, from the last of them to the first.
+    ///
+    /// Bare: a count of strings.
+    fn add_strings<S: Sys>(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        list: &TextList,
+        n: usize,
+    ) -> Result<(), Early> {
+        let mut end = n;
+        while end > 0 {
+            let start = end.saturating_sub(Texts::AT_ONCE);
+            let some = list.some(&cx.space, &mut cx.at, &cx.me, start..end);
+            let some = some.map_err(|why| not_copied(cx, why))?;
+            for text in some.each().rev() {
+                self.add(length(cx, text)?)?
+            }
+            end = start;
+            cx.breathe().or(Err(Early::Dying))?
+        }
+        Ok(())
     }
 }
 /// How many strings a list has.
