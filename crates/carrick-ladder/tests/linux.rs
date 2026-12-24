@@ -1763,28 +1763,32 @@ mod on_carrick {
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
-            // Limits that nobody would hold: CPU time, data and address space. Setting what is there already is no change, and a
-            // mistake is a mistake.
+            // CPU time is a limit that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
             let mut limits = Steps::default();
-            let changes = [0, 2, 9];
-            for what in changes {
-                for (limit, answer) in [
-                    ([MINUS, MINUS], 0),
-                    ([5, MINUS], ENOSYS),
-                    ([5, 5], ENOSYS),
-                    ([6, 5], EINVAL),
-                    ([MINUS, MINUS], 0),
-                ] {
+            for (limit, answer) in [
+                ([MINUS, MINUS], 0),
+                ([5, MINUS], ENOSYS),
+                ([5, 5], ENOSYS),
+                ([6, 5], EINVAL),
+                ([MINUS, MINUS], 0),
+            ] {
+                limits.put(*TAKES, &limit);
+                limits.call(host::SYS_PRLIMIT64, [0, 0, *TAKES, *GIVES], answer);
+            }
+            limits.finds(*GIVES, &[MINUS, MINUS]);
+            // Data and address space hold, so they are taken, and nothing is counted.
+            for what in [2, 9] {
+                for (limit, answer) in [([MINUS - 1, MINUS], 0), ([6, 5], EINVAL)] {
                     limits.put(*TAKES, &limit);
-                    let args = [0, what, *TAKES, *GIVES];
-                    limits.call(host::SYS_PRLIMIT64, args, answer);
+                    limits.call(host::SYS_PRLIMIT64, [0, what, *TAKES, 0], answer);
                 }
-                limits.finds(*GIVES, &[MINUS, MINUS]);
+                limits.call(host::SYS_PRLIMIT64, [0, what, 0, *GIVES], 0);
+                limits.finds(*GIVES, &[MINUS - 1, MINUS]);
             }
             let hears = machine();
             runs(&hears, &limits.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
-            assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
+            assert_eq!(counted, 2, "limits were counted");
             // The first process is number 1, and it may say so.
             let (mut own, old) = (Steps::default(), *GIVES);
             own.call(host::SYS_PRLIMIT64, [1, 4, 0, old], 0);

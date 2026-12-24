@@ -1,0 +1,35 @@
+{
+  "program": "robust_list",
+  "arch": "x86_64",
+  "program_sha256": "0529b157c4d752353b38b6fcb065d49ead6a96fe2a24a222f1ed3bbbee487db4",
+  "args": [
+    "others"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 702,
+  "stdout_sha256": "f09954490d8dbabc4dd15e3b75fb1e7a158b1a9f63327e980d9f98c1d39fec7c",
+  "stdout": "a new child, about its parent 0\n  it is the parent's list 1\n  its length 24\nit sets one 0\nthe parent, about its child 0\n  it is the child's list 1\n  its length 24\n  about itself 0\n  its own list is as before 1\n  about its child, which has ended 0\n    the list 0\n    its length 24\n  about its child, which is gone -3\n    the list 1515870810\n    its length 1515870810\na thread that isn't there -3\n    the list 1515870810\n    its length 1515870810\nthe largest number for a thread -3\n    the list 1515870810\n    its length 1515870810\na negative number -3\n    the list 1515870810\n    its length 1515870810\nthe lowest number -3\n    the list 1515870810\n    its length 1515870810\n  and no place to write to -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      39,
+      56,
+      61,
+      247,
+      273,
+      274,
+      293
+    ],
+    "unnoticed": []
+  }
+}

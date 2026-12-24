@@ -688,6 +688,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("prlimit64")
     },
     Case {
+        name: "prlimit64-memory",
+        args: &["memory"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
@@ -808,10 +813,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("regroup", Lacks::As(Form::First)),
     ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
-    ("prlimit64-each", Lacks::Everywhere),
-    ("prlimit64-others", Lacks::Everywhere),
-    ("robust_list-others", Lacks::Everywhere),
-    ("wait4-clones", Lacks::Everywhere),
     ("wait4-options", Lacks::Everywhere),
     ("wait4-usage", Lacks::Everywhere),
 ];

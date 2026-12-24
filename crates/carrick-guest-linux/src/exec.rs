@@ -11,7 +11,7 @@
 //! | how many strings there are, and how long the path is | E2BIG |
 //! | the strings, from the environment's last back to the first argument | EFAULT, E2BIG |
 //! | what is in the file | ENOEXEC |
-//! | memory for the new program | ENOMEM |
+//! | memory for the new program, and whether the process may have so much | ENOMEM |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
 //! old one, with an argument in it, ends the old one, as in every call. [`AccessError::NoMemory`] is the same for both, so
@@ -35,6 +35,7 @@ use crate::{
     arguments,
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack, parse, place},
+    memory::{self, Most},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
@@ -152,7 +153,18 @@ where
     if wrong!(ClosesTooEarly) {
         me.process.files.open.close_for_exec(&mut by.cx.at)
     }
-    new_program(&mut by, &file, &lists, told)
+    let new = new_program(&mut by, &file, &lists, told)?;
+    fits(cx, me, &new.0)?;
+    Ok(new)
+}
+/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
+fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
+    let most = Most::for_the_caller(cx, me);
+    if memory::fits(new, &mut cx.at, &cx.me, most)? {
+        Ok(())
+    } else {
+        Err(Errno::ENOMEM.into())
+    }
 }
 /// All of the new program, in a space that nobody runs in yet.
 fn new_program<S: Sys>(

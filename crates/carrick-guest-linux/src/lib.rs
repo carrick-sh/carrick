@@ -63,6 +63,6 @@ pub use args::{
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{Brought, Loader, STACK, Start, Strings, parse, place};
-pub use memory::{begin_heap, move_heap};
+pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{Base, LinuxRegs};

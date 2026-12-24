@@ -161,8 +161,8 @@ fn nobody_holds_it(what: Resource, new: Rlimit) -> bool {
     match what {
         // Nobody counts how much CPU time a process has had, before slice 4.
         Resource::Cpu => new.soft.0 < NEVER_USED.0 && !wrong!(ALimitOnTimeIsForgotten),
-        // Nobody counts a process's memory yet.
-        Resource::Data | Resource::AddressSpace => !wrong!(ALimitThatNobodyHolds),
+        // `memory` goes by them.
+        Resource::Data | Resource::AddressSpace => false,
         // It isn't for root: getrlimit(2).
         Resource::Processes => EVERYBODY != Uid(0),
         // For the next program, as on Linux. This one has its stack already, and that stays as long as it is.

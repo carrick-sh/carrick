@@ -19,7 +19,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
-    OpenFlags, Pid, Signal, Umask, X86_64,
+    OpenFlags, Pid, Resource, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -682,11 +682,9 @@ fn a_child_has_every_action_of_its_parent() {
         assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
-/// A child has each of its parent's limits, getrlimit(2). For two of them nobody has written a change: `prlimit64`.
-/// `a_child_begins_as_its_parent_is` asks real Linux.
+/// A child has each of its parent's limits, getrlimit(2). `a_child_begins_as_its_parent_is` asks real Linux.
 #[test]
 fn a_child_has_every_limit_of_its_parent() {
-    const UNWRITTEN: [u32; 2] = [2, 9];
     let new = |what: u32| match what {
         // So much CPU time nobody ever has. Less isn't written.
         0 => [1 << 32, 1 << 33],
@@ -694,16 +692,15 @@ fn a_child_has_every_limit_of_its_parent() {
         13 | 14 => [0, 0],
         _ => [0, what.into()],
     };
-    let all_of_them = || (0..16).filter(|what| !UNWRITTEN.contains(what));
     let mut all = Family::new();
     let child = all.here();
-    for what in all_of_them() {
+    for what in 0..16 {
         all.does(limit(what, 0, GIVES));
         all.finds(&new(what))
     }
     all.ends();
     let begins = all.here();
-    for what in all_of_them() {
+    for what in 0..16 {
         all.puts(&new(what));
         all.does(limit(what, TAKES, 0))
     }
@@ -2788,6 +2785,56 @@ fn a_new_program_has_its_own_heap() {
             Some(&(1, EXITED)),
             "how the new program ended"
         );
+        stop(host)
+    })
+}
+/// Of a new program count its code, what it may write to, and 33 pages of its stack. If its process may
+/// not have that much, `execve` is ENOMEM, and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the
+/// process: docs/linux.md. What counts besides, `prlimit64 memory` asks.
+#[test]
+fn a_new_program_fits_into_its_limits() {
+    const PAGES: u64 = PAGE as u64;
+    /// `file` gives it these pages to write to, and one for its code.
+    const DATA: u64 = 1 + (MOST as u64).div_ceil(PAGES) + 1;
+    const ALL: u64 = 1 + DATA + 33;
+    const NEW_ONE: u64 = OWN + 16;
+    const ANYTHING: u64 = u64::MAX;
+    let mut other = Family::new();
+    let begins = other.here();
+    other.ends();
+    let other = file(&[], &other.0, begins.0);
+
+    let mut all = Family::new();
+    let begins = all.here();
+    all.0.push(Step::Store(NEW_ONE + 8, ANYTHING));
+    let may_have = |all: &mut Family, addresses: u64, data: u64| {
+        for (what, most) in [(Resource::AddressSpace, addresses), (Resource::Data, data)] {
+            all.0.push(Step::Store(NEW_ONE, most));
+            let new = u32::try_from(NEW_ONE).expect("half a register");
+            all.does(limit(what.number(), new, 0))
+        }
+    };
+    for (addresses, data) in [(ALL * PAGES - 1, ANYTHING), (ANYTHING, DATA * PAGES - 1)] {
+        may_have(&mut all, addresses, data);
+        all.asks([EXECVE, FAR, 0], Errno::ENOMEM.into())
+    }
+    may_have(&mut all, ALL * PAGES, DATA * PAGES);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let first = file(b"/other\0", &all.0, begins.0);
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/other",
+            ..File::unnamed(&other)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_new_program_fits_into_its_limits", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
         stop(host)
     })
 }

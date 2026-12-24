@@ -84,6 +84,7 @@ const SLICE_3: Early = Early {
         linux("newfstatat"),
         three("openempty"),
         linux("prctl"),
+        linux("prlimit64"),
         three("recursionguard"),
         three("rlimitasdata"),
         three("rlimitnofile"),
@@ -140,6 +141,11 @@ const SLICE_3: Early = Early {
             name: "prctl-memory",
             args: &["memory"],
             ..Case::plain("prctl")
+        },
+        Case {
+            name: "prlimit64-memory-more",
+            args: &["memory-more"],
+            ..Case::plain("prlimit64")
         },
         Case::plain("recursionguard"),
         Case::plain("rlimitasdata"),
