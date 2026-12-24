@@ -1,8 +1,8 @@
 //! The bare guest on x86-64 KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_bare::{
-    End, GUEST_PROFILE, TESTS, TestKernel, assert_passed, guest_file, passes, passes_with, run,
-    run_with,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, assert_passed, guest_file, passes,
+    passes_with, run, run_with,
     switch_cost::{self, SwitchCost},
 };
 use carrick_kvm::{Kvm, KvmOptions};
@@ -358,6 +358,17 @@ fn a_program_cant_read_the_tables_places() {
             with_umip == u64::from(cpus) || !host_has_it && with_umip == 0,
             "the host has UMIP ({host_has_it}), and {with_umip} of {cpus} CPUs show it: {end}"
         );
+    }
+}
+
+/// Not every one that there is, but a list: those that a hypervisor could want to hear of, and some that few CPUs have.
+#[test]
+fn every_instruction_ends_in_the_kernel() {
+    let kernel = guest();
+    for cpus in [1, 4] {
+        let test = "every_instruction_ends_in_the_kernel";
+        let end = passes::<Kvm>(&kernel, opts(), test, cpus, 20 * ODD_PARTS);
+        assert_eq!(end.rings, 0, "a program rang the host's bell: {end}");
     }
 }
 
