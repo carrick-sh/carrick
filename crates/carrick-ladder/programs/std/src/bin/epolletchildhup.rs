@@ -10,8 +10,8 @@
 //! cross-process EOF wake both manifest as a hang here.
 //!
 //! INVARIANT: the parent's already-blocked edge-triggered `epoll_wait` wakes
-//! (does not time out) when the child exits, reports IN/HUP/RDHUP, and the read
-//! returns 0 (EOF). Deterministic booleans; bounded wait.
+//! when the child exits, reports IN/HUP/RDHUP, and the read
+//! returns 0 (EOF). If the wake is lost, the wait lasts for ever.
 
 use conformance_probes::{Child, report};
 use slice5::must;

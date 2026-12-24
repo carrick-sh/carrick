@@ -13,7 +13,7 @@
 //!   * `<kind>_<peer>_drained`: after the loop the set reports nothing
 //!     (timeout 0 returns 0), so no stale readiness was left behind.
 //!
-//! Every wait is bounded at 5 s; a lost wake prints `false`, never hangs.
+//! If a wake is lost, the wait lasts for ever.
 //! Deterministic output only.
 
 use conformance_probes::{Child, report};

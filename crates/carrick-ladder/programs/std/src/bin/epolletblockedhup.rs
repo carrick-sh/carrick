@@ -7,10 +7,10 @@
 //! This variant closes the write end from a SECOND THREAD ~300ms after the main
 //! thread is already blocked.
 //!
-//! INVARIANT: a blocked edge-triggered `epoll_wait` wakes (does not time out)
+//! INVARIANT: a blocked edge-triggered `epoll_wait` wakes
 //! when another thread closes the last writer, reports IN/HUP/RDHUP, and the
-//! following read returns 0 (EOF). Deterministic booleans only; the wait is
-//! bounded so a lost wake prints `false` instead of hanging.
+//! following read returns 0 (EOF). If the wake is
+//! lost, the wait lasts for ever.
 
 use conformance_probes::report;
 use slice5::must;

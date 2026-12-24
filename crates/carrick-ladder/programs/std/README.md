@@ -39,7 +39,8 @@ Slice 5 has 118. 40 are left out, to be written anew from the manual pages, and 
 - **The signal comes again and again** where it has to end a wait: `blockingpipewrite` and `epollzoneeintr`. A single one may come before the wait begins.
 - **In `epollstopcont` a child waits, and not the program itself.** Nobody inside a container can stop its process 1. The program sees the stop and the going on with `waitpid`, and does both until the wait ends. Linux ends `epoll_wait` with EINTR then, although no handler ran. A `read` from a pipe goes on.
 - **`epollstopcont` and `pollevent` print what a call answered,** where they said only that it was fine.
-- **`ringclockchild` makes the calls itself.** The C library may read the clocks without the kernel.
+- **`ringclockchild` makes the calls itself.** The C library may read the clocks without the kernel. It reads a clock before and after the others, so nothing depends on how long the machine stands still between two of them.
+- **`epollclosenodel` waits for an event before the `close`, and for none after it.** An `epoll_ctl` that does nothing gave the same answers. `timeclock` looks whether its sleeps took their time.
 
 ## What a record is worth
 

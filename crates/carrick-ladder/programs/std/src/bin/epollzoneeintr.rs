@@ -49,7 +49,7 @@ unsafe fn still_delivers(efd: i32, ep: i32) -> bool {
     libc::epoll_wait(ep, out.as_mut_ptr(), 2, -1) == 1 && out[0].u64 == 9
 }
 
-/// A forked child signals the parent after 100 ms.
+/// A forked child signals the parent every 20 ms.
 unsafe fn from_process(flags: i32) -> (i32, i32, bool, bool) {
     assert!(install_handler(libc::SIGUSR1, on_usr1, flags));
     RAN.store(false, Ordering::SeqCst);
@@ -72,7 +72,7 @@ unsafe fn from_process(flags: i32) -> (i32, i32, bool, bool) {
     (n, e, ran, after)
 }
 
-/// A sibling thread signals the waiting thread (tgkill) after 100 ms.
+/// A sibling thread signals the waiting thread (tgkill) every 20 ms.
 unsafe fn from_thread() -> (i32, i32, bool, bool) {
     assert!(install_handler(libc::SIGUSR1, on_usr1, 0));
     RAN.store(false, Ordering::SeqCst);

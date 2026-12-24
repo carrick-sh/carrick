@@ -8,6 +8,11 @@
 
 use std::mem::MaybeUninit;
 
+/// Whether a sleep of a millisecond that began then has lasted that long.
+fn a_millisecond_since(began: std::time::Instant) -> bool {
+    began.elapsed() >= std::time::Duration::from_millis(1)
+}
+
 fn main() {
     // clock_gettime for several clocks: rc==0 and tv_sec>0 (boolean each).
     for (name, id) in [
@@ -87,19 +92,21 @@ fn main() {
         }
     }
 
-    // nanosleep 1ms: rc==0 and returned without EINTR (boolean). No elapsed.
+    // nanosleep 1ms: rc==0, returned without EINTR, and not too early.
     {
         let req = libc::timespec {
             tv_sec: 0,
             tv_nsec: 1_000_000,
         };
         let mut rem = MaybeUninit::<libc::timespec>::uninit();
+        let began = std::time::Instant::now();
         let rc = unsafe { libc::nanosleep(&req, rem.as_mut_ptr()) };
         if rc != 0 {
             let e = errno();
             println!("nanosleep rc=-1 errno={} no_eintr={}", e, e != libc::EINTR);
         } else {
             println!("nanosleep rc={} no_eintr=true", rc);
+            println!("nanosleep_waited={}", a_millisecond_since(began));
         }
     }
 
@@ -109,10 +116,12 @@ fn main() {
             tv_sec: 0,
             tv_nsec: 1_000_000,
         };
+        let began = std::time::Instant::now();
         let rc =
             unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &req, std::ptr::null_mut()) };
         // clock_nanosleep returns the error number directly (0 on success).
         println!("clock_nanosleep rc={}", rc);
+        println!("clock_nanosleep_waited={}", a_millisecond_since(began));
     }
 
     // gettimeofday: rc and tv_sec>0 (boolean).

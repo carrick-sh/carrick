@@ -9,9 +9,10 @@
 //! between them, and print one boolean per bound:
 //!   * every call returns 0 (times: not -1) with a normalized field;
 //!   * REALTIME and gettimeofday are a Unix time after 2020 and before 2100,
-//!     and agree with each other within one second;
-//!   * MONOTONIC advances by at least the CPU burned and by less than the
-//!     bound; REALTIME advances by MONOTONIC's step within one second;
+//!     and gettimeofday lies between two reads of REALTIME;
+//!   * MONOTONIC advances by at least the CPU burned; REALTIME advances by
+//!     MONOTONIC's step within one second. MONOTONIC is read before and after
+//!     the others, so it doesn't matter if the machine stands still between;
 //!   * PROCESS_CPUTIME advances by at least 50 ms and by no more than
 //!     MONOTONIC's step plus one millisecond (one thread cannot outrun the
 //!     wall clock);
@@ -25,7 +26,6 @@ mod slice5;
 
 const NANOS: i128 = 1_000_000_000;
 const BURN_NS: i128 = 50_000_000;
-const BURN_BOUND_NS: i128 = 60 * NANOS;
 const UNIX_2020: i64 = 1_577_836_800;
 const UNIX_2100: i64 = 4_102_444_800;
 
@@ -65,41 +65,44 @@ fn raw_times() -> Option<(i64, i64)> {
 }
 
 struct Sample {
-    realtime: i128,
-    monotonic: i128,
-    cputime: i128,
+    /// Before all the others, and after them.
+    monotonic: [i128; 2],
+    /// Before `gettimeofday`, and after it.
+    realtime: [i128; 2],
     gettimeofday: i128,
+    cputime: i128,
     times: (i64, i64),
 }
 
 fn sample() -> Option<Sample> {
+    let monotonic = raw_clock(libc::CLOCK_MONOTONIC)?;
+    let realtime = raw_clock(libc::CLOCK_REALTIME)?;
+    let gettimeofday = raw_gettimeofday()?;
+    let realtime = [realtime, raw_clock(libc::CLOCK_REALTIME)?];
+    let cputime = raw_clock(libc::CLOCK_PROCESS_CPUTIME_ID)?;
+    let times = raw_times()?;
+    let monotonic = [monotonic, raw_clock(libc::CLOCK_MONOTONIC)?];
     Some(Sample {
-        realtime: raw_clock(libc::CLOCK_REALTIME)?,
-        monotonic: raw_clock(libc::CLOCK_MONOTONIC)?,
-        cputime: raw_clock(libc::CLOCK_PROCESS_CPUTIME_ID)?,
-        gettimeofday: raw_gettimeofday()?,
-        times: raw_times()?,
+        monotonic,
+        realtime,
+        gettimeofday,
+        cputime,
+        times,
     })
 }
 
-/// Spin until this process has burned `BURN_NS` of CPU, bounded by MONOTONIC.
+/// Uses `BURN_NS` of CPU. If that clock stands still, it lasts for ever.
 fn burn(first: &Sample) -> bool {
     let mut spins = 0u64;
     loop {
         for _ in 0..10_000 {
             spins = std::hint::black_box(spins.wrapping_add(1));
         }
-        let (Some(cpu), Some(now)) = (
-            raw_clock(libc::CLOCK_PROCESS_CPUTIME_ID),
-            raw_clock(libc::CLOCK_MONOTONIC),
-        ) else {
+        let Some(cpu) = raw_clock(libc::CLOCK_PROCESS_CPUTIME_ID) else {
             return false;
         };
         if cpu - first.cputime >= BURN_NS {
             return true;
-        }
-        if now - first.monotonic >= BURN_BOUND_NS {
-            return false;
         }
     }
 }
@@ -117,38 +120,36 @@ fn check(who: &str) {
     };
     let unix =
         |ns: i128| (i128::from(UNIX_2020) * NANOS..i128::from(UNIX_2100) * NANOS).contains(&ns);
-    let monotonic_step = second.monotonic - first.monotonic;
+    // At least, and at most.
+    let least = second.monotonic[0] - first.monotonic[1];
+    let most = second.monotonic[1] - first.monotonic[0];
     let cpu_step = second.cputime - first.cputime;
-    let realtime_step = second.realtime - first.realtime;
+    let realtime_step = second.realtime[0] - first.realtime[0];
+    // `gettimeofday` has only microseconds.
+    let between =
+        |one: &Sample| (one.realtime[0] - 1_000..=one.realtime[1]).contains(&one.gettimeofday);
     println!("{who}_calls_ok=true");
     for (name, holds) in [
         (
             "realtime_unix",
-            unix(first.realtime) && unix(second.realtime),
+            unix(first.realtime[0]) && unix(second.realtime[0]),
         ),
         (
             "gettimeofday_unix",
             unix(first.gettimeofday) && unix(second.gettimeofday),
         ),
         (
-            "gettimeofday_matches_realtime",
-            (first.gettimeofday - first.realtime).abs() < NANOS
-                && (second.gettimeofday - second.realtime).abs() < NANOS,
+            "gettimeofday_is_between_two_of_realtime",
+            between(&first) && between(&second),
         ),
         ("burned", burned),
-        (
-            "monotonic_advances",
-            monotonic_step >= BURN_NS && monotonic_step < BURN_BOUND_NS + NANOS,
-        ),
+        ("monotonic_advances", most >= BURN_NS),
         (
             "realtime_follows_monotonic",
-            (realtime_step - monotonic_step).abs() < NANOS,
+            (least - NANOS..most + NANOS).contains(&realtime_step),
         ),
         ("cputime_advances", cpu_step >= BURN_NS),
-        (
-            "cputime_within_wall",
-            cpu_step <= monotonic_step + 1_000_000,
-        ),
+        ("cputime_within_wall", cpu_step <= most + 1_000_000),
         ("times_cpu_advances", second.times.1 - first.times.1 >= 4),
         ("times_elapsed_monotonic", second.times.0 >= first.times.0),
     ] {
