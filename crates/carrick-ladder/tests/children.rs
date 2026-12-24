@@ -209,7 +209,7 @@ fn programs_that_talk_through_pipes() {
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {
-        for name in ["getppid", "getrandom"] {
+        for name in ["getppid", "getrandom", "prlimit64", "robust_list", "wait4"] {
             for cpus in [1, 2] {
                 let counts = as_on_linux_with(cpus, 128 << 20, case(name));
                 let unknown = counts.kernel[Count::UnknownCall as usize];

@@ -1,0 +1,19 @@
+{
+  "program": "wait4",
+  "arch": "x86_64",
+  "program_sha256": "33415ebadeb1336636389b4c8c6e0538907c150b9b2a35af50408a1fa5bad7e8",
+  "args": [
+    "ignored"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1228,
+  "stdout_sha256": "24c9ab785de69ba8eb22965f0d7540052502b5d31aaa53ca88f7ea2633f712dc",
+  "stdout": "SIGCHLD is ignored\n  a child that had ended before 1\n    the status 256\n  a child that ends -10\n    the status 1515870810\n  WNOHANG, and two children live 0\n    the status 1515870810\n  one ends -10\n    the status 1515870810\n  WNOHANG, and the other one lives 0\n    the status 1515870810\n  a wait for any, and that one ends -10\n    the status 1515870810\n  as before again, a child that ends 1\n    the status 1280\nSIGCHLD has SA_NOCLDWAIT\n  a child that had ended before 1\n    the status 256\n  a child that ends -10\n    the status 1515870810\n  WNOHANG, and two children live 0\n    the status 1515870810\n  one ends -10\n    the status 1515870810\n  WNOHANG, and the other one lives 0\n    the status 1515870810\n  a wait for any, and that one ends -10\n    the status 1515870810\n  as before again, a child that ends 1\n    the status 1280\nboth\n  a child that had ended before 1\n    the status 256\n  a child that ends -10\n    the status 1515870810\n  WNOHANG, and two children live 0\n    the status 1515870810\n  one ends -10\n    the status 1515870810\n  WNOHANG, and the other one lives 0\n    the status 1515870810\n  a wait for any, and that one ends -10\n    the status 1515870810\n  as before again, a child that ends 1\n    the status 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

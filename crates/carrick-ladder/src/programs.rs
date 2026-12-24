@@ -253,7 +253,13 @@ pub const CHILDREN: &[Spec] = &[
 /// promises, and what real Linux says where the page leaves something open.
 ///
 /// What they say doesn't depend on who runs them, or where: root or not, in a container or not.
-pub const MANUALS: &[Spec] = &[linux("getppid"), linux("getrandom")];
+pub const MANUALS: &[Spec] = &[
+    linux("getppid"),
+    linux("getrandom"),
+    linux("prlimit64"),
+    linux("robust_list"),
+    linux("wait4"),
+];
 
 const fn linux(name: &'static str) -> Spec {
     Spec {
@@ -414,6 +420,49 @@ const SLICE_2: &[Case] = &[
     // What the manuals promise: `MANUALS`.
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case::plain("prlimit64"),
+    Case {
+        name: "prlimit64-each",
+        args: &["each"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
+        name: "prlimit64-others",
+        args: &["others"],
+        ..Case::plain("prlimit64")
+    },
+    Case::plain("robust_list"),
+    Case {
+        name: "robust_list-others",
+        args: &["others"],
+        ..Case::plain("robust_list")
+    },
+    Case::plain("wait4"),
+    Case {
+        name: "wait4-clones",
+        args: &["clones"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-groups",
+        args: &["groups"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-ignored",
+        args: &["ignored"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-options",
+        args: &["options"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-usage",
+        args: &["usage"],
+        ..Case::plain("wait4")
+    },
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

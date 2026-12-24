@@ -1,0 +1,19 @@
+{
+  "program": "robust_list",
+  "arch": "x86_64",
+  "program_sha256": "1ad1f48e675d449e0ead5348a72be67d7d2f1ed6cc71eeb0290c298dd00b8e60",
+  "args": [
+    "others"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 688,
+  "stdout_sha256": "463193222a2b0db778de0ab29647c2f34621582c7ce5fff80aa2288a8631bbb3",
+  "stdout": "a new child, about itself 0\n    the list 0\n    its length 24\n  about its parent 0\n    it is the parent's list 1\n    its length 24\n  it sets one 0\nthe parent, about its child 0\n  it is the child's list 1\n  its length 24\n  about itself 0\n  its own list is as before 1\n  about its child, which is gone -3\n    the list 1515870810\n    its length 1515870810\na thread that isn't there -3\n    the list 1515870810\n    its length 1515870810\nthe largest number for a thread -3\n    the list 1515870810\n    its length 1515870810\na negative number -3\n    the list 1515870810\n    its length 1515870810\nthe lowest number -3\n    the list 1515870810\n    its length 1515870810\n  and no place to write to -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
