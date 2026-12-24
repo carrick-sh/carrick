@@ -12,7 +12,7 @@
 
 use crate::programs::{Case, TargetArch, source_path};
 use carrick_wire::wrong;
-use std::{fs, io};
+use std::{collections::BTreeMap, fs, io};
 
 /// A call, and its number on each CPU that has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,41 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
         x86_64: Some(x86_64),
         aarch64: Some(aarch64),
     }
+}
+
+/// The cases of slice 2 that nobody has refused a call yet. **Whether they would notice a missing one, nobody knows.** All else
+/// about their records is checked.
+///
+/// Slice 2's last pieces land one after another, and each brings programs with records from before. They would all wait for each
+/// other if they had to be recorded again first. So for as long, a name may be here instead. It goes as soon as its records
+/// have the answers, and the whole list goes when slice 2 closes: <https://github.com/carrick-sh/carrick/issues/4823>.
+pub const NOT_ASKED_YET: &[&str] = &["becomes", "execs", "fresh", "manyfiles", "often"];
+
+/// What is wrong with such a list. For each case of slice 2, `lacking` has the CPUs whose record lacks the answers.
+pub fn not_asked_yet(list: &[&str], lacking: &BTreeMap<&str, Vec<&str>>) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, cpus) in lacking {
+        if !cpus.is_empty() && !list.contains(name) && !wrong!(NobodyIsMissedOnTheList) {
+            wrong.push(format!(
+                "nobody has refused {name} its calls on {}. The test `native_linux_agrees_with_the_record` does that in \
+                 GitHub's jobs `native-arm64` and `checks`, and prints the records to commit. If that can't wait, and only \
+                 until slice 2 closes: put it into NOT_ASKED_YET in src/refused.rs",
+                cpus.join(" and ")
+            ))
+        }
+    }
+    for name in list {
+        match lacking.get(name) {
+            None => wrong.push(format!(
+                "slice 2 has no case {name}: take it off NOT_ASKED_YET in src/refused.rs"
+            )),
+            Some(cpus) if cpus.is_empty() && !wrong!(TheListKeepsWhoIsDone) => wrong.push(format!(
+                "the records of {name} have the answers: take it off NOT_ASKED_YET in src/refused.rs"
+            )),
+            Some(_) => {}
+        }
+    }
+    wrong
 }
 
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
@@ -229,6 +264,47 @@ fn asks_itself(source: &str, call: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `done` has its answers on both CPUs, `half` on one, and `new` on none.
+    fn wrong_with(list: &[&str]) -> Vec<String> {
+        let lacking = [
+            ("done", vec![]),
+            ("half", vec!["aarch64"]),
+            ("new", vec!["x86_64", "aarch64"]),
+        ];
+        not_asked_yet(list, &BTreeMap::from(lacking))
+    }
+    #[test]
+    fn who_isnt_asked_is_on_the_list() {
+        assert_eq!(wrong_with(&["half", "new"]), [""; 0]);
+        let wrong = wrong_with(&["half"]);
+        assert!(
+            wrong.len() == 1 && wrong[0].starts_with("nobody has refused new its calls"),
+            "nobody misses `new`: {wrong:?}"
+        );
+        let wrong = wrong_with(&["new"]);
+        assert!(
+            wrong.len() == 1
+                && wrong[0].starts_with("nobody has refused half its calls on aarch64"),
+            "nobody misses `half`: {wrong:?}"
+        );
+    }
+    #[test]
+    fn whoever_has_been_asked_leaves_the_list() {
+        let wrong = wrong_with(&["done", "half", "new"]);
+        assert!(
+            wrong.len() == 1 && wrong[0].starts_with("the records of done have the answers"),
+            "`done` can stay: {wrong:?}"
+        );
+    }
+    #[test]
+    fn the_list_has_no_unknown_name() {
+        let wrong = wrong_with(&["half", "new", "nobody"]);
+        assert!(
+            wrong.len() == 1 && wrong[0].starts_with("slice 2 has no case nobody"),
+            "{wrong:?}"
+        );
+    }
 
     #[test]
     fn a_program_asks_itself_if_it_names_the_call() {

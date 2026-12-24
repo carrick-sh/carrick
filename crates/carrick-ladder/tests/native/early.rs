@@ -7,9 +7,12 @@ use carrick_ladder::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
     programs::{ProgramKind, TargetArch, slice_2},
-    refused::{NEED_NOTHING, lost_the_last, needs_no_notice},
+    refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
@@ -151,8 +154,16 @@ fn the_early_programs_are_built_from_their_source() {
 #[test]
 fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
+    // The CPUs where nobody has refused a case of slice 2 its calls.
+    let mut lacking = BTreeMap::new();
     for arch in TargetArch::ALL {
         let now = Linux::taken(arch).expect("the runner's files are committed");
+        for case in slice_2(arch) {
+            let cpus: &mut Vec<_> = lacking.entry(case.name).or_default();
+            if record_of(case, arch).expect("its record").refused.is_none() {
+                cpus.push(arch.name())
+            }
+        }
         let refuses = refuses_sha256(arch).expect("it is committed");
         let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
         let early = SLICES.iter().flat_map(|early| early.cases(arch));
@@ -161,6 +172,9 @@ fn a_program_without_its_calls_says_so() {
             let (name, on) = (case.name, arch.name());
             let record = record.expect("its record");
             let Some(refused) = record.refused else {
+                if lacking.contains_key(name) {
+                    continue;
+                }
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
                 continue;
             };
@@ -184,6 +198,7 @@ fn a_program_without_its_calls_says_so() {
             }
         }
     }
+    wrong.extend(not_asked_yet(NOT_ASKED_YET, &lacking));
     assert!(wrong.is_empty(), "{wrong:#?}");
     // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
     let fork = [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)];

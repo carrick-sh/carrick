@@ -115,6 +115,12 @@ carrick_wire::mistakes! {
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
+    /// A program has never been refused a call, and neither its record nor the list says so.
+    NobodyIsMissedOnTheList => ["carrick-ladder refused::tests::who_isnt_asked_is_on_the_list"
+        says "nobody misses `new`"];
+    /// A program stays on the list of those that were never asked, although it has been.
+    TheListKeepsWhoIsDone => ["carrick-ladder refused::tests::whoever_has_been_asked_leaves_the_list"
+        says "`done` can stay"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
     /// A test's folder is still there when the test is over.
