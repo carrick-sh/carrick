@@ -440,6 +440,162 @@ pub const TABLE_QUESTIONS: [Question; 8] = {
     ]
 };
 
+/// How many bytes each of the [`odd_code`]s has for itself.
+pub const ODD_SLOT: usize = 32;
+macro_rules! odd {
+    ($($instruction:literal,)+) => {
+        /// How many [`odd_code`]s there are.
+        pub const ODD_COUNT: usize = [$($instruction),+].len();
+        global_asm!(
+            ".pushsection .rodata.programs, \"a\"",
+            ".balign 32",
+            ".global odd_programs",
+            "odd_programs:",
+            $($instruction, "syscall", ".balign 32, 0xcc",)+
+            ".popsection",
+        );
+    };
+}
+// Those for machines in machines, by Intel and by AMD. Then those that wait, the kernel's own, what a program may have
+// if its CPU has it, and locked accesses across two lines. The assembler doesn't know those that are only bytes:
+// `VMFUNC`, `VMRUN`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`, `SKINIT`, `INVLPGA`, `VMGEXIT`, `MONITORX`, `MWAITX`, `RDPRU`,
+// `CLZERO`, `PSMASH`, `PVALIDATE`, `RMPADJUST`, `RMPUPDATE`, `INVLPGB`, `TLBSYNC`, `MCOMMIT`, `INT1`, `UD0` and `UD1`.
+odd! {
+    "vmcall",
+    "vmmcall",
+    ".byte 0x0f, 0x01, 0xd4",
+    "vmlaunch",
+    "vmresume",
+    "vmxoff",
+    "vmxon [rdi]",
+    "vmclear [rdi]",
+    "vmptrld [rdi]",
+    "vmptrst [rdi]",
+    "vmread rax, rcx",
+    "vmwrite rax, rcx",
+    "invept rax, [rdi]",
+    "invvpid rax, [rdi]",
+    ".byte 0x0f, 0x01, 0xd8",
+    ".byte 0x0f, 0x01, 0xda",
+    ".byte 0x0f, 0x01, 0xdb",
+    ".byte 0x0f, 0x01, 0xdc",
+    ".byte 0x0f, 0x01, 0xdd",
+    ".byte 0x0f, 0x01, 0xde",
+    ".byte 0x0f, 0x01, 0xdf",
+    ".byte 0xf3, 0x0f, 0x01, 0xd9",
+    "monitor",
+    "mwait",
+    ".byte 0x0f, 0x01, 0xfa",
+    ".byte 0x0f, 0x01, 0xfb",
+    "umonitor rdi",
+    "umwait edi",
+    "tpause edi",
+    "sgdt [rdi]",
+    "sidt [rdi]",
+    "sldt eax",
+    "str eax",
+    "smsw eax",
+    "lmsw ax",
+    "clts",
+    "sti",
+    "stac",
+    "clac",
+    "swapgs",
+    "sysretq",
+    "sysexitq",
+    "sysenter",
+    "iretq",
+    "rsm",
+    "invlpg [rdi]",
+    "invpcid rax, [rdi]",
+    "mov rax, cr2",
+    "mov rax, cr8",
+    "mov cr8, rax",
+    "mov rax, dr7",
+    "xgetbv",
+    "xsetbv",
+    "cpuid",
+    "rdtsc",
+    "rdtscp",
+    "rdpid rax",
+    "rdrand rax",
+    "rdseed rax",
+    ".byte 0x0f, 0x01, 0xfd",
+    "rdfsbase rax",
+    "wrfsbase rax",
+    "rdgsbase rax",
+    "wrgsbase rax",
+    "rdpkru",
+    "wrpkru",
+    "xsave [rdi]",
+    "xrstor [rdi]",
+    "xsaves [rdi]",
+    "xrstors [rdi]",
+    "wbnoinvd",
+    "clflush [rdi]",
+    "clflushopt [rdi]",
+    "clwb [rdi]",
+    "cldemote [rdi]",
+    ".byte 0x0f, 0x01, 0xfc",
+    "encls",
+    "enclu",
+    "enclv",
+    "pconfig",
+    "getsec",
+    ".byte 0xf3, 0x0f, 0x01, 0xff",
+    ".byte 0xf2, 0x0f, 0x01, 0xff",
+    ".byte 0xf3, 0x0f, 0x01, 0xfe",
+    ".byte 0xf2, 0x0f, 0x01, 0xfe",
+    ".byte 0x0f, 0x01, 0xfe",
+    ".byte 0x0f, 0x01, 0xff",
+    ".byte 0xf3, 0x0f, 0x01, 0xfa",
+    "xtest",
+    "xabort 0",
+    "serialize",
+    "hreset 0",
+    "ptwrite eax",
+    "clui",
+    "stui",
+    "testui",
+    "uiret",
+    "senduipi rax",
+    "rdsspq rax",
+    "incsspq rax",
+    "setssbsy",
+    "movdir64b rax, [rdi]",
+    "enqcmd rax, [rdi]",
+    "lar eax, ax",
+    "lsl eax, ax",
+    "verr ax",
+    "int3",
+    ".byte 0xf1",
+    ".byte 0x0f, 0xff, 0xc0",
+    ".byte 0x0f, 0xb9, 0xc0",
+    "ud2",
+    "int 0x80",
+    "int 0x02",
+    "int 0x0e",
+    "int 0x20",
+    "insb",
+    "outsb",
+    "lock inc dword ptr [rdi + 62]",
+    "xchg dword ptr [rdi + 62], eax",
+    "lock inc dword ptr [rdi + 4094]",
+    "lock cmpxchg16b [rdi + 56]",
+}
+/// One instruction that asks for something of the kernel's or of the host's, or for something that few CPUs have. A call
+/// follows it. Says how long both are.
+pub fn odd_code(n: usize, slot: &mut [u8; ODD_SLOT]) -> usize {
+    unsafe extern "C" {
+        #[link_name = "odd_programs"]
+        static ALL: [[u8; ODD_SLOT]; ODD_COUNT];
+    }
+    // SAFETY: the assembler's bytes, which nothing changes. It leaves so many for each.
+    *slot = unsafe { ALL }[n];
+    let filler = slot.iter().rev().take_while(|byte| **byte == 0xcc).count();
+    ODD_SLOT - filler
+}
+
 /// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap (`RFLAGS.TF`).
 pub const PROBE_FLAGS_MASK: u64 = !(1 << 8);
 

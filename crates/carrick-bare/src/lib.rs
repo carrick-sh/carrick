@@ -221,6 +221,10 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "every_instruction_ends_in_the_kernel",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
         name: "what_a_switch_costs",
         rule: TestRule::Done(CountRule::EachCpu),
     },

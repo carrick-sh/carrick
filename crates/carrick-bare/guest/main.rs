@@ -16,6 +16,8 @@ mod flush_parked;
 #[cfg(target_os = "none")]
 mod forged;
 #[cfg(target_os = "none")]
+mod odd;
+#[cfg(target_os = "none")]
 mod overflow;
 #[cfg(target_os = "none")]
 mod registers;
@@ -121,6 +123,10 @@ const TESTS: &[Test] = &[
     (
         "a_program_cant_read_the_tables_places",
         x86_probes::tables_places,
+    ),
+    (
+        "every_instruction_ends_in_the_kernel",
+        odd::ends_in_the_kernel,
     ),
     ("what_a_switch_costs", switch_cost::measure),
 ];

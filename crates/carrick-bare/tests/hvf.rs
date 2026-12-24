@@ -123,6 +123,14 @@ fn a_forged_frame_cannot_raise_privilege() {
     }
 }
 
+/// Every system instruction there can be, all of Apple's own, and all that raise an exception.
+#[test]
+fn every_instruction_ends_in_the_kernel() {
+    for cpus in [1, 4] {
+        run("every_instruction_ends_in_the_kernel", cpus, 1);
+    }
+}
+
 #[test]
 fn stack_overflow_is_caught() {
     for cpus in [1, 2, 4] {

@@ -334,6 +334,16 @@ fn a_program_cant_read_the_tables_places() {
     }
 }
 
+/// Those that a hypervisor could want to hear of, and those that few CPUs have.
+#[test]
+fn every_instruction_ends_in_the_kernel() {
+    let kernel = guest();
+    for cpus in [1, 4] {
+        let test = "every_instruction_ends_in_the_kernel";
+        passes::<Kvm>(&kernel, opts(), test, cpus, 20);
+    }
+}
+
 #[test]
 fn x86_step_over_syscall() {
     passes::<Kvm>(&guest(), opts(), "x86_step_over_syscall", 1, 1000);
