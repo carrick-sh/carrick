@@ -9,7 +9,9 @@ use iced_x86::{
 };
 
 use crate::address::{Linear, effective_address};
-use crate::context::{FxsaveArea, SoftCpuContext, X86Exception, X86ExceptionVector, operand};
+use crate::context::{
+    FxsaveArea, MXCSR_AT, SoftCpuContext, X86Exception, X86ExceptionVector, operand,
+};
 use crate::decode::register;
 use crate::mmu::SoftAccessKind;
 
@@ -254,9 +256,8 @@ pub(crate) struct Run {
     implicit_gprs: [u64; 3],
 }
 
-/// MXCSR's byte offset in an FXSAVE image (SDM Vol. 1, Table 10-2).
-const HOST_MXCSR: usize = offset_of!(Run, host) + 24;
-const WORKING_MXCSR: usize = offset_of!(Run, working) + 24;
+const HOST_MXCSR: usize = offset_of!(Run, host) + MXCSR_AT;
+const WORKING_MXCSR: usize = offset_of!(Run, working) + MXCSR_AT;
 
 pub(crate) type LeafFn = unsafe extern "sysv64" fn(*mut Run);
 /// Whether the host has this instruction. If it hasn't, the guest's CPUID doesn't promise it either, and it is `#UD`.
@@ -960,7 +961,7 @@ mod tests {
             implicit_gprs: [0; 3],
         });
         let guest_up = 0x1f80u32 | (2 << 13);
-        run.working.0[MXCSR_OFFSET..MXCSR_OFFSET + 4].copy_from_slice(&guest_up.to_le_bytes());
+        run.working.0[MXCSR_AT..MXCSR_AT + 4].copy_from_slice(&guest_up.to_le_bytes());
         run.vectors[1][..4].copy_from_slice(&1f32.to_bits().to_le_bytes());
         run.vectors[2][..4].copy_from_slice(&2f32.powi(-30).to_bits().to_le_bytes());
         let before = host_mxcsr();
@@ -972,11 +973,7 @@ mod tests {
             "the leaf returned to Rust on the guest's MXCSR: {before:#x} -> {after:#x}"
         );
         assert_eq!(&run.vectors[0][..4], &0x3f80_0001u32.to_le_bytes());
-        let status = u32::from_le_bytes(
-            run.working.0[MXCSR_OFFSET..MXCSR_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
+        let status = u32::from_le_bytes(run.working.0[MXCSR_AT..MXCSR_AT + 4].try_into().unwrap());
         assert_eq!(status, guest_up | 0x20);
     }
 

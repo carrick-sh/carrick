@@ -419,7 +419,7 @@ fn kick_before_entry() {
 fn a_space_flush_is_for_a_programs_data() {
     a_new_space(CR4);
 }
-/// Without `CR4.PGE` it takes away the global pages too, and that's another way through the engine.
+/// The same without `CR4.PGE`, which goes another way through the engine.
 #[test]
 fn a_flush_of_everything_is_for_a_programs_data() {
     a_new_space(CR4 & !(1 << 7));

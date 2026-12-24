@@ -31,6 +31,7 @@ impl Pieces {
             Some((Place::Apic(_), _)) | None => None,
         })
     }
+    /// How long the operand is. No instruction has one of more than a few hundred bytes.
     pub(crate) fn len(self) -> usize {
         self.0.iter().flatten().map(|(_, len)| len).sum()
     }

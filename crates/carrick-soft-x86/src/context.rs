@@ -421,8 +421,8 @@ impl FxsaveArea {
 /// Where the image has the vector registers.
 const XMM_AT: usize = 160;
 const XMM_END: usize = XMM_AT + 16 * 16;
-/// And where it has MXCSR.
-const MXCSR_AT: usize = 24;
+/// And where it has MXCSR (SDM volume 1, table 10-2).
+pub(crate) const MXCSR_AT: usize = 24;
 
 /// Per-CPU architectural and runtime context pointed to by `%r15` during block execution.
 ///
@@ -1934,6 +1934,7 @@ pub(crate) struct Leaves {
 }
 
 impl Leaves {
+    /// The next multiple is always a number, because a `Vec` has at most half of what a `usize` can count.
     const ALIGN: usize = 16;
 
     fn push(&mut self, insn: usize, code: &[u8]) {
