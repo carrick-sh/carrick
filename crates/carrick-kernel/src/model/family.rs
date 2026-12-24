@@ -104,7 +104,9 @@ impl<S: Sys> Its<S> {
         let child = self.member.expects(&mut cx.at, Some(Signal::SIGCHLD));
         let child = child.ok().expect("there is memory");
         let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
-        let ready = cx.fork(roles.expect("there is memory"), |_| ()).ok();
+        let ready = cx
+            .fork(roles.expect("there is memory"), |_| true, |_| ())
+            .ok();
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }

@@ -99,6 +99,9 @@ carrick_wire::mistakes! {
     /// A fork has got its child's number, and then there is no memory. Nobody else gets that number again.
     NoMemoryKeepsTheNumber => ["carrick-guest-linux family::tests::no_memory_for_a_child"
         says "a child that never was has a number"];
+    /// A fork has got its child's number, and then there is no memory. The next child gets a later one, and on Linux it gets this one.
+    AFailedForkUsesUpItsNumber => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
     /// A process is killed in the middle of a fork, just before its child would be there. Nobody else gets that one's number
     /// again.
     KilledForkKeepsTheNumber => ["carrick-ladder a_kill_beside_a_fork"

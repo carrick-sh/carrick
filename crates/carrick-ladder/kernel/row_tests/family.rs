@@ -464,7 +464,7 @@ impl KinThread {
             calls,
         };
         let child = self.kin.roles(&mut cx.at, child)?;
-        cx.fork(child, change)
+        cx.fork(child, |_| true, change)
     }
     fn commit(
         &self,

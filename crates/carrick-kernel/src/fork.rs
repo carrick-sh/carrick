@@ -9,7 +9,7 @@
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
-use carrick_mem::{NoFork, Ref, Sys, Vacant};
+use carrick_mem::{NoFork, Part, Ref, Sys, Vacant};
 use carrick_sync::{At, ChangeL, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
@@ -44,9 +44,13 @@ pub struct Forked<S: Sys> {
 impl<'a, S: Sys> Cx<'a, S> {
     /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them. It goes
     /// into the same container. If this fails, `child` is dropped, and nothing has changed.
+    ///
+    /// `promises` says for each mapping whether there may be memory for all of it once more. If not, it's
+    /// [`NoFork::NoMemory`].
     pub fn fork(
         &mut self,
         child: Roles<S>,
+        promises: impl FnMut(&Part) -> bool,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
@@ -56,7 +60,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                 kernel.pauses(at)
             }
         };
-        let space = self.space.duplicate(&mut self.at, &self.me, gives_way)?;
+        let space = self
+            .space
+            .duplicate(&mut self.at, &self.me, promises, gives_way)?;
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
             None

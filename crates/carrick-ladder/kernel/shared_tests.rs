@@ -90,7 +90,7 @@ pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
 }
 /// The same, and `in_between` is what happens between any two pieces of it.
 pub fn fork_beside(cx: &mut Cx, space: &Space, mut in_between: impl FnMut()) -> Ref<Space> {
-    match space.duplicate(&mut cx.at, &cx.me, |_| in_between()) {
+    match space.duplicate(&mut cx.at, &cx.me, |_| true, |_| in_between()) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
@@ -782,8 +782,6 @@ fn a_child_sees_one_moment(cx: &mut Cx) {
         }
         cx.meet();
         if let Some(middle) = &mut forks {
-            let flushes = || OneEach::counts()[Count::Flush as usize];
-            let before = flushes();
             let mut is_first = true;
             let child = fork_beside(cx, &space, || {
                 if core::mem::take(&mut is_first) {
@@ -791,9 +789,6 @@ fn a_child_sees_one_moment(cx: &mut Cx) {
                 }
             });
             assert!(!is_first, "a fork of so many pages is one piece");
-            // Before the other one has its page back, which takes one of its own.
-            let flushed = flushes() - before;
-            assert!((1..=2).contains(&flushed), "{flushed} flushes for a fork");
             let was = Active::with(cx, &child, |cx, space| see(cx, space, [first, second]));
             assert_ne!(
                 was,

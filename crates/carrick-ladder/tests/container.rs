@@ -119,7 +119,7 @@ impl<S: Sys> Crowded<S> {
         output: Option<Ref<Stream<S>>>,
     ) -> Result<(), NoMemory> {
         let child = self.roles(&mut cx.at, does, output)?;
-        let child = cx.fork(child, |_| ()).expect("there is memory");
+        let child = cx.fork(child, |_| true, |_| ()).expect("there is memory");
         let child = self.crowd.with(&mut cx.at, |_, at| {
             child.commit(at, |_| Ok::<_, Killed>(()))
         });

@@ -1414,7 +1414,7 @@ where
             return self.0.load(cx, what);
         }
         self.0.load(cx, what)?;
-        let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| ());
+        let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ());
         let shared = shared.or(Err(StartError::NoMemory))?;
         let old = self.1.with(&mut cx.at, |known, _| known.0.replace(shared));
         assert!(old.is_none(), "one program shares its pages at a time");

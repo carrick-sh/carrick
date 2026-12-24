@@ -115,11 +115,11 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
-    memory::can_be_promised_twice(cx)?;
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end)?;
     let ready = me.copy(cx, child.member());
-    let ready = ready.and_then(|roles| Ok(cx.fork(roles, |copy| *copy = regs)?));
+    let promises = memory::can_be_promised_twice::<S>;
+    let ready = ready.and_then(|roles| Ok(cx.fork(roles, promises, |copy| *copy = regs)?));
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {

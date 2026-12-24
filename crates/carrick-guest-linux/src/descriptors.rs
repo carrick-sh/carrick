@@ -682,9 +682,9 @@ impl<S: Sys> Table<S> {
     }
     /// Each copy that has this number if this table has it.
     ///
-    /// There are never more copies than CPUs, because a fork keeps its CPU until it has its copy. Each one makes a change of the
-    /// table longer: the review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. So once a fork gives way
-    /// between two pieces, something has to limit how many there are (SLICES.md, "The builders' gap list").
+    /// There is never more than one, because no program has two threads yet. Each one makes a change of the table longer: the
+    /// review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. A fork gives way between two
+    /// pieces. So with threads (slice 4) something has to limit how many there are (SLICES.md, "The builders' gap list").
     fn each_copy(&mut self, fd: Fd, mut with: impl FnMut(&mut Taken<S>)) {
         if wrong!(CopyInSteps) {
             return;
