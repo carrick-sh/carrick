@@ -1,7 +1,7 @@
 //! When a process ends, its children get a new parent: init, PID 1 of their PID namespace.
 //!
-//! LTP's `getpid01` asks this, and shells and daemons count on it (the "double fork"). Here the orphan sees both of its
-//! parents: it asks once while the first one is known to live, and once after that one has been reaped.
+//! Shells and daemons count on it (the "double fork"). Here the orphan sees both of its parents: it asks once while the
+//! first one is known to live, and once after that one has been reaped.
 
 use conformance_probes::{Child, must, pipe2, report};
 

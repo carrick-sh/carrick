@@ -1,8 +1,7 @@
-//! umask follows Linux fs_struct sharing, not descriptor or credential identity.
+//! Threads have one umask together, and a child of `fork` gets its own: umask(2) and clone(2).
 //!
-//! A pthread shares CLONE_FS and must publish its umask change to the main
-//! thread. A subsequent ordinary fork copies fs_struct, so the child's change
-//! must not flow back to its parent.
+//! A second thread changes the umask, and the main thread sees it. Then a child changes its umask, and the parent's
+//! stays as it is.
 
 use conformance_probes::{Child, must, report};
 

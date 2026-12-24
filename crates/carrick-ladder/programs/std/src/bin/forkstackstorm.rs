@@ -5,8 +5,7 @@
 //! (`/bin/sh -c`) forks before every probe, the parent and child then both
 //! write their (COW-shared) stacks, and a resolution that copies the wrong
 //! bytes, the wrong page, or resolves against a stale generation corrupts a
-//! canary or a saved register slot. `futexwakeexact`'s refault livelock
-//! (far=0xfffffefaXX — a stack address) is the loud sibling of the same seam.
+//! canary or a saved register slot.
 //!
 //! Shape: threads keep deep patterned frames live and churning while the main
 //! thread forks repeatedly; every child immediately verifies its inherited

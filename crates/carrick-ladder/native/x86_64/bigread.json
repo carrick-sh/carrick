@@ -1,7 +1,7 @@
 {
   "program": "bigread",
   "arch": "x86_64",
-  "program_sha256": "20bc6d34b59fc938dc0989e9892462d025477a79705294885977e6560d4b0d6d",
+  "program_sha256": "f93b37c1a7a85c20c80bbcfbc1b96f301ea498b4e7295c60555f9797b9ca2d11",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "by_sha256": "6a50d85c73d59e7b07dd4c82717cc7f20235826727f7819d7b2eee7cea5728a5",
     "noticed": [
       0,
       1,

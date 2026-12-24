@@ -106,13 +106,12 @@ const SLICE_3: Early = Early {
 const fn four(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice4"))
 }
+const ANEW: &str = "it is left out, to be written anew from the manual pages";
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[
         four("altstacktid"),
         four("clockgetres"),
-        four("clocknanosleepcpu"),
-        four("clonebasic"),
         four("clonefsumask"),
         four("execpipe"),
         four("exitgroupmainthreads"),
@@ -122,10 +121,7 @@ const SLICE_4: Early = Early {
         four("forkfpreclaim"),
         four("forkstackstorm"),
         four("futexdeadline"),
-        four("futexextra"),
-        four("futexprivatewakeexact"),
         four("futexrealtime"),
-        four("futexrequeue"),
         four("manythreads"),
         four("mtidlesleep"),
         four("pidnsinitreap"),
@@ -147,8 +143,6 @@ const SLICE_4: Early = Early {
     cases: &[
         Case::plain("altstacktid"),
         Case::plain("clockgetres"),
-        Case::plain("clocknanosleepcpu"),
-        Case::plain("clonebasic"),
         Case::plain("clonefsumask"),
         Case::plain("execpipe"),
         Case::plain("exitgroupmainthreads"),
@@ -158,10 +152,7 @@ const SLICE_4: Early = Early {
         Case::plain("forkfpreclaim"),
         Case::plain("forkstackstorm"),
         Case::plain("futexdeadline"),
-        Case::plain("futexextra"),
-        Case::plain("futexprivatewakeexact"),
         Case::plain("futexrealtime"),
-        Case::plain("futexrequeue"),
         Case::plain("manythreads"),
         Case::plain("mtidlesleep"),
         Case::plain("pidnsinitreap"),
@@ -181,8 +172,13 @@ const SLICE_4: Early = Early {
         Case::plain("waitidcputime"),
     ],
     not_ready: &[
-        ("clone3args", "somebody writes it anew from clone(2)"),
-        ("futexwakeexact", "somebody writes it anew from futex(2)"),
+        ("clocknanosleepcpu", ANEW),
+        ("clone3args", ANEW),
+        ("clonebasic", ANEW),
+        ("futexextra", ANEW),
+        ("futexprivatewakeexact", ANEW),
+        ("futexrequeue", ANEW),
+        ("futexwakeexact", ANEW),
     ],
 };
 

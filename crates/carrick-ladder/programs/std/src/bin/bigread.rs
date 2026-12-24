@@ -1,13 +1,7 @@
-//! Read-side handlers eagerly allocate `vec![0u8; guest_count]` BEFORE bounding
-//! the count (no MAX_RW_COUNT clamp; only sendfile caps — dispatch/mod.rs:3665,
-//! net.rs:2323, proc.rs:1488, fs.rs:3148). A single read with a huge count
-//! makes carrick attempt a terabyte-scale host allocation; the allocator's
-//! failure path is handle_alloc_error -> abort(), tearing down the whole
-//! runtime. Linux never makes such an allocation. It has two right answers: see
-//! `read_huge_from_pipe`.
+//! A `read` that asks for far more than there is, and far more than any machine has.
 //!
-//! Crash-class: the read runs in a forked child so the parent can observe how
-//! the child terminated (clean short read vs killed).
+//! The old carrick first made room for all that was asked for. No machine has that much, so carrick itself died. Linux
+//! has two right answers: see `read_huge_from_pipe`. A child does it, so that the parent can see how that ended.
 
 use conformance_probes::{Child, errno, must, report};
 
@@ -15,7 +9,7 @@ use conformance_probes::{Child, errno, must, report};
 // would go past the last address that a program can have. Where a program has more
 // addresses it doesn't, and the answer is the 4 bytes that are in the pipe. That
 // is our reading of read(2): we have seen only EFAULT.
-// pre-fix carrick aborted on the eager vec![0u8; 1<<46].
+// The old carrick died while it made room for them.
 unsafe fn read_huge_from_pipe() -> (i64, i32) {
     let mut fds = [0i32; 2];
     if libc::pipe(fds.as_mut_ptr()) != 0 {
@@ -36,7 +30,7 @@ fn main() {
         let pid = libc::fork();
         if pid == 0 {
             let (r, e) = read_huge_from_pipe();
-            // pre-fix carrick is killed before reaching here.
+            // The old carrick never got here.
             let handled = r == 4 || (r == -1 && e == libc::EFAULT);
             libc::_exit(if handled { 0 } else { 2 });
         }
