@@ -143,4 +143,7 @@ carrick_wire::mistakes! {
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
+    /// A record is only a digest, and nobody can read what the program wrote.
+    NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
+        says "something is wrong"];
 }

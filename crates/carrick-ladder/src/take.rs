@@ -1,27 +1,93 @@
 //! New records of real Linux, out of GitHub's log and into this tree. `scripts/take-records.sh` brings the log.
 //!
 //! A test that has no record for a case prints a new one in a single line: `tests/native.rs` for what must pass, and
-//! `tests/native/early.rs` for what is only recorded.
+//! `tests/native/early.rs` for what is only recorded. Anybody's pull request can print into a log. So a new record has to
+//! pass what the tests want of a committed one, and only our own lists say which files there can be.
 
 use crate::{
-    native::{NativeRecord, early_record_path, record_path},
-    programs::TargetArch,
+    early::SLICES,
+    native::{
+        Linux, NativeRecord, early_record_in, early_record_path, first_diff_line, record_in,
+        record_path, records_dir,
+    },
+    programs::{Case, TargetArch, recorded},
 };
 use carrick_wire::wrong;
-use std::{collections::BTreeMap, fs, io, path::PathBuf};
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
-/// Each new record, and where it belongs.
-pub type New = BTreeMap<PathBuf, NativeRecord>;
+/// How a test prints a new record of a case that must pass.
+pub fn line(case: &str, record: &NativeRecord) -> String {
+    let path = record_path(case, arch_of(&record.arch).expect("a CPU of ours"));
+    format!("{MISSING}{} {}", path.display(), json(record))
+}
+/// The same for a case that is only recorded.
+pub fn early_line(case: &str, record: &NativeRecord) -> String {
+    format!("{EARLY}{} {case} {}", record.arch, json(record))
+}
+const MISSING: &str = "MISSING RECORD ";
+const EARLY: &str = "EARLY RECORD ";
+fn json(record: &NativeRecord) -> String {
+    serde_json::to_string(record).expect("a record")
+}
+fn arch_of(name: &str) -> Option<TargetArch> {
+    let mut all = TargetArch::ALL.into_iter();
+    all.find(|arch| arch.name() == name)
+}
+
+/// Puts every new record of a log into this folder, as `native` has them, and says which files these are. If one of them
+/// doesn't fit, it writes none.
+pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
+    let new = from_log(log)?;
+    if new.is_empty() {
+        return Err("the log has no new record".into());
+    }
+    let mut wrong = Vec::new();
+    for (path, record) in &new {
+        let at = native.join(path);
+        let old = no_link(path, native).and_then(|()| there_is(&at));
+        match old {
+            Ok(None) => {}
+            Ok(Some(old)) => {
+                let changed = changes(&old, record);
+                if !changed.is_empty() {
+                    wrong.push(format!(
+                        "{}: Linux says something else than this record.\n{}",
+                        at.display(),
+                        changed.join("\n")
+                    ))
+                }
+            }
+            Err(why) => wrong.push(format!("{}: {why}", at.display())),
+        }
+    }
+    if !wrong.is_empty() {
+        return Err(wrong.join("\n"));
+    }
+    let new = new.iter().map(|(path, record)| {
+        let text = serde_json::to_string_pretty(record).expect("a record");
+        (native.join(path), format!("{text}\n"))
+    });
+    write_all(&new.collect::<Vec<_>>())
+}
+
+/// Each new record, and its file in the folder `native`.
+type New = BTreeMap<PathBuf, NativeRecord>;
 
 /// All the records in a log. It is an error if one of them can't be ours: then the log is of something else, or cut off.
-pub fn from_log(log: &str) -> Result<New, String> {
+fn from_log(log: &str) -> Result<New, String> {
     let mut all = New::new();
     for line in log.lines() {
         let Some((path, record)) = from_line(line)? else {
             continue;
         };
         if let Some(other) = all.get(&path)
-            && !same_answer(other, &record)
+            && !changes(other, &record).is_empty()
         {
             return Err(format!("the log has two answers for {}", path.display()));
         }
@@ -30,86 +96,96 @@ pub fn from_log(log: &str) -> Result<New, String> {
     Ok(all)
 }
 fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
-    // The path is GitHub's, so only its end counts: `native/ARCH/NAME.json`.
-    let (arch, name, json, path_of): (_, _, _, fn(&str, TargetArch) -> _) =
-        if let Some((_, rest)) = line.split_once("MISSING RECORD ") {
-            let (path, json) = rest.split_once(".json {").ok_or("a line is cut off")?;
-            let mut parts = path.rsplit('/');
-            let name = parts.next().unwrap_or_default();
-            (parts.next().unwrap_or_default(), name, json, record_path)
-        } else if let Some((_, rest)) = line.split_once("EARLY RECORD ") {
-            let (case, json) = rest.split_once(" {").ok_or("a line is cut off")?;
-            let (arch, name) = case.split_once(' ').ok_or("a line is cut off")?;
-            (arch, name, json, early_record_path)
-        } else {
-            return Ok(None);
-        };
-    // It becomes the name of a file, and anybody's pull request can print something.
-    let fine = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if name.is_empty() || !name.chars().all(fine) {
-        return Err(format!("no case is called {name:?}"));
-    }
-    let mut arches = TargetArch::ALL.into_iter();
-    let arch = arches
-        .find(|one| one.name() == arch)
-        .ok_or_else(|| format!("no CPU is called {arch:?}"))?;
-    let json = format!("{{{}", json.trim_end());
-    let record: NativeRecord =
-        serde_json::from_str(&json).map_err(|why| format!("the record of {name}: {why}"))?;
-    if record.arch != arch.name() {
-        return Err(format!("the record of {name} is of {}", record.arch));
-    }
-    Ok(Some((path_of(name, arch), record)))
-}
-
-fn same_answer(one: &NativeRecord, other: &NativeRecord) -> bool {
-    let answer = |of: &NativeRecord| {
-        let (out, err) = (of.stdout_sha256.clone(), of.stderr_sha256.clone());
-        (of.status, out, err)
+    let cut = "a line is cut off";
+    // The path is GitHub's, so only its end counts: `ARCH/CASE.json`.
+    let (early, arch, name, json) = if let Some((_, rest)) = line.split_once(MISSING) {
+        let (path, json) = rest.split_once(".json {").ok_or(cut)?;
+        let mut parts = path.rsplit('/');
+        let name = parts.next().unwrap_or_default();
+        (false, parts.next().unwrap_or_default(), name, json)
+    } else if let Some((_, rest)) = line.split_once(EARLY) {
+        let (case, json) = rest.split_once(" {").ok_or(cut)?;
+        let (arch, name) = case.split_once(' ').ok_or(cut)?;
+        (true, arch, name, json)
+    } else {
+        return Ok(None);
     };
-    answer(one) == answer(other) || wrong!(AChangedAnswerIsTaken)
+    let arch = arch_of(arch).ok_or_else(|| format!("no CPU is called {arch:?}"))?;
+    let json = format!("{{{}", json.trim_end());
+    let (path, record) = if early {
+        let cases = SLICES.iter().flat_map(|early| early.cases(arch)).copied();
+        let case = named(name, cases)?;
+        let now = Linux::taken(arch).map_err(|why| why.to_string())?;
+        let record = early_record_in(&json, &case, arch, &now);
+        (early_record_path(case.name, arch), record)
+    } else {
+        let case = named(name, recorded(arch))?;
+        let record = record_in(&json, &case, arch);
+        (record_path(case.name, arch), record)
+    };
+    let record = record.map_err(|why| format!("the record of {name}: {why:?}"))?;
+    let path = path.strip_prefix(records_dir()).expect("they are there");
+    Ok(Some((path.to_owned(), record)))
+}
+fn named(name: &str, mut cases: impl Iterator<Item = Case>) -> Result<Case, String> {
+    cases
+        .find(|case| case.name == name)
+        .ok_or_else(|| format!("no case on the list is called {name:?}"))
 }
 
-/// What speaks against taking them, a line for each. `old` has the record that is there now, and `program` the SHA-256 of
-/// the committed program.
-pub fn objections(
-    new: &New,
-    old: impl Fn(&PathBuf) -> Result<Option<NativeRecord>, String>,
-    program: impl Fn(&NativeRecord) -> Option<String>,
-) -> Vec<String> {
+/// What the new record says otherwise, a line for each field. A field that is new to us counts too.
+fn changes(old: &NativeRecord, new: &NativeRecord) -> Vec<String> {
     let mut all = Vec::new();
-    for (path, record) in new {
-        let at = path.display();
-        match old(path) {
-            Ok(Some(old)) if !same_answer(&old, record) => all.push(format!(
-                "{at}: Linux says something else than this record. It said:\n{}\nand now:\n{}",
-                old.stdout.unwrap_or_default(),
-                record.stdout.as_deref().unwrap_or_default()
-            )),
-            Ok(_) => {}
-            Err(why) => all.push(format!("{at}: {why}")),
+    let (was, mut is) = (what_it_says(old), what_it_says(new));
+    if old.refused.is_none() {
+        // Nobody had asked, so there is no answer that could change.
+        is.remove("refused");
+    }
+    let mut names: Vec<_> = was.keys().chain(is.keys()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        match (was.get(name), is.get(name)) {
+            (was, is) if was == is => {}
+            (Some(Value::String(was)), Some(Value::String(is)))
+                if name == "stdout" || name == "stderr" =>
+            {
+                all.push(format!("{name}: {}", first_diff_line(is, was)))
+            }
+            (was, is) => {
+                let show = |one: Option<&Value>| one.map_or("nothing".into(), Value::to_string);
+                all.push(format!("{name}: it was {}, and is {}", show(was), show(is)))
+            }
         }
-        if program(record).as_ref() != Some(&record.program_sha256) {
-            all.push(format!("{at}: the run had another {}", record.program))
-        }
+    }
+    if wrong!(AChangedAnswerIsTaken) {
+        all.clear()
+    }
+    all
+}
+/// All of a record but what may be another in each run: the kernel's version, and what ran the program.
+fn what_it_says(record: &NativeRecord) -> Map<String, Value> {
+    let Value::Object(mut all) = serde_json::to_value(record).expect("a record") else {
+        unreachable!("a struct is an object")
+    };
+    all.remove("kernel");
+    all.remove("taken");
+    if let Some(Value::Object(refused)) = all.get_mut("refused") {
+        refused.remove("by_sha256");
     }
     all
 }
 
-/// As it goes to a terminal. A log has what anybody's pull request prints, so nothing in it may steer the terminal.
-pub fn shown(why: &str) -> String {
-    let lines = why.lines().map(|line| line.escape_debug().to_string());
-    lines.collect::<Vec<_>>().join("\n")
-}
-
-/// The record that is there now, if any. Neither it nor a folder of the records may be a link: that would lead elsewhere.
-pub fn committed(path: &PathBuf) -> Result<Option<NativeRecord>, String> {
-    // The file, `ARCH`, `recorded-only` and `native`, or one more that is no link either.
-    for part in path.ancestors().take(4) {
+/// Neither the file nor a folder that it is in may be a link: that would lead elsewhere.
+fn no_link(path: &Path, native: &Path) -> Result<(), String> {
+    for part in path.ancestors().map(|part| native.join(part)) {
         if part.is_symlink() {
             return Err(format!("{} is a link", part.display()));
         }
     }
+    Ok(())
+}
+fn there_is(path: &Path) -> Result<Option<NativeRecord>, String> {
     match fs::read_to_string(path) {
         Ok(json) => {
             let record = serde_json::from_str(&json);
@@ -120,172 +196,287 @@ pub fn committed(path: &PathBuf) -> Result<Option<NativeRecord>, String> {
     }
 }
 
-/// As a record's file has it.
-pub fn text_of(record: &NativeRecord) -> String {
-    let json = serde_json::to_string_pretty(record).expect("a record");
-    format!("{json}\n")
+/// All of them are there, or none. Each is written beside its place first, and then they only have to be renamed.
+fn write_all(files: &[(PathBuf, String)]) -> Result<Vec<PathBuf>, String> {
+    let beside = |path: &Path| path.with_extension("json.new");
+    let mut written = Vec::new();
+    let mut all = Ok(());
+    for (path, text) in files {
+        let new = beside(path);
+        let folder = path.parent().expect("a file is in a folder");
+        // If that name is taken, somebody else is at it.
+        let file = fs::create_dir_all(folder).and_then(|()| File::create_new(&new));
+        all = file.and_then(|mut file| {
+            written.push(new.clone());
+            file.write_all(text.as_bytes())
+        });
+        if let Err(why) = &all {
+            all = Err(io::Error::new(
+                why.kind(),
+                format!("{}: {why}", new.display()),
+            ));
+            break;
+        }
+    }
+    let mut there = Vec::new();
+    if all.is_ok() {
+        for (path, _) in files {
+            all = fs::rename(beside(path), path);
+            if all.is_err() {
+                break;
+            }
+            there.push(path.clone())
+        }
+    }
+    let Err(why) = all else {
+        return Ok(there);
+    };
+    for new in &written {
+        // Those that have their place already are gone from here.
+        _ = fs::remove_file(new)
+    }
+    let there: Vec<_> = there
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    if there.is_empty() {
+        return Err(why.to_string());
+    }
+    Err(format!(
+        "{why}\nbut these are written:\n{}",
+        there.join("\n")
+    ))
+}
+
+/// As it goes to a terminal: nothing in a log may steer that.
+pub fn shown(why: &str) -> String {
+    let lines = why.lines().map(|line| line.escape_debug().to_string());
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        folder::Folder,
+        native::{early_record_of, record_of, sha256_hex},
+    };
 
-    /// Two lines are GitHub's of 2026-12-24, 15:29 UTC, one of each kind, with some of what stood around them.
-    const LOG: &str = include_str!("take/log.txt");
-    fn sha(record: &NativeRecord) -> Option<String> {
-        Some(record.program_sha256.clone())
+    const ARCH: TargetArch = TargetArch::Aarch64;
+    /// A case that must pass, and one that is only recorded. They are the committed ones.
+    fn two() -> [NativeRecord; 2] {
+        let must = named("wait4", recorded(ARCH)).expect("it is ours");
+        let now = Linux::taken(ARCH).expect("the runner's files are committed");
+        let early = SLICES.iter().flat_map(|early| early.cases(ARCH)).copied();
+        let early = named("sysinfo", early).expect("it is ours");
+        [
+            record_of(&must, ARCH).expect("its record"),
+            early_record_of(&early, ARCH, &now).expect("its record"),
+        ]
+    }
+    /// As GitHub's log has them, with something else around.
+    fn log(must: &NativeRecord, early: &NativeRecord) -> String {
+        let time = "2026-12-24T15:29:51.3490678Z";
+        let (must, early) = (line("wait4", must), early_line("sysinfo", early));
+        // It is another folder there.
+        let must = must.replace(&records_dir().display().to_string(), "/home/there/native");
+        format!("{time} case=maps\n{time} {must}\n{time} {early}\n{time} test early::one ... ok\n")
+    }
+    /// The files that are there, with their text.
+    fn all_in(folder: &Path) -> BTreeMap<PathBuf, String> {
+        let mut all = BTreeMap::new();
+        for one in fs::read_dir(folder).expect("a folder") {
+            let path = one.expect("a file").path();
+            if path.is_dir() {
+                all.extend(all_in(&path))
+            } else {
+                let text = fs::read_to_string(&path).expect("text");
+                all.insert(path, text);
+            }
+        }
+        all
+    }
+    /// This log is refused with these words, and whatever was there is there as before.
+    fn refused(log: &str, folder: &Path, says: &str) {
+        let before = all_in(folder);
+        let why = take(log, folder).expect_err("something is wrong");
+        assert!(why.contains(says), "not {says:?} but {why}");
+        assert_eq!(all_in(folder), before, "it wrote something");
     }
 
+    /// Whoever commits a record from here changes no other byte, so they are written as all others are.
     #[test]
     fn a_log_has_its_records() {
-        let new = from_log(LOG).expect("both are whole");
-        let want = [
-            record_path("storm-exit-orphan", TargetArch::Aarch64),
-            early_record_path("sysinfo", TargetArch::Aarch64),
-        ];
-        assert_eq!(new.keys().cloned().collect::<Vec<_>>(), want);
-        let sysinfo = &new[&want[1]];
-        let said = sysinfo.stdout.as_deref().unwrap_or_default();
-        assert!(
-            said.starts_with("its length 112\nright before a hole 0\n"),
-            "{said}"
-        );
-        assert!(sysinfo.taken.is_some() && sysinfo.refused.is_some());
-        assert_eq!(objections(&new, |_| Ok(None), sha), [""; 0]);
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        let log = log(&must, &early);
+        let files = ["aarch64/wait4.json", "recorded-only/aarch64/sysinfo.json"];
+        // The second time they are there already, and say the same.
+        for _ in 0..2 {
+            let taken = take(&log, &folder).expect("both are whole");
+            assert_eq!(taken, files.map(|file| folder.join(file)));
+            let want = files.map(|file| {
+                let text = fs::read_to_string(records_dir().join(file)).expect("it is committed");
+                (folder.join(file), text)
+            });
+            assert_eq!(all_in(&folder), BTreeMap::from(want));
+        }
+        refused("nothing\n", &folder, "no new record");
     }
 
     #[test]
     fn an_answer_that_changed_is_no_new_record() {
-        let new = from_log(LOG).expect("both are whole");
-        let storm = record_path("storm-exit-orphan", TargetArch::Aarch64);
-        // The same record is fine, and so is one from another kernel.
-        let mut old = new.clone();
-        old.get_mut(&storm).expect("it is there").kernel = "6.12".into();
-        let ask = |old: &New| objections(&new, |path| Ok(old.get(path).cloned()), sha);
-        assert_eq!(ask(&old), [""; 0]);
-        old.get_mut(&storm).expect("it is there").stdout_sha256 = "another".into();
-        let said = ask(&old);
-        assert!(
-            said.len() == 1 && said[0].contains("Linux says something else"),
-            "nobody saw that the answer changed: {said:?}"
-        );
-        // The same in one log.
-        let two = format!("{LOG}{}", LOG.replace("\"code\":0", "\"code\":1"));
-        from_log(&two).expect_err("two answers");
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        let there = folder.join("aarch64/wait4.json");
+        let is_there = |old: &NativeRecord| {
+            fs::create_dir_all(there.parent().expect("a folder")).expect("a folder");
+            fs::write(&there, json(old)).expect("a file");
+        };
+        type Change = fn(&mut NativeRecord);
+        let changes: [(&str, Change); 7] = [
+            ("stdout: line 1: want", |old| {
+                old.stdout = Some("another\n".into())
+            }),
+            ("stdout_bytes: it was 1,", |old| old.stdout_bytes = 1),
+            ("stderr_sha256: it was", |old| {
+                old.stderr_sha256 = "0".into()
+            }),
+            ("args: it was [\"x\"]", |old| old.args = vec!["x".into()]),
+            ("env: it was [\"X=1\"]", |old| old.env = vec!["X=1".into()]),
+            ("brings: it was", |old| {
+                old.brings.insert("x".into(), "0".into());
+            }),
+            ("refused: it was", |old| {
+                old.refused.as_mut().expect("it was asked").noticed.pop();
+            }),
+        ];
+        for (says, change) in changes {
+            let mut old = must.clone();
+            change(&mut old);
+            is_there(&old);
+            // The other one is new, and isn't written either.
+            let why = take(&log(&must, &early), &folder);
+            assert!(why.is_err(), "nobody saw that the answer changed: {says}");
+            refused(&log(&must, &early), &folder, says);
+        }
+        // Another kernel and another runner say nothing, and neither does a record that nobody had asked about its calls.
+        let mut old = must.clone();
+        old.kernel = "6.12".into();
+        old.refused.as_mut().expect("it was asked").by_sha256 = "0".into();
+        is_there(&old);
+        take(&log(&must, &early), &folder).expect("it is the same answer");
+        old.refused = None;
+        is_there(&old);
+        take(&log(&must, &early), &folder).expect("it is the same answer");
+        let now = there_is(&there).expect("it is whole").expect("it is there");
+        assert_eq!(now, must);
     }
 
     #[test]
-    fn the_record_of_another_program_is_refused() {
-        let new = from_log(LOG).expect("both are whole");
-        let said = objections(&new, |_| Ok(None), |_| Some("another".into()));
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said[0].contains("the run had another"), "{said:?}");
+    fn a_record_that_doesnt_fit_itself_is_refused() {
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        type Change = fn(&mut NativeRecord);
+        let changes: [(&str, Change); 7] = [
+            ("OutputMismatch", |new| new.stdout_sha256 = "0".repeat(64)),
+            ("OutputMismatch", |new| new.stdout_bytes += 1),
+            ("OutputMismatch", |new| new.stdout = None),
+            ("OutputMismatch", |new| new.stderr = None),
+            ("ProgramMismatch", |new| {
+                new.program_sha256 = sha256_hex(b"x")
+            }),
+            ("ProgramNameMismatch", |new| new.program = "sysinfo".into()),
+            ("CaseMismatch", |new| new.args = vec!["x".into()]),
+        ];
+        for (says, change) in changes {
+            let mut new = must.clone();
+            change(&mut new);
+            refused(&log(&new, &early), &folder, says);
+        }
+        // An early one also says how it was run.
+        let mut new = early;
+        new.taken.as_mut().expect("it says so").runs = 1;
+        refused(&log(&must, &new), &folder, "TakenOtherwise");
     }
 
+    /// What stands where the name should can't lead anywhere else, for only the names on our lists are any good.
     #[test]
     fn a_line_cant_name_any_file() {
-        for (from, to) in [
-            ("aarch64 sysinfo", "aarch64 ../../sysinfo"),
-            ("aarch64 sysinfo", "riscv64 sysinfo"),
-            ("aarch64 sysinfo", "x86_64 sysinfo"),
-            ("aarch64/storm-exit-orphan.json", "aarch64/.json"),
-            ("\"refused\":{", "\"refused\":"),
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        let log = log(&must, &early);
+        for (from, to, says) in [
+            ("aarch64/wait4.json", "aarch64/../wait4.json", "no CPU"),
+            ("aarch64/wait4.json", "aarch64/...json", "no case"),
+            ("aarch64/wait4.json", "aarch64/new.json", "no case"),
+            ("aarch64/wait4.json", "x86_64/wait4.json", "ArchMismatch"),
+            ("aarch64 sysinfo", "aarch64 ../sysinfo", "no case"),
+            ("aarch64 sysinfo", "aarch64 /etc/sysinfo", "no case"),
+            ("aarch64 sysinfo", "aarch64 wait4", "no case"),
+            ("aarch64 sysinfo", "riscv64 sysinfo", "no CPU"),
+            ("aarch64 sysinfo {", "aarch64 sysinfo", "cut off"),
+            ("\"refused\":{", "\"refused\":", "Json"),
         ] {
-            let log = LOG.replace(from, to);
-            assert_ne!(log, LOG, "{from}");
-            assert!(from_log(&log).is_err(), "{to} is fine");
-        }
-    }
-
-    /// A path can't leave the folder of the records, whatever stands where the name should.
-    #[test]
-    fn a_record_stays_in_its_folder() {
-        for name in [
-            "..",
-            "../orders",
-            "/etc/orders",
-            "a/../../orders",
-            "a\\b",
-            "a b",
-            ".orders",
-            "\u{1b}[2J",
-        ] {
-            for (from, to) in [
-                (
-                    "aarch64/storm-exit-orphan.json",
-                    format!("aarch64/{name}.json"),
-                ),
-                ("aarch64 sysinfo", format!("aarch64 {name}")),
-            ] {
-                let log = LOG.replace(from, &to);
-                assert_ne!(log, LOG, "{from}");
-                // For the first kind only what is behind the last `/` counts, and that is the name of a file in the folder.
-                let folder = record_path("any", TargetArch::Aarch64);
-                let early = early_record_path("any", TargetArch::Aarch64);
-                for path in from_log(&log).unwrap_or_default().keys() {
-                    let at = path.parent();
-                    assert!(at == folder.parent() || at == early.parent(), "{path:?}");
-                    assert!(path.components().all(|part| part.as_os_str() != ".."));
-                }
-            }
+            let other = log.replace(from, to);
+            assert_ne!(other, log, "{from}");
+            refused(&other, &folder, says);
         }
     }
 
     #[test]
-    #[cfg(unix)]
     fn no_link_is_followed() {
-        let folder = std::env::temp_dir().join(format!("take-{}", std::process::id()));
-        let there = folder.join("there");
-        fs::create_dir_all(&there).expect("a folder");
-        let link = |from: &str| {
-            let path = folder.join(from);
-            std::os::unix::fs::symlink(&there, &path).expect("a link");
-            path
-        };
-        // A link to a file that doesn't exist looks as if there were no record yet.
-        let nowhere = there.join("nowhere.json");
-        std::os::unix::fs::symlink(folder.join("else"), &nowhere).expect("a link");
-        let asked = [
-            nowhere,
-            link("aarch64").join("new.json"),
-            there.join("new.json"),
-        ];
-        let said = asked.map(|path| committed(&path).map(|old| old.is_none()));
-        fs::remove_dir_all(&folder).expect("it was there");
-        assert!(said[0].is_err() && said[1].is_err(), "{said:?}");
-        assert_eq!(said[2], Ok(true));
+        let [must, early] = two();
+        let log = log(&must, &early);
+        let elsewhere = Folder::new("elsewhere").expect("a folder");
+        for link in [
+            "aarch64",
+            "aarch64/wait4.json",
+            "recorded-only",
+            "recorded-only/aarch64",
+            "recorded-only/aarch64/sysinfo.json",
+        ] {
+            let folder = Folder::new("take").expect("a folder");
+            let link = folder.join(link);
+            fs::create_dir_all(link.parent().expect("a folder")).expect("a folder");
+            // For a file this leads nowhere yet, and looks as if there were no record.
+            let to = if link.extension().is_some() {
+                elsewhere.join("new")
+            } else {
+                elsewhere.to_path_buf()
+            };
+            std::os::unix::fs::symlink(to, &link).expect("a link");
+            let why = take(&log, &folder).expect_err("there is a link");
+            assert!(why.contains("is a link"), "{why}");
+            assert_eq!(all_in(&elsewhere), BTreeMap::new());
+        }
+    }
+
+    /// The disk is full when the second one is written, or whatever else can happen there.
+    #[test]
+    fn all_are_written_or_none() {
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        let taken = folder.join("recorded-only/aarch64/sysinfo.json.new");
+        fs::create_dir_all(taken.parent().expect("a folder")).expect("a folder");
+        fs::write(&taken, "somebody else's").expect("a file");
+        refused(&log(&must, &early), &folder, "sysinfo.json.new");
     }
 
     #[test]
     fn a_log_cant_steer_the_terminal() {
-        let mut new = from_log(LOG).expect("both are whole");
-        let old = new.clone();
-        for record in new.values_mut() {
-            record.program = "x\u{1b}[2J".into();
-            record.stdout = Some("one\u{1b}]0;title\u{7}\rtwo\u{202e}\nthree".into());
-            record.stdout_sha256 = "another".into();
-        }
-        let said = objections(&new, |path| Ok(old.get(path).cloned()), |_| None);
-        let said = shown(&said.join("\n"));
-        assert!(
-            said.contains("three") && said.contains("x\\u{1b}[2J"),
-            "{said:?}"
-        );
+        let folder = Folder::new("take").expect("a folder");
+        let [must, early] = two();
+        let evil = "x\u{1b}[2J\u{1b}]0;title\u{7}\r\u{202e}y";
         let fine = |c: char| c == '\n' || (!c.is_control() && c != '\u{202e}');
-        assert!(said.chars().all(fine), "the terminal obeys: {said:?}");
-        // A line that isn't ours is refused with its name, and that is shown the same way.
-        let why = from_log("EARLY RECORD aarch64 \u{1b}[2J {}").expect_err("no name");
-        assert!(shown(&why).chars().all(fine));
-    }
-
-    /// Whoever commits a record from here changes no other byte.
-    #[test]
-    fn a_record_is_written_as_the_others_are() {
-        for arch in TargetArch::ALL {
-            let path = record_path("first_child", arch);
-            let record = committed(&path).expect("it is whole").expect("it is there");
-            let text = fs::read_to_string(&path).expect("it is there");
-            assert_eq!(text_of(&record), text)
+        let mut new = must.clone();
+        new.program = evil.into();
+        let other_name = log(&must, &early).replace("aarch64 sysinfo", &format!("aarch64 {evil}"));
+        for log in [log(&new, &early), other_name] {
+            let why = shown(&take(&log, &folder).expect_err("it isn't ours"));
+            assert!(why.contains("title"), "{why:?}");
+            assert!(why.chars().all(fine), "the terminal obeys: {why:?}");
         }
+        assert_eq!(shown(evil).matches("\\u{1b}").count(), 2);
     }
 }

@@ -6,7 +6,8 @@
 #
 # It writes nothing at all if
 # - Linux says something else than a record that is here. If you mean that, delete the old record first.
-# - the run had another program than this tree. Then the run is too old, or this is the wrong branch.
+# - the run had another program than this tree, or ran it in another way. Then the run is too old, or this is the wrong branch.
+# - a record isn't whole, or no list of ours has its case.
 #
 # It takes from each of the two jobs that is over, and says so if one isn't. Then call it again later. It needs `gh`.
 set -eu

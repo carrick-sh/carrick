@@ -280,8 +280,9 @@ fn every_source_is_on_a_list() {
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::native::{
-            self, NativeRecord, NewRecords, compare_run, record_from_run,
+        use carrick_ladder::{
+            native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
+            take,
         };
         use std::{
             sync::{
@@ -332,10 +333,8 @@ fn the_records_are_what_linux_says() {
                 });
                 match record {
                     Ok(record) => {
-                        let json = serde_json::to_string(&record).expect("a record");
                         // One line, because other tests write to the same log.
-                        let on = arch.name();
-                        native::say_now(&format!("EARLY RECORD {on} {} {json}", case.name));
+                        native::say_now(&take::early_line(case.name, &record));
                         say(format!("{}: its new record is above", case.name))
                     }
                     Err(why) => say(format!("{}: {why:?}", case.name)),
