@@ -183,18 +183,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Where all records are.
+pub fn records_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native")
+}
 /// The record with this name. A plain run has its program's.
 pub fn record_path(name: &str, arch: TargetArch) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("native")
-        .join(arch.name())
-        .join(format!("{name}.json"))
+    records_dir().join(arch.name()).join(format!("{name}.json"))
 }
 /// The same for a slice that hasn't begun: [`early`]. They have a folder of their own, so that nobody takes one of
 /// them for something that carrick can do.
 pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("native/recorded-only")
+    records_dir()
+        .join("recorded-only")
         .join(arch.name())
         .join(format!("{name}.json"))
 }
@@ -211,7 +212,11 @@ fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
 }
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    record_at(record_path(case.name, arch), case, arch)
+    record_in(
+        &fs::read_to_string(record_path(case.name, arch))?,
+        case,
+        arch,
+    )
 }
 /// The same for a slice that hasn't begun. It is an error too if the record was taken in another way than `now`.
 pub fn early_record_of(
@@ -219,7 +224,17 @@ pub fn early_record_of(
     arch: TargetArch,
     now: &Taken,
 ) -> Result<NativeRecord, RecordError> {
-    let record = record_at(early_record_path(case.name, arch), case, arch)?;
+    let json = fs::read_to_string(early_record_path(case.name, arch))?;
+    early_record_in(&json, case, arch, now)
+}
+/// What `early_record_of` wants of a record, for one that has no file yet.
+pub fn early_record_in(
+    json: &str,
+    case: &Case,
+    arch: TargetArch,
+    now: &Taken,
+) -> Result<NativeRecord, RecordError> {
+    let record = record_in(json, case, arch)?;
     if record.taken.as_ref() == Some(now) || wrong!(AnotherRunnerIsTheSame) {
         return Ok(record);
     }
@@ -228,9 +243,10 @@ pub fn early_record_of(
         then: record.taken,
     })
 }
-fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    let program = programs::committed_bytes(case.spec(), arch)?;
-    let record = load_and_verify_program(&path, case.program, arch.name(), &program)?;
+/// What `record_of` wants of a record, for one that has no file yet.
+pub fn record_in(json: &str, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
+    let program = case.file(arch)?;
+    let record = parse_and_verify_program(json, case.program, arch.name(), &program)?;
     let ours = how(case, arch)?;
     let its = (
         record.args.clone(),
@@ -246,7 +262,8 @@ fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecor
     Ok(record)
 }
 
-/// Parses a JSON record and rejects one written for another program, arch or binary digest.
+/// Parses a JSON record and rejects one written for another program, arch or binary digest. What the program wrote has to
+/// fit its size and its digest, and to be there as text unless it is long. So a program can't print a few bytes that are none.
 pub fn parse_and_verify_program(
     json: &str,
     program_name: &str,
@@ -273,30 +290,31 @@ pub fn parse_and_verify_program(
             found,
         });
     }
-    for (stream, text, sha) in [
-        ("stdout", &record.stdout, &record.stdout_sha256),
-        ("stderr", &record.stderr, &record.stderr_sha256),
+    let (out, err) = (&record.stdout, &record.stderr);
+    for (stream, text, bytes, sha) in [
+        ("stdout", out, record.stdout_bytes, &record.stdout_sha256),
+        ("stderr", err, record.stderr_bytes, &record.stderr_sha256),
     ] {
-        if let Some(text) = text {
-            let actual = sha256_hex(text.as_bytes());
-            if actual != *sha {
-                return Err(RecordError::OutputMismatch {
-                    detail: format!("{stream} text sha256 {actual} does not match recorded {sha}"),
-                });
+        let wrong = match text {
+            Some(text) => {
+                let actual = sha256_hex(text.as_bytes());
+                (text.len() as u64 != bytes || actual != *sha).then(|| {
+                    format!(
+                        "has {} bytes ({actual}), and the record says {bytes} ({sha})",
+                        text.len()
+                    )
+                })
             }
+            None if bytes > MAX_INLINE_OUTPUT || wrong!(NobodyMissesTheText) => None,
+            None => Some(format!("has {bytes} bytes, and they aren't here as text")),
+        };
+        if let Some(wrong) = wrong {
+            return Err(RecordError::OutputMismatch {
+                detail: format!("{stream} {wrong}"),
+            });
         }
     }
     Ok(record)
-}
-
-pub fn load_and_verify_program(
-    path: &Path,
-    program_name: &str,
-    arch: &str,
-    program_bytes: &[u8],
-) -> Result<NativeRecord, RecordError> {
-    let json = fs::read_to_string(path)?;
-    parse_and_verify_program(&json, program_name, arch, program_bytes)
 }
 
 pub fn record_from_run(
@@ -309,7 +327,7 @@ pub fn record_from_run(
     Ok(NativeRecord {
         program: case.program.to_owned(),
         arch: arch.name().to_owned(),
-        program_sha256: sha256_hex(&programs::committed_bytes(case.spec(), arch)?),
+        program_sha256: sha256_hex(&case.file(arch)?),
         args,
         env,
         brings,
@@ -486,6 +504,18 @@ fn early_options() -> Vec<String> {
         format!("--dns={}", early::DNS),
     ]
 }
+/// Those that real Linux can start.
+fn runnable() -> impl Iterator<Item = &'static Spec> {
+    programs::all().filter(|spec| match spec.kind {
+        ProgramKind::Linux | ProgramKind::Std(_) => true,
+        ProgramKind::Toy | ProgramKind::Front => false,
+    })
+}
+
+fn plain_files(root: &Path) -> io::Result<()> {
+    let mut plain = programs::PLAIN.iter();
+    plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
+}
 /// The program, at this path of the root folder.
 fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
     write(root, path, true, &programs::committed_bytes(spec, arch)?)
@@ -514,10 +544,17 @@ pub struct Linux {
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
-        let ours = programs::all().filter(|spec| spec.kind != ProgramKind::Toy);
-        Linux::with(arch, ours, Vec::new(), |root| {
-            let mut plain = programs::PLAIN.iter();
-            plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
+        Linux::with(arch, runnable(), Vec::new(), plain_files)
+    }
+    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child:
+    /// [`Form::Child`](programs::Form::Child). What such a program brings is as ever.
+    pub fn with_children(arch: TargetArch) -> io::Result<Linux> {
+        Linux::with(arch, runnable(), Vec::new(), |root| {
+            for case in programs::slice_2(arch) {
+                let file = case.in_a_child().file(arch)?;
+                write(root, case.program, true, &file)?
+            }
+            plain_files(root)
         })
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
@@ -746,14 +783,18 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// How process 1 ended, from the code that `docker start` ends with. That is 128 and the number of a signal if one
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
 /// itself with 125 or more.
-fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
-    match docker {
-        RecordStatus::Exited(0..125) => Ok(docker),
+///
+/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended.
+pub fn status(said: RecordStatus) -> Result<RecordStatus, String> {
+    match said {
+        RecordStatus::Exited(0..125) => Ok(said),
         RecordStatus::Exited(code @ 129..=192) => {
             Ok(RecordStatus::Signalled(i32::from(code) - 128))
         }
-        RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
-        RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
+        RecordStatus::Exited(code) => Err(format!("whoever waited for it ended with {code}")),
+        RecordStatus::Signalled(signal) => {
+            Err(format!("signal {signal} ended whoever waited for it"))
+        }
     }
 }
 

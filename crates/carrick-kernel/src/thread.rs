@@ -9,7 +9,7 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
     ObjectL, Top, Word,
 };
-use carrick_wire::{Count, End, Event, Out, Racy, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -33,6 +33,8 @@ pub struct Thread<S: Sys> {
     /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
     /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
     pub(crate) space: S::Ptr<Space<S>>,
+    /// Only a build with planted mistakes keeps anything there.
+    pub(crate) errand: Errand,
 }
 /// What a thread runs, on whose behalf.
 pub(crate) struct Program<S: Sys> {
@@ -97,6 +99,7 @@ impl<S: Sys> Thread<S> {
             program,
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
+            errand: Errand::new(),
         }
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
@@ -394,6 +397,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                 role.syscall(self, imm)
             }
             Trap::PageFault { va, access } => {
+                S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
                 match self.space.resolve(&mut self.at, &self.me, va, access) {
                     Ok(()) => {}
@@ -409,6 +413,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
                         let process = &self.program.process;
+                        if wrong!(NoMemoryEndsTheContainer) {
+                            return process.container().end(&mut self.at, Kill::OutOfMemory);
+                        }
                         process.end(&mut self.at, Kill::OutOfMemory)
                     }
                 }
@@ -428,6 +435,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// How a thread goes (LEAVE). In slice 1 every thread is its process's last.
     fn leave(self) {
+        S::is_about(Doing::Leaves);
         let Cx {
             at,
             me,

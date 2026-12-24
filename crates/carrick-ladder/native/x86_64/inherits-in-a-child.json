@@ -1,0 +1,16 @@
+{
+  "program": "inherits",
+  "arch": "x86_64",
+  "program_sha256": "2501eb549264b849bf507515c1e12073b57e0193f1c78173defbfa49956ccb06",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 120,
+  "stdout_sha256": "510fa83a8fa318ef1b0842cdcaf50cc08e1118cc14105e0553c0316ec456bc47",
+  "stdout": "rounds: 1000\nprocess 1 heard of the parent first: 1000\nand then found each of its children: 0\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

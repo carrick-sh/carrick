@@ -10,10 +10,10 @@ use crate::{
     memory, pipe, process, signal, start, write,
 };
 use carrick_arch::Arch;
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
-use carrick_wire::{Count, wrong};
+use carrick_wire::{Count, Noted, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -30,7 +30,7 @@ where
     let (call, all) = cx.regs().call();
     let answer = match go(cx, me, call, &Passed::new(all)) {
         Ok(answer) => answer,
-        Err(Early::Refused(why)) => why.into(),
+        Err(Early::Refused(why)) => return refused(cx, why),
         Err(Early::Unwritten) => {
             if !wrong!(UnknownCallNotCounted) {
                 S::count(Count::UnknownCall)
@@ -39,6 +39,7 @@ where
         }
         Err(Early::Dying) => return,
     };
+    S::notes(Noted::Answered);
     cx.regs().answer(answer)
 }
 /// To the function of this call. If one more arm is too much for `clippy::large_stack_frames`, move a file's calls into a `match`
@@ -54,6 +55,9 @@ fn go<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(ACallGetsLost) && call == Call::Dup3 {
+        return Err(Early::Unwritten);
+    }
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
@@ -112,6 +116,21 @@ where
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
+}
+/// The program hears why. A test wants to know whether that was for want of memory.
+fn refused<S: Sys>(cx: &mut Cx<'_, S>, why: Errno)
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    if why == Errno::ENOMEM {
+        if wrong!(NoMemoryEndsWhoeverAsks) {
+            return cx.process().end(&mut cx.at, Kill::OutOfMemory);
+        }
+        S::notes(Noted::Refused)
+    } else {
+        S::notes(Noted::Answered)
+    }
+    cx.regs().answer(why.into())
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {

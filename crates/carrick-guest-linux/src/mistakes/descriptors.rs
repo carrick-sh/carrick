@@ -6,12 +6,6 @@ carrick_wire::mistakes! {
     /// A new descriptor gets a number above all others, and not the lowest free one.
     NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
         says "from 2 on"];
-    /// A closed number isn't found again, because the search begins above it.
-    CloseHidesTheNumber => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
-        says "the lowest from"];
-    /// After a search from a higher number, the free ones below it count as taken.
-    GapIsForgotten => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
-        says "the lowest from"];
     /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
@@ -53,7 +47,16 @@ carrick_wire::mistakes! {
     /// However many there are, a fork copies all of them in one hold of the lock.
     CopyInOneHold => [
         "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
-        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps"];
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
+    /// A fork copies in pieces, but three times as many files at once.
+    CopyInLongPieces => ["carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps in one hold: a fork,"];
+    /// A fork finds late that there is no memory, and lets go of all that it has copied while it holds the lock.
+    AFailedCopyGoesUnderTheLock => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
+        says "too many steps in one hold: a fork without enough memory"];
+    /// A fork looks for numbers that are only reserved while it holds the lock.
+    ReservedNumbersGoUnderTheLock => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
+        says "too many steps in one hold: a fork beside a reserved number"];
     /// A new program has the old one's input and outputs, and nothing else. Nobody could give it a pipe.
     OnlyThreeSurviveAnExec => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",

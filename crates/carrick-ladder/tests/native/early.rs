@@ -2,11 +2,11 @@
 //! real Linux says to each: `src/early.rs`.
 
 use carrick_ladder::{
-    early::{self, SLICES},
+    early::{self, Early, SLICES},
     native::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
-    programs::{ProgramKind, TargetArch, slice_2},
+    programs::{Case, ProgramKind, TargetArch, slice_2},
     refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
 use std::{
@@ -238,19 +238,47 @@ fn a_slice_whose_calls_are_here_isnt_early() {
         let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
         let now = Linux::taken(arch).expect("the runner's files are committed");
         for early in SLICES {
-            let mut missing = BTreeSet::new();
-            for case in early.cases(arch) {
+            let missing = early.missing(arch, &ours, |case| {
                 let record = early_record_of(case, arch, &now).expect("its record");
                 let refused = record.refused.expect("nobody has refused it anything");
-                let its = refused.noticed.into_iter().chain(refused.unnoticed);
-                missing.extend(its.filter(|call| !ours.contains(call)));
-            }
+                [refused.noticed, refused.unnoticed].concat()
+            });
             assert!(
                 !missing.is_empty(),
                 "carrick has every call of slice {}'s programs. They have to pass now: move them to `programs::SLICE_{}`",
                 early.slice,
                 early.slice
             );
+        }
+    }
+}
+
+/// The check above looks at the calls of a slice's own cases, and never at those of a case that waits for a later one.
+#[test]
+fn a_case_for_later_keeps_no_slice_early() {
+    const CASES: &[Case] = &[Case::plain("accessx"), Case::plain("openempty")];
+    let slice = Early {
+        slice: 3,
+        programs: &[],
+        cases: CASES,
+        not_ready: &[],
+        later: &[("openempty", "its second call is a later slice's")],
+    };
+    let calls_of = |case: &Case| match case.name {
+        "accessx" => vec![1],
+        _ => vec![1, 2],
+    };
+    let arch = TargetArch::X86_64;
+    let missing = slice.missing(arch, &BTreeSet::from([1]), calls_of);
+    assert_eq!(missing, BTreeSet::new(), "`openempty` is for later");
+    let missing = slice.missing(arch, &BTreeSet::new(), calls_of);
+    assert_eq!(missing, BTreeSet::from([1]), "`accessx` can't pass yet");
+
+    for early in SLICES {
+        for (name, why) in early.later {
+            let its = |arch| early.cases(arch).any(|case| case.name == *name);
+            let its = TargetArch::ALL.into_iter().any(its);
+            assert!(its, "slice {} has no case {name}, which {why}", early.slice)
         }
     }
 }
@@ -280,8 +308,9 @@ fn every_source_is_on_a_list() {
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::native::{
-            self, NativeRecord, NewRecords, compare_run, record_from_run,
+        use carrick_ladder::{
+            native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
+            take,
         };
         use std::{
             sync::{
@@ -332,10 +361,8 @@ fn the_records_are_what_linux_says() {
                 });
                 match record {
                     Ok(record) => {
-                        let json = serde_json::to_string(&record).expect("a record");
                         // One line, because other tests write to the same log.
-                        let on = arch.name();
-                        native::say_now(&format!("EARLY RECORD {on} {} {json}", case.name));
+                        native::say_now(&take::early_line(case.name, &record));
                         say(format!("{}: its new record is above", case.name))
                     }
                     Err(why) => say(format!("{}: {why:?}", case.name)),

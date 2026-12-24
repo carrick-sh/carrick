@@ -589,6 +589,12 @@ impl Refuse {
         let (Refuse::Only(first) | Refuse::From(first)) = self;
         (done, asked > first)
     }
+    /// Does `f` on this thread, and refuses it nothing. Says how many it has asked for, so that a test knows which are the last.
+    pub fn nothing<R>(f: impl FnOnce() -> R) -> (R, u32) {
+        REFUSE.set(Some((Refuse::From(u32::MAX), 0)));
+        let done = f();
+        (done, REFUSE.take().map_or(0, |(_, asked)| asked))
+    }
 }
 pub(crate) fn may_allocate() -> bool {
     let Some((refuse, n)) = REFUSE.get() else {
