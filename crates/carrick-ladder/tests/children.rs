@@ -641,8 +641,8 @@ fn what_stays(cpus: u32) {
                 let missing = before.free as i64 - after.free as i64;
                 said += &format!("{missing} ")
             }
-            // Once more, when the host has surely answered.
-            thread::sleep(Duration::from_millis(200));
+            // Once more, after five other programs. By then the host has long answered.
+            (0..5).for_each(|_| _ = count(&machine));
             let after = count(&machine);
             let missing = before.free as i64 - after.free as i64;
             let stacks = stop(machine).kernel[Count::StackOut as usize];
