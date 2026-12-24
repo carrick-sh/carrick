@@ -8,7 +8,7 @@
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
-use crate::programs::{Archive, Case, Spec, TargetArch, in_archive};
+use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
 use carrick_wire::wrong;
 
 /// What we have for one slice.
@@ -25,8 +25,8 @@ pub struct Early {
 /// Each slice that has records, and hasn't begun.
 pub const SLICES: &[Early] = &[SLICE_3];
 
-/// The cases to which Linux says something else on arm64 than on x86-64.
-pub const CPUS_DIFFER: &[&str] = &[];
+/// The cases to which Linux says something else on arm64 than on x86-64: only that has `time`.
+pub const CPUS_DIFFER: &[&str] = &["clocks-older"];
 
 /// A call, and its number on each CPU that has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +121,7 @@ const SLICE_3: Early = Early {
     slice: 3,
     programs: &[
         three("accessx"),
+        linux("clocks"),
         three("closedstdio"),
         three("devnullseek"),
         three("dirfdnotdir"),
@@ -128,6 +129,7 @@ const SLICE_3: Early = Early {
         three("execfatalstatus"),
         three("execvenonutf8"),
         three("forkserial"),
+        linux("forks_like_glibc"),
         three("hugepage"),
         three("linuxsysinfo"),
         three("mapfixed"),
@@ -145,6 +147,18 @@ const SLICE_3: Early = Early {
     ],
     cases: &[
         Case::plain("accessx"),
+        Case::plain("clocks"),
+        // Slice 4's: what a process has worked needs a count at each switch.
+        Case {
+            name: "clocks-cpu-time",
+            args: &["cpu-time"],
+            ..Case::plain("clocks")
+        },
+        Case {
+            name: "clocks-older",
+            args: &["older"],
+            ..Case::plain("clocks")
+        },
         Case::plain("closedstdio"),
         Case::plain("devnullseek"),
         Case::plain("dirfdnotdir"),
@@ -158,6 +172,7 @@ const SLICE_3: Early = Early {
             args: &["dirty"],
             ..Case::plain("forkserial")
         },
+        Case::plain("forks_like_glibc"),
         Case::plain("hugepage"),
         Case::plain("linuxsysinfo"),
         Case::plain("mapfixed"),

@@ -250,7 +250,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("costs"),
 ];
 
-const fn linux(name: &'static str) -> Spec {
+pub(crate) const fn linux(name: &'static str) -> Spec {
     Spec {
         name,
         kind: ProgramKind::Linux,
@@ -492,6 +492,8 @@ pub fn programs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("programs")
 }
 
+/// What the programs from the manual pages have in common.
+const SHARED: &str = "shared.rs";
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
@@ -533,17 +535,21 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
 pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, BuildError> {
-    let copied = || {
-        let file_name = format!("{}.rs", spec.name);
-        fs::copy(source_path(spec), work_dir.join(&file_name)).map(|_| file_name)
-    };
     match spec.kind {
-        ProgramKind::Linux => compile(spec, arch, work_dir, &copied()?, "0x400000", false),
+        ProgramKind::Linux => {
+            let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
+            fs::create_dir_all(&folder)?;
+            let source = format!("{}.rs", spec.name);
+            for file in [SHARED, &source] {
+                fs::copy(programs_dir().join(file), folder.join(file))?;
+            }
+            compile(spec, arch, &folder, &source, "0x400000", false)
+        }
         ProgramKind::Std(_) => {
             let target = work_dir.join("std");
             let rustc = rustc_program();
@@ -575,7 +581,8 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             )?)
         }
         ProgramKind::Toy => {
-            let file_name = copied()?;
+            let file_name = format!("{}.rs", spec.name);
+            fs::copy(source_path(spec), work_dir.join(&file_name))?;
             let at_4m = compile(spec, arch, work_dir, &file_name, "0x400000", true)?;
             if at_4m.len() > MAX_CODE {
                 return Err(BuildError::BadFlatCode {

@@ -1,0 +1,32 @@
+{
+  "program": "clocks",
+  "arch": "x86_64",
+  "program_sha256": "825cce97e4df0111c1e4a5678b54f2b0d0d64a8887836ffef3124158aabc5943",
+  "args": [
+    "older"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 497,
+  "stdout_sha256": "6a098eb619b297f379a63393deb9209a7b3a4fb65017df52163d34f8098516e5",
+  "stdout": "gettimeofday 0\n  microseconds 1\n  the realtime clock's seconds 1\n  minutes west 0\n  daylight saving 0\ngettimeofday to\n  0 0\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nits time zone to\n  nowhere -14\n  nowhere, and a good time -14\n    which is written 1\ntime is the realtime clock's seconds 1\n  it tells the same twice 1\n  nowhere to tell -14\n  the kernel's half -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      96,
+      201,
+      228
+    ],
+    "unnoticed": []
+  }
+}
