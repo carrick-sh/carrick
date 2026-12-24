@@ -1,0 +1,39 @@
+{
+  "program": "threadbarrier",
+  "arch": "x86_64",
+  "program_sha256": "1c644fdf2ad7b1d167b0d326271438c75f1df650b3568a790b032e6abe5d7ed9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 16,
+  "stdout_sha256": "a00e07b5b5256bad3094cf7f82da7bb8606df746209215884254e336da5eb108",
+  "stdout": "barrier ok n=14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      158
+    ],
+    "unnoticed": [
+      11,
+      14,
+      131,
+      202,
+      218
+    ]
+  }
+}

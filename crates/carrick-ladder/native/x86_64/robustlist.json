@@ -12,5 +12,25 @@
   "stdout": "set_robust_list_badlen_einval=true\nset_robust_list_ok=true\nget_robust_list_null_len_efault=true\nget_robust_list_null_head_efault=true\nget_robust_list_unused_esrch=true\nget_robust_list_self_ok=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      273,
+      274
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }

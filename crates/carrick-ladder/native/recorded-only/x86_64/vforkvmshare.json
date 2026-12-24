@@ -1,0 +1,41 @@
+{
+  "program": "vforkvmshare",
+  "arch": "x86_64",
+  "program_sha256": "1483efcc5c1bb19930131719b8b7f26b2d37ab4324c497745ee7abf32c3736b8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 95,
+  "stdout_sha256": "cfbb68531d0f29de9bf6f66bf8c34ad0e33450f2eb325036982bde48d38bbdec",
+  "stdout": "vfork_clone_returned_child=true\nclone_vm_shared_write_visible=true\nvfork_child_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      35,
+      131,
+      218
+    ]
+  }
+}

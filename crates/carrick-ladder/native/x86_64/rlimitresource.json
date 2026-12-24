@@ -12,5 +12,24 @@
   "stdout": "prlimit_bad_resource_einval=true\nprlimit_resource16_einval=true\nprlimit_nofile_ok=true\nprlimit_self_ok=true\nprlimit_pid_neg1_esrch=true\nprlimit_pid_999999_esrch=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      302
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }
