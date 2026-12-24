@@ -47,7 +47,7 @@ const TABLE: &[Row] = &[
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
         "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], &["libc"]),
     ("carrick-linux", &["carrick", "carrick-linux-abi"], NONE),
-    ("carrick-oci", &["carrick-linux", "carrick-wire"], &["rustls", "rustls-graviola", "rustls-native-certs", "serde",
+    ("carrick-oci", &["carrick-linux", "carrick-wire"], &["miniz_oxide", "rustls", "rustls-graviola", "rustls-native-certs", "serde",
         "serde_json", "sha2", "ureq"]),
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
     // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest
