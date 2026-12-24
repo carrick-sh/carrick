@@ -1,3 +1,0 @@
-#!/bin/sh
-echo 'a_test: test'
-exec sleep 20
