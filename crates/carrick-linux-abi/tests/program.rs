@@ -851,29 +851,29 @@ mod linux {
 
     /// Ends the program with the byte that is at `at`.
     fn ends_with(at: u64) -> Vec<u8> {
+        let mut page = vec![0; PAGE];
+        let mut to = Writer::new(&mut page);
         #[cfg(target_arch = "aarch64")]
-        let code = {
+        {
             // movz x0, low; movk x0, high, lsl 16; ldrb w0, [x0]; mov x8, 94; svc 0
             let half = |shift: u32| (at >> shift & 0xffff) as u32;
-            let words = [
+            for word in [
                 0xd280_0000 | half(0) << 5,
                 0xf2a0_0000 | half(16) << 5,
                 0x3940_0000,
                 0xd280_0bc8,
                 0xd400_0001,
-            ];
-            words.map(u32::to_le_bytes).concat()
-        };
+            ] {
+                to.put(&word).unwrap()
+            }
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        // movzx edi, byte [at]; mov eax, 231; syscall
-        let code = [
-            b"\x0f\xb6\x3c\x25",
-            &(at as u32).to_le_bytes()[..],
-            b"\xb8\xe7\x00\x00\x00\x0f\x05",
-        ]
-        .concat();
-        let mut page = code;
-        page.resize(PAGE, 0);
+        {
+            // movzx edi, byte [at]; mov eax, 231; syscall
+            to.bytes(b"\x0f\xb6\x3c\x25").unwrap();
+            to.put(&(at as u32)).unwrap();
+            to.bytes(b"\xb8\xe7\x00\x00\x00\x0f\x05").unwrap();
+        }
         page
     }
     /// A part is whole pages of the file. Only where the program may write, and wants more than the file has, are there zeros
