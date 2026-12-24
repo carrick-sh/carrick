@@ -1437,9 +1437,10 @@ fn an_address_that_is_none_is_the_stacks_fault_or_not() {
             let mut regs = good;
             if let Some(index) = carrick_soft_x86::gpr_index(case.insn.memory_index()) {
                 // Behind a base it makes up for the distance, so the address stays aligned.
-                regs.gpr[index] = match case.insn.memory_base() {
-                    Register::None => 0,
-                    _ => case.insn.memory_displacement64().wrapping_neg(),
+                regs.gpr[index] = if case.insn.memory_base() == Register::None {
+                    0
+                } else {
+                    case.insn.memory_displacement64().wrapping_neg()
                 };
             }
             regs.gpr[carrick_soft_x86::gpr_index(base).unwrap()] = NOWHERE;
