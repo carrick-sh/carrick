@@ -102,6 +102,9 @@ carrick_wire::mistakes! {
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "PAGE: a new mapping has old pages"];
     /// A block stays when its last mapping has gone, and so does its page table.
     BlocksStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A new mapping takes the place of others, and their blocks and page tables stay, with nothing in them.
+    BlocksStayUnderANewMapping => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "places that a new mapping covers"];
     /// A page table goes, and the ones above it stay though nothing is in them.
     UpperTablesStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
     /// A mapping goes, and with it the block that another one still reaches into.
