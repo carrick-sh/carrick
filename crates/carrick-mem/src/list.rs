@@ -27,7 +27,7 @@ impl<S: Sys> List<S> {
     }
     /// Does another space have it, too? If not, whatever the others did with it is over, and this sees it.
     pub(crate) fn is_shared(&self) -> bool {
-        S::memory().frames.is_shared(self.frame)
+        S::memory().frames.is_shared(self.frame) && !wrong!(NobodyCounts)
     }
     pub(crate) fn others(&self) -> Others<'_, S> {
         Others {
@@ -177,7 +177,7 @@ impl<S: Sys> PageSlot<S> {
     /// Does more than one list name it? An image's page is everybody's. Only [`Others`] asks, after the list.
     fn is_shared(&self) -> bool {
         let shared = |frame| S::memory().frames.is_shared(frame);
-        self.word != 0 && self.counted().is_none_or(shared)
+        self.word != 0 && self.counted().is_none_or(shared) && !wrong!(NobodyCounts)
     }
     /// The same page for one more list. From now on nobody may write there. So every CPU has already forgotten that it could
     /// (PAGE): it did when this list was shared.

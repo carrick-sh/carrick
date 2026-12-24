@@ -501,7 +501,7 @@ impl<S: Sys> Frames<S> {
     /// there.
     pub(crate) fn is_shared(&self, frame: Frame) -> bool {
         let order = order!(Acquire, TheLastOwnerDoesntLook);
-        self.count_of(frame).load(order) > 1 && !wrong!(NobodyCounts)
+        self.count_of(frame).load(order) > 1
     }
 }
 
