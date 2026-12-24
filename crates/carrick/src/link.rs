@@ -23,6 +23,7 @@ use std::{
     collections::TryReserveError,
     hint, io,
     ops::Range,
+    os::fd::AsRawFd,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -586,6 +587,33 @@ impl Room {
         });
         count
     }
+    /// One read, of what is there, and nobody has an answer yet. Says how many bytes that were. None at all are the end of the file.
+    ///
+    /// Hold no lock, as for [`fill`](Room::fill).
+    pub fn read_from(&self, file: &impl AsRawFd) -> io::Result<usize> {
+        let pieces = self.pieces.each_ref().map(|piece| {
+            let all = piece.all();
+            libc::iovec {
+                iov_base: all.as_ptr().as_ptr().cast(),
+                iov_len: all.len(),
+            }
+        });
+        let come = loop {
+            // SAFETY: both are in RAM, which stays for as long as the pieces do. Nothing makes a reference to its bytes.
+            let come = unsafe { libc::readv(file.as_raw_fd(), pieces.as_ptr(), 2) };
+            match usize::try_from(come).map_err(|_| io::Error::last_os_error()) {
+                Err(why) if why.kind() == io::ErrorKind::Interrupted => {}
+                done => break done?,
+            }
+        };
+        let mut left = come;
+        for piece in &self.pieces {
+            let some = left.min(piece.len() as usize);
+            piece.wrote(some);
+            left = left.saturating_sub(some)
+        }
+        Ok(come)
+    }
     pub fn answer(self, reply: Reply) {
         self.reply.send(reply)
     }
@@ -627,6 +655,12 @@ impl GuestBuf {
         to.clear();
         self.append_to(to, usize::MAX)?;
         Ok(())
+    }
+    /// So many bytes have come to its start without [`fill`](GuestBuf::fill).
+    fn wrote(&self, len: usize) {
+        if len > 0 && !wrong!(AReadTellsNobody) {
+            self.ram.wrote(self.span.at, len as u64)
+        }
     }
     /// One behind the other from the start, and how many bytes that were. `None` if they don't fit.
     pub fn fill(&self, parts: [&[u8]; 2]) -> Option<u64> {
@@ -826,6 +860,7 @@ mod tests {
     use super::{fake::wire, *};
     use std::{
         array,
+        io::Write,
         sync::{Barrier, atomic::Ordering::SeqCst},
         thread,
     };
@@ -948,5 +983,36 @@ mod tests {
         there.copy_to(&mut now).unwrap();
         assert!(now.starts_with(&all), "half of it is there");
         assert_eq!(lock(&heard).len(), 0, "nothing was written");
+    }
+
+    /// The same goes for what is read from a file, and nobody hears of a place that has got nothing.
+    #[test]
+    fn whoever_listens_hears_what_is_read() {
+        let kernel = fake::Kernel::new();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let told = heard.clone();
+        let stream = kernel.stream(1, 4096);
+        let ram = kernel.ram().upgrade().unwrap();
+        ram.listen(move |at, len| lock(&told).push((at.0 % 4096, len)));
+        let (reader, mut writer) = io::pipe().unwrap();
+        for (first, len, places) in [
+            (0, 100, &[(0, 100)][..]),
+            (4000, 96, &[(4000, 96)]),
+            (4000, 97, &[(4000, 96), (0, 1)]),
+        ] {
+            let bytes: Vec<u8> = (0..=250).cycle().take(len).collect();
+            writer.write_all(&bytes).unwrap();
+            let room = stream.room(first, 4096);
+            assert_eq!(room.read_from(&reader).unwrap(), len);
+            assert_eq!(stream.holds(first, len), bytes);
+            assert_eq!(
+                std::mem::take(&mut *lock(&heard)),
+                places,
+                "who hears of it"
+            );
+        }
+        drop(writer);
+        assert_eq!(stream.room(0, 1).read_from(&reader).unwrap(), 0);
+        assert_eq!(*lock(&heard), [], "nothing came");
     }
 }

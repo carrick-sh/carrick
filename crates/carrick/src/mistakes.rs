@@ -153,6 +153,18 @@ carrick_wire::mistakes! {
     AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"] only_waits 0;
     /// A pipe is full, and its thread asks again and again whether there is room.
     PipesNeverSleep => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
+    /// Nobody has written yet what a program wants to read, and the thread asks again and again.
+    AnInputNeverSleeps => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
+    /// Our end of a program's input blocks. So one that waits for its bytes holds up every other pipe.
+    EmptyPipeStopsEverybody => ["carrick reactor::tests::an_empty_pipe_stops_nobody_else" says "nobody answers"] only_waits 1;
+    /// Somebody has written at last, and nobody looks.
+    DryForEver => ["carrick reactor::tests::an_empty_pipe_stops_nobody_else" says "nobody answers"] only_waits 1;
+    /// The kernel has closed a program's input, and whoever writes there isn't told.
+    TheInputStaysOpen => ["carrick reactor::tests::a_hang_up_cuts_a_recv" says "somebody still has it"];
+    /// A program waits for the end of an input that nobody has taken, and `wait` waits for the program.
+    NobodyEndsTheInput => ["carrick whoever_waits_ends_the_input" says "it is still waiting for the kernel"] only_waits 0;
+    /// Bytes are read into a program's memory, and a soft CPU doesn't hear of it. It goes on with code that isn't there any more.
+    AReadTellsNobody => ["carrick link::tests::whoever_listens_hears_what_is_read" says "who hears of it"];
     /// So does the thread that writes to this process's own output, if that never blocks.
     LentNeverSleeps => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
     /// What the kernel sent just before it broke is thrown away, though there is room for it.

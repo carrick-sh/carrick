@@ -1,8 +1,9 @@
-//! The pipes that we made. One thread writes to all of them, and never waits for a single reader.
+//! The pipes that we made. One thread writes to those for output and reads from those for input, and never waits for a single
+//! one.
 //!
 //! ```text
 //! a CPU's thread: put a request into `asks`, then a byte into `wake`
-//! this thread:    empty `wake`, then empty `asks`, then write what fits, then `poll`
+//! this thread:    empty `wake`, then empty `asks`, then write what fits and read what is there, then `poll`
 //! ```
 //! In this order nothing is left lying. Whatever comes after the look at `asks` has its byte in `wake`, so
 //! `poll` returns at once.
@@ -12,13 +13,14 @@
 //! keeps its output open. So whoever sleeps in `poll` is woken by a byte ([`Wake`]), and what one end has to know of
 //! the other it learns from [`Known`].
 use crate::{
-    link::{Batch, ReplyTo},
+    link::{Batch, ReplyTo, Room},
     threads::{self, Alarm},
 };
 use carrick_wire::{HostError, Reply, wrong};
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
+    mem::{ManuallyDrop, take},
     os::fd::{AsRawFd, RawFd},
     sync::{
         Arc,
@@ -49,6 +51,19 @@ impl From<PipeWriter> for Near {
     fn from(file: PipeWriter) -> Near {
         let known = Arc::default();
         Near { file, known }
+    }
+}
+/// Our end of the pipe into which an embedder writes what one program reads. When it goes, whoever writes hears that nobody
+/// reads any more.
+pub(crate) struct Feed(PipeReader);
+impl Feed {
+    /// And the end that is the embedder's.
+    pub fn new() -> io::Result<(Feed, PipeWriter)> {
+        let (file, theirs) = new_pipe()?;
+        if !wrong!(EmptyPipeStopsEverybody) {
+            dont_block(&file)?;
+        }
+        Ok((Feed(file), theirs))
     }
 }
 /// What the ends of such a pipe know of each other.
@@ -99,6 +114,9 @@ pub(crate) struct Reactor {
 }
 enum Ask {
     Do(Arc<Near>, Errand),
+    Recv(Arc<Feed>, Room),
+    /// The kernel uses this input no more.
+    HangUp(Arc<Feed>, ReplyTo),
     /// At every pipe again.
     Look,
     /// Nothing comes after this. What fits still goes.
@@ -153,6 +171,7 @@ impl Reactor {
             asked,
             woken,
             lines: Vec::new(),
+            thirsty: Vec::new(),
             alarm: alarm.clone(),
         };
         let thread = threads::spawn("carrick pipes".into(), alarm, desk, Desk::run, drop)?;
@@ -164,6 +183,14 @@ impl Reactor {
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
         self.put(to, What::Close(reply));
+    }
+    /// Answers as soon as there is something, or the end.
+    pub fn recv(&self, from: Arc<Feed>, room: Room) {
+        self.ask(Ask::Recv(from, room))
+    }
+    /// Nobody brings bytes for this one any more. A [`recv`](Reactor::recv) that still waits for some is answered before this is.
+    pub fn hang_up(&self, from: Arc<Feed>, reply: ReplyTo) {
+        self.ask(Ask::HangUp(from, reply))
     }
     fn put(&self, to: Arc<Near>, what: What) {
         let (what, known) = (Some(what), to.known.clone());
@@ -193,7 +220,33 @@ struct Desk {
     woken: Woken,
     /// Those with something left to do.
     lines: Vec<Line>,
+    /// Those that the kernel wants bytes of.
+    thirsty: Vec<Thirst>,
     alarm: Alarm,
+}
+struct Thirst {
+    from: Arc<Feed>,
+    room: Room,
+    /// The last look found nothing, and `poll` hasn't said since then that there is something.
+    is_dry: bool,
+}
+impl Thirst {
+    /// `None` once it's answered.
+    fn go_on(self) -> Option<Thirst> {
+        if self.is_dry {
+            return Some(self);
+        }
+        match self.room.read_from(&self.from.0) {
+            Err(why) if why.kind() == ErrorKind::WouldBlock => Some(Thirst {
+                is_dry: true,
+                ..self
+            }),
+            done => {
+                self.room.answer(went(done));
+                None
+            }
+        }
+    }
 }
 struct Line {
     to: Arc<Near>,
@@ -212,6 +265,12 @@ impl Desk {
             let over = loop {
                 match self.asked.try_recv() {
                     Ok(Ask::Do(to, errand)) => self.take(to, errand),
+                    Ok(Ask::Recv(from, room)) => self.thirsty.push(Thirst {
+                        from,
+                        room,
+                        is_dry: false,
+                    }),
+                    Ok(Ask::HangUp(from, reply)) => self.hang_up(from, reply),
                     Ok(Ask::Look) => {}
                     Err(TryRecvError::Empty) => break false,
                     Ok(Ask::End) | Err(TryRecvError::Disconnected) => break true,
@@ -233,16 +292,40 @@ impl Desk {
                 // Every reader finds the end now.
                 return;
             }
+            let thirsty = take(&mut self.thirsty).into_iter();
+            self.thirsty = thirsty.filter_map(Thirst::go_on).collect();
+            if wrong!(AnInputNeverSleeps) && !self.thirsty.is_empty() {
+                self.thirsty.iter_mut().for_each(|one| one.is_dry = false);
+                continue;
+            }
             if wrong!(PipesNeverSleep) && !self.lines.is_empty() {
                 self.lines.iter_mut().for_each(|line| line.is_full = false);
                 continue;
             }
             let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
-            let ready = until_ready(full, [self.woken.0.as_raw_fd()]);
-            for (line, is_ready) in self.lines.iter_mut().zip(ready) {
+            let dry = self.thirsty.iter().map(|one| one.from.0.as_raw_fd());
+            let woken = [self.woken.0.as_raw_fd()];
+            let mut ready = until_ready(full, dry.chain(woken)).into_iter();
+            for (line, is_ready) in self.lines.iter_mut().zip(&mut ready) {
                 line.is_full = !is_ready || wrong!(FullForEver);
             }
+            for (one, is_ready) in self.thirsty.iter_mut().zip(ready) {
+                one.is_dry = !is_ready || wrong!(DryForEver);
+            }
         }
+    }
+    fn hang_up(&mut self, from: Arc<Feed>, reply: ReplyTo) {
+        let its = |one: &mut Thirst| Arc::ptr_eq(&one.from, &from);
+        for one in self.thirsty.extract_if(.., its) {
+            one.room.answer(refused(HostError::Closed))
+        }
+        // Before the kernel hears of it.
+        if wrong!(TheInputStaysOpen) {
+            let _stays = ManuallyDrop::new(from);
+        } else {
+            drop(from);
+        }
+        reply.send(went(Ok(0)))
     }
     fn take(&mut self, to: Arc<Near>, errand: Errand) {
         let is_this = |line: &&mut Line| Arc::ptr_eq(&line.to, &to);
@@ -385,7 +468,7 @@ fn let_others_run() {
         thread::yield_now();
     }
 }
-/// What the kernel hears about a write.
+/// What the kernel hears about a write or a read.
 pub(crate) fn went(done: io::Result<usize>) -> Reply {
     match done {
         Ok(count) => Reply {
@@ -523,6 +606,63 @@ mod tests {
         other.read_to_end(&mut all).unwrap();
         assert_eq!(all[there + 7..], *b"three");
     }
+    /// A program that wants bytes waits for whoever writes them, and nobody else waits with it. The end comes as often as the kernel
+    /// asks for it.
+    #[test]
+    fn an_empty_pipe_stops_nobody_else() {
+        let pipes = pipes();
+        let ((empty, mut writer), (free, mut other)) = (Feed::new().unwrap(), Feed::new().unwrap());
+        let (empty, free) = (Arc::new(empty), Arc::new(free));
+        let [its, more] = [1, 2].map(|slot| pipes.kernel.stream(slot, 16));
+        let recv = |from: &Arc<Feed>, room| pipes.reactor.recv(from.clone(), room);
+        recv(&empty, its.room(0, 16));
+        for word in [&b"one"[..], b"two"] {
+            other.write_all(word).unwrap();
+            recv(&free, more.room(0, 16));
+            assert_eq!(pipes.kernel.hears(), (2, 3, None), "it waits for another");
+            assert_eq!(more.holds(0, 3), word);
+        }
+        let (out, reader) = pipe();
+        pipes.send(&out, 3, b"x");
+        assert_eq!(pipes.kernel.hears(), (3, 1, None), "it waits for another");
+        drop(reader);
+
+        writer.write_all(b"late").unwrap();
+        assert_eq!(pipes.kernel.hears(), (1, 4, None));
+        assert_eq!(its.holds(0, 4), b"late");
+        writer.write_all(b"the last ones").unwrap();
+        drop(writer);
+        recv(&empty, its.room(4, 16));
+        assert_eq!(pipes.kernel.hears(), (1, 13, None), "round the ring's end");
+        assert_eq!(its.holds(4, 13), b"the last ones");
+        for _ in 0..2 {
+            recv(&empty, its.room(17, 16));
+            assert_eq!(pipes.kernel.hears(), (1, 0, None), "the end");
+        }
+    }
+    /// The program has gone, and nobody has written yet. The `Recv` has its answer before the `Close` does, and by then whoever
+    /// writes finds that nobody reads.
+    #[test]
+    fn a_hang_up_cuts_a_recv() {
+        for waits in [true, false] {
+            let pipes = pipes();
+            let (feed, mut writer) = Feed::new().unwrap();
+            let feed = Arc::new(feed);
+            let stream = pipes.kernel.stream(1, 16);
+            if waits {
+                pipes.reactor.recv(feed.clone(), stream.room(0, 16));
+            } else {
+                writer.write_all(b"nobody reads this").unwrap();
+            }
+            pipes.reactor.hang_up(feed, pipes.kernel.reply_to(2));
+            if waits {
+                assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
+            }
+            assert_eq!(pipes.kernel.hears(), (2, 0, None));
+            let why = writer.write_all(b"x").expect_err("somebody still has it");
+            assert_eq!(why.kind(), ErrorKind::BrokenPipe);
+        }
+    }
     /// Each try copies all that waits, so there is none before somebody reads: not when another program writes, however
     /// often, and not when more comes for the same pipe.
     #[test]
@@ -596,6 +736,7 @@ mod tests {
             asked,
             woken,
             lines: vec![line],
+            thirsty: Vec::new(),
             alarm: threads::no_alarm(),
         };
         asks.send(Ask::End).unwrap();

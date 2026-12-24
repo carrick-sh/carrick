@@ -2,14 +2,17 @@
 use crate::{
     link::{ReplyTo, Room},
     lock,
+    reactor::{Feed, Reactor},
 };
 use carrick_wire::Reply;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Where the bytes of one input come from.
 pub(crate) enum Source {
     /// They are here already.
     Bytes(Mutex<Rest>),
+    /// The embedder writes them into a pipe, whenever it likes.
+    Pipe(Arc<Reactor>, Arc<Feed>),
 }
 /// What the program hasn't got yet.
 pub(crate) struct Rest {
@@ -30,15 +33,23 @@ impl Source {
                 let count = room.fill(some);
                 rest.gone = rest.gone.saturating_add(count)
             }
+            Source::Pipe(reactor, from) => reactor.recv(from.clone(), room),
         }
     }
-    /// All that the kernel has asked for has gone to [`recv`](Source::recv) before.
-    pub fn close(&self, reply: ReplyTo) {
-        match self {
+    /// All that the kernel has asked for has gone to [`recv`](Source::recv) before. Whoever has the other end of a pipe finds that
+    /// it's closed by the time the kernel hears that.
+    pub fn close(self: Arc<Source>, reply: ReplyTo) {
+        match &*self {
             Source::Bytes(_) => reply.send(Reply {
                 count: 0,
                 error: None,
             }),
+            Source::Pipe(reactor, from) => {
+                let (reactor, from) = (reactor.clone(), from.clone());
+                // Or the pipe would stay open for a moment longer than the kernel knows of.
+                drop(self);
+                reactor.hang_up(from, reply)
+            }
         }
     }
 }

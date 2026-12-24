@@ -4,7 +4,7 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
+use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
@@ -16,7 +16,7 @@ use carrick_ladder::{
 use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
     array,
-    io::{PipeReader, Read},
+    io::{ErrorKind, PipeReader, PipeWriter, Read, Write},
     iter, str,
     sync::{
         LazyLock,
@@ -489,6 +489,72 @@ fn programs_from_the_manuals() {
                 has_all_its_calls(&as_on_linux_with(cpus, 128 << 20, case))
             }
         }
+    })
+}
+
+/// `reads_input` with a pipe that somebody has to write into.
+fn reads_a_pipe(machine: &Machine) -> (Running, PipeWriter) {
+    let mut running = machine
+        .run(LaunchSpec {
+            stdin: Stdin::Piped,
+            ..launch_case(case("reads_input"))
+        })
+        .expect("a launch");
+    let writes = running.take_stdin().expect("nobody has it yet");
+    (running, writes)
+}
+/// The program does what it does on Linux, also if its bytes come through a pipe, in pieces of any length.
+#[test]
+fn an_input_comes_through_a_pipe() {
+    alone(|| {
+        let case = case("reads_input");
+        let all = case.input.bytes().expect("it has some");
+        let linux = record_of(case, host()).expect("its record");
+        for (cpus, piece) in [(1, all.len()), (2, all.len()), (2, 100)] {
+            let machine = machine(cpus, 64 << 20);
+            let (running, mut writes) = reads_a_pipe(&machine);
+            let all = all.clone();
+            let writer = thread::spawn(move || {
+                all.chunks(piece)
+                    .try_for_each(|some| writes.write_all(some))
+            });
+            let output = running.wait_with_output().expect("it runs");
+            writer.join().unwrap().expect("it reads all of it");
+            let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+            let here = RunDigest::of(status(output.end), out, err);
+            compare_run(&linux, &linux.kernel, &here).expect("as on Linux");
+            stop(machine);
+        }
+    })
+}
+/// Nobody ever writes what the program waits for. It can be killed all the same, and the machine can stop. Whoever has the other end
+/// finds that nobody reads any more.
+///
+/// Sometimes the program hasn't got as far as its `read` yet. `a_reader_is_killed_and_the_next_gets_its_bytes` in `tests/inputs.rs`
+/// kills one that surely waits.
+#[test]
+fn an_input_that_never_comes() {
+    fn nobody_reads(mut writes: PipeWriter) {
+        // More than any pipe holds. The input may be closed a moment after its program's end is known.
+        let why = writes.write_all(&[7; 1 << 20]);
+        let why = why.expect_err("somebody reads it");
+        assert_eq!(why.kind(), ErrorKind::BrokenPipe);
+    }
+    alone(|| {
+        let machine = machine(2, 64 << 20);
+        for _ in 0..50 {
+            let (running, writes) = reads_a_pipe(&machine);
+            running.loaded().expect("it starts");
+            running.kill().expect("the kernel answers");
+            let end = running.wait().expect("it runs");
+            assert_eq!(end.how, How::Killed);
+            nobody_reads(writes);
+        }
+        let (running, writes) = reads_a_pipe(&machine);
+        running.loaded().expect("it starts");
+        stop(machine);
+        nobody_reads(writes);
+        drop(running);
     })
 }
 

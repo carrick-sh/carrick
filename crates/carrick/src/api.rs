@@ -2,7 +2,7 @@
 use crate::{
     backend::{self, Vm},
     images::{Images, Place},
-    jobs::{Board, Theirs},
+    jobs::{Board, Launched, Theirs},
     link::Link,
     lock,
     reactor::read_until,
@@ -17,7 +17,7 @@ use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wr
 use std::{
     fmt,
     fs::File,
-    io::{self, PipeReader},
+    io::{self, PipeReader, PipeWriter},
     mem::take,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -42,8 +42,8 @@ impl System {
 ///
 /// After a `fork`, the child has none of its threads. All that the child may do is become another program. Until
 /// then it has both ends of each [`Stdio::Piped`]. So somebody who has taken one finds its end only after that, and
-/// if they drop it, the program hears of that only after that. Nothing else waits for the child. Once
-/// [`Running::wait`] has returned, all that will ever come from the program is in the pipe.
+/// if they drop it, the program hears of that only after that. The same goes for [`Stdin::Piped`], and there the
+/// program may wait for the end of its input. Nothing else waits for the child. Once [`Running::wait`] has returned, all that will ever come from the program is in the pipe.
 #[derive(Clone)]
 pub struct Machine(Arc<Up>);
 struct Up {
@@ -76,10 +76,12 @@ impl Machine {
         let what = what.into();
         let image = what.image.as_deref();
         let image = image.map(|file| self.image_at(file)).transpose()?;
-        let (job, output) = self.0.board.launch(what, image)?;
+        let new = self.0.board.launch(what, image)?;
+        let Launched { job, stdin, output } = new;
         Ok(Running {
             board: self.0.board.clone(),
             job,
+            stdin: Mutex::new(stdin),
             output,
         })
     }
@@ -351,6 +353,17 @@ pub enum Stdin {
     Null,
     /// These, and then the end.
     Bytes(Vec<u8>),
+    /// A pipe, for [`Running::take_stdin`]. The program waits for what you write there, and finds the end once you drop it. If
+    /// nobody has taken it, [`Running::wait`] drops it.
+    ///
+    /// While the pipe is full, your write waits for the program. That one may wait in turn, until somebody reads what it prints: so
+    /// write on one thread, and read on another. Once neither the program nor what it has started has its input open any
+    /// more, or the machine is over, a write fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe), also one that is waiting. That can
+    /// be a moment after [`Running::wait`] has returned. It never sends a signal.
+    ///
+    /// It takes two descriptors, and what [`Stdio::Piped`] says of Macs goes for this one too: if another process has got your end,
+    /// the program finds the end of its input only once that one is over.
+    Piped,
 }
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +405,8 @@ pub struct Running {
     /// Not the machine: nobody has to let go of this for the machine to stop.
     board: Arc<Board>,
     job: JobId,
+    /// Until somebody takes it, or waits for the program's end.
+    stdin: Mutex<Option<PipeWriter>>,
     /// Standard output and error.
     output: [Theirs; 2],
 }
@@ -404,9 +419,12 @@ impl Running {
     /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
     /// still write.
     ///
+    /// If its input is [`Stdin::Piped`] and nobody has taken that, the program finds its end now.
+    ///
     /// There is no limit. [`Machine::give_up`] on another thread ends the wait, and the machine with it. To end only the
     /// program, there is [`kill`](Running::kill).
     pub fn wait(&self) -> Result<End, Error> {
+        self.end_input();
         self.board.ended(self.job)
     }
     /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
@@ -422,6 +440,16 @@ impl Running {
     /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
+    }
+    /// Nobody writes any more what the program reads, unless somebody has taken that.
+    fn end_input(&self) {
+        if !wrong!(NobodyEndsTheInput) {
+            drop(lock(&self.stdin).take())
+        }
+    }
+    /// What you write there is the program's standard input, if that is [`Stdin::Piped`] and nobody has it yet.
+    pub fn take_stdin(&mut self) -> Option<PipeWriter> {
+        lock(&self.stdin).take()
     }
     /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends once the program has
     /// let go of it, and all that it has started, or with the machine.
@@ -451,6 +479,7 @@ impl Running {
         if wrong!(NobodyReadsAndNobodyKnows) {
             self.wait()?;
         }
+        self.end_input();
         let pipes = self.output.each_mut().map(Theirs::reader);
         let [stdout, stderr] = if pipes.iter().any(Option::is_some) {
             let over = self.board.when_over(self.job).map_err(Error::Host)?;

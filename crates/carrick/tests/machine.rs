@@ -15,6 +15,7 @@ use carrick_wire::{
     bytes_of,
 };
 use std::{
+    io::{self, Read, Write},
     sync::{Arc, LazyLock},
     thread,
     time::{Duration, Instant},
@@ -211,6 +212,103 @@ fn a_program_gets_its_bytes() {
         let output = machine.run(spec).unwrap().wait_with_output().unwrap();
         assert_eq!(output.stdout, all_of(bytes));
         machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// The program waits for what is written to its pipe, twice, and then for the end. Once it has let go of its input, nobody can write
+/// any more.
+#[test]
+fn a_program_reads_what_is_written() {
+    alone(|| {
+        let machine = machine();
+        let ring = span(0, 16);
+        let stream = StreamId(4);
+        let recv = |first| Request::Recv {
+            stream,
+            ring,
+            first,
+            room: 16,
+        };
+        let says = |all: Script, at| all.call(send_all(5, span(at, 1)), 1, None);
+        let all = script().loaded(1).open(4, 1).open(5, 2);
+        let all = says(all.call(recv(0), 3, None), 0);
+        // The next byte lies behind those three.
+        let all = says(all.call(recv(3), 1, None), 3);
+        let all = all.call(recv(4), 0, None).close(4).close(5).ended(1);
+        let mut program = machine
+            .run(LaunchSpec {
+                stdin: Stdin::Piped,
+                stdout: Stdio::Piped,
+                ..all.end()
+            })
+            .unwrap();
+        let mut writes = program.take_stdin().expect("nobody has it yet");
+        assert!(program.take_stdin().is_none(), "somebody has it");
+        let mut reads = program.take_stdout().unwrap();
+        let mut one = [0];
+        for (word, first) in [(&b"abc"[..], b'a'), (b"d", b'd')] {
+            // It has answered before, so it's waiting now, or will be.
+            writes.write_all(word).unwrap();
+            reads.read_exact(&mut one).unwrap();
+            assert_eq!(one, [first]);
+        }
+        let other = writes.try_clone().unwrap();
+        drop(writes);
+        assert!(program.loaded().is_ok(), "the other one is still there");
+        drop(other);
+        assert_eq!(program.wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// Nobody has taken the program's input. So whoever waits for the program's end ends that first, or both would wait for ever.
+#[test]
+fn whoever_waits_ends_the_input() {
+    alone(|| {
+        let machine = machine();
+        for (job, wants_output) in [(1, false), (2, true)] {
+            let recv = Request::Recv {
+                stream: StreamId(4),
+                ring: span(0, 16),
+                first: 0,
+                room: 16,
+            };
+            // Each has an input and two outputs, and opens only the first.
+            let input = 3 * (job - 1) + 1;
+            let all = script().loaded(job).open(4, input);
+            let all = all.call(recv, 0, None).close(4).ended(job);
+            let program = machine
+                .run(LaunchSpec {
+                    stdin: Stdin::Piped,
+                    ..all.end()
+                })
+                .unwrap();
+            let end = if wants_output {
+                program.wait_with_output().unwrap().end
+            } else {
+                program.wait().unwrap()
+            };
+            assert_eq!(end, DONE);
+        }
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// The program never reads, and then the machine is gone. Whoever is still in a write hears of it.
+#[test]
+fn whoever_writes_hears_of_the_machines_end() {
+    alone(|| {
+        let machine = machine();
+        let all = script().loaded(1).open(4, 1);
+        let mut program = machine
+            .run(LaunchSpec {
+                stdin: Stdin::Piped,
+                ..all.end()
+            })
+            .unwrap();
+        program.loaded().unwrap();
+        let mut writes = program.take_stdin().unwrap();
+        let writer = thread::spawn(move || writes.write_all(&[7; 1 << 20]));
+        machine.give_up();
+        let why = writer.join().unwrap().expect_err("nobody has read it");
+        assert_eq!(why.kind(), io::ErrorKind::BrokenPipe);
     })
 }
 /// One CPU closes the input, and the `Recv` before that lies in another one's outbox.

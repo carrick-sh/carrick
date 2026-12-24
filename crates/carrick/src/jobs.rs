@@ -9,7 +9,7 @@ use crate::{
     link::{Bad, Batch, GuestBuf, ReplyTo, Room},
     lock,
     question::{Ended, Question},
-    reactor::{Known, Near, Reactor, Wake, Woken, refused},
+    reactor::{Feed, Known, Near, Reactor, Wake, Woken, refused},
     stdio::{Desk, Lenders, are_one},
     threads::{Alarm, words},
 };
@@ -216,6 +216,24 @@ impl Fresh {
         })
     }
 }
+/// Where its input comes from, likewise.
+enum FreshInput {
+    Nowhere,
+    Bytes(Vec<u8>),
+    Pipe(Feed, PipeWriter),
+}
+impl FreshInput {
+    fn new(stdin: Stdin) -> io::Result<FreshInput> {
+        Ok(match stdin {
+            Stdin::Null => FreshInput::Nowhere,
+            Stdin::Bytes(all) => FreshInput::Bytes(all),
+            Stdin::Piped => {
+                let (ours, theirs) = Feed::new()?;
+                FreshInput::Pipe(ours, theirs)
+            }
+        })
+    }
+}
 /// The embedder's end of one output.
 pub(crate) enum Theirs {
     Nothing,
@@ -374,10 +392,7 @@ impl Board {
     }
     /// It waits for the kernel to ask, which it does again as soon as it has read a command.
     pub fn launch(&self, mut spec: LaunchSpec, image: Option<Place>) -> Result<Launched, Error> {
-        let input = match take(&mut spec.stdin) {
-            Stdin::Null => None,
-            Stdin::Bytes(all) => Some(Source::bytes(all)),
-        };
+        let input = FreshInput::new(take(&mut spec.stdin)).map_err(Error::Host)?;
         let spec = &spec;
         let mut fresh = Some((input, Fresh::both(spec).map_err(Error::Host)?));
         let (launched, command, question) = self.wait(|now| {
@@ -547,15 +562,21 @@ impl Board {
         self.now().doorbells
     }
 }
-/// A program, and where its standard output and error go.
-type Launched = (JobId, [Theirs; 2]);
+/// A program, and the embedder's ends of its streams.
+pub(crate) struct Launched {
+    pub job: JobId,
+    /// If its input is a pipe.
+    pub stdin: Option<PipeWriter>,
+    /// Standard output and error.
+    pub output: [Theirs; 2],
+}
 impl Now {
     /// The kernel may answer to this command from now on.
     fn launch(
         &mut self,
         spec: &LaunchSpec,
         image: Option<Place>,
-        (input, fresh): (Option<Source>, [Fresh; 2]),
+        (input, fresh): (FreshInput, [Fresh; 2]),
         alarm: &Alarm,
     ) -> Result<(Launched, Command), Error> {
         let next = |last: &mut u32| -> Result<u32, Error> {
@@ -574,15 +595,23 @@ impl Now {
             closing: false,
             asked: 0,
         };
-        let mut stdin = Offer::NONE;
-        if let Some(from) = input {
-            stdin = Offer(next(&mut self.last_offer)?);
+        let (from, stdin) = match input {
+            FreshInput::Nowhere => (None, None),
+            FreshInput::Bytes(all) => (Some(Source::bytes(all)), None),
+            FreshInput::Pipe(feed, writer) => {
+                let from = Source::Pipe(self.reactor(alarm)?, Arc::new(feed));
+                (Some(from), Some(writer))
+            }
+        };
+        let mut reads = Offer::NONE;
+        if let Some(from) = from {
+            reads = Offer(next(&mut self.last_offer)?);
             let input = Input {
                 from: Arc::new(from),
                 busy: 0,
                 closing: None,
             };
-            sinks.push((stdin.0, sink(To::Program(input))));
+            sinks.push((reads.0, sink(To::Program(input))));
         }
         let mut before = Offer::NONE;
         for ((fresh, offer), theirs) in fresh.into_iter().zip(&mut offers).zip(&mut theirs) {
@@ -620,7 +649,7 @@ impl Now {
             verb: Verb::Launch as u32,
             job,
             personality: spec.personality,
-            stdio: [stdin, offers[0], offers[1]],
+            stdio: [reads, offers[0], offers[1]],
             // It fits, so it isn't longer than this.
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
             image: image.map_or(0, |image| image.at.0),
@@ -632,7 +661,12 @@ impl Now {
             reader: None,
         };
         self.jobs.insert(job.0, new);
-        Ok(((job, theirs), command))
+        let launched = Launched {
+            job,
+            stdin,
+            output: theirs,
+        };
+        Ok((launched, command))
     }
     fn reactor(&mut self, alarm: &Alarm) -> Result<Arc<Reactor>, Error> {
         if let Some((reactor, _)) = &self.reactor {
