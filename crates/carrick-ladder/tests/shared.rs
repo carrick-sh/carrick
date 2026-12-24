@@ -116,3 +116,19 @@ fn a_touch_waits_for_a_fork() {
 fn a_touch_comes_between_two_pieces() {
     passes("a_touch_comes_between_two_pieces", 300);
 }
+#[test]
+fn a_fork_finds_each_open_page() {
+    passes("a_fork_finds_each_open_page", 1_000);
+}
+#[test]
+fn what_goes_in_one_stays_in_the_other() {
+    passes("what_goes_in_one_stays_in_the_other", 20);
+}
+#[test]
+fn two_that_leave_one_list_at_once() {
+    passes("two_that_leave_one_list_at_once", 300);
+}
+#[test]
+fn two_neighbours_change_one_list_at_once() {
+    passes("two_neighbours_change_one_list_at_once", 5_000);
+}

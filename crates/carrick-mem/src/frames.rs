@@ -463,16 +463,16 @@ impl<S: Sys> Frames<S> {
         old == 1
     }
     /// One more has it.
-    fn share(&self, frame: Frame) {
+    pub(crate) fn share(&self, frame: Frame) {
         let old = self.count_of(frame).fetch_add(1, Relaxed);
         let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
         check(fits, "PAGE: a frame's count is wrong")
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
     /// there.
-    fn is_shared(&self, frame: Frame) -> bool {
+    pub(crate) fn is_shared(&self, frame: Frame) -> bool {
         let order = order!(Acquire, TheLastOwnerDoesntLook);
-        self.count_of(frame).load(order) > 1
+        self.count_of(frame).load(order) > 1 && !wrong!(NobodyCounts)
     }
 }
 
@@ -619,6 +619,19 @@ impl<S: Sys> Counted<S> {
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
     }
+    /// One less has it. If that was the last one, the frame goes back, and `before` that somebody may see to what is in it.
+    pub(crate) fn let_go(self, before: impl FnOnce(Frame)) {
+        let frame = self.into_frame();
+        if S::memory().frames.let_go(frame) {
+            before(frame);
+            S::count(Count::FrameBack);
+            if wrong!(TheLastCountForgetsTheFrame) {
+                return;
+            }
+            // SAFETY: that was the last count.
+            unsafe { bury::<S>(frame, 0) }
+        }
+    }
     /// # Safety
     /// `frame` came from `into_frame`, and this is that count's only use.
     pub(crate) unsafe fn from_frame(frame: Frame) -> Counted<S> {
@@ -639,14 +652,9 @@ impl<S: Sys> Clone for Counted<S> {
 }
 impl<S: Sys> Drop for Counted<S> {
     fn drop(&mut self) {
-        if S::memory().frames.let_go(self.frame) {
-            S::count(Count::FrameBack);
-            if wrong!(TheLastCountForgetsTheFrame) {
-                return;
-            }
-            // SAFETY: that was the last count.
-            unsafe { bury::<S>(self.frame, 0) }
-        }
+        // SAFETY: the count goes with this, and nobody uses it again.
+        let count = unsafe { Counted::<S>::from_frame(self.frame) };
+        count.let_go(|_| ())
     }
 }
 
@@ -655,7 +663,7 @@ pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
     Image(Frame),
 }
-/// An `Option<PageRef>` in 8 bytes, because every fork copies them all.
+/// An `Option<PageRef>` in 8 bytes, because a copy of a list copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
     /// 0, or twice the frame's number, plus 1 for an image's. Frame 0 is never free memory.
@@ -691,14 +699,14 @@ impl<S: Sys> PageSlot<S> {
     /// Would a write there reach anybody else? An image's page is everybody's.
     pub(crate) fn is_shared(&self) -> bool {
         let shared = |frame| S::memory().frames.is_shared(frame);
-        self.word != 0 && self.counted().is_none_or(shared) && !wrong!(NobodyCounts)
+        self.word != 0 && self.counted().is_none_or(shared)
     }
-    /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
-    /// it could (PAGE).
-    ///
-    /// That's a change for this one as well, so whoever does it has the slot alone.
-    pub(crate) fn share(&mut self) -> PageSlot<S> {
-        if let Some(frame) = self.counted() {
+    /// The same page for one more list. From now on nobody may write there. So every CPU has already forgotten that it could
+    /// (PAGE): it did when this list was shared.
+    pub(crate) fn share(&self) -> PageSlot<S> {
+        if let Some(frame) = self.counted()
+            && !wrong!(ACopiedListCountsNothing)
+        {
             S::memory().frames.share(frame)
         }
         PageSlot {

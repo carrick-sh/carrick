@@ -190,6 +190,26 @@ carrick_wire::mistakes! {
     /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
     ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
         says "something stayed behind"];
+    /// Whoever changes a page of 2 MiB changes the list that another space has too.
+    ASharedListIsChanged => ["carrick-ladder rows::both_write_and_neither_sees_it"
+        says "one of them sees what the other wrote"];
+    /// A list of one's own names all pages of the old one, and doesn't count them.
+    ACopiedListCountsNothing => ["carrick-ladder rows::both_write_and_neither_sees_it"
+        says "one of them sees what the other wrote"];
+    /// Whoever asks whether others have a page looks at its own count, and not whether they have the whole list.
+    OnlyThePageIsAsked => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
+        says "a right opened somebody else's page"];
+    /// Whoever lets go of a list looks first whether others have it, and lets go after that. Two that do so at once both leave the
+    /// pages to the other.
+    LooksIfItsTheLast => ["carrick-ladder rows::two_that_leave_one_list_at_once" says "frames left"];
+    /// The first one that lets go of a list takes the pages with it.
+    TheFirstEmptiesTheList => ["carrick-ladder rows::both_write_and_neither_sees_it"
+        says "one of them sees what the other wrote"];
+    /// An entry lets a program write, and the next fork doesn't hear of it. So it leaves out that block.
+    AnOpenEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_each_open_page"
+        says "PAGE: a shared page may still be written"];
+    /// A fork goes over all pages each time, also where nobody has written since the last one.
+    AForkLooksEverywhere => ["carrick-ladder a_fork_looks_only_where_somebody_wrote" says "looks at frames"];
     /// A fork goes on behind the next block, and not with it.
     AChildMissesABlock => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "in the child"];

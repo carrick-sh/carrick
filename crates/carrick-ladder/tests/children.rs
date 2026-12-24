@@ -70,12 +70,13 @@ fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
 
 /// What a machine has done in its life, from its start to its end.
 ///
-/// With one CPU all of it is exact. With two, a page that two processes have together and that both write to can cost a frame
-/// more, and there are two ways to that. Each has found that the page is shared, lets its lock go, and takes a frame for a copy:
+/// With one CPU all of it is exact. With two, a page that two processes have together and that both write to can cost two frames
+/// more: one for the page, and one for the list of its 2 MiB, which they have together too. For each of them there are two ways to
+/// that. Each process has found that it's shared, lets its lock go, and takes a frame for a copy:
 ///
-/// - The other one is done with its copy before this one looks again. This one is the last who has the page, and keeps it. Its
+/// - The other one is done with its copy before this one looks again. This one is the last who has the old one, and keeps it. Its
 ///   frame goes back, and is counted as [`Count::FrameUnused`].
-/// - Both look again before either is done. Then there are two copies and not one, and nobody has the old page.
+/// - Both look again before either is done. Then there are two copies and not one, and nobody has the old one.
 ///
 /// Both are right, because each process has a lock of its own. So whoever writes down numbers for two CPUs also says in
 /// [`both_write`](Work::both_write) for how many pages that can happen, and [`Work::of`] takes out exactly what those two have
@@ -85,6 +86,8 @@ struct Work {
     calls: u64,
     /// Because one of two processes writes to a page that both have.
     pages_copied: u64,
+    /// Because one of two processes changes a page in 2 MiB of which both have the list.
+    lists_copied: u64,
     frames: u64,
     /// So many times, two processes that run at the same time both write to a page that they have together. A page that only one
     /// of them writes to isn't one, nor is one that the other writes to after it has waited.
@@ -103,11 +106,13 @@ struct Alone {
 impl Work {
     /// Compared with what it should be, `want`.
     fn of(counts: &Counts, cpus: u32, want: &Work) -> Work {
-        let counts = &without_who_was_first(counts, cpus, want.pages_copied, want.both_write);
+        let copied = [want.pages_copied, want.lists_copied];
+        let counts = &without_who_was_first(counts, cpus, copied, want.both_write);
         let count = |what: Count| counts.kernel[what as usize];
         Work {
             calls: count(Count::Call),
             pages_copied: count(Count::PageCopied),
+            lists_copied: count(Count::ListCopied),
             frames: count(Count::FrameOut),
             both_write: want.both_write,
             alone: (cpus == 1).then(|| Alone {
@@ -119,22 +124,30 @@ impl Work {
         }
     }
 }
-/// The counts as they are if nobody meets anybody at a page that both write to: see [`Work`]. So many pages have to be copied, and
-/// at so many both may meet.
-fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u64) -> Counts {
+/// The counts as they are if nobody meets anybody at a page that both write to: see [`Work`]. So many pages and so many lists have
+/// to be copied, and at so many pages both may meet.
+fn without_who_was_first(
+    counts: &Counts,
+    cpus: u32,
+    [pages, lists]: [u64; 2],
+    both_write: u64,
+) -> Counts {
     let count = |what: Count| counts.kernel[what as usize];
     let unused = count(Count::FrameUnused);
-    let twice = count(Count::PageCopied).saturating_sub(copied);
+    let twice = [(Count::PageCopied, pages), (Count::ListCopied, lists)]
+        .map(|(what, copied)| count(what).saturating_sub(copied));
     let most = if cpus == 1 { 0 } else { both_write };
+    let [pages, lists] = twice;
     assert!(
-        unused + twice <= most,
-        "{unused} frames for nothing and {twice} copies too many, where {most} pages can cost one: {counts:?}"
+        pages <= most && lists <= most && unused + pages + lists <= 2 * most,
+        "{unused} frames for nothing and {twice:?} copies too many, where {most} pages can cost one, and their lists too: {counts:?}"
     );
     let mut counts = counts.clone();
     counts.kernel[Count::FrameUnused as usize] = 0;
-    counts.kernel[Count::PageCopied as usize] -= twice;
+    counts.kernel[Count::PageCopied as usize] -= pages;
+    counts.kernel[Count::ListCopied as usize] -= lists;
     for what in [Count::FrameOut, Count::FrameBack] {
-        counts.kernel[what as usize] -= unused + twice
+        counts.kernel[what as usize] -= unused + pages + lists
     }
     counts
 }
@@ -149,13 +162,16 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u6
 ///
 /// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
 /// more, its `.got`, and that is one page. The one for arm64 has a second page of code, and is longer than two pages, so its
-/// launch is copied into four frames and not into two. That makes three. A child needs a block for the program's parts and one
-/// for the stack, however many parts there are.
+/// launch is copied into four frames and not into two. That makes three.
+///
+/// All parts of the program are in one list, and the stack is in another. Both processes change a page in each, so whoever comes
+/// first needs a list of its own. In `first_child-child` that goes for both forks.
 #[test]
 fn the_first_child() {
     let first = |alone| Work {
         calls: 7,
         pages_copied: 2,
+        lists_copied: 2,
         frames: if cfg!(target_arch = "x86_64") { 59 } else { 61 },
         both_write: 1,
         alone,
@@ -163,6 +179,7 @@ fn the_first_child() {
     let second = |alone| Work {
         calls: 10,
         pages_copied: 3,
+        lists_copied: 4,
         frames: if cfg!(target_arch = "x86_64") { 69 } else { 71 },
         both_write: 2,
         alone,
@@ -346,8 +363,8 @@ const ROUNDS: u64 = 100;
 /// What a machine has done for twice [`ROUNDS`], less what one has done for so many. So what it does once isn't in here.
 struct Rounds([i64; Count::ALL]);
 impl Rounds {
-    /// `copied` says how many pages so many rounds have to copy, and at how many two writers may meet: see [`Work`].
-    fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> (u64, u64)) -> Rounds {
+    /// `copied` says how many pages and lists so many rounds have to copy, and at how many pages two writers may meet: see [`Work`].
+    fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> ([u64; 2], u64)) -> Rounds {
         let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
             let machine = machine(cpus, 64 << 20);
             let numbers: Vec<_> = iter::once(&rounds)
@@ -429,14 +446,16 @@ fn a_fork_costs_exactly_this() {
     let cost = |[parent, child, read, after]: [i64; 4]| {
         // Both write to their stack as soon as they go on. Whoever is first gets a copy, and the other one keeps the page.
         let copies = 1 + parent + child;
-        // A new space has its first table, and a block for each 2 MiB in which its parent has touched a page. All parts of the
-        // program are in one, and the stack is in another.
-        let space = 1 + 2;
+        // A new space has its first table. The lists of its pages are its parent's too, one for each 2 MiB in which that has touched
+        // a page. All parts of the program are in one, and the stack is in another. Whoever writes there first, while both have the
+        // list, needs one of its own.
+        let space = 1;
+        let lists = 1 + i64::from(parent + child > 0);
         // The child's tables are empty. So they come with the first page that it touches near its code, and with its stack.
         let tables = 2 * TABLES;
         // The byte that the child waits for is in a page of the pipe.
         let byte = 1;
-        let frames = space + tables + byte + copies;
+        let frames = space + lists + tables + byte + copies;
         // The parent's stack, and each page that it writes to: no entry of its own lets it write there any more.
         let parents = 1 + parent + after;
         // The child has no entry at all: its code, its stack, and each page that it touches.
@@ -450,6 +469,7 @@ fn a_fork_costs_exactly_this() {
             (Count::Flush, 1 + parents),
             // A page that the parent writes to after the child has gone is its alone, so nobody copies it.
             (Count::PageCopied, copies),
+            (Count::ListCopied, lists),
             (Count::FrameOut, frames),
             (Count::FrameBack, frames),
             (Count::StackOut, 1),
@@ -480,7 +500,8 @@ fn a_fork_costs_exactly_this() {
                 let name = format!("fork {pages:?} on {cpus} CPUs");
                 let [parent, child, ..] = pages;
                 let rounds = Rounds::of(cpus, "fork", &pages, |rounds| {
-                    (rounds * (1 + parent + child), rounds)
+                    let lists = 1 + u64::from(parent + child > 0);
+                    ([rounds * (1 + parent + child), rounds * lists], rounds)
                 });
                 rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
                 rounds.on(cpus, &name, &turns(cpus))
@@ -502,6 +523,7 @@ fn a_pipe_costs_exactly_this() {
         (Count::Fault, 0),
         (Count::Flush, 0),
         (Count::PageCopied, 0),
+        (Count::ListCopied, 0),
         (Count::StackOut, 0),
         (Count::StackBack, 0),
     ];
@@ -516,7 +538,7 @@ fn a_pipe_costs_exactly_this() {
     alone(move || {
         for cpus in [1, 2] {
             // The one fork: both write to their stack after it.
-            let rounds = Rounds::of(cpus, "pipe", &[], |_| (1, 1));
+            let rounds = Rounds::of(cpus, "pipe", &[], |_| ([1, 1], 1));
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
             rounds.on(cpus, &name, &turns(cpus))
