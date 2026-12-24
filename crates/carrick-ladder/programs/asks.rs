@@ -6,11 +6,15 @@
 //!
 //! | Argument | What it does |
 //! |---|---|
-//! | `call:N,A,B,C` | makes call number N, and writes the answer to standard error, as a decimal number and a newline |
+//! | `call:N,A,B,C,D,E,F` | makes call number N, and writes the answer to standard error, as a decimal number and a newline |
+//! | `put:X,A`, `get:X` | puts the 8 bytes of A at X, or writes the 8 that are there as if a call had answered them |
 //! | `svc1:N,A,B,C` | the same with `svc #1`, on arm64 |
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
 //! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
+//! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
+//! | `named:K` | writes the string that the entry with key K points to, and a newline |
+//! | `features` | writes EDX of CPUID's function 1 as if a call had answered it, on x86-64 |
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
 //! | `fs:X`, `gs:X` | writes the 8 bytes at X behind where that segment begins, on x86-64 |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
@@ -59,25 +63,31 @@ const LEN: usize = 20 * PAGE;
 struct Buffer([u8; LEN]);
 static mut BUFFER: Buffer = Buffer([0; LEN]);
 
+/// A call's number, and what it's passed.
+type Numbers = [u64; 7];
+
 #[cfg(target_arch = "x86_64")]
-fn call([n, a, b, c]: [u64; 4]) -> u64 {
+fn call([n, a, b, c, d, e, f]: Numbers) -> u64 {
     let answer;
     // SAFETY: whoever asks for a call that changes this program's memory has it coming.
     unsafe {
         asm!("syscall", inlateout("rax") n => answer, in("rdi") a, in("rsi") b, in("rdx") c,
-            lateout("rcx") _, lateout("r11") _)
+            in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _)
     }
     answer
 }
 #[cfg(target_arch = "aarch64")]
-fn call([n, a, b, c]: [u64; 4]) -> u64 {
+fn call([n, a, b, c, d, e, f]: Numbers) -> u64 {
     let answer;
     // SAFETY: whoever asks for a call that changes this program's memory has it coming.
-    unsafe { asm!("svc #0", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c) }
+    unsafe {
+        asm!("svc #0", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c,
+            in("x3") d, in("x4") e, in("x5") f)
+    }
     answer
 }
 #[cfg(target_arch = "aarch64")]
-fn svc1([n, a, b, c]: [u64; 4]) -> u64 {
+fn svc1([n, a, b, c, ..]: Numbers) -> u64 {
     let answer;
     // SAFETY: as above.
     unsafe { asm!("svc #1", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c) }
@@ -85,13 +95,14 @@ fn svc1([n, a, b, c]: [u64; 4]) -> u64 {
 }
 
 fn exit(code: u64) -> ! {
-    call([EXIT_GROUP, code, 0, 0]);
+    call([EXIT_GROUP, code, 0, 0, 0, 0, 0]);
     loop {}
 }
 /// All of it, or the program ends with 1.
 fn write(fd: u64, mut bytes: &[u8]) {
     while !bytes.is_empty() {
-        let done = call([WRITE, fd, bytes.as_ptr() as u64, bytes.len() as u64]);
+        let (at, len) = (bytes.as_ptr() as u64, bytes.len() as u64);
+        let done = call([WRITE, fd, at, len, 0, 0, 0]);
         match bytes.get(done as usize..) {
             Some(rest) if done > 0 => bytes = rest,
             _ => exit(1),
@@ -120,15 +131,15 @@ fn say(answer: u64) {
     }
     write(2, &text[at..])
 }
-/// Up to four numbers with commas between them. One that is missing is 0.
-fn numbers(text: &[u8]) -> [u64; 4] {
-    let mut all = [0; 4];
+/// Up to seven numbers with commas between them. One that is missing is 0.
+fn numbers(text: &[u8]) -> Numbers {
+    let mut all = [0; 7];
     let mut which = 0;
     for byte in text {
         let digit = match byte {
             b'0'..=b'9' => byte - b'0',
             b'a'..=b'f' => byte - b'a' + 10,
-            b',' if which < 3 => {
+            b',' if which < 6 => {
                 which += 1;
                 continue;
             }
@@ -170,6 +181,17 @@ extern "C" fn main(stack: *const u64) -> ! {
     }
     exit(0)
 }
+/// The value of the auxiliary vector's entry with this key, which is there.
+unsafe fn entry(env: *const u64, key: u64) -> u64 {
+    // SAFETY: that's how a program's first stack is.
+    unsafe {
+        let mut at = strings(env, |_| ());
+        while *at != key {
+            at = at.add(2)
+        }
+        *at.add(1)
+    }
+}
 unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
     let colon = what.iter().position(|&byte| byte == b':');
     let (word, rest) = match colon {
@@ -184,15 +206,26 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"call" => say(call(numbers)),
             #[cfg(target_arch = "aarch64")]
             b"svc1" => say(svc1(numbers)),
+            b"put" => (x as *mut u64).write_volatile(numbers[1]),
+            b"get" => say((x as *const u64).read_volatile()),
             b"args" => _ = strings(args, line),
             b"env" => _ = strings(env, line),
-            b"random" => {
+            b"random" => write(
+                1,
+                slice::from_raw_parts(entry(env, AT_RANDOM) as *const u8, 16),
+            ),
+            b"vector" => {
                 let mut at = strings(env, |_| ());
-                while *at != AT_RANDOM {
+                while *at != 0 {
+                    say(*at);
+                    say(*at.add(1));
                     at = at.add(2)
                 }
-                write(1, slice::from_raw_parts(*at.add(1) as *const u8, 16))
+                say(0)
             }
+            b"named" => line(CStr::from_ptr(entry(env, x) as *const _)),
+            #[cfg(target_arch = "x86_64")]
+            b"features" => say(core::arch::x86_64::__cpuid(1).edx.into()),
             #[cfg(target_arch = "x86_64")]
             b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
             #[cfg(target_arch = "x86_64")]

@@ -1,5 +1,11 @@
 //! What can go wrong in `start.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A program sets a limit, nobody holds it, and nobody hears of that.
+    ALimitThatNobodyHolds => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
+        says "carrick's answers to"];
+    /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
+    DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
+        says "carrick's answers to"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => [
         "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",

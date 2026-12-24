@@ -36,6 +36,9 @@ impl LinuxRegs for FakeRegs {
     type Extra = FakeExtra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
+    fn can() -> Option<Word> {
+        None
+    }
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
@@ -53,6 +56,9 @@ impl LinuxRegs for FakeRegs {
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
     }
 }
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {

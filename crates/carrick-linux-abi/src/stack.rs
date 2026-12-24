@@ -24,7 +24,7 @@
 use crate::{Program, Told, Word};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;
-use carrick_wire::{Racy, must, record, sent};
+use carrick_wire::{Racy, must, record, sent, wrong};
 use core::{ffi::CStr, mem};
 
 record! {
@@ -56,6 +56,8 @@ impl AuxKey {
     pub const EGID: AuxKey = AuxKey(14);
     /// Where the CPU's name is.
     pub const PLATFORM: AuxKey = AuxKey(15);
+    /// What the CPU can do. What each bit means depends on the CPU.
+    pub const HWCAP: AuxKey = AuxKey(16);
     /// How many of the units of times(2) are a second.
     pub const CLKTCK: AuxKey = AuxKey(17);
     /// Whether the program has rights that its user hasn't.
@@ -85,8 +87,8 @@ pub trait Ends {
 
 /// All of it, for one program. The caller chooses the place.
 ///
-/// Linux also says what the CPU can do (`AT_HWCAP`, `AT_HWCAP2`), where the vDSO is, how much room a signal needs, and how
-/// large the area of `rseq` is. We don't yet: a program that finds no such entry does without.
+/// Linux also says more of what the CPU can do (`AT_HWCAP2` and up), where the vDSO is, how much room a signal needs, and
+/// how large the area of `rseq` is. We don't yet: a program that finds no such entry does without.
 #[derive(Clone, Copy)]
 pub struct FirstStack<'a> {
     /// With one argument at least.
@@ -96,6 +98,7 @@ pub struct FirstStack<'a> {
     path: &'a CStr,
     program: &'a Program<'a>,
     platform: &'static CStr,
+    can: Option<Word>,
     /// Bare: bytes that mean nothing to anybody.
     random: [u8; 16],
     /// From `sp` to the end.
@@ -108,7 +111,8 @@ pub struct FirstStack<'a> {
     zeros: usize,
 }
 impl<'a> FirstStack<'a> {
-    /// `path` is the file's, and `random` is for this program alone. `None` if it's all longer than a number can say.
+    /// `path` is the file's. `platform` is the CPU's name, and `can` what it can do: `AT_HWCAP`, which is left out if
+    /// nobody knows. `random` is for this program alone. `None` if it's all longer than a number can say.
     ///
     /// Bare: `random` means nothing to anybody.
     pub fn new(
@@ -116,6 +120,7 @@ impl<'a> FirstStack<'a> {
         path: &'a CStr,
         program: &'a Program<'a>,
         platform: &'static CStr,
+        can: Option<Word>,
         random: [u8; 16],
     ) -> Option<FirstStack<'a>> {
         let has_none = told.args == 0;
@@ -133,7 +138,10 @@ impl<'a> FirstStack<'a> {
         let words = words.into_iter().try_fold(0, usize::checked_add)?;
         let used = [
             words.checked_mul(size_of::<u64>())?,
-            size_of::<[Aux; ENTRIES]>(),
+            match can {
+                Some(_) => size_of::<[Aux; ENTRIES + 1]>(),
+                None => size_of::<[Aux; ENTRIES]>(),
+            },
             random.len(),
             platform.to_bytes_with_nul().len(),
             told.bytes,
@@ -148,6 +156,7 @@ impl<'a> FirstStack<'a> {
             path,
             program,
             platform,
+            can,
             random,
             len,
             zeros: len.checked_sub(used)?,
@@ -180,10 +189,15 @@ impl<'a> FirstStack<'a> {
         let random_at = place.down(self.random.len());
         let zeros_at = place.down(self.zeros);
         let about_at = place.down(size_of::<[Aux; ENTRIES]>());
+        let can = self.can.map(|can| (place.down(size_of::<Aux>()), can));
 
         put_record(ends, sp, self.told.args as u64)?;
         let lists_at = after(sp, size_of::<u64>());
         self.strings(ends, lists_at, strings_at)?;
+        if let Some((at, value)) = can {
+            let key = AuxKey::HWCAP;
+            put_record(ends, at, Aux { key, value })?;
+        }
         put_record(ends, about_at, self.about(random_at, platform_at, path_at))?;
         // Whoever made the space may have left nothing there, but nobody promises that.
         put_bytes(
@@ -230,9 +244,12 @@ impl<'a> FirstStack<'a> {
         // `at` is in the last piece, and there are zeros behind it at the latest.
         lists.finish(ends, at)
     }
-    /// The auxiliary vector.
+    /// The auxiliary vector, but for what the CPU can do.
     fn about(&self, random_at: UserVa, platform_at: UserVa, path_at: UserVa) -> [Aux; ENTRIES] {
-        let (headers, count) = self.program.headers();
+        let (mut headers, count) = self.program.headers();
+        if wrong!(NoProgramHeaders) {
+            headers = None;
+        }
         [
             // A program whose headers aren't in memory is told 0.
             (AuxKey::PHDR, headers.map_or(Word::ZERO, Word::from)),

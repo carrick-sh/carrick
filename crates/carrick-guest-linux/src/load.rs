@@ -2,7 +2,7 @@
 use crate::LinuxRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told};
+use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told, Word};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Racy, StartError, must, stop, wrong};
@@ -75,7 +75,11 @@ where
         random.iter_mut().skip(8).for_each(|byte| *byte = 0)
     }
     let platform = <S::A as Arch>::Regs::PLATFORM;
-    let stack = FirstStack::new(told, path, program, platform, random);
+    let mut can = <S::A as Arch>::Regs::can();
+    if wrong!(TheCpuCanDoNothing) {
+        can = can.and(Some(Word::ZERO));
+    }
+    let stack = FirstStack::new(told, path, program, platform, can, random);
     stack.ok_or(StartError::NoMemory)
 }
 /// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet.

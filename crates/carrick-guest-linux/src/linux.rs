@@ -54,7 +54,7 @@ where
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
-            signal: Default::default(),
+            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
         let process = Ref::new(at, &self.processes, process)?;
@@ -112,8 +112,8 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
-    pub(crate) signal: signal::OfThread,
-    pub(crate) start: start::OfThread,
+    pub(crate) signal: signal::OfThread<S>,
+    pub(crate) start: start::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -160,8 +160,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess,
-    pub(crate) start: start::OfProcess,
+    pub(crate) signal: signal::OfProcess<S>,
+    pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

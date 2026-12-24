@@ -93,6 +93,9 @@ where
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
     me.process.files.open.close_for_exec(&mut cx.at);
+    me.process.signal.reset(&mut cx.at);
+    me.signal.reset(&mut cx.at);
+    me.start.reset(&mut cx.at);
     *cx.regs() = UserRegs::start(start.pc, start.sp);
     if !wrong!(OldVectorsStay) {
         cx.extra(|extra| *extra = Default::default())
@@ -183,9 +186,31 @@ const SHORT: &str = "at most as long as a piece";
 const LONGEST_PATH: usize = 4096;
 /// `MAX_ARG_STRLEN`: how long one string may be, with its zero.
 const LONGEST_STRING: usize = 128 << 10;
-/// How long all strings may be, with the path and 8 bytes for each string: a quarter of the stack limit, and that is
-/// 8 MiB for every program until `prlimit64` can set it.
-const LONGEST: usize = 2 << 20;
+/// How much a program may give to a new one if its stack may get so long.
+struct Most {
+    /// All strings, the path, and 8 bytes for each string.
+    ///
+    /// Bare: a count of bytes.
+    all: usize,
+    /// The strings, the path and 8 bytes. Linux puts these on the new stack first, and that is no longer than it may be.
+    ///
+    /// Bare: a count of bytes.
+    strings: usize,
+}
+impl Most {
+    fn on(stack: Limit) -> Most {
+        let stack = usize::try_from(stack.0).unwrap_or(usize::MAX);
+        let quarter = stack / 4;
+        Most {
+            all: if wrong!(TheFirstLimitHolds) {
+                2 << 20
+            } else {
+                quarter.clamp(LONGEST_STRING, 6 << 20)
+            },
+            strings: (stack & !PAGE_MASK).max(PAGE),
+        }
+    }
+}
 
 /// All of a path, and nothing behind its zero.
 ///
