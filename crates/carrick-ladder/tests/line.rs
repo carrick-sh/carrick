@@ -40,7 +40,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 fn alone(test: impl FnOnce() + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
-    carrick_bare::alone(if std::env::var("STORM").is_ok() { LIMIT * 4 } else { LIMIT }, test)
+    carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
     with_cpus(2)
@@ -593,18 +593,13 @@ fn a_storm_on_more_cpus_than_the_host_has() {
     alone(|| {
         share_cpus(4);
         let host = thread::available_parallelism().expect("a number").get() as u32;
-        let cpus = std::env::var("STORM").map_or(20.max(host + 1), |n| n.parse().unwrap());
-        let start = std::time::Instant::now();
-        let machine = with_cpus(cpus);
-        let up = start.elapsed();
+        let machine = with_cpus(20.max(host + 1));
         storm(|which, n| in_a_storm(&machine, which, n));
-        let stormed = start.elapsed();
         // Whoever has lost its reader may still run, and has to end by itself.
         let counts = machine
             .shutdown_counted(LIMIT * 100)
             .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
-        println!("STORM {cpus} CPUs: up {up:?}, stormed {stormed:?}, over {:?}", start.elapsed());
     })
 }
 /// Six threads start programs of four kinds: 60 each, and then more until one of each kind has run. Without memory, a

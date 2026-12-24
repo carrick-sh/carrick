@@ -1,61 +1,37 @@
-//! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
-//! `soft_arm64.rs` says which. A job on GitHub's Arm machine calls it.
-use carrick_ladder::soft_arm64::{LIBRARIES, NOT_YET, RUN, TestFile};
-use std::{
-    io::{BufRead, BufReader},
-    process::{Command, ExitCode, Stdio},
-    time::Instant,
-};
+//! Only in the trial: storms on two trees, by turns on one machine.
+use std::{path::Path, process::Command, time::{Duration, Instant}};
 
-fn main() -> ExitCode {
-    if cfg!(not(all(target_os = "linux", target_arch = "aarch64"))) {
-        eprintln!("this runs only on arm64 Linux, or the tests would have another CPU");
-        return ExitCode::FAILURE;
-    }
-    let mut good = true;
-    let mut lines = Vec::new();
-    let files = RUN.map(|TestFile { package, name }| (package, ["--test", name].to_vec(), name));
-    let libraries = LIBRARIES.map(|package| (package, ["--lib"].to_vec(), "itself"));
-    for (package, which, name) in files.into_iter().chain(libraries) {
-        let start = Instant::now();
-        let end = passes(package, &which);
-        let said = match &end {
-            Ok(tests) => format!("{tests} passed"),
-            Err(why) => format!("RED: {why}"),
-        };
-        good &= end.is_ok();
-        lines.push(format!("{package} {name}: {said}, {:.1?}", start.elapsed()));
-    }
-    println!("\nWith building:\n{}", lines.join("\n"));
-    println!("\nNot here yet:");
-    for (TestFile { package, name }, why) in NOT_YET {
-        println!("{package} {name}: {why}");
-    }
-    if good {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+fn sh(dir: &Path, line: &str) {
+    let done = Command::new("sh").args(["-ec", line]).current_dir(dir).status().unwrap();
+    assert!(done.success(), "{line}");
 }
-
-/// How many tests have passed. A file that has none for this CPU would be green too, and would say nothing.
-fn passes(package: &str, which: &[&str]) -> Result<u32, String> {
-    let mut cargo = Command::new("cargo");
-    cargo.args(["test", "--locked", "-p", package]).args(which);
-    let mut child =
-        (cargo.stdout(Stdio::piped()).spawn()).map_err(|why| format!("cargo: {why}"))?;
-    let mut passed = 0;
-    for line in BufReader::new(child.stdout.take().expect("a pipe")).lines() {
-        let line = line.map_err(|why| format!("its output: {why}"))?;
-        println!("{line}");
-        let sum = line.strip_prefix("test result: ok. ");
-        let sum = sum.and_then(|rest| rest.split_once(" passed"));
-        passed += sum.map_or(0, |(count, _)| count.parse().expect("a number"));
-    }
-    let end = child.wait().map_err(|why| format!("cargo: {why}"))?;
-    match (end.success(), passed) {
-        (false, _) => Err(end.to_string()),
-        (true, 0) => Err("it has no tests for this CPU".to_owned()),
-        (true, passed) => Ok(passed),
+fn main() {
+    let begin = Instant::now();
+    let here = std::env::current_dir().unwrap();
+    let here = here.ancestors().find(|dir| dir.join("Cargo.lock").exists()).unwrap();
+    let trees = [("before", "b860528023e093b7c650790f573769934a5aea06"), ("merge", "a648d7820054dbe463ad8fac544900a13a0d786f")];
+    let trees = trees.map(|(name, commit)| {
+        sh(here, &format!("git fetch -q --depth 1 https://github.com/carrick-sh/carrick {commit}; git worktree add -q --detach ../{name} {commit}"));
+        let tree = here.parent().unwrap().join(name);
+        sh(&tree, &format!("git apply {}/trial.patch; cargo test -q --locked -p carrick-ladder --test line -- --exact the_first_line", here.display()));
+        (name, tree)
+    });
+    println!("built after {:?}", begin.elapsed());
+    for n in 0..12 {
+        if begin.elapsed() > Duration::from_secs(500) {
+            break;
+        }
+        let (name, tree) = &trees[(n + n / 2) % 2];
+        let mut cargo = Command::new("cargo");
+        cargo.args(["test", "--locked", "-p", "carrick-ladder", "--test", "line", "--"]);
+        cargo.args(["--exact", "a_storm_on_more_cpus_than_the_host_has", "--nocapture"]);
+        let end = cargo.current_dir(tree).env("STORM", "20").output().unwrap();
+        for text in [end.stdout, end.stderr] {
+            for line in String::from_utf8_lossy(&text).lines() {
+                if ["STORM", "SEEN", "panicked", "still waiting", "test result"].iter().any(|word| line.contains(word)) {
+                    println!("TRIAL {n} {name} {line}");
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,239 @@
+diff --git a/crates/carrick-ladder/tests/line.rs b/crates/carrick-ladder/tests/line.rs
+index 5e4b81ad29..40c9ff1cca 100644
+--- a/crates/carrick-ladder/tests/line.rs
++++ b/crates/carrick-ladder/tests/line.rs
+@@ -40,7 +40,7 @@ const LIMIT: Duration = Duration::from_secs(30);
+ fn alone(test: impl FnOnce() + Send + 'static) {
+     // A build that waits for another one isn't what the test is timed for.
+     LazyLock::force(&KERNEL);
+-    carrick_bare::alone(LIMIT, test)
++    carrick_bare::alone(if std::env::var("STORM").is_ok() { LIMIT * 3 } else { LIMIT }, test)
+ }
+ fn machine() -> Machine {
+     with_cpus(2)
+@@ -593,13 +593,18 @@ fn a_storm_on_more_cpus_than_the_host_has() {
+     alone(|| {
+         share_cpus(4);
+         let host = thread::available_parallelism().expect("a number").get() as u32;
+-        let machine = with_cpus(20.max(host + 1));
++        let cpus = std::env::var("STORM").map_or(20.max(host + 1), |n| n.parse().unwrap());
++        let start = std::time::Instant::now();
++        let machine = with_cpus(cpus);
++        let up = start.elapsed();
+         storm(|which, n| in_a_storm(&machine, which, n));
++        let stormed = start.elapsed();
+         // Whoever has lost its reader may still run, and has to end by itself.
+         let counts = machine
+             .shutdown_counted(LIMIT * 100)
+             .expect("every CPU halts");
+         assert_eq!(left(&counts), NOTHING);
++        println!("STORM {cpus} CPUs: up {up:?}, stormed {stormed:?}, over {:?}", start.elapsed());
+     })
+ }
+ /// Six threads start programs of four kinds: 60 each, and then more until one of each kind has run. Without memory, a
+diff --git a/crates/carrick-soft-arm64/src/cpu.rs b/crates/carrick-soft-arm64/src/cpu.rs
+index 4aabe2a084..38c80999f6 100644
+--- a/crates/carrick-soft-arm64/src/cpu.rs
++++ b/crates/carrick-soft-arm64/src/cpu.rs
+@@ -76,7 +76,15 @@ impl Cpu {
+         let stop = loop {
+             let left = blocks - ran;
+             let turn = wrong!(CpusTakeTurns).then(|| TURN.lock());
+-            memory.come_in();
++            {
++                use crate::trial::*;
++                is(id.0 as usize, COMES);
++                let since = std::time::Instant::now();
++                memory.come_in();
++                add(&COMING, since);
++                is(id.0 as usize, RUNS);
++                CPUS[id.0 as usize].ins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             let report = run(
+                 state,
+                 monitor,
+@@ -93,6 +101,8 @@ impl Cpu {
+                 cache,
+             );
+             memory.go_out();
++            crate::trial::is(id.0 as usize, crate::trial::HOST);
++            crate::trial::BLOCKS.fetch_add(report.blocks, std::sync::atomic::Ordering::Relaxed);
+             drop(turn);
+             ran += report.blocks;
+             work.accumulate(report.work);
+@@ -111,6 +121,7 @@ impl Cpu {
+                     ..
+                 } => {
+                     memory.stop_others();
++                    crate::trial::STOPPED_FOR_WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                     *window = Some(WINDOW_BLOCKS);
+                 }
+                 Stop::Budget if ran < blocks => {}
+diff --git a/crates/carrick-soft-arm64/src/lib.rs b/crates/carrick-soft-arm64/src/lib.rs
+index 2158e40049..d48f644419 100644
+--- a/crates/carrick-soft-arm64/src/lib.rs
++++ b/crates/carrick-soft-arm64/src/lib.rs
+@@ -32,6 +32,7 @@ extern crate alloc;
+ 
+ #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+ pub mod cpu;
++pub mod trial;
+ #[cfg(all(
+     target_os = "linux",
+     any(target_arch = "x86_64", target_arch = "aarch64")
+diff --git a/crates/carrick-soft-arm64/src/machine.rs b/crates/carrick-soft-arm64/src/machine.rs
+index af602dd173..d870664c9b 100644
+--- a/crates/carrick-soft-arm64/src/machine.rs
++++ b/crates/carrick-soft-arm64/src/machine.rs
+@@ -121,6 +121,7 @@ pub struct SoftCpu {
+     cpu: Cpu,
+     /// The version of the interrupt controller's settings that the CPU knows.
+     settings: u64,
++    _report: crate::trial::Report,
+ }
+ impl SoftCpu {
+     fn new(vm: Arc<Soft>, seat: Seat, entry: &EntryState) -> io::Result<SoftCpu> {
+@@ -143,6 +144,7 @@ impl SoftCpu {
+             seat: seat.sit(),
+             cpu,
+             settings: 0,
++            _report: crate::trial::begin(),
+             vm,
+         })
+     }
+@@ -158,6 +160,8 @@ impl SoftCpu {
+             if state.irq_pending() || interrupts.door(id).control.requested() {
+                 return;
+             }
++            crate::trial::is(id.0 as usize, crate::trial::SLEEPS);
++            crate::trial::CPUS[id.0 as usize].sleeps.fetch_add(1, Relaxed);
+             // Whoever brings something calls `unpark` after it. So if it came after our look, this returns at once.
+             // A timer that is due and brings no interrupt is switched off at the interrupt controller. It won't wake us by itself.
+             let now = state.named.cntvct.0;
+diff --git a/crates/carrick-soft-arm64/src/memory.rs b/crates/carrick-soft-arm64/src/memory.rs
+index 6527d28a19..b0633f8fe1 100644
+--- a/crates/carrick-soft-arm64/src/memory.rs
++++ b/crates/carrick-soft-arm64/src/memory.rs
+@@ -263,6 +263,7 @@ pub struct Memory<'m> {
+     cpu: usize,
+     /// Between [`Self::come_in`] and [`Self::go_out`].
+     inside: bool,
++    since: std::time::Instant,
+     /// It has run this `TLBI`, and the others haven't heard of it.
+     owes_flush: Option<Flush>,
+     alone: Option<Alone>,
+@@ -280,6 +281,7 @@ impl<'m> Memory<'m> {
+             shared,
+             cpu,
+             inside: false,
++            since: std::time::Instant::now(),
+             owes_flush: None,
+             alone: None,
+             saw: None,
+@@ -312,12 +314,22 @@ impl<'m> Memory<'m> {
+     /// Until [`Self::let_others_go`], nobody else runs. The CPU is out.
+     pub fn stop_others(&mut self) {
+         if self.alone.is_none() {
++            use crate::trial::*;
++            use std::sync::atomic::Ordering::Relaxed;
++            is(self.cpu, STOPS);
++            let since = std::time::Instant::now();
+             self.alone = Some(self.shared.everyone.stop(self.cpu));
++            LONGEST.fetch_max(add(&GATHER, since), Relaxed);
++            STOPPED.fetch_add(1, Relaxed);
++            self.since = std::time::Instant::now();
++            is(self.cpu, ALONE);
+         }
+     }
+     pub fn let_others_go(&mut self) {
+         if let Some(alone) = self.alone.take() {
+             self.shared.everyone.go(alone);
++            crate::trial::add(&crate::trial::HELD, self.since);
++            crate::trial::is(self.cpu, crate::trial::HOST);
+         }
+     }
+ 
+diff --git a/crates/carrick-soft-arm64/src/trial.rs b/crates/carrick-soft-arm64/src/trial.rs
+new file mode 100644
+index 0000000000..8d980cea2d
+--- /dev/null
++++ b/crates/carrick-soft-arm64/src/trial.rs
+@@ -0,0 +1,78 @@
++//! Only in a trial: what each CPU does, and what it costs to stop them all.
++#![allow(missing_docs, clippy::all, clippy::pedantic, clippy::restriction)]
++use std::{
++    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
++    time::{Duration, Instant},
++};
++pub const NAMES: [&str; 6] = ["host", "comes-in", "runs", "stops", "alone", "sleeps"];
++pub const HOST: u64 = 0;
++pub const COMES: u64 = 1;
++pub const RUNS: u64 = 2;
++pub const STOPS: u64 = 3;
++pub const ALONE: u64 = 4;
++pub const SLEEPS: u64 = 5;
++pub struct Seen {
++    pub state: AtomicU64,
++    pub ins: AtomicU64,
++    pub sleeps: AtomicU64,
++}
++pub static CPUS: [Seen; 64] = [const {
++    Seen { state: AtomicU64::new(0), ins: AtomicU64::new(0), sleeps: AtomicU64::new(0) }
++}; 64];
++pub static BLOCKS: AtomicU64 = AtomicU64::new(0);
++pub static STOPPED: AtomicU64 = AtomicU64::new(0);
++pub static STOPPED_FOR_WINDOW: AtomicU64 = AtomicU64::new(0);
++pub static GATHER: AtomicU64 = AtomicU64::new(0);
++pub static LONGEST: AtomicU64 = AtomicU64::new(0);
++pub static HELD: AtomicU64 = AtomicU64::new(0);
++pub static COMING: AtomicU64 = AtomicU64::new(0);
++static MOST: AtomicU64 = AtomicU64::new(0);
++pub fn is(cpu: usize, state: u64) {
++    CPUS[cpu].state.store(state, Relaxed)
++}
++pub fn add(to: &AtomicU64, since: Instant) -> u64 {
++    let ns = since.elapsed().as_nanos() as u64;
++    to.fetch_add(ns, Relaxed);
++    ns
++}
++fn totals() -> String {
++    let ms = |x: &AtomicU64| x.load(Relaxed) / 1_000_000;
++    format!(
++        "blocks {} stops {} (windows {}) gather {} ms (longest {} us) held {} ms, others waited to come in {} ms",
++        BLOCKS.load(Relaxed), STOPPED.load(Relaxed), STOPPED_FOR_WINDOW.load(Relaxed), ms(&GATHER),
++        LONGEST.load(Relaxed) / 1000, ms(&HELD), ms(&COMING)
++    )
++}
++/// Dropped with each CPU, so the last one says it all.
++pub struct Report;
++impl Drop for Report {
++    fn drop(&mut self) {
++        if MOST.fetch_sub(1, Relaxed) == 1 {
++            eprintln!("SEEN end: {}", totals())
++        }
++    }
++}
++pub fn begin() -> Report {
++    MOST.fetch_add(1, Relaxed);
++    static ONCE: AtomicBool = AtomicBool::new(false);
++    if !ONCE.swap(true, Relaxed) {
++        std::thread::spawn(|| {
++            let start = Instant::now();
++            let mut last = [(0, 0); 64];
++            loop {
++                std::thread::sleep(Duration::from_secs(3));
++                let cpus = MOST.load(Relaxed) as usize;
++                let mut line = String::new();
++                for (cpu, last) in CPUS.iter().zip(&mut last).take(cpus) {
++                    let now = (cpu.ins.load(Relaxed), cpu.sleeps.load(Relaxed));
++                    let state = NAMES[cpu.state.load(Relaxed) as usize];
++                    let still = if now == *last && state != "sleeps" { " STANDS" } else { "" };
++                    line += &format!(" [{state} +{} z{}{still}]", now.0 - last.0, now.1 - last.1);
++                    *last = now;
++                }
++                eprintln!("SEEN {:.0}s:{line} {}", start.elapsed().as_secs_f32(), totals());
++            }
++        });
++    }
++    Report
++}
