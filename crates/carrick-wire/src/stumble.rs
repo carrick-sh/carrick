@@ -53,9 +53,12 @@ pub enum Noted {
     NoPage,
     /// This thread's process was ended because there was no memory.
     Ended,
-    /// This thread's call has answered that there is no memory, and it had [stumbled](Noted::Stumbled) over that. A call may
-    /// say ENOMEM about something else, and that is no note.
+    /// This thread's call has answered that there is no memory, and that was so. A call may say ENOMEM about something else,
+    /// and that is no note.
     Refused,
+    /// There was no memory for something that this thread's call wanted, and it has answered something else. It did a part of
+    /// its work, or it didn't need the memory after all.
+    Answered,
     /// This thread has queued for what was there. That is only counted, and never a [`Note`].
     Queued,
 }
@@ -63,7 +66,13 @@ impl Noted {
     pub const ALL: usize = Noted::Queued as usize + 1;
     /// Bare: a part of a [`Note`]'s word.
     fn of(word: u32) -> Option<Noted> {
-        let all = [Noted::Stumbled, Noted::NoPage, Noted::Ended, Noted::Refused];
+        let all = [
+            Noted::Stumbled,
+            Noted::NoPage,
+            Noted::Ended,
+            Noted::Refused,
+            Noted::Answered,
+        ];
         all.into_iter().find(|noted| noted.word() == word)
     }
     /// Bare: a part of a [`Note`]'s word, and never 0.
@@ -73,7 +82,8 @@ impl Noted {
             Noted::NoPage => 2,
             Noted::Ended => 3,
             Noted::Refused => 4,
-            Noted::Queued => 5,
+            Noted::Answered => 5,
+            Noted::Queued => 6,
         }
     }
 }
@@ -355,7 +365,7 @@ struct Row {
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 5);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 88 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
+    size_of::<Stumbling>() == 96 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
@@ -544,8 +554,8 @@ mod build {
         before: AtomicU32,
         /// So many places it has come to since, of each sort.
         steps: [AtomicU32; Stumble::ALL],
-        /// It has stumbled since.
-        stumbled: AtomicBool,
+        /// There was no memory for something since.
+        lacked: AtomicBool,
     }
     impl Errand {
         /// For a new thread, which begins.
@@ -557,7 +567,7 @@ mod build {
                 doing: AtomicU32::new(Doing::Begins.word()),
                 before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
-                stumbled: AtomicBool::new(false),
+                lacked: AtomicBool::new(false),
             }
         }
         /// It's about something new.
@@ -567,7 +577,7 @@ mod build {
                 self.before.fetch_add(1, Relaxed);
             }
             self.doing.store(doing.word(), Relaxed);
-            self.stumbled.store(false, Relaxed);
+            self.lacked.store(false, Relaxed);
             for steps in &self.steps {
                 steps.store(0, Relaxed)
             }
@@ -591,14 +601,15 @@ mod build {
             let errand = self.before.load(Relaxed);
             let stumbles = here.stumbles(Place { who, errand, step }, Kind { who, doing, step });
             if stumbles {
-                self.stumbled.store(true, Relaxed);
+                self.lacked.store(what == Stumble::NoMemory, Relaxed);
                 self.note(Noted::Stumbled)
             }
             stumbles
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {
-            if what == Noted::Refused && !self.stumbled.load(Relaxed) {
+            let is_an_answer = matches!(what, Noted::Refused | Noted::Answered);
+            if is_an_answer && !self.lacked.load(Relaxed) {
                 return;
             }
             if let Some(here) = stumbling() {
