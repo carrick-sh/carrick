@@ -517,6 +517,8 @@ struct Rooms<S: Sys> {
     /// take that for done (brk(2)). So the pages stay in the list then. No mapping reaches them, and the other space has them
     /// anyway. They go when the space gets a list of its own there, with the block, or when something else is mapped there.
     lists: [Option<List<S>>; 2],
+    /// A page has gone, in this piece or in one before.
+    has_taken: bool,
 }
 impl<S: Sys> Rooms<S> {
     /// Bare: a count of places, and one of lists.
@@ -529,6 +531,7 @@ impl<S: Sys> Rooms<S> {
         let mut rooms = Rooms {
             places: [const { None }; 4],
             lists: [None, None],
+            has_taken: false,
         };
         for place in rooms.places.iter_mut().take(n) {
             *place = Some(Vacant::new(at)?)
@@ -661,8 +664,8 @@ impl<S: Sys> Front<S> {
     fn is_empty(&self, nr: BlockNr) -> bool {
         must(self.blocks.get(&nr), NO_SLOT).list.is_empty()
     }
-    /// No mapping reaches into it any more, or it has no page. Returns its list, which may still have pages, and says how many page tables nobody
-    /// needs now that it's gone: its own, and one for each 1 GiB and each 512 GiB around it in which no other block is.
+    /// No mapping reaches into it any more, or it has no page. Returns its list, which may still have pages, and says how many page
+    /// tables nobody needs now that it's gone: its own, and one for each 1 GiB and each 512 GiB around it in which no other block is.
     fn remove(&mut self, nr: BlockNr) -> (List<S>, Missing) {
         let block = must(self.blocks.remove(&nr), NO_SLOT);
         let is_alone = |blocks: &usize| {
@@ -732,16 +735,19 @@ impl<S: Sys> Front<S> {
         check(out.add(old).is_ok(), "there is room for this part")
     }
     /// Nobody has touched the pages of this turn from now on. If another space has their list too, they stay in it, and no
-    /// mapping may reach them ([`Rooms::lists`]).
-    fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) {
+    /// mapping may reach them ([`Rooms::lists`]). Returns whether a page was there and went.
+    fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) -> bool {
         let block = must(self.blocks.get_mut(&BlockNr::of(turn.start)), NO_SLOT);
         let slots = block.list.slots_mut();
         let slots = slots.and_then(|slots| slots.get_mut(place(turn.start)..));
+        let mut took = false;
         for slot in slots.into_iter().flatten().take(turn.pages.0) {
             if slot.frame().is_some() {
-                Front::replace(slot, PageSlot::empty(), out)
+                Front::replace(slot, PageSlot::empty(), out);
+                took = true
             }
         }
+        took
     }
     /// Only if no other space has its list.
     fn slot_mut(&mut self, va: UserVa) -> &mut PageSlot<S> {
@@ -981,7 +987,7 @@ impl<S: Sys> Space<S> {
                 self.take_out(at, layout, now, rooms, old);
                 if now.is_whole {
                     self.give_back(at, layout, piece, old)
-                } else if !wrong!(BlocksStayUnderANewMapping) {
+                } else if rooms.has_taken && !wrong!(BlocksStayUnderANewMapping) {
                     self.give_back_empty(at, layout, piece, left, old)
                 }
                 if cfg!(debug_assertions) {
@@ -1053,7 +1059,7 @@ impl<S: Sys> Space<S> {
             self.tables.with(at, |tables, _| {
                 tables.change(layout.front.turn(turn), To::Gone, old);
                 if !is_whole && !wrong!(HeapKeepsOldBytes) {
-                    layout.front.take_out(turn, old)
+                    rooms.has_taken |= layout.front.take_out(turn, old)
                 }
             })
         }
@@ -1081,7 +1087,8 @@ impl<S: Sys> Space<S> {
     }
     /// The same for a new mapping, which reaches into all blocks of `range`: those go that have no page any more. The first touch
     /// brings another one, as at a place that nobody has used. Whoever looks waits until the last piece in a block, with nothing
-    /// `left` behind it there, so each is looked at once.
+    /// `left` behind it there, so each is looked at once. And only if the change has taken a page, or each new mapping just below
+    /// the pages in use would look through all places before them.
     fn give_back_empty(
         &self,
         at: &mut At<'_, LayoutL>,
