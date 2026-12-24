@@ -1,5 +1,8 @@
 //! What can go wrong in `load.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// Half of a program's 16 random bytes are always zero.
+    HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
+        says "in every program"];
     /// A program starts though it has more zeros than the machine has memory.
     StartsWhatNeverFits => ["carrick-ladder a_program_too_big_for_memory_is_not_started"
         says "more than there is"];
@@ -27,9 +30,20 @@ carrick_wire::mistakes! {
         says "there is a place for its stack: BadProgram"];
     /// A stack that grows too long goes on in the first thing that the program has mapped.
     NoGuardBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "how close a new mapping comes to the stack"];
+    /// A program is loaded, and nobody says where its heap begins.
+    ANewProgramHasNoHeap => ["carrick-ladder a_new_program_has_its_own_heap" says "a program's heap begins when the program is loaded"];
     /// Nothing can be behind a program that has the last page, so its heap begins at the lowest address and grows there.
     NoRoomForAHeapIsNoMatter => ["carrick-ladder a_program_at_the_top_has_no_heap"
         says "it has a heap somewhere else"];
+    /// Whoever does a long piece of work gives way at last, but only when it's nearly done.
+    AStretchIsTooLong => [
+        "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on",
+        "carrick-guest-linux exec::tests::a_kill_ends_a_long_load" says "loading: it goes on and on"];
+    /// However many strings there are, all of them are copied before anybody else gets a turn or a kill is heard.
+    StringsAreOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "copying: it goes on and on"];
+    /// However large a program is, all of it is copied before anybody else gets a turn or a kill is heard.
+    AProgramIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_load"
+        says "loading: it goes on and on"];
     /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
         says "what carrick says that the CPU can do"] only_on "x86_64";

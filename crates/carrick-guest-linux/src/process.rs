@@ -160,6 +160,11 @@ pub(crate) fn wait4<S: Sys>(
                     put?
                 }
             }
+            let child = if wrong!(EveryWaitSays1) {
+                Pid::FIRST
+            } else {
+                child
+            };
             Ok(Some(child))
         }
         Ok(Got::Nobody) => Err(Errno::ECHILD.into()),
@@ -236,7 +241,10 @@ pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<
     // Each process has only its first thread before slice 4.
     getpid(cx, me).map(Tid::first_of)
 }
-/// sched_yield(2)
-pub(crate) fn sched_yield<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {
-    Err(Early::Unwritten)
+/// sched_yield(2). It never fails: whoever is alone goes on at once.
+pub(crate) fn sched_yield<S: Sys>(cx: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {
+    if !wrong!(AYieldKeepsTheCpu) {
+        cx.give_way()
+    }
+    Ok(())
 }

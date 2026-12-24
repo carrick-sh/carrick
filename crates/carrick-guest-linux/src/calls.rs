@@ -9,10 +9,10 @@ use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeExtra, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, code, launch_as, only_one_is_at, refused, stop},
+    hosted::{ROOM, Slow, boot_with, code, launch_as, linux_files, only_one_is_at, refused, stop},
 };
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, Iovec, LINUX, Payload, SegmentBase, Word,
+    Answer, Call, ChildStack, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase, Word,
     X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
@@ -27,7 +27,7 @@ use core::{
 use std::{sync::Mutex, vec, vec::Vec};
 
 /// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
-static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is
 /// how long a set of signals is, which only `ppoll` looks at. What the first two have above their lower half is with the
@@ -73,7 +73,7 @@ impl LinuxRegs for FakeRegs {
         Word::from(self.sp)
     }
 }
-fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
+pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
     Step::Call([n.into(), two(0), two(2)])
@@ -89,23 +89,31 @@ fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
 
 const CODE: u32 = 0x40_0000;
 /// The program can write here.
-const DATA: u32 = 0x50_0000;
-const PAGE: usize = 4096;
-/// A file with these steps, and with a page of data. Then it ends with 0.
+pub(crate) const DATA: u32 = 0x50_0000;
+pub(crate) const PAGE: usize = 4096;
+/// A launch of one program: these steps, with a page of data.
 fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
     program_with(Features::default(), steps, data)
 }
 fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
+    linux_files(features, &[File::unnamed(&file(steps, data))])
+}
+/// A file with these steps, and with this data and zeros up to a page's end, or with one page of them. Then it ends with 0.
+pub(crate) fn file(steps: &[Step], data: &[u8]) -> Vec<u8> {
+    file_with(steps, data, data.len().next_multiple_of(PAGE).max(PAGE))
+}
+/// The same with more zeros behind the data, so many bytes in all. Nobody has touched the pages that have only zeros.
+pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8> {
     let code = code(&[steps, &[call(SYS_EXIT_GROUP, [0])]].concat());
-    assert!(code.len() <= PAGE && data.len() <= PAGE);
-    let segment = |at: u32, flags, offset, len: usize| Segment {
+    assert!(code.len() <= PAGE && data.len() <= in_memory);
+    let segment = |at: u32, flags, offset, len: usize, in_memory: usize| Segment {
         kind: SegmentKind::LOAD,
         flags: SegmentFlags(flags),
         offset: FileOffset(offset),
         address: Address(at.into()),
         physical: Address(at.into()),
         file_len: len as u64,
-        memory_len: PAGE as u64,
+        memory_len: in_memory as u64,
         align: PAGE as u64,
     };
     let header = FileHeader {
@@ -124,19 +132,17 @@ fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
         section_count: 0,
         section_names: 0,
     };
-    let mut file = vec![0; 3 * PAGE];
+    let mut file = vec![0; 2 * PAGE + data.len().next_multiple_of(PAGE)];
     let mut to = Writer::new(&mut file);
     to.put(&header).unwrap();
     let segments = [
-        segment(CODE, 5, PAGE as u64, code.len()),
-        segment(DATA, 6, 2 * PAGE as u64, data.len()),
+        segment(CODE, 5, PAGE as u64, code.len(), PAGE),
+        segment(DATA, 6, 2 * PAGE as u64, data.len(), in_memory),
     ];
     to.put(&segments).unwrap();
     file[PAGE..][..code.len()].copy_from_slice(&code);
     file[2 * PAGE..][..data.len()].copy_from_slice(data);
-    let mut payload = vec![0; Payload::len(&[c"it"], &[], &file).unwrap()];
-    Payload::write(features, &[c"it"], &[], &file, &mut payload).unwrap();
-    payload
+    file
 }
 fn boot() -> Host {
     boot_on(2)
@@ -181,11 +187,11 @@ where
         self.linux.audit(idle)
     }
 }
-const ENDED: News = News::Ended(End {
+pub(crate) const ENDED: News = News::Ended(End {
     how: How::Exited,
     code: 0,
 });
-fn no(why: Errno) -> i64 {
+pub(crate) fn no(why: Errno) -> i64 {
     Answer::from(why).register().cast_signed()
 }
 /// Its standard output is a stream. The host takes nothing before the kernel sleeps, and then as much as there is.

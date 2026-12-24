@@ -20,7 +20,12 @@
 mod machine;
 mod native;
 
-use carrick_soft_arm64::exception::Syndrome;
+use carrick_soft_arm64::{
+    cpu::Cpu,
+    dispatch::Stop,
+    exception::Syndrome,
+    state::{StackSelect, VirtualAddress},
+};
 use machine::{BASE, Machine, NODES, SH};
 use std::{
     hint,
@@ -274,7 +279,7 @@ macro_rules! natively {
 natively! {
     ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
-    rewrite rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
+    rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
 
 /// Rounds of the rows whose CPUs wait for each other in each one.
@@ -308,6 +313,8 @@ rows! {
 
     // Code that changes. B2.4.4.
     rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
+    /// The branch that changes stands directly behind the caller's ISB.
+    rewrite_behind_isb: [rewrite_page call_behind_isb], N, N, Answers, "it called code that was gone";
     rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
     /// The caller stores beside its own code while the other one changes the page that it calls.
     rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
@@ -356,6 +363,88 @@ fn an_exclusive_is_of_a_frame() {
     assert!(same.1 > 0, "a window that never passes shows nothing");
 }
 
+/// A CPU that isn't running can't be told of a flush. When it comes back, it drops what every one of them named, and all it
+/// has if there were too many.
+#[test]
+fn a_cpu_that_was_away_hears_of_each_flush() {
+    let _one = one();
+    for others in [0, 1, 62, 63, 64, 65, 300] {
+        let sees = Machine::new().sees_the_new_page(others);
+        assert!(sees, "it read a page that was gone, {others} flushes later");
+    }
+}
+/// A flush of one page leaves the others alone. The kernel flushes pages all the time.
+#[test]
+fn a_flush_is_for_what_it_names() {
+    let _one = one();
+    let [few, many] = [1, 100].map(|flushes| Machine::new().walks_beside_flushes(flushes));
+    assert_eq!(few, many, "each flush cost a walk");
+}
+
+/// A flush of a space is for the pages that aren't global, whichever level runs their code.
+#[test]
+fn a_space_flush_is_for_its_own_code() {
+    let _one = one();
+    let answers = Machine::new().calls_its_own();
+    assert_eq!(answers, [1, 2], "it called a page that was gone");
+}
+/// A program's code has links of its own, and the next program may have the same tables and the same addresses.
+#[test]
+fn a_space_flush_is_for_a_programs_code() {
+    let _one = one();
+    let answers = Machine::new().a_program_calls_its_own();
+    assert_eq!(answers, [1, 2], "it called a page that was gone");
+}
+/// Its data has two places where a CPU remembers it: its translations, and the pages that translated code uses by itself. This is
+/// what keeps one program's pages from the next.
+#[test]
+fn a_space_flush_is_for_a_programs_data() {
+    let _one = one();
+    let answers = Machine::new().a_program_reads_its_own();
+    assert_eq!(answers, [[1, 2]; 2], "it used a page that was gone");
+}
+/// The one that it waits for may have no core, if there are more CPUs than those.
+#[test]
+fn whoever_waits_gives_its_core_away() {
+    let _one = one();
+    let times = Machine::new().gives_way(10_000);
+    // The first few turns are before their block is translated.
+    assert!(
+        (9..=10).contains(&times),
+        "it gave its core away {times} times in 10,000 turns"
+    );
+}
+/// A flush of one page names a space. If the page is global, all of them have it, and so it goes from all of them.
+#[test]
+fn a_global_page_goes_from_every_space() {
+    let _one = one();
+    let answers = Machine::new().two_spaces_call();
+    assert_eq!(answers, [[1, 1], [2, 2]], "it called a page that was gone");
+}
+/// A block has the checks that `SCTLR_EL1` asked for when it was made. So it's for no other one.
+#[test]
+fn a_block_is_for_its_sctlr() {
+    let _one = one();
+    let [first, again, checked] = Machine::new().odd_loads();
+    assert_eq!([first, again], [Syndrome(0); 2]);
+    // A data abort at the same level, for the alignment.
+    let what = (checked.0 >> 26, checked.0 & 0x3f);
+    assert_eq!(what, (0x25, 0x21), "an odd load went through");
+}
+/// And not for the global ones, which are the kernel's. It flushes a space each time that it goes to one, and mustn't have
+/// to find its own blocks again.
+#[test]
+fn a_space_flush_leaves_the_kernels_code() {
+    let _one = one();
+    let [few, many] = [10, 110].map(|flushes| Machine::new().leaves_beside_flushes(flushes));
+    let each = (many - few) / 100;
+    // One is for the flush itself, and one for the block behind it.
+    assert!(
+        each <= 2,
+        "it left translated code {each} times for each flush"
+    );
+}
+
 /// `DC CVAU` translates its address, so it faults where a load would.
 #[test]
 fn a_clean_faults_like_a_load() {
@@ -378,6 +467,103 @@ fn a_page_that_may_only_be_read() {
     assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
 }
 
+/// A block that jumps to its own start goes there without a look at its link. It counts its steps and its instructions all the
+/// same, and stops after as many as it may do.
+#[test]
+fn a_loop_in_one_block_counts_its_steps() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(turns));
+    let read = |cpu: &Cpu, number| cpu.state.read_operand(machine::register(number)).0;
+    // The first block, and then so many turns.
+    for (steps, turns) in [(1, 0), (1, 1), (2, 3), (300, 303), (600, 903)] {
+        assert_eq!(cpu.run(steps), (steps, Stop::Budget));
+        assert_eq!([read(&cpu, 0), read(&cpu, 1)], [1000 - turns, 3 * turns]);
+        assert_eq!(cpu.work.executed_blocks, 1 + turns);
+        assert_eq!(cpu.work.retired_instructions, 3 + 3 * turns);
+    }
+    let (steps, stop) = cpu.run(1_000);
+    // 97 turns are left, and the block with the `hvc`.
+    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+    assert_eq!(steps, 98);
+    assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
+}
+/// So do the choice of a stack pointer, the other one's value, and masking interrupts.
+#[test]
+fn stacks_change_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(stacks));
+    let read = |number| cpu.read_operand(machine::register(number)).0;
+    assert_eq!([9, 10, 3].map(read), [0x1020, 0x2010, 0x1060]);
+    assert_eq!([cpu.sp_el0.0, cpu.sp_el1.0], [0x1060, 0x2010]);
+    assert_eq!(
+        (cpu.pstate.sp, cpu.pstate.daif.0 & 3),
+        (StackSelect::El1, 3)
+    );
+    assert!(
+        dispatches <= 2,
+        "it left translated code {dispatches} times"
+    );
+}
+#[test]
+fn the_stack_in_use_has_no_name() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(own_stack));
+    cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+    let start = cpu.state.pc.0;
+    // As far as the instruction itself, which is undefined.
+    while cpu.state.el1.esr.0 == 0 {
+        assert_eq!(cpu.run(1).1, Stop::Budget);
+    }
+    assert_eq!(
+        (cpu.state.el1.esr.0, cpu.state.el1.elr.0),
+        (1 << 25, start + 4)
+    );
+}
+/// A system register that is only a value stays in translated code, and so does a load of what is beside the code. The kernel
+/// does both dozens of times for each call of a program.
+#[test]
+fn a_mere_value_stays_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(values));
+    let read = |number| cpu.read_operand(machine::register(number)).0;
+    let (all, word) = (u64::MAX, u64::from(u32::MAX));
+    // SPSR_EL1 and ESR_EL1 have 32 bits.
+    let written = [all, all - 1, word - 2, word - 3, all - 4, all - 5, all - 6];
+    assert_eq!([7, 8, 9, 10, 11, 12, 13].map(read), written);
+    assert_eq!(read(14), 0);
+    let beside = 0x1234_5678_fedc_ba98;
+    assert_eq!(
+        [15, 16, 17].map(read),
+        [0xfedc_ba98, beside, 0xffff_ffff_fedc_ba98]
+    );
+    let el1 = &cpu.el1;
+    let kept = [el1.tpidr.0, el1.elr.0, el1.spsr.0, el1.esr.0, el1.far.0];
+    assert_eq!(kept, [0, written[1], written[2], written[3], written[4]]);
+    assert_eq!(
+        [cpu.named.tpidrel0.0, cpu.named.tpidrroel0.0],
+        [written[5], written[6]]
+    );
+    // One for the block, and one more after the first load has asked for its page.
+    assert!(
+        dispatches <= 3,
+        "it left translated code {dispatches} times"
+    );
+}
+/// The kernel looks at the clock with each call of a program.
+#[test]
+fn the_clock_is_read_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(clock));
+    let [first, second] = [9, 10].map(|number| cpu.read_operand(machine::register(number)).0);
+    assert!(0 < first && first <= second, "{first} and then {second}");
+    // As in the test above.
+    assert!(
+        dispatches <= 3,
+        "it left translated code {dispatches} times"
+    );
+}
 /// The signal that Linux gives a program for this exception (Arm ARM D13.2.37 for the numbers).
 fn signal_for(exception: Syndrome) -> libc::c_int {
     let (class, status) = (exception.0 >> 26, exception.0 & 0x3f);

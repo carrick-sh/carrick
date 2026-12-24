@@ -52,7 +52,7 @@ pub use mapping::{
     Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
     Stretch,
 };
-pub use payload::Payload;
+pub use payload::{File, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Tid, WaitKind, WaitOptions, WaitsFor,
     Whom,
@@ -60,7 +60,7 @@ pub use pid::{
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
 pub use signal::{MaskChange, Signal, SignalSet};
-pub use stack::{Aux, AuxKey, FirstStack};
+pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
 /// What a launch asks for, and what a kernel file says it has.
