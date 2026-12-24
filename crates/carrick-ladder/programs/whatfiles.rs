@@ -352,15 +352,19 @@ fn lists() {
         count += 1;
         at += one.len;
     }
+    // Not the number of `..`: where a file system lies over another one, that may be the lower one's.
     for (words, name, path) in [
         (&b"  . "[..], &b"."[..], c"/same"),
-        (b"  .. ", b"..", c"/"),
+        (b"  .. ", b"..", c""),
         (b"  one ", b"one", c"/same/one"),
         (b"  two ", b"two", c"/same/two"),
         (b"  deeper ", b"deeper", c"/same/deeper"),
     ] {
         let its = found.iter().find(|its| its.0 == sum(name));
         say(words, its.map_or(-1, |its| its.1.into()));
+        if path.is_empty() {
+            continue;
+        }
         let itself = Stat::of(AT_FDCWD, path, 0).map_or(0, |stat| stat.inode);
         say(
             b"    its number is the file's ",

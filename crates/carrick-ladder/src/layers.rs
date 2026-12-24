@@ -57,11 +57,11 @@ const fn strange(why: &'static str, odd: Odd) -> Odd {
     }
 }
 
-/// The lower layer. By itself: `d/ d/deep/ d/deep/old=below d/old=below l>d top=below`.
+/// The lower layer. By itself: `d/ d/deep/(700) d/deep/old=below d/old=below l>d top=below`.
 pub const BELOW: &[(&str, Put)] = &[
     ("d", Folder),
     ("d/old", File("below")),
-    ("d/deep", Folder),
+    ("d/deep", Rights(0o700)),
     ("d/deep/old", File("below")),
     ("l", Link("d")),
     ("top", File("below")),
@@ -70,13 +70,13 @@ pub const ODD: &[Odd] = &[
     odd(
         "nothing",
         &[],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l>d top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d top=below"),
     ),
     // What takes the place of what.
     odd(
         "a folder over a folder",
         &[("d", Rights(0o700))],
-        Shows("d/(700) d/deep/ d/deep/old=below d/old=below l>d top=below"),
+        Shows("d/(700) d/deep/(700) d/deep/old=below d/old=below l>d top=below"),
     ),
     odd(
         "a file over a folder",
@@ -91,34 +91,34 @@ pub const ODD: &[Odd] = &[
     odd(
         "a folder over a file",
         &[("top", Folder)],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l>d top/"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d top/"),
     ),
     odd(
         "a folder over a link",
         &[("l", Folder)],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l/ top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l/ top=below"),
     ),
     odd(
         "a file over a link",
         &[("l", File("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l=new top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l=new top=below"),
     ),
     // `.wh.NAME`
     odd(
         "a file goes",
         &[("d/.wh.old", Mark)],
-        Shows("d/ d/deep/ d/deep/old=below l>d top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below l>d top=below"),
     ),
     odd("a folder goes", &[(".wh.d", Mark)], Shows("l>d top=below")),
     odd(
         "what isn't there goes",
         &[("d/.wh.nobody", Mark)],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l>d top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d top=below"),
     ),
     odd(
         "a file goes, and comes again",
         &[("d/.wh.old", Mark), ("d/old", File("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/old=new l>d top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=new l>d top=below"),
     ),
     strange(
         "the specification says that a mark is only about lower layers, whichever comes first",
@@ -133,7 +133,7 @@ pub const ODD: &[Odd] = &[
         odd(
             "a folder goes, and comes again",
             &[(".wh.d", Mark), ("d", Folder), ("d/new", File("new"))],
-            Shows("d/ d/deep/ d/deep/old=below d/new=new d/old=below l>d top=below"),
+            Shows("d/ d/deep/(700) d/deep/old=below d/new=new d/old=below l>d top=below"),
         ),
     ),
     strange(
@@ -170,34 +170,42 @@ pub const ODD: &[Odd] = &[
         Shows("d/ l>d top=below"),
     ),
     // What is above a name.
+    strange(
+        "only its owner may enter this folder, and now everybody may, though the layer doesn't say so",
+        odd(
+            "nobody names a folder of below",
+            &[("d/deep/new", File("new"))],
+            Shows("d/ d/deep/ d/deep/new=new d/deep/old=below d/old=below l>d top=below"),
+        ),
+    ),
     odd(
         "nobody names the folders above",
         &[("a/b/new", File("new"))],
-        Shows("a/ a/b/ a/b/new=new d/ d/deep/ d/deep/old=below d/old=below l>d top=below"),
+        Shows("a/ a/b/ a/b/new=new d/ d/deep/(700) d/deep/old=below d/old=below l>d top=below"),
     ),
     odd(
         "the folder above is a file below",
         &[("top/new", File("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l>d top/ top/new=new"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d top/ top/new=new"),
     ),
     odd(
         "the folder above is a link below",
         &[("l/new", File("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l/ l/new=new top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l/ l/new=new top=below"),
     ),
     strange(
         "nothing by that name was in the link's place, so the link could stay",
         odd(
             "a file goes, and the folder above is a link below",
             &[("l/.wh.old", Mark)],
-            Shows("d/ d/deep/ d/deep/old=below d/old=below l/ top=below"),
+            Shows("d/ d/deep/(700) d/deep/old=below d/old=below l/ top=below"),
         ),
     ),
     // One more name for a file.
     odd(
         "one more name in the same layer",
         &[("new", File("new")), ("d/same", Same("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below d/same=new l>d new=new top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below d/same=new l>d new=new top=below"),
     ),
     strange(
         "the specification lets a name be for a file of a lower layer",
@@ -212,7 +220,7 @@ pub const ODD: &[Odd] = &[
         odd(
             "a file goes, and gets one more name",
             &[("d/.wh.old", Mark), ("d/same", Same("d/old"))],
-            Shows("d/ d/deep/ d/deep/old=below l>d top=below"),
+            Shows("d/ d/deep/(700) d/deep/old=below l>d top=below"),
         ),
     ),
     odd(
@@ -234,19 +242,19 @@ pub const ODD: &[Odd] = &[
     odd(
         "dots and slashes that say nothing",
         &[("./d/./new", File("new")), ("/slash", File("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/new=new d/old=below l>d slash=new top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/new=new d/old=below l>d slash=new top=below"),
     ),
     odd(
         "two dots",
         &[("d/../new", File("new"))],
-        Shows("d/ d/deep/ d/deep/old=below d/old=below l>d new=new top=below"),
+        Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d new=new top=below"),
     ),
     strange(
         "nobody means the image's root when they write that",
         odd(
             "two dots at the root",
             &[("../new", File("new"))],
-            Shows("d/ d/deep/ d/deep/old=below d/old=below l>d new=new top=below"),
+            Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d new=new top=below"),
         ),
     ),
     odd(

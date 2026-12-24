@@ -453,6 +453,20 @@ pub fn layers(arch: TargetArch) -> io::Result<Vec<Vec<Entry>>> {
     if !wrong!(AMarkIsForgotten) {
         second.extend([mark("tree/.wh.gone"), mark(".wh.gone")]);
     }
+    // Each layer names the folders above what it brings, as those of a build do. If it doesn't, Docker makes them anew, as of now.
+    let folders = entries(arch)?;
+    let folders = folders.iter().filter(|one| one.what == What::Folder);
+    for layer in [&mut second, &mut third] {
+        let is_above = |folder: &Entry, one: &Entry| {
+            let below = one.path.strip_prefix(&folder.path[..]);
+            below.is_some_and(|rest| rest.starts_with(b"/"))
+        };
+        let above = folders.clone().filter(|folder| {
+            layer.iter().any(|one| is_above(folder, one)) && !layer.contains(folder)
+        });
+        let above: Vec<Entry> = above.cloned().collect();
+        layer.splice(..0, above);
+    }
     Ok(vec![first, second, third])
 }
 /// A name that is gone, or all names of a folder: layer.md of the OCI image specification.
