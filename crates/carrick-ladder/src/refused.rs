@@ -41,17 +41,17 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 /// Slice 2's last pieces land one after another, and each brings programs with records from before. They would all wait for each
 /// other if they had to be recorded again first. So for as long, a name may be here instead. It goes as soon as its records
 /// have the answers, and the whole list goes when slice 2 closes: <https://github.com/carrick-sh/carrick/issues/4823>.
+///
+/// `packs`, `strikes` and `targets` can't be asked yet. They send signals to everybody or to their own group, and `refuses calls`
+/// is one of those: it ends, and the program hears ENOSYS from then on.
 pub const NOT_ASKED_YET: &[&str] = &[
-    "becomes",
-    "execs",
-    "fresh",
-    "groups",
-    "manyfiles",
-    "often",
-    "orphans",
-    "orphans-crowd",
-    "regroup",
-    "regroup-ignored",
+    "carries",
+    "mappings",
+    "mappings-child",
+    "packs",
+    "signals",
+    "strikes",
+    "targets",
 ];
 
 /// What is wrong with such a list. For each case of slice 2, `lacking` has the CPUs whose record lacks the answers.
@@ -232,6 +232,12 @@ pub const EXCEPTIONS: &[Exception] = &[
         call: both(157, 167),
         why: "prctl: without it the machine may make core dumps, and nobody reads them",
         whose: Cases(&["mprotect", "mprotect-file", "mprotect-kinds"]),
+    },
+    Exception {
+        name: "openat",
+        call: both(257, 56),
+        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these two off",
+        whose: Cases(&["regroup", "regroup-ignored"]),
     },
     Exception {
         name: "pipe2",

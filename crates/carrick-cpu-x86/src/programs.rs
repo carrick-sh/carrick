@@ -524,6 +524,10 @@ pub fn ask_for_flush(cpus: u64) -> u64 {
 pub fn flushes_done() -> u64 {
     crate::cpu::spaces::flushes_done()
 }
+/// Whether this CPU has said which table it has, so that a flush of the stacks asks it too.
+pub fn has_a_table() -> bool {
+    crate::cpu::spaces::has_a_table()
+}
 /// Drops only this CPU's translation for `range` (for the control row).
 pub fn flush_local_only(range: VaRange) {
     crate::cpu::spaces::flush_local_only(range);

@@ -26,8 +26,8 @@ carrick_wire::mistakes! {
     NobodyFlushesStacks => ["carrick-cpu-x86 a_flush_of_the_stacks_leaves_nobody_out" says "safety violation"];
     /// A CPU doesn't say that it has the kernel's table, until it leaves its first program's. So a flush of the stacks
     /// leaves it out.
-    BootLoadsNoTable => ["carrick-bare a_stack_takes_anothers_place"
-        says "it still sees the stack that was there before"] only_on "x86_64";
+    BootLoadsNoTable => ["carrick-bare x86_every_cpu_starts_with_a_table"
+        says "a flush of the stacks would leave this CPU out"] only_on "x86_64";
     /// It waits for the last one that it has asked. Whoever has waited for that one has often waited for all.
     AFlushWaitsForTheLast => ["carrick-cpu-x86 a_flush_waits_for_every_reader"
         says "it went on before all had answered"];

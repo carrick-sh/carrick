@@ -70,4 +70,108 @@ carrick_wire::mistakes! {
     PrintsAnything => ["carrick-oci hostile::an_error_is_plain_text" says "this moves the cursor"];
     /// A clean-up deletes whatever lies in the folder for halves.
     PartialIsAllOurs => ["carrick-oci store::a_clean_up_deletes_what_nobody_needs" says "files: 3, bytes: 4"];
+    /// A layer's tar may be another one than the image's settings say.
+    AnyTarWillDo => [
+        "carrick-oci tree::a_tar_with_another_digest_is_refused" says "it should have been refused",
+        "carrick-oci tree::a_layer_that_changes_is_noticed" says "nobody noticed",
+    ];
+    /// Whoever reads the files of an image can't be stopped before the end.
+    NobodyAsksHere => ["carrick-oci tree::whoever_reads_can_be_stopped" says "of 18"];
+    /// Nothing comes out of a long file, and whoever waits isn't asked.
+    NobodyAsksForNothing => ["carrick-oci tree::a_long_file_with_nothing_in_it_can_be_stopped"
+        says "nobody was asked"];
+    /// A piece of a layer has many names in it, and whoever waits isn't asked before the next piece.
+    NobodyAsksForNames => ["carrick-oci tree::whoever_waits_is_asked_between_names" says "nobody was asked"];
+    /// After an error in the middle of a file, the next one is read from the wrong place.
+    GoesOnAfterAnError => ["carrick-oci tree::whoever_reads_can_be_stopped" says "it goes on after an error"];
+    /// A small layer can become as many bytes as its maker likes.
+    UnpacksForEver => ["carrick-oci tree::a_bomb_is_stopped" says "it should have been stopped"];
+    /// A gzip file may be several in a row, and only the first one is read.
+    OnlyTheFirstMember => [
+        "carrick-oci tree::a_layer_is_packed_in_pieces" says "ends in the middle of a file",
+        "carrick-oci tree::a_damaged_file_is_refused" says "it should have been refused",
+    ];
+    /// If the disk can't read a layer, the layer is called a bad one.
+    TheDiskIsNeverToBlame => ["carrick-oci tree::a_disk_that_fails_says_so" says "nobody can unpack the layer"];
+    /// A layer that is packed with zstd is read as if it weren't packed.
+    ZstdIsATarToo => ["carrick-oci tree::a_layer_in_zstd_is_refused" says "ends in the middle of a head"];
+    /// The sum over a tar's head is no matter.
+    AnyChecksumWillDo => ["carrick-oci tree::a_damaged_archive_is_refused" says "it should have been refused"];
+    /// A tar's extended head may be as long as all names together. Its lines take many times the memory of their text.
+    AnyHeadWillDo => [
+        "carrick-oci tree::a_damaged_archive_is_refused" says "an extended head of more than",
+        "carrick-oci no_archive_stops_us_or_takes_too_much" says "no head was too long",
+        "carrick-oci the_worst_archives_take_what_they_may" says "it took",
+    ];
+    /// A number that has no room in its field in octal digits isn't read.
+    EveryNumberIsOctal => ["carrick-oci tree::a_binary_number_is_a_number" says "a number that is none"];
+    /// A layer may have as many files as its maker likes, and each one takes memory.
+    AnyNumberOfNames => [
+        "carrick-oci tree::too_many_names_are_refused" says "it should have been refused",
+        "carrick-oci the_worst_archives_take_what_they_may" says "it took",
+    ];
+    /// A layer may name the same folder as often as its maker likes, and each time somebody goes all the way there.
+    NamesAgainAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// So does a layer that says something else about one folder again and again. Each time it brings more.
+    AttributesAgainAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// A name counts for 512 bytes, however long it is.
+    NamesAreShort => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// The folders on the way to a file cost nothing, however many there are.
+    WaysAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// Neither does it to follow a link.
+    LinksAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// Neither does an extended head, and there needn't be a file behind it.
+    HeadsAloneAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// An extended head stays in memory while the next one is read.
+    TheOldHeadStays => ["carrick-oci the_worst_archives_take_what_they_may" says "it took"];
+    /// `f` with the first part `p/q` is just `f`, unless there are two zeros behind `ustar`.
+    OnlyOneVersionHasAPrefix => ["carrick-oci tree::rules_are_dockers_or_said"
+        says "name-in-two-parts-of-another-version"];
+    /// GNU's long name is empty, and the file is taken for the root.
+    NoNameIsTheRoot => ["carrick-oci tree::rules_are_dockers_or_said" says "long-names-of-gnu-that-are-empty"];
+    /// The archives of `star` have two times behind the first part of a name, and it gets them too.
+    ATimeIsPartOfAName => ["carrick-oci tree::rules_are_dockers_or_said" says "name-in-two-parts-of-star"];
+    /// The head has no room for the length of a very large file, and what it says there counts.
+    TheHeadsOwnSizeCounts => ["carrick-oci tree::rules_are_dockers_or_said" says "length-in-an-extended-head"];
+    /// A link that begins with `/` leads to somewhere in its own folder.
+    TheRootOfALinkIsItsFolder => ["carrick-oci tree::rules_are_dockers_or_said"
+        says "in-its-own-link-to-the-root-from-further-down"];
+    /// A name that no archive may have gets into the tree through a link.
+    ALinksTextIsTrusted => ["carrick-oci tree::a_links_text_is_no_way_around_the_rules"
+        says "it should have been refused"];
+    /// A name may lead upwards.
+    DotsAreAName => [
+        "carrick-oci tree::a_name_with_dots_is_refused" says "it should have been refused",
+        "carrick-oci tree::an_error_shows_a_name_as_plain_text" says "it should have been refused",
+    ];
+    /// The image's root belongs to whoever an archive says.
+    TheRootIsAsItSays => ["carrick-oci tree::the_root_belongs_to_root" says "left: (448, 5, 6)"];
+    /// A second name for a file removes the extended attributes that the first one has brought.
+    ASecondNameForgets => ["carrick-oci tree::attributes_are_all_there" says "left: [([117, 115, 101, 114, 46, 108]"];
+    /// What a layer removes, it also removes from itself.
+    AWhiteoutHidesItsOwnLayer => [
+        "carrick-oci tree::rules_are_dockers_or_said" says "whiteout-after-its-own",
+        "carrick-oci random::random_layers_are_as_the_model_says" says "we alone have",
+    ];
+    /// A folder that hides all from below hides what its own layer has too.
+    OpaqueHidesItsOwnLayer => [
+        "carrick-oci tree::rules_are_dockers_or_said" says "opaque-after-its-own",
+        "carrick-oci random::random_layers_are_as_the_model_says" says "we alone have",
+    ];
+    /// A name that was removed once can't come back (#3584).
+    ARemovedNameStaysRemoved => [
+        "carrick-oci tree::rules_are_dockers_or_said" says "a-removed-name-comes-back",
+        "carrick-oci random::random_layers_are_as_the_model_says" says "we alone have",
+    ];
+    /// A second name for a file is only looked for in its own layer.
+    AHardLinkToALowerLayerIsLost => [
+        "carrick-oci tree::rules_are_dockers_or_said" says "hard-link-into-a-lower-layer",
+        "carrick-oci random::random_layers_are_as_the_model_says" says "it's another name for a file that isn't there",
+    ];
+    /// A way through links may have as many steps as its maker likes.
+    ALongWayWillDo => ["carrick-oci tree::rules_are_dockers_or_said" says "behind-41-links"];
+    /// A file's bytes begin where somebody has stopped reading the one before.
+    WhereTheLastOneEnded => ["carrick-oci tree::contents_come_once_and_in_order" says "in pieces of 1"];
+    /// Whoever reads a file also gets what stands behind it in the layer.
+    AFileHasNoEnd => ["carrick-oci tree::a_file_ends_where_it_ends" says "left: [97, 97, 97, 0"];
 }
