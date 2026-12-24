@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slices-3-and-5). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
@@ -15,7 +15,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
 
-## Only recorded: slice 3's
+## Only recorded: slices 3 and 5
 
 **Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that the slice finds its yardstick ready. `../../src/early.rs` has the list. When the slice begins, its programs move from there to the list of what must pass, and their records move too.
 
@@ -32,6 +32,16 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 - **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`, `closedstdio` wants EBADF from `isatty`, and `selfhostnameresolve` wants 127.0.1.1.** They took every number that is no error, every error, and every address.
 - **`accessx` and `prctldumpable` have Linux's answers in their comments.** Their code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
+
+Slice 5 has 118. 40 are left out, to be written anew from the manual pages, and `../../src/early.rs` names them. The third part, 24 programs, is in `../std-slice5c.x86_64.tar.xz` and `../std-slice5c.aarch64.tar.xz`: how processes start and end, what `/proc` says of them, and what memory does under signals and forks. What we changed:
+
+- **`brkbeyondbreak`, `nativebrk` and `nxwritableimage` run on x86-64 too.** They were for arm64 only, and the two that write code now have both CPUs' instructions. `nativebrk` is the only case here to which Linux says something else on each CPU: arm64 says TRAP_BRKPT and stays at the instruction, x86-64 says SI_KERNEL and is behind it. `windowcoherence` didn't build for x86-64.
+- **`forkexecstorm` is new inside.** It had 1,500 lines to supervise itself. Now four threads start 50 programs each with `vfork` and `execve`, and each of those ends with 7.
+- **In `childsubreaper` and a part of `proclife`, a child asks.** Process 1 gets every orphan anyway, and may not change its group.
+- **`cloneexitsig` shows that a plain `waitpid` doesn't find a child with another signal than SIGCHLD.** Only `__WALL` does.
+- **No wait has a limit, and no sleep has to be long enough.** `procstatstate` asks until the state is the one it wants. `tlbibroadcast`'s reader ends only when it notices that its page has gone.
+- **`roprotect` sees where and why the store failed,** gives the page its right, and lets the same store run again.
+- **`timeschildren` burns CPU time and not wall time,** so that a busy machine doesn't change the answer.
 
 ## What a record is worth
 
