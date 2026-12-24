@@ -525,7 +525,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 | Fork, exec | `duplicate`, `narrow`, `commit_space` | none. It creates an empty process, then adds a thread |
 | Killed by the other kind | parent sees SIGKILL | its own choice |
 
-**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed.
+**How neutral is it?** The core has no Linux names or numbers, but it is shaped by fork and exec, which NT doesn't use. A toy personality in the tests shows that a second kind links and shares files. It doesn't prove that NT fits. The core will change when NT arrives, and that's allowed. A trial with one real Windows program right after slice 2 shows where (#4699).
 
 ### 4.8 Host requests (`carrick-wire`, `carrick-kernel::host`, `carrick`)
 
@@ -785,7 +785,7 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 | `event-fds` | Counters, signals and timers that are descriptors |  | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4`, `eventfd2`, `signalfd`, `eventfd` |  |  |
 | `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: open; `CLONE_PIDFD` in `clone3`: open; `P_PIDFD` in `waitid`: open; `P_PIDFD` in `io_uring_enter`: open |  |
 | `inotify` | News of changed files |  | `inotify_add_watch`, `inotify_rm_watch`, `inotify_init1`, `inotify_init` |  | `/proc/sys/fs/inotify` |
-| `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW` in `fcntl`: open | `/proc/locks` |
+| `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW` in `fcntl`: EINVAL | `/proc/locks` |
 | `file-handles` | Files by a handle instead of a name |  | `name_to_handle_at`, `open_by_handle_at` |  |  |
 | `ptrace` | Looking into another process and steering it, as a debugger does |  | `ptrace`, `process_vm_readv`, `process_vm_writev` | `CLONE_PTRACE` in `clone`: open; `CLONE_PTRACE` in `clone3`: open | `/proc/<pid>/mem` |
 | `seccomp` | Filters for a program's own calls |  | `seccomp` | `PR_SET_SECCOMP` in `prctl`: EINVAL; `PR_GET_SECCOMP` in `prctl`: open | `/proc/sys/kernel/seccomp` |
@@ -948,9 +948,9 @@ A lane is work that goes on beside the others for good, with its own files, test
 
 | Lane | From | Owns | Not without the core lane | It does well if |
 |---|---|---|---|---|
-| **Core:** scheduling, waiting, memory, and the shared interfaces. Small | now | `carrick-wire`, `-arch`, `-sync`, `-mem`, `-kernel`, `-elf`, `-machine`, the CPU leaves, `-cpu-model`, `-kvm`, `-hvf`, `carrick`, `-kernel-linux`, `-bare`, `-model`, and `carrick-linux-abi`, where other lanes add files of their own. In `carrick-guest-linux`: `door`, `linux`, `regs`, `load`, `start`, `memory`, `family`, `signal`, `pipe`. In the ladder: the fake CPU, the toy, the runners, `layers.rs`. `scripts/`, `checks.yml` | – | The idle check finds nothing, CLEAN holds, and no trait changes three times after it was settled |
+| **Core:** scheduling, waiting, memory, and the shared interfaces. Small | now | `carrick-wire`, `-arch`, `-sync`, `-mem`, `-kernel`, `-elf`, `-machine`, the CPU leaves, `-cpu-model`, `-kvm`, `-hvf`, `carrick`, `-kernel-linux`, `-bare`, `-model`, and `carrick-linux-abi`, where other lanes add files of their own. In `carrick-guest-linux`: `args`, `door`, `linux`, `regs`, `load`, `start`, `memory`, `family`, `signal`, `pipe`. In the ladder: the fake CPU, the toy, the runners, `layers.rs`. `scripts/`, `checks.yml` | – | The idle check finds nothing, CLEAN holds, and no trait changes three times after it was settled |
 | **Soft CPUs,** one builder for each engine | x86-64: when 1.7b has landed. arm64: the import may start when 1.7a has | *`carrick-soft`, `-soft-x86`, `-soft-arm64`*, with their harnesses | `carrick-machine`'s traits and `GuestRam`; `carrick/src/backend.rs`, which picks the engine | Every row of `carrick-bare`, then every ladder program, in parallel. Never two slices behind the table in section 7 |
-| **Files** | slice 3 | *`carrick-files`*, *`carrick-oci`*, `carrick-linux`. In `carrick-guest-linux`: `files`, `write`, and new files for paths | How a page of an image gets into a space; exec; whatever waits, such as `poll` and pipes | Its programs do what the record of real Linux says. No request for opening or reading an image's file, nor for `stat` or create on scratch |
+| **Files** | slice 3 | *`carrick-files`*, *`carrick-oci`*, `carrick-linux`. In `carrick-guest-linux`: `descriptors`, `files`, `write`, and new files for paths | How a page of an image gets into a space; exec; whatever waits, such as `poll` and pipes | Its programs do what the record of real Linux says. No request for opening or reading an image's file, nor for `stat` or create on scratch |
 | **Other syscalls:** sockets, terminals, users and rights, `/proc` | after slice 5 | *`carrick-net`*, and a file for each family in `carrick-guest-linux` | A new kind of wait, signals, process groups | Its programs do what the record says. Its unwritten census calls get fewer in every slice |
 | **Kernel speed** | counts: slice 2, by whoever builds 2.10. A lane: after slice 5 | *The ladder's timed programs, their exact counts, and `against-docker`* (1.6b). No kernel crate | Every change to the kernel. It lands them small, one cause each, with the count before and after, and that crate's lane reviews | Each timed program takes at most twice Docker's time, and no count goes up unexplained |
 
@@ -1036,7 +1036,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.
-- **Also:** all NT code; 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
+- **Also:** all NT code but the trial after slice 2 (#4699); 32-bit NT programs would change the x86 leaf. The LTP and language test suites. A C interface.
 
 ## 12. Answers to the critique
 

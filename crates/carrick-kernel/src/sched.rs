@@ -860,6 +860,7 @@ impl<A: Arch> Desk<A> {
     ) -> Result<NonNull<Seat>, isize> {
         let id = self.cpu.id();
         loop {
+            // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
             let first = self.cpu.catch_up(at);
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.
