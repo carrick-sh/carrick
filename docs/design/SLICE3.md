@@ -586,18 +586,21 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 | The place is empty, and | Private | Shared |
 |---|---|---|
 | somebody reads, over an image | The place gets `PageRef::Image`, and the entry goes to the image's own page, without `write`. **No frame** | the same |
-| somebody writes, over an image | A frame, with a copy of the image's page | can't happen: `most` has no `write` |
+| somebody writes, over an image | A frame, with a copy of the image's page | can't happen: `carrick-mem` never gives `write` there, whatever `most` says |
 | somebody reads or writes, over zeros | as today: a frame of its own | The object's page, which all have. It's made at the first touch |
 | the page is behind the end of the object | the program did something wrong: SIGBUS | the same |
 
 - **The code is ready for the first two rows.** `PageSlot` can already hold an image's page, which is never counted or freed, and `is_shared` says that it's everybody's (`crates/carrick-mem/src/frames.rs`, #4710). So a later write finds `Found::Shared` and copies, a fork shares it for nothing, and `munmap` takes it out like any other *(code)*.
 - **Cutting and joining.** 2.2 joins two neighbours that are alike in rights, mark and kind (`is_like` in `space.rs`, #4710). Two mappings of a file are alike only if they are of the same object, and the second goes on in it where the first ends. A part that is cut off begins further on in the object, so its `first` moves with it.
-- **What is new is that "shared" no longer always means "copy at a write".** In a shared mapping, all have the same frame, and all may write. So `repair` and `rights_now` have to ask the mapping, and a fork must not take `write` away there. `mapfixedfork` needs that.
+- **What is new is that "shared" no longer always means "copy at a write".** In a shared mapping, all have the same frame, and all may write. A fork must not take `write` away there. `mapfixedfork` needs that.
+- **The place of a page says so, and not its mapping.** This plan wanted `repair` and `rights_now` to ask the mapping. Now there is a third kind of `PageRef` beside `Ram` and `Image`: `Everybodys`. The place is what a fork copies and what an entry is made from, so whoever has it needs nothing else, and no caller can forget to ask. Only `freeze` looks at the mapping, because it goes by mappings anyway.
 - **An empty file has a place, but maybe no page.** `/etc/resolv.conf` is empty and always the last. If the data fills its last block exactly, its place is the end of the image, and `ImageBytes::frame` finds nothing there. That isn't damage. Its object has no pages, and nobody asks for a frame.
-- **The object of zeros** is a `Gate<PageMap, PagesL>`. Whoever finds a page missing lets go, takes a frame, and looks again, exactly as `with_page` does already. Two CPUs that both bring one: the second finds the first's, and gives its own back (`Count::FrameUnused`).
+- **The object of zeros** has a list of its own pages, made of the same blocks as a space's. Whoever finds a page missing lets go, takes a frame, and looks again, exactly as `with_page` does already. Two CPUs that both bring one: the second finds the first's, and gives its own back (`Count::FrameUnused`). So a parent and a child have the same page, also if nobody had touched it before the fork. Linux does the same *(asked)*.
+- **Its lock is a `Locked` at `PagesL`, and no `Gate` yet.** Nobody waits for a page of zeros: whoever needs one brings it. Slice 9 has the first page that somebody else brings, and makes a `Gate` of it.
 - **Where slice 9's wait fits:** `NotYet::Lacks(needs)` gets a second reason beside missing memory, "the object hasn't got this page". `has.take` is where it waits, with nothing held. 3.12 tries it.
 - **`most`** answers `mprotect`. A shared mapping of a file that is open for reading can't be made writable: EACCES from `mmap`, and from `mprotect` later *(asked)*. A private one can, because it copies.
-- **SIGBUS.** `AccessError` has only `Fault` and `Trouble` only `Memory` *(code)*. Both get a second case, `PastTheEnd`. `rosharedbus` wants the signal. When the kernel itself copies there, it's EFAULT as before (mmap(2), and read(2) for the call).
+- **SIGBUS.** `Trouble` gets a second case, `PastTheEnd`. `rosharedbus` wants the signal. When the kernel itself copies there, it's EFAULT as before (mmap(2), and read(2) for the call). So `AccessError` stays as it is, and what a touch can end with is a type of its own, `TouchError`.
+- **The rest of a file's last page.** The packed file promises zeros there. If a damaged one has something else, the page isn't shown: the program gets a copy with the file's own bytes, and zeros behind them.
 
 **Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one constant, and 1 means none.
 
@@ -609,15 +612,16 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 |---|---|
 | folder, pipe, `/dev/null` | ENODEV |
 | a descriptor that isn't open, or was opened with `O_PATH` | EBADF |
+| a descriptor that isn't open for reading, whatever it leads to | EACCES |
 | `MAP_SHARED` with `PROT_WRITE`, and the file is open for reading | EACCES |
 | offset not a multiple of a page | EINVAL |
-| offset and length together are too large | EOVERFLOW |
+| offset and length together are too large: more than 2⁶³ − 1 for a file, or 2⁶⁴ for anything else | EOVERFLOW |
 | offset behind the end of the file | works, and each touch is SIGBUS |
 | `MAP_PRIVATE` with `PROT_WRITE`, open for reading | works |
 
 `MAP_DENYWRITE` is ignored, as mmap(2) says. The loader of glibc sets it *(traced)*. `/dev/null` with ENODEV is what I saw, but not every device is like that.
 
-*Tests,* on the fake CPU: `a_page_that_is_only_read_takes_no_frame`; `a_write_copies_and_the_image_stays`, which compares the whole image afterwards; `a_child_shares_what_it_should`; `both_find_the_same_new_page` (two CPUs, one object); `the_rest_of_the_last_page_is_zero`; `behind_the_end_is_sigbus`; `protect_cant_give_more`; `neighbours_stop_at_the_mapping`, `…_at_the_end_of_the_file`, `…_at_a_page_of_its_own`. On KVM and a Mac: `different_code_at_one_address`, 100,000 times (section 5, row 2). And `a_cut_shows_the_same_bytes`, `strangers_stay_apart`. *Planted:* `ACutBeginsAnew`, `StrangersAreJoined`, `AnImagePageIsWritable`, `AnImagePageIsCounted`, `ASharedPageIsCopied`, `AForkTakesWriteAway`, `NeighboursGoTooFar`, `NeighboursCoverAnOwnPage`, `ImageCodeNotPublished`, `PastTheEndIsZeros`.
+*Tests,* on the fake CPU: `a_page_that_is_only_read_takes_no_frame`; `a_write_copies_and_the_image_stays`, which compares the whole image afterwards; `a_child_shares_what_it_should`; `both_find_the_same_new_page` (two CPUs, one object); `a_fork_leaves_shared_memory_open`; `the_last_one_frees_it`; `the_rest_of_the_last_page_is_zero`; `behind_the_end_is_sigbus`; `protect_cant_give_more`; `nobody_shares_an_image_to_write`; `neighbours_stop_at_the_mapping`, `…_at_the_end_of_the_file`, `…_at_a_page_of_its_own`. On KVM and a Mac: `different_code_at_one_address`, 100,000 times (section 5, row 2). And `a_cut_shows_the_same_bytes`, `strangers_stay_apart`. *Planted:* `ACutBeginsAnew`, `StrangersAreJoined`, `AnImagePageIsWritable`, `AnImagePageIsCounted`, `ASharedPageIsCopied`, `AForkTakesWriteAway`, `NeighboursGoTooFar`, `NeighboursCoverAnOwnPage`, `ImageCodeNotPublished`, `PastTheEndIsZeros`.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 

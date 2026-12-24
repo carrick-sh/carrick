@@ -412,9 +412,12 @@ impl<T: Pooled> Pool<T> {
 }
 
 pub struct Space<S: Sys> { change: Mutex<Notes, ChangeL, S>, layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
-pub struct MemObject<S: Sys> { pages: Gate<PageMap<S>, PagesL, S>, back: Back }  // the size, and who maps it, are in the map
-pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
-pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is never written, counted or freed
+pub struct MemObject<S: Sys> { back: Back<S> }
+enum Back<S: Sys> { Image { image: ImageBytes, file: FileBytes }, Zeros { len: Pages, touched: Locked<Touched<S>, PagesL, S> } }  // slice 9 adds a live file
+/// `Everybodys` is an object's own page: all who have it may write there. An image's is never written, counted or freed.
+pub enum PageRef<S: Sys> { Ram(Counted<S>), Everybodys(Counted<S>), Image(Frame) }
+pub enum Mapped<S: Sys> { Reserved, Private(Option<Source<S>>), Shared(Source<S>) }
+pub struct Source<S: Sys> { pub object: Ref<MemObject<S>>, pub first: PageNr, pub most: Rights }  // `most`: nobody ever gets more there
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active

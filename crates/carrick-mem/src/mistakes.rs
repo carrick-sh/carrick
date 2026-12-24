@@ -350,6 +350,14 @@ carrick_wire::mistakes! {
     ACutBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
     /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.
     StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
+    /// Files that lie at the same place in two images become one mapping.
+    TwoImagesAreOne => ["carrick-ladder objects::two_images_stay_apart" says "a page of another image"];
+    /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
+    LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
+    /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
+    TheNextOnesLengthCounts => ["carrick-ladder objects::a_long_one_goes_on_behind_a_short_one" says "one mapping, from page 1"];
+    /// A program may write to a shared mapping of an image. It gets a copy, and nobody else sees what it writes.
+    AnImageIsSharedToWrite => ["carrick-ladder objects::nobody_shares_an_image_to_write" says "a new one"];
     /// A program runs an image's page, and the CPUs have never heard that it's code.
     ImageCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
     /// After a fork, whoever writes to shared memory gets a page of its own.

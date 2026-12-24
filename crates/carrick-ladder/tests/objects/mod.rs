@@ -92,6 +92,30 @@ impl Files {
         map_at(cx, space, Some(to.start), to.pages.0, new).expect("room");
     }
 }
+impl Files {
+    /// The file's own pages, for all who map them, with at most these rights.
+    fn share(
+        &self,
+        cx: &mut Cx,
+        space: &Space,
+        (name, first): (char, u64),
+        to: VaRange,
+        rights: Rights,
+        most: Rights,
+    ) -> Result<(), MapError> {
+        let source = Source {
+            object: self.object(cx, name),
+            first: PageNr(first),
+            most,
+        };
+        let new = NewMapping {
+            rights: Some(rights),
+            mark: Mark::default(),
+            what: Mapped::Shared(source),
+        };
+        map_at(cx, space, Some(to.start), to.pages.0, new).map(drop)
+    }
+}
 /// Frames that somebody has, pages that were copied, and flushes.
 fn costs(cx: &mut Cx, step: impl FnOnce(&mut Cx)) -> [u64; 3] {
     let now = || {
@@ -410,6 +434,113 @@ fn strangers_stay_apart() {
     })
 }
 
+/// Files that lie at the same place in two images aren't one file.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn two_images_stay_apart() {
+    alone_with_files("objects::two_images_stay_apart", |cx| {
+        let one = Files::new(&[('a', text('a', 4 * PAGE))]);
+        let other = Files::new(&[('a', text('c', 4 * PAGE))]);
+        let space = Active::own(cx);
+        one.map(cx, &space, ('a', 0), pages(0, 2), READ);
+        other.map(cx, &space, ('a', 2), pages(2, 2), READ);
+        for (n, name) in [(0, 'a'), (1, 'a'), (2, 'c'), (3, 'c')] {
+            let was = read(cx, &space, va(place(n))).expect("it may be read").0;
+            assert_eq!(was, text_at(name, n), "page {n}: a page of another image")
+        }
+        drop(space);
+        cx.drain();
+    })
+}
+/// Two shared mappings of one file, and one may never have as much as the other. Side by side they stay two.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn limits_stay_apart() {
+    alone_with_files("objects::limits_stay_apart", |cx| {
+        let files = Files::new(&[('a', text('a', 4 * PAGE))]);
+        for turned in [false, true] {
+            let space = Active::own(cx);
+            let mut both = [(0, RUN), (2, READ)];
+            if turned {
+                both.reverse()
+            }
+            for (first, most) in both {
+                let to = pages(first, 2);
+                files
+                    .share(cx, &space, ('a', first), to, READ, most)
+                    .expect("room");
+            }
+            let more = protect(cx, &space, pages(2, 2), Some(RUN));
+            assert_eq!(more, Err(MapError::Refused), "it got more than its limit");
+            protect(cx, &space, pages(0, 2), Some(RUN)).expect("this one may")
+        }
+        cx.drain();
+    })
+}
+/// Only the length of the first one of two mappings says where the second one has to go on.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_long_one_goes_on_behind_a_short_one() {
+    alone_with_files("objects::a_long_one_goes_on_behind_a_short_one", |cx| {
+        let files = Files::new(&[('a', text('a', 6 * PAGE))]);
+        for (from, is_one) in [(1, true), (3, false)] {
+            let space = Active::own(cx);
+            files.map(cx, &space, ('a', 0), pages(0, 1), READ);
+            files.map(cx, &space, ('a', from), pages(1, 3), READ);
+            let first = first_in(cx, &space, pages(0, 4)).expect("both are there");
+            assert_eq!(
+                first.range.pages.0 == 4,
+                is_one,
+                "one mapping, from page {from}"
+            );
+            for n in 0..3 {
+                let was = read(cx, &space, va(place(1 + n)))
+                    .expect("it may be read")
+                    .0;
+                assert_eq!(
+                    was,
+                    text_at('a', from as usize + n),
+                    "page {n} from {from} on"
+                )
+            }
+        }
+        cx.drain();
+    })
+}
+/// A copy of an image's page isn't shared. So nobody gets a shared mapping of it to write, neither at first nor later, even if
+/// whoever maps it allows that. Two that may be read show the same.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn nobody_shares_an_image_to_write() {
+    alone_with_files("objects::nobody_shares_an_image_to_write", |cx| {
+        let files = Files::new(&[('a', text('a', 2 * PAGE))]);
+        let space = Active::own(cx);
+        for first in [0, 4] {
+            let to = pages(first, 2);
+            let mut share = |rights| files.share(cx, &space, ('a', 0), to, rights, ALL);
+            assert_eq!(share(WRITE), Err(MapError::Refused), "a new one");
+            share(READ).expect("it may be read");
+            assert_eq!(
+                protect(cx, &space, to, Some(WRITE)),
+                Err(MapError::Refused),
+                "later"
+            );
+            let its = first_in(cx, &space, to).expect("it's there");
+            assert_eq!(
+                (its.rights, its.most),
+                (Some(READ), Some(RUN)),
+                "what it can have"
+            );
+        }
+        for page in [1, 5] {
+            let was = read(cx, &space, va(place(page))).expect("it may be read").0;
+            assert_eq!(was, text_at('a', 1), "page {page}")
+        }
+        drop(space);
+        cx.drain();
+    })
+}
+
 /// The CPU runs what is in the image, also after the program was forked, and when the page could only be read before.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
@@ -464,24 +595,8 @@ fn protect_cant_give_more() {
     alone_with_files("objects::protect_cant_give_more", |cx| {
         let files = Files::new(&[('a', text('a', 2 * PAGE))]);
         let space = Active::own(cx);
-        let object = files.object(cx, 'a');
-        let most = Rights {
-            write: false,
-            execute: true,
-        };
-        let shared = |cx: &mut Cx, rights| {
-            let source = Source {
-                object: object.clone(),
-                first: PageNr(0),
-                most,
-            };
-            let new = NewMapping {
-                rights: Some(rights),
-                mark: Mark::default(),
-                what: Mapped::Shared(source),
-            };
-            map_at(cx, &space, Some(pages(0, 1).start), 2, new).map(drop)
-        };
+        let shared =
+            |cx: &mut Cx, rights| files.share(cx, &space, ('a', 0), pages(0, 2), rights, RUN);
         assert_eq!(shared(cx, WRITE), Err(MapError::Refused), "a new one");
         assert_eq!(first_in(cx, &space, pages(0, 2)), None, "nothing is there");
         shared(cx, READ).expect("it may be read");
@@ -490,12 +605,12 @@ fn protect_cant_give_more() {
         let to = |cx: &mut Cx, rights| protect(cx, &space, pages(0, 2), rights);
         assert_eq!(to(cx, Some(WRITE)), Err(MapError::Refused), "later");
         let its = first_in(cx, &space, pages(0, 2)).expect("it's there");
-        assert_eq!((its.rights, its.most), (Some(READ), Some(most)));
+        assert_eq!((its.rights, its.most), (Some(READ), Some(RUN)));
         assert!(write(cx, &space, va(place(1)), 1).is_err(), "nobody may");
         for rights in [Some(RUN), None, Some(READ)] {
             to(cx, rights).expect("less than it can have")
         }
-        drop((space, object));
+        drop(space);
         cx.drain();
     })
 }

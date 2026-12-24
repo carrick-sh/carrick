@@ -69,11 +69,23 @@ impl<S: Sys> MemObject<S> {
                     image: its,
                     file: of,
                 },
-            ) => image.is(its) && file == of,
+            ) => (image.is(its) || wrong!(TwoImagesAreOne)) && file == of,
             (Back::Zeros { .. }, Back::Zeros { .. }) => {
                 ptr::eq(self, other) || wrong!(AllNewMemoryIsOne)
             }
             (Back::Image { .. } | Back::Zeros { .. }, _) => false,
+        }
+    }
+    /// Of these rights, those that all who share it may have. Nobody writes to an image, and a copy of its page wouldn't be
+    /// shared.
+    fn for_all(&self, most: Rights) -> Rights {
+        let writes = match &self.back {
+            Back::Image { .. } => wrong!(AnImageIsSharedToWrite),
+            Back::Zeros { .. } => true,
+        };
+        Rights {
+            write: most.write && writes,
+            ..most
         }
     }
     fn page(&self, nr: PageNr) -> Below<'_, S> {
@@ -97,7 +109,8 @@ pub struct Source<S: Sys> {
     pub object: Ref<MemObject<S>>,
     pub first: PageNr,
     /// Nobody ever gets more rights than these there. A shared mapping of a file that is only open for reading has no
-    /// `write`. A private one has all, because whoever writes gets a copy.
+    /// `write`, and one of an image never has it, whatever this says. A private one has all, because whoever writes gets a
+    /// copy.
     pub most: Rights,
 }
 impl<S: Sys> Clone for Source<S> {
@@ -121,7 +134,7 @@ impl<S: Sys> Source<S> {
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first
             && self.object.has_the_pages_of(&next.object)
-            && self.most == next.most;
+            && (self.most == next.most || wrong!(LimitsArentCompared));
         is_next || wrong!(StrangersAreJoined)
     }
 }
@@ -254,7 +267,8 @@ impl<S: Sys> Mapped<S> {
         match self {
             Mapped::Reserved => None,
             Mapped::Private(None) => Some(ALL),
-            Mapped::Private(Some(source)) | Mapped::Shared(source) => Some(source.most),
+            Mapped::Private(Some(source)) => Some(source.most),
+            Mapped::Shared(source) => Some(source.object.for_all(source.most)),
         }
     }
     /// So many of its pages come before that one.

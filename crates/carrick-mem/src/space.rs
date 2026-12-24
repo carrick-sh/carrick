@@ -62,8 +62,13 @@ impl<S: Sys> Mapping<S> {
     }
     /// Whether `next`, which begins where this one ends, is more of the same.
     fn goes_on_in(&self, next: &Mapping<S>) -> bool {
+        let pages = if wrong!(TheNextOnesLengthCounts) {
+            next.pages
+        } else {
+            self.pages
+        };
         (self.rights, self.mark) == (next.rights, next.mark)
-            && self.what.goes_on_in(self.pages, &next.what)
+            && self.what.goes_on_in(pages, &next.what)
     }
     fn part(&self, start: UserVa) -> Part {
         Part {
@@ -76,6 +81,38 @@ impl<S: Sys> Mapping<S> {
             mark: self.mark,
             is_touched: self.is_touched,
         }
+    }
+    /// What goes to the place of a page, `before` pages behind the first one, where the space has nothing yet. `needs` is what
+    /// that takes in any case.
+    fn begins_with(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        before: Pages,
+        access: Access,
+        needs: &Needs,
+        has: &mut Supplies<S>,
+    ) -> Result<Does<S>, NotYet> {
+        let copies = matches!(access, Access::Write) || wrong!(AReadTakesACopy);
+        Ok(match self.what.below(before) {
+            Below::Zeros => Does::Fill(None),
+            Below::Image(old) if copies => Does::Fill(Some(Copied::all_of(old))),
+            Below::Image(its) => Does::Show(PageRef::Image(its)),
+            Below::Damaged(its) => Does::Fill(Some(its)),
+            Below::Nothing if wrong!(PastTheEndIsZeros) => Does::Fill(None),
+            Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
+            // Everything else has to be there before, so that nobody brings a page and then can't have it.
+            Below::Everybodys(_) if !has.enough(needs) => return Err(NotYet::Lacks(*needs)),
+            Below::Everybodys(its) => {
+                let page = its.get(at, has.for_everybody()).map_err(|lacks| {
+                    NotYet::Lacks(Needs {
+                        page: lacks.page,
+                        their_block: lacks.block,
+                        ..*needs
+                    })
+                });
+                Does::Show(page?)
+            }
+        })
     }
 }
 fn may(rights: Rights, access: Access) -> bool {
@@ -1126,8 +1163,9 @@ impl<S: Sys> Space<S> {
             }
             let done = self.layout.write(at, me, |layout, at| {
                 let frame = self.repair(at, layout, va, access, &mut has)?;
-                // SAFETY: a page of RAM. The space keeps it as long as the list is held, and all its uses are
-                // atomic, or a program's.
+                // SAFETY: a page that the space keeps as long as the list is held, and all its uses are atomic, or a program's.
+                // Or an image's page, which is there for as long as the machine. Nobody writes to that one: for a write,
+                // `repair` has put a copy there.
                 Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
             });
             match done {
@@ -1209,26 +1247,9 @@ impl<S: Sys> Space<S> {
             Found::Own => Does::Keep,
             Found::Shared(old) if writes => Does::Fill(Some(Copied::all_of(*old))),
             Found::Shared(_) => Does::Keep,
-            Found::NoBlock | Found::Nothing => match mapping.what.below(Pages(n)) {
-                Below::Zeros => Does::Fill(None),
-                Below::Image(old) if writes || wrong!(AReadTakesACopy) => {
-                    Does::Fill(Some(Copied::all_of(old)))
-                }
-                Below::Image(its) => Does::Show(PageRef::Image(its)),
-                Below::Damaged(its) => Does::Fill(Some(its)),
-                Below::Nothing if wrong!(PastTheEndIsZeros) => Does::Fill(None),
-                Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
-                // Everything else has to be there before, so that nobody brings a page and then can't have it.
-                Below::Everybodys(_) if !has.enough(&needs) => return Err(NotYet::Lacks(needs)),
-                Below::Everybodys(its) => match its.get(at, has.for_everybody()) {
-                    Ok(page) => Does::Show(page),
-                    Err(lacks) => {
-                        needs.page = lacks.page;
-                        needs.their_block = lacks.block;
-                        return Err(NotYet::Lacks(needs));
-                    }
-                },
-            },
+            Found::NoBlock | Found::Nothing => {
+                mapping.begins_with(at, Pages(n), access, &needs, has)?
+            }
         };
         needs.page = matches!(does, Does::Fill(_));
         if !has.enough(&needs) {
@@ -1327,6 +1348,7 @@ enum Does<S: Sys> {
     Fill(Option<Copied>),
 }
 /// What it takes to make a page usable, besides what is there.
+#[derive(Clone, Copy)]
 struct Needs {
     /// The page itself, or a copy of it.
     page: bool,
