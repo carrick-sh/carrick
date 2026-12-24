@@ -1,0 +1,7 @@
+//! What can go wrong in `attributes.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// `lstat` of a link says what it leads to, so nobody who copies a tree ever sees a link.
+    LstatFollows => ["carrick-guest-linux attributes::tests::linux_said_it_of_each_file" says "lstat(/link)"];
+    /// `test -w /dev/null` says no, and some scripts then throw nothing away.
+    ADeviceIsOnTheRoot => ["carrick-guest-linux attributes::tests::linux_said_who_may_what" says "/null"];
+}

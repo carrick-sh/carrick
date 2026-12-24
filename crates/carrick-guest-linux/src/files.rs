@@ -2,8 +2,7 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, Place, PlaceOrNull, PollList,
-    ReadOrWriteBuffer,
+    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, PlaceOrNull, PollList, ReadOrWriteBuffer,
     args::{list_of_pieces, tell_what_poll_found},
     arguments,
     descriptors::{FileFlags, Files, Numbers, OpenFile, What},
@@ -15,9 +14,9 @@ use crate::{
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
-    Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
-    Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
-    ReadyCount, SignalSet, TimeSpec, Umask,
+    Access, Advice, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
+    Dup3Flags, Errno, Fd, FdRange, Feature, FileCommand, Limit, Offset, OpenFlag, OpenFlags,
+    Patience, PollEvent, PollEvents, PollFd, ReadyCount, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::{NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -44,9 +43,9 @@ impl<S: Sys> OfProcess<S> {
         [_, out, err]: &[Option<Ref<Stream<S>>>; 3],
     ) -> Result<Self, NoMemory> {
         let open = Files::new();
-        let output = |to: &Option<_>| to.clone().map_or(What::Null, What::Stream);
+        let output = |to: &Option<_>| to.clone().map_or(What::Null(None), What::Stream);
         let three = [
-            (What::Null, Access::Read),
+            (What::Null(None), Access::Read),
             (output(out), Access::Write),
             (output(err), Access::Write),
         ];
@@ -77,7 +76,7 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
     ) -> Result<(), NoMemory> {
-        let input = Ref::new(at, pool, OpenFile::new(What::Null, Access::Read))?;
+        let input = Ref::new(at, pool, OpenFile::new(What::Null(None), Access::Read))?;
         let any = Numbers {
             from: Fd::STDIN,
             below: Limit::INFINITY,
@@ -149,7 +148,7 @@ fn take<S: Sys>(
 ) -> Result<ByteCount, Early> {
     match file.what() {
         // Its end, before the first byte. So it never looks at the buffer's bytes.
-        What::Null => Ok(ByteCount::capped(0)),
+        What::Null(_) => Ok(ByteCount::capped(0)),
         What::Reading(end) => {
             let len = if wrong!(AReadEndsWithAPage) {
                 len.min(PAGE)
@@ -195,25 +194,6 @@ pub(crate) fn close_range<S: Sys>(
     let (which, flags) = (args.which.read()?, args.flags.read()?);
     me.process.files.open.close_range(&mut cx.at, which, flags);
     Ok(())
-}
-arguments! {
-    pub(crate) struct FstatArgs<C: Cpu> {
-        fd: Fd | EBADF,
-        to: Place<C::Stat>,
-    }
-}
-/// fstat(2). A bad descriptor comes before a bad address.
-pub(crate) fn fstat<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    args: FstatArgs<CpuOf<S>>,
-) -> Result<(), Early>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    let info = file.info().ok_or(Early::Unwritten)?;
-    Ok(args.to.read().put(cx, info.into())?)
 }
 arguments! {
     pub(crate) struct DupArgs {
@@ -356,7 +336,7 @@ where
     let (now, kept) = (file.flags(&mut cx.at), file.kept());
     let (access, more) = match file.what() {
         // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
-        What::Null | What::File(..) | What::Folder(..) => {
+        What::Null(_) | What::File(..) | What::Folder(..) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
         What::Stream(_) | What::Reading(_) | What::Writing(_) => (file.access(), None),
@@ -385,10 +365,10 @@ fn set_flags<S: Sys, C: Cpu>(
     to: OpenFlags<C>,
 ) -> Result<(), Early> {
     let unwritten = match file.what() {
-        What::Null | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
+        What::Null(_) | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
             return Err(Errno::EINVAL.into());
         }
-        What::Null => to.has(OpenFlag::NOATIME),
+        What::Null(_) => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
         // An output is a pipe to the program.
         What::Stream(_) | What::Reading(_) | What::Writing(_) => {
@@ -407,6 +387,73 @@ fn set_flags<S: Sys, C: Cpu>(
             no_atime: to.has(OpenFlag::NOATIME),
         }
     });
+    Ok(())
+}
+arguments! {
+    pub(crate) struct IoctlArgs {
+        fd: Fd | EBADF,
+        what: Control | ENOTTY,
+        with: Arg,
+    }
+}
+/// ioctl(2), for what every file has. The descriptor (EBADF) comes before the question (ENOTTY), and that before where the answer
+/// goes (EFAULT). Nothing here is a terminal.
+pub(crate) fn ioctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: IoctlArgs,
+) -> Result<(), Early> {
+    let (open, fd) = (&me.process.files.open, args.fd.read()?);
+    let file = open.get(&mut cx.at, fd)?;
+    if let What::Place(_) = file.what() {
+        return Err(Errno::EBADF.into());
+    }
+    match args.what.read()? {
+        Control::CloseOnExec(closes) => open.set_closes_on_exec(&mut cx.at, fd, closes)?,
+        Control::Nonblocking => {
+            let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
+            file.change_flags(&mut cx.at, |flags| flags.nonblocking = on)
+        }
+        Control::Ready => {
+            let ready = match file.what() {
+                What::File(file, next) => read::left(cx, file, next)?,
+                What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
+                What::Null(_) | What::Folder(..) | What::Place(_) => {
+                    return Err(Errno::ENOTTY.into());
+                }
+                // How much of its output nobody has taken yet.
+                What::Stream(_) => return Err(Early::Unwritten),
+            };
+            args.with.read().place::<ControlNumber>().put(cx, ready)?
+        }
+        Control::Another => return Err(Early::Unwritten),
+    }
+    Ok(())
+}
+arguments! {
+    pub(crate) struct Fadvise64Args {
+        fd: Fd | EBADF,
+        #[expect(dead_code, reason = "any place will do")]
+        from: Offset,
+        len: Offset,
+        advice: Advice | EINVAL,
+    }
+}
+/// posix_fadvise(2). All of an image is in memory, so there is nothing to do for any advice. Linux's order: the descriptor (EBADF),
+/// whether it has places at all (ESPIPE), and then the rest (EINVAL).
+pub(crate) fn fadvise64<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Fadvise64Args,
+) -> Result<(), Early> {
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    match file.what() {
+        What::Null(_) | What::File(..) | What::Folder(..) => {}
+        What::Place(_) => return Err(Errno::EBADF.into()),
+        What::Stream(_) | What::Reading(_) | What::Writing(_) => return Err(Errno::ESPIPE.into()),
+    }
+    args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
+    let _: Advice = args.advice.read()?;
     Ok(())
 }
 arguments! {

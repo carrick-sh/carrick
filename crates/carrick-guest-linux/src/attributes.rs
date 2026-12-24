@@ -1,0 +1,292 @@
+//! What a file is: the stat family, and access(2).
+//!
+//! All of them say the same about a file, however it was named, because one function makes it: [`info_of`]. Nobody keeps it.
+//! Each call asks the file again.
+use crate::{
+    CpuOf, LinuxRegs, Place, Text, arguments,
+    linux::{Early, LinuxThread},
+    paths::{Last, Who, early, find, may_with, path_of},
+};
+use carrick_arch::Arch;
+use carrick_files::{Attr, FileId, Kind, Node};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{
+    AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, Inode, Links, Mode, Owner,
+    PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask, TimeSpec, Wanted,
+};
+use carrick_mem::Sys;
+use carrick_sync::Until;
+use carrick_wire::wrong;
+
+/// Trees count from 1, and the null device and all pipes are on devices of their own, with small numbers.
+const BEFORE_THE_TREES: u64 = 0x100;
+/// How much a program had best read at once. It's also what every folder has as its size.
+const PAGE: u32 = 4096;
+
+/// What the stat family says of something in an image.
+///
+/// There is only one time, and all three are that one. The host's packer keeps no other, because an image has no other.
+pub(crate) fn info_of(file: &Attr) -> FileInfo {
+    let owner = file.owner.read::<Owner>();
+    let FileId { tree, nr } = file.id;
+    let size = match file.kind {
+        Kind::Folder => PAGE.into(),
+        Kind::File | Kind::Link | Kind::Special => file.size,
+    };
+    let time = TimeSpec::from(file.modified);
+    FileInfo {
+        device: Device::unnamed(tree.get().saturating_add(BEFORE_THE_TREES)),
+        inode: Inode(nr),
+        mode: mode_of(file),
+        links: Links(file.links),
+        user: owner.user,
+        group: owner.group,
+        is: owner.is,
+        size,
+        at_once: PAGE,
+        blocks: in_blocks(size),
+        accessed: time,
+        modified: time,
+        changed: time,
+    }
+}
+/// Whole pages, in units of 512 bytes.
+///
+/// Bare: a count of bytes.
+fn in_blocks(size: u64) -> Blocks {
+    Blocks(size.div_ceil(PAGE.into()).saturating_mul(8))
+}
+/// Its rights, and its kind. What an image says about the kind counts more than what its owner's bytes say, but for a device or a
+/// named pipe: only those say which.
+pub(crate) fn mode_of(file: &Attr) -> Mode {
+    let mode = file.owner.read::<Owner>().mode;
+    match file.kind {
+        Kind::File => mode.of_a(FileKind::File),
+        Kind::Folder => mode.of_a(FileKind::Folder),
+        Kind::Link => mode.of_a(FileKind::Link),
+        Kind::Special => mode,
+    }
+}
+
+/// What is there: at the end of a path, or the descriptor itself if the path is empty and may be.
+///
+/// Linux's order: the path's own text, and only then the descriptor or the way.
+fn at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: RelativeTo,
+    path: Option<Text>,
+    flags: PathFlags,
+) -> Result<FileInfo, Early> {
+    let path = path.map(|text| path_of(cx, text)).transpose()?.flatten();
+    let last = if flags.follow {
+        Last::Follow
+    } else {
+        Last::Itself
+    };
+    match path {
+        Some(path) => Ok(info_of(&find(cx, me, to, path, last)?.there()?.attr)),
+        None if flags.may_be_empty => itself(cx, me, to),
+        None => Err(Errno::ENOENT.into()),
+    }
+}
+/// `AT_EMPTY_PATH`. Without a descriptor it's the folder where the process is.
+fn itself<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: RelativeTo,
+) -> Result<FileInfo, Early> {
+    match to {
+        RelativeTo::Descriptor(fd) => open(cx, me, fd),
+        RelativeTo::Nothing => Err(Errno::EBADF.into()),
+        RelativeTo::WorkingFolder => {
+            let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+            now(cx, &place.folder)
+        }
+    }
+}
+fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileInfo, Early> {
+    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    match file.info() {
+        Ok(info) => Ok(info),
+        Err(node) => now(cx, node),
+    }
+}
+fn now<S: Sys>(cx: &mut Cx<'_, S>, file: &Node<S>) -> Result<FileInfo, Early> {
+    let attr = file.attr(&mut cx.at, &cx.me, Until::default());
+    // Everything has attributes, of whatever kind it is.
+    let attr = attr.map_err(|why| early(cx, why, Errno::EIO))?;
+    Ok(info_of(&attr))
+}
+
+arguments! {
+    pub(crate) struct StatArgs<C: Cpu> { path: Text, to: Place<C::Stat> }
+}
+/// stat(2). Only x86-64 has it.
+pub(crate) fn stat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: StatArgs<CpuOf<S>>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let path = Some(args.path.read());
+    let info = at(cx, me, RelativeTo::WorkingFolder, path, PathFlags::NONE)?;
+    Ok(args.to.read().put(cx, info.into())?)
+}
+/// lstat(2): the same, but a link at the end is meant itself. Only x86-64 has it.
+pub(crate) fn lstat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: StatArgs<CpuOf<S>>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let (path, follow) = (Some(args.path.read()), wrong!(LstatFollows));
+    let flags = PathFlags {
+        follow,
+        ..PathFlags::NONE
+    };
+    let info = at(cx, me, RelativeTo::WorkingFolder, path, flags)?;
+    Ok(args.to.read().put(cx, info.into())?)
+}
+arguments! {
+    pub(crate) struct FstatArgs<C: Cpu> { fd: Fd | EBADF, to: Place<C::Stat> }
+}
+/// fstat(2). A bad descriptor comes before a bad address. It also takes one that is only a place in the tree.
+pub(crate) fn fstat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FstatArgs<CpuOf<S>>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let info = open(cx, me, args.fd.read()?)?;
+    Ok(args.to.read().put(cx, info.into())?)
+}
+arguments! {
+    pub(crate) struct NewfstatatArgs<C: Cpu> {
+        folder: RelativeTo,
+        path: Text,
+        to: Place<C::Stat>,
+        flags: StatFlags | EINVAL,
+    }
+}
+/// fstatat(2). Linux's order: the flags (EINVAL), the path (EFAULT, ENOENT), the way, and at last where the answer goes (EFAULT).
+pub(crate) fn newfstatat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: NewfstatatArgs<CpuOf<S>>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let StatFlags(flags) = args.flags.read()?;
+    let path = or_none(args.path.read(), flags);
+    let info = at(cx, me, args.folder.read(), path, flags)?;
+    Ok(args.to.read().put(cx, info.into())?)
+}
+/// With `AT_EMPTY_PATH` a null pointer is an empty path too. Linux 6.12 says so for a descriptor, and later ones for the working
+/// folder as well.
+fn or_none(path: Text, flags: PathFlags) -> Option<Text> {
+    if flags.may_be_empty {
+        path.unless_null()
+    } else {
+        Some(path)
+    }
+}
+arguments! {
+    pub(crate) struct StatxArgs {
+        folder: RelativeTo,
+        path: Text,
+        flags: StatxFlags | EINVAL,
+        mask: StatxMask | EINVAL,
+        to: Place<Statx>,
+    }
+}
+/// statx(2), in the same order. It always fills all that `stat` has.
+pub(crate) fn statx<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: StatxArgs,
+) -> Result<(), Early> {
+    let (StatxFlags(flags), _) = (args.flags.read()?, args.mask.read()?);
+    let path = or_none(args.path.read(), flags);
+    let info = at(cx, me, args.folder.read(), path, flags)?;
+    Ok(args.to.read().put(cx, info.into())?)
+}
+
+arguments! {
+    pub(crate) struct AccessArgs { path: Text, want: Wanted | EINVAL }
+}
+/// access(2). Only x86-64 has it.
+pub(crate) fn access<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: AccessArgs,
+) -> Result<(), Early> {
+    let (want, path) = (args.want.read()?, args.path.read());
+    may_they(
+        cx,
+        me,
+        RelativeTo::WorkingFolder,
+        path,
+        want,
+        PathFlags::NONE,
+    )
+}
+arguments! {
+    pub(crate) struct FaccessatArgs { folder: RelativeTo, path: Text, want: Wanted | EINVAL }
+}
+/// The same with a folder to begin in. A C library's `faccessat` has flags, and the kernel's hasn't.
+pub(crate) fn faccessat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FaccessatArgs,
+) -> Result<(), Early> {
+    let (want, path) = (args.want.read()?, args.path.read());
+    may_they(cx, me, args.folder.read(), path, want, PathFlags::NONE)
+}
+arguments! {
+    pub(crate) struct Faccessat2Args {
+        folder: RelativeTo,
+        path: Text,
+        want: Wanted | EINVAL,
+        flags: AccessFlags | EINVAL,
+    }
+}
+/// The same with flags.
+pub(crate) fn faccessat2<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Faccessat2Args,
+) -> Result<(), Early> {
+    let (want, AccessFlags(flags)) = (args.want.read()?, args.flags.read()?);
+    may_they(cx, me, args.folder.read(), args.path.read(), want, flags)
+}
+/// EACCES for a file that nobody may run comes before EROFS.
+fn may_they<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    folder: RelativeTo,
+    path: Text,
+    want: Wanted,
+    flags: PathFlags,
+) -> Result<(), Early> {
+    let mode = at(cx, me, folder, Some(path), flags)?.mode;
+    may_with(Who::Root, mode, want)?;
+    // What is behind a device or a pipe isn't on the root.
+    let is_on_the_root = [FileKind::File, FileKind::Folder, FileKind::Link]
+        .into_iter()
+        .any(|kind| mode.is_a(kind));
+    if want.write && (is_on_the_root || wrong!(ADeviceIsOnTheRoot)) {
+        return Err(Errno::EROFS.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

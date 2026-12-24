@@ -20,6 +20,7 @@
     clippy::unimplemented
 )]
 
+mod about;
 mod call;
 mod errno;
 mod fd;
@@ -40,6 +41,9 @@ mod signal;
 mod stack;
 mod status;
 
+pub use about::{
+    AccessFlags, Advice, Control, ControlNumber, PathFlags, StatFlags, StatxFlags, Wanted,
+};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
 };

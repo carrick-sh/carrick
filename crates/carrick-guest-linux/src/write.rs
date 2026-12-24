@@ -101,7 +101,7 @@ fn send_all<S: Sys>(
     let until = file.waits(&mut cx.at);
     let to = match file.what() {
         // It takes everything and looks at nothing.
-        What::Null => return Ok(ByteCount::capped(len)),
+        What::Null(_) => return Ok(ByteCount::capped(len)),
         What::Stream(to) => to,
         What::Writing(end) => {
             let until = |at: &mut At<'_, _>| file.waits(at);

@@ -10,11 +10,12 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     paths::{
-        Found, Last, Path, Wanted, Wants, Who, early, find, may, path_of, walk_end, way_to, what_is,
+        Found, Last, Path, There, Wanted, Wants, Who, early, find, may, path_of, walk_end, way_to,
+        what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{Attr, Kind, Node};
+use carrick_files::{Kind, Node};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
@@ -139,7 +140,7 @@ fn opened<S: Sys, C: Cpu>(
             let what = match kind {
                 Kind::File => What::File(there.node, next()),
                 Kind::Folder => What::Folder(there.node, next()),
-                Kind::Special => special(&there.attr, flags)?,
+                Kind::Special => special(there, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
             };
             (what, access)
@@ -192,8 +193,11 @@ fn at_the_end<C: Cpu>(
 }
 /// `/dev/null` in an image is the same as everybody's. Nobody has written another device yet, or a named pipe. "No such
 /// device" (ENXIO) is what open(2) has for that, but Docker has the usual ones, so it's counted.
-fn special<S: Sys, C: Cpu>(file: &Attr, flags: OpenFlags<C>) -> Result<What<S>, Early> {
-    let owner = file.owner.read::<Owner>();
+fn special<S: Sys, C: Cpu>(
+    There { node, attr }: There<S>,
+    flags: OpenFlags<C>,
+) -> Result<What<S>, Early> {
+    let owner = attr.owner.read::<Owner>();
     let is_null = owner.is == Device::NULL && owner.mode == owner.mode.of_a(FileKind::Characters);
     if !is_null {
         S::count(Count::UnknownCall);
@@ -203,7 +207,7 @@ fn special<S: Sys, C: Cpu>(file: &Attr, flags: OpenFlags<C>) -> Result<What<S>, 
     if flags.has(OpenFlag::DIRECT) {
         return Err(Errno::EINVAL.into());
     }
-    Ok(What::Null)
+    Ok(What::Null(Some(node)))
 }
 /// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
 /// call, nobody ever hears of again.
@@ -340,7 +344,7 @@ fn itself<S: Sys>(
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.what() {
         What::Place(node) => Ok(node.clone()),
-        What::Null
+        What::Null(_)
         | What::Stream(_)
         | What::Reading(_)
         | What::Writing(_)

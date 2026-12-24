@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    exec, files,
+    attributes, exec, files, folders,
     linux::{Early, LinuxThread},
     memory, open, pipe, process, read, signal, start, write,
 };
@@ -80,7 +80,6 @@ where
         Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
         Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
-        Call::Fstat => passed.to(|args| files::fstat(cx, me, args)),
         Call::Dup => passed.to(|args| files::dup(cx, me, args)),
         Call::Dup2 => passed.to(|args| files::dup2(cx, me, args)),
         Call::Dup3 => passed.to(|args| files::dup3(cx, me, args)),
@@ -88,6 +87,8 @@ where
         Call::Poll => passed.to(|args| files::poll(cx, me, args)),
         Call::Ppoll => passed.to(|args| files::ppoll(cx, me, args)),
         Call::Umask => passed.to(|args| files::umask(cx, me, args)),
+        Call::Ioctl => passed.to(|args| files::ioctl(cx, me, args)),
+        Call::Fadvise64 => passed.to(|args| files::fadvise64(cx, me, args)),
 
         Call::Pipe => passed.to(|args| pipe::pipe(cx, me, args)),
         Call::Pipe2 => passed.to(|args| pipe::pipe2(cx, me, args)),
@@ -100,6 +101,15 @@ where
         | Call::Readlinkat
         | Call::Lseek
         | Call::Pread64 => to_a_file(cx, me, call, passed),
+        Call::Stat
+        | Call::Lstat
+        | Call::Fstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2
+        | Call::Getdents64 => about_a_file(cx, me, call, passed),
 
         Call::Brk => passed.to(|args| memory::brk(cx, me, args)),
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
@@ -149,6 +159,33 @@ where
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),
         Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
         Call::Pread64 => passed.to(|args| read::pread64(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `attributes.rs` and `folders.rs`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn about_a_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
+        Call::Stat => passed.to(|args| attributes::stat(cx, me, args)),
+        Call::Lstat => passed.to(|args| attributes::lstat(cx, me, args)),
+        Call::Fstat => passed.to(|args| attributes::fstat(cx, me, args)),
+        Call::Newfstatat => passed.to(|args| attributes::newfstatat(cx, me, args)),
+        Call::Statx => passed.to(|args| attributes::statx(cx, me, args)),
+        Call::Access => passed.to(|args| attributes::access(cx, me, args)),
+        Call::Faccessat => passed.to(|args| attributes::faccessat(cx, me, args)),
+        Call::Faccessat2 => passed.to(|args| attributes::faccessat2(cx, me, args)),
+        Call::Getdents64 => passed.to(|args| folders::getdents64(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

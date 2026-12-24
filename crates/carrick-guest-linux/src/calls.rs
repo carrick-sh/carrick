@@ -35,8 +35,8 @@ use std::{sync::Mutex, vec, vec::Vec};
 /// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
-/// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is
-/// how long a set of signals is, which only `ppoll` looks at.
+/// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is in the
+/// upper half of the call's own, where nobody looks. If nothing is there, it's how long a set of signals is, for `ppoll`.
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -48,7 +48,8 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
-        let args = [half(one), one >> 32, half(two), two >> 32, 8, 0];
+        let fifth = if n >> 32 == 0 { 8 } else { n >> 32 };
+        let args = [half(one), one >> 32, half(two), two >> 32, fifth, 0];
         carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
     }
     fn number(&self) -> u32 {
@@ -77,7 +78,7 @@ impl LinuxRegs for FakeRegs {
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
-    Step::Call([n.into(), two(0), two(2)])
+    Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
 }
 
 /// fork(2), and then the parent does something else than the child, which ends after that.

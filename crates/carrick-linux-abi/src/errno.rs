@@ -58,6 +58,7 @@ errors! {
     EISDIR = 21,
     EINVAL = 22,
     EMFILE = 24,
+    ENOTTY = 25,
     ESPIPE = 29,
     EROFS = 30,
     EPIPE = 32,

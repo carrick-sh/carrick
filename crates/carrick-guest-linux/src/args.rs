@@ -209,6 +209,34 @@ impl Argument<2> for RoomForALink {
         Ok(RoomForALink { at, len })
     }
 }
+/// Where getdents64(2) puts its names. Whether anything is there is asked for each of them alone, so a bad address is no mistake if
+/// there is no name left, and none if there is no room.
+pub struct RoomForNames {
+    /// Bare: an address as the program passed it.
+    at: u64,
+    /// Bare: a count of bytes.
+    len: u32,
+}
+impl RoomForNames {
+    /// Bare: a count of bytes. No answer can be longer than this.
+    pub(crate) fn len(&self) -> usize {
+        (self.len as usize).min(ByteCount::MAX)
+    }
+    /// So many bytes of it, behind the first `done`.
+    ///
+    /// Bare: two counts of bytes.
+    pub(crate) fn part(&self, done: usize, len: usize) -> Result<UserRange, Errno> {
+        let at = self.at.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+        Arg(at).range(len as u64)
+    }
+}
+impl Argument<2> for RoomForNames {
+    type Read = RoomForNames;
+    fn read([at, len]: [Arg; 2]) -> RoomForNames {
+        let (at, len) = (at.0, low_half(len.0));
+        RoomForNames { at, len }
+    }
+}
 /// Where the list of `readv` and `writev` is: [`Arg::pieces`].
 pub enum PieceList {}
 impl Argument<2> for PieceList {
@@ -324,6 +352,11 @@ impl Text {
         Transfer::new(space, from).get(at, me, &Racy::of(into))?;
         self.at = here.checked_add(most as u64).and_then(UserVa::new);
         Ok(into)
+    }
+    /// `None` for a null pointer, if a call takes that for no string at all.
+    pub(crate) fn unless_null(self) -> Option<Text> {
+        let is_null = self.at.is_some_and(|at| at.get() == 0);
+        (!is_null).then_some(self)
     }
 }
 impl Argument<1> for Text {

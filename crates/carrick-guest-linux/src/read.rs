@@ -14,7 +14,7 @@ use crate::{
 };
 use carrick_files::{Attr, Node, ReadEnd};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, Errno, Fd, Offset, Position, Whence};
+use carrick_linux_abi::{ByteCount, ControlNumber, Errno, Fd, Offset, Position, Whence};
 use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Locked, ObjectL, Until};
 use carrick_wire::wrong;
@@ -134,6 +134,19 @@ fn copy<S: Sys>(
     (done, Ok(()))
 }
 
+/// How many bytes are left behind the place where the next read begins: `FIONREAD` in ioctl(2). If that is behind the end, it's less
+/// than none.
+pub(crate) fn left<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    file: &Node<S>,
+    next: &Locked<Next, ObjectL, S>,
+) -> Result<ControlNumber, Early> {
+    let size = attr(cx, file)?.size;
+    let here = next.with(&mut cx.at, |next, _| next.0);
+    let left = size.cast_signed().saturating_sub(here.get().cast_signed());
+    Ok(ControlNumber::new(left))
+}
+
 arguments! {
     pub(crate) struct Pread64Args {
         fd: Fd | EBADF,
@@ -162,7 +175,7 @@ pub(crate) fn pread64<S: Sys>(
     from.behind(whole.len() as u64).ok_or(Errno::EINVAL)?;
     let (file, next) = match open.what() {
         What::File(file, next) => (file, next),
-        What::Null => return Ok(ByteCount::capped(0)),
+        What::Null(_) => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
         What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
@@ -200,7 +213,7 @@ pub(crate) fn lseek<S: Sys>(
     }
     let (whence, by) = (args.whence.read()?, args.by.read());
     let (next, size) = match open.what() {
-        What::Null => return Ok(Position::START),
+        What::Null(_) => return Ok(Position::START),
         What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             return Err(Errno::ESPIPE.into());
         }

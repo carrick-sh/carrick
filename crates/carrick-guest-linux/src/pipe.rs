@@ -29,8 +29,8 @@ use crate::{
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, StreamEnd};
 use carrick_linux_abi::{
-    Access, CloseOnExec, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize, PollEvent,
-    PollEvents,
+    Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
+    PollEvent, PollEvents,
 };
 use carrick_mem::{
     AccessError, Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
@@ -339,6 +339,13 @@ impl<S: Sys> Ring<S> {
         check(before.is_none(), "PIPE: more pages than a pipe has");
         self.len = end.saturating_add(1)
     }
+    /// How many are in it, in all pages.
+    ///
+    /// Bare: a count of bytes.
+    fn bytes(&self) -> usize {
+        let all = self.slots.iter().flatten();
+        all.map(|page| page.bytes.len()).sum()
+    }
     fn pop(&mut self) -> Option<Page<S>> {
         let page = self.slot(0).take()?;
         self.first = self.place(1);
@@ -604,6 +611,18 @@ pub(crate) fn size<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> Result<Pip
     let size = pipe.turn.with(&mut cx.at, &cx.me, Until::default(), size);
     size.map_err(|why| PipeEnd::from(why).early(cx))
 }
+/// `FIONREAD` in ioctl(2): how many bytes are in it. Both ends say the same.
+pub(crate) fn ready<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    file: &OpenFile<S>,
+) -> Result<ControlNumber, Early> {
+    let pipe = pipe_of(file)?;
+    let bytes = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.bytes();
+    let bytes = pipe.turn.with(&mut cx.at, &cx.me, Until::default(), bytes);
+    let bytes = bytes.map_err(|why| PipeEnd::from(why).early(cx))?;
+    // At most 1 MiB.
+    Ok(ControlNumber::new(i64::try_from(bytes).unwrap_or(i64::MAX)))
+}
 /// `F_SETPIPE_SZ`. Linux 7.0 (x86-64) says EBADF before it looks at the size, and what is in the pipe counts in whole pages. If
 /// the pipe grows, a writer that sleeps goes on.
 pub(crate) fn set_size<S: Sys>(
@@ -626,7 +645,9 @@ pub(crate) fn set_size<S: Sys>(
 fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&Pipe<S>, Early> {
     match file.what() {
         What::Reading(Reading(pipe)) | What::Writing(Writing(pipe)) => Ok(pipe),
-        What::Null | What::File(..) | What::Folder(..) | What::Place(_) => Err(Errno::EBADF.into()),
+        What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
+            Err(Errno::EBADF.into())
+        }
         // To a program it's a pipe, and nobody has asked for its size yet.
         What::Stream(_) => Err(Early::Unwritten),
     }

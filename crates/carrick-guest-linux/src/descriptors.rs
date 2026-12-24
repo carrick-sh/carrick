@@ -25,8 +25,9 @@ pub(crate) struct OpenFile<S: Sys> {
     kept: Kept,
 }
 pub(crate) enum What<S: Sys> {
-    /// null(4)
-    Null,
+    /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
+    /// same one.
+    Null(Option<Node<S>>),
     Stream(Ref<Stream<S>>),
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
@@ -72,7 +73,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null | What::Stream(_) => {}
+            What::Null(_) | What::Stream(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -126,21 +127,25 @@ impl<S: Sys> OpenFile<S> {
 }
 
 impl<S: Sys> OpenFile<S> {
-    /// For fstat(2). `None` for what is in an image: nobody has written that yet (3.7).
-    pub(crate) fn info(&self) -> Option<FileInfo> {
-        Some(match &self.what {
-            What::Null => the_null_device(),
+    /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
+    pub(crate) fn info(&self) -> Result<FileInfo, &Node<S>> {
+        Ok(match &self.what {
+            What::Null(None) => the_null_device(),
+            What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
             What::Stream(stream) => an_output(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
-            What::File(..) | What::Folder(..) | What::Place(_) => return None,
+            What::File(node, _)
+            | What::Folder(node, _)
+            | What::Place(node)
+            | What::Null(Some(node)) => return Err(node),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
             // Whoever reads or writes there never waits.
-            What::Null | What::File(..) | What::Folder(..) => PollEvent::IN
+            What::Null(_) | What::File(..) | What::Folder(..) => PollEvent::IN
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
