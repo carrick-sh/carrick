@@ -1,0 +1,39 @@
+{
+  "date": "2026-12-24",
+  "library": "glibc 2.39",
+  "kernel": "7.0.0-1020-azure",
+  "arch": "aarch64",
+  "command": "cargo test --locked -p carrick-ladder --test native the_c_library_says_the_same -- --nocapture",
+  "processes": [
+    {
+      "of": 1,
+      "clock": -14
+    },
+    {
+      "of": 2190,
+      "clock": -17526
+    },
+    {
+      "of": 5482,
+      "clock": -43862
+    },
+    {
+      "of": 5494,
+      "clock": -43958
+    }
+  ],
+  "threads": [
+    {
+      "of": 5493,
+      "clock": -43946
+    },
+    {
+      "of": 5495,
+      "clock": -43962
+    },
+    {
+      "of": 5496,
+      "clock": -43970
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "program": "clocks",
+  "arch": "aarch64",
+  "program_sha256": "19422eee003349955600377c23672baeff3a1ac63a58d282c1c875ea712b7db2",
+  "args": [
+    "older"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 421,
+  "stdout_sha256": "83b99e43f72464614a80f49bc300a4028560597e8f23b3dedd55cda370d169e7",
+  "stdout": "gettimeofday 0\n  microseconds 1\n  the realtime clock's seconds 1\n  minutes west, and daylight saving, are written 1\ngettimeofday to\n  0 0\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nits time zone to\n  nowhere -14\n  nowhere, and a good time -14\n    which is written 1\nthis CPU has no `time`\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      113,
+      169
+    ],
+    "unnoticed": []
+  }
+}

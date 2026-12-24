@@ -1,11 +1,11 @@
 {
   "program": "clocks",
   "arch": "x86_64",
-  "program_sha256": "148f590dc40a9602c0be0b16d2954c8fd2bdb74e48661f0d79956b53bd47e64d",
+  "program_sha256": "8d693d518e90724e651e0668fba99033e956bab5ca680bcc522202cdf9bb3334",
   "args": [
     "older"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20
