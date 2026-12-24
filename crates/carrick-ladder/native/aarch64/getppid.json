@@ -12,5 +12,19 @@
   "stdout": "getpid gives 0 0\n  another number the next time 0\ngetppid fails 0\n  another number the next time 0\na process is its own parent 0\nwith anything in the registers\n  getpid gives the same 1\n  getppid gives the same 1\na child's parent is who made it 1\n  its number is its parent's 0\nthe child's child has the child for a parent 1\n  or that one's parent 0\nthe child's parent is still the same 1\nfork gave the number that the child has 1\nand the parent's number is as before 1\na child's child has the child for a parent 1\na child's child has the child for a parent 1\nthe child has ended, and its two children live\n  one still has it for a parent 0\n  one has none 0\n  one still has it for a parent 0\n  one has none 0\n  both have the same 1\n  it is this program, if that is the first process, or else another one 1\nthis program's own parent is as before 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }
