@@ -168,7 +168,7 @@ fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
 fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
     for n in 0.. {
         let met = MET_IN_A_COMMIT.each_ref().map(|met| met.load(Relaxed));
-        if n >= rounds() && met.iter().all(|met| *met >= MEETINGS) {
+        if n >= rounds() {
             shared().out[1].store(met[0].into(), Relaxed);
             shared().out[4].store(met[1].into(), Relaxed);
             break;

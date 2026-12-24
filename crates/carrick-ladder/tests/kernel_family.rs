@@ -61,7 +61,10 @@ fn a_container_ends_with_its_first_process() {
 }
 #[test]
 fn a_container_ends_as_a_process_forks() {
-    let end = passes("a_container_ends_as_a_process_forks", 200);
+    let n = std::env::var("TRIAL_ROUNDS").map_or(200, |n| n.parse().unwrap());
+    let begin = std::time::Instant::now();
+    let end = passes("a_container_ends_as_a_process_forks", n);
+    println!("ROUNDS {n} took {:?}", begin.elapsed());
     println!(
         "a commit met {} ends by others and {} by the first process",
         end.out[1], end.out[4]
