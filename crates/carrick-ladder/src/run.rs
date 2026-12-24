@@ -1,7 +1,7 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
 use crate::{
     native::{NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, ProgramKind, Spec, TargetArch, committed_bytes, named},
+    programs::{Case, ProgramKind, Spec, TargetArch, brought, committed_bytes},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Stdio};
@@ -35,10 +35,10 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
     let path = |name: &str| text(format!("/{name}"));
     let more = case.args.iter().map(|arg| text(arg.to_string()));
     let env = case.env.iter().map(|one| text(one.to_string()));
-    let brings = case.brings.iter().map(|name| File {
-        path: path(name),
-        runs: true,
-        bytes: file(named(name)),
+    let brings = case.brings.iter().map(|name| {
+        let (runs, bytes) = brought(name, host()).expect("its file is committed");
+        let path = path(name);
+        File { path, runs, bytes }
     });
     with_output(LaunchSpec::from(Program {
         path: path(case.program),

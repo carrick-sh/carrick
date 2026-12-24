@@ -8,6 +8,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{
@@ -99,7 +100,7 @@ pub enum RecordError {
         expected: String,
         found: String,
     },
-    /// Its arguments, its environment, or the program that it brings.
+    /// Its arguments, its environment, or what it brings.
     CaseMismatch {
         expected: String,
         found: String,
@@ -145,9 +146,9 @@ type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
     let strings = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect();
     let mut brings = BTreeMap::new();
-    if let Some(other) = case.brings {
-        let bytes = programs::committed_bytes(programs::named(other), arch)?;
-        brings.insert(other.to_owned(), sha256_hex(&bytes));
+    for other in case.brings {
+        let (_, bytes) = programs::brought(other, arch)?;
+        brings.insert((*other).to_owned(), sha256_hex(&bytes));
     }
     Ok((strings(case.args), strings(case.env), brings))
 }
@@ -360,13 +361,23 @@ impl Linux {
         let root = format!("carrick-ladder-root-{}-{number}", process::id());
         let root = std::env::temp_dir().join(root);
         fs::create_dir(&root)?;
+        let put = |name: &str, runs, bytes: &[u8]| {
+            let path = root.join(name);
+            fs::write(&path, bytes)?;
+            let mode = if runs { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        };
         for spec in programs::all().filter(|spec| spec.kind != ProgramKind::Toy) {
             if spec.is_for(arch) {
-                fs::write(root.join(spec.name), programs::committed_bytes(spec, arch)?)?
+                put(spec.name, true, &programs::committed_bytes(spec, arch)?)?
             }
         }
+        for plain in programs::PLAIN {
+            put(plain.name, plain.runs, plain.bytes)?
+        }
         let mut tar = Command::new("tar")
-            .args(["--create", "--owner=0", "--group=0", "--mode=755"])
+            // Everybody may read, and run what anybody may run. The folder may be entered.
+            .args(["--create", "--owner=0", "--group=0", "--mode=u=rwX,go=rX"])
             .arg("--directory")
             .args([&root, Path::new(".")])
             .stdout(Stdio::piped())

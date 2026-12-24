@@ -597,11 +597,11 @@ fn a_record_of_another_case_is_refused() {
                 ..first
             },
             Case {
-                brings: None,
+                brings: &[],
                 ..second
             },
             Case {
-                brings: Some("hello"),
+                brings: &["hello"],
                 ..second
             },
         ] {

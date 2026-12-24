@@ -176,6 +176,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_program"),
     linux("second_program"),
     linux("becomes"),
+    linux("execs"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -270,8 +271,8 @@ pub struct Case {
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
     pub env: &'static [&'static str],
-    /// Another program that it runs, so that one has to be there too.
-    pub brings: Option<&'static str>,
+    /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
+    pub brings: &'static [&'static str],
 }
 impl Case {
     /// Without arguments or an environment.
@@ -281,11 +282,41 @@ impl Case {
             program,
             args: &[],
             env: &[],
-            brings: None,
+            brings: &[],
         }
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+}
+/// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
+#[derive(Clone, Copy, Debug)]
+pub struct Plain {
+    pub name: &'static str,
+    /// May anybody run it?
+    pub runs: bool,
+    pub bytes: &'static [u8],
+}
+pub const PLAIN: &[Plain] = &[
+    Plain {
+        name: "no_program",
+        runs: true,
+        bytes: b"neither a program nor a script\n",
+    },
+    // It is no program either. So whoever says EACCES hasn't looked into it.
+    Plain {
+        name: "not_executable",
+        runs: false,
+        bytes: b"nobody may run this\n",
+    },
+];
+/// What a case [`brings`](Case::brings) by this name: may it be run, and its bytes.
+///
+/// Bare: a whole file.
+pub fn brought(name: &str, arch: TargetArch) -> io::Result<(bool, Vec<u8>)> {
+    match PLAIN.iter().find(|plain| plain.name == name) {
+        Some(plain) => Ok((plain.runs, plain.bytes.to_vec())),
+        None => Ok((true, committed_bytes(named(name), arch)?)),
     }
 }
 /// The committed program with this name.
@@ -308,12 +339,16 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("first_child")
     },
     Case {
-        brings: Some("second_program"),
+        brings: &["second_program"],
         ..Case::plain("first_program")
     },
     Case {
-        brings: Some("second_program"),
+        brings: &["second_program"],
         ..Case::plain("becomes")
+    },
+    Case {
+        brings: &["no_program", "not_executable"],
+        ..Case::plain("execs")
     },
     Case::plain("kills"),
     Case {

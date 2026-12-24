@@ -69,3 +69,13 @@ fn a_program_becomes_another_one() {
         }
     })
 }
+/// Every mistake that a call can make, which of two is found, and how much there may be of everything. None of these calls
+/// changes the program that makes it.
+#[test]
+fn what_an_exec_refuses() {
+    alone(|| {
+        let machine = machine(1);
+        as_on_linux(&machine, case("execs"));
+        stop(machine)
+    })
+}
