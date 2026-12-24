@@ -20,8 +20,6 @@ carrick_wire::mistakes! {
     StackAlwaysRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A program can't run what is on its stack, although its file asks for that.
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
-    /// A stack that grows too long goes on in one of the program's own parts.
-    NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
     /// Whoever does a long piece of work gives way at last, but only when it's nearly done.
     AStretchIsTooLong => [
         "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on",
@@ -31,6 +29,11 @@ carrick_wire::mistakes! {
     /// However large a program is, all of it is copied before anybody else gets a turn or a kill is heard.
     AProgramIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_load"
         says "loading: it goes on and on"];
+    /// A place is large enough for the stack, but one of the program's own parts lies close below it.
+    NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole"
+        says "there is a place for its stack: BadProgram"];
+    /// A stack that grows too long goes on in the first thing that the program has mapped.
+    NoGuardBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "how close a new mapping comes to the stack"];
     /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
         says "what carrick says that the CPU can do"] only_on "x86_64";

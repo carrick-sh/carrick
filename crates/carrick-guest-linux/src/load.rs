@@ -3,7 +3,9 @@ use crate::LinuxRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told, Word};
-use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
+use carrick_mem::{
+    AccessError, MapError, Mapped, NewMapping, Promise, Space, Sys, Transfer, UserRange, Where,
+};
 use carrick_sync::{At, Current, Killed, Top};
 use carrick_wire::{Racy, StartError, must, stop, wrong};
 use core::{ffi::CStr, iter::once};
@@ -18,6 +20,9 @@ pub struct Start {
 /// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
 /// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
 pub const ROOM: usize = 32 * PAGE;
+/// Nobody gets a place so close below the stack, unless they name it: a program that needs more finds a hole there. Linux
+/// keeps as many pages free.
+const GUARD: Pages = Pages(256);
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -128,6 +133,7 @@ pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
         put_part(space, by, &part)?;
     }
     let sp = put_stack(space, by, stack, strings)?;
+    by.with(|at, me| space.begin_heap(at, me, behind(program)));
     let pc = program.entry;
     Ok(Start { pc, sp })
 }
@@ -157,14 +163,14 @@ fn put_part<S: Sys>(
     by: &mut impl Loader<S>,
     part: &Part<'_>,
 ) -> Result<(), StartError> {
-    // A writable part that could never be there all at once isn't begun, as on Linux. What is smaller may start, and may
-    // find no memory later.
+    // Only we write to a part that the program can't write to, and only what is in its file.
     let writes = part.rights.is_some_and(|rights| rights.write) || wrong!(RefusesWhatIsOnlyRead);
-    let too_big = part.pages.pages.0 > S::memory().frames.all().0;
-    if writes && too_big && !wrong!(StartsWhatNeverFits) {
-        return Err(StartError::NoMemory);
-    }
-    map(space, by, part.pages)?;
+    let promise = if writes && !wrong!(StartsWhatNeverFits) {
+        Promise::Wanted
+    } else {
+        Promise::Waived
+    };
+    map(space, by, part.pages, promise)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "where a part goes comes from the program's file, and from no call"
@@ -196,7 +202,10 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
         must(range, "there is always room for a stack");
     }
     let range = range.ok_or(StartError::NoMemory)?;
-    map(space, by, range)?;
+    map(space, by, range, Promise::Wanted)?;
+    if !wrong!(NoGuardBelow) {
+        by.with(|at, me| keep_free(space, at, me, range.start))?
+    }
     let sp = range.end().checked_sub(len as u64).and_then(UserVa::new);
     let sp = sp.ok_or(StartError::NoMemory)?;
     stack.write(sp, &mut Moves { space, by, strings })?;
@@ -241,15 +250,35 @@ fn map<S: Sys>(
     space: &Space<S>,
     by: &mut impl Loader<S>,
     range: VaRange,
+    promise: Promise,
 ) -> Result<(), StartError> {
     let new = NewMapping {
-        at: Some(range.start),
+        at: Where::Over(range.start),
         pages: range.pages,
-        rights: WRITE,
+        rights: Some(WRITE),
+        promise,
         what: Mapped::Private(None),
     };
     let done = by.with(|at, me| space.map(at, me, new).map(drop));
     done.map_err(no_map)
+}
+/// [`GUARD`], below `end`. The program has nothing there: [`hole`] has looked.
+fn keep_free<S: Sys>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    end: UserVa,
+) -> Result<(), StartError> {
+    let start = end.get().checked_sub((GUARD.0 * PAGE) as u64);
+    let start = start.and_then(UserVa::new).ok_or(StartError::NoMemory)?;
+    let new = NewMapping {
+        at: Where::IfFree(start),
+        pages: GUARD,
+        rights: None,
+        promise: Promise::Waived,
+        what: Mapped::Reserved,
+    };
+    space.map(at, me, new).map(drop).map_err(no_map)
 }
 /// Bare: a part of the file, which means something only to the program.
 fn put<S: Sys>(
@@ -290,14 +319,19 @@ fn no_page(e: AccessError) -> StartError {
 fn no_map(e: MapError) -> StartError {
     match e {
         MapError::NoMemory | MapError::NoRoom => StartError::NoMemory,
-        MapError::Refused => StartError::BadProgram,
+        MapError::Refused | MapError::Taken => StartError::BadProgram,
     }
 }
 
-/// The highest place for so many pages where the program has nothing, nor in the page below. There a program
-/// that needs more finds a hole, and not one of its own parts.
+/// Where its heap begins: behind the highest of its parts, as on Linux. If that ends where the user half does, the heap can't
+/// ever grow, wherever it begins.
+fn behind(program: &Program<'_>) -> UserVa {
+    let ends = program.parts().map(|part| part.pages.end());
+    ends.max().and_then(UserVa::new).unwrap_or(UserVa::LOWEST)
+}
+/// The highest place for so many pages where the program has nothing, nor in the [`GUARD`] below.
 fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
-    let apart = if wrong!(NoHoleBelow) { 0 } else { 1 };
+    let apart = if wrong!(NoHoleBelow) { 0 } else { GUARD.0 };
     let all = Pages(pages.0.checked_add(apart)?);
     let len = all.0.checked_mul(PAGE)? as u64;
     let free = |end: u64| {

@@ -13,7 +13,9 @@ use carrick_ladder::{
     hosted::{ROOM, Slow, boot_with, kill, launch_as, linux_files, only_one_is_at, stop},
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
-use carrick_mem::{Array, Counted, Mapped, NewMapping, Pool, Pooled, Ref, Space, Sys, as_dyn};
+use carrick_mem::{
+    Array, Counted, Mapped, NewMapping, Pool, Pooled, Promise, Ref, Space, Sys, Where, as_dyn,
+};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
@@ -73,12 +75,13 @@ fn changes_the_page(cx: &mut Cx<'_, Fakes>, new: bool) {
     let (at, pages) = (UserVa::new(FAR.into()).unwrap(), Pages(1));
     let done = if new {
         let page = NewMapping {
-            at: Some(at),
+            at: Where::Over(at),
             pages,
-            rights: Rights {
+            rights: Some(Rights {
                 write: true,
                 execute: false,
-            },
+            }),
+            promise: Promise::Waived,
             what: Mapped::Private(None),
         };
         theirs.map(&mut cx.at, &cx.me, page).map(drop)

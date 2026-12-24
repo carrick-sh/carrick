@@ -29,6 +29,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "the_last_one_keeps_the_page" => the_last_one_keeps_the_page(cx),
         "a_right_never_opens_a_shared_page" => a_right_never_opens_a_shared_page(cx),
         "a_child_opens_what_it_never_touched" => a_child_opens_what_it_never_touched(cx),
+        "a_child_has_the_highest_pages" => a_child_has_the_highest_pages(cx),
         "a_cut_mapping_forks_its_pages_once" => alone(cx, a_cut_mapping_forks_its_pages_once),
         "a_fork_gives_back_every_frame" => a_fork_gives_back_every_frame(cx),
         "a_child_writes_from_a_page_it_never_touched" => {
@@ -412,8 +413,8 @@ pub fn a_child_opens_what_it_never_touched(cx: &mut Cx) {
         cx.round_done()
     }
 }
-/// The parts of a mapping have one set of pages together, and so they do in the child. If each got a set of its own, the
-/// child would count each page more than once, and never be the last one.
+/// A space has one set of pages, however its mappings are cut, and so has the child. If each part had a set of its own,
+/// the child would count a page more than once, and never be the last one.
 fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     let parent = Active::own(cx);
     map(cx, &parent, Some(place(0)), 9, WRITE).expect("room");
@@ -427,8 +428,12 @@ fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
     };
     let before = frames(cx);
     let child = fork(cx, &parent);
-    // Its first page table, and where it keeps its set.
-    assert_eq!(frames(cx) - before, 2, "frames for a set in three parts");
+    // Its first page table, and a block for its pages.
+    assert_eq!(
+        frames(cx) - before,
+        2,
+        "frames for three parts of one mapping"
+    );
     drop(parent);
     cx.drain();
     let child = Active::new(child);
@@ -437,6 +442,37 @@ fn a_cut_mapping_forks_its_pages_once(cx: &mut Cx) {
             write(cx, &child, place(page), 1).expect("it may be written")
         });
         assert_eq!(cost, [1, 0, 0], "it's the only one that has page {page}");
+    }
+}
+/// The kernel picks the place, and that is right below the end of the user half, where a program has its stack too. The last
+/// 2 MiB there have one page less than all others.
+pub fn a_child_has_the_highest_pages(cx: &mut Cx) {
+    const PAGES: usize = 600;
+    // The first and the last of both page tables.
+    const TOUCHED: [usize; 4] = [0, 88, 89, 599];
+    for _ in 0..cx.rounds() {
+        let parent = Active::own(cx);
+        let start = map(cx, &parent, None, PAGES, WRITE).expect("room");
+        let all = range(start, PAGES);
+        assert_eq!(all.end(), UserVa::END, "the highest place");
+        let page = |n: usize| va(start.get() + (n * PAGE) as u64);
+        assert!(page(89).get().is_multiple_of(1 << 21));
+        for n in TOUCHED {
+            write(cx, &parent, page(n), n as u8 | 1).expect("it may be written");
+        }
+        let child = fork(cx, &parent);
+        drop(parent);
+        let child = Active::new(child);
+        for n in TOUCHED {
+            let was = read(cx, &child, page(n)).expect("it may be read");
+            assert_eq!(was, (n as u8 | 1, 1), "page {n} in the child")
+        }
+        drop(child);
+        cx.drain();
+        cx.meet();
+        assert_eq!(out(Count::FrameOut, Count::FrameBack), 0, "frames left");
+        cx.meet();
+        cx.round_done()
     }
 }
 /// Families of three, in which anybody writes anywhere and they go in any order. In the end nothing is left.

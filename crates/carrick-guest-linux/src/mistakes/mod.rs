@@ -7,6 +7,7 @@ mod family;
 mod files;
 mod linux;
 mod load;
+mod memory;
 mod pipe;
 mod process;
 mod regs;
@@ -22,6 +23,7 @@ carrick_wire::mistakes_of!(
     files,
     linux,
     load,
+    memory,
     pipe,
     process,
     regs,

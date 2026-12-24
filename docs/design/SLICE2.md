@@ -81,7 +81,7 @@ I rely on the contracts of these pieces of slice 1. If one lands differently, F0
 | Slice 1's piece | What I rely on | Who needs it |
 |---|---|---|
 | **1.1c** | A fake CPU keeps an old translation until a flush that was waited for. It also remembers that nothing was at a page, until somebody publishes what they put there *(code, on its branch)* | F2, 2.1 |
-| **1.1e** | `unmap`; `protect` in the middle; a mapping over an old one. The halves of a split mapping share one set of pages, each with an offset | F2, 2.1, 2.2 |
+| **1.1e** | `unmap`; `protect` in the middle; a mapping over an old one. The space has one set of pages, by address, so a cut moves none (2.2) | F2, 2.1, 2.2 |
 | **1.2b** | `Process::end` for anybody with a `Ref`; `Cx::thread` and `Thread::post`; one look at the thread's word right before user mode *(code, on its branch)* | F3, F4, 2.7 |
 | **1.2a** | The idle check, and each process's `audit` | 2.6, 2.10 |
 | **1.3b, 1.3c** | Full and closed streams; `Kill` and `Stop` | F3, 2.3 |
@@ -260,7 +260,7 @@ fn rights_now<S: Sys>(mapping: Rights, page: &PageSlot<S>) -> Rights;      // no
 impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageSlot<S>; }
 ```
 
-- **`duplicate`** takes the layout lock alone, and all its memory before it changes anything. It takes write access away from every private page, flushes once, waits, and only then shares the pages. The child gets the same mappings, a set of pages of its own for each of the parent's sets, and empty page tables. If memory runs out, the parent is as it was: no flush, and no faults afterwards.
+- **`duplicate`** takes the layout lock alone, and all its memory before it changes anything. It takes write access away from every private page, flushes once, waits, and only then shares the pages. The child gets the same mappings, a set of pages of its own, and empty page tables. If memory runs out, the parent is as it was: no flush, and no faults afterwards.
 - **An entry's rights** come from `rights_now`, page by page, in `map`, in `protect` and in a repair. So a child's `mprotect` can't let it write into its parent's page. The old carrick had that bug (#3121). Where a child has no page tables yet, `protect` makes no entry, and the first touch does.
 - **A write to a shared page,** with the layout lock held alone, and a frame and the missing page tables taken before that (2.1): copy the page, take the old entry out, flush, wait, fill in the new one. The slot changes in the same step in which the old page goes to the `Shootdown`, and there is no other way to change it. An entry never goes straight from one page to another. Section 4, item 1 has the reason for "alone".
 - **If nobody else has the page any more,** it's the same without the copy.
@@ -278,7 +278,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 *Time:* `a_big_space_is_written_again` prints it, for a program that writes to each of 6,000 pages after a fork.
 
-*How long it holds the lock:* a fork has the layout lock from its first page to its last. On nested KVM that took 20 ms for 1 GiB of touched pages, about as long as on Linux there. #4596 has the numbers. Another thread that needs the lock waits for so long. A kill doesn't: before each 64 pages, and before each mapping, `duplicate` looks for one, and stops with `NoFork::Killed`. What it has changed by then is flushed. The new space goes, and a page that has lost the right to write gets it back at the next write.
+*How long it holds the lock:* a fork has the layout lock from its first page to its last. On nested KVM that took 20 ms for 1 GiB of touched pages, about as long as on Linux there (#4596). Since a space has one set of pages (2.2) it's 60 ns for each page there and not 82, so **1 ms for 64 MiB** *(`a_big_space_is_written_again`, x86-64, without the kernel's own checks)*. Another thread that needs the lock waits for so long, and so does one that only touches a new page. Slice 2 leaves it at that, because no process has two threads yet (section 6, item 1). A kill doesn't: before each 64 pages, and before each mapping, `duplicate` looks for one, and stops with `NoFork::Killed`. What it has changed by then is flushed. The new space goes, and a page that has lost the right to write gets it back at the next write.
 
 ### F3 A second process, and the container that both are in (C)
 
@@ -476,10 +476,10 @@ Counts and names must be the same, but for step 3's new file for `poll`, which h
 
 ### 2.1 Pages that come when they are touched (B)
 
-*Files:* `carrick-mem/src/{space,transfer}.rs`, and the tests of F2. **Partly built** (#4679). Not yet: `PROT_NONE` as below, `a_copy_beside_an_unmap`, `RepairForgetsTheRest`, and the measurement.
+*Files:* `carrick-mem/src/{space,transfer}.rs`, and the tests of F2. **Partly built** (#4679). Not yet: `a_copy_beside_an_unmap`, `RepairForgetsTheRest`, and the measurement.
 
-- **`map` takes addresses, and no memory for pages.** A page's place is empty until the first touch. The table of 512 places, too, comes with the first touch in its 2 MiB. `mmapcage` reserves 8 GiB, and its tables alone would take 16 MiB otherwise. A set has its tables in a map, so not even a list of them grows with the mapping, and whatever goes over a mapping leaves out what nobody has touched.
-- **`PROT_NONE` is a private mapping without rights,** not `Mapped::Reserved`, because a program may open it later with `mprotect`. Today `Reserved` refuses that *(code)*.
+- **`map` takes addresses, and no memory for pages.** A page's place is empty until the first touch. The table of 512 places, too, comes with the first touch in its 2 MiB. `mmapcage` reserves 8 GiB, and its tables alone would take 16 MiB otherwise. The space has these tables, its blocks, in a map, so not even a list of them grows with the mapping, and whatever goes over a mapping leaves out what nobody has touched.
+- **`PROT_NONE` is a private mapping without rights,** not `Mapped::Reserved`, because a program may open it later with `mprotect`. `Reserved` refuses that, and only the loader makes one (2.2). Built with 2.2.
 - **Nothing is allocated under a lock.** `resolve` looks, lets go, takes what was missing, and looks again. Each round follows an allocation that worked.
 - **A copy into another space is made while the page is held,** as F2 does it for the CPU's own copies. `Transfer` makes the page present and moves the bytes through the kernel's own window, with the layout lock held and no spinlock:
 
@@ -493,9 +493,9 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 - **No memory for a page ends the program** that needed it, with `How::OutOfMemory` (section 4, item 6).
 - **What could never be there all at once isn't begun.** One writable private mapping that is larger than all of the machine's memory is refused, as `NoMemory`. Real Linux 7.0 does so: it refuses to start a program with 4,000 GB of zeros on a machine with less, and starts one with 1 GB *(record)*. What nobody can write to has no limit, there or here (#4701, fact 2). The loader has this rule, and not `Space::map`, because it's Linux's. A smaller program may start, and may end later as `OutOfMemory`. (Decided on 2026-12-23, in the review of #4679.)
 
-*Where it meets a fork:* rows 21 to 23 of section 5, and row 24 for two touches. A fork and a touch both hold the list alone. So a fork can only come between two rounds of a touch, and a touch never comes into a fork.
+*Where it meets a fork:* rows 21 to 23 of section 5, rows 26 and 27 if there is no memory, and row 24 for two touches. A fork and a touch both hold the list alone. So a fork can only come between two rounds of a touch, and a touch never comes into a fork.
 
-*Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `a_copy_in_pieces_into_another_space`, `memory_runs_out_at_a_touch`, `a_program_too_big_for_memory_is_not_started`, and the five of section 5. *Planted:* `TouchTakesTwoFrames`, `ZerosNotPublished`, `StartsWhatNeverFits`, `RefusesWhatIsOnlyRead`, `AStackAlwaysFits`, `ATouchLooksOnce`, `AnUntouchedSetGoesToBoth`, `AForkFlushesAlone`, `RepairForgetsTheRest`, `OnlyTheLastPieceCounts`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
+*Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `a_copy_in_pieces_into_another_space`, `memory_runs_out_at_a_touch`, `a_program_too_big_for_memory_is_not_started`, and the five of section 5. *Planted:* `TouchTakesTwoFrames`, `ZerosNotPublished`, `StartsWhatNeverFits`, `RefusesWhatIsOnlyRead`, `AStackAlwaysFits`, `ATouchLooksOnce`, `AChildMissesABlock`, `AForkFlushesAlone`, `RepairForgetsTheRest`, `OnlyTheLastPieceCounts`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
 
 *Yardstick, together with 2.2 and 2.4:* `mmapzerofill`, `mmapreuse`, `mmapanonreuse`, `mmaprecl`, `mmapcage`, `pagetablegrow`, `bigallocfree`, and our `untouched`.
 
@@ -503,16 +503,35 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 ### 2.2 Linux's memory calls (B)
 
-*Files:* `carrick-guest-linux/src/memory.rs`, and in `carrick-mem/src/space.rs` one function, `resize`.
+*Files:* `carrick-guest-linux/src/{memory,load}.rs`, `carrick-linux-abi/src/mapping.rs` for the types of the flags, and `carrick-mem/src/space.rs`. The programs `maps` (what is refused, and which mistake wins) and `mappings` (what happens otherwise) ask real Linux on both CPUs *(record)*, and #4701 has more facts.
 
-- **`mmap` refuses what could never be there all at once,** by 2.1's rule for the loader. `MAP_NORESERVE` and `PROT_NONE` are exempt. The exact limits are asked of Linux here *(record)*.
-- **`mmap`, `munmap`, `mprotect`, `brk`.** Private and anonymous only. `MAP_FIXED`, `MAP_NORESERVE` and hints work. `MAP_SHARED` and files are unwritten cases.
-- **`brk` grows one mapping** with `Space::resize`. With a new mapping for each call, a program that asks for a page at a time would get thousands of them.
-- **A file descriptor, a length of 0, an address that isn't a page's:** each has its error in mmap(2). Which of two wins is in 2.0's table *(record)*.
+- **`mmap`, `munmap`, `mprotect`, `brk`.** Private and anonymous only. `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, `MAP_NORESERVE` and hints work.
+- **Unwritten cases (3.3):** a file, `MAP_SHARED`, `MAP_DROPPABLE`, `MAP_GROWSDOWN` and x86-64's `MAP_32BIT`. So is a program that sets `RLIMIT_DATA` or `RLIMIT_AS`, because no call here looks at them. `mremap` and `madvise` come in slice 3.
+- **What may be promised.** One mapping that a program may write to is at most as long as all of the machine's memory, and a page more is ENOMEM. Each is looked at by itself, so three of three quarters each are fine, and then a touch can find no memory (section 4, item 6). It counts when it's made and when `mprotect` opens it. `brk` has the same limit for what it adds. What nobody may write to has none, and neither has `MAP_NORESERVE`, which a mapping remembers *(record; the exact page in #4687)*. This is Linux's default, `overcommit_memory` 0.
+- **A space has one set of pages, by address,** and not one for each mapping, as the first plan had it. So mappings are cut and joined without moving a page, and a fork copies each page once, however they were cut. A block of 512 places covers just what one page table does. `mremap` in slice 3 moves pages to other places in the set. The set is part of the list of mappings, under its lock, and has none of its own. Whoever changes a page has the list alone anyway (section 4, item 1), so a lock for each set never let two touches go side by side, and cost each touch four holds. *Measured on KVM, x86-64, eight interleaved pairs, the median for one touch of a new page, each CPU in its own mapping: with 1 CPU 4,718 ticks before and 4,638 after, with 4 CPUs 16,255 and 16,087.* A fork still takes 64 pages in each turn, and looks for a kill before each. It goes over places and not over addresses, because the highest block has a place that is no user address. Without that, a program whose stack is there stopped the kernel when it forked (`a_child_has_the_highest_pages`).
+- **An unmap gives back all that was only for what is gone.** A block goes when no mapping reaches into its 2 MiB any more, and its page table with it. So do the tables above, once no block is left in their 1 GiB or 512 GiB. Without that a program that uses one place after the other would never get those frames back, and each fork would look through all its empty blocks: 402 frames instead of 2 after 400 places. A table goes as a page does: first its name, then a flush, and only then the frame, because a CPU may still be on its way through. The flush of any page that was found through a table is enough for the table *(Intel SDM Vol. 3, 5.10.4.1; Arm DDI 0487, `TLBI VAE1IS`)*. A shootdown has room for 64 pages and six tables, so an unmap of up to 64 pages still needs one flush.
+- **The heap is two numbers in the `Space`,** where it begins and where it ends, under the lock of the list of mappings. It isn't a mapping, because a program may take a page out of its heap, protect one, or map something there, and `brk` goes on by its two ends *(record)*. In the `Space`, because a fork then copies the numbers and the mappings in one moment, and two processes that share their memory (`CLONE_VM`, slice 4) share the heap too, as on Linux. A lock of its own would have to be held with the list's.
+- **Neighbours that are alike are one mapping,** as on Linux: the same rights, and the same promise. Whatever puts a mapping into the list joins it with its neighbours, `mmap`, `mprotect` and `brk` alike. Otherwise a program that changes a page and changes it back, or whose heap grows a page at a time, would get thousands of them. And a program can tell: the promise is about each mapping by itself.
+- **One page stays free behind the heap.** Bytes in the heap's last page stay, and whole pages come back as zeros.
+- **New mappings come from the top down:** the highest place that is long enough. A hint is taken if all of its place is free.
+- **256 pages below the stack are kept free,** as many as on Linux. Otherwise the first mapping would lie right below it, and a stack that grew too long would go on in there. The loader puts a `Mapped::Reserved` there, so the space needs no rule of its own.
+- **`mprotect` goes from the lowest page on,** and stops at the first hole, or at the first mapping that can't have these rights. What came before has them *(record)*.
 
-*Tests:* `what_mmap_refuses`, `the_heap_grows_and_shrinks`, `a_heap_that_meets_a_mapping`. *Planted:* `HeapKeepsOldBytes` (a heap that shrank and grew again shows what was there), `FixedKeepsTheOldPages`.
+**Where it differs from Linux on purpose:**
 
-*Yardstick:* `brkheapgrow`, and 2.1's. *Done when* a program of our own without a library, `maps`, gives Linux's answers. The listed programs need 2.4 as well.
+| | Linux | Here | Why |
+|---|---|---|---|
+| Two alike mappings that a program has touched, and later a third one that fills the gap between them | Stay two | Are one | Linux keeps something of its own for each that is touched. Only `/proc/self/maps` shows it, and a promise for more than all memory |
+| `PROT_EXEC` alone | Can't be read on a CPU with protection keys, and can on others | Can be read | As on a CPU without them |
+| `MAP_FIXED_NOREPLACE` right below the stack | Works | EEXIST | The free pages are a mapping |
+| `MAP_FIXED_NOREPLACE` over another, and neither private nor shared | EEXIST | EINVAL | Two mistakes at once. The flags are read first |
+| `MAP_LOCKED`, `MAP_POPULATE` | The pages are there at once | They come when they are touched | Nothing is ever swapped out, so a program sees only the time |
+
+`MAP_HUGETLB` is ENOMEM, as on a Linux where nobody has set large pages aside.
+
+*Tests:* the ladder compares carrick's answers with the records in `maps`, `mappings` and `mappings-child`. In the space: `the_heap_grows_and_shrinks` (against a list that does what the record says), `a_heap_that_meets_a_mapping`, `a_mapping_is_cut_anywhere`, `alike_neighbours_are_one`, `what_is_gone_costs_nothing` (exact frames, for places 2 MiB, 1 GiB and 512 GiB apart, one by one and all at once, and for a heap and a child), `a_stack_ends_at_a_hole`. In `carrick-linux-abi`: what each argument means, such as `what_the_flags_of_mmap_say`. On the fake CPU: `a_right_reaches_to_the_last_page`. The plan's `what_mmap_refuses` is the program `maps`. *Planted:* `HeapKeepsOldBytes` (a heap that shrank and grew again shows what was there) and its counterpart `TheHeapsLastPageGoesToo`, `TheHeapTouchesOthers`, `NeighboursStayApart`, `BlocksStay`, `UpperTablesStay`, `ABlockGoesWithItsFirstMapping`, `ATableGoesBeforeTheFlush`, `ATablesEndIsntFlushed`, `AChildHasNoHeap`, `AForkWalksAddresses`, `PromisesWhatNeverFits`, `IfFreeGoesOver`, `NoGuardBelow`, `ANullPointerIsAPlace`, `TheEndIsNoHole`, and one for each type. The plan's `FixedKeepsTheOldPages` is 1.1e's, in `a_mapping_takes_anothers_place`.
+
+*Yardstick:* `brkheapgrow`, and 2.1's. *Done when* `maps` and `mappings` give Linux's answers. The listed programs need 2.4 as well.
 
 ### 2.3 Descriptors, the null device, and a `poll` that only looks (A)
 
@@ -821,14 +840,14 @@ On four CPUs, one storm begins after the other until two exits, two forks, a for
 
 | | Calls | Faults | Flushes | Pages copied | Frames | Copies to or from a program |
 |---|---|---|---|---|---|---|
-| **A fork with its child's whole life** | 5 | 3 | 2 | 1 | 13 | 3 |
+| **A fork with its child's whole life** | 5 | 3 | 2 | 1 | 11 | 3 |
 | and for each page that the parent writes to while the child lives | | 1 | 1 | 1 | 1 | |
 | that the child writes to | | 1 | 0 | 1 | 1 | |
 | that the child only reads | | 1 | 0 | 0 | 0 | |
 | that the parent writes to after the child has gone | | 1 | 1 | 0 | 0 | |
 | **A byte through a pipe and back** | 4 | 0 | 0 | 0 | 2 | 4 |
 
-- *The 13 frames:* the child's first page table and four lists of its pages, six more tables on the way to its code and to its stack, a page for the byte in the pipe, and one copy of the stack page that both write to. All of them come back.
+- *The 11 frames:* the child's first page table, a block of its pages for the program and one for the stack (2.2), six more tables on the way to its code and to its stack, a page for the byte in the pipe, and one copy of the stack page that both write to. All of them come back.
 - *A byte's 2 frames:* an empty pipe has no page, so each byte brings one, and whoever reads it gives it back.
 - *Neither asks the host for anything.* A fork takes one kernel stack, and gives it back.
 - *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte. All the rest is exact there too.
@@ -917,6 +936,8 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **23** | A touch while a fork is about to flush | It waits. The fork holds the list from its first look at the pages until the child has them all. A new page in between would be in no block of the child's | Fake, Real: 2.1, `a_touch_waits_for_a_fork` |
 | **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
 | **25** | Process 1 ends as another parent leaves it an orphan | The orphan goes to process 1 while that one can still give it on, or it belongs to nobody. Its number comes back either way | In every order of the holds: `two_that_leave_at_once`. Planted: `LeavesAfterItsLastLook`, which leaves in a hold of its own after the last look. Fake: `a_crowd_that_forks_is_killed` meets it only now and then |
+| **26** | A new page after a fork that found no memory | It's as if nobody had forked: zeros for one fault, and no flush and no copy. The next fork has it | Fake, at each allocation of a fork: `a_new_page_after_a_fork_without_memory` |
+| **27** | A touch has a frame, a fork comes in, and then there is no memory left | If the frame is enough, the touch goes on with what is right by now, as in row 22. If it needs a block or a table too, it finds none. Then its frame goes back, and neither the parent nor the child has changed | Fake: `a_touch_without_memory_beside_a_fork`, in nine ways |
 
 **One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit` and `end` over loom's platform, and later the family code too, with small numbers: three processes, one fork, one exit, one kill. It is `carrick-kernel/src/model/`, and has 9, 10 and 16. The shipped code needed no trait for that: the model gives it a small CPU and a scheduler, and `carrick-mem`'s own memory. *14 needs Linux's family,* which is in a crate that the model can't use, because that one builds on the kernel. Until 14 is there, the model has a small family of its own, `model/family.rs`, and what that notices says nothing about Linux's. With 14 comes the shipped `family.rs`, compiled into the model by its path, as `carrick-sync`'s loom machine is already.
 
@@ -953,7 +974,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 ## 6. Where I'm least sure
 
-1. **The layout lock held alone for each broken page.** It is right, I think, but it stops every other fault and refused copy of that process meanwhile. For a large threaded program that forks, that may be too slow. Slice 4 will tell, and the fix stays inside one crate.
+1. **The layout lock held alone for each broken page.** It is right, I think, but it stops every other fault and refused copy of that process meanwhile. For a large threaded program that forks, that may be too slow. A fork itself holds it from the first page to the last, so every touch in another thread waits: 1 ms for 64 MiB of touched pages, and 16 ms for 1 GiB if it goes on like that. Slice 4 will tell, and the fix stays inside one crate.
 2. **2.4 may be too large.** It has a loader, a first stack and a dozen calls. If it doesn't stay whole and small in review, the calls split from the loading.
 3. **Whether a fork can meet the target of twice Docker's time.** Nothing has been measured. `rewrite` pays a fault, a flush, a copy and four short holds of the kernel lock for each page *(inferred)*.
 4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. `init` and `kills` have one such child, so they need two CPUs until then. `storm` mustn't have any.

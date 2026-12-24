@@ -28,6 +28,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod payload;
@@ -47,6 +48,9 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use mapping::{
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, Stretch,
+};
 pub use payload::{File, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Tid, WaitKind, WaitOptions,

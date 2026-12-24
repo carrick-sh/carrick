@@ -70,8 +70,8 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Of slice 2, two that need no feature. `tests/forms.rs` has all of that slice, with every feature.
-const SLICE_2: [&str; 2] = ["null", "descriptors"];
+/// Of slice 2, some that need no feature. `tests/forms.rs` has all of that slice, with every feature.
+const SLICE_2: [&str; 4] = ["null", "descriptors", "maps", "mappings"];
 
 #[test]
 fn every_listed_program_ran() {
@@ -504,6 +504,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
+        // All pages of a stretch, on arm64 also if its address is marked.
+        Call::Munmap | Call::Mprotect => {
+            let from = args[0] & !(0xff << 56);
+            let to = from.saturating_add(args[1]);
+            [IMAGE, STACK]
+                .iter()
+                .any(|needed| from < needed.end && needed.start < to)
+        }
+        // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
+        Call::Brk | Call::Mmap => false,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -521,10 +531,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Waitid
         | Call::SchedYield
         | Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
         | Call::ArchPrctl
         | Call::SetRobustList
         | Call::GetRobustList
@@ -540,16 +546,17 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 6] = [
+    const KINDS: [&[Call]; 7] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
         &[Call::Fcntl],
         &[Call::Fstat, Call::Poll, Call::Ppoll],
         &[Call::Clone, Call::Fork, Call::Wait4],
+        &[Call::Munmap, Call::Mprotect],
     ];
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 6]);
+        let (mut left_out, mut others) = (0, [0; 7]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;

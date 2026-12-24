@@ -8,7 +8,7 @@ use carrick_bare::build_kernel;
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, TargetArch},
+    programs::{self, Case, ProgramKind, TargetArch},
     run::{launch, launch_case, status},
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -174,22 +174,22 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u6
 /// after its wait. That is one page for each fork.
 ///
 /// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
-/// more, its `.got`: a page and a list of pages, and a list more in each child. The one for arm64 has a second page of code,
-/// and is longer than two pages, so its launch is copied into four frames and not into two. With one fork that is three
-/// frames each, and with two it's four and three.
+/// more, its `.got`, and that is one page. The one for arm64 has a second page of code, and is longer than two pages, so its
+/// launch is copied into four frames and not into two. That makes three. A child needs a block for the program's parts and one
+/// for the stack, however many parts there are.
 #[test]
 fn the_first_child() {
     let first = |alone| Work {
         calls: 7,
         pages_copied: 2,
-        frames: 65,
+        frames: if cfg!(target_arch = "x86_64") { 59 } else { 61 },
         both_write: 1,
         alone,
     };
     let second = |alone| Work {
         calls: 10,
         pages_copied: 3,
-        frames: if cfg!(target_arch = "x86_64") { 77 } else { 76 },
+        frames: if cfg!(target_arch = "x86_64") { 69 } else { 71 },
         both_write: 2,
         alone,
     };
@@ -214,13 +214,54 @@ fn the_first_child() {
         }
     })
 }
+/// Whoever makes one of them pass takes it from here.
+const NOT_YET: [(&str, &str); 7] = [
+    ("execpermitchurn-execve", "its children call `execve`"),
+    (
+        "rlimitresource",
+        "it asks for the limits of another process",
+    ),
+    ("robustlist", "it asks for the list of another process"),
+    ("ctrel0", "nobody has run it here"),
+    ("mailboxregs", "nobody has run it here"),
+    ("nativex18", "nobody has run it here"),
+    ("syscallregpreserve", "nobody has run it here"),
+];
+/// The old carrick's programs. They have Rust's standard library and musl, so each needs memory of its own before its `main`.
+#[test]
+fn programs_with_a_library() {
+    alone(|| {
+        let has_one = |case: &&Case| matches!(case.spec().kind, ProgramKind::Std(_));
+        let waits = |case: &&Case| NOT_YET.iter().any(|(name, _)| *name == case.name);
+        let mut ran = 0;
+        for case in programs::slice_2(host()).filter(has_one) {
+            if !waits(&case) {
+                let counts = as_on_linux_with(2, 256 << 20, case);
+                let unknown = counts.kernel[Count::UnknownCall as usize];
+                assert_eq!(
+                    unknown, 0,
+                    "{} makes a call that nobody has written",
+                    case.name
+                );
+                ran += 1
+            }
+        }
+        assert_eq!(ran, 30, "programs")
+    })
+}
 /// Whole programs that need nothing but children. `forks` has one after the other, `kills-fault` is a first process that ends
 /// with a fault, and in `subshell` a child ends while its own child still forks, 1,000 times. That one goes to process 1, which
 /// waits for all of them. In `inherits` process 1 sleeps meanwhile, and hears of the parent before it hears of any orphan.
 #[test]
 fn programs_that_only_need_children() {
     alone(|| {
-        for name in ["forks", "kills-fault", "subshell", "inherits"] {
+        for name in [
+            "forks",
+            "kills-fault",
+            "subshell",
+            "inherits",
+            "mappings-child",
+        ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }
@@ -610,8 +651,9 @@ fn a_fork_costs_exactly_this() {
     let cost = |[parent, child, read, after]: [i64; 4]| {
         // Both write to their stack as soon as they go on. Whoever is first gets a copy, and the other one keeps the page.
         let copies = 1 + parent + child;
-        // A new space has its first table, and a list of pages for each part of the program and for the stack.
-        let space = 1 + (3 + 1);
+        // A new space has its first table, and a block for each 2 MiB in which its parent has touched a page. All parts of the
+        // program are in one, and the stack is in another.
+        let space = 1 + 2;
         // The child's tables are empty. So they come with the first page that it touches near its code, and with its stack.
         let tables = 2 * TABLES;
         // The byte that the child waits for is in a page of the pipe.

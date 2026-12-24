@@ -263,6 +263,22 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     const O_LARGEFILE: u32;
     /// `MINSIGSTKSZ`, in bytes. A handler's frame is longer on arm64. sigaltstack(2) answers ENOMEM to less.
     const SHORTEST_SIGNAL_STACK: u64;
+    /// The lowest address that a program without privileges may map: `/proc/sys/vm/mmap_min_addr` in proc_sys_vm(5). It's a
+    /// setting, and this is what Ubuntu and Debian have.
+    const LOWEST: UserVa;
+    /// Bits of an address that munmap(2) and mprotect(2) don't look at.
+    const MARK: u64;
+    /// `MAP_32BIT` in mmap(2), or nothing.
+    const MAP_32BIT: u32;
+}
+/// Linux's [`Cpu::LOWEST`].
+///
+/// Bare: an address as Linux says it, and this makes a [`UserVa`] of it.
+const fn lowest(at: u64) -> UserVa {
+    match UserVa::new(at) {
+        Some(at) => at,
+        None => UserVa::LOWEST,
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X86_64 {}
@@ -271,6 +287,9 @@ impl Cpu for X86_64 {
     const O_DIRECT: u32 = 0o40000;
     const O_LARGEFILE: u32 = 0o100000;
     const SHORTEST_SIGNAL_STACK: u64 = 2048;
+    const LOWEST: UserVa = lowest(0x1_0000);
+    const MARK: u64 = 0;
+    const MAP_32BIT: u32 = 0x40;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aarch64 {}
@@ -279,6 +298,9 @@ impl Cpu for Aarch64 {
     const O_DIRECT: u32 = 0o200000;
     const O_LARGEFILE: u32 = 0o400000;
     const SHORTEST_SIGNAL_STACK: u64 = 5120;
+    const LOWEST: UserVa = lowest(0x8000);
+    const MARK: u64 = 0xff << 56;
+    const MAP_32BIT: u32 = 0;
 }
 
 pub(crate) mod only_here {

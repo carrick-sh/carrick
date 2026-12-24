@@ -72,20 +72,46 @@ carrick_wire::mistakes! {
     /// An entry of a map doesn't look again at what is below it, once that has changed.
     AnEntryForgetsWhatIsBelow => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "a map's entry is wrong about what is below it"];
-    /// Both parts of a mapping that was cut have the pages of the first.
-    ///
-    /// So an entry and its set don't agree on a page any more. Two places look at that, `Space::frame_of` and
-    /// `Tables::change`, each with a sentence of its own. The test takes other random steps in each run, and they decide
-    /// which place comes first, also on a single CPU. Both sentences begin like this.
-    BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "PAGE: an entry "];
-    /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
-    ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
-        says "a CPU doesn't run what is in page"];
     /// A hole is cut into a mapping, and what is behind it is gone too.
     ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "what the space says of"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
+    /// Whoever wants a place only if it's free gets it anyway, and what was there is gone.
+    IfFreeGoesOver => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "a place if it is free"];
+    /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
+    TheHeapTouchesOthers => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it touches the other one",
+        "carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
+    /// A heap gives back pages that the program has taken out before, and its end goes down. On Linux it stays.
+    TheHeapGivesBackNothing => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
+    /// What was in a heap before it shrank is there again when it grows.
+    HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
+    /// A heap ends inside a page now, and what it still has there is gone.
+    TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
+    /// A block stays when its last mapping has gone, and so does its page table.
+    BlocksStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A page table goes, and the ones above it stay though nothing is in them.
+    UpperTablesStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A mapping goes, and with it the block that another one still reaches into.
+    ABlockGoesWithItsFirstMapping => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "PAGE: a block goes, and pages are in it"];
+    /// Somebody else gets a page table's frame while a CPU may still go through it.
+    ATableGoesBeforeTheFlush => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "a CPU may still go through a table that is somebody else's"];
+    /// A page table goes that no page was found through, and the CPUs aren't told.
+    ATablesEndIsntFlushed => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "a CPU may still go through a table that is somebody else's"];
+    /// Two mappings side by side that are alike stay two. So the list gets longer with each page that a heap grows by, or whose
+    /// rights change and change back.
+    NeighboursStayApart => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
+        says "a heap takes more for each page it grows by",
+        "carrick-ladder rows::alike_neighbours_are_one" says "pieces for pages that are as they were"];
+    /// A child's heap has no beginning and no end.
+    AChildHasNoHeap => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it has a heap"];
+    /// A program gets more memory at once than the machine has.
+    PromisesWhatNeverFits => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "pages more of"];
     /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
     ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
             says "there was always a page here",
@@ -131,24 +157,27 @@ carrick_wire::mistakes! {
     /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
     AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "every table was made"];
-    /// Nobody has touched anything in a mapping, so a fork finds nothing to copy and gives the child the same set.
-    AnUntouchedSetGoesToBoth => ["carrick-ladder rows::a_child_touches_what_its_parent_never_had"
-            says "one of them sees what the other wrote",
-        "carrick-ladder rows::parent_and_child_touch_a_new_page_at_once"
-            says "one of them sees what the other wrote"];
     /// A fork lets go of the mappings while the CPUs flush, and takes them again to share the pages.
     AForkFlushesAlone => ["carrick-ladder rows::a_touch_waits_for_a_fork"
         says "a touch begins when a fork is about to flush"];
-    /// Each part of a mapping that was cut gets a copy of all its pages.
-    ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
-        says "frames for a set in three parts"];
     /// An entry stays as it is, and the CPUs flush it all the same.
     WhatStaysIsFlushed => [
         "carrick-ladder rows::each_step_costs_what_it_must" says "a second fork",
         "carrick-ladder the_first_child" says "first_child on 1 CPUs"];
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
-    ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
-        says "the parent lost a right"];
+    ForkLowersFirst => [
+        "carrick-ladder a_fork_without_memory_leaves_the_parent" says "the parent lost a right",
+        "carrick-ladder a_new_page_after_a_fork_without_memory"
+            says "a fork without memory took a right"];
+    /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
+    ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
+        says "something stayed behind"];
+    /// A fork goes on behind the next block, and not with it.
+    AChildMissesABlock => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
+        says "in the child"];
+    /// A fork takes a block for 512 addresses of the user half. The last one has only 511.
+    AForkWalksAddresses => ["carrick-ladder rows::a_child_has_the_highest_pages"
+        says "a range is in the user half"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
@@ -169,7 +198,7 @@ carrick_wire::mistakes! {
     /// Two threads fork at once. The second finds nothing to flush, and doesn't wait until the first has.
     ForksGoTogether => ["carrick-ladder rows::two_forks_of_one_space"
         says "a thread writes to a page that its child has"];
-    /// Whoever repairs a page only keeps the mappings from changing, and not the other repairs.
+    /// Whoever repairs a page only keeps the mappings from changing while it copies, and not the other repairs.
     BreaksBesideAnother => ["carrick-ladder rows::two_cpus_break_one_page"
         says "copies of one page"];
     /// A page is another one from now on, and the CPUs aren't told. Whoever wrote to it finds out first, because its own

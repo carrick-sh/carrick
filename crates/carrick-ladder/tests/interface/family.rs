@@ -355,9 +355,10 @@ fn sys_exec<S: Sys>(cx: &mut Cx<'_, S>, words: UserRange) -> Result<(), Early> {
         execute: false,
     };
     let stack = NewMapping {
-        at: None,
+        at: Where::Anywhere,
         pages: Pages(1),
-        rights,
+        rights: Some(rights),
+        promise: Promise::Wanted,
         what: Mapped::Private(None),
     };
     let stack = new.map(&mut cx.at, &cx.me, stack)?;

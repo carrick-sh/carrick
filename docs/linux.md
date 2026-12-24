@@ -35,15 +35,15 @@ it.
 
 Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
 
-How far a program with a C library gets depends on the library, because `mmap` and
-`brk` aren't written yet:
+How far a program with a C library gets depends on the library. All of this was seen on
+x86-64:
 
-- **C with musl:** nobody has run one on carrick. On real Linux, with only 15 of
-  the calls below allowed, one that calls `printf` runs to its end.
-- **C with glibc:** nobody has run one on carrick. On real Linux, with the same 15 calls,
-  it gives up before `main`.
-- **Rust's standard library with musl:** five were run on carrick on x86-64, and each
-  ended with SIGSEGV.
+- **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
+  waits for its child, all as on Linux.
+- **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
+  fails with ENOSYS.
+- **Rust's standard library with musl:** 30 programs of ours say the same on carrick as on
+  real Linux.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
 
@@ -83,6 +83,10 @@ These work:
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
+| `brk` | both | All of it |
+| `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM |
+| `munmap` | both | All of it |
+| `mprotect` | both | All of it, but for `PROT_GROWSDOWN`, which answers EINVAL as if nothing could grow |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
@@ -112,7 +116,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `mmap`, `mprotect`, `munmap`, `rseq`, `sched_yield`
+- On both CPUs: `kill`, `rseq`, `sched_yield`, `tkill`, `waitid`
 
 ## Features that you can switch off
 
@@ -168,6 +172,7 @@ the table above.
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -202,8 +207,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Input and files.** A program's input is empty, and it can't open anything. There is no
   `/proc`, `/dev` or `/tmp`.
-- **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
-  for.
+- **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
+  and a child gets a copy of that.
 - **Other programs, and threads.** A program can fork, but not with glibc's `fork()`, and
   it can't start another program: `execve` isn't there.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch

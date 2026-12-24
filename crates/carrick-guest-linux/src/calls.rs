@@ -3,7 +3,7 @@
 extern crate std;
 
 use crate::{Arg, Base, Linux, LinuxRegs};
-use carrick_arch::Arch;
+use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
@@ -30,7 +30,8 @@ use std::{sync::Mutex, vec, vec::Vec};
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is
-/// how long a set of signals is, which only `ppoll` looks at.
+/// how long a set of signals is, which only `ppoll` looks at. What the first two have above their lower half is with the
+/// call's number: see [`far`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -42,12 +43,20 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
-        let args = [half(one), one >> 32, half(two), two >> 32, 8, 0];
-        carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
+        let above = |shift: u32| (n >> shift & 0x7fff) << 32;
+        let args = [
+            above(32) | half(one),
+            above(47) | one >> 32,
+            half(two),
+            two >> 32,
+            8,
+            0,
+        ];
+        carrick_linux_abi::x86_64::call(half(n), args.map(Arg::new))
     }
     fn feature(&self) -> Option<Feature> {
         let [n, ..] = self.call;
-        carrick_linux_abi::x86_64::feature(n)
+        carrick_linux_abi::x86_64::feature(n & 0xffff_ffff)
     }
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register();
@@ -68,6 +77,14 @@ pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
     Step::Call([n.into(), two(0), two(2)])
+}
+/// The same with two numbers of up to 47 bits. All addresses are such.
+fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
+    let Step::Call([number, first, second]) = call(n, [one as u32, two as u32, args[0], args[1]])
+    else {
+        unreachable!("a call is one")
+    };
+    Step::Call([number | one >> 32 << 32 | two >> 32 << 47, first, second])
 }
 
 const CODE: u32 = 0x40_0000;
@@ -527,6 +544,32 @@ fn locks_go_with_their_feature() {
         let table = Feature::FileLocks.entry().flags;
         assert_eq!(table.len(), LOCKS.len());
         assert!(table.iter().all(|flag| flag.refusal == Some(Errno::EINVAL)));
+        stop(host)
+    })
+}
+
+/// The last page that a program has. All of it is there, and `mprotect` goes on behind it. That's an error, and the page has its
+/// new rights all the same. The program `orders` in `carrick-ladder` asks Linux.
+#[test]
+fn a_right_reaches_to_the_last_page() {
+    alone("calls::a_right_reaches_to_the_last_page", || {
+        let mut host = boot();
+        const PAGE: u64 = 4096;
+        const LAST: u64 = UserVa::END - PAGE;
+        const READ: u32 = 1;
+        const WRITE: u32 = 2;
+        // Private, of zeros, and only if nothing is there. The stack may be.
+        const NEW: u32 = 0x10_0022;
+        let steps = [
+            far(SYS_MMAP, LAST, PAGE, [READ | WRITE, NEW]),
+            far(SYS_MPROTECT, LAST, PAGE, [READ | WRITE, 0]),
+            far(SYS_FSTAT, 1, LAST, [0, 0]),
+            far(SYS_MPROTECT, LAST, 2 * PAGE, [READ, 0]),
+            far(SYS_FSTAT, 1, LAST, [0, 0]),
+        ];
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let want = [0, 0, no(Errno::ENOMEM), no(Errno::EFAULT)];
+        assert_eq!(answers[1..], want, "at a program's last page");
         stop(host)
     })
 }
