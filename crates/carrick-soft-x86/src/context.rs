@@ -1848,7 +1848,12 @@ fn step_complex_inner(
                 let mut rbp_cur = old_rbp;
                 for _ in 1..nesting {
                     rbp_cur = rbp_cur.wrapping_sub(8);
-                    let slot = read_int(ctx, Linear::stack(rbp_cur), 8, insn_va)?;
+                    let from = if wrong!(EnterReadsData) {
+                        Linear::data(rbp_cur)
+                    } else {
+                        Linear::stack(rbp_cur)
+                    };
+                    let slot = read_int(ctx, from, 8, insn_va)?;
                     rsp = rsp.wrapping_sub(8);
                     write_int(ctx, Linear::stack(rsp), slot, 8, insn_va)?;
                 }

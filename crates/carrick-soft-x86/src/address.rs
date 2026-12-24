@@ -56,13 +56,17 @@ impl Linear {
 }
 
 /// Whether `insn`'s operand lies in the stack segment, as real CPUs see it (#4665): its base is RBP or RSP, and there is
-/// no FS or GS. A prefix for any other segment does nothing in 64-bit mode, and that goes for SS too.
+/// no FS or GS. RBP as an index doesn't count. A prefix for any other segment does nothing in 64-bit mode, and that goes
+/// for SS too.
 ///
-/// EBP and ESP don't count. What they reach always has an address, unless FS or GS is added.
+/// EBP and ESP don't count either. What they reach always has an address, unless FS or GS is added.
 pub(crate) fn on_stack(insn: &Instruction) -> bool {
     let based = matches!(insn.memory_base(), Register::RBP | Register::RSP);
     let prefix = insn.segment_prefix();
     if wrong!(PrefixMakesItTheStack) && prefix == Register::SS {
+        return true;
+    }
+    if wrong!(IndexMakesItTheStack) && insn.memory_index() == Register::RBP {
         return true;
     }
     based && (!matches!(prefix, Register::FS | Register::GS) || wrong!(StackInSpiteOfFs))

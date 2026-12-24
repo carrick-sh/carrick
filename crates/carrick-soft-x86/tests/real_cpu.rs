@@ -498,8 +498,9 @@ fn cases() -> Vec<Case> {
         {
             return;
         }
-        // The same kind may come with several prefixes, or with memory and without.
+        // The same kind may come with several prefixes, or with memory and without. And each level of `ENTER` reads once more.
         let prefix = |p: u8| bytes[..bytes.len().min(4)].contains(&p);
+        let nested = insn.mnemonic() == Mnemonic::Enter;
         let form = (
             insn.code(),
             prefix(0x66),
@@ -508,6 +509,7 @@ fn cases() -> Vec<Case> {
             insn.op_kinds().any(|k| k == OpKind::Memory),
             insn.memory_base(),
             insn.memory_index(),
+            nested.then(|| insn.immediate8_2nd()),
         );
         all.entry(form).or_insert((insn, bytes.to_vec()));
     };
@@ -1485,8 +1487,9 @@ fn an_x87_number_goes_nowhere_or_all_the_way() {
 /// No host has an address there or near it, and it is aligned for every instruction.
 const NOWHERE: u64 = 1 << 63;
 
-/// What `cases` doesn't have: whatever goes elsewhere, loads the x87's state, or is AVX. Each has an address in it.
-const ELSEWHERE_AND_AVX: [&[u8]; 32] = [
+/// What `cases` doesn't have: whatever goes elsewhere, has RBP only as an index, loads the x87's state, or is AVX. Each has an
+/// address in it.
+const ELSEWHERE_AND_AVX: [&[u8]; 36] = [
     &[0xff, 0x23],                                  // jmp [rbx]
     &[0xff, 0x65, 0],                               // jmp [rbp]
     &[0xff, 0x24, 0x24],                            // jmp [rsp]
@@ -1498,6 +1501,10 @@ const ELSEWHERE_AND_AVX: [&[u8]; 32] = [
     &[0xc3],                                        // ret
     &[0xc2, 8, 0],                                  // ret 8
     &[0x48, 0xcf],                                  // iretq
+    &[0x8b, 0x04, 0x2b],                            // mov eax, [rbx+rbp]
+    &[0x89, 0x04, 0x2b],                            // mov [rbx+rbp], eax
+    &[0xff, 0x24, 0x2b],                            // jmp [rbx+rbp]
+    &[0xc5, 0xfc, 0x10, 0x04, 0x2b],                // vmovups ymm0, [rbx+rbp]
     &[0x8e, 0x1b],                                  // mov ds, [rbx]
     &[0x8e, 0x5d, 0],                               // mov ds, [rbp]
     &[0x0f, 0xae, 0x0b],                            // fxrstor [rbx]
@@ -1605,6 +1612,7 @@ fn an_address_that_is_none_is_the_stacks_fault_or_not() {
             // What it reaches with 32 bits always has an address.
             .filter(|base| base.is_gpr64())
             .collect();
+        begins.sort_unstable();
         begins.dedup();
         for base in begins {
             let mut regs = good;

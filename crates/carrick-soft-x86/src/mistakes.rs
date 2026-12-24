@@ -38,6 +38,12 @@ carrick_wire::mistakes! {
     /// An SS prefix makes it the stack's fault, whatever the address begins with.
     PrefixMakesItTheStack => ["carrick-soft-x86 an_address_that_is_none_is_the_stacks_fault_or_not"
         says "aren't the fault that they are"] only_on "x86_64";
+    /// RBP makes it the stack's fault as an index too.
+    IndexMakesItTheStack => ["carrick-soft-x86 an_address_that_is_none_is_the_stacks_fault_or_not"
+        says "aren't the fault that they are"] only_on "x86_64";
+    /// `ENTER` reads its callers' frames through RBP as if they were data.
+    EnterReadsData => ["carrick-soft-x86 an_address_that_is_none_is_the_stacks_fault_or_not"
+        says "aren't the fault that they are"] only_on "x86_64";
     /// With RBP it's the stack's fault, although FS or GS is added.
     StackInSpiteOfFs => ["carrick-soft-x86 an_address_that_is_none_is_the_stacks_fault_or_not"
         says "aren't the fault that they are"] only_on "x86_64";
