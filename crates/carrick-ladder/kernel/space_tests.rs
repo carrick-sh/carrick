@@ -11,7 +11,7 @@ use carrick_mem::{
     AccessError, MapError, Mapped, NewMapping, Promise, Ref, Space as AnySpace, Sys, Transfer,
     UserRange, Where,
 };
-use carrick_wire::{Count, Racy, bytes_of};
+use carrick_wire::{Count, Racy, bytes_of, index};
 use core::{
     array::from_fn,
     hint::spin_loop,
@@ -45,6 +45,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_heap_that_meets_a_mapping" => a_heap_that_meets_a_mapping(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
         "alike_neighbours_are_one" => alike_neighbours_are_one(cx),
+        "what_is_gone_costs_nothing" => what_is_gone_costs_nothing(cx),
         "every_cpu_cuts_one_space" => every_cpu_cuts_one_space(cx),
         "unmap_beside_a_copy" => unmap_beside_a_copy(cx),
         "a_mapping_takes_anothers_place" => a_mapping_takes_anothers_place(cx),
@@ -1162,6 +1163,118 @@ fn pages_that_change_and_change_back(cx: &mut Cx) {
         protect(cx, &space, alone, Some(WRITE)).expect("there is memory for each")
     }
 }
+/// A program that uses one place after the other, or many at once, has as many frames as before once they are unmapped. And a
+/// fork hears nothing of them.
+pub fn what_is_gone_costs_nothing(cx: &mut Cx) {
+    alone(cx, places_that_come_and_go)
+}
+/// How many frames are out.
+fn frames(cx: &mut Cx) -> u64 {
+    cx.drain();
+    out(Count::FrameOut, Count::FrameBack)
+}
+fn places_that_come_and_go(cx: &mut Cx) {
+    const STAYS: u64 = 1 << 21;
+    let own = |cx: &mut Cx, space: &Space, at: UserVa| {
+        put(cx, space, at.get(), &mut [7]).expect("it may be written");
+    };
+    let sees = |cx: &mut Cx, space: &Space, at: UserVa, want: u8| {
+        let mut was = [!want];
+        get(cx, space, at.get(), &mut was).expect("it may be read");
+        assert_eq!(was, [want], "what is at {:#x}", at.get())
+    };
+    let space = Active::own(cx);
+    map(cx, &space, Some(va(STAYS)), 2, WRITE).expect("room");
+    own(cx, &space, va(STAYS));
+    let little = frames(cx);
+    let list = pieces(cx);
+    // Each place has a page, a block and a page table of its own. Further apart, it has a table more for 1 GiB, and one more
+    // for 512 GiB.
+    for (apart, places, each) in [(1 << 21, 400, 3), (1 << 30, 100, 4), (1 << 39, 200, 5)] {
+        let place = |n: u64| va(STAYS + n * apart);
+        for n in 1..=places {
+            map(cx, &space, Some(place(n)), 1, WRITE).expect("room");
+            own(cx, &space, place(n));
+            assert_eq!(
+                frames(cx) - little,
+                each,
+                "frames at a place {apart:#x} further"
+            );
+            if n % 2 == 0 {
+                // Then nobody has an entry there any more, and the page table goes all the same.
+                protect(cx, &space, range(place(n), 1), None).expect("it's mapped")
+            }
+            unmap(cx, &space, range(place(n), 1)).expect("a whole one");
+            assert_eq!(
+                frames(cx),
+                little,
+                "frames {n} times {apart:#x} further, once it's gone"
+            );
+        }
+        for n in 1..=places {
+            map(cx, &space, Some(place(n)), 1, WRITE).expect("room");
+            own(cx, &space, place(n));
+        }
+        let pages = index((places * apart) / PAGE as u64);
+        unmap(cx, &space, range(va(place(1).get() - PAGE as u64), pages)).expect("no hole in one");
+        assert_eq!(
+            frames(cx),
+            little,
+            "frames of {places} places that go at once"
+        );
+        assert_eq!(
+            pieces(cx),
+            list,
+            "pieces of {places} places that go at once"
+        )
+    }
+    // The heap gives back what it doesn't need any more.
+    let start = va(1 << 40);
+    space.begin_heap(&mut cx.at, &cx.me, start);
+    for len in [1 << 22, 0, 1 << 24, 0] {
+        move_heap(cx, &space, start, va(start.get() + len));
+        if len > 0 {
+            own(cx, &space, va(start.get() + len - 1))
+        } else {
+            assert_eq!(frames(cx), little, "frames of a heap with nothing in it")
+        }
+    }
+    let before = frames(cx);
+    let child = shared_tests::fork(cx, &space);
+    assert_eq!(frames(cx) - before, 2, "frames for a child with one page");
+    // It has touched nothing, so there isn't even a page table.
+    unmap(cx, &child, range(va(STAYS), 2)).expect("a whole one");
+    assert_eq!(frames(cx) - before, 1, "frames for a child with nothing");
+    drop(child);
+
+    // What another mapping still reaches into stays, on both sides of the one that goes.
+    let page = |n: u64| va((1 << 41) + n * PAGE as u64);
+    for n in [0, 511, 512, 1023] {
+        map(
+            cx,
+            &space,
+            Some(page(n)),
+            1,
+            if n % 2 == 0 { READ } else { WRITE },
+        )
+        .expect("room");
+        sees(cx, &space, page(n), 0)
+    }
+    unmap(cx, &space, range(page(511), 2)).expect("whole ones");
+    let there = frames(cx) - little;
+    assert_eq!(
+        there,
+        2 + 2 + 2 + 2,
+        "pages, blocks, their tables, and those above"
+    );
+    for n in [0, 1023] {
+        sees(cx, &space, page(n), 0)
+    }
+    assert_eq!(frames(cx) - little, there, "it was all there still");
+    unmap(cx, &space, range(page(0), 1024)).expect("whole ones");
+    assert_eq!(frames(cx), little, "frames once all of it has gone");
+    sees(cx, &space, va(STAYS), 7)
+}
 /// How many bytes the heap has once its end has been asked to be there.
 fn move_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
     let end = space.move_heap(&mut cx.at, &cx.me, Some(to));
@@ -1204,7 +1317,7 @@ pub fn the_heap_grows_and_shrinks(cx: &mut Cx) {
                     }
                     let to = va(start.get() + to as u64);
                     let says = move_heap(cx, &space, start, to);
-                    assert_eq!(says, end as u64, "where the heap ends after step {step}");
+                    assert_eq!(says, end as u64, "the end of a heap after step {step}");
                     let below = move_heap(cx, &space, start, va(start.get() - 1));
                     assert_eq!(below, end as u64, "a heap that ends before it begins")
                 }
@@ -1410,6 +1523,9 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
     };
     match cx.cpu.0 {
         0 => {
+            // It keeps the block there. Else that would go back as well, and nobody has to flush for a block.
+            let beside = va(here.start.get() + (PAGES * PAGE) as u64);
+            map(cx, &space, Some(beside), 1, READ).expect("room");
             let mut gone = UNMAPPED.stays(cx.rounds());
             for round in 1..=cx.rounds() {
                 map(cx, &space, Some(here.start), PAGES, WRITE).expect("room");
@@ -1558,30 +1674,38 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
         _ => until_over(cx, |cx| _ = look(cx)),
     }
 }
-/// A shootdown has room for 64 pages. So more go in turns, and fewer go together, whatever mappings they are of.
+/// A shootdown has room for 64 pages and the page tables of two blocks. So more go in turns, and fewer go together, whatever
+/// mappings they are of. Here the last three page tables go too, because nothing else is in the space.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
         // Only one CPU does anything, because the flushes of all are counted.
         if cx.cpu.0 == 0 {
-            for (mappings, pages, turns) in
-                [(1, 64, 1), (1, 65, 2), (1, 150, 3), (6, 10, 1), (3, 30, 2)]
-            {
+            for (mappings, pages, turns) in [
+                (1, 64, 1),
+                (1, 67, 1),
+                (1, 68, 2),
+                (1, 150, 3),
+                (6, 10, 1),
+                (3, 30, 2),
+            ] {
                 let space = Active::own(cx);
+                let all = range(va(1 << 21), mappings * pages);
+                // The heap keeps the frames that it has once cut. So it has to have them before anybody counts.
+                map(cx, &space, Some(all.start), 1, WRITE).expect("room");
+                touch(cx, &space, range(all.start, 1));
+                unmap(cx, &space, range(all.start, 1)).expect("a whole one");
                 let free = free_frames(cx);
                 for n in 0..mappings {
                     let at = va((1 << 21) + (n * pages * PAGE) as u64);
                     map(cx, &space, Some(at), pages, WRITE).expect("room");
                 }
-                let all = range(va(1 << 21), mappings * pages);
                 touch(cx, &space, all);
                 let before = OneEach::counts()[Count::Flush as usize];
                 unmap(cx, &space, all).expect("whole mappings");
                 let flushes = OneEach::counts()[Count::Flush as usize] - before;
                 assert_eq!(flushes, turns, "{mappings} times {pages} pages");
                 cx.drain();
-                // Its page tables stay: one for each of the levels 0, 1 and 2. And what the heap has cut.
-                let kept = free - free_frames(cx);
-                assert!(kept < 10, "{kept} frames are still out");
+                assert_eq!(free_frames(cx), free, "frames, once they are gone");
                 drop(space);
             }
         }

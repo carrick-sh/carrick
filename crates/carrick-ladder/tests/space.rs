@@ -88,6 +88,10 @@ fn alike_neighbours_are_one() {
     passes("alike_neighbours_are_one", 20);
 }
 #[test]
+fn what_is_gone_costs_nothing() {
+    passes("what_is_gone_costs_nothing", 20);
+}
+#[test]
 fn every_cpu_cuts_one_space() {
     passes("every_cpu_cuts_one_space", 1_800);
 }

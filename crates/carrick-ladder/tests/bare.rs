@@ -35,7 +35,7 @@ use std::{
 };
 
 /// How many bare numbers wait for a type. Whoever gives one a type counts down here. Nobody counts up.
-const UNTIL: usize = 37;
+const UNTIL: usize = 36;
 const LINTED: [&str; 4] = [
     "carrick-guest-linux",
     "carrick-kernel",

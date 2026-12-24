@@ -70,13 +70,13 @@ pub unsafe trait Arch: Sized + 'static {
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
     /// # Safety
-    /// `table` is zeroed, and nobody else uses it. It lives as long as the root, and so does every table that it
-    /// comes to name.
+    /// `table` is zeroed, and nobody else uses it. It lives as long as the root. Every table that it comes to name lives until
+    /// its name is gone and every CPU has flushed.
     unsafe fn new_root(table: Frame) -> Self::Root;
     /// Only `carrick-mem` calls it, and notes in [`CpuHead::space`] what is active.
     ///
     /// # Safety
-    /// `root` and every table under it live until this CPU activates something else.
+    /// `root` lives until this CPU activates something else, and so does every table that it names by then.
     unsafe fn activate(root: &Self::Root);
     /// No user mappings at all, so nobody needs to interrupt this CPU for a flush. Only
     /// `carrick-mem` calls it, as above.
@@ -84,8 +84,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// After writing entries that were absent. Every CPU's next look at a page table finds what this
     /// CPU wrote there before. A flush does this too.
     fn publish_entries();
-    /// Starts to drop every CPU's cached translations of `range`. **Change the entries first:** a CPU may look
-    /// at them again at once, and then keep what it finds, whatever is written there afterwards.
+    /// Starts to drop every CPU's cached translations of `range`, and what it remembers of the tables on the way there.
+    /// **Change the entries first:** a CPU may look at them again at once, and then keep what it finds, whatever is written
+    /// there afterwards.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);

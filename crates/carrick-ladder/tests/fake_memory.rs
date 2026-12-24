@@ -126,6 +126,7 @@ mod rows {
         a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
         alike_neighbours_are_one: 2;
+        what_is_gone_costs_nothing: 1;
         every_cpu_cuts_one_space: 180;
         unmap_beside_a_copy: 500;
         a_mapping_takes_anothers_place: 500;

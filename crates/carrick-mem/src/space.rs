@@ -374,6 +374,8 @@ impl<S: Sys> Rooms<S> {
 /// They belong to the list, and whoever changes that or a page has it alone. So there is no lock on the pages.
 ///
 /// They are in blocks, and each comes with the first touch of a page in it. So a program may reserve far more than there is.
+/// A block goes when no mapping reaches into it any more, and its page table with it. So a program may use one place after the
+/// other, and neither it nor a fork pays for those that are gone.
 struct Front<S: Sys> {
     blocks: Map<BlockNr, Block<S>, S>,
 }
@@ -394,6 +396,13 @@ impl BlockNr {
     }
     fn next(self) -> BlockNr {
         BlockNr(self.0 + 1)
+    }
+    /// All its addresses. The last one of the highest block is no user address.
+    fn range(self) -> VaRange {
+        VaRange {
+            start: self.start(),
+            pages: Pages(SLOTS),
+        }
     }
 }
 /// Bare: an index into its block.
@@ -467,6 +476,22 @@ impl<S: Sys> Front<S> {
     fn add(&mut self, nr: BlockNr, NewBlock(room, block): NewBlock<S>) {
         let old = self.blocks.insert(room, nr, block);
         check(old.is_none(), "PAGE: a block takes the place of another")
+    }
+    /// Nothing is in it any more. Says how many page tables nobody needs now that it's gone: its own, and one for each 1 GiB
+    /// and each 512 GiB around it in which no other block is.
+    fn remove(&mut self, nr: BlockNr) -> Missing {
+        let block = must(self.blocks.remove(&nr), NO_SLOT);
+        if cfg!(debug_assertions) {
+            let empty = block.slots().iter().all(|page| page.frame().is_none());
+            check(empty, "PAGE: a block goes, and pages are in it");
+        }
+        let is_alone = |blocks: &usize| {
+            let first = BlockNr(nr.0 / blocks * blocks);
+            let next = self.block_from(first);
+            next.is_none_or(|next| next.0 >= first.0 + blocks) && !wrong!(UpperTablesStay)
+        };
+        let around = [SLOTS, SLOTS * SLOTS];
+        Missing(1 + around.iter().take_while(|blocks| is_alone(blocks)).count())
     }
     fn find(&self, va: UserVa) -> Found {
         if self.blocks.get(&BlockNr::of(va)).is_none() {
@@ -644,9 +669,7 @@ impl<S: Sys> Space<S> {
                 }
                 Where::IfFree(_) | Where::Over(_) => range,
             };
-            self.take_out(at, layout, range)?;
-            layout.put(room, range.start, mapping);
-            layout.join(range.end());
+            self.take_out(at, layout, range, Some((room, mapping)))?;
             Ok(range.start)
         })
     }
@@ -717,7 +740,7 @@ impl<S: Sys> Space<S> {
             if layout.first_in(gone).is_none() && !wrong!(TheHeapGivesBackNothing) {
                 return Err(MapError::Refused);
             }
-            self.take_out(at, layout, gone)?
+            self.take_out(at, layout, gone, None)?
         }
         Ok(())
     }
@@ -746,8 +769,8 @@ impl<S: Sys> Space<S> {
             })
         }
     }
-    /// Whatever is mapped in `range` is gone when it returns, on every CPU too. Nothing need be there. It only
-    /// fails if `range` begins and ends inside one mapping, because then the list gets longer.
+    /// Whatever is mapped in `range` is gone when it returns, on every CPU too, and so is all memory that was only for that.
+    /// Nothing need be there. It only fails if `range` begins and ends inside one mapping, because then the list gets longer.
     pub fn unmap(
         &self,
         at: &mut At<'_, Top>,
@@ -756,15 +779,16 @@ impl<S: Sys> Space<S> {
     ) -> Result<(), MapError> {
         let range = whole(range.start, range.pages).ok_or(MapError::Refused)?;
         self.layout
-            .write(at, me, |layout, at| self.take_out(at, layout, range))?;
+            .write(at, me, |layout, at| self.take_out(at, layout, range, None))?;
         Ok(())
     }
-    /// If it fails, nothing has changed.
+    /// All that is in `range` goes, and if there is a `new` mapping, that is there. If it fails, nothing has changed.
     fn take_out(
         &self,
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         range: VaRange,
+        new: Option<(Room<S>, Mapping)>,
     ) -> Result<(), NoMemory> {
         // The room of what is gone does for one end.
         let more = layout.cuts(range) == [true, true] && layout.all_one(range);
@@ -786,10 +810,42 @@ impl<S: Sys> Space<S> {
                 })
             }
         }
+        if let Some((room, mapping)) = new {
+            layout.put(room, range.start, mapping);
+            layout.join(range.end())
+        } else if !wrong!(BlocksStay) {
+            self.give_back(at, layout, range, &mut old)
+        }
         if !wrong!(ShootdownIsDropped) {
             old.release(at)
         }
         Ok(())
+    }
+    /// The blocks of `range` go if no mapping reaches into them any more, and with them the page tables that nobody needs
+    /// then.
+    fn give_back(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        range: VaRange,
+        old: &mut Shootdown<'_, S>,
+    ) {
+        let mut next = BlockNr::of(range.start);
+        while let Some(nr) = layout.front.block_from(next) {
+            if nr.start().get() >= range.end() {
+                break;
+            }
+            next = nr.next();
+            if layout.first_in(nr.range()).is_some() && !wrong!(ABlockGoesWithItsFirstMapping) {
+                continue;
+            }
+            let tables = layout.front.remove(nr);
+            if !old.takes(tables) {
+                old.release(at)
+            }
+            self.tables
+                .with(at, |all, _| all.remove(nr.start(), tables, old))
+        }
     }
     /// `None` takes away every right. What a page holds stays. When it returns, every CPU does as the new rights say.
     ///

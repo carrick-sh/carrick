@@ -81,15 +81,28 @@ carrick_wire::mistakes! {
     IfFreeGoesOver => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "a place if it is free"];
     /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
     TheHeapTouchesOthers => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it touches the other one",
-        "carrick-ladder rows::the_heap_grows_and_shrinks" says "where the heap ends after step"];
+        "carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
     /// A heap gives back pages that the program has taken out before, and its end goes down. On Linux it stays.
     TheHeapGivesBackNothing => ["carrick-ladder rows::the_heap_grows_and_shrinks"
-        says "where the heap ends after step"];
+        says "of a heap after step"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
     /// A heap ends inside a page now, and what it still has there is gone.
     TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
         says "of a heap after step"];
+    /// A block stays when its last mapping has gone, and so does its page table.
+    BlocksStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A page table goes, and the ones above it stay though nothing is in them.
+    UpperTablesStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A mapping goes, and with it the block that another one still reaches into.
+    ABlockGoesWithItsFirstMapping => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "PAGE: a block goes, and pages are in it"];
+    /// Somebody else gets a page table's frame while a CPU may still go through it.
+    ATableGoesBeforeTheFlush => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "a CPU may still go through a table that is somebody else's"];
+    /// A page table goes that no page was found through, and the CPUs aren't told.
+    ATablesEndIsntFlushed => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "a CPU may still go through a table that is somebody else's"];
     /// Two mappings side by side that are alike stay two. So the list gets longer with each page that a heap grows by, or whose
     /// rights change and change back.
     NeighboursStayApart => ["carrick-ladder rows::a_heap_that_meets_a_mapping"

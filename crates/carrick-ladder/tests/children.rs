@@ -519,8 +519,9 @@ fn a_fork_costs_exactly_this() {
     let cost = |[parent, child, read, after]: [i64; 4]| {
         // Both write to their stack as soon as they go on. Whoever is first gets a copy, and the other one keeps the page.
         let copies = 1 + parent + child;
-        // A new space has its first table, and a list of pages for each part of the program and for the stack.
-        let space = 1 + (3 + 1);
+        // A new space has its first table, and a block for each 2 MiB in which its parent has touched a page. All parts of the
+        // program are in one, and the stack is in another.
+        let space = 1 + 2;
         // The child's tables are empty. So they come with the first page that it touches near its code, and with its stack.
         let tables = 2 * TABLES;
         // The byte that the child waits for is in a page of the pipe.
