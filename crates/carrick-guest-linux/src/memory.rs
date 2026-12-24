@@ -266,7 +266,9 @@ where
     let pages = Pages(pages.0.next_multiple_of(its_pages.0));
     let place = flags.place();
     let wanted = match place {
-        MapPlace::Hint => near::<CpuOf<S>>(args.at.read(), pages),
+        MapPlace::Hint => {
+            near::<CpuOf<S>>(args.at.read(), pages).filter(|_| !wrong!(AHintIsNoMatter))
+        }
         MapPlace::Fixed | MapPlace::FixedIfFree => {
             Some(fixed::<CpuOf<S>>(args.at.read(), pages, its_pages)?)
         }
