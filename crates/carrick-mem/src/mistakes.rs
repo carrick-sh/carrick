@@ -51,8 +51,12 @@ carrick_wire::mistakes! {
     TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: a frame got lost"];
     /// A page of the heap comes back whole, and stays cut into its old size.
-    AnEmptyPageStays => ["carrick-ladder the_heap_gives_its_pages_back"
-        says "PAGE: the heap keeps a page that nobody needs"];
+    AnEmptyPageStays => [
+        "carrick-ladder the_heap_gives_its_pages_back" says "PAGE: the heap keeps a page that nobody needs",
+        "carrick-ladder a_program_starts_after_a_long_list_without_memory"
+            says "PAGE: the heap keeps a page that nobody needs",
+        "carrick-ladder a_program_starts_after_many_files_without_memory"
+            says "PAGE: the heap keeps a page that nobody needs"];
     /// The heap sees that a page is whole, lets go of the lock, and gives the page back later.
     AnEmptyPageGoesLater => ["carrick-kernel model::heap::a_page_empties_beside_a_take"
         says "PAGE: somebody wrote to memory after it was given back"];
@@ -255,6 +259,8 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// Bytes that nobody changes begin again with each page that the kernel fills itself.
+    BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.
