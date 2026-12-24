@@ -851,20 +851,20 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
     let cs_err = target_cs.error() | ext;
     let mut cs_loaded = load_segment_descriptor(ctx, mem, fault_va, target_cs, cs_err)?;
     let cs_desc = cs_loaded.desc;
-    if !cs_desc.is_code64() || cs_desc.dpl() > ctx.cpl {
+    if !cs_desc.is_code64() || cs_desc.dpl() > ctx.ring() {
         return Err(X86Exception::general_protection(fault_va, cs_err));
     }
     if !cs_desc.is_present() {
         return Err(X86Exception::segment_not_present(fault_va, cs_err));
     }
+    let old_cpl = ctx.ring();
     let new_cpl = if cs_desc.is_conforming() {
-        ctx.cpl
+        old_cpl
     } else {
         cs_desc.dpl()
     };
-    cs_loaded.seg.selector = target_cs.with_rpl(new_cpl).bits();
+    cs_loaded.seg.selector = target_cs.with_rpl(new_cpl);
 
-    let old_cpl = ctx.cpl;
     let old_rsp = ctx.gpr[reg::RSP];
     let old_ss = ctx.ss.selector;
     let old_cs = ctx.cs.selector;
@@ -875,7 +875,7 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
     let raw_target_rsp = if ist != 0 {
         read_tss_stack_ptr(ctx, mem, fault_va, 36 + (u64::from(ist) - 1) * 8, ext)?
     } else if new_cpl < old_cpl {
-        read_tss_stack_ptr(ctx, mem, fault_va, 4 + u64::from(new_cpl) * 8, ext)?
+        read_tss_stack_ptr(ctx, mem, fault_va, 4 + u64::from(new_cpl.number()) * 8, ext)?
     } else {
         old_rsp
     };
@@ -899,10 +899,10 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
         cursor = 8;
     }
     frame_buf[cursor..cursor + 8].copy_from_slice(&saved_rip.to_le_bytes());
-    frame_buf[cursor + 8..cursor + 16].copy_from_slice(&u64::from(old_cs).to_le_bytes());
+    frame_buf[cursor + 8..cursor + 16].copy_from_slice(&u64::from(old_cs.bits()).to_le_bytes());
     frame_buf[cursor + 16..cursor + 24].copy_from_slice(&old_rflags.to_le_bytes());
     frame_buf[cursor + 24..cursor + 32].copy_from_slice(&old_rsp.to_le_bytes());
-    frame_buf[cursor + 32..cursor + 40].copy_from_slice(&u64::from(old_ss).to_le_bytes());
+    frame_buf[cursor + 32..cursor + 40].copy_from_slice(&u64::from(old_ss.bits()).to_le_bytes());
 
     cs_loaded.precheck_accessed_write(ctx, mem, fault_va)?;
     write_idt_stack_frame(ctx, mem, new_rsp, new_cpl, &frame_buf[..frame_len])
@@ -924,7 +924,7 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
     if gate_type == 0x0e {
         ctx.rflags &= !RFLAGS_IF;
     }
-    ctx.set_cpl(new_cpl);
+    ctx.set_cpl(new_cpl.number());
     ctx.halted = false;
     ctx.interrupt_shadow = false;
     ctx.rip = entry_rip;
@@ -938,7 +938,7 @@ fn read_tss_stack_ptr<M: SoftMmuMemory>(
     tss_offset: u64,
     ext: u32,
 ) -> Result<u64, X86Exception> {
-    let tr_err = u32::from(ctx.tr.selector & 0xfffc) | ext;
+    let tr_err = ctx.tr.selector.error() | ext;
     if ctx.tr.is_unusable() || tss_offset.saturating_add(7) > u64::from(ctx.tr.limit) {
         return Err(X86Exception::invalid_tss(fault_va, tr_err));
     }

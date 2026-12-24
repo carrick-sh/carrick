@@ -1,0 +1,34 @@
+//! What can go wrong in this crate, and who notices.
+carrick_wire::mistakes! {
+    /// A block gets the version that its page has after the fetch, not before it (bug 1 of #4397).
+    LateVersion => ["carrick-soft-arm64 first_run" says "it called code that was gone"] only_on "aarch64-linux";
+    /// `IC IVAU` raises no version.
+    CodeChangeTellsNobody => ["carrick-soft-arm64 rewrite" says "it called code that was gone"] only_on "aarch64-linux";
+    /// If another CPU's `IC` comes while this one stores beside its own code, it takes that for its own.
+    OthersCodeCountsAsOwn => ["carrick-soft-arm64 rewrite_beside_store" says "it called code that was gone"] only_on "aarch64-linux";
+    /// An atomic instruction looks for its page among those that may be read.
+    AtomicsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an atomic wrote to it"] only_on "aarch64-linux";
+    /// The same for a pair of exclusives.
+    WindowsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an exclusive wrote to it"] only_on "aarch64-linux";
+    /// `TLBI` is only for the CPU that runs it.
+    FlushTellsNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
+    /// `TLBI` doesn't wait until the other CPUs have left their blocks.
+    FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
+    /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.
+    ExclusivesCompareValues => [
+        "carrick-soft-arm64 held" says "it stored after somebody else had",
+        "carrick-soft-arm64 stack" says "two had the same node"] only_on "aarch64-linux";
+    /// A window that the engine can't copy runs while the others do too.
+    WindowStopsNobody => [
+        "carrick-soft-arm64 long_ldxr" says "an add was lost",
+        "carrick-soft-arm64 store_vs_long" says "a store was lost"] only_on "aarch64-linux";
+    /// A store that runs in Rust happens once more some microseconds later.
+    SlowStoreTwice => ["carrick-soft-arm64 turns_simd" says "a second store wiped out the answer"] only_on "aarch64-linux";
+    /// The CPUs run one after the other, a block at a time.
+    CpusTakeTurns => ["carrick-soft-arm64 sb_plain" says "it has to go wrong, and never did"] only_on "aarch64-linux";
+    /// `DMB` does nothing.
+    BarrierDropped => ["carrick-soft-arm64 sb_dmb" says "both missed the other's store"] only_on "aarch64-linux";
+    /// A block goes, and a link to it still holds its memory.
+    LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
+    KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";
+}

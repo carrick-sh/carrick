@@ -33,6 +33,10 @@ pub enum Place {
     Counts(Count),
     /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
+    /// The same, and it goes to sleep now. It is in its queue already.
+    FallsAsleep,
+    /// Another CPU holds a spinlock that this one wants.
+    Spins,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -182,6 +186,7 @@ unsafe impl Platform for OneEach {
         park: impl FnOnce() -> bool,
     ) {
         OneEach::here_is(Place::HasToWait);
+        OneEach::here_is(Place::FallsAsleep);
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
@@ -254,7 +259,15 @@ impl RawLock for OwnLock {
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         // SAFETY: the caller's.
-        unsafe { self.0.hold_with(|_| spin_loop(), f) }
+        unsafe {
+            self.0.hold_with(
+                |_| {
+                    OneEach::here_is(Place::Spins);
+                    spin_loop()
+                },
+                f,
+            )
+        }
     }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.

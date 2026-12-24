@@ -846,6 +846,7 @@ pub fn plant(id: u32);                        // for the CPU layers' first lines
 - **A mistake runs in the company in which its test has passed,** so a test that two kinds of mistakes name runs healthy twice. The runner names each mistake that took more than 10 s alone, because it may only wait, and each one that says `only_waits` and ended sooner. Neither is an error: how long something takes depends on the host.
 - **If the runner itself breaks, it ends.** A program that can't be started, for example, ends it as soon as those beside it are done. A mistake whose test never ran is an error.
 - **`mistakes.sh miri`** tries what shows only under Miri, through `cargo miri test`, one after the other. The ordinary run leaves those out and says so.
+- **`mistakes.sh aarch64-linux`** tries what shows only on arm64 Linux, which is the soft arm64 CPU (#4682). A Mac has no such CPU and leaves them out.
 - **`mistakes.sh list`** tries none. It prints a line for each test that has to notice a mistake, with the words and the kind of CPU. The lines are sorted, so whoever moves the lists or their tests can compare two trees.
 - **`mistakes.sh LANE`** tries what a change in that lane can lose: the mistakes in its lists, and those that the tests in its crates have to notice. `carrick-ladder/src/lanes.rs` says which lane has which list, and a list in no lane or in two is an error. The last line says that it wasn't a whole run. CI, the Macs and landings plant all of them.
 - **A crate with many mistakes has a list for each source file,** `src/mistakes/sched.rs` for the hooks in `src/sched.rs`. `mistakes/mod.rs` puts them together. `wrong!` takes the name alone, whichever list it's in.
@@ -1404,7 +1405,7 @@ struct Start { pc: UserVa, sp: UserVa }
 struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&self, sp: UserVa, to: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E>; }
 ```
 
-- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` comes when a program looks for it.
+- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` came with slice 2, on x86-64 so far.
 - **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once with the machine's `Seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
 - **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
 - **It can run only if the file says so** (`PT_GNU_STACK`).
@@ -1465,7 +1466,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
   - *Linux's order isn't the man page's.* Every declaration with more than one error has it in its comment, as Linux showed it, and `carrick-guest-linux/tests/order.rs` asks Linux again on both CPUs. Whoever writes the call moves its rows to `carrick-ladder/tests/linux.rs`, where carrick answers them too.
   - *`name: Type | ERROR`* is for a type in `carrick-linux-abi` that not every number is one of (`FromArg`). *`name: Type`* is for one that every number is (`FromAnyArg`: flags that a call takes as they are, an exit code, a `Word`), for a `Place`, and for what has an error of its own, such as `LengthOf`. *`name(one, two): Type`* takes two registers, such as a buffer and its length.
   - *A `Place` is no error until somebody copies.* `read()` just gives it, and `get` and `put` answer EFAULT.
-  - *A page of a record that has no memory* ends the program, whatever the call does with the error (`NotCopied`). Whoever copies something longer, such as `writev`'s list, uses a `Transfer` of its own and says `.map_err(|why| not_copied(cx, why))?`. A bare `?` doesn't build. Only `execve`, which fills a space that nobody runs in yet, has another answer. Whoever writes fork adds a case to `a_place_without_memory_ends_the_program`: a child's first `get`, for which there is no page table.
+  - *A page of a record that has no memory* ends the program, whatever the call does with the error (`NotCopied`). Whoever copies something longer, such as `writev`'s list, uses a `Transfer` of its own and says `.map_err(|why| not_copied(cx, why))?`. A bare `?` doesn't build. Only `execve`, which fills a space that nobody runs in yet, has another answer. The same goes for a child's first `get`, for which there is no page table yet: `no_memory_for_a_childs_record`.
   - *Nobody goes around the declaration:* `clippy.toml` forbids `LinuxRegs::call`, because each time gives six arguments that nobody has read, and `UserRange::new`. The door and `args.rs` expect it, and so does whoever loads a program.
   - *A record that the call changes,* such as `ppoll`'s time: `let (left, back) = place.get_to_change(cx)?`, and later `back.put(cx, left)`. `back` can only be written.
   - *A place in the child's memory,* `clone`'s `child_tid`, is a `PlaceInTheChild`. The parent can't write to it.
@@ -1537,7 +1538,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `every_listed_program_ran` | `hello`, `edges`, `fault`, `calls` and `touches` do the same as on real Linux, each on a machine of its own with two CPUs. A program of the list either runs, or the test names it and says why not: `limits` makes a pipe of its own, and `lines` is for `against-docker` |
 | `a_program_that_must_fail_fails` | the comparison sees another status, another signal, other words, words that are missing, and another program's record |
 | `the_toy_beside_hello` | two kinds in one kernel |
-| `a_token_between_two_cpus` | `toy_meets`: as `toy_token`, but with the toy's call `MEET = 8`. The toy counts how often one CPU was told to wait for the token while the other was already on its way to hand it on, and both go on until that was 20 times. Only then can a gate that looks and queues in two holds lose the token. Passes and wakes are no measure: a million passes with tens of thousands of wakes had only some 5 such meetings on an M4, and some 17 on KVM |
+| `a_token_between_two_cpus` | `toy_meets`: as `toy_token`, but with the toy's call `MEET = 8`. The toy counts how often one CPU was told to wait for the token while the other was already on its way to hand it on, and both go on until that was 20 times. Only then can a gate that looks and queues in two holds lose the token. Whoever has to wait keeps the lock until the other one stands in line at it, so that one goes first (#4600). Passes and wakes are no measure: a million passes with tens of thousands of wakes had only some 5 such meetings on an M4, and some 17 on KVM |
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
@@ -1653,6 +1654,12 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
 
 *Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs, each on a host thread of its own.
+
+**What our table promises and the engine still lacks.** Such an instruction ends as `#UD`, and `SoftCpu::lacking` names it. `softcpu_level0` has the list, and fails if it isn't exact. 142 of the 2,478 kinds that the test tries are missing:
+
+- **99 kinds of MMX** (#4591).
+- **43 others:** string I/O; far calls, jumps and returns; `PUSH`, `POP`, `LFS` and `LGS` for FS and GS; `LSS`; `ENTER` with 16 bits; `PREFETCHW` with a register, which AMD's CPUs refuse too; and four leftovers of the first coprocessors.
+- **String instructions with FS or GS, or with addresses of 32 bits** (N14 in #4561). The list doesn't count these, because the same kinds work without that.
 
 ### 1.7c Clean (needs 1.7b, and comes before a kernel runs on it in slice 2)
 

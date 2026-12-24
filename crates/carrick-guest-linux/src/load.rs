@@ -1,7 +1,7 @@
 //! How a program gets into its space.
 use crate::LinuxRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program};
+use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program, Word};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Racy, StartError, check, must, stop, wrong};
@@ -16,7 +16,7 @@ pub struct Start {
 
 /// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
 /// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
-const ROOM: usize = 32 * PAGE;
+pub const ROOM: usize = 32 * PAGE;
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -106,7 +106,12 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let platform = <S::A as Arch>::Regs::PLATFORM;
-    let stack = FirstStack::new(what, program, platform, random).ok_or(StartError::NoMemory)?;
+    let mut can = <S::A as Arch>::Regs::can();
+    if wrong!(TheCpuCanDoNothing) {
+        can = can.and(Some(Word::ZERO));
+    }
+    let stack = FirstStack::new(what, program, platform, can, random);
+    let stack = stack.ok_or(StartError::NoMemory)?;
     let len = stack.len();
     let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
     let range = pages.and_then(|pages| hole(program, pages));

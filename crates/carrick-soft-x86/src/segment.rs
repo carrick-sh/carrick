@@ -13,14 +13,27 @@ use iced_x86::{Instruction, OpKind, Register};
 
 const RFLAGS_ZF: u64 = 1 << 6;
 
+/// How much somebody may do. The kernel has 0, and may do everything. A program has 3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ring(u8);
+impl Ring {
+    /// The lower two bits. There are no others.
+    pub const fn new(bits: u8) -> Ring {
+        Ring(bits & 3)
+    }
+    pub const fn number(self) -> u8 {
+        self.0
+    }
+}
+
 /// What a segment register holds: a place in the GDT or the LDT, and the rights of whoever asks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Selector(u16);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selector(u16);
 impl Selector {
-    pub(crate) const fn new(bits: u16) -> Selector {
+    pub const fn new(bits: u16) -> Selector {
         Selector(bits)
     }
-    pub(crate) const fn bits(self) -> u16 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
     /// It names nothing, whatever its rights are.
@@ -28,18 +41,18 @@ impl Selector {
         self.0 & !3 == 0
     }
     /// The ring that it asks for.
-    pub(crate) const fn rpl(self) -> u8 {
-        (self.0 & 3) as u8
+    pub(crate) const fn rpl(self) -> Ring {
+        Ring::new(self.0 as u8)
     }
-    pub(crate) const fn with_rpl(self, ring: u8) -> Selector {
-        Selector(self.0 & !3 | ring as u16 & 3)
+    pub(crate) const fn with_rpl(self, ring: Ring) -> Selector {
+        Selector(self.0 & !3 | ring.0 as u16)
     }
     /// As a fault names it.
     pub(crate) const fn error(self) -> u32 {
         (self.0 & !3) as u32
     }
     /// Where its descriptor begins, if its table has all of it: the GDT, or the LDT if there is one.
-    fn find(self, ctx: &SoftCpuContext, size: Size) -> Option<u64> {
+    fn find(self, ctx: &SoftCpuContext, size: Size) -> Option<DescriptorAt> {
         let (base, limit) = match self.0 & 4 {
             0 => (ctx.gdtr.base, u32::from(ctx.gdtr.limit)),
             _ if ctx.ldtr.is_unusable() => return None,
@@ -48,7 +61,18 @@ impl Selector {
         let (offset, last) = (u64::from(self.0 & !7), size as u64 - 1);
         let at = base.wrapping_add(offset);
         let inside = offset + last <= u64::from(limit);
-        (inside && is_canonical_va(at) && is_canonical_va(at.wrapping_add(last))).then_some(at)
+        let real = is_canonical_va(at) && is_canonical_va(at.wrapping_add(last));
+        (inside && real).then_some(DescriptorAt(at))
+    }
+}
+
+/// Where one half of a descriptor lies in the guest's memory.
+#[derive(Clone, Copy)]
+struct DescriptorAt(u64);
+impl DescriptorAt {
+    /// The half behind this one.
+    const fn upper(self) -> DescriptorAt {
+        DescriptorAt(self.0.wrapping_add(8))
     }
 }
 
@@ -95,8 +119,8 @@ impl Descriptor {
         }
     }
     /// The ring that it belongs to.
-    pub(crate) const fn dpl(self) -> u8 {
-        (self.0 >> 45) as u8 & 3
+    pub(crate) const fn dpl(self) -> Ring {
+        Ring::new((self.0 >> 45) as u8)
     }
     pub(crate) const fn is_present(self) -> bool {
         self.0 & 1 << 47 != 0
@@ -119,9 +143,9 @@ impl Descriptor {
     const fn is_readable(self) -> bool {
         self.is_code_or_data() && self.kind() & 0b1010 != 0b1000
     }
-    /// May somebody in ring `cpl` use it through this selector?
-    fn is_visible(self, cpl: u8, through: Selector) -> bool {
-        self.is_conforming() || self.dpl() >= cpl.max(through.rpl())
+    /// May somebody in this ring use it through this selector?
+    fn is_visible(self, from: Ring, through: Selector) -> bool {
+        self.is_conforming() || self.dpl() >= from.max(through.rpl())
     }
     /// The byte that the segment ends with.
     const fn limit(self) -> u32 {
@@ -135,7 +159,7 @@ impl Descriptor {
     /// What a register keeps of it. The base has 32 bits here.
     fn segment(self, sel: Selector) -> SoftSegment {
         SoftSegment {
-            selector: sel.bits(),
+            selector: sel,
             base: self.0 >> 16 & 0xff_ffff | self.0 >> 56 << 24,
             limit: self.limit(),
             ar: (self.0 >> 40 & 0xf0ff) as u32,
@@ -158,7 +182,7 @@ impl UpperHalf {
 pub(crate) struct LoadedSegment {
     pub(crate) desc: Descriptor,
     pub(crate) seg: SoftSegment,
-    at: u64,
+    at: DescriptorAt,
     unmarked: bool,
 }
 impl LoadedSegment {
@@ -169,7 +193,7 @@ impl LoadedSegment {
         va: u64,
     ) -> Result<(), X86Exception> {
         if self.unmarked {
-            check_system_write(ctx, mem, self.at, 8).map_err(|fault| fault.exception(va))?;
+            check_system_write(ctx, mem, self.at.0, 8).map_err(|fault| fault.exception(va))?;
         }
         Ok(())
     }
@@ -191,20 +215,20 @@ fn read_half<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
     va: u64,
-    at: u64,
+    at: DescriptorAt,
 ) -> Result<u64, X86Exception> {
     let mut bytes = [0; 8];
-    read_system_bytes(ctx, mem, at, &mut bytes).map_err(|fault| fault.exception(va))?;
+    read_system_bytes(ctx, mem, at.0, &mut bytes).map_err(|fault| fault.exception(va))?;
     Ok(u64::from_le_bytes(bytes))
 }
 fn write_half<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
     va: u64,
-    at: u64,
+    at: DescriptorAt,
     desc: Descriptor,
 ) -> Result<(), X86Exception> {
-    write_system_bytes(ctx, mem, at, &desc.0.to_le_bytes()).map_err(|fault| fault.exception(va))
+    write_system_bytes(ctx, mem, at.0, &desc.0.to_le_bytes()).map_err(|fault| fault.exception(va))
 }
 
 /// Reads what `sel` names, for the instruction at `va`. `error` is for the fault if there is nothing.
@@ -297,7 +321,7 @@ pub(crate) fn emulate_mov_segment<M: SoftMmuMemory>(
             Register::FS => ctx.fs,
             _ => ctx.gs,
         };
-        write_selector(ctx, mem, va, raw, Selector(seg.selector))?;
+        write_selector(ctx, mem, va, raw, seg.selector)?;
         ctx.rip = resume;
         return Ok(resume);
     }
@@ -307,7 +331,7 @@ pub(crate) fn emulate_mov_segment<M: SoftMmuMemory>(
     }
     let sel = read_selector(ctx, mem, va, raw)?;
     let seg = if sel.is_null() {
-        if to == Register::SS && (ctx.cpl == 3 || sel.rpl() != ctx.cpl) {
+        if to == Register::SS && (ctx.cpl == 3 || sel.rpl() != ctx.ring()) {
             return Err(X86Exception::general_protection(va, 0));
         }
         SoftSegment::null_stack(sel.rpl())
@@ -315,9 +339,9 @@ pub(crate) fn emulate_mov_segment<M: SoftMmuMemory>(
         let loaded = load_segment_descriptor(ctx, mem, va, sel, sel.error())?;
         let desc = loaded.desc;
         let fits = if to == Register::SS {
-            sel.rpl() == ctx.cpl && desc.dpl() == ctx.cpl && desc.is_writable_data()
+            sel.rpl() == ctx.ring() && desc.dpl() == ctx.ring() && desc.is_writable_data()
         } else {
-            desc.is_readable() && desc.is_visible(ctx.cpl, sel)
+            desc.is_readable() && desc.is_visible(ctx.ring(), sel)
         };
         if !fits {
             return Err(X86Exception::general_protection(va, sel.error()));
@@ -368,7 +392,7 @@ pub(crate) fn emulate_ask_segment<M: SoftMmuMemory>(
         Some(at) if !sel.is_null() => Some(Descriptor(read_half(ctx, mem, va, at)?)),
         _ => None,
     };
-    let desc = desc.filter(|desc| desc.is_visible(ctx.cpl, sel));
+    let desc = desc.filter(|desc| desc.is_visible(ctx.ring(), sel));
     let answer = match (op, desc) {
         (_, None) => None,
         (SensitiveOp::Lar, Some(desc)) => {
@@ -380,9 +404,7 @@ pub(crate) fn emulate_ask_segment<M: SoftMmuMemory>(
         (SensitiveOp::Lsl, Some(desc)) => {
             let has_limit = matches!(desc.system(), System::Ldt | System::Task | System::BusyTask);
             let upper = match sel.find(ctx, Size::Whole) {
-                Some(at) if has_limit => {
-                    Some(UpperHalf(read_half(ctx, mem, va, at.wrapping_add(8))?))
-                }
+                Some(at) if has_limit => Some(UpperHalf(read_half(ctx, mem, va, at.upper())?)),
                 _ => None,
             };
             (upper.is_some_and(UpperHalf::is_one)).then_some(desc.limit())
@@ -404,7 +426,7 @@ pub(crate) fn emulate_ask_segment<M: SoftMmuMemory>(
 /// A table or a task that somebody wants to load, and where its descriptor lies.
 struct LoadedSystem {
     desc: Descriptor,
-    at: u64,
+    at: DescriptorAt,
     seg: SoftSegment,
 }
 
@@ -421,7 +443,7 @@ fn load_system_descriptor<M: SoftMmuMemory>(
     // Not from the LDT.
     let at = (sel.find(ctx, Size::Whole).filter(|_| sel.0 & 4 == 0)).ok_or(wrong)?;
     let desc = Descriptor(read_half(ctx, mem, va, at)?);
-    let upper = UpperHalf(read_half(ctx, mem, va, at.wrapping_add(8))?);
+    let upper = UpperHalf(read_half(ctx, mem, va, at.upper())?);
     let mut seg = desc.segment(sel);
     seg.base |= upper.0 << 32;
     let fits = desc.system() == kind && upper.is_one() && seg.limit >= least;
@@ -448,7 +470,7 @@ pub(crate) fn emulate_lldt<M: SoftMmuMemory>(
     let sel = read_selector(ctx, mem, va, raw)?;
     ctx.ldtr = if sel.is_null() {
         SoftSegment {
-            selector: sel.bits(),
+            selector: sel,
             ..SoftSegment::unusable()
         }
     } else {

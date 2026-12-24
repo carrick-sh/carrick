@@ -13,22 +13,23 @@ use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
-    ReadyCount, Rlimit, SignalSet, TimeSpec, Umask,
+    ReadyCount, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::{Array, NoMemory, Pool, Ref, Sys};
-use carrick_sync::{At, Top};
+use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
+use core::mem::replace;
 
-/// How many descriptors a process may have: `RLIMIT_NOFILE`. 2.4 gives each process limits of its own, with `prlimit64`.
-/// These are the ones that the records in `carrick-ladder/native` were taken with.
-const OPEN_FILES: Rlimit = Rlimit {
-    soft: Limit(1024),
-    hard: Limit(524_288),
-};
 const STAYS: CloseOnExec = CloseOnExec(false);
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) open: Files<S>,
+    mask: Locked<Mask, ObjectL, S>,
+}
+struct Mask(Umask);
+impl Law for Mask {
+    /// Any will do.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
     /// For a program that the host starts. 0 is the null device, and can only be read. 1 and 2 can only be written. Each
@@ -53,10 +54,21 @@ impl<S: Sys> OfProcess<S> {
             let file = Ref::new(at, pool, OpenFile::new(what, access))?;
             open.open(at, file, any, STAYS).or(Err(NoMemory))?;
         }
-        Ok(OfProcess { open })
+        let mask = Locked::new(Mask(Umask::USUAL));
+        Ok(OfProcess { open, mask })
+    }
+    /// For a child, before its fork is committed: fork(2), umask(2).
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let open = self.open.copy_for_a_child(at)?;
+        let mut mask = self.mask.with(at, |now, _| now.0);
+        if wrong!(AChildHasTheUsualMask) {
+            mask = Umask::USUAL
+        }
+        let mask = Locked::new(Mask(mask));
+        Ok(OfProcess { open, mask })
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {
@@ -81,6 +93,8 @@ pub(crate) fn read<S: Sys>(
         What::Null => Ok(ByteCount::capped(0)),
         // Slice 3: standard input.
         What::Stream(_) => Err(Early::Unwritten),
+        // 2.5: `pipe2` and this come together. `access` has said already that nobody reads a writing end.
+        What::Reading(_) | What::Writing(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -142,7 +156,7 @@ pub(crate) fn dup<S: Sys>(
     me: &LinuxThread<S>,
     args: DupArgs,
 ) -> Result<Fd, Early> {
-    let (old, any) = (args.old.read()?, from(Fd::STDIN));
+    let (old, any) = (args.old.read()?, from(cx, me, Fd::STDIN));
     Ok(me.process.files.open.dup(&mut cx.at, old, any, STAYS)?)
 }
 arguments! {
@@ -187,12 +201,13 @@ fn dup_over<S: Sys>(
     new: Fd,
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
+    let below = me.process.start.open_files(&mut cx.at).soft;
     let open = &me.process.files.open;
-    Ok(open.dup_over(&mut cx.at, old, new, OPEN_FILES.soft, closes)?)
+    Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
-fn from(from: Fd) -> Numbers {
-    let below = OPEN_FILES.soft;
+fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
+    let below = me.process.start.open_files(&mut cx.at).soft;
     Numbers { from, below }
 }
 arguments! {
@@ -216,7 +231,7 @@ where
     let file = open.get(&mut cx.at, fd)?;
     Ok(match args.command.read()? {
         FileCommand::Dup(closes) => {
-            let numbers = from(args.with.read().read(Errno::EINVAL)?);
+            let numbers = from(cx, me, args.with.read().read(Errno::EINVAL)?);
             // From the limit on there is no number at all, and that isn't the same as none that is free (EMFILE).
             if !numbers.any() && !wrong!(NoSuchNumberIsNoneFree) {
                 return Err(Errno::EINVAL.into());
@@ -270,7 +285,8 @@ fn set_flags<S: Sys, C: Cpu>(
     let unwritten = match file.what() {
         What::Null if to.has(OpenFlag::DIRECT) => return Err(Errno::EINVAL.into()),
         What::Null => to.has(OpenFlag::NOATIME),
-        What::Stream(_) => {
+        // An output is a pipe to the program.
+        What::Stream(_) | What::Reading(_) | What::Writing(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
@@ -343,7 +359,7 @@ fn look<S: Sys>(
     asked: PollList,
     patience: Patience,
 ) -> Result<ReadyCount, Early> {
-    let range = asked.within(OPEN_FILES)?;
+    let range = asked.within(me.process.start.open_files(&mut cx.at))?;
     let mut all: Array<PollFd, S> = list(cx, range)?;
     let mut ready = 0u32;
     for one in all.iter_mut() {
@@ -371,17 +387,17 @@ fn look<S: Sys>(
     Ok(ReadyCount(ready))
 }
 arguments! {
-    pub(crate) unwritten struct UmaskArgs {
-        mask: Umask,
-    }
+    pub(crate) struct UmaskArgs { mask: Umask }
 }
 /// umask(2). It answers the mask from before.
 pub(crate) fn umask<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: UmaskArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: UmaskArgs,
 ) -> Result<Umask, Early> {
-    Err(Early::Unwritten)
+    let new = args.mask.read();
+    let mask = &me.process.files.mask;
+    Ok(mask.with(&mut cx.at, |now, _| replace(&mut now.0, new)))
 }
 
 /// `ppoll`'s own declaration has room for what it does with the time. This only has to build. Its name begins with `_`

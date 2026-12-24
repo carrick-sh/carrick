@@ -23,6 +23,10 @@
 mod call;
 mod errno;
 mod fd;
+#[deny(
+    missing_docs,
+    reason = "an embedder sees these through `carrick-linux`"
+)]
 mod features;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -44,10 +48,13 @@ pub use fd::{
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use payload::Payload;
-pub use pid::{ChildTid, Group, ParentTid, Pid, Tid, WaitKind, WaitsFor, Whom};
-pub use program::{BadProgram, Part, Program};
+pub use pid::{
+    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Tid, WaitKind, WaitOptions, WaitsFor,
+    Whom,
+};
+pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
-pub use signal::{Signal, SignalSet};
+pub use signal::{MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 

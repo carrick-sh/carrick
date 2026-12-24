@@ -499,6 +499,7 @@ const fn is_prefetch_mnemonic(m: Mnemonic) -> bool {
             | Mnemonic::Prefetcht0
             | Mnemonic::Prefetcht1
             | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetch
             | Mnemonic::Prefetchw
             | Mnemonic::Prefetchwt1
     )

@@ -31,6 +31,24 @@ fn whom_a_number_means() {
     assert_eq!(Group::made_by(pid(7)).maker().get(), 7);
 }
 #[test]
+fn what_a_fork_asks_of_clone() {
+    const SIGCHLD: u64 = 17;
+    const VM: u64 = 0x100;
+    for (raw, is_one) in [
+        (SIGCHLD, true),
+        // What is above says nothing.
+        (1 << 32 | SIGCHLD, true),
+        (1 << 63 | SIGCHLD, true),
+        (0, false),
+        (1 << 32, false),
+        (SIGCHLD - 1, false),
+        (SIGCHLD | VM, false),
+    ] {
+        let flags = CloneFlags::from_any_arg(raw);
+        assert_eq!(flags.is_a_fork(), is_one, "{raw:#x}");
+    }
+}
+#[test]
 fn a_process_or_a_thread_has_a_positive_number() {
     for (number, there, or_me) in [
         (0, None, Some(None)),

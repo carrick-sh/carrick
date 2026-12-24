@@ -256,6 +256,11 @@ impl Host {
     }
 }
 
+/// How often that has happened, over all CPUs. For a test that is itself in the kernel, and [`Host::counts`] for one outside.
+pub fn total(what: Count) -> u64 {
+    counts(&machine().ram, machine().record())[what as usize]
+}
+
 /// All that this CPU has sent is the host's from here on.
 ///
 /// It takes a lock, so a CPU that rings also sees what those did that rang before. No real doorbell promises that,

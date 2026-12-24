@@ -46,7 +46,13 @@ fn an_abandoned_child_leaves_nothing() {
 #[test]
 fn a_fork_without_memory_leaves_nothing() {
     let end = passes("a_fork_without_memory_leaves_nothing", 1);
-    println!("a fork can fail at {} places", end.out[1]);
+    let places = end.out[1];
+    println!("a fork can fail at {places} places");
+    // A change that gives a fork more to allocate, or less, changes this number too. The program hasn't touched its stack by
+    // then, so nothing is allocated for that. Nobody has read an Arm CPU's number yet.
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(places, 16, "at so many places a fork can fail")
+    }
 }
 #[test]
 fn a_container_ends_with_its_first_process() {
@@ -54,5 +60,9 @@ fn a_container_ends_with_its_first_process() {
 }
 #[test]
 fn a_container_ends_as_a_process_forks() {
-    passes("a_container_ends_as_a_process_forks", 200);
+    let end = passes("a_container_ends_as_a_process_forks", 200);
+    println!(
+        "a commit met {} ends by others and {} by the first process",
+        end.out[1], end.out[4]
+    );
 }

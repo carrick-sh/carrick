@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
         "carrick-linux-abi each_cpu_has_its_own_order" says "clone on arm64",
         "carrick-guest-linux every_call_of_the_slice_has_a_place" says "Clone's arguments"
     ];
+    /// `clone` for a fork, with something in the upper half of the register, is taken for another kind of `clone`.
+    UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
@@ -63,4 +65,24 @@ carrick_wire::mistakes! {
     ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
     /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
     AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
+    /// A program can hold SIGKILL back, or have it handled.
+    AnySignalCanBeHeldBack => [
+        "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+    /// `SIG_BLOCK` forgets which signals were held back before.
+    ABlockForgetsTheOthers => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
+    /// A program that asks which flags of an action there are hears that it has them all.
+    EveryActionFlagIsKept => ["carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+    /// A stack for signals may be too short for one.
+    AnyStackIsLongEnough => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
+    /// A thread is on its other stack although not a byte is free there.
+    AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// The limit that holds can be above the one that it can't go over.
+    SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
+    /// A program takes itself a higher limit than it was given.
+    AnybodyRaisesALimit => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
+    /// A program hears that its own headers aren't in memory. So it finds none of its thread's own variables.
+    NoProgramHeaders => [
+        "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
+        "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
 }

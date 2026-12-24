@@ -19,7 +19,7 @@ use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
 /// For a command and its payload. It's as much as one request may name, and a program with a C library needs about
 /// 440 KB of that.
-pub(crate) const ROOM: usize = index(MOST_BYTES as u64);
+pub const ROOM: usize = index(MOST_BYTES as u64);
 
 /// It never waits for a file or a program, so a stuck load can still be killed. It ends when the embedder
 /// wants the machine to stop. The machine is over once every program is, and each job has been reported.

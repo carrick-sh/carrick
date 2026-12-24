@@ -22,7 +22,7 @@ use crate::mmu::{
 };
 use crate::msr::{EFER_LMA, EFER_LME, EFER_SCE, MsrCapabilities, MsrIndex};
 use crate::segment::{
-    Selector, emulate_ask_segment, emulate_lldt, emulate_ltr, emulate_mov_segment,
+    Ring, Selector, emulate_ask_segment, emulate_lldt, emulate_ltr, emulate_mov_segment,
     load_segment_descriptor, write_selector,
 };
 
@@ -515,7 +515,7 @@ fn emulate_sldt_str<M: SoftMmuMemory>(
     } else {
         ctx.tr.selector
     };
-    write_selector(ctx, mem, va, raw, Selector::new(sel))?;
+    write_selector(ctx, mem, va, raw, sel)?;
     ctx.rip = resume;
     Ok(resume)
 }
@@ -596,7 +596,7 @@ fn emulate_sysret(
     }
 }
 
-fn clear_outer_data_segments(ctx: &mut SoftCpuContext, new_cpl: u8) {
+fn clear_outer_data_segments(ctx: &mut SoftCpuContext, new_cpl: Ring) {
     for seg in [&mut ctx.ds, &mut ctx.es, &mut ctx.fs, &mut ctx.gs] {
         if !seg.is_unusable() {
             let typ = seg.ar & 0xf;
@@ -657,7 +657,7 @@ fn emulate_iret<M: SoftMmuMemory>(
         return Err(X86Exception::general_protection(va, 0));
     }
     let (rpl, cs_err) = (cs_sel.rpl(), cs_sel.error());
-    if rpl < ctx.cpl {
+    if rpl < ctx.ring() {
         return Err(X86Exception::general_protection(va, cs_err));
     }
 
@@ -688,11 +688,11 @@ fn emulate_iret<M: SoftMmuMemory>(
     // SDM Vol. 2A `IRET` IA-32e Mode: NULL SS selector is permitted when returning to CPL < 3,
     // and forbidden (#GP(0)) when returning to CPL == 3.
     let (new_ss, ss_loaded) = if ss_sel.is_null() {
-        if rpl == 3 || (ss_sel.rpl() != rpl && ss_sel.bits() != 0) {
+        if rpl == Ring::new(3) || (ss_sel.rpl() != rpl && ss_sel.bits() != 0) {
             return Err(X86Exception::general_protection(va, 0));
         }
         let null = SoftSegment {
-            selector: ss_sel.bits(),
+            selector: ss_sel,
             ..SoftSegment::null_stack(rpl)
         };
         (null, None)
@@ -742,10 +742,10 @@ fn emulate_iret<M: SoftMmuMemory>(
     ctx.gpr[reg::RSP] = new_rsp;
     ctx.cs = new_cs;
     ctx.ss = new_ss;
-    if rpl > old_cpl {
+    if rpl > Ring::new(old_cpl) {
         clear_outer_data_segments(ctx, rpl);
     }
-    ctx.set_cpl(rpl);
+    ctx.set_cpl(rpl.number());
     ctx.halted = false;
     ctx.interrupt_shadow = false;
     Ok(new_rip)
