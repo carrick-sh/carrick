@@ -20,8 +20,8 @@ carrick_wire::mistakes! {
             says "Flush::wait returned early while reader had IF=0"
     ] only_on "x86_64";
     /// A thread's stack is mapped as if it stayed for ever. So a CPU that is asked to flush keeps the old one.
-    StacksAreGlobal => ["carrick-bare a_stack_takes_anothers_place"
-        says "it still sees the stack that was there before"] only_on "x86_64";
+    StacksAreGlobal => ["carrick-bare x86_stacks_arent_global"
+        says "of a thread's stack is global"] only_on "x86_64";
     /// A flush of the stacks looks for CPUs with a program's space, and those that have none forget nothing.
     NobodyFlushesStacks => ["carrick-cpu-x86 a_flush_of_the_stacks_leaves_nobody_out" says "safety violation"];
     /// A CPU doesn't say that it has the kernel's table, until it leaves its first program's. So a flush of the stacks
