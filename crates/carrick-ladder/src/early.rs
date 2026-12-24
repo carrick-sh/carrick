@@ -8,7 +8,7 @@
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
-use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux};
+use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
 use carrick_wire::wrong;
 
 /// What we have for one slice.
@@ -25,7 +25,8 @@ pub struct Early {
 /// Each slice that has records, and hasn't begun.
 pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
-/// The cases to which Linux says something else on arm64 than on x86-64.
+/// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
+/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0 is no mistake.
 pub const CPUS_DIFFER: &[&str] = &[
     "epoll-old",
     "getitimer-alarm",
@@ -123,7 +124,10 @@ impl Early {
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
-        cases.filter(move |case| case.spec().is_for(arch))
+        let must_pass = slice_2(arch).take(usize::from(wrong!(ACaseIsOnBothLists)));
+        cases
+            .filter(move |case| case.spec().is_for(arch))
+            .chain(must_pass)
     }
 }
 

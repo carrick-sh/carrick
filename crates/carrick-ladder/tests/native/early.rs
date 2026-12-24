@@ -44,7 +44,10 @@ fn what_must_pass_isnt_only_recorded() {
         let must: BTreeSet<&str> = slice_2(arch).map(|case| case.name).collect();
         let early = SLICES.iter().flat_map(|early| early.cases(arch));
         let both: Vec<_> = early.filter(|case| must.contains(case.name)).collect();
-        assert!(both.is_empty(), "{both:?}");
+        assert!(
+            both.is_empty(),
+            "these must pass, and are only recorded: {both:?}"
+        );
     }
 }
 
