@@ -12,11 +12,15 @@
 //!   turns: a turn may end between its load and its store.
 //! - **If the host has too few CPUs there is no race.** The row only checks its answers then, and says "NO RACE TRIED". In
 //!   CI, where `CI` is set, such a row fails.
+//! - **Most rows run on the host's own CPU too,** under `natively`. If one is right here and wrong there, the row asks for
+//!   something that Arm doesn't promise. If it's the other way round, the engine is wrong.
 //! - **A row that hangs is over in seconds,** and says how far each CPU got.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 mod machine;
+mod native;
 
+use carrick_soft_arm64::exception::Syndrome;
 use machine::{BASE, Machine, NODES, SH};
 use std::{
     hint,
@@ -65,7 +69,17 @@ enum Check {
 }
 use Check::*;
 
+/// Who runs the guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum On {
+    Engine,
+    /// The same, beside a load.
+    LoadedEngine,
+    Host,
+}
+
 struct Row {
+    on: On,
     name: &'static str,
     cpus: Vec<u64>,
     /// How many rounds one machine runs, and how often its CPUs must meet, in as many machines as it takes.
@@ -86,19 +100,28 @@ const LOSES_WITHIN: Duration = Duration::from_secs(30);
 const COUNT: u64 = 8;
 
 impl Row {
-    fn run(self, loaded: bool) {
+    fn run(mut self, on: On) {
         let _one = one();
+        self.on = on;
+        let loaded = on == On::LoadedEngine;
         let host = thread::available_parallelism().unwrap().get();
         let busy = if loaded { 2 * host } else { 0 };
         // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
-        let part = match (loaded, self.cpus.len()) {
+        let slower = match (loaded, self.cpus.len()) {
             (false, _) => 1,
             (true, 1 | 2) => 8,
             (true, _) => 40,
         };
+        // A real CPU keeps a word that others want for a long time. In `lock` the two met only 7 times in 400,000 rounds.
+        let rarer = if on == On::Host { 10 } else { 1 };
         let races = host >= self.cpus.len().max(2);
         if !races {
-            let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
+            let way = match on {
+                On::Engine => "",
+                On::LoadedEngine => "loaded::",
+                On::Host => "natively::",
+            };
+            let name = way.to_owned() + self.name;
             // Past the test harness, which would show it only for a row that fails.
             writeln!(
                 std::io::stderr(),
@@ -109,7 +132,7 @@ impl Row {
             assert!(!ci, "{name} can't race on {host} CPUs, and in CI it must");
         }
         let (rounds, want) = match races {
-            true => (self.rounds / part, (self.met / part).max(1)),
+            true => (self.rounds / slower, (self.met / slower / rarer).max(1)),
             false => (100, 0),
         };
         let quit = AtomicBool::new(false);
@@ -173,15 +196,21 @@ impl Row {
 
     /// One machine, from its start to its end: how often its CPUs met, and how much was wrong.
     fn once(&self, rounds: u64) -> Result<(u64, u64), String> {
-        let machine = Machine::new();
-        let node = |i: u64| NODES + 128 * i;
+        let machine = match self.on {
+            On::Engine | On::LoadedEngine => Machine::new(),
+            On::Host => Machine::native(),
+        };
+        let place = |i: u64| NODES + 128 * i;
+        let node = |i: u64| machine.seen(place(i));
         if self.check == Nodes {
             machine.put(SH, node(0));
-            (1..COUNT).for_each(|i| machine.put(node(i - 1), node(i)));
+            (1..COUNT).for_each(|i| machine.put(place(i - 1), node(i)));
         }
-        let said = machine
-            .run(&self.cpus, rounds)
-            .map_err(|why| format!("{}: {why}", self.says))?;
+        let said = match self.on {
+            On::Engine | On::LoadedEngine => machine.run(&self.cpus, rounds),
+            On::Host => machine.run_natively(&self.cpus, rounds),
+        };
+        let said = said.map_err(|why| format!("{}: {why}", self.says))?;
         let wrong: u64 = said.iter().map(|cpu| cpu.wrong).sum();
         let met = said.iter().map(|cpu| {
             if self.check == CutShort {
@@ -200,7 +229,7 @@ impl Row {
                     let i = (0..COUNT).find(|&i| node(i) == at);
                     let Some(i) = i else { break };
                     left[i as usize] -= 1;
-                    at = machine.get(at);
+                    at = machine.get(place(i));
                 }
                 left.iter().filter(|&&left: &&i32| left != 0).count() as u64
             }
@@ -217,6 +246,7 @@ macro_rules! rows {
             use super::*;
             $($(#[$about])* pub fn $name() -> Row {
                 Row {
+                    on: On::Engine,
                     name: stringify!($name),
                     cpus: vec![$(at!($label)),+],
                     rounds: $rounds,
@@ -226,11 +256,25 @@ macro_rules! rows {
                 }
             })+
         }
-        $(#[test] fn $name() { row::$name().run(false) })+
+        $(#[test] fn $name() { row::$name().run(On::Engine) })+
         mod loaded {
-            $(#[test] fn $name() { super::row::$name().run(true) })+
+            $(#[test] fn $name() { super::row::$name().run(super::On::LoadedEngine) })+
         }
     };
+}
+
+/// The rows that a program could run too. The others need EL1, but for `first_run`: it asks how the engine makes a block.
+macro_rules! natively {
+    ($($name:ident)+) => {
+        mod natively {
+            $(#[test] fn $name() { super::row::$name().run(super::On::Host) })+
+        }
+    };
+}
+natively! {
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
+    long_lse store_vs_ldxr store_vs_long stack held
+    rewrite rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
 
 /// Rounds of the rows whose CPUs wait for each other in each one.
@@ -250,6 +294,9 @@ rows! {
     /// The engine can't copy this window, so it stops the other CPU.
     long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
     long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
+    /// The engine has no register for the address in this one, so it takes the same way.
+    full_ldxr: [add_full add_ldxr], N, N / 10, Sum, "an add was lost";
+    full_full: [add_full add_full], N, N / 10, Sum, "an add was lost";
     long_lse: [add_long add_lse], N, N / 10, Sum, "an add was lost";
     store_vs_ldxr: [add_until store_check], MANY, N, Answers, "a store was lost";
     store_vs_long: [add_until_long store_check], MANY, N / 10, Answers, "a store was lost";
@@ -329,6 +376,70 @@ fn a_page_that_may_only_be_read() {
     let said = Machine::new().run(&[at!(read_only)], 1000).unwrap();
     assert_eq!(said[0].met, 0, "an atomic wrote to it");
     assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
+}
+
+/// The signal that Linux gives a program for this exception (Arm ARM D13.2.37 for the numbers).
+fn signal_for(exception: Syndrome) -> libc::c_int {
+    let (class, status) = (exception.0 >> 26, exception.0 & 0x3f);
+    match class {
+        // An abort. 0x21 is an alignment fault, and the rest is about pages.
+        0x20 | 0x24 if status == 0x21 => libc::SIGBUS,
+        0x20 | 0x24 => libc::SIGSEGV,
+        // The PC, and the stack.
+        0x22 | 0x26 => libc::SIGBUS,
+        0x3c => libc::SIGTRAP,
+        // Undefined, or a system register that the program may not use.
+        0 | 0x18 => libc::SIGILL,
+        _ => panic!("no program should get {exception:?}"),
+    }
+}
+/// The same programs on the engine and on the host's own CPU: the same instruction faults, with the same
+/// signal.
+#[test]
+fn faults_are_those_of_a_real_cpu() {
+    let mut wrong = Vec::new();
+    macro_rules! compare {
+        ($($name:ident: $signal:ident)+) => {$({
+            let (exception, at) = Machine::new().fault(at!($name));
+            let host = Machine::native().fault_natively(at!($name));
+            let all = format!("{}: {exception:x?} at {at:#x}, and the host: {host:x?}", stringify!($name));
+            println!("{all}");
+            if (signal_for(exception), at) != host || host.0 != libc::$signal {
+                wrong.push(all);
+            }
+        })+};
+    }
+    let _one = one();
+    compare! {
+        stack_load: SIGBUS
+        stack_store: SIGBUS
+        stack_byte: SIGBUS
+        stack_pair: SIGBUS
+        stack_vector: SIGBUS
+        stack_vectors: SIGBUS
+        stack_acquire: SIGBUS
+        stack_exclusive: SIGBUS
+        stack_window: SIGBUS
+        odd_acquire: SIGBUS
+        odd_release: SIGBUS
+        odd_exclusive: SIGBUS
+        odd_jump: SIGBUS
+        nothing_there: SIGSEGV
+        breakpoint: SIGTRAP
+        undefined: SIGILL
+        privileged: SIGILL
+    }
+    // These get to their end, which is undefined.
+    compare! {
+        stack_prefetch: SIGILL
+        stack_address: SIGILL
+        even_stack: SIGILL
+        odd_load: SIGILL
+    }
+    assert!(
+        wrong.is_empty(),
+        "another fault than on the host's CPU: {wrong:#?}"
+    );
 }
 
 /// A kick that is there already when somebody enters the CPU.
