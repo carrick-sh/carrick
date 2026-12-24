@@ -2623,7 +2623,9 @@ fn string_copy_chunk(
             return 0;
         }
         if reverse {
-            offset.strict_div(size).strict_add(1)
+            // The one that begins where the page does is the last.
+            let last = if wrong!(BackwardsLeavesThePage) { 2 } else { 1 };
+            offset.strict_div(size).strict_add(last)
         } else {
             left.strict_div(size)
         }

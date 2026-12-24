@@ -2560,6 +2560,61 @@ fn rep_copy_preserves_direction_overlap_and_fault_progress() {
     }
 }
 
+/// The engine copies as much at once as lies on one page. Backwards that ends where the page begins. Below it, in the machine's
+/// memory, lies a page that the program has nothing to do with.
+#[test]
+fn a_copy_backwards_stays_on_its_pages() {
+    const COUNT: usize = 24;
+    for (prefix, op, width) in [
+        (&[0xf3][..], 0xa4, 1),
+        (&[0xf3, 0x66], 0xa5, 2),
+        (&[0xf3], 0xa5, 4),
+        (&[0xf3, 0x48], 0xa5, 8),
+    ] {
+        // Once an element ends where a page begins, and once it lies across.
+        for skew in [0, width / 2] {
+            let code = [prefix, &[op]].concat();
+            let (mut cpu, mut mem, va) = setup_snippet(&code);
+            cpu.max_block_insns = 1;
+            let (from, to, other) = (0x2000_0000, 0x3000_0000, 0x4000_0000);
+            // In the machine's memory the other page is right below, and the program's next one isn't.
+            for (second, below) in [(from + 4096, other), (to + 4096, other + 4096)] {
+                mem.map_range(below, 4096, PagePerms::USER_RW);
+                mem.map_range(second, 4096, PagePerms::USER_RW);
+            }
+            for first in [from, to] {
+                mem.map_range(first, 4096, PagePerms::USER_RW);
+            }
+            let source: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+            mem.write_direct(from, &source);
+            mem.write_direct(to, &[0xee; 8192]);
+            mem.write_direct(other, &[0xdd; 8192]);
+            // Eight of them begin on the second page.
+            let last = 4096 + 7 * width + skew;
+            let ctx = cpu.context_mut();
+            ctx.gpr[reg::RSI] = from + last as u64;
+            ctx.gpr[reg::RDI] = to + last as u64;
+            ctx.gpr[reg::RCX] = COUNT as u64;
+            ctx.rflags |= 1 << 10;
+            let next_rip = va + code.len() as u64;
+            step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip });
+            let copied = last + width - COUNT * width..last + width;
+            let mut wanted = vec![0xee; 8192];
+            wanted[copied.clone()].copy_from_slice(&source[copied]);
+            let how = format!("{width} bytes at a time, {skew} of them across");
+            assert!(
+                mem.read_direct(other, 8192).unwrap() == [0xdd; 8192],
+                "it wrote to a page that isn't the program's: {how}"
+            );
+            assert!(
+                mem.read_direct(to, 8192).unwrap() == wanted,
+                "the copy isn't what it should be: {how}"
+            );
+            assert_eq!(cpu.context().gpr[reg::RCX], 0, "{how}");
+        }
+    }
+}
+
 #[test]
 fn rep_comparisons_terminate_and_restore_flags_on_fault() {
     for (prefix, value, count, zf) in [(0xf3, 1, 1, false), (0xf2, 0, 1, true)] {

@@ -998,7 +998,8 @@ impl SoftCpu {
             let dr7 = self.ctx.dr[7];
             let mut matched = 0u64;
             for (i, &at) in (0u32..).zip(&self.ctx.dr[..4]) {
-                let enabled = dr7 >> i.strict_mul(2) & 0x3 != 0;
+                let its_bits = i.strict_mul(if wrong!(BreakpointsShareABit) { 1 } else { 2 });
+                let enabled = dr7 >> its_bits & 0x3 != 0;
                 let rw_and_len = dr7 >> i.strict_mul(4).strict_add(16) & 0xf;
                 if enabled && rw_and_len == 0 && at == rip {
                     matched |= 1 << i;
