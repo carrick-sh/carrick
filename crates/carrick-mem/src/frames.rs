@@ -9,7 +9,7 @@ use crate::{
     heap::{Heap, Room},
     space::Front,
 };
-use carrick_arch::{Arch, Frame, PAGE};
+use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
     Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, order, wrong,
@@ -242,6 +242,10 @@ impl<S: Sys> Frames<S> {
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
         }
+    }
+    /// All that the machine has, whoever has them.
+    pub fn all(&self) -> Pages {
+        Pages(self.table.len())
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {

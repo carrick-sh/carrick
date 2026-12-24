@@ -6,6 +6,8 @@
 pub mod alone;
 pub mod barrier;
 #[cfg(not(target_os = "none"))]
+pub mod early;
+#[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]

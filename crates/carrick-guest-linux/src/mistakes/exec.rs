@@ -9,6 +9,13 @@ carrick_wire::mistakes! {
     NullsCount => ["carrick-ladder what_an_exec_refuses" says "as many bytes as there may be: -7"];
     /// A program without an argument gets an empty one, and it doesn't count.
     AnEmptyOneIsFree => ["carrick-ladder what_an_exec_refuses" says "one more without any argument: -8"];
+    /// Descriptors with close-on-exec are closed before the new program is there. Then there is none, and they are gone.
+    ClosesTooEarly => ["carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing"
+        says "[5, -12, -9"];
+    /// There is no memory for the new program, and the old one ends, as if one of its own pages had none.
+    TheNewOnesNeedEndsTheOld => [
+        "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "how: OutOfMemory",
+        "carrick-guest-linux exec::tests::whose_page_it_is_decides" says "and not with fewer"];
     /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
     OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
 }

@@ -103,11 +103,15 @@ where
     }
     let file = look_up(&files, path)?;
     let told = lists.measure(cx, path)?;
+    if wrong!(ClosesTooEarly) {
+        me.process.files.open.close_for_exec(&mut cx.at)
+    }
     let (space, start) = new_program(cx, &file, &lists, told)?;
 
     let sole = cx.narrow().or(Err(Early::Dying))?;
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
+    me.process.files.open.close_for_exec(&mut cx.at);
     *cx.regs() = UserRegs::start(start.pc, start.sp);
     if !wrong!(OldVectorsStay) {
         cx.extra(|extra| *extra = Default::default())
@@ -132,6 +136,9 @@ where
     let mut strings = Again::new(&cx.space, lists, told);
     let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
     let start = start.map_err(|why| match why {
+        Failed::New(_) if wrong!(TheNewOnesNeedEndsTheOld) => {
+            not_copied(cx, AccessError::NoMemory).into()
+        }
         Failed::New(why) => not_started(why),
         Failed::Old(why) => not_copied(cx, why).into(),
     })?;
@@ -367,3 +374,6 @@ impl<S: Sys> Strings<S> for Again<'_, S> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -249,6 +249,28 @@ fn strings_that_change_meanwhile_do_no_harm() {
     }
 }
 
+/// From these it works out how far it was moved, and then it changes the addresses in its own memory.
+#[test]
+fn a_moved_program_hears_where_it_is() {
+    let whole = load(RX, 0, 0, 2 * P, 2 * P);
+    let mut header = header(P, 1);
+    let mut look = |kind| {
+        header.kind = kind;
+        let file = file(&header, &[whole], &dumps());
+        let program = Program::parse(&file, OURS).map(|program| program.entry.get());
+        let entry = program.ok()?;
+        let aux = ours(&file, &[], &[]).read().aux;
+        assert_eq!(aux[&AuxKey::ENTRY.0], entry, "its first instruction");
+        let headers = entry - P + HEADER as u64;
+        assert_eq!(aux[&AuxKey::PHDR.0], headers, "its headers");
+        // That's for an interpreter, and it has none.
+        assert_eq!(aux[&AuxKey::BASE.0], 0);
+        Some(entry - P)
+    };
+    assert_eq!(look(FileKind::MOVABLE), Some(1 << 46));
+    assert_eq!(look(FileKind::FIXED), None, "it would be at 0");
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

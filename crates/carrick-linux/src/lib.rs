@@ -41,7 +41,8 @@ pub struct Program {
     /// Where the program and its children find it again, such as `/bin/hello`. It also hears this itself (`AT_EXECFN`).
     /// If it's empty, nobody can run it a second time.
     pub path: CString,
-    /// A static ELF file for this CPU, at fixed addresses. Nothing else runs yet.
+    /// A static ELF file for this CPU. It may be one that can go anywhere. One that wants an interpreter doesn't run yet.
+    /// With the strings below and all that it [brings](Program::brings) it has to fit into 1 MiB.
     pub file: Vec<u8>,
     /// The first is the program's own name.
     pub args: Vec<CString>,

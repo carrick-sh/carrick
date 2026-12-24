@@ -1,7 +1,7 @@
 {
   "program": "forkcow",
   "arch": "x86_64",
-  "program_sha256": "5e88893fe20d67887963f8786c9b71ddcb46797692256f7962c96bfc78f04ec7",
+  "program_sha256": "5d7c8032540e5c2767495b53a21a5d0b004d91afe69837badf4339cb01574572",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

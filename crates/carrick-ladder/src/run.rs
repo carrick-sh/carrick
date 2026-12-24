@@ -25,7 +25,7 @@ pub fn launch(spec: &Spec, args: &[&str]) -> LaunchSpec {
 fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     let file = file(spec);
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Std => linux(features, file, spec.name, args),
+        ProgramKind::Linux | ProgramKind::Std(_) => linux(features, file, spec.name, args),
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
     }
 }

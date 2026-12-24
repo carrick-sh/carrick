@@ -29,6 +29,7 @@ pub enum Call {
     Write,
     Writev,
     Close,
+    CloseRange,
     Fstat,
     Dup,
     /// Only x86-64 has it.
@@ -133,6 +134,7 @@ pub mod x86_64 {
         SYS_PRLIMIT64 = 302 => Prlimit64,
         SYS_GETRANDOM = 318 => Getrandom,
         SYS_RSEQ = 334 => Rseq,
+        SYS_CLOSE_RANGE = 436 => CloseRange,
     }
     /// Highest address accepted by zero-length `write` on Linux x86-64 (one page below `2^47`):
     /// `edges` observed `write(1, 0x7fff_ffff_f000, 0) == 0` and
@@ -203,6 +205,7 @@ pub mod aarch64 {
         SYS_PRLIMIT64 = 261 => Prlimit64,
         SYS_GETRANDOM = 278 => Getrandom,
         SYS_RSEQ = 293 => Rseq,
+        SYS_CLOSE_RANGE = 436 => CloseRange,
     }
     /// End of user space (`2^48`) on Linux arm64: `edges` observed `write(1, 1 << 48, 0) == 0`
     /// and `write(1, 1 << 49, 0) == -EFAULT` on Linux 7.0.0-1020-azure (`ubuntu-24.04-arm`).

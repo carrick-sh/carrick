@@ -74,6 +74,7 @@ static FILE: LazyLock<Vec<u8>> = LazyLock::new(|| {
 const X86: bool = cfg!(target_arch = "x86_64");
 const WRITE: u64 = if X86 { 1 } else { 64 };
 const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
+const GETRANDOM: u64 = if X86 { 318 } else { 278 };
 /// How long the program's own buffer is, and where it ends. Behind it there is a hole. No stream holds as much, so
 /// whoever writes all of it waits for the host in between.
 const LEN: u64 = 20 * PAGE as u64;
@@ -117,6 +118,15 @@ fn write(fd: u64, at: u64, len: u64) -> Call {
         len,
     }
 }
+/// Asks for `len` random bytes.
+fn getrandom(at: u64, len: u64, flags: u64) -> Call {
+    Call {
+        n: GETRANDOM,
+        fd: at,
+        at: len,
+        len: flags,
+    }
+}
 impl Call {
     /// What comes out if it has this answer.
     fn bytes(&self, answer: i64) -> Vec<u8> {
@@ -129,6 +139,9 @@ impl Call {
 }
 const EBADF: i64 = -9;
 const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
+#[cfg(target_arch = "x86_64")]
+const EPERM: i64 = -1;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -459,6 +472,188 @@ fn a_write_to_nowhere_looks_at_nothing() {
     ])]);
 }
 
+/// So many bytes are there, and then comes a hole. The program asks for one more, and for many more.
+fn random_holes(there: impl IntoIterator<Item = u64>) -> Vec<(Call, i64)> {
+    let more = |there| [there + 1, 2 * LEN, 1 << 40, u64::MAX].map(|len| (there, len));
+    let all = there.into_iter().flat_map(more);
+    all.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64))
+        .collect()
+}
+/// Holes that aren't behind a multiple of 512 bytes. There Linux has given all of them on x86-64, and up to 9 fewer on
+/// arm64: of 16, all if it was asked for 17, and 8 if for more. We don't count on the 9. The test takes any loss of
+/// less than 16, and refuses a call that gives nothing.
+const ODD: [u64; 9] = {
+    const P: u64 = PAGE as u64;
+    [1, 8, 16, 33, 511, 513, P - 1, P + 1, 5000]
+};
+/// Up to a hole, the program gets the bytes and hears how many. `write` isn't like that.
+#[test]
+fn random_bytes_stop_at_a_hole() {
+    const P: u64 = PAGE as u64;
+    let holes = random_holes([512, 1024, P, 2 * P, LEN]);
+    let others = [
+        (getrandom(*END, 1, 0), EFAULT),
+        (getrandom(0, 1, 0), EFAULT),
+        (getrandom(KERNELS, 1, 0), EFAULT),
+        // Nothing to look at, but the place has to be the program's.
+        (getrandom(*END, 0, 0), 0),
+        (getrandom(0, 0, 0), 0),
+        (getrandom(KERNELS, 0, 0), EFAULT),
+        (getrandom(*END - LEN, LEN, 0), LEN as i64),
+    ];
+    everywhere([Case::into_nothing(&[&holes[..], &others].concat())]);
+}
+/// How many it gives before an odd hole depends on how the CPU copies. It's never more than there are.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_may_lose_a_few_random_bytes() {
+    let all = random_holes(ODD);
+    let mut asks = natively::command(&Case::into_nothing(&all));
+    let got = asks.output().expect("Linux runs it").stderr;
+    let got = String::from_utf8(got).expect("numbers");
+    let got: Vec<i64> = got.lines().map(|n| n.parse().expect("a number")).collect();
+    assert_eq!(got.len(), all.len());
+    for (answer, (call, there)) in got.iter().zip(&all) {
+        let fine = *answer > 0 && (there - 15..=*there).contains(answer);
+        assert!(fine, "{answer} of {there}, asked for {:#x}", call.at);
+    }
+}
+/// Any flag that Linux has, but not all of them together. The flags come before the place, and only their low half counts.
+#[test]
+fn random_bytes_of_any_kind() {
+    let good = (0..6).chain([1 << 32, 1 << 32 | 1]).map(|flags| (flags, 8));
+    let bad = [6, 7, 8, 0x10, 0x8000_0000, 1 << 32 | 8, u64::MAX].map(|flags| (flags, EINVAL));
+    let all = good.chain(bad).flat_map(|(flags, answer)| {
+        let nowhere = if answer == EINVAL { EINVAL } else { EFAULT };
+        [
+            (getrandom(*END - 8, 8, flags), answer),
+            (getrandom(KERNELS, 8, flags), nowhere),
+        ]
+    });
+    everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
+}
+#[cfg(target_arch = "x86_64")]
+const SET_GS: u64 = 0x1001;
+#[cfg(target_arch = "x86_64")]
+const SET_FS: u64 = 0x1002;
+/// arch_prctl(2), which arm64 hasn't got.
+#[cfg(target_arch = "x86_64")]
+fn arch_prctl(code: u64, at: u64) -> Call {
+    Call {
+        n: 158,
+        fd: code,
+        at,
+        len: 0,
+    }
+}
+/// What a program has set it reads back, and writes it out. And the CPU goes by it, each segment by its own.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_program_sets_its_thread_pointers() {
+    const GET_FS: u64 = 0x1003;
+    const GET_GS: u64 = 0x1004;
+    let here = *END - 8;
+    let ask = arch_prctl;
+    let top = carrick_arch::UserVa::END;
+    let mut calls = Vec::new();
+    let mut said = Vec::new();
+    let mut now = [0u64; 2];
+    let mut look = |calls: &mut Vec<_>, now: &[u64; 2]| {
+        for (get, value) in [(GET_FS, now[0]), (GET_GS, now[1])] {
+            calls.extend([(ask(get, here), 0), (write(1, here, 8), 8)]);
+            said.extend(carrick_wire::bytes_of(&value));
+        }
+    };
+    look(&mut calls, &now);
+    for (which, set) in [(0, SET_FS), (1, SET_GS)] {
+        for to in [0x1234_5678, 1, here, top - 1, 0] {
+            calls.push((ask(set, to), 0));
+            now[which] = to;
+            look(&mut calls, &now);
+        }
+        // Only the low half is the code.
+        calls.push((ask(1 << 32 | set, 0x5000 + set), 0));
+        now[which] = 0x5000 + set;
+        // Nothing of the kernel's, and then it stays as it was.
+        calls.extend([1 << 63, u64::MAX].map(|to| (ask(set, to), EPERM)));
+        look(&mut calls, &now);
+    }
+    for code in [0, 1, 0x1000, 0x1005, 0x1_0000_0000, u64::MAX] {
+        calls.extend([here, KERNELS].map(|at| (ask(code, at), EINVAL)));
+    }
+    for get in [GET_FS, GET_GS] {
+        calls.extend([0, KERNELS, *END, *END - 4].map(|at| (ask(get, at), EFAULT)));
+    }
+    let [fs, gs] = [*END - LEN, *END - LEN + 5];
+    let set = |code, to| format!("call:9e,{code:x},{to:x}");
+    let through = [set(SET_FS, fs), set(SET_GS, gs)];
+    let through = through.into_iter().chain(["fs:8".into(), "gs:8".into()]);
+    everywhere([
+        Case {
+            out: Out::Bytes(said),
+            ..Case::into_nothing(&calls)
+        },
+        Case {
+            out: Out::Bytes([fs, gs].map(|base| write(1, base + 8, 8).bytes(8)).concat()),
+            err: "0\n0\n".to_owned(),
+            ..Case::asks(through)
+        },
+    ]);
+}
+/// Our user half ends a page below 2^47. Linux's ends there too, unless the CPU has five levels of page tables: then it's
+/// much larger, and a thread pointer may be there. A program of ours has nothing to put one there for.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn no_thread_pointer_is_behind_the_user_half() {
+    let top = carrick_arch::UserVa::END;
+    let all = |answer| {
+        let places = [SET_FS, SET_GS].map(|set| [top, 1 << 47].map(|to| arch_prctl(set, to)));
+        let calls = places.into_iter().flatten().map(|call| (call, answer));
+        Case::into_nothing(&calls.collect::<Vec<_>>())
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let got = natively::command(&all(0)).output().expect("Linux runs it");
+        let got = String::from_utf8(got.stderr).expect("numbers");
+        let either = [EPERM, 0].map(|answer| all(answer).err);
+        assert!(either.contains(&got), "Linux's answers: {got:?}");
+    }
+    carrick::check(vec![all(EPERM)]);
+}
+/// It asks for so many random bytes in front of others, and then writes all of them out.
+const RANDOM: usize = 5000;
+fn random_and_others() -> Case {
+    let (at, len) = (*END - LEN, RANDOM as u64);
+    let all = [
+        (getrandom(at, len, 0), len as i64),
+        (write(1, at, 2 * len), 2 * len as i64),
+    ];
+    Case {
+        out: Out::Any(2 * RANDOM),
+        ..Case::into_nothing(&all)
+    }
+}
+/// Every byte that was asked for has changed, and none behind them.
+fn are_random(who: &str, out: &[u8]) {
+    let before = write(1, *END - LEN, 0).bytes(out.len() as i64);
+    let (random, others) = out.split_at(RANDOM);
+    assert!(others == &before[RANDOM..], "{who} wrote behind the end");
+    // One in 256 is as it was, so about 20.
+    let same = random.iter().zip(&before).filter(|(a, b)| a == b).count();
+    assert!(same < 100, "{who} left {same} bytes as they were");
+    let mut parts: Vec<_> = random.chunks_exact(16).collect();
+    let all = parts.len();
+    parts.sort();
+    parts.dedup();
+    assert_eq!(parts.len(), all, "{who} gave the same 16 bytes twice");
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_fills_a_buffer_with_random_bytes() {
+    let got = natively::command(&random_and_others()).output();
+    are_random("Linux", &got.expect("Linux runs it").stdout);
+}
+
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
 fn unknown() -> Case {
     let numbered = |n| Call { n, ..good(5, 5) };
@@ -579,7 +774,24 @@ mod on_carrick {
     };
 
     /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 3] = [Named::Write, Named::ExitGroup, Named::Execve];
+    const WRITTEN: [Named; 16] = [
+        Named::Write,
+        Named::Writev,
+        Named::Read,
+        Named::Close,
+        Named::CloseRange,
+        Named::Fstat,
+        Named::Dup,
+        Named::Dup2,
+        Named::Dup3,
+        Named::Fcntl,
+        Named::Poll,
+        Named::Ppoll,
+        Named::Getrandom,
+        Named::ArchPrctl,
+        Named::ExitGroup,
+        Named::Execve,
+    ];
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -707,13 +919,26 @@ mod on_carrick {
                 len: 0,
             });
             let all: Vec<_> = asked.map(|call| (call, ENOSYS)).collect();
-            assert_eq!(all.len(), CALLS.len() - WRITTEN.len());
+            let there = |call| CALLS.iter().any(|(_, one)| *one == call);
+            let written = WRITTEN.iter().filter(|call| there(**call)).count();
+            assert_eq!(all.len(), CALLS.len() - written);
             for (which, kernel) in [("as it ships", &SHIPS), ("with a toy", &BOTH)] {
                 let machine = start(kernel, None);
                 runs(&machine, &Case::into_nothing(&all));
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
+            }
+            // What a call can be asked for, and nobody has written it yet.
+            #[cfg(target_arch = "x86_64")]
+            {
+                let codes = [0x1011, 0x1012, 0x1021, 0x1022, 0x1024, 0x5005];
+                let (n, at, len) = (158, 0, 0);
+                let asked = codes.map(|fd| (Call { n, fd, at, len }, ENOSYS));
+                let machine = machine();
+                runs(&machine, &Case::into_nothing(&asked));
+                let counted = stop(machine).kernel[Count::UnknownCall as usize];
+                assert_eq!(counted, 6, "codes of arch_prctl were counted");
             }
         })
     }
@@ -804,44 +1029,50 @@ mod on_carrick {
             stop(machine);
         })
     }
+    /// A fixed program that starts at 0x40_0000.
+    fn file_header(segments: u16) -> FileHeader {
+        FileHeader {
+            ident: Ident::ELF64,
+            kind: FileKind::FIXED,
+            machine: if X86 {
+                Machine::X86_64
+            } else {
+                Machine::AARCH64
+            },
+            version: 1,
+            entry: Address(0x40_0000),
+            segments: FileOffset(size_of::<FileHeader>() as u64),
+            sections: FileOffset(0),
+            flags: 0,
+            own_len: size_of::<FileHeader>() as u16,
+            segment_len: size_of::<Segment>() as u16,
+            segment_count: segments,
+            section_len: 0,
+            section_count: 0,
+            section_names: 0,
+        }
+    }
+    /// 16 bytes that a program can run.
+    fn segment_at(at: u64) -> Segment {
+        Segment {
+            kind: SegmentKind::LOAD,
+            flags: SegmentFlags(5),
+            offset: FileOffset(at % PAGE as u64),
+            address: Address(at),
+            physical: Address(at),
+            file_len: 16,
+            memory_len: 16,
+            align: PAGE as u64,
+        }
+    }
     /// The embedder can tell this from a bad program: Linux may run it, so we want to hear of the first one.
     #[test]
     fn a_shared_page_has_its_own_error() {
         let two = |second: u64| {
-            let segment = |at| Segment {
-                kind: SegmentKind::LOAD,
-                flags: SegmentFlags(5),
-                offset: FileOffset(at % PAGE as u64),
-                address: Address(at),
-                physical: Address(at),
-                file_len: 16,
-                memory_len: 16,
-                align: PAGE as u64,
-            };
-            let header = FileHeader {
-                ident: Ident::ELF64,
-                kind: FileKind::FIXED,
-                machine: if X86 {
-                    Machine::X86_64
-                } else {
-                    Machine::AARCH64
-                },
-                version: 1,
-                entry: Address(0x40_0000),
-                segments: FileOffset(size_of::<FileHeader>() as u64),
-                sections: FileOffset(0),
-                flags: 0,
-                own_len: size_of::<FileHeader>() as u16,
-                segment_len: size_of::<Segment>() as u16,
-                segment_count: 2,
-                section_len: 0,
-                section_count: 0,
-                section_names: 0,
-            };
             let mut file = vec![0; PAGE];
             let mut to = Writer::new(&mut file);
-            to.put(&header).expect("room");
-            to.put(&[segment(0x40_0000), segment(second)])
+            to.put(&file_header(2)).expect("room");
+            to.put(&[segment_at(0x40_0000), segment_at(second)])
                 .expect("room");
             file
         };
@@ -868,6 +1099,48 @@ mod on_carrick {
                 Err(Error::NotStarted(StartError::BadProgram)) => {}
                 other => panic!("nothing is no payload: {other:?}"),
             }
+            stop(machine);
+        })
+    }
+    /// Its file says that it begins at 0, where nothing may be. Its code finds its text from where it is itself.
+    #[test]
+    fn a_program_goes_anywhere() {
+        const SAYS: &[u8; 14] = b"here as there\n";
+        #[cfg(target_arch = "x86_64")]
+        // lea rsi, [rip + 29]; mov edi, 1; mov edx, 14; mov eax, 1; syscall; mov edi, 7; mov eax, 231; syscall
+        const CODE: &[u8] = b"\x48\x8d\x35\x1d\x00\x00\x00\xbf\x01\x00\x00\x00\xba\x0e\x00\x00\x00\
+            \xb8\x01\x00\x00\x00\x0f\x05\xbf\x07\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05";
+        #[cfg(target_arch = "aarch64")]
+        // adr x1, .+32; mov x0, 1; mov x2, 14; mov x8, 64; svc 0; mov x0, 7; mov x8, 94; svc 0
+        const CODE: &[u8] = b"\x01\x01\x00\x10\x20\x00\x80\xd2\xc2\x01\x80\xd2\x08\x08\x80\xd2\
+            \x01\x00\x00\xd4\xe0\x00\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4";
+        let code = [CODE, SAYS].concat();
+        let front = size_of::<FileHeader>() + size_of::<Segment>();
+        let len = (front + code.len()) as u64;
+        let header = FileHeader {
+            kind: FileKind::MOVABLE,
+            entry: Address(front as u64),
+            ..file_header(1)
+        };
+        let whole = Segment {
+            file_len: len,
+            memory_len: len,
+            ..segment_at(0)
+        };
+        let mut file = vec![0; front];
+        let mut to = Writer::new(&mut file);
+        to.put(&header).expect("room");
+        to.put(&whole).expect("room");
+        file.extend(code);
+        alone(move || {
+            let machine = machine();
+            let case = Case {
+                out: Out::Any(0),
+                ..Case::asks([""; 0])
+            };
+            let got = run(&machine, spec(&file, &case)).expect("it runs");
+            assert_eq!((got.end.how, got.end.code), (How::Exited, 7));
+            assert_eq!(got.stdout.bytes, SAYS);
             stop(machine);
         })
     }
@@ -934,6 +1207,40 @@ mod on_carrick {
                 gone(&two, own, "the first program's key");
                 gone(&two, next, "the key before this one");
             }
+        })
+    }
+    /// Wherever the hole is, the program gets all that are before it.
+    #[test]
+    fn a_hole_costs_no_random_byte() {
+        check(vec![Case::into_nothing(&random_holes(ODD))]);
+    }
+    /// The longest that the kernel takes, and one byte more. A program doesn't mind what is behind its last part.
+    #[test]
+    fn a_program_as_long_as_a_request() {
+        let mut long = FILE.clone();
+        let short = spec(&long, &random_and_others()).payload.len();
+        let most = carrick_wire::MOST_BYTES as usize - size_of::<carrick_wire::Command>();
+        long.resize(long.len() + most - short, 0);
+        alone(move || {
+            let machine = machine();
+            let run = |file: &[u8]| run(&machine, spec(file, &random_and_others()));
+            let got = run(&long).expect("it runs");
+            are_random("carrick", &got.stdout.bytes);
+            long.push(0);
+            match run(&long) {
+                Err(Error::TooBig { most: says }) => assert_eq!(says, most),
+                other => panic!("a byte too many: {other:?}"),
+            }
+            stop(machine);
+        })
+    }
+    #[test]
+    fn a_buffer_full_of_random_bytes() {
+        alone(|| {
+            let machine = machine();
+            let got = run(&machine, spec(&FILE, &random_and_others())).expect("it runs");
+            stop(machine);
+            are_random("carrick", &got.stdout.bytes);
         })
     }
     /// All of a machine's chance comes from its seed, and a program never sees the seed.

@@ -104,7 +104,7 @@ const SLICE: [&str; 3] = [
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list rseq prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
      rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack execve",
-    "fork pipe tkill get_robust_list",
+    "fork pipe tkill get_robust_list close_range",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];
@@ -125,7 +125,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (42, 37));
+    assert_eq!((slice.len(), on_arm.len()), (43, 38));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

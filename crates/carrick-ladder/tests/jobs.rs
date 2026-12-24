@@ -255,6 +255,32 @@ fn a_program_that_gives_way_keeps_its_registers() {
         busy.host.wait_for_the_end()
     })
 }
+/// One CPU, and one of its programs computes for ever. Ten others end beside it, and the host hears at once that their
+/// outputs are closed, and that they are over. Nothing else would ring for that.
+#[test]
+fn an_end_is_heard_beside_a_program_that_computes() {
+    alone("an_end_is_heard_beside_a_program_that_computes", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        launch(&mut host, 1, [0; 3], &code(&COMPUTE));
+        slow.serve_until(&mut host, 1, News::Loaded);
+        for job in 2..12 {
+            launch(&mut host, job, [0, 1, 2], &code(&COMPUTE));
+            slow.serve_until(&mut host, job, News::Loaded);
+            kill(&mut host, job);
+            slow.serve_until(&mut host, job, KILLED);
+            while !slow.open.is_empty() {
+                let asked = host.next_request().expect("one program goes on");
+                slow.take(&mut host, asked)
+            }
+        }
+        assert_eq!(slow.closed.len(), 20, "each had two outputs");
+        assert!(!slow.news.contains(&(1, KILLED)), "it goes on");
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
 /// The one CPU of a machine whose programs all [compute](COMPUTE). It is held in one of them whenever the test
 /// says something.
 struct Busy {
@@ -1137,7 +1163,7 @@ impl Crowd {
 fn kills_at_any_time() {
     const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
     // Miri takes long to go through it all.
-    const RAM: usize = if cfg!(miri) { 12 << 20 } else { 64 << 20 };
+    const RAM: usize = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
             // Each stream has one page. In a longer one no writer would wait for room, and be killed there.
@@ -1180,7 +1206,7 @@ fn kills_at_any_time() {
 struct Hoarder<S: Sys>(Toy<S>);
 const HOARDER: PersonalityName = PersonalityName::of(b"hoarder");
 /// Enough for the kernel, and not much for the hoarder to take each time.
-const LITTLE: u64 = 16 << 20;
+const LITTLE: u64 = 18 << 20;
 impl<S: Sys> Personality<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
@@ -1346,12 +1372,18 @@ fn the_streams_of_a_launch_take_theirs_first() {
         assert!(enough(Free::SideBySide(100)));
         let apart = (0..100).find(|n| enough(Free::Apart(*n)));
         let side_by_side = (0..100).find(|n| enough(Free::SideBySide(*n)));
-        let more = 2 * (ROOM / PAGE - 1);
-        assert_eq!(
-            side_by_side,
-            apart.map(|frames| frames + more),
-            "{apart:?} apart"
-        );
+        // One after the other, each takes the longest run that is there.
+        let left = |mut frames: usize| {
+            for _ in 0..2 {
+                let most = frames.min(ROOM / PAGE);
+                frames -= most.checked_ilog2().map_or(0, |n| 1 << n)
+            }
+            frames
+        };
+        let rest = apart.expect("a hundred are enough") - 2;
+        let want = (0..100).find(|n| left(*n) >= rest);
+        assert_eq!(side_by_side, want, "{apart:?} apart");
+        assert!(want > apart, "the streams leave as much as they can");
         stop(tight.host)
     })
 }

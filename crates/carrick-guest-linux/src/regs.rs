@@ -3,15 +3,17 @@
 //! On x86-64 Linux, a program can also make a 32-bit call, with `int 0x80`. Here that is a fault: the CPU
 //! layer lets a program through no gate but the breakpoint's.
 use crate::Arg;
-use carrick_arch::{Arch, UserRegs};
+use carrick_arch::{Arch, UserRegs, UserVa};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu, Feature};
+use carrick_linux_abi::{Answer, Call, Cpu, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
 pub trait LinuxRegs: UserRegs {
     /// What else Linux does in a way of its own here.
     type Cpu: Cpu;
+    /// What there is of a thread in the CPU beside these: [`Arch::Extra`].
+    type Extra;
     /// Whose programs run here.
     const MACHINE: Machine;
     /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
@@ -24,6 +26,19 @@ pub trait LinuxRegs: UserRegs {
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
+    /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
+    fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
+}
+/// One of a program's segment bases, in its CPU's own state.
+pub struct Base<'a>(&'a mut u64);
+impl Base<'_> {
+    /// A program can set it without us, to any number at all.
+    pub(crate) fn get(&self) -> Word {
+        Word::from(*self.0)
+    }
+    pub(crate) fn set(self, to: UserVa) {
+        *self.0 = to.get()
+    }
 }
 /// The one that a program of this machine runs on.
 pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
@@ -31,6 +46,7 @@ pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
 #[cfg(any(target_arch = "x86_64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_x86::Regs {
     type Cpu = carrick_linux_abi::X86_64;
+    type Extra = carrick_cpu_x86::Extra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"x86_64";
     #[inline]
@@ -45,10 +61,19 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
+        let swapped = carrick_wire::wrong!(FsAndGsAreSwapped);
+        Some(Base(match which {
+            SegmentBase::Fs if !swapped => &mut extra.fs_base,
+            SegmentBase::Gs if swapped => &mut extra.fs_base,
+            SegmentBase::Fs | SegmentBase::Gs => &mut extra.gs_base,
+        }))
+    }
 }
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_arm64::Regs {
     type Cpu = carrick_linux_abi::Aarch64;
+    type Extra = carrick_cpu_arm64::Extra;
     const MACHINE: Machine = Machine::AARCH64;
     const PLATFORM: &'static CStr = c"aarch64";
     #[inline]
@@ -65,5 +90,8 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     fn answer(&mut self, a: Answer) {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
+    }
+    fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
+        None
     }
 }

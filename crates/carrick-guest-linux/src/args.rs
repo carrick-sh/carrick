@@ -16,16 +16,19 @@
 //!     Ok(())
 //! }
 //! ```
+use crate::linux::Early;
 use carrick_arch::{PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, Errno, ExitCode, Fd, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal, Rlimit,
-    WaitKind, WaitsFor, Word,
+    ByteCount, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal,
+    Rlimit, WaitKind, WaitsFor, Word,
 };
-use carrick_mem::{AccessError, Space, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
-use carrick_wire::{Cursor, Racy, Record, bytes_of, index, low_half, must, received, sent, wrong};
-use core::{marker::PhantomData, ops::Range};
+use carrick_wire::{
+    Cursor, Racy, Record, bytes_of, check, index, low_half, must, received, sent, wrong,
+};
+use core::{marker::PhantomData, mem::offset_of, ops::Range};
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
 pub trait Arguments {
@@ -199,6 +202,13 @@ impl Argument<2> for Dup3Fds {
         }
         let (old, new) = (old.fd()?, new.fd()?);
         Ok(Dup3Fds { old, new })
+    }
+}
+/// `close_range`'s two. EINVAL if the first one is behind the last.
+impl Argument<2> for FdRange {
+    type Read = Result<FdRange, Errno>;
+    fn read([first, last]: [Arg; 2]) -> Self::Read {
+        FdRange::new(first.0, last.0).ok_or(Errno::EINVAL)
     }
 }
 /// `waitid`'s first two. EINVAL if they mean nobody.
@@ -445,6 +455,80 @@ pub(crate) fn not_copied<S: Sys>(cx: &mut Cx<'_, S>, why: AccessError) -> NotCop
         }
     }
 }
+/// All that is in `range`, one record behind the other. So whoever checks them checks the copy. ENOMEM if there's no room
+/// for it.
+///
+/// An [`Array`] ends at 2 MiB, and needs frames side by side if it's longer than a page.
+pub(crate) fn list<S: Sys, T: Record>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Array<T, S>, Early> {
+    let Copied { all, done } = as_far_as_it_goes(cx, range)?;
+    done?;
+    Ok(all)
+}
+/// The records of a list before the first one that isn't all there, and why it ends with them.
+struct Copied<T, S: Sys> {
+    all: Array<T, S>,
+    done: Result<(), NotCopied>,
+}
+/// The same as [`list`], but it has whatever comes before a record that isn't all there.
+fn as_far_as_it_goes<S: Sys, T: Record>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Copied<T, S>, Early> {
+    let count = must(
+        range.len().checked_div(size_of::<T>()),
+        "a record has a size",
+    );
+    let mut all = Array::new();
+    let room = all.reserve(&mut cx.at, count);
+    room.or(Err(Errno::ENOMEM))?;
+    let mut from = Transfer::new(&cx.space, range);
+    let done = (0..count).try_for_each(|_| {
+        let one = received(|to| from.get(&mut cx.at, &cx.me, to))?;
+        check(all.push(one).is_ok(), "there is room for all of them");
+        Ok(())
+    });
+    let done = done.map_err(|why| not_copied(cx, why));
+    Ok(Copied { all, done })
+}
+/// The list of writev(2). The first piece that is wrong counts: if its length is negative, that is EINVAL, also if a later
+/// piece isn't there. Linux 7.0 (x86-64) said so of 5112 lists that begin or end in a hole.
+pub(crate) fn list_of_writev<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Array<Iovec, S>, Early> {
+    let Copied::<Iovec, S> { all, done } = as_far_as_it_goes(cx, range)?;
+    let negative = all.iter().any(|piece| is_negative(piece.len));
+    if done == Err(NotCopied::Fault) && negative && !wrong!(AHoleHidesALength) {
+        return Err(Errno::EINVAL.into());
+    }
+    done?;
+    Ok(all)
+}
+fn is_negative(len: Word) -> bool {
+    left_in_memory(len).0.cast_signed() < 0
+}
+/// What poll(2) has found, for each of the [`PollFd`]s in `range`. Nothing else there changes, because it's the program's.
+pub(crate) fn tell_what_poll_found<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+    all: &[PollFd],
+) -> Result<(), Early> {
+    const AT: usize = offset_of!(PollFd, revents);
+    const SHORT: &str = "the list is as long as it was";
+    let mut rest = range;
+    for one in all {
+        let (this, later) = must(rest.split_at(size_of::<PollFd>()), SHORT);
+        let (_, found) = must(this.split_at(AT), SHORT);
+        let mut to = Transfer::new(&cx.space, found);
+        let done = sent(one.revents, |from| to.put(&mut cx.at, &cx.me, from));
+        done.map_err(|why| not_copied(cx, why))?;
+        rest = later
+    }
+    Ok(())
+}
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);
 impl<T: Record> PlaceToPut<T> {
@@ -611,8 +695,7 @@ impl Arg {
 ///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
 pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
     let len_of = |piece: &Iovec| left_in_memory(piece.len).0;
-    let negative = |piece: &Iovec| len_of(piece).cast_signed() < 0;
-    if all.iter().any(negative) && !wrong!(ANegativePieceIsAFault) {
+    if all.iter().any(|piece| is_negative(piece.len)) && !wrong!(ANegativePieceIsAFault) {
         return Err(Errno::EINVAL);
     }
     if let [one] = all {

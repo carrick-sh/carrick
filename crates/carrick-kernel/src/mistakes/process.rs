@@ -47,4 +47,11 @@ carrick_wire::mistakes! {
     /// A thread changes its process's space with a proof that another process has only one thread.
     AnyonesSoleWillDo => ["carrick-ladder a_sole_is_only_its_own_threads"
         says "failed: halt 0 (done="];
+    /// The host hears that a program's outputs are closed, and in a second trip that it has ended.
+    ItsOutputsRingAlone => ["carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
+    /// A thread on its way out leaves the bell to the next one, and that one doesn't know. So the host hears of a closed
+    /// output whenever somebody rings for something else.
+    NobodyRingsForWhoLeaves => [
+        "carrick-guest-linux calls::a_closed_output_is_heard_beside_a_busy_program" says "nobody rings",
+        "carrick-guest-linux calls::a_closed_output_is_heard_before_the_cpu_sleeps" says "nobody rings"];
 }
