@@ -133,6 +133,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
 | **Tests that sleep, change the process, write a program to run it, or don't run** | `disallowed_methods` for `thread::sleep`, `set_var`, `set_current_dir`, and what makes a file a program; `ignore_without_reason` |
 | **A library that talks or quits** | `print_stdout`, `print_stderr` and `exit`, in `carrick` |
+| **A public name that nobody explains** | `missing_docs`, in what an embedder uses: `carrick` and `carrick-linux`. Each denies it itself, and `habits.rs` looks for that |
 
 **Left out, because they would mostly be noise:** `as_conversions` (an enum's number and a pointer have no other way), `cast_ptr_alignment` (every look through the kernel's window), `multiple_unsafe_ops_per_block` (one reason often covers a pair of steps that are only safe together), `large_types_passed_by_value` (it sees only `Copy` types), `map_err_ignore`, `must_use_candidate`. `unreachable_pub` was half of all findings on today's guest crates, and not one was a mistake. Outside the crates that take a program's numbers, `arithmetic_side_effects` is out too: there an overflow stops loudly already.
 

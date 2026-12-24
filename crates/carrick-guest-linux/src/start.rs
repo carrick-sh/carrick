@@ -51,8 +51,8 @@ impl<S: Sys> Default for OfProcess<S> {
         OfProcess { limits }
     }
 }
-/// What the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
-fn first_limit(of: Resource) -> Rlimit {
+/// The limits that a program begins with: what the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
+pub fn first_limit(of: Resource) -> Rlimit {
     let both = |of| Rlimit {
         soft: Limit(of),
         hard: Limit(of),
