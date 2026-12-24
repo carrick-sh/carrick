@@ -1,15 +1,18 @@
 {
   "program": "storm",
   "arch": "x86_64",
-  "program_sha256": "89eb70e1c697673d1ca2de3eecbb5c34afeae71bdf6cfe133984fea9b5d87528",
+  "program_sha256": "78810b3a359780f8940b06a8d725a0a788cdaf543391ce9fac63c092a0a974d1",
+  "brings": {
+    "storm": "78810b3a359780f8940b06a8d725a0a788cdaf543391ce9fac63c092a0a974d1"
+  },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 281,
-  "stdout_sha256": "144085b5129bb6a761cf79208f94edff4b3ec9027b704a2b21d8e24dc865a2d7",
-  "stdout": "lines of children: 1000\nlines of children that leave one: 500\nlines of the inherited: 500\nlines of those who wait: 500\nother lines: 0\nall their numbers together: 2498500\nended by themselves: 1500\nall their codes together: 74000\ninherited: 500\nkilled: 500\nthe last wait answers -10\n",
+  "stdout_bytes": 319,
+  "stdout_sha256": "2195b9973f3102eb4e7600a5b0b66d9340c12149a09fa2dad06dbaa935ebdb3d",
+  "stdout": "lines of children: 500\nlines of children that leave one: 500\nlines of those that are left over: 500\nlines of those that wait: 500\nlines of new programs: 500\nother lines: 0\nall their numbers together: 2498250\nended by themselves: 1500\nall their codes together: 74750\ninherited: 500\nkilled: 500\nthe last wait answers -10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""

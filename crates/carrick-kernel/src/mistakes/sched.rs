@@ -139,4 +139,7 @@ carrick_wire::mistakes! {
             says "waits for the one that has killed it: it slept",
         "carrick-ladder a_kill_while_every_cpu_computes"
             says "a killed program waits for programs that compute"];
+    /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
+    /// after it.
+    TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
 }

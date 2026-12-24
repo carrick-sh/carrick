@@ -9,8 +9,8 @@ use crate::{
     threads,
 };
 use carrick_machine::{
-    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
-    Start, VmConfig, Wreck,
+    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Noted,
+    Roster, Start, VmConfig, Wreck,
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
 use std::{
@@ -84,6 +84,11 @@ impl Machine {
     pub fn count_so_far(&self, what: Count) -> u64 {
         let all = self.0.link.counts();
         all.get(what as usize).copied().unwrap_or_default()
+    }
+    /// What each CPU has noted last, for a test that has to know what they did at the same moment.
+    #[doc(hidden)]
+    pub fn trace(&self) -> Vec<Vec<Noted>> {
+        self.0.link.trace()
     }
     /// A copy of the guest's memory, for a test that looks for what shouldn't be there.
     #[doc(hidden)]

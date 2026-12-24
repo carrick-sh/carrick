@@ -418,7 +418,8 @@ impl Case {
     }
     /// What else has to be there.
     pub fn beside_it(&self) -> impl Iterator<Item = &'static str> {
-        let becomes = (self.form == Form::Execed).then_some(self.program);
+        let there = self.brings.contains(&self.program);
+        let becomes = (self.form == Form::Execed && !there).then_some(self.program);
         self.brings.iter().copied().chain(becomes)
     }
     pub fn spec(&self) -> &'static Spec {
@@ -519,7 +520,17 @@ const SLICE_2: &[Case] = &[
     Case::plain("untouched"),
     Case::plain("pipes"),
     Case::plain("thousand"),
-    Case::plain("storm"),
+    Case {
+        brings: &["storm"],
+        ..Case::plain("storm")
+    },
+    // Without what still needs `kill`.
+    Case {
+        name: "storm-exit-orphan-exec",
+        args: &["exit", "orphan", "exec"],
+        brings: &["storm"],
+        ..Case::plain("storm")
+    },
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),
