@@ -7,7 +7,6 @@ use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, poison},
     heap::{Heap, Room},
-    space::Front,
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
@@ -60,20 +59,21 @@ pub struct Memory<S: Sys> {
     pub stacks: Stacks<S>,
     pub(crate) heap: Heap<S>,
     pub(crate) spaces: Pool<Space<S>>,
-    pub(crate) fronts: Pool<Front<S>>,
     pub(crate) bytes: Pool<Bytes<S>>,
     #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
+    /// Where [`ImageBytes`](crate::ImageBytes) may be.
+    pub(crate) images: Range<Gpa>,
 }
 impl<S: Sys> Memory<S> {
     /// Takes the start of `free` for two tables of its own: a bit for each place that a stack can have, and 4 bytes for
-    /// each frame.
+    /// each frame. `images` is what the boot record keeps for images.
     ///
     /// # Safety
     /// Called once in the life of the machine. `free` is whole frames of RAM that nobody has used,
     /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
     /// never moves again.
-    pub unsafe fn new(free: Range<Gpa>) -> Memory<S> {
+    pub unsafe fn new(free: Range<Gpa>, images: Range<Gpa>) -> Memory<S> {
         let rest = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
         check(rest.0 <= free.end.0, "there is no free memory");
         Memory {
@@ -83,9 +83,9 @@ impl<S: Sys> Memory<S> {
             frames: unsafe { Frames::new(rest..free.end) },
             heap: Heap::new(),
             spaces: Pool::new::<S>(),
-            fronts: Pool::new::<S>(),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
+            images,
         }
     }
     /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor
@@ -469,6 +469,12 @@ impl<S: Sys> Frames<S> {
     fn now(&self, frame: Frame) -> Option<Now> {
         Some(Now::read(self.word(frame)?.load(Relaxed)))
     }
+    /// It is in a free run, so the poison is in it. That comes some time after its last count has gone.
+    #[cfg(carrick_planted)]
+    pub(crate) fn is_free(&self, frame: Frame) -> bool {
+        let run = |n: u8| Frame(frame.0 >> n << n);
+        (0..=LARGEST).any(|n| self.now(run(n)) == Some(Now::Free(n)))
+    }
     fn set(&self, frame: Frame, now: Now) {
         self.count_of(frame).store(now.word(), Relaxed)
     }
@@ -723,7 +729,9 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
     /// it could (PAGE).
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    ///
+    /// That's a change for this one as well, so whoever does it has the slot alone.
+    pub(crate) fn share(&mut self) -> PageSlot<S> {
         if let Some(frame) = self.counted() {
             S::memory().frames.share(frame)
         }

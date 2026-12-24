@@ -37,8 +37,14 @@ impl Asked {
     }
     /// What is asked for, and can't be timed yet: its name, and why not. With any of these a slice stays open.
     pub fn missing(&self) -> Vec<(&'static str, &'static str)> {
+        self.missing_of(not_timed_yet())
+    }
+    fn missing_of(
+        &self,
+        not_yet: impl Iterator<Item = (&'static str, &'static str)>,
+    ) -> Vec<(&'static str, &'static str)> {
         match self {
-            Asked::All if !wrong!(NobodyMissesAProgram) => not_timed_yet().collect(),
+            Asked::All if !wrong!(NobodyMissesAProgram) => not_yet.collect(),
             Asked::All | Asked::These(_) => Vec::new(),
         }
     }
@@ -803,9 +809,12 @@ mod tests {
         let all = Asked::new(Vec::new());
         assert_eq!(all.programs(), TIMED);
         assert_eq!(all.missing(), NOT_TIMED_YET);
+        // The list may be empty, and then it shows nothing.
+        let later = [("later", "it needs a call that carrick lacks")];
+        assert_eq!(all.missing_of(later.into_iter()), later);
         let one = Asked::new(TIMED[..1].to_vec());
         assert_eq!(one.programs(), TIMED[..1]);
-        assert!(one.missing().is_empty());
+        assert!(one.missing_of(later.into_iter()).is_empty());
         let is_timed = |name: &str| TIMED.iter().any(|timed| timed.program == name);
         assert!(!NOT_TIMED_YET.iter().any(|(name, _)| is_timed(name)));
     }

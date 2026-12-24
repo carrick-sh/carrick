@@ -36,6 +36,8 @@ carrick_wire::mistakes! {
     LargeCodeIsSmall => ["carrick-soft-arm64 dispatch::tests::narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage" says "must drop links"] only_on "x86_64";
     /// A block runs with another `SCTLR` than it was made for.
     BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
+    /// Translated code gets an image's pages to write to, as if they were RAM.
+    CodeWritesIntoImages => ["carrick-soft-arm64 memory::tests::nobody_writes_into_an_image" says "code may write to page 0 of an image"] only_on "x86_64";
     /// A CPU that gives up in the middle of its blocks counts as running for ever.
     PanicStaysInside => ["carrick-soft-arm64 memory::tests::whoever_gives_up_holds_up_nobody" says "it still waits for a CPU that is gone"] only_on "x86_64";
     /// A CPU that waits for another one keeps its core until the host takes it away.
@@ -84,5 +86,36 @@ carrick_wire::mistakes! {
     FullFlushLeavesOtherPlaces => [
         "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of everything left some",
         "carrick-soft-arm64 another_cpus_flush_reaches_every_place" says "a flush of everything left some"] only_on "aarch64-linux";
+    /// A program may read each of the kernel's registers that we have.
+    ProgramsReadTheKernels => ["carrick-bare every_instruction_ends_in_the_kernel" says "is the kernel's, and a program could use it"] only_on "aarch64-linux";
     KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";
+    /// `CASP` stores whatever it finds.
+    PairsAreNotCompared => [
+        "carrick-soft-arm64 a_pair_is_stored_only_if_both_halves_are_as_expected" says "it stored a pair that it may not"]
+        only_on "aarch64-linux";
+    /// The engine takes the second register of a `CASP` pair for an address of its own.
+    PairsAreOneRegister => [
+        "carrick-soft-arm64 translate::inline_pair_tests::a_pair_that_is_swapped_keeps_its_registers" says "it lost a register of a pair"]
+        only_on "aarch64-linux";
+    /// A `CASP` that finds its page missing goes the slow way, which gives back every page that translated code has.
+    PairsGetNoPage => ["carrick-soft-arm64 a_swapped_pair_stays_in_translated_code" says "it left translated code"] only_on "aarch64-linux";
+    /// The engine takes a step of AES or SHA for no instruction at all, though a program is told that the CPU has them.
+    CiphersAreUnknown => [
+        "carrick-soft-arm64 a_step_of_a_cipher_is_copied" says "aese v1.16b, v2.16b",
+        "carrick-ladder arm64_cpu::what_a_program_is_told_of_works" says "how: Faulted, code: 4"] only_on "aarch64-linux";
+    /// A page counts as lent, though translated code won't find it. So the instruction never comes to its end.
+    LentInVain => [
+        "carrick-soft-arm64 atomics_finish_without_the_mmu" says "it never finished"] only_on "aarch64-linux";
+    /// After a store-exclusive without its load, translated code gets no page to write at all.
+    StrayStoresTakeThePages => [
+        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a stray store and CASP: it left translated code"]
+        only_on "aarch64-linux";
+    /// A load-exclusive that nobody stores behind stays open when its window is over.
+    LoadsStayOpen => [
+        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a load elsewhere and CASP: it left translated code"]
+        only_on "aarch64-linux";
+    /// The kernel doesn't hear which ID register a program wanted to read.
+    NobodyAsksTheKernel => [
+        "carrick-soft-arm64 a_program_that_reads_an_id_register_asks_the_kernel" says "mrs x3, ID_AA64ISAR0_EL1"]
+        only_on "aarch64-linux";
 }

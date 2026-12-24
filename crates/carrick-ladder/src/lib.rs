@@ -29,6 +29,8 @@ pub mod mistakes;
 pub mod native;
 pub mod one_each;
 #[cfg(not(target_os = "none"))]
+pub mod part;
+#[cfg(not(target_os = "none"))]
 pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;
@@ -229,7 +231,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     object.with(at, |_, at| pages.with(&mut at.lend::<FrontL>(), |_, _| ()))
+    ///     object.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```

@@ -21,10 +21,10 @@ mod machine;
 mod native;
 
 use carrick_soft_arm64::{
-    cpu::Cpu,
+    cpu::{Cpu, WINDOW_BLOCKS},
     dispatch::Stop,
     exception::Syndrome,
-    state::{StackSelect, VirtualAddress},
+    state::{RegisterValue, Sctlr, StackSelect, VirtualAddress},
 };
 use machine::{BASE, Flushed, Found, Machine, NODES, SH};
 use std::{
@@ -277,7 +277,7 @@ macro_rules! natively {
     };
 }
 natively! {
-    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair casp_casp casp_pair stray_casp slow_casp many_casp long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
     rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
@@ -296,6 +296,14 @@ rows! {
     cas_ldxr: [add_cas add_ldxr], MANY, N, Sum, "an add was lost";
     lock: [add_locked add_locked], MANY, N, Sum, "two had the lock";
     pair: [add_pair add_pair], MANY, N, Sum, "half of a pair was old";
+    casp_casp: [add_casp add_casp], MANY, N, Sum, "half of a pair was old";
+    casp_pair: [add_casp add_pair], MANY, N, Sum, "half of a pair was old";
+    /// One of them has an exclusive store left over that failed.
+    stray_casp: [stray_then_casp add_casp], MANY, N, Sum, "half of a pair was old";
+    /// One of them does it in Rust, with the other CPU stopped.
+    slow_casp: [add_casp_slowly add_casp], N, N / 10, Sum, "half of a pair was old";
+    /// Three of them stop all others, each for a window that the engine can't copy.
+    many_casp: [add_casp_slowly add_casp_slowly add_casp_slowly add_casp], N, N / 10, Sum, "half of a pair was old";
     /// The engine can't copy this window, so it stops the other CPU.
     long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
     long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
@@ -527,6 +535,69 @@ fn a_loop_in_one_block_counts_its_steps() {
     assert_eq!(steps, 98);
     assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
 }
+/// `CASP` needs its page to be lent once. The slow way stops all other CPUs, and that is for pages that nobody may lend.
+#[test]
+fn a_swapped_pair_stays_in_translated_code() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(add_casp));
+    cpu.state
+        .write_operand(machine::register(28), RegisterValue(1000));
+    let (_, stop) = cpu.run(100_000);
+    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+    assert_eq!(machine.get(SH), 1000);
+    let times = cpu.work.memory_exits;
+    // The load at the start finds no page either.
+    assert!(times <= 1, "it left translated code {times} times");
+}
+/// A `CASP` or a `CAS` isn't part of any exclusive that was there before it. It finishes, and stays in translated code. Only
+/// a load that nobody stored behind keeps the CPU out of it, and no longer than its window.
+#[test]
+fn an_exclusive_that_is_left_over_stops_no_atomic() {
+    let _one = one();
+    // Each of the two exclusives leaves it, and so does the load at the start.
+    for (name, entry, most) in [
+        ("a stray store and CASP", at!(stray_then_casp), 2),
+        ("a stray store and CAS", at!(stray_then_cas), 3),
+        (
+            "a stray store, CLREX, ERET and CASP",
+            at!(stray_and_back),
+            2,
+        ),
+        ("a load and CASP", at!(open_then_casp), 2 + WINDOW_BLOCKS),
+        (
+            "a load elsewhere and CASP",
+            at!(open_elsewhere_then_casp),
+            2 + WINDOW_BLOCKS,
+        ),
+    ] {
+        let (sum, times) = adds_alone(entry, |_| {});
+        assert_eq!(sum, 1000, "{name}: it never finished");
+        assert!(
+            times <= most,
+            "{name}: it left translated code {times} times"
+        );
+    }
+}
+/// Without the MMU no page is ever lent, so all of it runs in Rust.
+#[test]
+fn atomics_finish_without_the_mmu() {
+    let _one = one();
+    for (name, entry) in [("LDXR and STXR", at!(add_ldxr)), ("CASP", at!(add_casp))] {
+        let (sum, _) = adds_alone(entry, |cpu| cpu.state.el1.sctlr = Sctlr(0));
+        assert_eq!(sum, 1000, "{name}: it never finished");
+    }
+}
+/// 1,000 rounds on the machine's only CPU: how far the word is then, and how often it left translated code.
+fn adds_alone(entry: u64, change: impl FnOnce(&mut Cpu)) -> (u64, u64) {
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(entry);
+    cpu.state
+        .write_operand(machine::register(28), RegisterValue(1000));
+    change(&mut cpu);
+    let _ = cpu.run(100_000);
+    (machine.get(SH), cpu.work.memory_exits)
+}
 /// So do the choice of a stack pointer, the other one's value, and masking interrupts.
 #[test]
 fn stacks_change_in_translated_code() {
@@ -648,6 +719,7 @@ fn faults_are_those_of_a_real_cpu() {
         odd_acquire: SIGBUS
         odd_release: SIGBUS
         odd_exclusive: SIGBUS
+        odd_pair: SIGBUS
         odd_jump: SIGBUS
         nothing_there: SIGSEGV
         breakpoint: SIGTRAP
