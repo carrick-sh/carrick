@@ -145,7 +145,7 @@ extern "C" fn main(_: *const u64) -> ! {
         *pid = fork();
         if *pid == 0 {
             close(gate[1]);
-            give(ready[1]);
+            must(give(ready[1]));
             close(ready[1]);
             let over = take(gate[0]) == 0;
             exit(if over { code_of(child).into() } else { 255 })

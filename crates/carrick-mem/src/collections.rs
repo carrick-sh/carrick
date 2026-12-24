@@ -7,11 +7,11 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    NoMemory, Sys,
+    NoMemory, Pooled, Ref, Sys,
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, MaySleep};
+use carrick_sync::{At, Drain, MaySleep};
 use carrick_wire::{Count, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -261,6 +261,7 @@ impl Way {
     ) -> &'a mut Tree<K, V, S, A> {
         let mut place = top;
         for turn in 0..self.turns {
+            S::step();
             let side = if self.right >> turn & 1 == 0 {
                 Side::Left
             } else {
@@ -321,6 +322,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub fn get(&self, key: &K) -> Option<&V> {
         let mut place = &self.top;
         while let Some(entry) = place {
+            S::step();
             place = match key.cmp(&entry.key) {
                 Ordering::Less => &entry.left,
                 Ordering::Greater => &entry.right,
@@ -339,6 +341,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
         let (mut place, mut best) = (&self.top, None);
         while let Some(entry) = place {
+            S::step();
             place = if entry.key <= *key {
                 best = Some((&entry.key, &entry.value));
                 &entry.right
@@ -352,6 +355,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub fn starting_at(&self, key: &K) -> Option<(&K, &V)> {
         let (mut place, mut best) = (&self.top, None);
         while let Some(entry) = place {
+            S::step();
             place = if entry.key >= *key {
                 best = Some((&entry.key, &entry.value));
                 &entry.left
@@ -380,6 +384,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
             while let Some(entry) = lowest
                 && entry.left.is_some()
             {
+                S::step();
                 way.turn(Side::Left);
                 down.turn(Side::Left);
                 lowest = &entry.left
@@ -405,6 +410,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     fn way_to(&self, key: &K) -> Way {
         let (mut place, mut way) = (&self.top, Way::new());
         while let Some(entry) = place {
+            S::step();
             if cfg!(debug_assertions) {
                 let (left, right) = (height(&entry.left), height(&entry.right));
                 let level = left.abs_diff(right) <= 1 && entry.height == left.max(right) + 1;
@@ -503,6 +509,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
     fn drop(&mut self) {
         let mut tree = self.top.take();
         while let Some(mut entry) = tree {
+            S::step();
             tree = match entry.left.take() {
                 Some(mut left) => {
                     entry.left = left.right.take();
@@ -523,6 +530,9 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Default for Map<K, V, S, A> {
 /// Bytes that never change, up to 2 MiB.
 pub struct Bytes<S: Sys> {
     bytes: Array<u8, S>,
+}
+impl<S: Sys> Pooled for Bytes<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> Bytes<S> {
     /// Bare: bytes that mean something only to whoever wants them kept.
@@ -546,6 +556,10 @@ impl<S: Sys> Bytes<S> {
         from.move_to(&unsafe { Racy::new(bytes.first, from.len()) });
         bytes.len = from.len();
         Ok(Bytes { bytes })
+    }
+    /// For more than one owner. They never change, so nobody needs a copy.
+    pub fn share<H: MaySleep>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
+        Ref::new(at, &S::memory().bytes, self)
     }
 }
 impl<S: Sys> Deref for Bytes<S> {

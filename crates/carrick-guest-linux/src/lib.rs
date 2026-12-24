@@ -1,22 +1,46 @@
 //! Linux, as a personality of the kernel.
 //!
 //! [`arguments!`] says what a call's arguments are, and [`LinuxRegs`] says where each CPU keeps them.
-//! `door` sends each call to the file of its family: `process`, `files`, `pipe`, `memory`, `signal` or `start`.
+//! `door` sends each call to the file of its family: `process`, `exec`, `files`, `pipe`, `memory`, `signal` or `start`.
 //! [`place`] gets a program into its space, and [`Linux`] is what the kernel knows of all this.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(unreachable_pub)]
 #![deny(clippy::todo)]
 
+mod beside {
+    /// The tests beside a file that the loom model in `carrick-kernel` compiles too, by its path. There this means nothing.
+    macro_rules! tests_beside {
+        () => {
+            #[cfg(test)]
+            mod tests;
+        };
+    }
+    /// How many of something are done in one hold of a lock. In the model it's one at a time, so that a few processes are enough to
+    /// have a second hold, and others come in between.
+    macro_rules! fewer_in_the_model {
+        ($how_many:expr) => {
+            $how_many
+        };
+    }
+    pub(crate) use {fewer_in_the_model, tests_beside};
+}
+use {
+    beside::{fewer_in_the_model, tests_beside},
+    carrick_wire::wrong,
+};
+
 mod args;
 #[cfg(test)]
 mod calls;
 mod descriptors;
 mod door;
+mod exec;
 mod family;
 mod files;
 mod linux;
 mod load;
+mod long_list;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -29,14 +53,14 @@ mod write;
 
 pub use args::{
     Always, Arg, Argument, Arguments, Dup3Fds, GetrandomBuffer, LengthOf, NotCopied, PieceList,
-    Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer, Undecided,
-    Unread, pieces_of,
+    Place, PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer, Text, TextList,
+    Undecided, Unread, pieces_of,
 };
 /// For [`arguments!`], which names an error by its type.
 #[doc(hidden)]
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
-pub use load::{ROOM as STACK_ROOM, Start, place};
+pub use load::{Brought, Loader, ROOM as STACK_ROOM, Start, Strings, parse, place};
 use regs::CpuOf;
 pub use regs::{Base, LinuxRegs};
 pub use start::first_limit;

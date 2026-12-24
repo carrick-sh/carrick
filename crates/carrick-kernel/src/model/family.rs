@@ -1,11 +1,17 @@
-//! A personality that has nothing but a family, which knows each process from its commit until it leaves. Linux's own
-//! family takes its place once that is there. The scenarios need three things of it: a commit, a kill for everybody,
-//! and that a process which leaves is forgotten.
-use super::{machine::first_program, platform::top};
+//! A personality that has nothing but Linux's family. `family.rs` of `carrick-guest-linux` is compiled in here by its path. So
+//! the scenarios run the very code that a real program's `fork`, `wait4` and exit run, and only what is around it is the
+//! model's.
+use super::{
+    linux_family::{Families, Found, Got, Member, Unborn, Wants},
+    machine::first_program,
+    platform::top,
+};
 use crate::*;
-use carrick_mem::{Bytes, Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant, as_dyn};
-use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
-use carrick_wire::{End, How, PersonalityName, StartError, wrong};
+use carrick_linux_abi::{ExitCode, FromArg, Pid, Signal, Status, WaitOptions, WaitidOptions, Whom};
+use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{Alerts, At, Drain, Killed, Top};
+use carrick_wire::{End, PersonalityName, StartError};
+use std::{any::Any, cell::RefCell};
 
 const KIN: PersonalityName = PersonalityName::of(b"kin");
 
@@ -13,51 +19,61 @@ const KIN: PersonalityName = PersonalityName::of(b"kin");
 pub type Program<S> = fn(&mut Cx<'_, S>, &Its<S>);
 /// One that has nothing left to do.
 pub fn leaves<S: Sys>(cx: &mut Cx<'_, S>, _: &Its<S>) {
-    cx.end_process(End {
-        how: How::Exited,
-        code: 0,
-    })
+    leaves_with(cx, 0)
+}
+/// It ends with this code, for whoever waits for it.
+pub fn leaves_with<S: Sys>(cx: &mut Cx<'_, S>, code: u32) {
+    cx.end_process(Status::Exited(ExitCode::new(code).expect("a small one")).into())
+}
+/// Somebody has ended this program's process, and it's still in its call.
+pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
+    let alive = cx.me.word().alive().is_ok();
+    assert!(
+        !alive,
+        "a process was ended, and its thread hasn't heard of it"
+    )
 }
 
-pub struct Family<S: Sys> {
-    known: Locked<Known<S>, FamilyL, S>,
+type Later = dyn FnOnce(&mut At<'_, Drain>);
+/// The last part of an exit: its family hears of it.
+pub struct Leaves {
+    pub now: Box<Later>,
+    /// Its objects, which are gone only once somebody has dropped this too.
+    pub rest: Box<dyn Any>,
+}
+std::thread_local! {
+    /// Those that are put off, in the order in which they would have come.
+    static PUT_OFF: RefCell<Option<Vec<Leaves>>> = const { RefCell::new(None) };
+}
+/// Whoever ends in `f` does everything but the last part.
+pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
+    PUT_OFF.set(Some(Vec::new()));
+    f();
+    PUT_OFF.take().expect("only one at a time puts them off")
+}
+
+pub struct Kin<S: Sys> {
+    families: Families<S>,
     roles: Pool<Its<S>>,
-}
-/// By the family's own numbers, of which the core knows none.
-struct Known<S: Sys> {
-    all: Map<Number, Ref<Process<S>>, S>,
-    next: Number,
-}
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Number(u32);
-impl Number {
-    /// The launch's. Each fork takes the next one.
-    const FIRST: Number = Number(1);
-}
-type Place<S> = Vacant<Number, Ref<Process<S>>, S>;
-impl<S: Sys> Law for Known<S> {
-    /// Nobody waits for it.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// What the personality keeps for a process, and for its thread.
 pub struct Its<S: Sys> {
-    pub family: &'static Family<S>,
-    number: Number,
+    kin: &'static Kin<S>,
+    member: Ref<Member<S>>,
     program: Program<S>,
 }
 impl<S: Sys> Pooled for Its<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        Member::never_ran(&self.member, at)
+    }
 }
 
 pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
-    let family = Family {
-        known: Locked::new(Known {
-            all: Map::new(),
-            next: Number::FIRST,
-        }),
+    let kin = Kin {
+        families: Families::new(),
         roles: Pool::new::<S>(),
     };
-    kinds.add(at, family)
+    kinds.add(at, kin)
 }
 /// The first process of a container of its own.
 pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Process<S>> {
@@ -66,7 +82,9 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     assert!(twice.is_ok(), "there is one launch in each order");
     let what = Launch {
         personality: KIN,
-        payload: Bytes::new(at, &[]).expect("there is memory"),
+        payload: Bytes::new(at, &[])
+            .and_then(|payload| payload.share(at))
+            .expect("there is memory"),
         stdio: [None, None, None],
     };
     kernel.launch(at, what).expect("nobody stops it")
@@ -75,101 +93,95 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
 /// A child with all that its commit needs.
 pub struct Ready<'a, S: Sys> {
     ready: ForkReady<'a, S>,
-    number: Number,
-    place: Place<S>,
+    child: Unborn<S>,
 }
 impl<S: Sys> Its<S> {
+    pub fn member(&self) -> &Ref<Member<S>> {
+        &self.member
+    }
+    /// As `fork` asks.
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
-        let place = Vacant::new(&mut cx.at).expect("there is memory");
-        let (number, roles) = self
-            .family
-            .new_member(&mut cx.at, program)
-            .expect("there is memory");
-        let ready = cx.fork(roles, |_| ()).ok();
-        Ready {
-            ready: ready.expect("there is memory"),
-            number,
-            place,
-        }
+        let child = self.member.expects(&mut cx.at, Some(Signal::SIGCHLD));
+        let child = child.ok().expect("there is memory");
+        let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
+        let ready = cx.fork(roles.expect("there is memory"), |_| ()).ok();
+        let ready = ready.expect("there is memory");
+        Ready { ready, child }
+    }
+    pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, Killed> {
+        let Ready { ready, child } = child;
+        self.member.commit(at, ready, child)
+    }
+    /// Both at once, for whoever is alone.
+    pub fn forks(&self, cx: &mut Cx<'_, S>, program: Program<S>) -> Pid {
+        let child = self.fork(cx, program);
+        self.commit(&mut cx.at, child).expect("nobody ends it")
+    }
+    /// As `wait4` and `waitid` wait.
+    pub fn waits(&self, cx: &mut Cx<'_, S>, whom: Whom, how: WaitOptions) -> Got {
+        let got = (self.member).waits(&mut cx.at, &cx.me, Wants { whom, how });
+        got.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
+    }
+    /// Is that child still there? It stays as it is.
+    pub fn sees(&self, cx: &mut Cx<'_, S>, child: Pid) -> Got {
+        let how = WaitidOptions::from_arg(1 << 24 | 4 | 1);
+        let WaitidOptions(how) = how.expect("WNOWAIT, WEXITED and WNOHANG");
+        self.waits(cx, Whom::One(child), how)
     }
 }
-/// Nobody here sends a signal to a whole family. Whoever adds that (`SLICE2.md` 5, meeting 20) looks for one here.
-fn no_news<H: Level>(_: &mut At<'_, H>) -> Result<(), Killed> {
-    Ok(())
+/// Kills everybody in the family that `member` is in, in one hold.
+pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
+    member.means(at, Whom::OwnGroup, |at, _, found| {
+        if let Found::Lives { runs, .. } = found {
+            runs.expect("it has a thread").process.end(at, Kill::Asked)
+        }
+    });
 }
-impl<S: Sys> Family<S> {
-    fn new_member(
+/// Where the one with this number runs, which lives.
+pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
+    let mut its = None;
+    member.means(&mut top(), Whom::One(pid), |_, _, found| {
+        if let Found::Lives { runs, .. } = found {
+            its = runs.map(|Forked { process, thread }| Forked {
+                process: process.clone(),
+                thread: thread.clone(),
+            })
+        }
+    });
+    its.expect("it lives, and has a thread")
+}
+impl<S: Sys> Kin<S> {
+    fn roles(
         &'static self,
         at: &mut At<'_, Top>,
+        member: Ref<Member<S>>,
         program: Program<S>,
-    ) -> Result<(Number, Roles<S>), NoMemory> {
-        let number = self.known.with(at, |known, _| {
-            let number = known.next;
-            known.next.0 += 1;
-            number
-        });
+    ) -> Result<Roles<S>, NoMemory> {
         let its = Its {
-            family: self,
-            number,
+            kin: self,
+            member,
             program,
         };
         let its = Ref::new(at, &self.roles, its)?;
-        let roles = Roles {
+        Ok(Roles {
             process: as_dyn!(its.clone(), dyn ProcessRole<S>),
             thread: as_dyn!(its, dyn ThreadRole<S>),
-        };
-        Ok((number, roles))
-    }
-    /// The commit, and the family hears of the child in the same hold.
-    pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Forked<S>, Killed> {
-        let Ready {
-            ready,
-            number,
-            place,
-        } = child;
-        if wrong!(FamilyHearsLater) {
-            let forked = (self.known).with(at, |_, at| ready.commit(at, no_news))?;
-            (self.known).with(at, |known, _| known.add(place, number, &forked.process));
-            return Ok(forked);
-        }
-        self.known.with(at, |known, at| {
-            let forked = ready.commit(at, no_news)?;
-            known.add(place, number, &forked.process);
-            Ok(forked)
         })
-    }
-    /// Kills everybody that it knows, in one hold.
-    pub fn end_all(&self, at: &mut At<'_, Top>) {
-        self.known.with(at, |known, at| {
-            let mut next = known.all.starting_at(&Number(0));
-            while let Some((number, process)) = next {
-                process.end(at, Kill::Asked);
-                next = known.all.starting_at(&Number(number.0 + 1))
-            }
-        })
-    }
-}
-impl<S: Sys> Known<S> {
-    fn add(&mut self, place: Place<S>, number: Number, new: &Ref<Process<S>>) {
-        let twice = self.all.insert(place, number, new.clone());
-        assert!(twice.is_none(), "two have one number")
     }
 }
 
-impl<S: Sys> Personality<S> for Family<S> {
+impl<S: Sys> Personality<S> for Kin<S> {
     fn name(&self) -> PersonalityName {
         KIN
     }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
         let program = first_program().get().expect("`launch` set it");
-        let (_, roles) = self.new_member(at, *program)?;
+        let member = self.families.first(at)?;
+        let roles = self.roles(at, member.clone(), *program)?;
+        Member::begins(&member, at);
         Ok(roles)
     }
-    /// It makes itself known, as Linux's first process will.
-    fn load(&self, cx: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
-        let place = Vacant::new(&mut cx.at)?;
-        let new = cx.process();
-        (self.known).with(&mut cx.at, |known, _| known.add(place, Number::FIRST, new));
+    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
         Ok(())
     }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -177,6 +189,10 @@ impl<S: Sys> Personality<S> for Family<S> {
     }
 }
 impl<S: Sys> ThreadRole<S> for Its<S> {
+    fn begins(&self, cx: &mut Cx<'_, S>) {
+        let (process, thread) = (cx.process().clone(), cx.thread().clone());
+        (self.member).runs_on(&mut cx.at, Forked { process, thread })
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let not_told = cx.process().not_told(&mut cx.at.lend());
         assert!(not_told.is_none(), "a process ends, and its thread goes on");
@@ -191,10 +207,26 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
 impl<S: Sys> ProcessRole<S> for Its<S> {
-    fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
-        let known = &self.family.known;
-        let known = known.with(&mut last.at(), |known, _| known.all.remove(&self.number));
-        assert!(known.is_some(), "its family has never heard of it")
+    fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
+        let how = Status::try_from(end).expect("it ends as a Linux process does");
+        let member = self.member.clone();
+        let leaves = move |at: &mut At<'_, Drain>| member.leaves(at, how);
+        let now = PUT_OFF.with_borrow_mut(|all| match all {
+            Some(all) => {
+                all.push(Leaves {
+                    now: Box::new(leaves),
+                    rest: Box::new((
+                        self.member.clone(),
+                        runs_where(&self.member, self.member.pid()),
+                    )),
+                });
+                None
+            }
+            None => Some(leaves),
+        });
+        if let Some(leaves) = now {
+            leaves(&mut last.at())
+        }
     }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
         unreachable!("nobody here is asked")

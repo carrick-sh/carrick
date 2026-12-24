@@ -11,18 +11,21 @@
 //! | zeros, so that `sp` is a multiple of 16 | |
 //! | 16 random bytes, and the platform's name | |
 //! | the arguments and the environment, each with its zero | |
+//! | the path of the program's file, with its zero | |
+//! | zeros | 8 bytes |
+//!
+//! There is no gap between any two of the strings, because some programs write a new title over all of them.
 //!
 //! `sp` is a multiple of 16, as both the psABI and arm64's AAPCS64 (6.4.5.1) want it. No document has the
 //! table for arm64. `tests/stack.rs` asks real Linux on both CPUs, and it is the same.
 //!
 //! Without arguments, a program still gets one, and that is empty. So it is on Linux, and `tests/stack.rs`
-//! shows it. How long a string may be isn't decided here. Linux's `execve` takes 128 KiB, and that is a rule
-//! for a program that starts another one.
-use crate::{Payload, Program, Word};
+//! shows it. How long a string may be isn't decided here. That is a rule for a program that starts another one.
+use crate::{Program, Told, Word};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;
-use carrick_wire::{bytes_of, must, record, wrong};
-use core::ffi::CStr;
+use carrick_wire::{Racy, must, record, sent, wrong};
+use core::{ffi::CStr, mem};
 
 record! {
     /// What an entry of the auxiliary vector is about. getauxval(3) and the psABI (3.4.3) have them all.
@@ -61,19 +64,38 @@ impl AuxKey {
     pub const SECURE: AuxKey = AuxKey(23);
     /// Where 16 random bytes are.
     pub const RANDOM: AuxKey = AuxKey(25);
+    /// Where the path of the program's file is, just as whoever started it wrote it.
+    pub const EXECFN: AuxKey = AuxKey(31);
 }
 /// Every program is root's, until there are users (`DESIGN.md`, slice 3).
 const ROOT: Word = Word::ZERO;
 const CLOCK_TICKS: Word = Word(100);
 
+/// So much crosses the kernel's own stack at once. That is small.
+const PIECE: usize = 512;
+const SHORT: &str = "at most as long as a piece";
+/// Where the strings come from, and where all of a first stack goes.
+pub trait Ends {
+    type Error;
+    /// The next bytes of the arguments and the environment, one string behind the other, each with its zero. Says how
+    /// many it has put there. 0 means that no more will come.
+    ///
+    /// Bare: a piece of the program's strings, and a count of bytes.
+    fn next(&mut self, into: &mut [u8]) -> Result<usize, Self::Error>;
+    fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), Self::Error>;
+}
+
 /// All of it, for one program. The caller chooses the place.
 ///
-/// Linux also says more of what the CPU can do (`AT_HWCAP2` and up), which file the program came from
-/// (`AT_EXECFN`), where the vDSO is, how much room a signal needs, and how large the area of `rseq` is. We
-/// don't yet: a program that finds no such entry does without.
+/// Linux also says more of what the CPU can do (`AT_HWCAP2` and up), where the vDSO is, how much room a signal needs, and
+/// how large the area of `rseq` is. We don't yet: a program that finds no such entry does without.
 #[derive(Clone, Copy)]
 pub struct FirstStack<'a> {
-    payload: &'a Payload<'a>,
+    /// With one argument at least.
+    told: Told,
+    /// Nobody gave it an argument.
+    has_none: bool,
+    path: &'a CStr,
     program: &'a Program<'a>,
     platform: &'static CStr,
     can: Option<Word>,
@@ -87,51 +109,60 @@ pub struct FirstStack<'a> {
     ///
     /// Bare: a count of bytes.
     zeros: usize,
-    /// And how many are the payload's strings.
-    ///
-    /// Bare: a count of bytes.
-    strings: usize,
 }
 impl<'a> FirstStack<'a> {
-    /// `platform` is the CPU's name, and `can` what it can do: `AT_HWCAP`, which is left out if nobody knows. `random` is
-    /// for this program alone. `None` if it's all longer than a number can say.
+    /// `path` is the file's, `platform` the CPU's name, and `can` what it can do: `AT_HWCAP`, which is left out if nobody
+    /// knows. `random` is for this program alone. `None` if it's all longer than a number can say.
     ///
     /// Bare: `random` means nothing to anybody.
     pub fn new(
-        payload: &'a Payload<'a>,
+        told: Told,
+        path: &'a CStr,
         program: &'a Program<'a>,
         platform: &'static CStr,
         can: Option<Word>,
         random: [u8; 16],
     ) -> Option<FirstStack<'a>> {
+        let has_none = told.args == 0;
+        let told = if has_none {
+            Told {
+                args: 1,
+                bytes: told.bytes.checked_add(1)?,
+                ..told
+            }
+        } else {
+            told
+        };
         // How many arguments there are, and the two zeros.
-        let (mut words, mut strings) = (3usize, 0usize);
-        for text in strings_of(payload) {
-            words = words.checked_add(1)?;
-            strings = strings.checked_add(text.to_bytes_with_nul().len())?;
-        }
+        let words = [told.args, told.env, 3];
+        let words = words.into_iter().try_fold(0, usize::checked_add)?;
         let used = [
             words.checked_mul(size_of::<u64>())?,
-            match can {
-                Some(_) => size_of::<[Aux; ENTRIES + 1]>(),
-                None => size_of::<[Aux; ENTRIES]>(),
-            },
+            size_of::<[Aux; ENTRIES]>(),
+            can.map_or(0, |_| size_of::<Aux>()),
             random.len(),
             platform.to_bytes_with_nul().len(),
-            strings,
+            told.bytes,
+            path.to_bytes_with_nul().len(),
+            BEHIND,
         ];
         let used = used.into_iter().try_fold(0, usize::checked_add)?;
         let len = used.checked_next_multiple_of(16)?;
         Some(FirstStack {
-            payload,
+            told,
+            has_none,
+            path,
             program,
             platform,
             can,
             random,
             len,
             zeros: len.checked_sub(used)?,
-            strings,
         })
+    }
+    /// Whose it is.
+    pub fn program(&self) -> &'a Program<'a> {
+        self.program
     }
     /// How many bytes there are. A multiple of 16.
     ///
@@ -140,58 +171,78 @@ impl<'a> FirstStack<'a> {
     pub fn len(&self) -> usize {
         self.len
     }
-    /// Passes all of it to `to`, piece by piece and in order. It is meant for the [`len`](Self::len) bytes
-    /// from `sp` on, which are in the user half.
+    /// Writes all of the [`len`](Self::len) bytes from `sp` on, which are in the user half.
     ///
-    /// Bare: bytes for the program's memory, where all of this ends.
-    pub fn write<E>(
-        &self,
-        sp: UserVa,
-        mut to: impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        // No sum here can be too large, because all of this is in the user half.
-        let end = sp.get().saturating_add(self.len as u64);
-        let first = end.saturating_sub(self.strings as u64);
+    /// The strings may come from a program that changes them meanwhile. Whatever comes, this writes nowhere else, and
+    /// each pointer leads to a string that ends. If fewer bytes come than were [told](Told), the rest is zeros.
+    pub fn write<E: Ends>(&self, sp: UserVa, ends: &mut E) -> Result<(), E::Error> {
+        // From the end down. What doesn't depend on the strings' lengths comes first.
+        let mut place = End(sp.get().saturating_add(self.len as u64));
+        let path = self.path.to_bytes_with_nul();
+        let behind = place.down(BEHIND);
+        let path_at = place.down(path.len());
+        let strings_at = place.down(self.told.bytes);
         let platform = self.platform.to_bytes_with_nul();
-        let platform_at = first.saturating_sub(platform.len() as u64);
-        let random_at = platform_at.saturating_sub(self.random.len() as u64);
+        let platform_at = place.down(platform.len());
+        let random_at = place.down(self.random.len());
+        let zeros_at = place.down(self.zeros);
+        let about_at = place.down(size_of::<[Aux; ENTRIES]>());
 
-        to(bytes_of(&(args(self.payload).count() as u64)))?;
-        self.lists(Word(first), &mut to)?;
-        let mut entry = |key, value| to(bytes_of(&Aux { key, value }));
-        if let Some(can) = self.can {
-            entry(AuxKey::HWCAP, can)?;
+        put_record(ends, sp, self.told.args as u64)?;
+        let lists_at = after(sp, size_of::<u64>());
+        self.strings(ends, lists_at, strings_at)?;
+        if let Some(value) = self.can {
+            let key = AuxKey::HWCAP;
+            put_record(ends, place.down(size_of::<Aux>()), Aux { key, value })?;
         }
-        for (key, value) in &self.about(Word(random_at), Word(platform_at)) {
-            entry(*key, *value)?;
-        }
-        to(zeros(self.zeros))?;
-        to(&self.random)?;
-        to(platform)?;
-        strings_of(self.payload).try_for_each(|text| to(text.to_bytes_with_nul()))
+        put_record(ends, about_at, self.about(random_at, platform_at, path_at))?;
+        // Whoever made the space may have left nothing there, but nobody promises that.
+        put_bytes(
+            ends,
+            zeros_at,
+            must([0; 16].get(..self.zeros), "they only fill up 16 bytes"),
+        )?;
+        put_bytes(ends, random_at, &self.random)?;
+        put_bytes(ends, platform_at, platform)?;
+        put_bytes(ends, path_at, path)?;
+        put_bytes(ends, behind, &[0; BEHIND])
     }
-    /// Where each string is, if they begin at `first`.
-    ///
-    /// Bare: bytes for the program's memory.
-    fn lists<E>(&self, first: Word, to: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        let mut next = first.0;
-        let mut place = |text: &CStr| {
-            let here = next;
-            next = next.saturating_add(text.to_bytes_with_nul().len() as u64);
-            here
-        };
-        for text in args(self.payload) {
-            to(bytes_of(&place(text)))?;
+    /// The strings themselves, and the two lists of where each is.
+    fn strings<E: Ends>(&self, ends: &mut E, lists_at: UserVa, at: UserVa) -> Result<(), E::Error> {
+        let mut lists = Lists::new(lists_at, self.told);
+        let mut piece = [0; PIECE];
+        let mut left = self.told.bytes;
+        let mut at = at;
+        let mut comes_first = self.has_none;
+        let mut begins = true;
+        while left > 0 {
+            let most = left.min(PIECE);
+            let piece = must(piece.get_mut(..most), SHORT);
+            let come = if mem::take(&mut comes_first) {
+                piece.fill(0);
+                1
+            } else {
+                ends.next(piece)?.min(most)
+            };
+            let n = if come == 0 {
+                piece.fill(0);
+                most
+            } else {
+                come
+            };
+            let bytes = must(piece.get_mut(..n), SHORT);
+            lists.find(ends, at, bytes, &mut begins)?;
+            ends.put(at, &Racy::of(bytes))?;
+            left = left.saturating_sub(n);
+            if left > 0 {
+                at = after(at, n)
+            }
         }
-        // Each list ends with a zero.
-        to(&[0; 8])?;
-        for text in self.payload.env() {
-            to(bytes_of(&place(text)))?;
-        }
-        to(&[0; 8])
+        // `at` is in the last piece, and there are zeros behind it at the latest.
+        lists.finish(ends, at)
     }
     /// The auxiliary vector, but for what the CPU can do.
-    fn about(&self, random_at: Word, platform_at: Word) -> [(AuxKey, Word); ENTRIES] {
+    fn about(&self, random_at: UserVa, platform_at: UserVa, path_at: UserVa) -> [Aux; ENTRIES] {
         let (mut headers, count) = self.program.headers();
         if wrong!(NoProgramHeaders) {
             headers = None;
@@ -211,24 +262,148 @@ impl<'a> FirstStack<'a> {
             (AuxKey::EGID, ROOT),
             (AuxKey::SECURE, Word::ZERO),
             (AuxKey::CLKTCK, CLOCK_TICKS),
-            (AuxKey::RANDOM, random_at),
-            (AuxKey::PLATFORM, platform_at),
+            (AuxKey::RANDOM, random_at.into()),
+            (AuxKey::EXECFN, path_at.into()),
+            (AuxKey::PLATFORM, platform_at.into()),
             (AuxKey::NULL, Word::ZERO),
         ]
+        .map(|(key, value)| Aux { key, value })
     }
 }
-const ENTRIES: usize = 16;
-/// Those of the payload, or an empty one.
-fn args<'a>(payload: &Payload<'a>) -> impl Iterator<Item = &'a CStr> + use<'a> {
-    let none = payload.args().next().is_none();
-    payload.args().chain(none.then_some(c""))
+const ENTRIES: usize = 17;
+/// How many zeros are behind the last string. So the stack ends with them, at the end of a page.
+pub const BEHIND: usize = 8;
+
+/// Goes down from the end. All of it is in the user half, so no difference can be too small. It may be the end of the user
+/// half itself, which no [`UserVa`] is.
+struct End(u64);
+impl End {
+    /// Bare: a count of bytes.
+    fn down(&mut self, len: usize) -> UserVa {
+        self.0 = self.0.saturating_sub(len as u64);
+        must(UserVa::new(self.0), IN_THE_USER_HALF)
+    }
 }
-fn strings_of<'a>(payload: &Payload<'a>) -> impl Iterator<Item = &'a CStr> + use<'a> {
-    args(payload).chain(payload.env())
+const IN_THE_USER_HALF: &str = "a first stack is in the user half";
+/// Bare: a count of bytes.
+fn after(at: UserVa, len: usize) -> UserVa {
+    let sum = at.get().saturating_add(len as u64);
+    must(UserVa::new(sum), IN_THE_USER_HALF)
 }
-/// Fills up to a whole 16 bytes.
-///
-/// Bare: a count of bytes, and as many zeros.
-fn zeros(len: usize) -> &'static [u8] {
-    must([0; 16].get(..len), "they only fill up 16 bytes")
+fn put_record<E: Ends>(
+    ends: &mut E,
+    to: UserVa,
+    what: impl carrick_wire::Record,
+) -> Result<(), E::Error> {
+    sent(what, |piece| ends.put(to, piece))
+}
+/// Bare: bytes for the program's memory, where all of this ends.
+fn put_bytes<E: Ends>(ends: &mut E, to: UserVa, bytes: &[u8]) -> Result<(), E::Error> {
+    let mut piece = [0; PIECE];
+    let mut at = to;
+    for part in bytes.chunks(PIECE) {
+        let copy = must(piece.get_mut(..part.len()), SHORT);
+        copy.copy_from_slice(part);
+        ends.put(at, &Racy::of(copy))?;
+        if part.len() == PIECE {
+            at = after(at, PIECE)
+        }
+    }
+    Ok(())
+}
+
+/// Where each string is, in the order in which they lie: a list for the arguments, one for the environment, and a zero
+/// behind each. They are written a few at a time.
+struct Lists {
+    /// Where the first of `all` goes.
+    to: UserVa,
+    all: [Word; Lists::AT_ONCE],
+    /// Bare: how many of them there are.
+    used: usize,
+    /// Bare: how many arguments are still to come.
+    args: usize,
+    /// Bare: how many strings of the environment are still to come.
+    env: usize,
+}
+impl Lists {
+    const AT_ONCE: usize = 32;
+    fn new(to: UserVa, told: Told) -> Lists {
+        Lists {
+            to,
+            all: [Word::ZERO; Lists::AT_ONCE],
+            used: 0,
+            args: told.args,
+            env: told.env,
+        }
+    }
+    /// Those that begin in `bytes`, which are for `at`. `begins` says whether a string begins with the next byte.
+    ///
+    /// Bare: `bytes` are a piece of the strings.
+    fn find<E: Ends>(
+        &mut self,
+        ends: &mut E,
+        at: UserVa,
+        bytes: &[u8],
+        begins: &mut bool,
+    ) -> Result<(), E::Error> {
+        let mut rest = at.get();
+        for part in bytes.split_inclusive(|byte| *byte == 0) {
+            if *begins {
+                self.string(ends, Word(rest))?;
+            }
+            *begins = part.last() == Some(&0);
+            rest = rest.saturating_add(part.len() as u64);
+        }
+        Ok(())
+    }
+    /// The next one is there. If a program has made more of them meanwhile, nobody hears of those.
+    fn string<E: Ends>(&mut self, ends: &mut E, at: Word) -> Result<(), E::Error> {
+        if self.args > 0 {
+            self.args = self.args.saturating_sub(1);
+            self.push(ends, at)?;
+            if self.args == 0 {
+                self.push(ends, Word::ZERO)?;
+                if self.env == 0 {
+                    self.push(ends, Word::ZERO)?
+                }
+            }
+        } else if self.env > 0 {
+            self.env = self.env.saturating_sub(1);
+            self.push(ends, at)?;
+            if self.env == 0 {
+                self.push(ends, Word::ZERO)?
+            }
+        }
+        Ok(())
+    }
+    /// If a program has made fewer of them meanwhile, the missing ones are all where the last piece was.
+    fn finish<E: Ends>(mut self, ends: &mut E, last: UserVa) -> Result<(), E::Error> {
+        while self.args > 0 || self.env > 0 {
+            self.string(ends, last.into())?
+        }
+        self.flush(ends)
+    }
+    fn push<E: Ends>(&mut self, ends: &mut E, word: Word) -> Result<(), E::Error> {
+        if self.used == Lists::AT_ONCE {
+            self.flush(ends)?;
+        }
+        if let Some(place) = self.all.get_mut(self.used) {
+            *place = word;
+            self.used = self.used.saturating_add(1)
+        }
+        Ok(())
+    }
+    fn flush<E: Ends>(&mut self, ends: &mut E) -> Result<(), E::Error> {
+        let len = self.used.saturating_mul(size_of::<Word>());
+        self.used = 0;
+        let to = self.to;
+        sent(self.all, |all| match all.part(0, len) {
+            Some(some) if len > 0 => ends.put(to, &some),
+            _ => Ok(()),
+        })?;
+        if len > 0 {
+            self.to = after(to, len)
+        }
+        Ok(())
+    }
 }

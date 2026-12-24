@@ -755,7 +755,11 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     {
         count::<Real<A>>(Count::Wake);
         trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
-        A::wake(cpu)
+        A::wake(cpu);
+        if wrong!(EachWakeTwice) {
+            count::<Real<A>>(Count::Wake);
+            A::wake(cpu)
+        }
     }
 }
 
@@ -943,7 +947,7 @@ impl<A: Arch> Desk<A> {
                 count::<Real<A>>(Count::Switch);
                 return Ok(seat);
             }
-            // Nobody interrupts a CPU for a flush that has no space. And its last one may end now.
+            // No program's flush interrupts a CPU that has no space. And its last one may end now.
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
@@ -1064,6 +1068,8 @@ impl<A: Arch> Desk<A> {
         {
             // SAFETY: the thread has a count on it, for as long as it says so.
             unsafe { self.cpu.enter(space) }
+        } else if wrong!(TheKernelsOwnThreadGivesItBack) {
+            drop(self.cpu.space.take())
         }
         trace::<Real<A>>(Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.

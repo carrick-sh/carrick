@@ -1,16 +1,18 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
-    LinuxRegs,
+    Brought, LinuxRegs,
     descriptors::OpenFile,
-    door,
+    door, exec,
     family::{Families, Member},
-    files, memory,
+    files,
+    load::{Steps, first_stack, parse, place},
+    memory,
     pipe::{self, Pipes},
-    place, process, signal, start,
+    process, signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, PersonalityName, StartError, must, stop, wrong};
@@ -66,6 +68,7 @@ impl<S: Sys> LinuxThread<S> {
         let LinuxProcess {
             linux,
             features,
+            exec,
             family: _,
             files,
             pipe,
@@ -78,17 +81,22 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             *features
         };
+        let files = if wrong!(AChildStartsWithThree) {
+            files::OfProcess::first(at, &linux.files, &[None, None, None])?
+        } else {
+            files.copy(at)?
+        };
+        if wrong!(AChildOpensItsOwn) {
+            files.opens_its_own_input(at, &linux.files)?
+        }
         let process = LinuxProcess {
             linux,
             features,
+            exec: exec.clone(),
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files: if wrong!(AChildStartsWithThree) {
-                files::OfProcess::first(at, &linux.files, &[None, None, None])?
-            } else {
-                files.copy(at)?
-            },
+            files,
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.copy(at)?,
@@ -106,6 +114,35 @@ impl<S: Sys> LinuxThread<S> {
         };
         let process = Ref::new(at, &linux.processes, process)?;
         linux.roles(at, process, thread)
+    }
+    /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
+    /// next program must not find says here what becomes of it.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        let LinuxThread {
+            process,
+            family: _,
+            files: _,
+            pipe: _,
+            memory: _,
+            signal: its_signals,
+            start: its_start,
+        } = self;
+        let LinuxProcess {
+            linux: _,
+            features: _,
+            exec: _,
+            family: _,
+            files,
+            pipe: _,
+            memory: _,
+            signal,
+            // Its limits stay: getrlimit(2).
+            start: _,
+        } = &**process;
+        files.open.close_for_exec(at);
+        signal.begin_again(at);
+        its_signals.begin_again(at);
+        its_start.begin_again(at)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
@@ -129,6 +166,7 @@ where
         let process = LinuxProcess {
             linux: self,
             features,
+            exec: exec::OfProcess::new(&payload, &what.payload),
             family: process::OfProcess {
                 member: self.families.first(at)?,
             },
@@ -154,12 +192,12 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let mut random = [0; 16];
-        cx.kernel().random(&mut cx.at, &mut random);
-        if wrong!(HalfOfThemAreZero) {
-            random.iter_mut().skip(8).for_each(|byte| *byte = 0)
-        }
-        let start = place(&cx.space, &mut cx.at, &cx.me, &payload, random)?;
+        let File { path, bytes, .. } = payload.program;
+        let program = parse::<S>(bytes)?;
+        let stack = first_stack(cx, payload.told(), path, &program)?;
+        let mut strings = Brought(payload.strings());
+        let space = cx.space.share();
+        let start = place(&space, &mut Steps::new(cx), &stack, &mut strings)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
@@ -201,6 +239,11 @@ impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    fn begins(&self, cx: &mut Cx<'_, S>) {
+        let (process, thread) = (cx.process().clone(), cx.thread().clone());
+        let member = &self.process.family.member;
+        member.runs_on(&mut cx.at, Forked { process, thread })
+    }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)
@@ -239,6 +282,7 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
+    pub(crate) exec: exec::OfProcess<S>,
     pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
@@ -260,7 +304,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         let (member, mut at) = (&self.family.member, last.at());
         let somebody_hears = member.parent(&mut at).is_some();
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
         if !wrong!(AnEndLeavesFilesOpen) {
             self.files.open.close_all(&mut at)
@@ -271,7 +315,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             drain_here::<S>(&mut at)
         }
         if !wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]

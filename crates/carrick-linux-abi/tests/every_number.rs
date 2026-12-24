@@ -84,9 +84,11 @@ mod libcs {
             SYS_MMAP SYS_mmap, SYS_MPROTECT SYS_mprotect, SYS_MUNMAP SYS_munmap, SYS_BRK SYS_brk,
             SYS_RT_SIGACTION SYS_rt_sigaction, SYS_RT_SIGPROCMASK SYS_rt_sigprocmask,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
-            SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXIT SYS_exit, SYS_WAIT4 SYS_wait4,
+            SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
+            SYS_WAIT4 SYS_wait4,
             SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask,
             SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,
+            SYS_SETPGID SYS_setpgid, SYS_GETPGID SYS_getpgid, SYS_SETSID SYS_setsid, SYS_GETSID SYS_getsid,
             SYS_TKILL SYS_tkill, SYS_SET_TID_ADDRESS SYS_set_tid_address,
             SYS_EXIT_GROUP SYS_exit_group, SYS_WAITID SYS_waitid, SYS_PPOLL SYS_ppoll,
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
@@ -99,7 +101,7 @@ mod libcs {
         #[cfg(target_arch = "x86_64")]
         let more = same! { host:
             SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork,
-            SYS_ARCH_PRCTL SYS_arch_prctl,
+            SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp,
         };
         let all = [&both[..], &more[..]].concat();
         for (name, ours, theirs) in &all {
@@ -119,9 +121,10 @@ mod libcs {
     #[test]
     fn every_error() {
         for (name, ours, theirs) in same! { Errno:
-            EPERM EPERM, ESRCH ESRCH, EINTR EINTR, EIO EIO, EBADF EBADF, ECHILD ECHILD, EAGAIN EAGAIN,
-            ENOMEM ENOMEM, EACCES EACCES, EFAULT EFAULT, EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL,
-            EMFILE EMFILE, EPIPE EPIPE, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
+            EPERM EPERM, ENOENT ENOENT, ESRCH ESRCH, EINTR EINTR, EIO EIO, E2BIG E2BIG, ENOEXEC ENOEXEC,
+            EBADF EBADF, ECHILD ECHILD, EAGAIN EAGAIN, ENOMEM ENOMEM, EACCES EACCES, EFAULT EFAULT,
+            EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL, EMFILE EMFILE, EPIPE EPIPE,
+            ENAMETOOLONG ENAMETOOLONG, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
         } {
             let answer = Answer::from(ours).register();
             assert_eq!(answer, (-i64::from(theirs)) as u64, "{name}");
