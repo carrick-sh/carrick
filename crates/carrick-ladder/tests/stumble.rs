@@ -861,6 +861,30 @@ impl Trial<'_> {
         let must = has_all && EVERYWHERE.contains(&self.program.name);
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
+        if env::var_os("TRIAL").is_some() {
+            // Only where process 1 writes for the first time, and nothing else.
+            let write = |turns: &&Turns| turns.kind.who == 1 && named(turns.kind.doing) == "Write";
+            let first = its.kinds.iter().filter(write).map(|turns| turns.first);
+            let first = first
+                .min_by_key(|place| (place.errand, place.step))
+                .expect("it writes");
+            println!(
+                "TRIAL {} on {} CPUs: {}",
+                self.program.name,
+                self.cpus,
+                its.name(Spots::At(first))
+            );
+            let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+            let ran = test
+                .run(self.program, self.what, Spots::At(first))
+                .expect("it ends");
+            println!(
+                "TRIAL it ends with {:?}: {ran}",
+                ran.end.as_ref().map(|output| output.end)
+            );
+            self.budget = Budget(0);
+            return self.stumbles(its, Spots::At(first));
+        }
         loop {
             for place in next {
                 if !done.insert(place) {

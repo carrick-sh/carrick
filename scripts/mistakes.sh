@@ -1,31 +1,16 @@
 #!/bin/sh
-# Plants every mistake that our crates list, one in each run, and wants their tests to fail. CI runs this file
-# too. It builds all test programs once and starts them itself. Tests without a machine run side by side, and those
-# with one run alone. Only the mistakes that do nothing but wait for a limit share the CPUs with each other, and before
-# that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
-# To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
-# `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
-# `mistakes.sh aarch64-linux` tries those of the soft arm64 CPU, which runs only there, and no others.
-# `mistakes.sh list` tries none, and prints a line for each test that has to notice one.
-# `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.
-set -eu
-cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR="$PWD/target/planted"
-planted="--cfg carrick_planted"
-# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
-arm="$planted -C target-feature=+lse"
-# Both, so that a hook with a wrong name doesn't build on any machine. Miri runs no kernel, the
-# soft CPU's own tests have no use for ours, and a list needs none.
-case "${1-}" in
-aarch64-linux | miri | list) ;;
-*)
-    RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
-    RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
-    ;;
-esac
-# The tests build the kernel of the machine that they run on.
-case "$(uname -m)" in
-arm64 | aarch64) planted="$arm" ;;
-esac
-export RUSTFLAGS="$planted"
-exec cargo run --locked -p carrick-ladder --bin mistakes -- "$@"
+# Never lands: both programs at the first write of process 1, with the two new lines of `AFTER` and without.
+set -u
+export RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted TRIAL=1
+ask() {
+  for only in orphans orphans-crowd; do
+    echo "== $1, $only"
+    CARRICK_ONLY=$only cargo test --locked -p carrick-ladder --test stumble memory_may_run_out_anywhere -- --nocapture 2>&1 | grep -E "^TRIAL|places|which .AFTER|^error|test result"
+  done
+}
+ask "with them"
+sed -i -e 's/("orphans", &\[exits(1), exits(92)\])/("orphans", \&[exits(1)])/' -e 's/exits(1), exits(5), exits(92)/exits(1), exits(5)/' crates/carrick-ladder/tests/stumble.rs
+git diff --stat
+grep -n '"orphans' crates/carrick-ladder/tests/stumble.rs
+ask "without them"
+exit 1
