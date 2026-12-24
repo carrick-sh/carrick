@@ -1123,7 +1123,6 @@ fn the_first_stack_is_linuxs() {
         let got = natively::command(&case).output().expect("Linux runs it");
         has_its_first_stack("Linux", &case, [&got.stdout, &got.stderr]);
     }
-    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
     carrick::alone(move || {
         let machine = carrick::machine();
         let got = carrick::run(&machine, carrick::spec(&FILE, &case)).expect("it runs");
@@ -2081,7 +2080,6 @@ mod on_carrick {
 ///
 /// Both processes make the same calls, and each says what it hears.
 #[test]
-#[cfg(any(target_os = "macos", target_arch = "x86_64"))]
 fn a_process_knows_who_it_is() {
     const CLONE: u64 = if X86 { 56 } else { 220 };
     /// All that `fork` asks of `clone`: a signal when the child ends.
@@ -2146,7 +2144,6 @@ fn two_children(codes: [u32; 2], second: bool) {
     };
     #[cfg(target_os = "linux")]
     natively::check(&case());
-    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
     for cpus in [1, 2] {
         carrick::check_alone_on(cpus, (0..50).map(|_| case()).collect())
     }

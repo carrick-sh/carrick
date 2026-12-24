@@ -6,10 +6,9 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// The packages that have such files, those of one CPU's own aside.
 const PACKAGES: [&str; 3] = ["carrick", "carrick-bare", "carrick-ladder"];
 
-/// What only a Mac runs on arm64, if not we, says so before its first line of code.
+/// What only a Mac runs on arm64, if not we, says so: the whole file at its top, or a part of it further down.
 fn has_a_machine(text: &str) -> bool {
-    let head = text.split_once("\nuse ").map_or(text, |(head, _)| head);
-    head.contains(r#"target_os = "macos""#) && head.contains(r#"target_arch = "aarch64""#)
+    text.contains(r#"target_os = "macos""#) && text.contains(r#"target_arch = "aarch64""#)
 }
 fn files() -> Vec<(TestFile, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -19,6 +18,10 @@ fn files() -> Vec<(TestFile, String)> {
             let path = entry.expect("a file").path();
             if path.extension().is_some_and(|it| it == "rs") {
                 let name = path.file_stem().expect("a name").to_str().expect("UTF-8");
+                // This file only looks for the words.
+                if name == "soft_arm64" {
+                    continue;
+                }
                 let name = name.to_owned().leak();
                 all.push((
                     TestFile { package, name },
@@ -47,4 +50,18 @@ fn each_file_with_a_machine_is_on_one_list() {
     );
     let gone: Vec<_> = once.difference(&there).collect();
     assert!(gone.is_empty(), "listed, and has no machine: {gone:?}");
+}
+
+/// Each CPU but the soft arm64 one, in the words that `linux.rs` once had. A test that says so in a file that runs there is
+/// green without having started a machine.
+#[test]
+fn no_test_leaves_it_out() {
+    let but_ours = r#"cfg(any(target_os = "macos", target_arch = "x86_64"))"#;
+    for (file, text) in files() {
+        let mut lines = text.lines().zip(1..);
+        let left_out = lines.find(|(line, _)| line.contains(but_ours));
+        if RUN.contains(&file) {
+            assert_eq!(left_out, None, "{file:?} doesn't run all of it");
+        }
+    }
 }

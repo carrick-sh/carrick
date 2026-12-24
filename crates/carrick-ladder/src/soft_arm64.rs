@@ -15,8 +15,9 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 9] = [
+pub const RUN: [TestFile; 10] = [
     ladder("linux"),
+    ladder("copies"),
     ladder("kernel"),
     ladder("kernel_idle_check"),
     ladder("kernel_threads"),
@@ -33,6 +34,9 @@ pub const RUN: [TestFile; 9] = [
     },
 ];
 
+/// The packages whose unit tests start a machine too. They all pass there.
+pub const LIBRARIES: [&str; 1] = ["carrick"];
+
 /// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
 /// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
 /// shorter, never longer.
@@ -47,7 +51,7 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
     ),
     (
         ladder("kernel_family"),
-        "`a_container_ends_as_a_process_forks`. Nobody has looked why",
+        "`a_container_ends_as_a_process_forks` goes on until a kill has met a fork in the 10 µs of its commit, 16 times. Its rounds go on, but on a slow CPU they hardly ever meet",
     ),
     (
         ladder("kernel_programs"),
