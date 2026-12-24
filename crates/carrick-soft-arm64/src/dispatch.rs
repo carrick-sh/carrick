@@ -712,16 +712,27 @@ fn unlink_executor_slots<X: ExecuteBlock>(
     removed
 }
 
+/// The links between blocks, and what a flush has to know to cut the right ones.
+struct Linked<'a, X> {
+    executor: &'a mut X,
+    chain_state: &'a mut A64ChainState,
+    own_code: &'a mut [bool; A64_REGIME_SLOTS],
+    chaining: bool,
+}
+
 /// What a `TLBI` names goes: links to blocks, and translations. What is lent to translated code is up to the caller.
 fn drop_translations<X: ExecuteBlock>(
     flush: Flush,
     tlb: &mut A64Tlb,
-    executor: &mut X,
-    chain_state: &mut A64ChainState,
-    own_code: &mut [bool; A64_REGIME_SLOTS],
-    chaining: bool,
+    linked: &mut Linked<'_, X>,
     work: &mut RunWork,
 ) {
+    let Linked {
+        executor,
+        chain_state,
+        own_code,
+        chaining,
+    } = linked;
     let links = match flush {
         Flush::Page { va, asid } => {
             let _ = tlb.evict_va(va, VaMatch::Low56, |r| {
@@ -740,7 +751,7 @@ fn drop_translations<X: ExecuteBlock>(
                     continue;
                 }
                 *kept = regime;
-                if chaining && executor.unlink_programs(slot) {
+                if *chaining && executor.unlink_programs(slot) {
                     work.chain.record_link_drop(Some(LinkDropCause::Tlb));
                 }
             }
@@ -751,7 +762,7 @@ fn drop_translations<X: ExecuteBlock>(
             chain_state.invalidate_all()
         }
     };
-    if chaining && unlink_executor_slots(executor, links) {
+    if *chaining && unlink_executor_slots(*executor, links) {
         work.chain.record_link_drop(Some(LinkDropCause::Tlb));
     }
 }
@@ -760,12 +771,9 @@ fn drop_translations<X: ExecuteBlock>(
 fn record_broadcast_tlbi<X: ExecuteBlock>(
     flush: Flush,
     memory: &mut MeasuredMemory<'_, '_, '_>,
-    executor: &mut X,
-    chain_state: &mut A64ChainState,
-    own_code: &mut [bool; A64_REGIME_SLOTS],
+    linked: &mut Linked<'_, X>,
     tlb_epoch: &mut Option<(MachineId, u64)>,
     persist_domain: Option<MachineId>,
-    chaining: bool,
     work: &mut RunWork,
 ) {
     let prev_tlb_gen = memory.inner.tlb_generation();
@@ -777,19 +785,11 @@ fn record_broadcast_tlbi<X: ExecuteBlock>(
     let new_tlb_gen = memory.inner.tlb_generation();
     let sole_bump = prev_tlb_gen != 0 && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
     if sole_bump {
-        let _ = chain_state.advance_tlb_generation_checked(prev_tlb_gen, new_tlb_gen);
+        let _ = (linked.chain_state).advance_tlb_generation_checked(prev_tlb_gen, new_tlb_gen);
         *tlb_epoch = persist_domain.map(|d| (d, new_tlb_gen));
     } else {
         // Concurrent sibling TLBI or exhaustion: fail closed.
-        drop_translations(
-            Flush::All,
-            memory.tlb,
-            executor,
-            chain_state,
-            own_code,
-            chaining,
-            work,
-        );
+        drop_translations(Flush::All, memory.tlb, linked, work);
         memory.flush_inline();
         *tlb_epoch = persist_domain.and_then(|d| (new_tlb_gen != 0).then_some((d, new_tlb_gen)));
     }
@@ -1329,10 +1329,12 @@ pub fn run<'ram, X: ExecuteBlock>(
                 drop_translations(
                     flush,
                     &mut state.tlb,
-                    executor,
-                    &mut state.chain_state,
-                    &mut state.own_code,
-                    chaining,
+                    &mut Linked {
+                        executor: &mut *executor,
+                        chain_state: &mut state.chain_state,
+                        own_code: &mut state.own_code,
+                        chaining,
+                    },
                     &mut work,
                 );
             }
@@ -1772,15 +1774,13 @@ pub fn run<'ram, X: ExecuteBlock>(
                             Event::Tlbi(notice) => {
                                 work.tlb_invalidations += 1;
                                 let (flush, everywhere) = classify_tlbi(notice, cpu.el1.tcr.0);
-                                drop_translations(
-                                    flush,
-                                    memory.tlb,
-                                    executor,
-                                    chain_state,
-                                    own_code,
+                                let mut linked = Linked {
+                                    executor: &mut *executor,
+                                    chain_state: &mut *chain_state,
+                                    own_code: &mut *own_code,
                                     chaining,
-                                    &mut work,
-                                );
+                                };
+                                drop_translations(flush, memory.tlb, &mut linked, &mut work);
                                 match flush {
                                     Flush::Page { va, .. } => memory.evict_inline_va(va),
                                     Flush::Space(asid) => memory.flush_inline_asid(asid),
@@ -1790,12 +1790,9 @@ pub fn run<'ram, X: ExecuteBlock>(
                                     record_broadcast_tlbi(
                                         flush,
                                         memory,
-                                        executor,
-                                        chain_state,
-                                        own_code,
+                                        &mut linked,
                                         tlb_epoch,
                                         persist_domain,
-                                        chaining,
                                         &mut work,
                                     );
                                 }
@@ -1827,7 +1824,6 @@ pub fn run<'ram, X: ExecuteBlock>(
     work.stage1_walks = measured.walks;
     let end_tlb_gen = measured.inner.tlb_generation();
     let end_code_epoch = measured.inner.code_epoch();
-    drop(measured);
 
     let end_persist = retain_stage1
         && persist_domain.is_some()
