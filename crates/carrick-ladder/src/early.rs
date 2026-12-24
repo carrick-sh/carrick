@@ -11,11 +11,24 @@
 use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
 use carrick_wire::wrong;
 
-/// What we have for one slice.
+/// What programs find beside themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Image {
+    /// Next to nothing: [`FOLDERS`], [`TEXTS`] and [`PROGRAMS`]. Docker adds `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`.
+    Small,
+    /// All that a path can meet: [`yardstick`](crate::yardstick).
+    Yardstick,
+    /// The official ones: [`images`](crate::images). Our programs are in the folder `carrick` there.
+    Debian,
+    Alpine,
+}
+
+/// What we have for one slice, in one image. A slice may have more than one of these.
 #[derive(Debug)]
 pub struct Early {
     /// Its number, as `docs/design/linux-tests.md` has it.
     pub slice: u8,
+    pub image: Image,
     pub programs: &'static [Spec],
     pub cases: &'static [Case],
     /// The page gives them to this slice, and they aren't here. Each with the reason.
@@ -23,10 +36,20 @@ pub struct Early {
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
-pub const SLICES: &[Early] = &[SLICE_3, SLICE_4];
+pub const SLICES: &[Early] = &[
+    SLICE_3,
+    SLICE_3_FILES,
+    SLICE_3_DEBIAN,
+    SLICE_3_ALPINE,
+    SLICE_4,
+];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
-pub const CPUS_DIFFER: &[&str] = &[];
+pub const CPUS_DIFFER: &[&str] = &[
+    // An image has other programs for each CPU.
+    "debian-lists",
+    "alpine-lists",
+];
 
 /// Every program that is only recorded.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
@@ -37,7 +60,7 @@ impl Early {
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
         let cases = self.cases.iter().filter(move |case| !forgotten(case));
-        cases.filter(move |case| case.spec().is_for(arch))
+        cases.filter(move |case| case.ours().is_none_or(|spec| spec.is_for(arch)))
     }
 }
 
@@ -47,6 +70,7 @@ const fn three(name: &'static str) -> Spec {
 }
 const SLICE_3: Early = Early {
     slice: 3,
+    image: Image::Small,
     programs: &[
         three("accessx"),
         three("closedstdio"),
@@ -119,12 +143,121 @@ const SLICE_3: Early = Early {
     not_ready: &[],
 };
 
+/// One part of a program: its argument.
+const fn part(name: &'static str, program: &'static str, args: &'static [&'static str]) -> Case {
+    Case {
+        name,
+        args,
+        ..Case::plain(program)
+    }
+}
+/// Slice 3's programs that ask about files, links and scripts.
+const SLICE_3_FILES: Early = Early {
+    slice: 3,
+    image: Image::Yardstick,
+    programs: &[
+        linux("escape"),
+        linux("first_file"),
+        linux("lists"),
+        linux("mapfile"),
+        linux("paths"),
+        linux("readfile"),
+        linux("readonly"),
+        linux("reads_input"),
+        linux("scripts"),
+        linux("starts"),
+        linux("whatfiles"),
+    ],
+    cases: &[
+        Case::plain("escape"),
+        Case::plain("first_file"),
+        part("lists-ours", "lists", &["ours"]),
+        Case::plain("mapfile"),
+        Case::plain("paths"),
+        // Every path of up to four parts from nine names.
+        part("paths-all", "paths", &["all"]),
+        part("paths-older", "paths", &["older"]),
+        Case::plain("readfile"),
+        Case::plain("readonly"),
+        part("readonly-access", "readonly", &["access"]),
+        part("readonly-running", "readonly", &["running"]),
+        Case {
+            wants_letters: true,
+            ..Case::plain("reads_input")
+        },
+        Case::plain("scripts"),
+        part("scripts-programs", "scripts", &["programs"]),
+        part("starts-few", "starts", &["20", "/nothing"]),
+        // For timing: about 2 s in Docker.
+        part("starts", "starts", &["4000", "/nothing"]),
+        Case::plain("whatfiles"),
+        part("whatfiles-lists", "whatfiles", &["lists"]),
+        part("whatfiles-others", "whatfiles", &["others"]),
+    ],
+    not_ready: &[],
+};
+
+/// A line for an image's own shell. It finds what Docker gives to a container's first program.
+const fn shell(name: &'static str, line: &'static [&'static str; 2]) -> Case {
+    Case {
+        name,
+        is_ours: false,
+        args: line,
+        env: &[
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOSTNAME=carrick",
+            "HOME=/root",
+        ],
+        ..Case::plain("bin/sh")
+    }
+}
+const fn somebodys(name: &'static str, path: &'static str) -> Case {
+    Case {
+        name,
+        is_ours: false,
+        ..Case::plain(path)
+    }
+}
+/// What slice 3 has to show at its end.
+const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
+/// These need a handler for a signal. So they wait until there is one.
+const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
+const TRAPS: &[&str; 2] = &["-c", "trap 'echo hi' INT; kill -INT $$"];
+const SLICE_3_DEBIAN: Early = Early {
+    slice: 3,
+    image: Image::Debian,
+    programs: &[],
+    cases: &[
+        // The first program of a distribution that runs, and the first with somebody else's loader.
+        somebodys("debian-true", "bin/true"),
+        shell("debian-demonstration", DEMONSTRATION),
+        shell("debian-waits_behind", WAITS_BEHIND),
+        shell("debian-traps", TRAPS),
+        part("debian-lists", "lists", &[]),
+    ],
+    not_ready: &[],
+};
+const SLICE_3_ALPINE: Early = Early {
+    slice: 3,
+    image: Image::Alpine,
+    programs: &[],
+    cases: &[
+        somebodys("alpine-true", "bin/true"),
+        shell("alpine-demonstration", DEMONSTRATION),
+        shell("alpine-waits_behind", WAITS_BEHIND),
+        shell("alpine-traps", TRAPS),
+        part("alpine-lists", "lists", &[]),
+    ],
+    not_ready: &[],
+};
+
 const fn four(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice4"))
 }
 const ANEW: &str = "it is left out, to be written anew from the manual pages";
 const SLICE_4: Early = Early {
     slice: 4,
+    image: Image::Small,
     programs: &[
         four("altstacktid"),
         four("clockgetres"),
@@ -198,8 +331,8 @@ const SLICE_4: Early = Early {
     ],
 };
 
-/// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
-/// `/etc/hosts` and `/etc/resolv.conf`, and mounts `/dev`, `/proc` and `/sys`. Nobody can change any of it.
+/// The files of [`Image::Small`], beside the programs themselves. Docker also mounts `/dev`, `/proc` and `/sys`, in both images. Nobody
+/// can change any of it.
 pub const FOLDERS: &[&str] = &[
     "bin",
     "etc",

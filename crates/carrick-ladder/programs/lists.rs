@@ -15,9 +15,11 @@ mod shared;
 use core::ffi::CStr;
 use shared::*;
 
-/// What Docker adds to an image, or mounts over it: `docker create`, and `docker export` of what it has made.
-const NOT_THE_IMAGES: [&[u8]; 8] = [
+/// What Docker adds to an image, or mounts over it: `docker create`, and `docker export` of what it has made. And the folder that this
+/// program is in, if the image is somebody else's.
+const NOT_THE_IMAGES: [&[u8]; 9] = [
     b"/.dockerenv",
+    b"/carrick",
     b"/dev",
     b"/proc",
     b"/sys",

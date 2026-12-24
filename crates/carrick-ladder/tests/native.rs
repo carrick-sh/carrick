@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/early.rs"]
 mod early;
+#[path = "native/first.rs"]
+mod first;
+#[path = "native/layers.rs"]
+mod layers;
 
 /// Calls `what` with each of them, on four threads. A panic ends only the thread that it is in.
 #[cfg(target_os = "linux")]

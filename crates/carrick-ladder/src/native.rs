@@ -1,13 +1,15 @@
 //! Native Linux records and runner helpers for verifying the committed ladder programs.
 
 use crate::{
-    early::{self, Early},
+    early::{self, Early, Image},
     folder::Folder,
-    programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
-    refused,
+    images::{self, Official},
+    programs::{self, Case, KEEPS_INPUT, ProgramKind, REFUSES, START, Spec, TargetArch},
+    refused, yardstick,
 };
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -40,6 +42,8 @@ pub enum RecordStatus {
 pub struct NativeRecord {
     pub program: String,
     pub arch: String,
+    /// Empty for somebody else's program. That one is in the image, and [`Taken`] says which image that was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub program_sha256: String,
     /// Behind its name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,6 +201,12 @@ pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
         .join(arch.name())
         .join(format!("{name}.json"))
 }
+fn program_sha256(case: &Case, arch: TargetArch) -> io::Result<String> {
+    match case.ours() {
+        Some(spec) => Ok(sha256_hex(&programs::committed_bytes(spec, arch)?)),
+        None => Ok(String::new()),
+    }
+}
 /// How a case is run, as its record has it: the arguments, the environment, and what it brings.
 type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
@@ -228,8 +238,9 @@ pub fn early_record_of(
     })
 }
 fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    let program = programs::committed_bytes(case.spec(), arch)?;
-    let record = load_and_verify_program(&path, case.program, arch.name(), &program)?;
+    let json = fs::read_to_string(path)?;
+    let sha256 = program_sha256(case, arch)?;
+    let record = parse_and_verify(&json, case.program, arch.name(), &sha256)?;
     let ours = how(case, arch)?;
     let its = (
         record.args.clone(),
@@ -252,6 +263,14 @@ pub fn parse_and_verify_program(
     arch: &str,
     program_bytes: &[u8],
 ) -> Result<NativeRecord, RecordError> {
+    parse_and_verify(json, program_name, arch, &sha256_hex(program_bytes))
+}
+fn parse_and_verify(
+    json: &str,
+    program_name: &str,
+    arch: &str,
+    program_sha256: &str,
+) -> Result<NativeRecord, RecordError> {
     let record: NativeRecord = serde_json::from_str(json)?;
     if record.program != program_name {
         return Err(RecordError::ProgramNameMismatch {
@@ -259,17 +278,16 @@ pub fn parse_and_verify_program(
             found: record.program,
         });
     }
-    if record.arch != arch {
+    if record.arch != arch && !wrong!(ARecordFromTheWrongCpu) {
         return Err(RecordError::ArchMismatch {
             expected: arch.to_owned(),
             found: record.arch,
         });
     }
-    let found = sha256_hex(program_bytes);
-    if record.program_sha256 != found {
+    if record.program_sha256 != program_sha256 {
         return Err(RecordError::ProgramMismatch {
             expected: record.program_sha256,
-            found,
+            found: program_sha256.to_owned(),
         });
     }
     for (stream, text, sha) in [
@@ -308,7 +326,7 @@ pub fn record_from_run(
     Ok(NativeRecord {
         program: case.program.to_owned(),
         arch: arch.name().to_owned(),
-        program_sha256: sha256_hex(&programs::committed_bytes(case.spec(), arch)?),
+        program_sha256: program_sha256(case, arch)?,
         args,
         env,
         brings,
@@ -485,9 +503,47 @@ fn early_options() -> Vec<String> {
         format!("--dns={}", early::DNS),
     ]
 }
+/// What Docker makes of an official image isn't in question here, and whoever has no image can't say anything about carrick.
+fn official(image: Image) -> io::Result<Option<Official>> {
+    let all = images::officials()?;
+    Ok(match image {
+        Image::Small | Image::Yardstick => None,
+        Image::Debian => Some(all.debian),
+        Image::Alpine => Some(all.alpine),
+    })
+}
 /// The program, at this path of the root folder.
 fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
     fs::write(root.join(path), programs::committed_bytes(spec, arch)?)
+}
+
+/// One layer of an image: a tar archive, perhaps packed.
+struct Layer {
+    /// The digest of the archive itself. Docker checks it.
+    unpacked: String,
+    size: u64,
+    bytes: Box<dyn io::Read>,
+}
+impl Layer {
+    fn all(layers: &[Vec<yardstick::Entry>]) -> io::Result<Vec<Layer>> {
+        layers.iter().map(|layer| Layer::of(layer)).collect()
+    }
+    /// As it came from a registry.
+    fn packed(layer: &carrick_oci::Layer) -> Result<Layer, carrick_oci::Error> {
+        Ok(Layer {
+            unpacked: layer.unpacked().to_string(),
+            size: layer.size(),
+            bytes: Box::new(layer.open()?),
+        })
+    }
+    fn of(entries: &[yardstick::Entry]) -> io::Result<Layer> {
+        let bytes = yardstick::archive(entries)?;
+        Ok(Layer {
+            unpacked: format!("sha256:{}", sha256_hex(&bytes)),
+            size: bytes.len() as u64,
+            bytes: Box::new(io::Cursor::new(bytes)),
+        })
+    }
 }
 
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
@@ -497,6 +553,8 @@ fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()>
 /// Nothing comes from the internet. The image goes when this does.
 pub struct Linux {
     image: String,
+    /// The folder that our programs are in, with a slash at its end.
+    ours: &'static str,
     /// What every container is made with.
     create: Vec<String>,
 }
@@ -507,30 +565,74 @@ impl Linux {
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
+        let more = early_options();
         let ours = early.programs.iter().chain([&START, &REFUSES]);
-        Linux::with(arch, ours, early_options(), |root| {
-            for folder in early::FOLDERS {
-                fs::create_dir(root.join(folder))?
-            }
-            for (path, text) in early::TEXTS {
-                fs::write(root.join(path), text)?
-            }
-            for (path, program) in early::PROGRAMS {
-                put(root, path, programs::named(program), arch)?
-            }
-            Ok(())
-        })
+        if early.image == Image::Small {
+            return Linux::with(arch, ours, more, |root| {
+                for folder in early::FOLDERS {
+                    fs::create_dir(root.join(folder))?
+                }
+                for (path, text) in early::TEXTS {
+                    fs::write(root.join(path), text)?
+                }
+                for (path, program) in early::PROGRAMS {
+                    put(root, path, programs::named(program), arch)?
+                }
+                Ok(())
+            });
+        }
+        let Some(official) = official(early.image)? else {
+            let ours = ours.chain([&KEEPS_INPUT]);
+            let ours = ours.map(|spec| yardstick::program(spec, arch));
+            let mut layers = yardstick::layers(arch)?;
+            layers.push(ours.collect::<io::Result<_>>()?);
+            return Linux::load(arch, Layer::all(&layers)?, &more);
+        };
+        let nobody = |why| {
+            let name = &official.name;
+            io::Error::other(format!(
+                "nobody has asked anything, because {name} can't be had: {why}"
+            ))
+        };
+        let store = images::store().map_err(nobody)?;
+        let image = official.get(&store, arch).map_err(nobody)?;
+        let its = image.layers().iter().map(Layer::packed);
+        let mut layers = its.collect::<Result<Vec<_>, _>>().map_err(nobody)?;
+        let ours = early.cases(arch).filter_map(Case::ours);
+        let mut entries = vec![yardstick::folder("carrick")];
+        for spec in ours.chain([&START, &REFUSES]) {
+            let mut entry = yardstick::program(spec, arch)?;
+            entry.path = [b"carrick/", &entry.path[..]].concat();
+            entries.push(entry)
+        }
+        layers.push(Layer::of(&entries)?);
+        let mut linux = Linux::load(arch, layers, &more)?;
+        linux.ours = "/carrick/";
+        Ok(linux)
     }
-    /// How an early record is taken now. It rests on this, and on its program.
-    pub fn taken(arch: TargetArch) -> io::Result<Taken> {
-        let mut all = format!(
-            "{:?} {:?} {:?}",
-            options(&early_options()),
-            early::FOLDERS,
-            early::TEXTS
-        );
+    /// How an early record is taken now in this image. It rests on this, and on its program.
+    pub fn taken(arch: TargetArch, image: Image) -> io::Result<Taken> {
+        let (mut all, others) = match image {
+            Image::Small => {
+                let options = options(&early_options());
+                let all = format!("{options:?} {:?} {:?}", early::FOLDERS, early::TEXTS);
+                (all, early::PROGRAMS)
+            }
+            Image::Yardstick => {
+                let mut all = format!("{:?}", options(&early_options()));
+                for layer in Layer::all(&yardstick::layers(arch)?)? {
+                    let _ = write!(all, " {}", layer.unpacked);
+                }
+                (all, &[(KEEPS_INPUT.name, KEEPS_INPUT.name)][..])
+            }
+            Image::Debian | Image::Alpine => {
+                let official = official(image)?.ok_or_else(|| io::Error::other("which one?"))?;
+                let options = options(&early_options());
+                (format!("{options:?} {}", official.digest(arch)), &[][..])
+            }
+        };
         let first = [START.name, REFUSES.name].map(|name| (name, name));
-        for (path, program) in early::PROGRAMS.iter().chain(&first) {
+        for (path, program) in others.iter().chain(&first) {
             let bytes = programs::committed_bytes(programs::named(program), arch)?;
             let _ = write!(all, " {path} {}", sha256_hex(&bytes));
         }
@@ -560,15 +662,86 @@ impl Linux {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("tar has no output"))?;
-        let image = docker(Command::new("docker").args(["import", "-"]).stdin(archive))?;
+        let linux = Linux::import(archive.into(), &more)?;
         let tar = tar.wait()?;
         if !tar.success() {
             return Err(io::Error::other(format!("tar: {tar}")));
         }
+        Ok(linux)
+    }
+    fn import(archive: Stdio, more: &[String]) -> io::Result<Linux> {
+        Ok(Linux {
+            image: docker(Command::new("docker").args(["import", "-"]).stdin(archive))?,
+            ours: "/",
+            create: options(more),
+        })
+    }
+    /// An image of these layers, the lowest first. Docker puts them together, by its own rules.
+    fn load(arch: TargetArch, layers: Vec<Layer>, more: &[String]) -> io::Result<Linux> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Relaxed);
+        let image = format!("carrick-ladder-image:{}-{number}", process::id());
+        let names: Vec<_> = (0..layers.len()).map(|n| format!("{n}.tar")).collect();
+        let digests: Vec<_> = layers.iter().map(|layer| &layer.unpacked).collect();
+        let cpu = match arch {
+            TargetArch::X86_64 => "amd64",
+            TargetArch::Aarch64 => "arm64",
+        };
+        let settings = json!({
+            "architecture": cpu, "os": "linux", "config": {}, "rootfs": { "type": "layers", "diff_ids": digests },
+        });
+        let list = json!([{ "Config": "settings.json", "RepoTags": [&image], "Layers": names }]);
+        let folder = Folder::new("layers")?;
+        let path = folder.join("tar");
+        let mut out = tar::Builder::new(fs::File::create(&path)?);
+        let mut add = |name: &str, size: u64, bytes: &mut dyn io::Read| {
+            let mut head = tar::Header::new_gnu();
+            head.set_mode(0o644);
+            head.set_size(size);
+            out.append_data(&mut head, name, bytes)
+        };
+        for (name, text) in [("settings.json", settings), ("manifest.json", list)] {
+            let text = text.to_string();
+            add(name, text.len() as u64, &mut text.as_bytes())?
+        }
+        for (name, mut layer) in names.iter().zip(layers) {
+            add(name, layer.size, &mut layer.bytes)?
+        }
+        out.finish()?;
+        docker(
+            Command::new("docker")
+                .args(["load", "--quiet"])
+                .stdin(fs::File::open(path)?),
+        )?;
         Ok(Linux {
             image,
-            create: options(&more),
+            ours: "/",
+            create: options(more),
         })
+    }
+
+    /// An image of these layers alone, the lowest first.
+    pub fn of_layers(arch: TargetArch, layers: &[Vec<yardstick::Entry>]) -> io::Result<Linux> {
+        Linux::load(arch, Layer::all(layers)?, &[])
+    }
+    /// `docker run` with this program, for what Docker does before a program runs. All else goes through [`Linux::run`], which has a limit from
+    /// the moment that there is a container, and nothing of Docker's own.
+    pub fn docker_run(&self, options: &[&str], command: &str) -> io::Result<RunDigest> {
+        let mut run = Command::new("docker");
+        run.args(["run", "--rm", "--network=none", "--read-only"])
+            .args(options)
+            .args([&self.image, command]);
+        watch(run, DOCKER_TIMEOUT, Input::Nothing)
+    }
+    /// The whole image as one archive, put together by Docker. It also has the empty files and folders that Docker mounts something over.
+    pub fn export(&self, to: &Path) -> io::Result<()> {
+        let mut create = Command::new("docker");
+        // Nobody starts it, so there doesn't have to be such a program.
+        let container = docker(create.args(["create", &self.image, "/nothing"]))?;
+        let mut export = Command::new("docker");
+        let exported = docker(export.args(["export", "--output"]).arg(to).arg(&container));
+        docker(Command::new("docker").args(["rm", &container]))?;
+        exported.map(drop)
     }
 
     /// Runs it 20 times, and wants the same each time: 10 times in turn, and then 10 at once, so that they are in each
@@ -643,10 +816,16 @@ impl Linux {
             return Err(RecordError::LostCalls(calls));
         }
         for call in calls {
-            let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
-            let list = match compare_run(record, &record.kernel, &run) {
-                Ok(()) => &mut refused.unnoticed,
-                Err(_) => &mut refused.noticed,
+            let list = match without(call) {
+                Ok(run) if compare_run(record, &record.kernel, &run).is_ok() => {
+                    &mut refused.unnoticed
+                }
+                Ok(_) => &mut refused.noticed,
+                // Somebody else's program may hang.
+                Err(why) if why.kind() == io::ErrorKind::TimedOut && !case.is_ours => {
+                    &mut refused.noticed
+                }
+                Err(why) => return Err(RecordError::HangsWithout { call, why }),
             };
             list.push(call)
         }
@@ -665,21 +844,37 @@ impl Linux {
         let number = NEXT.fetch_add(1, Relaxed);
         let name = format!("carrick-ladder-{}-{number}-{}", process::id(), case.name);
         let mut create = Command::new("docker");
+        create.args(["create", "--name", &name]).args(&self.create);
+        let mut start = Command::new("docker");
+        start.args(["start", "--attach"]);
+        let input = match first {
+            _ if !case.wants_letters => Input::Nothing,
+            // Then what the program prints goes to `/dev/null`.
+            [_, "calls"] => Input::AllLetters,
+            _ => Input::Letters,
+        };
+        if case.wants_letters {
+            create.arg("--interactive");
+            start.arg("--interactive");
+        }
+        create.arg(&self.image);
+        if case.wants_letters {
+            create.arg(format!("{}{}", self.ours, KEEPS_INPUT.name));
+        }
         create
-            .args(["create", "--name", &name])
-            .args(&self.create)
-            .arg(&self.image)
-            .arg(format!("/{}", first[0]))
+            .arg(format!("{}{}", self.ours, first[0]))
             .args(&first[1..])
             .args(case.env)
-            .arg(format!("/{}", case.program))
+            .arg(match case.is_ours {
+                true => format!("{}{}", self.ours, case.program),
+                false => format!("/{}", case.program),
+            })
             .args(case.args);
         // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
         // nothing to stop.
         docker(&mut create)?;
-        let mut start = Command::new("docker");
-        start.args(["start", "--attach", &name]);
-        let run = watch(start, most);
+        start.arg(&name);
+        let run = watch(start, most, input);
         let why_not =
             docker(Command::new("docker").args(["inspect", "--format", "{{.State.Error}}", &name]));
         // This also ends what still runs.
@@ -692,7 +887,7 @@ impl Linux {
                 case.name
             )));
         }
-        let status = status(run.status)
+        let status = status(run.status, case.is_ours)
             .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
         Ok(RunDigest { status, ..run })
     }
@@ -707,11 +902,12 @@ impl Drop for Linux {
 
 /// How long Docker itself may take for one command.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
-/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was.
+/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was. An error has its
+/// reason in it.
 fn docker(command: &mut Command) -> io::Result<String> {
     let child = command
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || _ = tx.send(child.wait_with_output()));
@@ -721,7 +917,9 @@ fn docker(command: &mut Command) -> io::Result<String> {
         io::Error::other(format!("{command:?} doesn't end: {busy}"))
     })??;
     if !ran.status.success() {
-        return Err(io::Error::other(format!("{command:?}: {}", ran.status)));
+        let why = String::from_utf8_lossy(&ran.stderr);
+        let ended = ran.status;
+        return Err(io::Error::other(format!("{command:?}: {ended}: {why}")));
     }
     let said = String::from_utf8(ran.stdout).map_err(io::Error::other)?;
     Ok(said.trim_end().to_owned())
@@ -729,14 +927,18 @@ fn docker(command: &mut Command) -> io::Result<String> {
 
 /// How process 1 ended, from the code that `docker start` ends with. That is 128 and the number of a signal if one
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
-/// itself with 125 or more.
-fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
+/// itself with 125 or more. Somebody else's may: a loader ends with 127 and dash with 255. Then Docker has no complaint of its own, and
+/// whoever calls this has asked it.
+fn status(docker: RecordStatus, is_ours: bool) -> Result<RecordStatus, String> {
     match docker {
         RecordStatus::Exited(0..125) => Ok(docker),
         RecordStatus::Exited(code @ 129..=192) => {
             Ok(RecordStatus::Signalled(i32::from(code) - 128))
         }
-        RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
+        RecordStatus::Exited(code) if is_ours || code == 125 => {
+            Err(format!("`docker start` ended with {code}"))
+        }
+        RecordStatus::Exited(_) => Ok(docker),
         RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
     }
 }
@@ -761,13 +963,71 @@ fn how_busy() -> String {
     said.join("; ")
 }
 
+/// What a run has as its standard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+    /// `/dev/null`.
+    Nothing,
+    /// As many letters as it asks for: [`Case::wants_letters`].
+    Letters,
+    /// Letters too, but more than it wants and all at once, because nobody hears it ask.
+    AllLetters,
+}
+/// More than `reads_input` asks for.
+const ALL_LETTERS: usize = 1 << 18;
+/// What a program says, and somebody who answers it. The letters are `abc…zabc…`, from one answer to the next.
+struct Conversation {
+    says: process::ChildStdout,
+    /// Nothing once it's closed.
+    hears: Option<process::ChildStdin>,
+    /// The line that isn't at its end yet.
+    line: Vec<u8>,
+    given: usize,
+}
+impl Conversation {
+    fn give(&mut self, count: usize) {
+        let letters = (b'a'..=b'z').cycle().skip(self.given % 26).take(count);
+        self.given += count;
+        if let Some(hears) = &mut self.hears {
+            // If the program has gone, its end says so.
+            _ = hears.write_all(&letters.collect::<Vec<_>>());
+        }
+    }
+    fn answer(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if line == b"the end" {
+            self.hears = None
+        }
+        let count = line.strip_prefix(b"more ");
+        let count = count.and_then(|count| str::from_utf8(count).ok()?.parse().ok());
+        if let Some(count) = count {
+            self.give(count)
+        }
+    }
+}
+impl io::Read for Conversation {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = self.says.read(buf)?;
+        for &byte in &buf[..len] {
+            match byte {
+                b'\n' => self.answer(),
+                byte => self.line.push(byte),
+            }
+        }
+        Ok(len)
+    }
+}
+
 /// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
 #[cfg(unix)]
-fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
+fn watch(mut command: Command, most: Duration, input: Input) -> io::Result<RunDigest> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(match input {
+            Input::Nothing => Stdio::null(),
+            Input::Letters | Input::AllLetters => Stdio::piped(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -788,8 +1048,24 @@ fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
 
     let (tx, rx) = mpsc::channel();
     let tx_out = tx.clone();
+    let hears = child.stdin.take();
     thread::spawn(move || {
-        let _ = tx_out.send(Done::Stdout(hash_stream(stdout)));
+        let mut talk = Conversation {
+            says: stdout,
+            hears,
+            line: Vec::new(),
+            given: 0,
+        };
+        let read = match input {
+            Input::Nothing => hash_stream(talk.says),
+            Input::Letters => hash_stream(talk),
+            Input::AllLetters => {
+                talk.give(ALL_LETTERS);
+                talk.hears = None;
+                hash_stream(talk.says)
+            }
+        };
+        let _ = tx_out.send(Done::Stdout(read));
     });
     let tx_err = tx.clone();
     thread::spawn(move || {
@@ -926,7 +1202,8 @@ mod tests {
     fn what_doesnt_end_says_how_busy_the_machine_is() {
         let mut command = Command::new("sleep");
         command.arg("5");
-        let why = watch(command, Duration::from_millis(10)).expect_err("it sleeps for longer");
+        let why = watch(command, Duration::from_millis(10), Input::Nothing)
+            .expect_err("it sleeps for longer");
         assert_eq!(why.kind(), io::ErrorKind::TimedOut);
         let why = why.to_string();
         assert!(why.contains("there is no exit"), "{why}");

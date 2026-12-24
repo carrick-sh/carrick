@@ -2,28 +2,48 @@
 //! real Linux says to each: `src/early.rs`.
 
 use carrick_ladder::{
-    early::{self, SLICES},
+    early::{self, Image, SLICES},
     native::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
-    programs::{ProgramKind, TargetArch, slice_2},
+    programs::{Case, ProgramKind, Spec, TargetArch, slice_2},
     refused::{NEED_NOTHING, lost_the_last, needs_no_notice},
 };
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
+
+/// Every case on this CPU, and how its record is taken now.
+fn all_cases(arch: TargetArch) -> Vec<(&'static Case, Taken)> {
+    let cases = SLICES.iter().flat_map(|early| {
+        let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+        early.cases(arch).map(move |case| (case, now.clone()))
+    });
+    cases.collect()
+}
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
 fn the_lists_are_the_page() {
-    for early in SLICES {
-        let query = super::on_the_page(early.slice);
-        let cases = early.cases(TargetArch::Aarch64);
-        let old = cases.filter(|case| matches!(case.spec().kind, ProgramKind::Std(_)));
+    let slices: BTreeSet<u8> = SLICES.iter().map(|early| early.slice).collect();
+    for slice in slices {
+        let query = super::on_the_page(slice);
+        let its = || SLICES.iter().filter(|early| early.slice == slice);
+        let cases = its().flat_map(|early| early.cases(TargetArch::Aarch64));
+        let is_old = |spec: &Spec| matches!(spec.kind, ProgramKind::Std(_));
+        let old = cases.filter(|case| case.ours().is_some_and(is_old));
         let cases = old.map(|case| case.program);
-        let not_ready = early.not_ready.iter().map(|&(name, _)| name);
-        let ours: BTreeSet<&str> = cases.chain(not_ready).collect();
-        assert_eq!(ours, query, "slice {}: ours, and the page's", early.slice);
-        let built: BTreeSet<&str> = early.programs.iter().map(|spec| spec.name).collect();
-        for (name, why) in early.not_ready {
+        let not_ready = its().flat_map(|early| early.not_ready);
+        let ours: BTreeSet<&str> = cases
+            .chain(not_ready.clone().map(|&(name, _)| name))
+            .collect();
+        assert_eq!(ours, query, "slice {slice}: ours, and the page's");
+        let built: BTreeSet<&str> = its()
+            .flat_map(|early| early.programs)
+            .map(|spec| spec.name)
+            .collect();
+        for (name, why) in not_ready {
             assert!(!built.contains(name), "{name} is recorded, and {why}")
         }
     }
@@ -46,9 +66,8 @@ fn what_must_pass_isnt_only_recorded() {
 fn every_early_case_has_its_record() {
     let mut wrong = Vec::new();
     for arch in TargetArch::ALL {
-        let now = Linux::taken(arch).expect("the runner's files are committed");
         let mut ours = BTreeSet::new();
-        for case in SLICES.iter().flat_map(|early| early.cases(arch)) {
+        for (case, now) in all_cases(arch) {
             ours.insert(early_record_path(case.name, arch));
             if let Err(why) = early_record_of(case, arch, &now) {
                 wrong.push(format!("{} on {}: {why:?}", case.name, arch.name()))
@@ -69,8 +88,8 @@ fn every_early_case_has_its_record() {
 #[test]
 fn a_record_of_another_runner_is_refused() {
     let arch = TargetArch::Aarch64;
-    let now = Linux::taken(arch).expect("the runner's files are committed");
-    let case = SLICES[0].cases(arch).next().expect("a first case");
+    let mut all = all_cases(arch).into_iter();
+    let (case, now) = all.next().expect("a first case");
     for other in [
         Taken {
             runner_sha256: "another".to_owned(),
@@ -93,16 +112,19 @@ fn a_record_of_another_runner_is_refused() {
 #[test]
 fn both_cpus_say_the_same_early() {
     let mut differ = Vec::new();
-    for case in SLICES
-        .iter()
-        .flat_map(|early| early.cases(TargetArch::X86_64))
-    {
-        let [x86, arm] = TargetArch::ALL.map(|arch| {
-            let now = Linux::taken(arch).expect("the runner's files are committed");
+    let says = |arch| {
+        let all = all_cases(arch).into_iter();
+        let all = all.map(move |(case, now)| {
             let record = early_record_of(case, arch, &now).expect("its record");
-            (record.status, record.stdout_sha256, record.stderr_sha256)
+            let its = (record.status, record.stdout_sha256, record.stderr_sha256);
+            (case.name, its)
         });
-        if x86 != arm {
+        all.collect::<BTreeMap<_, _>>()
+    };
+    let arm = says(TargetArch::Aarch64);
+    let x86 = says(TargetArch::X86_64);
+    for (case, _) in all_cases(TargetArch::X86_64) {
+        if x86[case.name] != arm[case.name] {
             differ.push(case.name)
         }
     }
@@ -152,11 +174,10 @@ fn the_early_programs_are_built_from_their_source() {
 fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
     for arch in TargetArch::ALL {
-        let now = Linux::taken(arch).expect("the runner's files are committed");
         let refuses = refuses_sha256(arch).expect("it is committed");
         let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
-        let early = SLICES.iter().flat_map(|early| early.cases(arch));
-        let early = early.map(|case| (case, early_record_of(case, arch, &now)));
+        let early = all_cases(arch).into_iter();
+        let early = early.map(|(case, now)| (case, early_record_of(case, arch, &now)));
         for (case, record) in must.chain(early) {
             let (name, on) = (case.name, arch.name());
             let record = record.expect("its record");
@@ -221,8 +242,8 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             TargetArch::Aarch64 => aarch64::CALLS,
         };
         let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
-        let now = Linux::taken(arch).expect("the runner's files are committed");
         for early in SLICES {
+            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
             let mut missing = BTreeSet::new();
             for case in early.cases(arch) {
                 let record = early_record_of(case, arch, &now).expect("its record");
@@ -257,13 +278,27 @@ fn every_source_is_on_a_list() {
     assert_eq!(sources, ours, "the sources, and our lists");
 }
 
-/// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
-/// times, and then once without each call that the program makes. Then it prints the new record and fails.
-/// With `CARRICK_RECORD=all` it does so for all of them.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
+    ask_linux(|image| matches!(image, Image::Small | Image::Yardstick))
+}
+
+/// The same for the official images. No check may depend on somebody else's server, so this one has to be asked for. It asks the server
+/// only if this machine doesn't have the images yet: `src/images.rs`.
+#[test]
+#[ignore = "it may ask a registry on the internet"]
+fn the_official_images_say_what_their_records_say() {
+    #[cfg(target_os = "linux")]
+    ask_linux(|image| matches!(image, Image::Debian | Image::Alpine))
+}
+
+/// Asks real Linux about every case in these images, and compares what it says with the record. If that is missing or old, it asks 20
+/// times, and then once without each call that the program makes. Then it prints the new record and fails.
+/// With `CARRICK_RECORD=all` it does so for all of them.
+#[cfg(target_os = "linux")]
+fn ask_linux(which: impl Fn(Image) -> bool) {
     {
         use carrick_ladder::native::{
             self, NativeRecord, NewRecords, compare_run, record_from_run,
@@ -278,15 +313,15 @@ fn the_records_are_what_linux_says() {
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
-        let now = Linux::taken(arch).expect("the runner's files are committed");
         let again = std::env::var_os("CARRICK_RECORD").is_some_and(|which| which == "all");
         let wrong = Mutex::new(Vec::new());
         let say = |what: String| wrong.lock().expect("nobody panics with it").push(what);
         let compared = AtomicUsize::new(0);
         let time = NewRecords::begin();
         let mut cases = 0;
-        for early in SLICES {
+        for early in SLICES.iter().filter(|early| which(early.image)) {
             let all: Vec<_> = early.cases(arch).collect();
+            let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {

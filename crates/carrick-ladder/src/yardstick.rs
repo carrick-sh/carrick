@@ -2,15 +2,25 @@
 //! with three names, one that nobody may read, scripts, a folder with several thousand names, names of 255 bytes, and names that are
 //! no text. Slice 3's programs ask about it, on real Linux and later on carrick.
 //!
-//! [`entries`] is the whole image. A folder on the host can't hold all of it: see [`into_folder`]. An [`archive`] can.
+//! [`entries`] is the whole image. A folder on the host can't hold all of it: see [`into_folder`]. An [`archive`] can, and so can [`layers`].
 
-use crate::programs::{self, TargetArch};
+use crate::programs::{self, INTERPRETS, NOTHING, Spec, TargetArch};
 use carrick_elf::{
     Address, FileHeader, FileKind, FileOffset, Ident, Machine, Segment, SegmentFlags, SegmentKind,
 };
 use carrick_linux_abi::{Gid, Mode, Uid};
-use carrick_wire::bytes_of;
-use std::{ffi::OsStr, io, iter, os::unix::ffi::OsStrExt};
+use carrick_wire::{bytes_of, wrong};
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::OsStr,
+    fs::{self, Permissions},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    },
+    path::Path,
+};
+use std::{io, iter};
 use tar::EntryType;
 
 /// What is at a path.
@@ -34,22 +44,6 @@ pub struct Entry {
 }
 /// When everything in it was written: 2001-02-03 04:05:06 UTC.
 pub const WRITTEN: u64 = 981_173_106;
-/// Every program that asks about this image, `interprets`, which its scripts want, and `nothing`, which `starts` starts.
-pub const PROGRAMS: &[&str] = &[
-    "escape",
-    "first_file",
-    "interprets",
-    "lists",
-    "mapfile",
-    "nothing",
-    "paths",
-    "reads_input",
-    "readfile",
-    "readonly",
-    "scripts",
-    "starts",
-    "whatfiles",
-];
 
 fn entry(path: impl Into<Vec<u8>>, mode: u32, what: What) -> Entry {
     Entry {
@@ -59,26 +53,31 @@ fn entry(path: impl Into<Vec<u8>>, mode: u32, what: What) -> Entry {
         owner: (Uid(0), Gid(0)),
     }
 }
-fn folder(path: impl Into<Vec<u8>>) -> Entry {
+pub(crate) fn folder(path: impl Into<Vec<u8>>) -> Entry {
     entry(path, 0o755, What::Folder)
 }
-fn file(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry {
+pub(crate) fn file(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry {
     entry(path, 0o644, What::File(bytes.into()))
 }
-fn runs(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry {
+pub(crate) fn runs(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry {
     entry(path, 0o755, What::File(bytes.into()))
 }
-fn link(path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Entry {
+pub(crate) fn link(path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Entry {
     entry(path, 0o777, What::Link(target.into()))
 }
 
-/// Everything in the image but its root. A folder comes before what is in it, and a file before its other names.
+/// One of our programs, at the root.
+pub fn program(spec: &Spec, arch: TargetArch) -> io::Result<Entry> {
+    Ok(runs(spec.name, programs::committed_bytes(spec, arch)?))
+}
+/// Everything in the image but its root and the programs that ask about it. A folder comes before what is in it, and a file before its
+/// other names.
 pub fn entries(arch: TargetArch) -> io::Result<Vec<Entry>> {
-    let mut all = Vec::new();
-    for program in PROGRAMS {
-        let bytes = programs::committed_bytes(programs::named(program), arch)?;
-        all.push(runs(*program, bytes));
-    }
+    let mut all = vec![
+        program(&INTERPRETS, arch)?,
+        // For `starts`.
+        program(&NOTHING, arch)?,
+    ];
     all.extend(files());
     all.extend(links());
     all.extend(a_small_tree());
@@ -206,7 +205,7 @@ fn names() -> Vec<Entry> {
     all
 }
 
-/// What a script asks for, and prints how it was started.
+/// What a script asks for: [`INTERPRETS`].
 const INTERPRETER: &str = "/interprets";
 /// So many bytes of a script's first line count: execve(2).
 const LINE: usize = 256;
@@ -412,7 +411,93 @@ fn starts_wrongly(arch: TargetArch) -> Vec<Entry> {
     all
 }
 
-/// The image as one tar archive: what `docker import` takes, and a layer of an image is.
+/// The same image, but in the layers that somebody would get who had changed it twice. The first has names that the second takes away, and
+/// other files and links in the place of some. The last brings one more name for a file, and has to bring the file again for that.
+pub fn layers(arch: TargetArch) -> io::Result<Vec<Vec<Entry>>> {
+    let mut first = entries(arch)?;
+    let mut second = Vec::new();
+    let mut third = Vec::new();
+    for one in &mut first {
+        let right = one.clone();
+        match &one.path[..] {
+            // Another text, other rights and another owner.
+            b"greeting" => {
+                *one = Entry {
+                    owner: (Uid(7), Gid(7)),
+                    ..entry("greeting", 0o600, What::File(b"an old greeting\n".into()))
+                };
+                second.push(right)
+            }
+            // What was a folder is a link now, and what was a link is a file.
+            b"links/up" => {
+                *one = folder("links/up");
+                second.push(right)
+            }
+            b"page" => {
+                *one = link("page", "pages");
+                second.push(right)
+            }
+            b"nobody_is_here" => second.extend([right, mark("nobody_is_here/.wh..wh..opq")]),
+            b"same/one" | b"same/two" | b"same/deeper/three" => third.push(right),
+            _ => {}
+        }
+    }
+    first.retain(|one| !third.contains(one) || one.path == b"same/one");
+    first.extend([
+        file("nobody_is_here/somebody", "gone\n"),
+        file("links/up/a_file", "gone\n"),
+        file("tree/gone", "gone\n"),
+        folder("gone"),
+        file("gone/file", "gone\n"),
+    ]);
+    if !wrong!(AMarkIsForgotten) {
+        second.extend([mark("tree/.wh.gone"), mark(".wh.gone")]);
+    }
+    Ok(vec![first, second, third])
+}
+/// A name that is gone, or all names of a folder: layer.md of the OCI image specification.
+fn mark(path: &str) -> Entry {
+    file(path, "")
+}
+
+/// Puts the image into this empty folder. Owners and times stay behind, and everything can be read by whoever runs this, because nobody else
+/// could pack it.
+///
+/// Linux can keep the rest. A Mac can't: its file system wants names that are text, and takes `Upper` and `upper` for one. So there only an
+/// [`archive`] has it all.
+#[cfg(target_os = "linux")]
+pub fn into_folder(entries: &[Entry], root: &Path) -> io::Result<()> {
+    let at = |path: &[u8]| root.join(OsStr::from_bytes(path));
+    for entry in entries {
+        let path = at(&entry.path);
+        let readable = match &entry.what {
+            What::Folder => {
+                fs::create_dir(&path)?;
+                0o700
+            }
+            What::File(bytes) => {
+                fs::write(&path, bytes)?;
+                0o400
+            }
+            What::Link(target) => {
+                symlink(OsStr::from_bytes(target), &path)?;
+                continue;
+            }
+            What::Same(first) => {
+                match wrong!(AHardLinkIsACopy) {
+                    true => _ = fs::copy(at(first), &path)?,
+                    false => fs::hard_link(at(first), &path)?,
+                }
+                continue;
+            }
+        };
+        fs::set_permissions(&path, Permissions::from_mode(entry.mode.0 | readable))?
+    }
+    Ok(())
+}
+
+/// These as one tar archive: a layer of an image, or all of it for `docker import`. **It has the names and targets as they are.** The `tar`
+/// crate would tidy them up, so that `/` became `//`, and it doesn't write `..`.
 pub fn archive(entries: &[Entry]) -> io::Result<Vec<u8>> {
     let mut out = tar::Builder::new(Vec::new());
     for entry in entries {
@@ -429,19 +514,26 @@ pub fn archive(entries: &[Entry]) -> io::Result<Vec<u8>> {
         };
         head.set_entry_type(kind);
         head.set_size(bytes.len() as u64);
-        // Not `append_link`: that one tidies up, and a link to `/` would lead to `//`.
-        if let Some(target) = leads_to
-            && head.set_link_name_literal(target).is_err()
-        {
-            // It has no room in the head, so it comes before it, as an entry of its own.
-            let target = [target, &b"\0"[..]].concat();
-            let mut long = tar::Header::new_gnu();
-            long.set_entry_type(EntryType::GNULongLink);
-            long.set_size(target.len() as u64);
-            long.set_cksum();
-            out.append(&long, &target[..])?
+        let fields = head.as_old_mut();
+        for (kind, name, room) in [
+            (EntryType::GNULongLink, leads_to, &mut fields.linkname),
+            (EntryType::GNULongName, Some(&entry.path), &mut fields.name),
+        ] {
+            let name = name.map_or(&[][..], |name| name);
+            let Some(room) = room.get_mut(..name.len()) else {
+                // It comes before the head, as an entry of its own.
+                let name = [name, b"\0"].concat();
+                let mut long = tar::Header::new_gnu();
+                long.set_entry_type(kind);
+                long.set_size(name.len() as u64);
+                long.set_cksum();
+                out.append(&long, &name[..])?;
+                continue;
+            };
+            room.copy_from_slice(name)
         }
-        out.append_data(&mut head, OsStr::from_bytes(&entry.path), bytes)?
+        head.set_cksum();
+        out.append(&head, bytes)?
     }
     out.into_inner()
 }

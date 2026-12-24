@@ -7,10 +7,13 @@
 //! **Whoever starts it answers each line `more N`** with the next N letters of `abc…zabc…`. They close it after the line `the end`. So
 //! nobody has to guess when bytes come. The letters may come one by one: only a read with room for one, or one of a single letter,
 //! says the same each time, and there are no others here.
+//!
+//! If a file is open as number 3, that is its input. `keeps_input` leaves it there on real Linux.
 
 mod shared;
 use shared::*;
 
+const DUP3: u64 = number(292, 24);
 const FCNTL: u64 = number(72, 25);
 const KILL: u64 = number(62, 129);
 const F_GETFL: u64 = 3;
@@ -32,6 +35,9 @@ fn letter(room: usize) -> i64 {
 }
 
 fn main(_: Start) {
+    // Mostly it says that there is no number 3.
+    call(DUP3, [3, 0, 0]);
+
     title(b"what it is");
     say(
         b"  its kind ",

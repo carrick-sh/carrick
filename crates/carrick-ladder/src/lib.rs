@@ -10,13 +10,19 @@ pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 #[cfg(not(target_os = "none"))]
+pub mod first;
+#[cfg(not(target_os = "none"))]
 pub mod folder;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
+#[cfg(not(target_os = "none"))]
+pub mod images;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(not(target_os = "none"))]
+pub mod layers;
 #[cfg(not(target_os = "none"))]
 pub mod meetings;
 #[cfg(carrick_planted)]

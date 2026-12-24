@@ -47,16 +47,13 @@ pub struct Start {
 /// The kernel leaves the number of the arguments on the stack, and then their addresses.
 extern "C" fn begin(stack: *const u64) -> ! {
     // SAFETY: each address leads to a text with a zero at its end, and none of that ever goes away.
-    let argument = |which: usize| unsafe { CStr::from_ptr(*stack.add(1 + which) as *const _) };
+    let text = |which: usize| unsafe { CStr::from_ptr(*stack.add(1 + which) as *const _) };
     // SAFETY: it's always there.
     let count = unsafe { *stack };
+    let part = if count == 2 { text(1).to_bytes() } else { b"" };
     crate::main(Start {
-        path: argument(0),
-        part: if count == 2 {
-            argument(1).to_bytes()
-        } else {
-            b""
-        },
+        path: text(0),
+        part,
         stack,
     });
     exit(0)
