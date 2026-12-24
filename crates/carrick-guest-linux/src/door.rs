@@ -58,59 +58,64 @@ where
         return Err(Early::Unwritten);
     }
     match call {
-        Call::Clone => passed.to(|args| process::clone(cx, me, args)),
+        Call::Clone => passed.to(cx, me, process::clone),
         Call::Fork => answer(process::fork(cx, me)),
-        Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
-        Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
-        Call::Waitid => passed.to(|args| process::waitid(cx, me, args)),
-        Call::Exit => passed.to(|args| process::exit(cx, me, args)),
+        Call::Execve => passed.to(cx, me, exec::execve),
+        Call::Wait4 => passed.to(cx, me, process::wait4),
+        Call::Waitid => passed.to(cx, me, process::waitid),
+        Call::Exit => passed.to(cx, me, process::exit),
         Call::Getpid => answer(process::getpid(cx, me)),
         Call::Getppid => answer(process::getppid(cx, me)),
         Call::Gettid => answer(process::gettid(cx, me)),
+        Call::Setpgid => passed.to(cx, me, process::setpgid),
+        Call::Getpgid => passed.to(cx, me, process::getpgid),
+        Call::Getpgrp => answer(process::getpgrp(cx, me)),
+        Call::Setsid => answer(process::setsid(cx, me)),
+        Call::Getsid => passed.to(cx, me, process::getsid),
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
-        Call::Read => passed.to(|args| files::read(cx, me, args)),
-        Call::Readv => passed.to(|args| files::readv(cx, me, args)),
-        Call::Writev => passed.to(|args| write::writev(cx, me, args)),
-        Call::Close => passed.to(|args| files::close(cx, me, args)),
-        Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
-        Call::Fstat => passed.to(|args| files::fstat(cx, me, args)),
-        Call::Dup => passed.to(|args| files::dup(cx, me, args)),
-        Call::Dup2 => passed.to(|args| files::dup2(cx, me, args)),
-        Call::Dup3 => passed.to(|args| files::dup3(cx, me, args)),
-        Call::Fcntl => passed.to(|args| files::fcntl(cx, me, args)),
-        Call::Poll => passed.to(|args| files::poll(cx, me, args)),
-        Call::Ppoll => passed.to(|args| files::ppoll(cx, me, args)),
-        Call::Umask => passed.to(|args| files::umask(cx, me, args)),
+        Call::Read => passed.to(cx, me, files::read),
+        Call::Readv => passed.to(cx, me, files::readv),
+        Call::Writev => passed.to(cx, me, write::writev),
+        Call::Close => passed.to(cx, me, files::close),
+        Call::CloseRange => passed.to(cx, me, files::close_range),
+        Call::Fstat => passed.to(cx, me, files::fstat),
+        Call::Dup => passed.to(cx, me, files::dup),
+        Call::Dup2 => passed.to(cx, me, files::dup2),
+        Call::Dup3 => passed.to(cx, me, files::dup3),
+        Call::Fcntl => passed.to(cx, me, files::fcntl),
+        Call::Poll => passed.to(cx, me, files::poll),
+        Call::Ppoll => passed.to(cx, me, files::ppoll),
+        Call::Umask => passed.to(cx, me, files::umask),
 
-        Call::Pipe => passed.to(|args| pipe::pipe(cx, me, args)),
-        Call::Pipe2 => passed.to(|args| pipe::pipe2(cx, me, args)),
+        Call::Pipe => passed.to(cx, me, pipe::pipe),
+        Call::Pipe2 => passed.to(cx, me, pipe::pipe2),
 
-        Call::Brk => passed.to(|args| memory::brk(cx, me, args)),
-        Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
-        Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
-        Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        Call::Brk => passed.to(cx, me, memory::brk),
+        Call::Mmap => passed.to(cx, me, memory::mmap),
+        Call::Munmap => passed.to(cx, me, memory::munmap),
+        Call::Mprotect => passed.to(cx, me, memory::mprotect),
 
-        Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
-        Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
-        Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
-        Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
-        Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
-        Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
-        Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
+        Call::Kill => passed.to(cx, me, signal::kill),
+        Call::Tkill => passed.to(cx, me, signal::tkill),
+        Call::Tgkill => passed.to(cx, me, signal::tgkill),
+        Call::RtSigaction => passed.to(cx, me, signal::rt_sigaction),
+        Call::RtSigprocmask => passed.to(cx, me, signal::rt_sigprocmask),
+        Call::RtSigpending => passed.to(cx, me, signal::rt_sigpending),
+        Call::Sigaltstack => passed.to(cx, me, signal::sigaltstack),
 
-        Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
-        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
-        Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
-        Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
-        Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),
-        Call::Rseq => passed.to(|args| start::rseq(cx, me, args)),
-        Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
-        Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
-        Call::Uname => passed.to(|args| start::uname(cx, me, args)),
+        Call::ArchPrctl => passed.to(cx, me, start::arch_prctl),
+        Call::Prctl => passed.to(cx, me, start::prctl),
+        Call::SetTidAddress => passed.to(cx, me, start::set_tid_address),
+        Call::SetRobustList => passed.to(cx, me, start::set_robust_list),
+        Call::GetRobustList => passed.to(cx, me, start::get_robust_list),
+        Call::Rseq => passed.to(cx, me, start::rseq),
+        Call::Prlimit64 => passed.to(cx, me, start::prlimit64),
+        Call::Getrandom => passed.to(cx, me, start::getrandom),
+        Call::Uname => passed.to(cx, me, start::uname),
 
-        Call::Write => passed.to(|args| write::write(cx, me, args)),
-        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
+        Call::Write => passed.to(cx, me, write::write),
+        Call::ExitGroup => passed.to(cx, me, process::exit_group),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
@@ -122,11 +127,13 @@ fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {
 impl Passed {
     /// Whatever has to be asked of every call before anybody reads an argument is asked here.
     #[inline]
-    fn to<A: Arguments, T: Into<Answer>>(
+    fn to<S: Sys, A: Arguments, T: Into<Answer>>(
         &self,
-        call: impl FnOnce(A) -> Result<T, Early>,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        call: impl FnOnce(&mut Cx<'_, S>, &LinuxThread<S>, A) -> Result<T, Early>,
     ) -> Result<Answer, Early> {
-        answer(call(self.declared()))
+        answer(call(cx, me, self.declared()))
     }
 }
 fn answer(got: Result<impl Into<Answer>, Early>) -> Result<Answer, Early> {

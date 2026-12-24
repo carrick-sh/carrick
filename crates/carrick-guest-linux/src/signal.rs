@@ -60,34 +60,6 @@ impl<S: Sys> Law for Signals<S> {
 ///
 /// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
 struct Actions<S: Sys>(Array<SigAction, S>);
-impl<S: Sys> OfProcess<S> {
-    /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
-    /// flags and its mask. No man page says that, but real Linux does it. What is held back, and what waits, stays too.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
-        let next = |now: SigAction| {
-            let stays = now.handler == SigAction::IGNORE && !wrong!(NobodyIgnoresAnyMore);
-            let handler = if stays || wrong!(HandlersSurviveAnExec) {
-                now.handler
-            } else {
-                SigAction::DEFAULT
-            };
-            SigAction {
-                handler,
-                ..if wrong!(FlagsSurviveAnExec) {
-                    now
-                } else {
-                    SigAction::NONE
-                }
-            }
-        };
-        self.all.with(at, |all, _| {
-            all.actions.0.iter_mut().for_each(|one| *one = next(*one));
-            if wrong!(AnExecHoldsNothingBack) {
-                all.held_back = SignalSet::EMPTY
-            }
-        })
-    }
-}
 impl<S: Sys> Actions<S> {
     fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
         let mut all = Array::new();
@@ -311,6 +283,42 @@ impl<S: Sys> OfProcess<S> {
         let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
+    /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
+    /// flags and its mask. No man page says that, but real Linux does it. What is held back stays so, and what waits goes on
+    /// waiting.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        let next = |now: SigAction| {
+            let stays = now.handler == SigAction::IGNORE && !wrong!(NobodyIgnoresAnyMore);
+            let handler = if stays || wrong!(HandlersSurviveAnExec) {
+                now.handler
+            } else {
+                SigAction::DEFAULT
+            };
+            SigAction {
+                handler,
+                ..if wrong!(FlagsSurviveAnExec) {
+                    now
+                } else {
+                    SigAction::NONE
+                }
+            }
+        };
+        self.all.with(at, |all, _| {
+            for signal in Signal::all() {
+                let action = all.actions.of(signal);
+                *action = next(*action)
+            }
+            if wrong!(AnExecHoldsNothingBack) {
+                all.held_back = SignalSet::EMPTY
+            }
+            if wrong!(AnExecForgetsWhatWaits) {
+                all.for_process = SignalSet::EMPTY
+            }
+            if wrong!(AnExecForgetsWhatWaitsForItsThread) {
+                all.for_thread = SignalSet::EMPTY
+            }
+        })
+    }
     /// For a child, as its fork begins: fork(2). It wants the same and holds back the same, and nothing waits for it. Only this
     /// process's own threads change any of that, and it has one.
     ///
@@ -374,6 +382,10 @@ impl<S: Sys> OfProcess<S> {
             tells();
             entered
         })
+    }
+    /// What would remain of a child that ended now and sent SIGCHLD.
+    pub(crate) fn what_remains(&self, at: &mut At<'_, FamilyL>) -> Remains {
+        self.all.with(at, |all, _| all.what_remains())
     }
     /// The process wants this done with the signal from now on. Gives back what it wanted before.
     pub(crate) fn wants(&self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {

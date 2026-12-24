@@ -1,1 +1,19 @@
-{"program":"ends","arch":"aarch64","program_sha256":"4643f500b953219ad26f20e49f237601ce017360092c55d70e6507b5df475ee6","args":["exit","2000"],"kernel":"7.0.0-1020-azure","status":{"kind":"exited","code":0},"stdout_bytes":42,"stdout_sha256":"fff9c69e0e93305080c01bfbdf64c251604688142cad24a065a48734ad91ae86","stdout":"processes that ended as they should: 2000\n","stderr_bytes":262144,"stderr_sha256":"bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413"}
+{
+  "program": "ends",
+  "arch": "aarch64",
+  "program_sha256": "4643f500b953219ad26f20e49f237601ce017360092c55d70e6507b5df475ee6",
+  "args": [
+    "exit",
+    "2000"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 42,
+  "stdout_sha256": "fff9c69e0e93305080c01bfbdf64c251604688142cad24a065a48734ad91ae86",
+  "stdout": "processes that ended as they should: 2000\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413"
+}

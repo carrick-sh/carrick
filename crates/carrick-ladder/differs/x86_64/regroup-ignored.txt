@@ -1,0 +1,12 @@
+# It looks into `/proc` whether somebody sleeps, and carrick has no `openat` before slice 3. Then it goes on without having looked. Its
+# answers are the same.
+ it ends: Exited(0)
+ process 1 ignores SIGCHLD, and sleeps in a wait for its group, and A is its child in there
+   A ends -10
+   A goes, and B, which is still there, ends -10
+   A goes and ends, and a "clone" child comes and ends 11
+   A ends, and then a "clone" child, which was there 11
+ B is a child of its as well, outside, and C is B's child, inside
+   A goes, C ends, and B ends -10
+   A goes, B ends, and C ends -10
+   A goes, C goes and ends, B ends, and a "clone" child comes and ends 13

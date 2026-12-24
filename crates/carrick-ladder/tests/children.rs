@@ -323,6 +323,16 @@ fn a_signal_at_any_moment() {
         }
     })
 }
+/// `kill` reaches a group whether or not its leader is there, and everybody in every session. Whoever forks as it comes takes all its
+/// children along: the program says so itself, and that some were in the middle of it. With one CPU nobody would be.
+#[test]
+fn a_signal_reaches_a_whole_group() {
+    alone(|| {
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("packs"));
+        }
+    })
+}
 /// Programs that end each other, and themselves, with signals and pipes together. In `kills` a child computes, reads, waits or has
 /// ended. In `pipes` a writer's reader goes, and in `sleepers` somebody is killed at a pipe where others sleep too.
 ///
@@ -345,36 +355,93 @@ fn programs_that_end_each_other() {
         }
     })
 }
+/// Process groups and sessions, with every error of `setpgid` and `setsid`: 88 lines, each with an answer.
+#[test]
+fn groups_and_sessions_as_on_linux() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            as_on_linux(cpus, case("groups"));
+        }
+    })
+}
+/// A wait for a group sleeps on when the last child in there goes, and it looks again only when somebody ends that it means.
+///
+/// Only on one CPU. There whoever tells the children what to do runs only once process 1 sleeps in its wait. On real Linux it asks
+/// `/proc` whether it does, and carrick has none yet. `what_a_sleeper_hears` in `family.rs` has far more cases.
+///
+/// In `regroup-ignored` process 1 ignores SIGCHLD. Not here yet is a wait that only a handler ends after the last child has gone, which
+/// says ECHILD on Linux and not EINTR: slice 5.
+#[test]
+fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
+    alone(|| {
+        as_on_linux(1, case("regroup"));
+        as_on_linux(1, case("regroup-ignored"));
+    })
+}
+/// `clone` with nothing that the child sends when it ends, or with a number that no signal has. A plain wait doesn't see such a child.
+///
+/// That is three parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
+#[test]
+fn a_child_that_sends_nothing_is_as_on_linux() {
+    let part = |said: &str, first: &str| -> String {
+        let lines = said.lines().skip_while(|line| !line.starts_with(first));
+        lines.take(3).flat_map(|line| [line, "\n"]).collect()
+    };
+    alone(move || {
+        let case = case("clones");
+        let linux = record_of(case, host()).expect("its record");
+        let linux = linux.stdout.expect("it's short");
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let here = output.expect("it runs").stdout.bytes;
+            for with in ["nobody", "it with 65", "it with 255"] {
+                let first = format!("a child that tells {with} ");
+                let want = part(&linux, &first);
+                assert_eq!(want.lines().count(), 3, "{first}");
+                let here = part(&String::from_utf8_lossy(&here), &first);
+                assert_eq!(here, want, "what carrick says, on {cpus} CPUs")
+            }
+            stop(machine);
+        }
+    })
+}
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
-/// Here is what isn't as on Linux yet. Whoever writes the missing piece takes it out.
+/// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
+/// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.
 #[test]
 fn waits_say_what_linux_says() {
-    let [usage_of_waitid, usage_of_wait4] = [
-        "waitid, nowhere for its use -14\n  it's still there -10\n",
-        "wait4, nowhere for its use -14\n  status 768\n  it's still there -10\n",
+    let not_yet = [
+        (
+            "waitid, nowhere for its use -14\n  it's still there -10\n",
+            "waitid, nowhere for its use -38\n  it's still there 1\n",
+        ),
+        (
+            "wait4, nowhere for its use -14\n  status 768\n  it's still there -10\n",
+            "wait4, nowhere for its use -38\n  status 0\n  it's still there 1\n",
+        ),
     ];
     alone(move || {
         let case = case("waits");
         let linux = record_of(case, host()).expect("its record");
-        let linux = linux.stdout.expect("it's short");
-        // Slice 4: how much CPU time a child has used. Until then nothing happens to the child.
-        let linux = linux.replace(
-            usage_of_waitid,
-            "waitid, nowhere for its use -38\n  it's still there 1\n",
-        );
-        let linux = linux.replace(
-            usage_of_wait4,
-            "wait4, nowhere for its use -38\n  status 0\n  it's still there 1\n",
-        );
+        let mut want = linux.stdout.expect("it's short");
+        for (linux, here) in not_yet {
+            assert_eq!(want.matches(linux).count(), 1, "what Linux says: {linux}");
+            want = want.replace(linux, here);
+        }
         for cpus in [1, 2] {
             let machine = machine(cpus, 64 << 20);
             let running = machine.run(launch(case.spec(), case.args));
             let output = running.expect("a launch").wait_with_output();
             let output = output.expect("it runs");
             let here = String::from_utf8_lossy(&output.stdout.bytes);
-            assert_eq!(here, linux, "what the waits say, on {cpus} CPUs");
-            let (how, code) = (How::Exited, 0);
-            assert_eq!(output.end, End { how, code }, "how the waits end");
+            assert_eq!(here, want, "what the waits say, on {cpus} CPUs");
+            let end = End {
+                how: How::Exited,
+                code: 0,
+            };
+            assert_eq!(output.end, end, "how it ends");
             stop(machine);
         }
     })

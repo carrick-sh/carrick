@@ -54,8 +54,8 @@ pub use mapping::{
 };
 pub use payload::{File, Payload, Told};
 pub use pid::{
-    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Tid, WaitKind, WaitOptions,
-    WaitidOptions, WaitsFor, Whom,
+    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
+    WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;

@@ -21,7 +21,7 @@ use carrick_arch::{PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd,
-    Refusal, Rlimit, SigInfo, WaitKind, WaitsFor, Word,
+    Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -217,6 +217,13 @@ impl Argument<2> for WaitsFor {
     fn read([kind, id]: [Arg; 2]) -> Self::Read {
         let kind = kind.read::<WaitKind>(Errno::EINVAL)?;
         WaitsFor::new(kind, id.word()).ok_or(Errno::EINVAL)
+    }
+}
+/// `setpgid`'s two.
+impl Argument<2> for ToGroup {
+    type Read = Result<ToGroup, Errno>;
+    fn read([who, group]: [Arg; 2]) -> Self::Read {
+        ToGroup::new(who.word(), group.word())
     }
 }
 /// How long the program thinks that a record is: [`Arg::length_of`].

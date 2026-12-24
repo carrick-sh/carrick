@@ -18,8 +18,8 @@ use carrick_ladder::{
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, Pid, Signal,
-    Umask,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
+    OpenFlags, Pid, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -503,11 +503,15 @@ fn a_sleeper_gets_the_parent_before_its_orphans() {
     })
 }
 /// A child gets a copy of its parent's descriptors. Each of the two has its own marks and its own numbers from then on, so what
-/// one of them closes stays open in the other: fork(2).
+/// one of them closes stays open in the other. What is open is the same for both: if one of them sets `O_NONBLOCK`, the other
+/// finds it. All of that is in fork(2).
 #[test]
 fn a_child_has_its_own_descriptors() {
     const GET_MARK: u64 = 1;
     const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const GET_FLAGS: u64 = 3;
+    const SET_FLAGS: u64 = 4;
+    const NONBLOCK: u32 = 0o4_000;
     let mark = |fd: u32| [FCNTL, fd.into(), GET_MARK];
     let (closes, stays) = (CloseOnExec(true), CloseOnExec(false));
     let new = Fd::new(3).expect("a descriptor");
@@ -517,12 +521,16 @@ fn a_child_has_its_own_descriptors() {
     all.asks(mark(3), closes.into());
     all.asks([CLOSE, 3, 0], ().into());
     all.asks(mark(3), Errno::EBADF.into());
+    all.asks([FCNTL, with_a_third(0, NONBLOCK), SET_FLAGS], ().into());
     all.ends();
     let begins = all.here();
     all.asks([DUP3, with_a_third(0, CLOSES_ON_EXEC), 3], new.into());
     all.forks(child, 2);
     all.waits_for_a_good_one(2);
     all.asks(mark(3), closes.into());
+    let flags = OpenFlags::<X86_64>::new(Access::Read).with(OpenFlag::NONBLOCK);
+    let flags = flags.with(OpenFlag::LARGEFILE);
+    all.asks([FCNTL, 0, GET_FLAGS], flags.into());
     all.ends();
     alone("a_child_has_its_own_descriptors", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
@@ -2259,7 +2267,7 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// five times for its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's
 /// half. That part grows with what the program has touched. Nobody has touched [`OWN`] yet: with that page there would be two
 /// more.
-const PLACES: u32 = 29;
+const PLACES: u32 = 30;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

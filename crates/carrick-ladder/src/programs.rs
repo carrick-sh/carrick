@@ -59,6 +59,11 @@ pub const WRITTEN: &[Call] = &[
     Call::Getppid,
     Call::Gettid,
     Call::SchedYield,
+    Call::Setpgid,
+    Call::Getpgid,
+    Call::Getpgrp,
+    Call::Setsid,
+    Call::Getsid,
     Call::SetTidAddress,
     Call::Exit,
     Call::ExitGroup,
@@ -255,6 +260,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("kills"),
     linux("signals"),
     linux("targets"),
+    linux("carries"),
     linux("strikes"),
     linux("init"),
     linux("exitfork"),
@@ -272,6 +278,9 @@ pub const CHILDREN: &[Spec] = &[
     linux("orders"),
     linux("deepstack"),
     linux("waits"),
+    linux("groups"),
+    linux("packs"),
+    linux("regroup"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -571,6 +580,10 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("signals"),
     Case::plain("targets"),
+    Case {
+        brings: &["carries"],
+        ..Case::plain("carries")
+    },
     Case::plain("strikes"),
     Case::plain("init"),
     Case::plain("exitfork"),
@@ -613,6 +626,14 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("deepstack"),
     Case::plain("waits"),
+    Case::plain("groups"),
+    Case::plain("packs"),
+    Case::plain("regroup"),
+    Case {
+        name: "regroup-ignored",
+        args: &["ignored"],
+        ..Case::plain("regroup")
+    },
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
@@ -734,6 +755,23 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "strikes-in-a-child",
         ..Case::plain("strikes").as_a(Form::Child)
+    },
+    Case {
+        name: "packs-in-a-child",
+        ..Case::plain("packs").as_a(Form::Child)
+    },
+    Case {
+        name: "groups-in-a-child",
+        ..Case::plain("groups").as_a(Form::Child)
+    },
+    Case {
+        name: "regroup-in-a-child",
+        ..Case::plain("regroup").as_a(Form::Child)
+    },
+    Case {
+        name: "regroup-ignored-in-a-child",
+        args: &["ignored"],
+        ..Case::plain("regroup").as_a(Form::Child)
     },
     Case {
         name: "subshell-in-a-child",

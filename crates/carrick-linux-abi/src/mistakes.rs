@@ -59,6 +59,8 @@ carrick_wire::mistakes! {
     DisabledAndOnIt => ["carrick-linux-abi a_stack_is_wanted_or_not" says "flags 0x3"];
     /// `waitid` for child 0 is taken for the caller's own group, as with `wait4`.
     ZeroIsAChild => ["carrick-linux-abi whom_waitid_means" says "1 and 0x0"];
+    /// `setpgid(-1, 0)` says that there is no such process. Linux looks at the group first, and that is -1 too.
+    NobodysOwnGroup => ["carrick-linux-abi whom_setpgid_means" says "-1 to 0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
