@@ -17,6 +17,22 @@ mod here {
         Vm::create(cfg, carrick_kvm::KvmOptions { kick_signal }, bell)
     }
 }
+/// Linux on arm64 has KVM only now and then, and we have no backend for it there. So its CPUs are threads.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod here {
+    use carrick_machine::{Backend, Bell, CreateError, HostFacts, VmConfig};
+    pub(crate) use carrick_soft_arm64::Soft as Vm;
+    use std::sync::Arc;
+
+    /// A thread stops its CPU without a signal.
+    pub(crate) fn create(
+        cfg: &VmConfig,
+        _: Option<i32>,
+        bell: Arc<dyn Bell>,
+    ) -> Result<(Vm, HostFacts), CreateError> {
+        Vm::create(cfg, (), bell)
+    }
+}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod here {
     pub(crate) use carrick_hvf::Hvf as Vm;
@@ -32,9 +48,10 @@ mod here {
         Vm::create(cfg, (), bell)
     }
 }
-/// No hypervisor that we know. The soft CPU will take this place.
+/// Nothing that we know. x86-64's soft CPU isn't a backend yet.
 #[cfg(not(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 )))]
 mod here {

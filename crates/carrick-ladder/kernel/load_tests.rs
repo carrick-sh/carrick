@@ -7,10 +7,13 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
-use carrick_guest_linux::{LinuxRegs, Start, place};
+use carrick_guest_linux::{Brought, LinuxRegs, Loader, Start, parse, place};
 use carrick_ladder::one_each::{Cpu, OneEach};
-use carrick_linux_abi::{ByteCount, Call, Fd, Features, FirstStack, Payload, Program};
+use carrick_linux_abi::{
+    ByteCount, Call, Ends, Fd, Features, File, FirstStack, Payload, Program, Told,
+};
 use carrick_mem::{Array, Counted, Sys, Transfer};
+use carrick_sync::{At, Current, Killed, Top};
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
     cell::UnsafeCell,
@@ -60,6 +63,16 @@ const LONG: &CStr = {
     }
 };
 const RANDOM: [u8; 16] = *b"sixteen of these";
+/// These tests are alone, and nobody kills them.
+impl Loader<OneEach> for Cx {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, OneEach>) -> R) -> R {
+        what(&mut self.at, &self.me)
+    }
+    fn step(&mut self) -> Result<(), Killed> {
+        Ok(())
+    }
+}
+const PATH: &CStr = c"/bin/it";
 /// Room for a payload with one of the programs here, or for such a program.
 type Small = [u8; 4096];
 /// The kernel's stack has 16 KiB. With these on it, nothing would be left for what the tests call. They aren't from
@@ -116,15 +129,21 @@ fn start(
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
     let mut buffer = InRoom::new();
-    let len = Payload::write(Features::default(), args, env, file, &mut *buffer).expect("room");
+    let files = [File::unnamed(file)];
+    let len = Payload::write(Features::default(), args, env, &files, &mut *buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
-    let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
+    let program = match parse::<OneEach>(file) {
+        Ok(program) => program,
+        Err(why) => return (space, Err(why)),
+    };
+    let (platform, can) = (Regs::PLATFORM, Regs::can());
+    let stack = FirstStack::new(payload.told(), PATH, &program, platform, can, RANDOM);
+    let stack = stack.expect("short");
+    let mut strings = Brought(payload.strings());
+    let start = place(&space, cx, &stack, &mut strings);
     if let Ok(start) = &start {
-        let program = Program::parse(file, Regs::MACHINE).expect("it runs");
         check_parts(cx, &space, &program);
-        let (platform, can) = (Regs::PLATFORM, Regs::can());
-        let stack = FirstStack::new(&payload, &program, platform, can, RANDOM).expect("short");
-        check_stack(cx, &space, &stack, start.sp, program.stack());
+        check_stack(cx, &space, &stack, payload.strings(), start.sp);
     }
     (space, start)
 }
@@ -184,27 +203,50 @@ fn runs(at: u64) -> bool {
 }
 /// As on Linux: 8 MiB from the stack's end, with all that the program finds there.
 const STACK: u64 = 8 << 20;
+/// Looks whether everything that goes on a first stack is there.
+struct Looks<'a> {
+    cx: &'a mut Cx,
+    space: &'a Space,
+    strings: &'a [u8],
+    /// So many bytes were as they should be.
+    good: usize,
+}
+impl Ends for Looks<'_> {
+    type Error = usize;
+    fn next(&mut self, into: &mut [u8]) -> Result<usize, usize> {
+        // Other pieces than the loader has.
+        let n = self.strings.len().min(into.len()).min(100);
+        let (now, later) = self.strings.split_at(n);
+        into[..n].copy_from_slice(now);
+        self.strings = later;
+        Ok(n)
+    }
+    fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), usize> {
+        let (mut there, mut wanted) = ([0; 512], [0; 512]);
+        let there = &mut there[..piece.len()];
+        get(self.cx, self.space, to.get(), there)?;
+        let wanted = &mut wanted[..piece.len()];
+        piece.copy_to(wanted);
+        assert_eq!(there, wanted, "at {to:?}");
+        self.good += piece.len();
+        Ok(())
+    }
+}
 /// `sp` is where the stack begins, and below there is more room, and then a hole.
-fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, rights: Rights) {
+fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, strings: &[u8], sp: UserVa) {
+    let rights = stack.program().stack();
     assert_eq!(sp.get() % 16, 0);
-    let mut at = sp.get();
-    let same = stack.write(sp, |mut piece| {
-        while let Some((now, later)) = piece.split_at_checked(piece.len().min(64)) {
-            if now.is_empty() {
-                break;
-            }
-            let mut there = [0; 64];
-            let there = &mut there[..now.len()];
-            get(cx, space, at, there)?;
-            assert_eq!(there, now, "at {at:#x}");
-            at += now.len() as u64;
-            piece = later;
-        }
-        Ok::<_, usize>(())
-    });
-    assert_eq!(same, Ok(()));
-    assert_eq!(at % PAGE as u64, 0, "something is above it");
-    let lowest = at - STACK;
+    let mut looks = Looks {
+        cx: &mut *cx,
+        space,
+        strings,
+        good: 0,
+    };
+    assert_eq!(stack.write(sp, &mut looks), Ok(()));
+    assert_eq!(looks.good, stack.len(), "it isn't all there");
+    let end = sp.get() + stack.len() as u64;
+    assert_eq!(end % PAGE as u64, 0, "something is above it");
+    let lowest = end - STACK;
     let whole = sp.get() - sp.get() % PAGE as u64;
     let there = get(cx, space, lowest, &mut [0]);
     assert_eq!(there, Ok(()), "how far below its end a stack goes");
@@ -462,12 +504,16 @@ fn run_out(cx: &mut Cx) {
         ..part
     };
     let load_with = |cx: &mut Cx, space: &Space, parts: &[Segment]| {
-        let mut buffer = InRoom::new();
         let made = Made::new(CODE_AT, PUSHES, parts);
-        let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut *buffer)
-            .expect("room");
-        let payload = Payload::read(&buffer[..len]).expect("we wrote it");
-        place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
+        let program = Program::parse(made.file(), Regs::MACHINE).expect("it runs");
+        let told = Told {
+            args: 1,
+            env: 0,
+            bytes: 2,
+        };
+        let stack =
+            FirstStack::new(told, PATH, &program, Regs::PLATFORM, None, RANDOM).expect("short");
+        place(space, cx, &stack, &mut Brought(b"p\0")).map(drop)
     };
     let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, &[zeros(pages)]);
     let all = (UserVa::END - FAR) as usize / PAGE;

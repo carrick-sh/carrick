@@ -9,7 +9,7 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
     ObjectL, Top, Word,
 };
-use carrick_wire::{Count, End, Event, Out, Racy, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -33,6 +33,8 @@ pub struct Thread<S: Sys> {
     /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
     /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
     pub(crate) space: S::Ptr<Space<S>>,
+    /// Only a build with planted mistakes keeps anything there.
+    pub(crate) errand: Errand,
 }
 /// What a thread runs, on whose behalf.
 pub(crate) struct Program<S: Sys> {
@@ -97,6 +99,7 @@ impl<S: Sys> Thread<S> {
             program,
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
+            errand: Errand::new(),
         }
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
@@ -186,19 +189,29 @@ pub struct ActiveSpace<S: Sys> {
     here: PhantomData<*mut ()>,
 }
 impl<S: Sys> ActiveSpace<S> {
-    /// The thread, and the CPU that it's on, use the process's space from now on.
+    /// The thread, and the CPU that it's on, use the process's space from now on. If the thread has had another one,
+    /// whoever has that keeps it until this is back.
     fn enter(thread: &Thread<S>, at: &mut At<'_, Top>, process: &Process<S>) -> Self {
         let space = process.current_space(at).into_raw();
+        let stays = wrong!(OldSpaceStaysActive) && !thread.space.load(Relaxed).is_null();
         thread.space.store(space.as_ptr(), Relaxed);
         let (cpu, _) = ThisCpu::here(at);
-        // SAFETY: the count goes into `space` here, and `leave` clears `Thread::space` before it goes.
+        // SAFETY: the count goes into `space` here, and `leave` clears `Thread::space` before it goes. An exec puts the
+        // next one there first.
         unsafe {
-            cpu.enter(space);
+            if !stays {
+                cpu.enter(space)
+            }
             ActiveSpace {
                 space: Ref::from_raw(space),
                 here: PhantomData,
             }
         }
+    }
+    /// A count of its own on the same space, for a piece of work that goes on while others get turns, such as the load of
+    /// a program. A call doesn't need one.
+    pub fn share(&self) -> Ref<Space<S>> {
+        self.space.clone()
     }
     /// Neither uses it any more.
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
@@ -262,7 +275,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// once. A loop that may last therefore needs [`breathe`](Cx::breathe).
     ///
     /// Not while the caller has a turn that others wait for, such as a flag in a gate that says who copies. The locks
-    /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever.
+    /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever. So a function
+    /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
+    /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at)
     }
@@ -280,6 +295,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         self.me.word().alive()
     }
+    /// The one that the process has now. The thread's count on the old one goes after that.
+    pub(crate) fn enter_new_space(&mut self) {
+        self.space = ActiveSpace::enter(self.thread, &mut self.at, &self.program.process)
+    }
     /// What is out of the kernel's memory, if nobody but this thread does anything just now: every other CPU sleeps, and no
     /// thread waits for one. Otherwise `None`, because somebody may be in the middle of something. So a test can say that a
     /// program that goes on has left nothing behind (CLEAN). The caller's own is in it too.
@@ -295,6 +314,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Says whether the new program may run.
     fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {
+        self.program.role.begins(self);
         let loaded = kind.load(self, &what);
         let Launch { payload, stdio, .. } = what;
         drop(stdio);
@@ -377,6 +397,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                 role.syscall(self, imm)
             }
             Trap::PageFault { va, access } => {
+                S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
                 match self.space.resolve(&mut self.at, &self.me, va, access) {
                     Ok(()) => {}
@@ -392,6 +413,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
                         let process = &self.program.process;
+                        if wrong!(NoMemoryEndsTheContainer) {
+                            return process.container().end(&mut self.at, Kill::OutOfMemory);
+                        }
                         process.end(&mut self.at, Kill::OutOfMemory)
                     }
                 }
@@ -411,6 +435,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// How a thread goes (LEAVE). In slice 1 every thread is its process's last.
     fn leave(self) {
+        S::is_about(Doing::Leaves);
         let Cx {
             at,
             me,

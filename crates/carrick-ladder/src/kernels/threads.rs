@@ -5,6 +5,7 @@ use carrick_bare::TestSpec;
 pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("each_cpu_ran_a_thread"),
     in_all("two_threads_pass_a_token"),
+    in_all("a_sleeping_cpu_is_woken_once"),
     in_all("a_load_that_fails_ends_the_process"),
     in_all("a_launch_without_memory"),
     in_all("a_process_ends_in_order"),

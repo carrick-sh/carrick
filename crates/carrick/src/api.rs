@@ -9,10 +9,10 @@ use crate::{
     threads,
 };
 use carrick_machine::{
-    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
-    Start, VmConfig, Wreck,
+    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Noted,
+    Roster, Start, VmConfig, Wreck,
 };
-use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
+use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wrong};
 use std::{
     fmt,
     io::{self, PipeReader},
@@ -67,6 +67,8 @@ impl Machine {
     }
     /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
     /// doesn't keep the machine.
+    ///
+    /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] on another thread ends that.
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error> {
         let (job, output) = self.0.board.launch(&what.into())?;
         Ok(Running {
@@ -79,10 +81,33 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// How often this has happened so far. For a test that has to know it while a program still runs, and may never end.
+    #[doc(hidden)]
+    pub fn count_so_far(&self, what: Count) -> u64 {
+        let all = self.0.link.counts();
+        all.get(what as usize).copied().unwrap_or_default()
+    }
+    /// What each CPU has noted last, for a test that has to know what they did at the same moment.
+    #[doc(hidden)]
+    pub fn trace(&self) -> Vec<Vec<Noted>> {
+        self.0.link.trace()
+    }
     /// A copy of the guest's memory, for a test that looks for what shouldn't be there.
     #[doc(hidden)]
     pub fn memory(&self) -> Option<Vec<u8>> {
         self.0.link.memory()
+    }
+    /// How often the kernel has done each [`Count`] until now. Exact once every CPU sleeps, as when
+    /// [`Stumbling::is_quiet_after`] says so.
+    #[doc(hidden)]
+    pub fn counts(&self) -> [u64; Count::ALL] {
+        self.0.link.counts()
+    }
+    /// For a test that has something happen in the kernel that hardly ever does. `None` in every build but one with
+    /// `--cfg carrick_planted`.
+    #[doc(hidden)]
+    pub fn stumbling(&self) -> Option<&Stumbling> {
+        self.0.link.stumbling()
     }
     /// Programs may go on for `grace`. Then the kernel ends them, as [`Running::kill`] does, and what they wrote to
     /// [`Stdio::Inherit`] has the same time again to go out. When this returns, nothing is left of the machine but the
@@ -335,13 +360,16 @@ pub struct Running {
     output: [Theirs; 2],
 }
 impl Running {
-    /// Waits until the program has loaded, or never will.
+    /// Waits until the program has loaded, or never will. [`Machine::give_up`] on another thread ends that.
     pub fn loaded(&self) -> Result<(), Error> {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
     /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
     /// still write.
+    ///
+    /// There is no limit. [`Machine::give_up`] on another thread ends the wait, and the machine with it. To end only the
+    /// program, there is [`kill`](Running::kill).
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
@@ -354,6 +382,8 @@ impl Running {
     /// it wrote is in the pipe, as far as that had room. The rest is lost, and [`Kept::cut`] says so. What goes to
     /// [`Stdio::Inherit`] still goes out, however long that takes, and `wait` waits for it. Only the end of the machine
     /// cuts that short.
+    ///
+    /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
     }
@@ -373,7 +403,8 @@ impl Running {
         stderr.take()
     }
     /// With all that it wrote until its end, as far as it is [`Stdio::Captured`], or [`Stdio::Piped`] and nobody has
-    /// taken the pipe. This reads both pipes meanwhile, however much that is.
+    /// taken the pipe. This reads both pipes meanwhile, however much that is, and keeps all of it in this process's memory.
+    /// For a program that may print without a limit, take [`Stdio::Captured`], which has one.
     ///
     /// It returns once the program is over, or the machine. If something that the program has started still has its
     /// output, nobody waits for that, and what it writes from then on is refused.
@@ -601,6 +632,7 @@ impl std::error::Error for ShutdownError {
     test,
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -790,8 +822,8 @@ mod tests {
         });
     }
 
-    /// Whoever has a handler for a signal finds out which one it is.
-    #[cfg(target_os = "linux")]
+    /// Whoever has a handler for a signal finds out which one it is. Only KVM needs one.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn a_signal_with_a_handler_is_refused_by_name() {
         extern "C" fn nothing(_: i32) {}

@@ -1,7 +1,7 @@
 {
   "program": "init",
   "arch": "x86_64",
-  "program_sha256": "8603fddcad8a5dd0b45075d012581760886f20aec55765c292102e2018fe4caf",
+  "program_sha256": "007f7b3dcfcdad6955b128480666a5795d28b12fd48be03a4f42667396a128b0",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -12,5 +12,17 @@
   "stdout": "process 1 ends, and its children don't: 3\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
 }

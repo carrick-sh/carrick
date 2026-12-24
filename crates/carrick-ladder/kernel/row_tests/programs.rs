@@ -86,6 +86,8 @@ impl Row<'_, '_, '_> {
     /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
         let mut latest = 0;
+        // Half a millisecond is enough to load a program on a real CPU, but not on every soft one.
+        let mut ahead = record().counter_hz / 2_000;
         for _ in 0..rounds() {
             loop {
                 shared().out[1].fetch_add(1, Relaxed);
@@ -94,7 +96,7 @@ impl Row<'_, '_, '_> {
                 self.give_turn_to(NOBODYS);
                 let process = self.launch(Does::Calls);
                 let here = Cpu::cpu().id.0;
-                let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
+                let deadline = Ticks(Cpu::now().0 + ahead);
                 self.sleep_until(deadline);
                 let late = late(deadline);
                 let there = RUNS_ON.load(Relaxed);
@@ -104,6 +106,9 @@ impl Row<'_, '_, '_> {
                 if there == here {
                     latest = latest.max(late);
                     break;
+                }
+                if there == NOWHERE {
+                    ahead = (2 * ahead).min(record().counter_hz / 20);
                 }
             }
             round_done();

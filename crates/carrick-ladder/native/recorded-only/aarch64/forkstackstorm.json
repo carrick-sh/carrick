@@ -1,0 +1,42 @@
+{
+  "program": "forkstackstorm",
+  "arch": "aarch64",
+  "program_sha256": "756505e0fb9779898c61be56f8a0e10e27a7d461a2db4282180c9bc120b2c5a0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "134a4b8706c25bf0a1848857e2492312a49541e5ff6a12faab3f824a5cfb1267",
+  "stdout": "forks_completed_all=true\nchild_stacks_intact=true\nparent_stacks_intact=true\nwaits_clean=true\njoined_all=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      124,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

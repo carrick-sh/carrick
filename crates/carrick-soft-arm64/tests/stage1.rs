@@ -58,6 +58,7 @@ impl Physical {
             .get_mut(&(a & !(PAGE - 1)))
             .map(|p| &mut p.0[(a % PAGE) as usize])
             .ok_or(MemoryFault {
+                access: carrick_soft::LeafAccess::Read,
                 address: VirtualAddress(a),
             })
     }
@@ -480,7 +481,6 @@ fn tlbi_invalidates_a_loaded_translation_before_the_next_load() {
         0xd503_3a9f, // dsb ishst
         0xd508_871f, // tlbi vmalle1
         0xd503_3b9f, // dsb ish
-        0xd503_3fdf, // isb
         0xf940_0004, // ldr x4, [x0] (must fault)
         0xd400_0042, // hvc #2 (only reached with a stale hit)
     ];
@@ -506,7 +506,7 @@ fn tlbi_invalidates_a_loaded_translation_before_the_next_load() {
     assert_eq!(r.get(4), 0);
     assert_eq!(r.cpu.el1.esr, Syndrome(0x9600_0007));
     assert_eq!(r.cpu.el1.far, VirtualAddress(KDATA));
-    assert_eq!(r.cpu.el1.elr, ProgramCounter(CODE + 24));
+    assert_eq!(r.cpu.el1.elr, ProgramCounter(CODE + 20));
     assert_eq!(report.pc, ProgramCounter(VBAR + 0x204));
     assert_eq!(report.work.stage1_walks, 5);
 }

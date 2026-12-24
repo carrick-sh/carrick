@@ -10,7 +10,7 @@ use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, Payload, SegmentBase, Word, X86_64,
+    Answer, Call, ChildStack, Errno, Feature, Features, File, Payload, SegmentBase, Word, X86_64,
 };
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
@@ -70,6 +70,9 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         LinuxRegs::call(&as_on_x86(self))
     }
+    fn number(&self) -> u32 {
+        as_on_x86(self).number()
+    }
     fn feature(&self) -> Option<Feature> {
         as_on_x86(self).feature()
     }
@@ -122,6 +125,18 @@ pub struct Part<'a> {
 }
 /// What Linux is launched with, for a program of these parts that begins at `entry`.
 pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<u8> {
+    linux_files(features, &[File::unnamed(&linux_file(parts, entry))])
+}
+/// What Linux is launched with, for the first of these. That one can run them all.
+pub fn linux_files(features: Features, files: &[File<'_>]) -> Vec<u8> {
+    let args = [c"it"];
+    let len = Payload::len(&args, &[], files).expect("it's short");
+    let mut payload = vec![0; len];
+    Payload::write(features, &args, &[], files, &mut payload).expect("room");
+    payload
+}
+/// A Linux program's file.
+pub fn linux_file(parts: &[Part<'_>], entry: u64) -> Vec<u8> {
     let header = FileHeader {
         ident: Ident::ELF64,
         kind: FileKind::FIXED,
@@ -157,11 +172,7 @@ pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<
         file.resize(file.len().next_multiple_of(PAGE), 0);
         file.extend(part.bytes)
     }
-    let args = [c"it"];
-    let len = Payload::len(&args, &[], &file).expect("it's short");
-    let mut payload = vec![0; len];
-    Payload::write(features, &args, &[], &file, &mut payload).expect("room");
-    payload
+    file
 }
 
 /// What a host answers that does as it's told.

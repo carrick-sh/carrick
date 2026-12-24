@@ -1,0 +1,16 @@
+{
+  "program": "manyfiles",
+  "arch": "x86_64",
+  "program_sha256": "b7d4c78ba8f19045f7f51eaa790fbb118b215b4b07eb1a274072b9cda2fb7899",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 581,
+  "stdout_sha256": "5a93197844f55598a7166cf024a6a0150cd0b5e3fcc8aa400195bea44e240693",
+  "stdout": "the last number at first 1023\n  and one more -9\na limit of 2000 0\ndup3 over 1999 1999\ndup3 over 2000 -9\nfrom 1998 on 1998\nfrom 1998 on, once more -24\nfrom 2000 on -22\ndup finds the lowest 3\npoll of 2000 0\npoll of 2001 -22\na limit of 524288 0\ndup3 over 524287 524287\ndup3 over 524288 -9\nover the hard limit -22\npoll of very many 2\n  the first 0\n  the missing one 1\n  the last 1\n  behind the last 77\npoll of as many as there may be 524288\n  all of them are ready 524288\npoll of one more -22\npoll with its last entry nowhere -14\n  the first one there 77\npoll of too many, nowhere -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

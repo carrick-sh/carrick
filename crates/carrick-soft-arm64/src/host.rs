@@ -16,7 +16,7 @@ use carrick_soft::block_cache::{
 };
 use carrick_soft::budget::{CpuBudget, HostBytes};
 use carrick_wire::wrong;
-use core::num::NonZeroU64;
+use core::{num::NonZeroU64, ops::Range};
 
 /// Why a block could not be launched on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,16 +147,11 @@ impl ExecuteBlock for HostBlockRunner {
     }
 
     fn unlink_slot(&mut self, slot: usize) -> bool {
-        let Some(el_banks) = self.links.get_mut(slot).and_then(Option::as_mut) else {
-            return false;
-        };
-        let mut removed = false;
-        for simd_banks in el_banks.iter_mut() {
-            for bank in simd_banks.iter_mut() {
-                removed |= bank.unlink_all(&SEAL) > 0;
-            }
-        }
-        removed
+        self.unlink_levels(slot, 0..2)
+    }
+
+    fn unlink_programs(&mut self, slot: usize) -> bool {
+        self.unlink_levels(slot, 0..1)
     }
 
     fn link_block(&mut self, resident: &Held<ResidentBlock<HostCode>>) -> bool {
@@ -275,6 +270,18 @@ impl ExecuteBlock for HostBlockRunner {
 }
 
 impl HostBlockRunner {
+    /// `levels` are those of the exceptions.
+    fn unlink_levels(&mut self, slot: usize, levels: Range<usize>) -> bool {
+        let Some(banks) = self.links.get_mut(slot).and_then(Option::as_mut) else {
+            return false;
+        };
+        let mut removed = false;
+        for bank in banks[levels].iter_mut().flatten() {
+            removed |= bank.unlink_all(&SEAL) > 0;
+        }
+        removed
+    }
+
     fn launch(
         &mut self,
         block: &KeptBlock,
@@ -310,6 +317,10 @@ impl HostBlockRunner {
         slots[frame::INLINE_WRITE_TLB as usize / 8] = memory
             .write_tlb()
             .map_or(0, |plane| plane.entries_ptr() as u64);
+        let seen = memory.code();
+        slots[frame::CODE_EPOCH as usize / 8] =
+            seen.map_or(0, |seen| core::ptr::from_ref(seen.place) as u64);
+        slots[frame::CODE_SEEN as usize / 8] = seen.map_or(0, |seen| seen.count);
         // Derived from the whole region: host signal frames land below `top`.
         let slot = self.region.as_mut_ptr().wrapping_add(top);
         // SAFETY: `code.entry` is the RX start of an emitted AAPCS64
@@ -333,6 +344,7 @@ impl HostBlockRunner {
                 core::mem::transmute::<usize, extern "C" fn(*mut BlockFrame) -> u64>(code.entry);
             block_fn(slot)
         };
+        self.region[top].slots[frame::CODE_EPOCH as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_READ_TLB as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_WRITE_TLB as usize / 8] = 0;
         self.region[top].store_to_for(cpu, code.simd);

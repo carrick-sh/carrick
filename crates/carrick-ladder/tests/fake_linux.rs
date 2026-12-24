@@ -12,12 +12,13 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         Dice, EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_program, only_one_is_at, stop, with_a_fourth, with_a_third,
+        linux_file, linux_files, linux_program, only_one_is_at, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, Signal, Umask,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
+    OpenFlags, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -114,6 +115,11 @@ fn program(steps: &[Step], begins: u64) -> Vec<u8> {
 }
 /// With these bytes at the far place.
 fn program_with(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
+    let file = file(far, steps, begins);
+    linux_files(Features::default(), &[File::unnamed(&file)])
+}
+/// The same as a file.
+fn file(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
     let code = code(steps);
     let part = |at, may, bytes| {
         let len = PAGE;
@@ -132,7 +138,7 @@ fn program_with(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
             ..part(FAR, SegmentFlags::WRITE, far)
         },
     ];
-    linux_program(Features::default(), &parts, AT + begins * Step::LEN)
+    linux_file(&parts, AT + begins * Step::LEN)
 }
 const READ: u64 = 0;
 const WRITE: u64 = 1;
@@ -147,10 +153,13 @@ const READV: u64 = 19;
 const WRITEV: u64 = 20;
 const PIPE: u64 = 22;
 const DUP: u64 = 32;
+const GETPID: u64 = 39;
 const CLONE: u64 = 56;
+const EXECVE: u64 = 59;
 const WAIT4: u64 = 61;
 const FCNTL: u64 = 72;
 const UMASK: u64 = 95;
+const GETPPID: u64 = 110;
 const SIGALTSTACK: u64 = 131;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
@@ -181,6 +190,14 @@ fn no_memory_for_a_childs_record() {
         a_child_without_memory([PPOLL, with_a_third(0, time), 0])
     })
 }
+/// The same for the path of a program that it wants to become. The new program isn't there yet, so this isn't ENOMEM either:
+/// only the old one could hear that, and it's the old one's page that has no memory.
+#[test]
+fn no_memory_for_a_childs_exec() {
+    alone("no_memory_for_a_childs_exec", || {
+        a_child_without_memory([EXECVE, FAR, 0])
+    })
+}
 /// It makes this call, which needs something that is on the far page.
 fn a_child_without_memory(call: [u64; 3]) {
     let mut host = boot_with(2, RAM, |record, cpu| {
@@ -192,14 +209,16 @@ fn a_child_without_memory(call: [u64; 3]) {
         })
     });
     let steps = [
-        // The child. If it lives on, it ends with 3.
+        // The child. The page with both places is a new one, and takes memory. It has to have that before the thief comes, or
+        // it would be killed there, and never make its call. If it lives on, it ends with 3.
+        Step::Load(OWN),
         Step::Load(FIRST),
         Step::Load(SECOND),
         Step::Call(call),
         Step::Call([EXIT_GROUP, 3, 0]),
         // The parent. Its first child has number 2. It ends with 3 too, unless that has been killed.
         Step::Call([CLONE, SIGCHLD, 0]),
-        Step::Until { back: 5, n: 2 },
+        Step::Until { back: 6, n: 2 },
         Step::Store(OWN, 0),
         Step::Call([WAIT4, u32::MAX.into(), OWN]),
         Step::Load(OWN),
@@ -213,9 +232,10 @@ fn a_child_without_memory(call: [u64; 3]) {
     [FIRST, SECOND, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 4));
+    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 5));
     slow.serve(&mut host, |_, _| ());
-    assert_eq!(host.held().len(), 1, "the child has begun");
+    // The child has its page.
+    only_one_is_at(&host, FIRST);
 
     let thief = [
         Step::Call([TAKE, 0, 0]),
@@ -223,7 +243,9 @@ fn a_child_without_memory(call: [u64; 3]) {
         Step::Call([GIVE, 0, 0]),
     ];
     launch(&mut host, 2, [0; 3], &code(&thief));
-    // Only one CPU hears of that. If it's the child's, it does so now, and before the child's next step.
+    // Only one CPU hears of that. If it's the other one, the thief has all the memory after this.
+    slow.serve(&mut host, |_, _| ());
+    // If it's the child's, it hears of it now, and before the child's next step.
     host.let_go(FIRST);
     slow.serve(&mut host, |_, _| ());
     let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -296,6 +318,11 @@ impl Family {
         let back = self.here().0 - WRONG.0;
         let n = u64::MAX << 32 | u64::from(status);
         self.0.push(Step::Until { back, n })
+    }
+    /// It makes this call, and has to get this number.
+    fn is_told(&mut self, call: u64, number: u32) {
+        self.0.push(Step::Call([call, 0, 0]));
+        self.back(WRONG, number)
     }
     /// This word has to be there.
     fn finds_at(&mut self, at: u64, word: u64) {
@@ -467,11 +494,15 @@ fn a_sleeper_gets_the_parent_before_its_orphans() {
     })
 }
 /// A child gets a copy of its parent's descriptors. Each of the two has its own marks and its own numbers from then on, so what
-/// one of them closes stays open in the other: fork(2).
+/// one of them closes stays open in the other. What is open is the same for both: if one of them sets `O_NONBLOCK`, the other
+/// finds it. All of that is in fork(2).
 #[test]
 fn a_child_has_its_own_descriptors() {
     const GET_MARK: u64 = 1;
     const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const GET_FLAGS: u64 = 3;
+    const SET_FLAGS: u64 = 4;
+    const NONBLOCK: u32 = 0o4_000;
     let mark = |fd: u32| [FCNTL, fd.into(), GET_MARK];
     let (closes, stays) = (CloseOnExec(true), CloseOnExec(false));
     let new = Fd::new(3).expect("a descriptor");
@@ -481,12 +512,16 @@ fn a_child_has_its_own_descriptors() {
     all.asks(mark(3), closes.into());
     all.asks([CLOSE, 3, 0], ().into());
     all.asks(mark(3), Errno::EBADF.into());
+    all.asks([FCNTL, with_a_third(0, NONBLOCK), SET_FLAGS], ().into());
     all.ends();
     let begins = all.here();
     all.asks([DUP3, with_a_third(0, CLOSES_ON_EXEC), 3], new.into());
     all.forks(child, 2);
     all.waits_for_a_good_one(2);
     all.asks(mark(3), closes.into());
+    let flags = OpenFlags::<X86_64>::new(Access::Read).with(OpenFlag::NONBLOCK);
+    let flags = flags.with(OpenFlag::LARGEFILE);
+    all.asks([FCNTL, 0, GET_FLAGS], flags.into());
     all.ends();
     alone("a_child_has_its_own_descriptors", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
@@ -756,6 +791,82 @@ fn a_childs_output_closes_beside_its_parent() {
         stop(host)
     })
 }
+/// A child becomes another program while its parent sleeps in a wait for it. It stays the same process: it has its number, its
+/// parent and its own child, which the new program waits for. So its parent goes on sleeping until the new program ends:
+/// execve(2).
+///
+/// It's the last one that has an output, and that has close-on-exec. The host hears that it's closed before the new program does
+/// anything.
+#[test]
+fn a_child_becomes_another_beside_its_parent() {
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const GET_MARK: u64 = 1;
+    const THIRD: u64 = SECOND + 8;
+    let new = Fd::new(3).expect("a descriptor");
+    let mut other = Family::new();
+    let begins = other.here();
+    other.comes_to(SECOND);
+    other.asks([FCNTL, 3, GET_MARK], Errno::EBADF.into());
+    other.asks([FCNTL, 0, GET_MARK], CloseOnExec(false).into());
+    other.is_told(GETPID, 2);
+    other.is_told(GETPPID, 1);
+    other.waits_for_a_good_one(3);
+    other.waits_for_nobody();
+    other.ends();
+    let other = file(&[], &other.0, begins.0);
+
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
+    let child = all.here();
+    all.forks(grandchild, 3);
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let begins = all.here();
+    all.asks([DUP3, with_a_third(1, CLOSES_ON_EXEC), 3], new.into());
+    all.asks([CLOSE, 1, 0], ().into());
+    all.forks(child, 2);
+    all.asks([CLOSE, 3, 0], ().into());
+    all.waits_for_a_good_one(2);
+    all.comes_to(THIRD);
+    all.waits_for_nobody();
+    all.ends();
+    let first = file(b"/other\0", &all.0, begins.0);
+
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/other",
+            ..File::unnamed(&other)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_child_becomes_another_beside_its_parent", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        assert_eq!(slow.open.len(), 1, "the child still has the output");
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        assert_eq!(
+            slow.closed,
+            [[0; 0]],
+            "the new program can't have the output"
+        );
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 fn bytes(n: usize) -> Answer {
     ByteCount::capped(n).into()
 }
@@ -792,6 +903,74 @@ fn a_child_reads_what_its_parent_writes() {
     all.ends();
     alone("a_child_reads_what_its_parent_writes", || {
         in_this_order(all, begins, &[SECOND, FIRST])
+    })
+}
+/// How a parent hears whether its child has become another program: a pipe, and the child's end has close-on-exec. If `execve`
+/// fails, the child still has it and says why. If not, that end goes with the old program, and the parent finds the end of the
+/// pipe while the new program is still there. Many libraries that start programs do it like that.
+#[test]
+fn a_pipe_says_that_a_child_is_another_program() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const GET_MARK: u64 = 1;
+    const THIRD: u64 = SECOND + 8;
+    const BAD: &[u8] = b"/bad\0";
+    let word = OWN + 16;
+    let mut other = Family::new();
+    let begins = other.here();
+    other.comes_to(SECOND);
+    other.asks([FCNTL, 4, GET_MARK], Errno::EBADF.into());
+    other.ends();
+    let other = file(&[], &other.0, begins.0);
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 3, 0], ().into());
+    all.asks([EXECVE, FAR, 0], Errno::ENOEXEC.into());
+    all.0.push(Step::Store(word, 8));
+    all.moves(WRITE, [4, 8], word, bytes(8));
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR + BAD.len() as u64, 0], ().into());
+    let begins = all.here();
+    all.pipes(OWN, CLOSES_ON_EXEC, [3, 4]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READ, [3, 100], word, bytes(8));
+    all.finds_at(word, 8);
+    all.moves(READ, [3, 100], word, bytes(0));
+    all.comes_to(THIRD);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    let first = file(&[BAD, b"/other\0"].concat(), &all.0, begins.0);
+
+    let named = |path, bytes| File {
+        path,
+        ..File::unnamed(bytes)
+    };
+    let files = [
+        File::unnamed(&first),
+        named(c"/bad", b"no program"),
+        named(c"/other", &other),
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_pipe_says_that_a_child_is_another_program", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        // The parent has read that the first one failed, and sleeps in the pipe again.
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(held, [SECOND, THIRD], "the new program and its parent");
+        host.let_go(THIRD);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
     })
 }
 /// The end comes when nobody has a writing end any more, and a fork makes one more owner. The parent has closed its own, and
@@ -1203,6 +1382,35 @@ fn a_pipe_that_fails_leaves_no_number() {
         does(all, begins, "nobody has a number")
     })
 }
+/// As many files are open as a program may have at first. It looks for a free number from different places on, and forks. The
+/// kernel counts its steps in each hold of its one lock, and stops if there are too many. Every other CPU would wait meanwhile.
+#[test]
+fn a_full_table_holds_nobody_up() {
+    const LAST: u32 = 1023;
+    const FROM: u64 = 0;
+    let fd = |n: u32| Fd::new(n.into()).expect("a descriptor");
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    let above = |all: &mut Family, from: u32, answer: Answer| {
+        all.asks([FCNTL, with_a_third(0, from), FROM], answer)
+    };
+    all.0.push(Step::Call([DUP, 0, 0]));
+    let none = Answer::from(Errno::EMFILE).register();
+    all.0.push(Step::Until { back: 1, n: none });
+    all.asks([CLOSE, 4, 0], ().into());
+    above(&mut all, 5, Errno::EMFILE.into());
+    above(&mut all, 2, fd(4).into());
+    all.asks([CLOSE, LAST.into(), 0], ().into());
+    above(&mut all, 5, fd(LAST).into());
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_full_table_holds_nobody_up", || {
+        does(all, begins, "nobody waits for long")
+    })
+}
 /// A write into an empty pipe fails, because its buffer goes on where nothing is mapped. Then nothing is in the pipe, `poll` says
 /// so, and a read says so too. Linux 7.0 answers the same. After such a write, `poll` on Linux 6.12 finds that the pipe can be
 /// read, and the read then finds nothing (docs/linux.md). So this question is in no program that has a record.
@@ -1366,7 +1574,7 @@ fn a_kill_beside_a_fork() {
 /// time. So many leave at once, with children that have ended and with orphans that are on their way. Whatever of them stays
 /// behind stops the kernel.
 ///
-/// `two_that_leave_at_once` in `family.rs` has every order of two of them. Here it is chance who meets whom.
+/// The model in `carrick-kernel/src/model/exits.rs` tries the orders in which two of them can leave. Here it is chance who meets whom.
 #[test]
 fn a_crowd_that_forks_is_killed() {
     const CONTAINERS: u32 = if cfg!(miri) { 3 } else { 300 };
@@ -1409,7 +1617,8 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// what it wants done with its signals, twice for what Linux knows of a process and its thread, and the rest for the kernel's
 /// half. That part grows by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of
 /// those pages needs nothing, because the child gets its parent's.
-const PLACES: u32 = 26;
+/// Nobody has touched [`OWN`] yet: with that page there would be one more.
+const PLACES: u32 = 27;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -1696,6 +1905,64 @@ fn a_program_at_the_top_has_no_heap() {
             slow.news.last(),
             Some(&(1, EXITED)),
             "it has a heap somewhere else"
+        );
+        stop(host)
+    })
+}
+/// The old program has a heap and has written to it. The new one's begins behind its own parts, and is empty: execve(2) and
+/// brk(2).
+#[test]
+fn a_new_program_has_its_own_heap() {
+    const PAGES: u64 = PAGE as u64;
+    let heap = |at: u64| UserVa::new(at).expect("a user address");
+    /// So the new one's heap is far from the old one's, and would be a hole there.
+    const NEW: u64 = OWN + PAGES;
+    const OLD: u64 = FAR + MOST as u64 + PAGES;
+    let grows = |all: &mut Family, from: u64| {
+        all.asks([BRK, 0, 0], heap(from).into());
+        all.asks([BRK, from + 8, 0], heap(from + 8).into());
+        all.finds_at(from, 0);
+        all.0.push(Step::Store(from, u64::MAX));
+        all.finds_at(from, u64::MAX)
+    };
+    let mut other = Family::new();
+    let begins = other.here();
+    grows(&mut other, NEW);
+    other.ends();
+    let code = code(&other.0);
+    let part = |at, may, bytes| Part {
+        at,
+        may,
+        bytes,
+        len: PAGE,
+    };
+    let parts = [
+        part(AT, SegmentFlags::EXECUTE, &code[..]),
+        part(OWN, SegmentFlags::WRITE, &[]),
+    ];
+    let other = linux_file(&parts, AT + begins.0 * Step::LEN);
+
+    let mut all = Family::new();
+    let begins = all.here();
+    grows(&mut all, OLD);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let first = file(b"/other\0", &all.0, begins.0);
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/other",
+            ..File::unnamed(&other)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_new_program_has_its_own_heap", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "how the new program ended"
         );
         stop(host)
     })

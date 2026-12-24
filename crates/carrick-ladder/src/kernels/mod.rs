@@ -3,6 +3,7 @@
 use carrick_bare::{CountRule, TestRule, TestSpec};
 
 mod code;
+mod exec;
 mod family;
 mod idle_check;
 mod load;
@@ -21,6 +22,7 @@ const OF_ROWS: &[&[TestSpec]] = &[
     idle_check::ROWS,
     family::ROWS,
     times::ROWS,
+    exec::ROWS,
 ];
 /// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,code,load}.rs`.
 pub const MEMORY: &[TestSpec] = &joined::<{ all_of(OF_MEMORY) }>(OF_MEMORY);

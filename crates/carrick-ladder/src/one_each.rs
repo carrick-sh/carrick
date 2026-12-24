@@ -36,8 +36,8 @@ pub enum Place {
     HasToWait,
     /// The same, and it goes to sleep now. It is in its queue already.
     FallsAsleep,
-    /// Another CPU holds a spinlock that this one wants.
-    Spins,
+    /// This CPU has just opened a spinlock. It may still hold another one.
+    Opens,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -46,7 +46,7 @@ struct Then {
     place: Place,
     /// A closure, and how to call it.
     what: *mut (),
-    call: unsafe fn(*mut ()),
+    call: unsafe fn(*mut ()) -> bool,
 }
 struct OneCpu {
     list: DrainList,
@@ -57,6 +57,10 @@ struct OneCpu {
     counts: [AtomicU64; Count::ALL],
     /// How many of the spinlocks on the machine's memory it holds.
     has_memory: AtomicU32,
+    /// Entries of maps that this CPU has looked at.
+    steps: AtomicU64,
+    /// The most of them in one hold of a spinlock.
+    longest_hold: AtomicU64,
 }
 /// This machine. There is one in a guest, and one in a process.
 struct All {
@@ -78,6 +82,8 @@ static ALL: All = All {
             clock: UnsafeCell::new(MaybeUninit::uninit()),
             has_memory: AtomicU32::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
+            steps: AtomicU64::new(0),
+            longest_hold: AtomicU64::new(0),
         }
     }; MAX_CPUS],
 };
@@ -107,10 +113,22 @@ impl OneEach {
     }
     /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`. `body` may do the same for
     /// another place.
-    pub fn during<F: FnMut(), R>(place: Place, mut then: F, body: impl FnOnce() -> R) -> R {
+    pub fn during<R>(place: Place, mut then: impl FnMut(), body: impl FnOnce() -> R) -> R {
+        let first = || {
+            then();
+            true
+        };
+        OneEach::during_if(place, first, body)
+    }
+    /// The same, but `then` may say `false`: this wasn't the time that it wants. Then the next time is its turn again.
+    pub fn during_if<F: FnMut() -> bool, R>(
+        place: Place,
+        mut then: F,
+        body: impl FnOnce() -> R,
+    ) -> R {
         /// # Safety
         /// `what` is an `F` that nobody else uses meanwhile.
-        unsafe fn call<F: FnMut()>(what: *mut ()) {
+        unsafe fn call<F: FnMut() -> bool>(what: *mut ()) -> bool {
             // SAFETY: the caller's.
             unsafe { (*what.cast::<F>())() }
         }
@@ -141,19 +159,32 @@ impl OneEach {
     /// This CPU has come to `place`.
     fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
+        let all = here().then.get();
+        // SAFETY: only this CPU. And it's out of there before anything else runs.
         let then = unsafe {
-            let mut all = (*here().then.get()).iter_mut();
-            all.find_map(|then| then.take_if(|then| then.place == place))
+            let mut all = (*all).iter_mut().enumerate();
+            all.find_map(|(n, then)| Some((n, then.take_if(|then| then.place == place)?)))
         };
-        if let Some(Then { what, call, .. }) = then {
-            // SAFETY: `during` takes it away before the closure goes, and nobody else calls it.
-            unsafe { call(what) }
+        if let Some((mine, then)) = then {
+            // SAFETY: `during_if` takes it away before the closure goes, and nobody else calls it.
+            let done = unsafe { (then.call)(then.what) };
+            if !done {
+                // SAFETY: as above, and the closure is over. Its place is free: whatever began in there has ended too.
+                unsafe { (&mut *all)[mine] = Some(then) }
+            }
         }
     }
     /// Whether this CPU holds one of the locks on the machine's memory. Then it may not wait for another CPU, because that one may
     /// want some too.
     pub fn has_the_memory() -> bool {
         here().has_memory.load(Relaxed) > 0
+    }
+    /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
+    /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.
+    pub fn longest_hold<R>(body: impl FnOnce() -> R) -> (R, u64) {
+        here().longest_hold.store(0, Relaxed);
+        let done = body();
+        (done, here().longest_hold.load(Relaxed))
     }
     /// Over all CPUs. Exact once they have finished.
     pub fn counts() -> [u64; Count::ALL] {
@@ -190,6 +221,11 @@ impl Sys for OneEach {
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
         crate::fake_cpu::may_allocate()
+    }
+    fn step() {
+        // Nobody else writes it. An atomic addition would take longer than what it counts.
+        let steps = &here().steps;
+        steps.store(steps.load(Relaxed) + 1, Relaxed)
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
@@ -280,22 +316,23 @@ impl RawLock for OwnLock {
         let memory = ALL.memory.get().cast::<OwnLock>().cast_const();
         let end = ALL.memory.get().wrapping_add(1).cast::<OwnLock>();
         let of_memory = u32::from((memory..end.cast_const()).contains(&from_ref(self)));
+        let steps = || here().steps.load(Relaxed);
         // SAFETY: the caller's.
-        unsafe {
+        let done = unsafe {
             self.0.hold_with(
-                |_| {
-                    OneEach::here_is(Place::Spins);
-                    spin_loop()
-                },
+                |_| spin_loop(),
                 || {
-                    let has_memory = &here().has_memory;
-                    has_memory.fetch_add(of_memory, Relaxed);
+                    let before = steps();
+                    here().has_memory.fetch_add(of_memory, Relaxed);
                     let done = f();
-                    has_memory.fetch_sub(of_memory, Relaxed);
+                    here().has_memory.fetch_sub(of_memory, Relaxed);
+                    here().longest_hold.fetch_max(steps() - before, Relaxed);
                     done
                 },
             )
-        }
+        };
+        OneEach::here_is(Place::Opens);
+        done
     }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.

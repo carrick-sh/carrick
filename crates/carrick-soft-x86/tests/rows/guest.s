@@ -45,6 +45,8 @@
 .set R1, 0x200
 .set CNT, 0x240
 .set POS, 0x280                 # one for each CPU, 64 bytes apart: how far it is in this round
+.set NEW_CR4, 0x400             # for new_space
+.set SPACES, 0x410              # two of them: a first table, and an entry for PTE_DATA
 
 .macro begin
   movl $0x1ff, 0xf0(%rsi)
@@ -767,6 +769,42 @@ retire_0:
   cmpl $0, DONE(%rdi)
   je 1b
   finish
+
+# ---- a space with other data at the same address
+# In odd rounds the frame behind DATA is D0 + 0x1000, and in even ones D0. Each has its name in it. The host says with SPACES
+# which first table each kind of round takes, and what goes into the entry at PTE_DATA before that. NEW_CR4 is what CR4 is.
+# Every round loads from DATA and stores there, so the next one finds a CPU that has the page at hand for both. The load goes
+# first: a store that has to look for its page finds it for loads too.
+.globl new_space_0
+new_space_0:
+  begin
+  mov NEW_CR4(%rdi), %rax
+  mov %rax, %cr4
+  movl $0x10, D0
+  movl $0x11, D0 + 0x1000
+  mov $1, %ebx
+1: mov %ebx, %ecx
+  and $1, %ecx
+  mov %ecx, %r8d
+  shl $12, %r8d
+  add $D0, %r8d                 # this round's frame, at its own address
+  lea 0x10(%rcx), %r9d          # and its name
+  shl $4, %ecx
+  mov SPACES + 8(%rdi, %rcx), %rax
+  mov %rax, PTE_DATA
+  mov SPACES(%rdi, %rcx), %rax
+  mov %rax, %cr3
+  mov DATA, %eax
+  cmp %r9d, %eax
+  je 2f
+  wrong FAIL_A, %eax, %r9d
+2: mov %ebx, DATA + 8
+  mov 8(%r8), %eax
+  cmp %ebx, %eax
+  je 3f
+  wrong FAIL_B, %eax, %ebx
+3: incl MET(%rdi)
+  next_round 1b
 
 .globl guest_end
 guest_end:

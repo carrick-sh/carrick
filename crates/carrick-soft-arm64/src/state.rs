@@ -2,7 +2,10 @@
 //! (special-purpose registers), D13.2 (EL1 registers). No host register access.
 use crate::exception::Syndrome;
 use crate::gic::{GicCpuInterface, VIRTUAL_TIMER_INTID};
-use crate::{NamedSystemRegister, OperandRegister, SystemRegister, VectorRegister};
+use crate::{
+    GUEST_CPU_PROFILE, NamedSystemRegister, OperandRegister, SystemDirection, SystemRegister,
+    VectorRegister,
+};
 
 macro_rules! domain {
     ($name:ident) => {
@@ -139,12 +142,15 @@ pub struct El1Registers {
     pub tcr: SystemValue,
     pub mair: SystemValue,
     pub cntkctl: SystemValue,
+    pub mdscr: SystemValue,
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CpuState {
     x: [RegisterValue; 31],
     pub vectors: [u128; 32],
     local_event: bool,
+    /// How many `ISB`s translated code has run since the CPU last gave its core away.
+    pub(crate) spins: u64,
     pub(crate) undefined_el0_deliveries: u64,
     pub sp_el0: StackPointer,
     pub sp_el1: StackPointer,
@@ -175,6 +181,7 @@ pub struct CpuState {
 pub struct CounterSource {
     read: Option<fn() -> u64>,
     offset: u64,
+    hosts: bool,
 }
 
 impl CounterSource {
@@ -183,7 +190,19 @@ impl CounterSource {
         Self {
             read: Some(read),
             offset,
+            hosts: false,
         }
+    }
+    /// The host's own `CNTVCT_EL0`, which translated code reads by itself.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub const fn host() -> Self {
+        Self {
+            hosts: true,
+            ..Self::provider(crate::machine::ticks, 0)
+        }
+    }
+    pub(crate) const fn is_the_hosts(self) -> bool {
+        self.hosts
     }
 
     /// The virtual count now, if this source is live.
@@ -221,7 +240,8 @@ impl core::fmt::Debug for CounterSource {
 /// they last observed is architectural state, the clock is the provider's.
 impl PartialEq for CounterSource {
     fn eq(&self, other: &Self) -> bool {
-        self.read.is_some() == other.read.is_some() && self.offset == other.offset
+        self.read.is_some() == other.read.is_some()
+            && (self.offset, self.hosts) == (other.offset, other.hosts)
     }
 }
 
@@ -250,6 +270,11 @@ impl SystemAccessException {
     }
 }
 
+/// D13.8.18 CNTPCT_EL0. Nobody sits between the physical count and the virtual one here.
+pub(crate) fn is_physical_count(r: SystemRegister) -> bool {
+    (r.op0, r.op1, r.crn, r.crm, r.op2) == (3, 3, 14, 0, 1)
+}
+
 /// D13 DCZID_EL0.BS is log2 of the block size in words.
 const DC_ZVA_BLOCK_SHIFT: u8 = 4;
 pub(crate) const DC_ZVA_BYTES: usize = 4 << DC_ZVA_BLOCK_SHIFT;
@@ -257,6 +282,13 @@ pub(crate) const DC_ZVA_BYTES: usize = 4 << DC_ZVA_BLOCK_SHIFT;
 /// D13 CTR_EL0: 64-byte I/D lines, PIPT L1 I-cache, baseline RES1 bit 31.
 /// Do not claim IDC/DIC or disclose a physical host cache geometry.
 const CTR_EL0: u64 = 0x8004_c004;
+
+/// D13.2.30 CPACR_EL1.FPEN: neither level traps when it uses vector registers.
+const CPACR_ALL: u64 = 3 << 20;
+/// D13.3.20 MDSCR_EL1.TDCC.
+const MDSCR_TDCC: u64 = 1 << 12;
+/// IHI 0069H 12.2.24 ICC_SRE_EL1: the registers are in use, and nothing goes around them.
+const ICC_SRE: u64 = 7;
 
 impl CpuState {
     pub fn read_vector(&self, r: VectorRegister) -> u128 {
@@ -384,6 +416,11 @@ impl CpuState {
             Slot::Tcr => self.el1.tcr.0,
             Slot::Mair => self.el1.mair.0,
             Slot::Cntkctl => self.el1.cntkctl.0,
+            Slot::Cpacr => CPACR_ALL,
+            Slot::Mdscr => self.el1.mdscr.0,
+            Slot::IccSre => ICC_SRE,
+            Slot::IccPmr => self.gic.priority_mask().into(),
+            Slot::IccIgrpen1 => self.gic.group1().into(),
             Slot::Nzcv => u64::from(self.pstate.nzcv & 15) << 28,
             Slot::Ctr => CTR_EL0,
             Slot::Dczid => {
@@ -440,6 +477,13 @@ impl CpuState {
             Slot::Tcr => self.el1.tcr = value,
             Slot::Mair => self.el1.mair = value,
             Slot::Cntkctl => self.el1.cntkctl = value,
+            // `can` has seen that the guest asks for what there is.
+            Slot::Cpacr | Slot::IccSre => {}
+            Slot::Mdscr => self.el1.mdscr = value,
+            Slot::IccPmr => self.gic.configure(v as u8, self.gic.group1()),
+            Slot::IccIgrpen1 => {
+                self.gic.configure(self.gic.priority_mask(), v & 1 != 0);
+            }
             Slot::Nzcv => self.pstate.nzcv = ((v >> 28) & 15) as u8,
             Slot::Daif => self.pstate.daif = InterruptMasks(((v >> 6) & 15) as u8),
             Slot::Pan => self.pstate.pan = v & (1 << 22) != 0,
@@ -458,6 +502,30 @@ impl CpuState {
             }
         }
         Ok(())
+    }
+    /// Whether EL1 finds what it wants there. If not, its machine stops, because the kernel needs something that we
+    /// don't have. (A program that uses such a register gets an exception.)
+    pub(crate) fn can(
+        &self,
+        r: SystemRegister,
+        direction: SystemDirection,
+        rt: OperandRegister,
+    ) -> bool {
+        let has = GUEST_CPU_PROFILE.read_id(r, ExceptionLevel::El1).is_some()
+            || is_physical_count(r)
+            || Slot::decode(r).is_some();
+        let value = self.read_operand(rt).0;
+        has && (direction == SystemDirection::Read
+            || match Slot::decode(r) {
+                // Vector registers never trap.
+                Some(Slot::Cpacr) => value == CPACR_ALL,
+                // No single steps, breakpoints or watchpoints. Only that EL0 may not use the debugger's channel, which
+                // it can't here.
+                Some(Slot::Mdscr) => value & !MDSCR_TDCC == 0,
+                // The controller has no other way in than these registers.
+                Some(Slot::IccSre) => value & 1 != 0,
+                _ => true,
+            })
     }
     fn access(
         &self,
@@ -537,6 +605,11 @@ enum Slot {
     Tcr,
     Mair,
     Cntkctl,
+    Cpacr,
+    Mdscr,
+    IccSre,
+    IccPmr,
+    IccIgrpen1,
     CntvTval,
     Nzcv,
     Daif,
@@ -583,6 +656,9 @@ impl Slot {
             N::IccIar1El1 => Self::Named(NamedSlot::IccIar1),
             N::IccEoir1El1 => Self::Named(NamedSlot::IccEoir1),
             N::IccSgi1rEl1 => Self::Named(NamedSlot::IccSgi1r),
+            N::IccSreEl1 => Self::IccSre,
+            N::IccPmrEl1 => Self::IccPmr,
+            N::IccIgrpen1El1 => Self::IccIgrpen1,
             N::Unnamed(_) => match (r.op0, r.op1, r.crn, r.crm, r.op2) {
                 (3, 0, 4, 0, 1) => Self::Elr,
                 (3, 0, 4, 0, 0) => Self::Spsr,
@@ -594,6 +670,8 @@ impl Slot {
                 (3, 0, 2, 0, 2) => Self::Tcr,
                 (3, 0, 10, 2, 0) => Self::Mair,
                 (3, 0, 14, 1, 0) => Self::Cntkctl,
+                (3, 0, 1, 0, 2) => Self::Cpacr,
+                (2, 0, 0, 2, 2) => Self::Mdscr,
                 (3, 3, 14, 3, 0) => Self::CntvTval,
                 (3, 3, 4, 2, 0) => Self::Nzcv,
                 (3, 0, 4, 2, 4) => Self::Uao,

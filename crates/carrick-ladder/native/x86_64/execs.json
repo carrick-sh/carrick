@@ -1,0 +1,20 @@
+{
+  "program": "execs",
+  "arch": "x86_64",
+  "program_sha256": "17c5f853dedd01e0e8ba56647d3d8896423fc6772c024288564a8cccf482e153",
+  "brings": {
+    "no_program": "024ab2063dfe2fa4d00037face109ff6323837ff8322ea229c5f0587fab61606",
+    "not_executable": "59957eef6d8b8937af4a7ea85c1ec93a5c9cacb1da426568b672bfb92d8fe11a"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2336,
+  "stdout_sha256": "2b45d14604eeb56a4466aa7463bec9a38a337ebd8728f6e4f8b778cf4c15eb52",
+  "stdout": "a write from behind the last page: -14\nnothing wrong but the file: -8\nno path: -14\na path that is nowhere: -14\na path in the kernel's half: -14\nan empty path: -2\na path that runs into a hole: -14\na path that is too long before a hole: -36\na path that is too long: -36\nthe longest path: -2\nno file, and a bad list: -2\na file that may not be run, and a bad list: -13\na file that may not be run: -13\na file that may not be run, and too many strings: -13\na bad list of arguments: -14\na bad list for the environment: -14\na list in the kernel's half: -14\na string that is too long, and a bad environment: -14\narguments without an end: -14\nan environment without an end: -14\na list at an odd address: -8\na string that is nowhere: -14\na string in the kernel's half: -14\none that is too long, then a bad one: -14\na bad one, then one that is too long: -7\na bad argument, and an environment that is too long: -7\nan argument that is too long, and a bad environment: -14\nthe longest string: -8\none byte more: -7\none that ends in the hole: -14\none byte more before the hole: -7\nas many bytes as there may be: -8\none more: -7\nas many in the environment: -8\none more there: -7\nas many without any argument: -8\none more without any argument: -7\nas many bad strings as there may be: -14\none more of them: -7\nas many in the environment, without an argument: -14\none more of them there: -7\nwith this stack limit: 0\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 8191\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 8192\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 131071\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 131072\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 524291\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 524292\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 1048576\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 25165820\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 25165824\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: 25165828\nas many bytes as there may be: -8\none more: -7\nwith this stack limit: -1\nas many bytes as there may be: -8\none more: -7\ntwo pages of many strings: -8\none byte more: -7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

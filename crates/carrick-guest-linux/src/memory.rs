@@ -239,7 +239,8 @@ arguments! {
 /// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
 /// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
 /// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
-/// and last whether there is memory.
+/// and last whether there is memory. For large pages it has made room before that, and looks only then whether the offset is one
+/// of theirs (EINVAL). So what was at a fixed place is gone, although the call fails.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -248,22 +249,20 @@ pub(crate) fn mmap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    args.offset.read()?;
+    let MapOffset(offset) = args.offset.read()?;
     let flags = args.flags.read();
     if !flags.is_anonymous() {
         me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     }
-    let its_pages = match flags.page_size() {
-        PageSize::Ordinary => Pages(1),
-        PageSize::Large(pages) => pages,
+    let (its_pages, len) = match flags.page_size() {
+        PageSize::Ordinary => (Pages(1), args.len.read()),
+        PageSize::Large(pages) => (pages, args.len.read().in_large(pages)),
         PageSize::Unknown => return Err(Errno::EINVAL.into()),
     };
-    let len = args.len.read();
     if len.is_none() {
         return Err(Errno::EINVAL.into());
     }
     let pages = len.pages().ok_or(Errno::ENOMEM)?;
-    let pages = Pages(pages.0.next_multiple_of(its_pages.0));
     let place = flags.place();
     let wanted = match place {
         MapPlace::Hint => {
@@ -300,11 +299,20 @@ where
         if its_pages != Pages(1) {
             // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
             // all the same, and each touch is a SIGBUS.
-            return Err(if flags.is_unreserved() {
-                Early::Unwritten
+            let is_theirs =
+                offset.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
+            if is_theirs && flags.is_unreserved() {
+                return Err(Early::Unwritten);
+            }
+            if !wrong!(LargePagesTakeNothingAway) {
+                all.unmap(at, who, range).map_err(refused)?
+            }
+            return Err(if is_theirs {
+                Errno::ENOMEM
             } else {
-                Errno::ENOMEM.into()
-            });
+                Errno::EINVAL
+            }
+            .into());
         }
         let mut promise = if flags.is_unreserved() {
             Promise::Waived

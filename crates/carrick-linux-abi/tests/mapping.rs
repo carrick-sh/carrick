@@ -69,6 +69,27 @@ fn a_length_is_in_whole_pages() {
         assert_eq!(len.is_none(), raw == 0, "whether {raw} bytes are none");
     }
 }
+/// The program `orders` asks real Linux.
+#[test]
+fn a_length_in_large_pages() {
+    const LARGE: u64 = 2 << 20;
+    let its_pages = Pages(512);
+    for (raw, want) in [
+        (0, Some(0)),
+        (1, Some(512)),
+        (LARGE, Some(512)),
+        (LARGE + 1, Some(1024)),
+        // Too long, and still a length.
+        (0_u64.wrapping_sub(LARGE), None),
+        // No large page holds the next byte.
+        (0_u64.wrapping_sub(LARGE - 1), Some(0)),
+        (0_u64.wrapping_sub(PAGE as u64), Some(0)),
+        (u64::MAX, Some(0)),
+    ] {
+        let len = Length::from_any_arg(raw).in_large(its_pages);
+        assert_eq!(len.pages(), want.map(Pages), "{raw:#x} bytes");
+    }
+}
 /// A program may name an end that no address space has. How much of that is inside, and whether it has an end at all, are two
 /// questions.
 #[test]

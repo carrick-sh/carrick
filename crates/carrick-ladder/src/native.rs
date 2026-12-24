@@ -2,7 +2,9 @@
 
 use crate::{
     early::{self, Early},
+    folder::Folder,
     programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+    refused,
 };
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{
@@ -60,7 +63,7 @@ pub struct NativeRecord {
     pub stderr_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
-    /// Only for a program of a slice that hasn't begun: which of its calls it needs for this answer.
+    /// Which of its calls the program needs for this answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refused>,
 }
@@ -69,9 +72,11 @@ pub struct NativeRecord {
 /// that answers ENOSYS to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
+    /// Of the program that did it: `programs/refuses.rs`.
+    pub by_sha256: String,
     /// Without it the program said something else than its record, as it should.
     pub noticed: Vec<u32>,
-    /// Without it the program said the very same. Which may be here is in [`early::NEEDNT_BE_NOTICED`].
+    /// Without it the program said the very same. Which may be here is in [`refused::EXCEPTIONS`].
     pub unnoticed: Vec<u32>,
 }
 
@@ -128,7 +133,7 @@ pub enum RecordError {
         expected: String,
         found: String,
     },
-    /// Its arguments, its environment, or the program that it brings.
+    /// Its arguments, its environment, or what it brings.
     CaseMismatch {
         expected: String,
         found: String,
@@ -149,6 +154,12 @@ pub enum RecordError {
         call: u32,
         why: io::Error,
     },
+    /// It makes calls for so long that nobody heard the last ones.
+    TooManyCalls,
+    /// It ended in another way while `refuses` listened, so maybe it didn't make all its calls.
+    EndedOtherwise(RecordStatus),
+    /// It printed something, and these are all calls that anybody heard.
+    LostCalls(Vec<u32>),
 }
 
 impl From<io::Error> for RecordError {
@@ -172,18 +183,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Where all records are.
+pub fn records_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native")
+}
 /// The record with this name. A plain run has its program's.
 pub fn record_path(name: &str, arch: TargetArch) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("native")
-        .join(arch.name())
-        .join(format!("{name}.json"))
+    records_dir().join(arch.name()).join(format!("{name}.json"))
 }
 /// The same for a slice that hasn't begun: [`early`]. They have a folder of their own, so that nobody takes one of
 /// them for something that carrick can do.
 pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("native/recorded-only")
+    records_dir()
+        .join("recorded-only")
         .join(arch.name())
         .join(format!("{name}.json"))
 }
@@ -192,15 +204,19 @@ type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
     let strings = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect();
     let mut brings = BTreeMap::new();
-    if let Some(other) = case.brings {
-        let bytes = programs::committed_bytes(programs::named(other), arch)?;
-        brings.insert(other.to_owned(), sha256_hex(&bytes));
+    for other in case.brings {
+        let (_, bytes) = programs::brought(other, arch)?;
+        brings.insert((*other).to_owned(), sha256_hex(&bytes));
     }
     Ok((strings(case.args), strings(case.env), brings))
 }
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    record_at(record_path(case.name, arch), case, arch)
+    record_in(
+        &fs::read_to_string(record_path(case.name, arch))?,
+        case,
+        arch,
+    )
 }
 /// The same for a slice that hasn't begun. It is an error too if the record was taken in another way than `now`.
 pub fn early_record_of(
@@ -208,7 +224,17 @@ pub fn early_record_of(
     arch: TargetArch,
     now: &Taken,
 ) -> Result<NativeRecord, RecordError> {
-    let record = record_at(early_record_path(case.name, arch), case, arch)?;
+    let json = fs::read_to_string(early_record_path(case.name, arch))?;
+    early_record_in(&json, case, arch, now)
+}
+/// What `early_record_of` wants of a record, for one that has no file yet.
+pub fn early_record_in(
+    json: &str,
+    case: &Case,
+    arch: TargetArch,
+    now: &Taken,
+) -> Result<NativeRecord, RecordError> {
+    let record = record_in(json, case, arch)?;
     if record.taken.as_ref() == Some(now) || wrong!(AnotherRunnerIsTheSame) {
         return Ok(record);
     }
@@ -217,9 +243,10 @@ pub fn early_record_of(
         then: record.taken,
     })
 }
-fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    let program = programs::committed_bytes(case.spec(), arch)?;
-    let record = load_and_verify_program(&path, case.program, arch.name(), &program)?;
+/// What `record_of` wants of a record, for one that has no file yet.
+pub fn record_in(json: &str, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
+    let program = case.file(arch)?;
+    let record = parse_and_verify_program(json, case.program, arch.name(), &program)?;
     let ours = how(case, arch)?;
     let its = (
         record.args.clone(),
@@ -235,7 +262,8 @@ fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecor
     Ok(record)
 }
 
-/// Parses a JSON record and rejects one written for another program, arch or binary digest.
+/// Parses a JSON record and rejects one written for another program, arch or binary digest. What the program wrote has to
+/// fit its size and its digest, and to be there as text unless it is long. So a program can't print a few bytes that are none.
 pub fn parse_and_verify_program(
     json: &str,
     program_name: &str,
@@ -262,30 +290,31 @@ pub fn parse_and_verify_program(
             found,
         });
     }
-    for (stream, text, sha) in [
-        ("stdout", &record.stdout, &record.stdout_sha256),
-        ("stderr", &record.stderr, &record.stderr_sha256),
+    let (out, err) = (&record.stdout, &record.stderr);
+    for (stream, text, bytes, sha) in [
+        ("stdout", out, record.stdout_bytes, &record.stdout_sha256),
+        ("stderr", err, record.stderr_bytes, &record.stderr_sha256),
     ] {
-        if let Some(text) = text {
-            let actual = sha256_hex(text.as_bytes());
-            if actual != *sha {
-                return Err(RecordError::OutputMismatch {
-                    detail: format!("{stream} text sha256 {actual} does not match recorded {sha}"),
-                });
+        let wrong = match text {
+            Some(text) => {
+                let actual = sha256_hex(text.as_bytes());
+                (text.len() as u64 != bytes || actual != *sha).then(|| {
+                    format!(
+                        "has {} bytes ({actual}), and the record says {bytes} ({sha})",
+                        text.len()
+                    )
+                })
             }
+            None if bytes > MAX_INLINE_OUTPUT || wrong!(NobodyMissesTheText) => None,
+            None => Some(format!("has {bytes} bytes, and they aren't here as text")),
+        };
+        if let Some(wrong) = wrong {
+            return Err(RecordError::OutputMismatch {
+                detail: format!("{stream} {wrong}"),
+            });
         }
     }
     Ok(record)
-}
-
-pub fn load_and_verify_program(
-    path: &Path,
-    program_name: &str,
-    arch: &str,
-    program_bytes: &[u8],
-) -> Result<NativeRecord, RecordError> {
-    let json = fs::read_to_string(path)?;
-    parse_and_verify_program(&json, program_name, arch, program_bytes)
 }
 
 pub fn record_from_run(
@@ -298,7 +327,7 @@ pub fn record_from_run(
     Ok(NativeRecord {
         program: case.program.to_owned(),
         arch: arch.name().to_owned(),
-        program_sha256: sha256_hex(&programs::committed_bytes(case.spec(), arch)?),
+        program_sha256: sha256_hex(&case.file(arch)?),
         args,
         env,
         brings,
@@ -419,6 +448,35 @@ const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
 /// A number that no call has. A program that is refused only this one has to say what its record says.
 const NO_CALL: u32 = 99_999;
 
+/// New records take long, and a job on GitHub that takes too long is ended before it has said a word. So a test begins
+/// no new one after this time, and the next run goes on where it stopped.
+const NEW_RECORDS: Duration = Duration::from_secs(300);
+pub struct NewRecords {
+    since: Instant,
+}
+impl NewRecords {
+    pub fn begin() -> NewRecords {
+        NewRecords {
+            since: Instant::now(),
+        }
+    }
+    pub fn time_is_up(&self) -> bool {
+        self.since.elapsed() > NEW_RECORDS
+    }
+}
+
+/// A line of the log that is there at once. What a test prints comes when all of them have ended, and never if the job is
+/// ended before. Nobody should have to make a record twice for that.
+pub fn say_now(line: &str) {
+    // Without a log there is nobody to tell.
+    _ = io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Which `refuses` a record rests on now. If it was another one, Linux has to be asked again.
+pub fn refuses_sha256(arch: TargetArch) -> io::Result<String> {
+    Ok(sha256_hex(&programs::committed_bytes(&REFUSES, arch)?))
+}
+
 /// What `docker create` gets for every container, and then these.
 fn options(more: &[String]) -> Vec<String> {
     let mut all = [
@@ -446,9 +504,32 @@ fn early_options() -> Vec<String> {
         format!("--dns={}", early::DNS),
     ]
 }
+/// Those that real Linux can start.
+fn runnable() -> impl Iterator<Item = &'static Spec> {
+    programs::all().filter(|spec| match spec.kind {
+        ProgramKind::Linux | ProgramKind::Std(_) => true,
+        ProgramKind::Toy | ProgramKind::Front => false,
+    })
+}
+
+fn plain_files(root: &Path) -> io::Result<()> {
+    let mut plain = programs::PLAIN.iter();
+    plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
+}
 /// The program, at this path of the root folder.
 fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
-    fs::write(root.join(path), programs::committed_bytes(spec, arch)?)
+    write(root, path, true, &programs::committed_bytes(spec, arch)?)
+}
+/// Everybody may read it, and run it if it `runs`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it goes into an image, and nobody runs it from here"
+)]
+fn write(root: &Path, path: &str, runs: bool, bytes: &[u8]) -> io::Result<()> {
+    let path = root.join(path);
+    fs::write(&path, bytes)?;
+    let mode = if runs { 0o755 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
@@ -463,8 +544,18 @@ pub struct Linux {
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
-        let ours = programs::all().filter(|spec| spec.kind != ProgramKind::Toy);
-        Linux::with(arch, ours, Vec::new(), |_| Ok(()))
+        Linux::with(arch, runnable(), Vec::new(), plain_files)
+    }
+    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child:
+    /// [`Form::Child`](programs::Form::Child). What such a program brings is as ever.
+    pub fn with_children(arch: TargetArch) -> io::Result<Linux> {
+        Linux::with(arch, runnable(), Vec::new(), |root| {
+            for case in programs::slice_2(arch) {
+                let file = case.in_a_child().file(arch)?;
+                write(root, case.program, true, &file)?
+            }
+            plain_files(root)
+        })
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
@@ -474,7 +565,7 @@ impl Linux {
                 fs::create_dir(root.join(folder))?
             }
             for (path, text) in early::TEXTS {
-                fs::write(root.join(path), text)?
+                write(root, path, true, text.as_ref())?
             }
             for (path, program) in early::PROGRAMS {
                 put(root, path, programs::named(program), arch)?
@@ -506,19 +597,16 @@ impl Linux {
         more: Vec<String>,
         files: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<Linux> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Relaxed);
-        let root = format!("carrick-ladder-root-{}-{number}", process::id());
-        let root = std::env::temp_dir().join(root);
-        fs::create_dir(&root)?;
+        let root = Folder::new("root")?;
         for spec in ours.filter(|spec| spec.is_for(arch)) {
             put(&root, spec.name, spec, arch)?
         }
         files(&root)?;
         let mut tar = Command::new("tar")
-            .args(["--create", "--owner=0", "--group=0", "--mode=755"])
+            // Everybody may read, and run what anybody may run. The folder may be entered.
+            .args(["--create", "--owner=0", "--group=0", "--mode=u=rwX,go=rX"])
             .arg("--directory")
-            .args([&root, Path::new(".")])
+            .args([&*root, Path::new(".")])
             .stdout(Stdio::piped())
             .spawn()?;
         let archive = tar
@@ -527,7 +615,6 @@ impl Linux {
             .ok_or_else(|| io::Error::other("tar has no output"))?;
         let image = docker(Command::new("docker").args(["import", "-"]).stdin(archive))?;
         let tar = tar.wait()?;
-        fs::remove_dir_all(root)?;
         if !tar.success() {
             return Err(io::Error::other(format!("tar: {tar}")));
         }
@@ -590,20 +677,25 @@ impl Linux {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
-        let calls = self.run_by(&[REFUSES.name, "calls"], case, REFUSED_TIMEOUT)?;
-        let calls = calls.stdout.unwrap_or_default();
+        let heard = self.run_by(&[REFUSES.name, "calls"], case, RUN_TIMEOUT)?;
+        let calls = heard.stdout.unwrap_or_default();
+        let calls = match calls.strip_suffix("late\n") {
+            None if heard.status == record.status => &calls,
+            None => return Err(RecordError::EndedOtherwise(heard.status)),
+            Some(calls) if refused::MILLIONS.contains(&case.name) => calls,
+            Some(_) => return Err(RecordError::TooManyCalls),
+        };
         let mut refused = Refused {
+            by_sha256: refuses_sha256(arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
-        for call in calls.lines() {
-            let call = call.parse().map_err(io::Error::other)?;
-            if early::NEVER_RETURN
-                .iter()
-                .any(|never| never.on(arch) == Some(call))
-            {
-                continue;
-            }
+        let calls: Result<Vec<u32>, _> = calls.lines().map(str::parse).collect();
+        let calls = calls.map_err(io::Error::other)?;
+        if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
+            return Err(RecordError::LostCalls(calls));
+        }
+        for call in calls {
             let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
             let list = match compare_run(record, &record.kernel, &run) {
                 Ok(()) => &mut refused.unnoticed,
@@ -666,9 +758,21 @@ impl Drop for Linux {
     }
 }
 
-/// What it says, without the newline.
+/// How long Docker itself may take for one command.
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
+/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was.
 fn docker(command: &mut Command) -> io::Result<String> {
-    let ran = command.stderr(Stdio::inherit()).output()?;
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || _ = tx.send(child.wait_with_output()));
+    let ran = rx.recv_timeout(DOCKER_TIMEOUT);
+    let ran = ran.map_err(|_| {
+        let busy = how_busy();
+        io::Error::other(format!("{command:?} doesn't end: {busy}"))
+    })??;
     if !ran.status.success() {
         return Err(io::Error::other(format!("{command:?}: {}", ran.status)));
     }
@@ -679,15 +783,39 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// How process 1 ended, from the code that `docker start` ends with. That is 128 and the number of a signal if one
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
 /// itself with 125 or more.
-fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
-    match docker {
-        RecordStatus::Exited(0..125) => Ok(docker),
+///
+/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended.
+pub fn status(said: RecordStatus) -> Result<RecordStatus, String> {
+    match said {
+        RecordStatus::Exited(0..125) => Ok(said),
         RecordStatus::Exited(code @ 129..=192) => {
             Ok(RecordStatus::Signalled(i32::from(code) - 128))
         }
-        RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
-        RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
+        RecordStatus::Exited(code) => Err(format!("whoever waited for it ended with {code}")),
+        RecordStatus::Signalled(signal) => {
+            Err(format!("signal {signal} ended whoever waited for it"))
+        }
     }
+}
+
+/// What the machine says about itself, in one line. If something doesn't end, this tells whether the program is slow or everything.
+fn how_busy() -> String {
+    let files = [
+        "/proc/loadavg",
+        "/proc/pressure/cpu",
+        "/proc/pressure/io",
+        "/proc/pressure/memory",
+        "/proc/meminfo",
+    ];
+    let said = files.map(|file| match std::fs::read_to_string(file) {
+        // Of the last one, how much memory there is and how much of it is free.
+        Ok(text) => format!(
+            "{file} {}",
+            text.lines().take(3).collect::<Vec<_>>().join(", ")
+        ),
+        Err(why) => format!("{file} {why}"),
+    });
+    said.join("; ")
 }
 
 /// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
@@ -750,9 +878,10 @@ fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "after {} ms there is no {} yet: {command:?}",
+                        "after {} ms there is no {} yet: {command:?}: {}",
                         most.as_millis(),
-                        waiting.join(", ")
+                        waiting.join(", "),
+                        how_busy()
                     ),
                 ));
             }
@@ -844,4 +973,21 @@ fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<Str
         None
     };
     Ok((sink.total, hex, text))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_doesnt_end_says_how_busy_the_machine_is() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let why = watch(command, Duration::from_millis(10)).expect_err("it sleeps for longer");
+        assert_eq!(why.kind(), io::ErrorKind::TimedOut);
+        let why = why.to_string();
+        assert!(why.contains("there is no exit"), "{why}");
+        assert!(why.contains("/proc/loadavg "), "{why}");
+        assert!(why.contains("MemAvailable"), "{why}")
+    }
 }
