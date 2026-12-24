@@ -420,7 +420,7 @@ Counts and names must be the same, but for step 3's new file for `poll`, which h
 
 ### 2.1 Pages that come when they are touched (B)
 
-*Files:* `carrick-mem/src/{space,transfer}.rs`, and the tests of F2. **Partly built** (#4679). Not yet: `PROT_NONE` as below, `a_copy_beside_an_unmap`, `RepairForgetsTheRest`, and the measurement.
+*Files:* `carrick-mem/src/{space,transfer}.rs`, and the tests of F2. **Partly built** (#4679). Not yet: `PROT_NONE` as below.
 
 - **`map` takes addresses, and no memory for pages.** A page's place is empty until the first touch. The table of 512 places, too, comes with the first touch in its 2 MiB. `mmapcage` reserves 8 GiB, and its tables alone would take 16 MiB otherwise. A set has its tables in a map, so not even a list of them grows with the mapping, and whatever goes over a mapping leaves out what nobody has touched.
 - **`PROT_NONE` is a private mapping without rights,** not `Mapped::Reserved`, because a program may open it later with `mprotect`. Today `Reserved` refuses that *(code)*.
@@ -443,7 +443,7 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 *Yardstick, together with 2.2 and 2.4:* `mmapzerofill`, `mmapreuse`, `mmapanonreuse`, `mmaprecl`, `mmapcage`, `pagetablegrow`, `bigallocfree`, and our `untouched`.
 
-*Done when* these pass, and the copies have been measured (section 4, item 3).
+*Done when* these pass. The copies have been measured (section 4, item 3).
 
 ### 2.2 Linux's memory calls (B)
 
@@ -633,7 +633,18 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 **2. The predicted count of a fork is wrong.** D7 says "1 flush, and 1 new frame for each page written afterwards". But the parent's old entries are still there without write access, and changing an entry that was there needs a flush (T3b, with both CPU makers' manuals). So each page that the parent writes costs a flush of its own. `rewrite` makes 16,384 of them in each round. *The alternative:* the fork removes the entries. Then a write needs no flush, but every page that the parent only reads faults once. *I'd lower the rights, as `core.md` 6.5 does, and count both.* If `rewrite` is over twice Docker's time, try the other. *(F2 lowers the rights and counts both.)*
 
-**3. Copies: the CPU's own first, or only while the page is held.** The design wants this measured before the first page is repaired, with `carrick-bare`'s row `copies`. **Nobody has written that row** *(code: `copies.rs` tests where a copy stops)*, and the bare guest has no mappings to hold. The design also compares with the wrong thing: it expects held copies to queue behind the one kernel lock, because `core.md` copies under the lock on the page tables. The layout lock is enough: a fork, an unmap and a repair all need it alone. So bytes can move with no spinlock held. *My recommendation:* build the held path in 2.1, which needs it anyway for other spaces, and for refused copies beside a fork. *(F2 has it for refused copies already.)* Measure it there against the CPU's own, with 1 byte and 64 KiB, on 1, 4 and 8 CPUs. Keep D6.1's rule: if held copies are within 20% everywhere, the first try goes. I expect it to stay, because a held copy takes the kernel lock twice for each page *(inferred)*.
+**3. Copies: the CPU's own first, or only while the page is held.** D6.1's rule: if held copies are within 20% everywhere, the first try goes. **Measured, and it stays.** Held copies take 4 to 150 times as long, because each page takes the kernel lock several times, and more CPUs make that worse *(the reason is inferred)*. On KVM, on an AMD Ryzen 9 7950X3D with 8 CPUs for the machine, as many programs as CPUs copy at the same time, each into a space of its own:
+
+| CPUs | Bytes | The CPU's own | Held | |
+|---|---|---|---|---|
+| 1 | 1 | 45 ns | 195 ns | 4 times |
+| 1 | 64 KiB | 1.0 us | 12.9 us | 13 times |
+| 4 | 1 | 45 ns | 1.3 us | 30 times |
+| 4 | 64 KiB | 1.0 us | 13.6 us | 14 times |
+| 8 | 1 | 44 ns | 6.6 us | 148 times |
+| 8 | 64 KiB | 0.9 us | 100 us | 107 times |
+
+`crates/carrick-ladder/tests/kernel_times.rs` has the command. It hasn't been run on arm64. A held copy is only for another program's space, and for a page that the CPU has refused. Whoever copies much into another program's memory (`process_vm_writev`, `ptrace`) will feel this, and nothing in the slices does yet.
 
 **4. Three things that are only faster. Measure before building.**
 
