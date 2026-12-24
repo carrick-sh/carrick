@@ -177,7 +177,7 @@ impl FromArg for GetrandomFlags {
 
 // Files.
 record! {
-    /// One piece of what writev(2) writes. There are 16 bytes to each. `pieces_of_writev`, beside the door, reads them.
+    /// One piece of what readv(2) reads or writev(2) writes. There are 16 bytes to each. `pieces_of`, beside the door, reads them.
     pub struct Iovec {
         pub base: Word,
         pub len: Word,

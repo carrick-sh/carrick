@@ -17,7 +17,7 @@ use carrick_ladder::{
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Answer, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, Signal, Umask,
+    Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, Signal, Umask,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -100,6 +100,8 @@ where
 const AT: u64 = 0x40_0000;
 const OWN: u64 = AT + PAGE as u64;
 const FAR: u64 = 0x8000_0000;
+/// The largest pipe. The far one has this and a page more.
+const MOST: usize = 1 << 20;
 /// Where the test holds a child, first at one and then at the other. The file has nothing for that page, so the loader
 /// never comes there.
 const FIRST: u64 = OWN + PAGE as u64 / 2;
@@ -107,6 +109,10 @@ const SECOND: u64 = FIRST + 8;
 
 /// It begins at this step.
 fn program(steps: &[Step], begins: u64) -> Vec<u8> {
+    program_with(&[7; PAGE], steps, begins)
+}
+/// With these bytes at the far place.
+fn program_with(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
     let code = code(steps);
     let part = |at, may, bytes| {
         let len = PAGE;
@@ -120,14 +126,21 @@ fn program(steps: &[Step], begins: u64) -> Vec<u8> {
     let parts = [
         part(AT, SegmentFlags::EXECUTE, &code[..]),
         part(OWN, SegmentFlags::WRITE, &[]),
-        part(FAR, SegmentFlags::WRITE, &[7; PAGE]),
+        Part {
+            len: MOST + PAGE,
+            ..part(FAR, SegmentFlags::WRITE, far)
+        },
     ];
     linux_program(Features::default(), &parts, AT + begins * Step::LEN)
 }
+const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
+const READV: u64 = 19;
+const WRITEV: u64 = 20;
+const PIPE: u64 = 22;
 const DUP: u64 = 32;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
@@ -139,6 +152,7 @@ const PPOLL: u64 = 271;
 const SET_ROBUST_LIST: u64 = 273;
 const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
+const PIPE2: u64 = 293;
 const PRLIMIT64: u64 = 302;
 const SIGCHLD: u64 = 17;
 const SIGKILL: u64 = 9;
@@ -278,6 +292,32 @@ impl Family {
         let n = u64::MAX << 32 | u64::from(status);
         self.0.push(Step::Until { back, n })
     }
+    /// This word has to be there.
+    fn finds_at(&mut self, at: u64, word: u64) {
+        self.0.push(Step::Load(at));
+        let back = self.here().0 - WRONG.0;
+        self.0.push(Step::Until { back, n: word })
+    }
+    /// A pipe, whose two numbers go there and have to be these.
+    fn pipes(&mut self, at: u64, flags: u64, [out, into]: [u32; 2]) {
+        self.asks([PIPE2, at, flags], ().into());
+        self.finds_at(at, with_a_third(out, into))
+    }
+    /// `F_SETPIPE_SZ`
+    fn changes_size(&mut self, fd: u32, size: u32, answer: Answer) {
+        self.asks([FCNTL, with_a_third(fd, size), SET_SIZE.into()], answer)
+    }
+    /// Puts a list for `readv` or `writev` there: where each piece is, and how long.
+    fn lists(&mut self, at: u64, pieces: &[(u64, u64)]) {
+        for (n, &(piece, len)) in (0..).zip(pieces) {
+            self.0.push(Step::Store(at + 16 * n, piece));
+            self.0.push(Step::Store(at + 16 * n + 8, len));
+        }
+    }
+    /// It moves so many bytes between the pipe and this place.
+    fn moves(&mut self, call: u64, [fd, len]: [u32; 2], at: u64, answer: Answer) {
+        self.asks([call, with_a_third(fd, len), at], answer)
+    }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
         self.asks([WAIT4, ANY.into(), 0], Errno::ECHILD.into())
@@ -292,14 +332,20 @@ impl Family {
 }
 /// Four CPUs with nothing but Linux.
 fn linux() -> Host {
-    boot_with(4, RAM, |record, cpu| {
+    linux_with(4)
+}
+fn linux_with(cpus: u32) -> Host {
+    boot_with(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
     })
 }
 /// This process and its children are the whole container. Lets go of these places one after the other, each time after all
 /// that can happen has happened. Then the first process has to end well.
 fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
-    let mut host = linux();
+    let _uncounted = in_this_order_on(linux(), family, begins, places);
+}
+/// The same on this machine. Says what was counted as unwritten.
+fn in_this_order_on(mut host: Host, family: Family, begins: Begin, places: &[u64]) -> u64 {
     places.iter().for_each(|&at| host.hold(at));
     let mut slow = Slow::new(PAGE);
     launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
@@ -319,7 +365,9 @@ fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
         "a wait takes them in the order in which they came: {:?}",
         slow.news
     );
-    stop(host)
+    let unwritten = host.counts()[Count::UnknownCall as usize];
+    stop(host);
+    unwritten
 }
 /// Two children have ended before their parent waits for any. It gets the one that it made first, though that one ended last:
 /// #4694, fact 1, on real Linux.
@@ -442,9 +490,7 @@ impl Family {
     /// The last call has to have given it this one.
     fn finds(&mut self, words: &[u64]) {
         for (&n, at) in words.iter().zip((GIVES.into()..).step_by(8)) {
-            self.0.push(Step::Load(at));
-            let back = self.here().0 - WRONG.0;
-            self.0.push(Step::Until { back, n })
+            self.finds_at(at, n)
         }
     }
     fn does(&mut self, call: [u64; 3]) {
@@ -686,6 +732,498 @@ fn a_childs_output_closes_beside_its_parent() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
+    })
+}
+fn bytes(n: usize) -> Answer {
+    ByteCount::capped(n).into()
+}
+const THERE_AND_BACK: [[u32; 2]; 2] = [[3, 4], [5, 6]];
+/// Two pipes, and a child that has all four ends as well. Each of the two closes what it doesn't need. The parent writes, the
+/// child reads and ends, and the parent finds the end of the other pipe: pipe(7), and what a shell does all day.
+///
+/// The child sleeps before there is a byte, and the parent sleeps until the child has gone.
+#[test]
+fn a_child_reads_what_its_parent_writes() {
+    const WORD: u64 = 0x1234_5678_9abc_def0;
+    const LEN: u32 = 8;
+    let [there, back] = THERE_AND_BACK;
+    let (place, buffer) = (OWN + 16, OWN + 24);
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, there[1].into(), 0], ().into());
+    all.asks([CLOSE, back[0].into(), 0], ().into());
+    all.moves(READ, [there[0], LEN], place, bytes(8));
+    all.finds_at(place, WORD);
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, there);
+    all.pipes(OWN + 8, 0, back);
+    all.forks(child, 2);
+    all.asks([CLOSE, there[0].into(), 0], ().into());
+    all.asks([CLOSE, back[1].into(), 0], ().into());
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(place, WORD));
+    all.moves(WRITE, [there[1], LEN], place, bytes(8));
+    all.moves(READ, [back[0], LEN], buffer, bytes(0));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_child_reads_what_its_parent_writes", || {
+        in_this_order(all, begins, &[SECOND, FIRST])
+    })
+}
+/// The end comes when nobody has a writing end any more, and a fork makes one more owner. The parent has closed its own, and
+/// reads what its child has left. Then it sleeps, because another child has that end too, and does nothing with it.
+#[test]
+fn the_last_of_two_children_ends_a_pipe() {
+    let mut all = Family::new();
+    let writes = all.here();
+    all.0.push(Step::Store(OWN, 7));
+    all.moves(WRITE, [4, 8], OWN, bytes(8));
+    all.ends();
+    let only_has_it = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(only_has_it, 2);
+    all.forks(writes, 3);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.waits_for_a_good_one(3);
+    all.moves(READ, [3, 100], OWN + 16, bytes(8));
+    all.finds_at(OWN + 16, 7);
+    all.moves(READ, [3, 100], OWN + 16, bytes(0));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("the_last_of_two_children_ends_a_pipe", || {
+        in_this_order(all, begins, &[FIRST])
+    })
+}
+/// One page more than a pipe holds: the same page again and again.
+const TOO_MANY: usize = 17;
+const FULL: usize = 16 * PAGE;
+const PAGES: u64 = OWN + 0x100;
+/// A child has filled the pipe and sleeps, and then its only reader closes it. The child hears how much went in, and only its
+/// next write is refused: write(2). Linux sends SIGPIPE with both. That is 2.7's, and until then each one is counted.
+#[test]
+fn a_writer_hears_how_much_went_in() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 3, 0], ().into());
+    all.lists(PAGES, &[(OWN, PAGE as u64); TOO_MANY]);
+    all.moves(WRITEV, [4, TOO_MANY as u32], PAGES, bytes(FULL));
+    all.moves(WRITE, [4, 1], OWN, Errno::EPIPE.into());
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.comes_to(FIRST);
+    all.asks([CLOSE, 3, 0], ().into());
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_writer_hears_how_much_went_in", || {
+        let missing = in_this_order_on(linux(), all, begins, &[FIRST]);
+        assert_eq!(missing, 2, "a SIGPIPE for each")
+    })
+}
+const NONBLOCK: u32 = 0o4000;
+/// `F_SETFL` with `O_NONBLOCK`, for whoever has that open file.
+fn never_waits(all: &mut Family, fd: u32) {
+    const SET_FLAGS: u64 = 4;
+    all.asks([FCNTL, with_a_third(fd, NONBLOCK), SET_FLAGS], ().into())
+}
+/// A child sleeps in the middle of a write, and its parent sets `O_NONBLOCK`. That alone wakes nobody. But once a page has been
+/// read, the child fills it, looks at its flag again, and says how much went in. Real Linux did the same, 60 times of 60 (7.0.14,
+/// x86-64).
+#[test]
+fn a_sleeping_writer_hears_of_its_flag() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.moves(
+        WRITE,
+        [4, (FULL + 2 * PAGE) as u32],
+        FAR,
+        bytes(FULL + PAGE),
+    );
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    never_waits(&mut all, 4);
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_sleeping_writer_hears_of_its_flag", || {
+        in_this_order(all, begins, &[FIRST])
+    })
+}
+/// Two children sleep in an empty pipe. `O_NONBLOCK` comes, and then one byte. The first child gets it, and the second one looks
+/// and sleeps on, until the last writer has gone. The same on real Linux, 60 times of 60.
+#[test]
+fn a_sleeping_reader_doesnt_hear_of_its_flag() {
+    let mut all = Family::new();
+    let first = all.here();
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READ, [3, 8], FAR, bytes(1));
+    all.ends();
+    let second = all.here();
+    all.asks([CLOSE, 4, 0], ().into());
+    all.comes_to(SECOND);
+    all.moves(READ, [3, 8], FAR, bytes(0));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(first, 2);
+    all.forks(second, 3);
+    all.comes_to(FIRST);
+    never_waits(&mut all, 3);
+    all.moves(WRITE, [4, 1], FAR, bytes(1));
+    all.waits_for_a_good_one(2);
+    all.comes_to(FIRST + 16);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.waits_for_a_good_one(3);
+    all.ends();
+    alone("a_sleeping_reader_doesnt_hear_of_its_flag", || {
+        in_this_order(all, begins, &[SECOND, FIRST, FIRST + 16])
+    })
+}
+/// From here on nobody interrupts the only CPU, so the queue for it says who comes next. Meanwhile the host has answered all that it was
+/// asked. That interrupt is still due, and the call takes it.
+fn alone_with_its_cpu(all: &mut Family) {
+    all.comes_to(FIRST);
+    all.waits_for_nobody()
+}
+/// There is one CPU. A child fills the largest pipe, and has a page left. That wakes its parent, which takes only one byte. The
+/// child breathes there, so it's in the queue for the CPU, and not asleep at the pipe. It is there before its brother, whom the
+/// parent makes only now. So the brother finds the last page.
+#[test]
+fn a_long_write_breathes() {
+    let mut all = Family::new();
+    let writes = all.here();
+    all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
+    all.ends();
+    let brother = all.here();
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.changes_size(4, MOST as u32, bytes(MOST));
+    alone_with_its_cpu(&mut all);
+    all.forks(writes, 2);
+    all.moves(READ, [3, 1], FAR, bytes(1));
+    never_waits(&mut all, 3);
+    all.forks(brother, 3);
+    all.moves(READ, [3, MOST as u32], FAR, bytes(MOST - 1));
+    all.waits_for_a_good_one(3);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_long_write_breathes", || {
+        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
+/// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
+/// parent takes one page. The child stands behind him, although it's the first to run. If it took that page, the brother would
+/// find the pipe full, and their parent would wait for him for ever.
+#[test]
+fn who_breathes_goes_behind_the_others() {
+    let mut all = Family::new();
+    let writes = all.here();
+    all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
+    all.ends();
+    let brother = all.here();
+    all.moves(WRITE, [4, PAGE as u32], FAR, bytes(PAGE));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.changes_size(4, MOST as u32, bytes(MOST));
+    alone_with_its_cpu(&mut all);
+    all.forks(writes, 2);
+    all.forks(brother, 3);
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    all.waits_for_a_good_one(3);
+    all.moves(READ, [3, MOST as u32], FAR, bytes(MOST));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("who_breathes_goes_behind_the_others", || {
+        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
+/// A child writes over 2 MiB, so it breathes twice, and both times in the middle of a piece. Its parent prints what it reads,
+/// and that has to be each byte once and in its place.
+#[test]
+fn a_long_write_goes_on_where_it_was() {
+    const LEN: usize = 2 * MOST + 3 * PAGE;
+    /// A program's file has to fit into a command.
+    const FAR_LEN: u64 = 48_000;
+    const PIECE: usize = 45_001;
+    let far: Vec<u8> = (0..FAR_LEN)
+        .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    // Each begins somewhere else.
+    let pieces = (0..LEN.div_ceil(PIECE)).map(|n| (37 * n, PIECE.min(LEN - n * PIECE)));
+    let list: Vec<_> = pieces
+        .clone()
+        .map(|(at, len)| (FAR + at as u64, len as u64))
+        .collect();
+    let mut all = Family::new();
+    let child = all.here();
+    all.lists(PAGES, &list);
+    all.moves(WRITEV, [4, list.len() as u32], PAGES, bytes(LEN));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    let prints = all.here();
+    all.moves(WRITE, [1, PAGE as u32], FAR, bytes(PAGE));
+    all.0
+        .push(Step::Call([READ, with_a_third(3, PAGE as u32), FAR]));
+    all.back(prints, 0);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_long_write_goes_on_where_it_was", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let program = program_with(&far, &all.0, begins.0);
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let want: Vec<_> = pieces.flat_map(|(at, len)| &far[at..at + len]).collect();
+        let [got] = &slow.closed[..] else {
+            panic!("one output")
+        };
+        assert_eq!(got.len(), want.len(), "bytes that came out");
+        let wrong = got.iter().zip(want).position(|(got, want)| got != want);
+        assert_eq!(wrong, None, "the first byte that isn't in its place");
+        stop(host)
+    })
+}
+/// `pipe` has no flags: its ends stay open in a program that `execve` starts, and they wait.
+#[test]
+fn pipe_makes_plain_ends() {
+    const GET_MARK: u64 = 1;
+    const GET_FLAGS: u64 = 3;
+    const WRITE_ONLY: usize = 1;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.asks([PIPE, OWN, 0], ().into());
+    all.finds_at(OWN, with_a_third(3, 4));
+    for (end, access) in [(3, 0), (4, WRITE_ONLY)] {
+        all.asks([FCNTL, end, GET_MARK], CloseOnExec(false).into());
+        all.asks([FCNTL, end, GET_FLAGS], bytes(access));
+    }
+    all.moves(WRITE, [4, 8], FAR, bytes(8));
+    all.moves(READ, [3, 9], OWN, bytes(8));
+    all.finds_at(OWN, 0x0707_0707_0707_0707);
+    all.asks([PIPE, 8, 0], Errno::EFAULT.into());
+    all.ends();
+    alone("pipe_makes_plain_ends", || {
+        does(all, begins, "how a program with a plain pipe ended")
+    })
+}
+/// `O_DIRECT` makes a pipe of packets, and we have none.
+#[test]
+fn what_a_pipe_cant_do_is_counted() {
+    const DIRECT: u64 = 0o40_000;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.0.push(Step::Call([PIPE2, OWN, DIRECT]));
+    all.ends();
+    alone("what_a_pipe_cant_do_is_counted", || {
+        assert_eq!(gaps_of(&all, begins), 1, "a pipe of packets")
+    })
+}
+const GET_SIZE: u64 = 1032;
+const SET_SIZE: u32 = 1031;
+/// A child sleeps in a full pipe, and its parent makes the pipe larger. Then there is room for the rest. Real Linux did the same,
+/// 200 times of 200 (7.0.14, x86-64).
+#[test]
+fn a_pipe_grows_and_its_writer_goes_on() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.lists(PAGES, &[(OWN, PAGE as u64); TOO_MANY]);
+    all.moves(WRITEV, [4, TOO_MANY as u32], PAGES, bytes(FULL + PAGE));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.changes_size(3, 1 << 17, bytes(1 << 17));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_pipe_grows_and_its_writer_goes_on", || {
+        in_this_order(all, begins, &[FIRST])
+    })
+}
+/// The rows of `pages` in `programs`, where real Linux says the same. What is in the pipe counts in whole pages, and keeps its
+/// order wherever the first one was.
+#[test]
+fn a_pipe_has_the_size_that_it_is_given() {
+    const PAGE_LEN: u32 = PAGE as u32;
+    const TO: u64 = OWN + 0x100;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    for end in [3, 4] {
+        all.asks([FCNTL, end, GET_SIZE], bytes(FULL));
+    }
+    all.asks([FCNTL, 0, GET_SIZE], Errno::EBADF.into());
+    // Not a pipe, and that comes before the wrong size.
+    all.changes_size(0, u32::MAX, Errno::EBADF.into());
+    all.changes_size(4, u32::MAX, Errno::EINVAL.into());
+    all.changes_size(4, (1 << 20) + 1, Errno::EPERM.into());
+    all.changes_size(4, 3 * PAGE_LEN, bytes(4 * PAGE));
+    // The first page of the ring is in its middle, and there are three in all.
+    let writes = |all: &mut Family, word| {
+        all.0.push(Step::Store(TO, word));
+        all.moves(WRITE, [4, PAGE_LEN - 0x200], TO, bytes(PAGE - 0x200));
+    };
+    let reads = |all: &mut Family, word| {
+        all.moves(READ, [3, PAGE_LEN - 0x200], TO, bytes(PAGE - 0x200));
+        all.finds_at(TO, word);
+    };
+    (1..=4).for_each(|word| writes(&mut all, word));
+    all.moves(WRITE, [4, PAGE_LEN], OWN, Errno::EAGAIN.into());
+    reads(&mut all, 1);
+    reads(&mut all, 2);
+    writes(&mut all, 5);
+    all.changes_size(4, 2 * PAGE_LEN, Errno::EBUSY.into());
+    // Not a byte of the first page may be left.
+    all.moves(READ, [3, 8], TO, bytes(8));
+    all.finds_at(TO, 3);
+    all.changes_size(4, 2 * PAGE_LEN, Errno::EBUSY.into());
+    all.moves(READ, [3, PAGE_LEN - 0x208], TO, bytes(PAGE - 0x208));
+    all.changes_size(4, 2 * PAGE_LEN, bytes(2 * PAGE));
+    all.asks([FCNTL, 3, GET_SIZE], bytes(2 * PAGE));
+    all.moves(WRITE, [4, PAGE_LEN], OWN, Errno::EAGAIN.into());
+    reads(&mut all, 4);
+    reads(&mut all, 5);
+    all.changes_size(3, 0, bytes(PAGE));
+    writes(&mut all, 6);
+    all.moves(WRITE, [4, PAGE_LEN], OWN, Errno::EAGAIN.into());
+    all.ends();
+    alone("a_pipe_has_the_size_that_it_is_given", || {
+        does(
+            all,
+            begins,
+            "how a program that changes a pipe's size ended",
+        )
+    })
+}
+/// One child sleeps in an empty pipe and one in a full pipe, and their parent sleeps in a wait. Everybody has all four ends, so
+/// nothing in the container can ever wake one of them. The host's kill does.
+#[test]
+fn a_kill_finds_who_sleeps_at_a_pipe() {
+    let mut all = Family::new();
+    let reads = all.here();
+    all.0.push(Step::Call([READ, with_a_third(3, 1), OWN]));
+    all.ends();
+    let writes = all.here();
+    all.lists(PAGES, &[(OWN, PAGE as u64); TOO_MANY]);
+    all.0.push(Step::Call([
+        WRITEV,
+        with_a_third(6, TOO_MANY as u32),
+        PAGES,
+    ]));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.forks(reads, 2);
+    all.forks(writes, 3);
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    all.ends();
+    alone("a_kill_finds_who_sleeps_at_a_pipe", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded)], "all three sleep");
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// Nobody takes any order into account here: one process does all of it, and has to end well.
+fn does(family: Family, begins: Begin, what: &str) {
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{what}");
+    stop(host)
+}
+/// `pages` in `programs` has real Linux's answers: the flags come first, then the numbers, and then the place. Whatever is
+/// wrong, no number is taken in the end.
+#[test]
+fn a_pipe_that_fails_leaves_no_number() {
+    const NOWHERE: u64 = 8;
+    const HALF: u64 = OWN + PAGE as u64 - 4;
+    const LAST: u32 = 1023;
+    let fd = |n: u32| Fd::new(n.into()).expect("a descriptor");
+    let mut all = Family::new();
+    let begins = all.here();
+    all.asks([PIPE2, NOWHERE, 1], Errno::EINVAL.into());
+    all.asks([PIPE2, NOWHERE, 0], Errno::EFAULT.into());
+    all.asks([PIPE2, HALF, 0], Errno::EFAULT.into());
+    all.asks([DUP, 0, 0], fd(3).into());
+    // All of them, and then one is free.
+    all.0.push(Step::Call([DUP, 0, 0]));
+    let none = Answer::from(Errno::EMFILE).register();
+    all.0.push(Step::Until { back: 1, n: none });
+    all.asks([CLOSE, LAST.into(), 0], ().into());
+    all.asks([PIPE2, OWN, 0], Errno::EMFILE.into());
+    all.asks([PIPE2, NOWHERE, 0], Errno::EMFILE.into());
+    all.asks([DUP, 0, 0], fd(LAST).into());
+    all.ends();
+    alone("a_pipe_that_fails_leaves_no_number", || {
+        does(all, begins, "nobody has a number")
+    })
+}
+/// `writev` writes one piece behind the other, and `readv` fills one buffer after the other. The ends never wait, because
+/// `pipe2` has said so for both, and each can only do one thing.
+#[test]
+fn one_read_fills_many_buffers() {
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const LIST: u64 = OWN + 0x100;
+    const TO: u64 = OWN + 0x200;
+    const GET_MARK: u64 = 1;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, (NONBLOCK | CLOSES_ON_EXEC).into(), [3, 4]);
+    for end in [3, 4] {
+        all.asks([FCNTL, end, GET_MARK], CloseOnExec(true).into())
+    }
+    all.moves(READ, [3, 8], TO, Errno::EAGAIN.into());
+    // Buffers of a page each, and one more than the pipe holds.
+    all.lists(LIST, &[(FAR, PAGE as u64); TOO_MANY]);
+    all.moves(WRITEV, [4, TOO_MANY as u32], LIST, bytes(FULL));
+    all.moves(WRITE, [4, 1], TO, Errno::EAGAIN.into());
+    all.moves(READV, [3, TOO_MANY as u32], LIST, bytes(FULL));
+    all.0.push(Step::Store(OWN + 16, 0x1111_1111_2222_2222));
+    all.0.push(Step::Store(OWN + 32, 0x3333_3333_4444_4444));
+    all.lists(LIST, &[(OWN + 16, 8), (0, 0), (OWN + 32, 8)]);
+    all.moves(WRITEV, [4, 3], LIST, bytes(16));
+    // The last one has more room than there are bytes.
+    all.lists(LIST, &[(TO, 4), (TO + 8, 8), (TO + 24, 100)]);
+    all.moves(READV, [3, 3], LIST, bytes(16));
+    all.finds_at(TO, 0x2222_2222);
+    all.finds_at(TO + 8, 0x4444_4444_1111_1111);
+    all.finds_at(TO + 24, 0x3333_3333);
+    all.moves(READV, [3, 3], LIST, Errno::EAGAIN.into());
+    all.moves(READV, [4, 3], LIST, Errno::EBADF.into());
+    all.moves(WRITEV, [3, 3], LIST, Errno::EBADF.into());
+    all.moves(READV, [3, 1025], LIST, Errno::EINVAL.into());
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READV, [3, 3], LIST, bytes(0));
+    all.ends();
+    alone("one_read_fills_many_buffers", || {
+        does(
+            all,
+            begins,
+            "how one process with both ends of a pipe ended",
+        )
     })
 }
 /// There is nothing at the place for the status, or only its first half is there. The wait answers EFAULT, and the child has been
