@@ -12,7 +12,7 @@ use carrick_arch::PAGE;
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Command, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError, Verb,
+    Command, Doing, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError, Verb,
     bytes_of, check, index, low_half, must, stumbling, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
@@ -40,6 +40,7 @@ pub(crate) fn control<S: Sys>(
     requests.ask_for_command(at, into);
     let mut forgotten = None;
     loop {
+        S::is_about(Doing::Command);
         let len = wait(at, me, &requests.commands, ());
         if let Some(job) = forgotten.take() {
             Job::kill(at, kernel, job)

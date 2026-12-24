@@ -13,7 +13,11 @@ use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
-use carrick_wire::{Count, CrashRecord, Event, check, must, stop, stumbling, wrong};
+use carrick_wire::{
+    Count, CrashRecord, Doing, Errand, Event, Stumble, check, must, stop, stumbling, wrong,
+};
+#[cfg(carrick_planted)]
+use carrick_wire::{Noted, note};
 use core::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
@@ -167,6 +171,19 @@ impl<A: Arch> Sys for Real<A> {
     fn count(what: Count) {
         count::<Self>(what)
     }
+    fn is_about(what: Doing) {
+        if cfg!(carrick_planted)
+            && let Some(errand) = errand::<A>()
+        {
+            errand.is(what)
+        }
+    }
+}
+/// The running thread's. `None` if this CPU is on its own stack.
+fn errand<'a, A: Arch>() -> Option<&'a Errand> {
+    let seat = Desk::<A>::here().seat.get()?;
+    // SAFETY: the thread runs here and asks for itself, so it is there until it has the answer.
+    Some(unsafe { &seat.as_ref().thread::<A>().as_ref().errand })
 }
 // SAFETY: the lock is one real spinlock. A thread's `park` runs once its CPU is off its stack, and
 // `queue` puts it into the run queue, which gives it to one CPU. A CPU's list and clock are in its own
@@ -235,6 +252,16 @@ unsafe impl<A: Arch> Platform for Real<A> {
             CpuHead::EARLIER
         };
         tries < 100 && A::cpu().pending.load(Relaxed) & !can_wait == 0
+    }
+    fn stumbles(what: Stumble) -> bool {
+        cfg!(carrick_planted) && errand::<A>().is_some_and(|errand| errand.stumbles(what))
+    }
+    #[cfg(carrick_planted)]
+    fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
+        note(Noted::Queued);
+        let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
+        // SAFETY: it's the running thread's, which may sleep now.
+        unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }
     }
 }
 
@@ -588,6 +615,9 @@ enum Left {
     },
     /// It could go on, but others are ready too. So it goes behind them.
     GivesWay,
+    /// The same, for a test. It goes behind everybody even if it's [prompt](Thread::is_prompt).
+    #[cfg(carrick_planted)]
+    StepsBack,
     /// For good.
     Gone,
 }
@@ -831,6 +861,17 @@ impl<A: Arch> Desk<A> {
                         seat.as_ref().state.set(SeatState::Saved);
                         ready::<A>(seat, &mut at.lend())
                     }
+                    None
+                }
+                #[cfg(carrick_planted)]
+                Left::StepsBack => {
+                    // SAFETY: as above.
+                    let wakes = unsafe {
+                        seat.as_ref().state.set(SeatState::Saved);
+                        self.queue
+                            .with(&mut at, |queue, _| queue.put(seat, Joins::AtTheEnd))
+                    };
+                    wakes.into_iter().for_each(A::wake);
                     None
                 }
                 Left::Gone => {

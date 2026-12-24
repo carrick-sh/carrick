@@ -3,6 +3,9 @@ carrick_wire::mistakes! {
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];
+    /// A call finds no memory, and the program is ended for it. Only one that needs a page of its own can't go on.
+    NoMemoryEndsWhoeverAsks => ["carrick-ladder memory_may_run_out_anywhere"
+        says "a process was ended, and no page of it was missing"];
     /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
     /// refused.
     RseqStaysReachable => [

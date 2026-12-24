@@ -10,7 +10,7 @@ use crate::{
     memory, pipe, process, signal, start, write,
 };
 use carrick_arch::Arch;
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
 use carrick_wire::{Count, Noted, note, wrong};
@@ -82,7 +82,7 @@ where
     };
     let answer = match answer {
         Ok(answer) => answer,
-        Err(Early::Refused(why)) => refusal(why),
+        Err(Early::Refused(why)) => return refused(cx, why),
         Err(Early::Unwritten) => {
             if !wrong!(UnknownCallNotCounted) {
                 S::count(Count::UnknownCall)
@@ -93,12 +93,18 @@ where
     };
     cx.regs().answer(answer)
 }
-/// What the program hears of it. A test wants to know how often that was for want of memory.
-fn refusal(why: Errno) -> Answer {
+/// The program hears why. A test wants to know how often that was for want of memory.
+fn refused<S: Sys>(cx: &mut Cx<'_, S>, why: Errno)
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     if why == Errno::ENOMEM {
+        if wrong!(NoMemoryEndsWhoeverAsks) {
+            return cx.process().end(&mut cx.at, Kill::OutOfMemory);
+        }
         note(Noted::Refused)
     }
-    why.into()
+    cx.regs().answer(why.into())
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {

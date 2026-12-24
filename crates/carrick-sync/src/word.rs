@@ -312,6 +312,20 @@ impl<P: Platform> Word<P> {
             })
     }
 
+    /// While it is Arming, more may end its wait than [`arm`](Word::arm) has said. That may be there already.
+    #[cfg(carrick_planted)]
+    pub(crate) fn accept_too(&self, accept: Alerts) {
+        let (Ok(_) | Err(_)) = Self::update(&self.word, Acquire, |b| {
+            let more = Bits(b.0 | (accept.0 as u64) << 16);
+            (b.phase() == Phase::Arming).then(|| {
+                if more.due().any() {
+                    more.woken(Source::Alert)
+                } else {
+                    more
+                }
+            })
+        });
+    }
     /// Arming -> Parked, once the CPU has left the thread's stack. False if it was claimed first.
     ///
     /// Another CPU may then run the thread to its end, and free this word, before we have returned. So

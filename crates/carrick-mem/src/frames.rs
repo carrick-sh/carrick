@@ -13,7 +13,7 @@ use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
-    stumbles, wrong,
+    wrong,
 };
 use core::{
     alloc::Layout,
@@ -46,8 +46,8 @@ impl From<NoMemory> for StartError {
 ///
 /// This is what whoever wants memory sees. What a single frame that is missing does in here, such as the third of a new
 /// stack, is for the tests that refuse those: [`Sys::may_allocate`].
-pub(crate) fn may_run_out() -> Result<(), NoMemory> {
-    if stumbles(Stumble::NoMemory) {
+pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
+    if S::stumbles(Stumble::NoMemory) {
         Err(NoMemory)
     } else {
         Ok(())
@@ -262,7 +262,7 @@ impl<S: Sys> Frames<S> {
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
-        may_run_out()?;
+        may_run_out::<S>()?;
         let frame = self.take_run(at, 0)?.into_first();
         S::count(Count::FrameOut);
         Ok(Counted {
@@ -547,7 +547,7 @@ impl<S: Sys> Buffer<S> {
     /// Bare until #4616: how long a run is, as a power of two.
     pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
-        may_run_out()?;
+        may_run_out::<S>()?;
         let run = S::memory().frames.take_longest(at, least..=n)?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))

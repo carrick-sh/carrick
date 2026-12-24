@@ -8,6 +8,7 @@ use crate::{
     word::{Source, say},
     wrong,
 };
+use carrick_wire::Stumble;
 use core::{
     any::{Any, TypeId},
     convert::Infallible,
@@ -45,6 +46,10 @@ pub struct Gate<T: State, L: Spin, P: Platform>(Locked<Waiting<T, L, P>, L, P>);
 pub(crate) struct Waiting<T: State, L: Spin, P: Platform> {
     state: T,
     queue: Queue<T, L, P>,
+    /// Somebody queues here who could go on, because a test wants it: [`Stumble::WaitOnce`]. Whoever has the lock next,
+    /// lets them go first.
+    #[cfg(carrick_planted)]
+    late: bool,
     /// For planted mistakes: skip the law once, and a waiter that was claimed and has no result yet.
     #[cfg(carrick_planted)]
     pub lawless: bool,
@@ -166,7 +171,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// The law: nobody is left waiting for something that is already true.
     pub(crate) fn settle(&mut self, at: &mut At<'_, L>) {
         #[cfg(carrick_planted)]
-        if core::mem::take(&mut self.lawless) {
+        if self.late || core::mem::take(&mut self.lawless) {
             return;
         }
         loop {
@@ -234,6 +239,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         if !cfg!(debug_assertions) {
             return;
         }
+        #[cfg(carrick_planted)]
+        if self.late {
+            return;
+        }
         let (mut next, mut before) = (self.queue.first(), None);
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
@@ -244,6 +253,15 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             check(before <= due, "I2: a clock's queue is out of order");
             before = due;
             next = self.queue.after(place);
+        }
+    }
+
+    /// For whoever has just taken the lock. Nothing has changed here since somebody queued late, so they go as they could
+    /// have gone then.
+    #[cfg(carrick_planted)]
+    fn catch_up(&mut self, at: &mut At<'_, L>) {
+        if core::mem::take(&mut self.late) {
+            self.settle(at)
         }
     }
 
@@ -316,11 +334,33 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     }
 }
 
+/// When a thread goes on that has nothing to wait for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goes {
+    AtOnce,
+    /// It queues all the same, and others run. Then the gate's own rule lets it go. Only a test wants that:
+    /// [`Stumble::WaitOnce`].
+    Late,
+}
+impl Goes {
+    /// Goes wherever a thread may have to wait, once for each time.
+    pub(crate) fn here<P: Platform>() -> Goes {
+        if P::stumbles(Stumble::WaitOnce) {
+            Goes::Late
+        } else {
+            Goes::AtOnce
+        }
+    }
+}
+
 /// How a wait begins.
 enum First<G> {
     Go(G),
     Refused(Alerts),
     Queued,
+    /// It could have gone on.
+    #[cfg(carrick_planted)]
+    Late,
 }
 
 impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
@@ -328,6 +368,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         Gate(Locked::new(Waiting {
             state,
             queue: Queue::new(),
+            #[cfg(carrick_planted)]
+            late: false,
             #[cfg(carrick_planted)]
             lawless: false,
             #[cfg(carrick_planted)]
@@ -355,6 +397,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         f: impl FnOnce(&mut Waiting<T, L, P>, &mut At<'_, L>) -> R,
     ) -> R {
         self.0.hold(at, |w, at| {
+            #[cfg(carrick_planted)]
+            w.catch_up(at);
             let r = f(w, at);
             w.audit();
             r
@@ -432,13 +476,25 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         until: Until,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
+        self.wait_until(at, me, want, until, Goes::here::<P>(), veto)
+    }
+    /// `goes` as for `wait_for`.
+    pub(crate) fn wait_until<H: MayWaitForever, E>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        want: T::Want,
+        until: Until,
+        goes: Goes,
+        veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
+    ) -> Result<Result<T::Got, Ended>, E> {
         // `Mutex` is the only one who waits for its turn here.
         let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
             until.accept
         } else {
             until.accept.or(Alerts::KILL)
         };
-        self.wait_for(at, me, want, until.deadline, accept, veto)
+        self.wait_for(at, me, want, until.deadline, accept, goes, veto)
     }
     /// Sleeps until granted, even if the thread is killed.
     pub fn wait_prompt<H: MaySleep>(
@@ -450,15 +506,31 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     where
         T: Prompt,
     {
+        self.wait_promptly(at, me, want, Goes::here::<P>())
+    }
+    /// `goes` as for `wait_for`.
+    pub(crate) fn wait_promptly<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        want: T::Want,
+        goes: Goes,
+    ) -> T::Got
+    where
+        T: Prompt,
+    {
         let accept = if wrong!(PromptTakesKill) {
             Alerts::KILL
         } else {
             Alerts::NONE
         };
-        let Ok(r) = self.wait_for(at, me, want, None, accept, |_, _| Ok::<_, Infallible>(()));
+        let veto = |_: &mut T, _: &mut At<'_, L>| Ok::<_, Infallible>(());
+        let Ok(r) = self.wait_for(at, me, want, None, accept, goes, veto);
         must(r.ok(), "I8: a prompt wait ended without its result")
     }
 
+    /// `goes` is about a thread that could go on.
+    #[expect(clippy::too_many_arguments, reason = "every way to wait ends here")]
     fn wait_for<H: MaySleep, E>(
         &self,
         at: &mut At<'_, H>,
@@ -466,6 +538,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: T::Want,
         deadline: Option<Ticks>,
         accept: Alerts,
+        #[cfg_attr(
+            not(carrick_planted),
+            expect(unused_variables, reason = "no test wants anything here")
+        )]
+        goes: Goes,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
         let place = pin!(Place::new());
@@ -474,6 +551,18 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         // 1. Look and queue, in one hold of the lock.
         let first = self.hold(at, |w, at| {
             veto(&mut w.state, at)?;
+            // It would have gone on whatever it was told, so only a kill may end this wait.
+            #[cfg(carrick_planted)]
+            if goes == Goes::Late
+                && !wrong!(NobodyQueuesLate)
+                && w.may_go(&want)
+                && me.word().arm(accept.both(Alerts::KILL)).is_ok()
+            {
+                w.late = true;
+                // SAFETY: as below.
+                unsafe { w.queue_up(self, &place, who, want) };
+                return Ok(First::Late);
+            }
             if w.may_go(&want) {
                 #[cfg(test)]
                 check(!w.overtakes(), "I10: a newcomer overtook the first waiter");
@@ -507,6 +596,14 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             First::Go(got) => return Ok(Ok(got)),
             First::Refused(due) => return Ok(Err(Ended::by(due))),
             First::Queued => {}
+            #[cfg(carrick_planted)]
+            First::Late => {
+                P::others_run(at);
+                // Whoever had the lock meanwhile has let it go, or this does.
+                self.hold(at, |_, _| {});
+                // Or somebody else was faster, and from now on it waits as everybody does.
+                me.word().accept_too(accept)
+            }
         }
         // 2. Sleep until something has claimed the word.
         sleep(at, me, deadline);
@@ -547,6 +644,13 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         clear: impl FnOnce(&mut T) -> R,
     ) -> Result<(R, u32), E> {
         self.0.hold_pair(&to.0, at, |a, mut b, at| {
+            #[cfg(carrick_planted)]
+            {
+                a.catch_up(at);
+                if let Some(b) = &mut b {
+                    b.catch_up(at)
+                }
+            }
             let done = set(&mut a.state).map(|()| {
                 if !wrong!(RequeueWakesWithoutLaw) {
                     a.settle(at);

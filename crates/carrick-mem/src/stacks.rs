@@ -83,7 +83,7 @@ impl<S: Sys> Stacks<S> {
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
-        may_run_out()?;
+        may_run_out::<S>()?;
         let spare = self.free.with(at, |free, _| {
             let spare = free.spare.pop()?;
             free.out += 1;
