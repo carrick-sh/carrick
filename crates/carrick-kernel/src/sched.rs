@@ -5,7 +5,7 @@
 )]
 use crate::{
     AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit, drain_here, last_words,
-    trace::{Out, count, out, trace},
+    trace::{count, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
@@ -13,7 +13,7 @@ use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
-use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
+use carrick_wire::{Count, CrashRecord, Event, Out, check, must, stop, wrong};
 use core::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
@@ -985,12 +985,12 @@ impl<A: Arch> Desk<A> {
         kernel: &'static Kernel<Real<A>>,
         waiting: isize,
     ) {
-        if !cfg!(debug_assertions) {
+        let Some(checks) = &kernel.sched.checks else {
             return;
-        }
+        };
         let all = self.queue.with(at, |queue, _| queue.all);
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
-        if let Err(Finding(what)) = audit(&mut idle, each(all)) {
+        if let Err(Finding(what)) = audit(&mut idle, checks, each(all)) {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
         }

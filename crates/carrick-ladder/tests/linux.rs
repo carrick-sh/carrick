@@ -258,6 +258,19 @@ mod carrick {
     const LIMIT: Duration = Duration::from_secs(30);
     const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
+    /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks
+    /// for the names of its functions in both files.
+    #[test]
+    fn the_kernel_that_ships_has_nothing_for_tests() {
+        let has = |kernel: &[u8], name: &str| {
+            let mut all = kernel.windows(name.len());
+            all.any(|bytes| bytes == name.as_bytes())
+        };
+        for name in ["out_if_alone", "has_stack", "is_started"] {
+            assert!(has(&BOTH, name), "{name} has another name now");
+            assert!(!has(&SHIPS, name), "{name} is in the kernel that ships");
+        }
+    }
     pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
         let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));
         let machine = match seed {

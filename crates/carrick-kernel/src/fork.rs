@@ -12,6 +12,7 @@ use carrick_arch::Arch;
 use carrick_mem::{NoFork, Ref, Sys, Vacant};
 use carrick_sync::{At, Killed, Spin};
 use carrick_wire::{must, wrong};
+use core::mem::ManuallyDrop;
 
 /// A whole second process that nobody can see, and all the memory that its commit needs.
 ///
@@ -66,6 +67,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         change(&mut regs);
         let place = Vacant::new(&mut self.at)?;
         let id = kernel.next_id(&mut self.at);
+        if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
+            let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
+        }
         let begin = Begin::Copy(regs, copied);
         let child = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
         Ok(ForkReady {

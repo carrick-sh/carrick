@@ -3,7 +3,7 @@
 use crate::ThisCpu;
 use carrick_arch::{Arch, CpuId};
 use carrick_mem::Sys;
-use carrick_wire::{Count, Event, TraceRing, index, low_half, must, wrong};
+use carrick_wire::{Count, Event, Out, TraceRing, index, low_half, must, wrong};
 use core::sync::atomic::Ordering::{Relaxed, Release};
 
 /// Into this CPU's [`TraceRing`]. Takes no lock, and makes no exit. An interrupt handler mustn't call
@@ -28,20 +28,7 @@ pub(crate) fn count<S: Sys>(what: Count) {
     let counts = &ring(ThisCpu::<S>::mine()).counts;
     must(counts.get(what as usize), "nobody counts that").fetch_add(1, Relaxed);
 }
-carrick_wire::record! {
-    /// What somebody has of the kernel's memory: CLEAN's three numbers. The heap's own pages aren't in it, nor what is
-    /// kept for ever.
-    ///
-    /// Bare: `frames`, `pieces` and `stacks` are counts.
-    pub struct Out {
-        pub frames: u64,
-        /// Of the kernel's heap. Each object is one, and so is each entry of a map: a process, a number that is taken, a
-        /// place in a row, an open file.
-        pub pieces: u64,
-        pub stacks: u64,
-    }
-}
-/// What all of these CPUs have taken, less what they have given back. Only right while none of them does either.
+/// What is out, over all of these CPUs. Only right while none of them takes anything or gives it back.
 pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {
     let rings = ThisCpu::<S>::mine().ground.rings;
     let all = |what: Count| -> u64 {
@@ -52,17 +39,7 @@ pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {
         };
         cpus.clone().map(of).sum()
     };
-    let less = |out, back| {
-        must(
-            all(out).checked_sub(all(back)),
-            "more came back than was out",
-        )
-    };
-    Out {
-        frames: less(Count::FrameOut, Count::FrameBack),
-        pieces: less(Count::PieceOut, Count::PieceBack),
-        stacks: less(Count::StackOut, Count::StackBack),
-    }
+    must(Out::of(all), "more came back than was out")
 }
 fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
     let mine = if wrong!(AllTraceIntoOneRing) {

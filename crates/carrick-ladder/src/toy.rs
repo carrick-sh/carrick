@@ -9,7 +9,7 @@ use carrick_mem::*;
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How, PersonalityName, Racy, StartError, sent};
+use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
 use core::{
     convert::Infallible,
     fmt::Write,
@@ -50,7 +50,8 @@ pub const FORK: u64 = 11;
 /// As `WRITE_LINE`, but it doesn't wait for the host. If there is no room for the line, nothing goes out.
 pub const WRITE_NOW: u64 = 12;
 /// Writes an [`Out`] to the range, and answers 0. It waits until nobody else does anything: every other CPU sleeps, and no
-/// thread waits for one. So a program that computes for ever makes it wait for ever.
+/// thread waits for one. So a program that computes for ever makes it wait for ever, and so do two programs that ask at once.
+/// [What it can't see](Cx::out_if_alone).
 pub const COUNT: u64 = 13;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;

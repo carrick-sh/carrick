@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-//! `ends HOW N`: so many children come and go, and each ends in this way. Up to four live at once, so one is forked while another
-//! one ends. Then process 1 says that they have gone, and writes more to its other output than any pipe holds. So whoever
-//! doesn't read that finds it still alive, with nothing left to do.
+//! `ends HOW N`: so many children come and go, and each ends in this way. Up to four live at once. Then process 1 says that they
+//! have gone, and writes more to its other output than any pipe holds. So whoever doesn't read that finds it still alive, with
+//! nothing left to do.
 //!
 //! `exit` is the only way so far: a child ends by itself, and its parent waits for it.
 
