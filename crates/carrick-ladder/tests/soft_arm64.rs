@@ -30,7 +30,7 @@ fn files() -> Vec<(TestFile, String)> {
 #[test]
 fn each_file_is_on_one_list() {
     let not_yet = NOT_YET.map(|(file, _)| file);
-    let listed = [&RUN[..], &not_yet, &NO_MACHINE].concat();
+    let listed = [&RUN.concat()[..], &not_yet, &NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
     let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
@@ -41,6 +41,19 @@ fn each_file_is_on_one_list() {
     );
     let gone: Vec<_> = once.difference(&there).collect();
     assert!(gone.is_empty(), "listed, and not there: {gone:?}");
+}
+
+/// Or a part would never run, and the job would be green.
+#[test]
+fn each_part_has_its_machine() {
+    let checks = include_str!("../../../.github/workflows/checks.yml");
+    let (_, job) = (checks.split_once("\n  soft-arm64:\n")).expect("the job `soft-arm64`");
+    let job = job.split("\n\n").next().expect("its lines");
+    let numbers: Vec<_> = (1..=RUN.len()).map(|n| n.to_string()).collect();
+    let all = format!("\n        part: [{}]\n", numbers.join(", "));
+    assert!(job.contains(&all), "it has no `{}`", all.trim());
+    let runs = "--bin soft-arm64 -- ${{ matrix.part }}";
+    assert!(job.contains(runs), "it doesn't say which part to run");
 }
 
 #[derive(Clone, Copy)]
@@ -123,7 +136,7 @@ fn no_test_leaves_it_out() {
         // One test there asks which hypervisor a program links, and this CPU needs none.
         let known = usize::from(file.name == "kernel");
         let found = only_ours_differs(&text);
-        if RUN.contains(&file) {
+        if RUN.concat().contains(&file) {
             assert_eq!(
                 found.len(),
                 known,
