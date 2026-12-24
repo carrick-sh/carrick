@@ -356,6 +356,10 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub(crate) fn top(&self) -> &Tree<K, V, S, A> {
         &self.top
     }
+    /// Takes it apart, from its highest key down.
+    pub fn apart(mut self) -> Apart<K, V, S, A> {
+        Apart(self.top.take())
+    }
     /// Can't fail. Returns what was there.
     pub fn insert(&mut self, room: Vacant<K, V, S, A>, key: K, v: V) -> Option<V> {
         let (mut below, mut down) = (self.top.take(), Down::new());
@@ -570,44 +574,42 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
         drop(Apart(self.top.take()))
     }
 }
-impl<K: Ord, V, S: Sys, A: About<K, V>> IntoIterator for Map<K, V, S, A> {
-    type Item = V;
-    type IntoIter = Apart<K, V, S, A>;
-    fn into_iter(mut self) -> Apart<K, V, S, A> {
-        Apart(self.top.take())
-    }
-}
-/// A map that is taken apart, from its lowest key on. That needs no search, and only a few steps for each. So whoever has very
-/// many to drop can do something else in between. What is left goes with this.
+/// See [`Map::apart`]. It needs no search, and only a few steps for each. So whoever has very many to drop can do something else in
+/// between. What is left goes with this.
 pub struct Apart<K: Ord, V, S: Sys, A: About<K, V> = ()>(Tree<K, V, S, A>);
 impl<K: Ord, V, S: Sys, A: About<K, V>> Apart<K, V, S, A> {
-    /// While the top has a left side, that goes on top of it.
-    fn lowest(&mut self) -> Tree<K, V, S, A> {
+    /// While the top has a right side, that goes on top of it.
+    fn highest(&mut self) -> Tree<K, V, S, A> {
+        let [left, right] = if wrong!(ApartFromTheLowest) {
+            [Side::Right, Side::Left]
+        } else {
+            [Side::Left, Side::Right]
+        };
         let mut top = self.0.take()?;
         S::step();
-        while let Some(mut left) = top.left.take() {
+        while let Some(mut higher) = top.side(right).take() {
             S::step();
-            let between = left.right.take();
+            let between = higher.side(left).take();
             if !wrong!(ComingApartLosesASide) {
-                top.left = between
+                *top.side(right) = between
             }
-            left.right = Some(top);
-            top = left
+            *higher.side(left) = Some(top);
+            top = higher
         }
-        self.0 = top.right.take();
+        self.0 = top.side(left).take();
         Some(top)
     }
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Iterator for Apart<K, V, S, A> {
     type Item = V;
     fn next(&mut self) -> Option<V> {
-        let (entry, _memory) = self.lowest()?.apart();
+        let (entry, _memory) = self.highest()?.apart();
         Some(entry.value)
     }
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Apart<K, V, S, A> {
     fn drop(&mut self) {
-        while let Some(entry) = self.lowest() {
+        while let Some(entry) = self.highest() {
             drop(entry)
         }
     }

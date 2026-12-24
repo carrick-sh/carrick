@@ -568,12 +568,13 @@ impl<S: Sys> Files<S> {
         })
     }
     /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
-    /// them all out, and then they are closed without the lock.
+    /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
+    /// several ends with the last of them, so here its lowest one counts. On Linux its highest one does.
     pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S> {
         let table = self
             .table
             .with(at, |table, _| mem::replace(table, Table::new()));
-        Closing(table.all.into_iter())
+        Closing(table.all.apart())
     }
 }
 /// What a process had open at its end. What is left goes with this.

@@ -31,6 +31,8 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::{io::Read as _, os::fd::AsRawFd as _};
 
 /// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
 struct Thief<S: Sys> {
@@ -1087,27 +1089,26 @@ fn a_call_about_a_relative_is_unwritten() {
 /// rounds. There is no pipe here yet, so no program can ask both.
 #[test]
 fn a_childs_output_closes_beside_its_parent() {
-    closes_beside_its_parent("a_childs_output_closes_beside_its_parent", 1)
+    closes_beside_its_parent("a_childs_output_closes_beside_its_parent", None)
 }
-/// The same for a child with so many descriptors that its end closes them in several stretches. The output has the last number.
+/// The same for a child with so many descriptors that its end closes them in several stretches. The output has the lowest number but
+/// one, so it's among the last.
 #[test]
 fn the_last_of_many_closes_beside_the_parent() {
-    closes_beside_its_parent("the_last_of_many_closes_beside_the_parent", 304)
+    closes_beside_its_parent("the_last_of_many_closes_beside_the_parent", Some(304))
 }
-fn closes_beside_its_parent(name: &str, output: u32) {
+/// Beside the output, its input has all numbers up to this one.
+fn closes_beside_its_parent(name: &str, last: Option<u32>) {
     let mut all = Family::new();
     let child = all.here();
     all.comes_to(FIRST);
     all.ends();
     let begins = all.here();
-    if output != 1 {
-        all.fills(3, output - 1);
-        all.duplicates(1, output);
-        all.back(WRONG, output);
-        all.asks([CLOSE, 1, 0], ().into());
+    if let Some(last) = last {
+        all.fills(3, last)
     }
     all.forks(child, 2);
-    all.asks([CLOSE, output.into(), 0], ().into());
+    all.asks([CLOSE, 1, 0], ().into());
     all.waits_for_a_good_one(2);
     all.ends();
     alone(name, || {
@@ -1138,15 +1139,137 @@ fn closes_beside_its_parent(name: &str, output: u32) {
         stop(host)
     })
 }
-/// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. Its last one is a pipe's, and
-/// its parent waits for that. The end closes them in several stretches, and it looks at the clock after each. So the sleeper is
+/// The highest number goes first when a process ends. So whoever has heard the end of one pipe finds that of another one too, if a
+/// higher number led there. The child has both, and its parent sleeps at the low one. Its end wakes the parent, and just then the
+/// child's CPU stops. Meanwhile a brother ends, so the parent has that one's CPU, and looks at the high one without a wait.
+#[test]
+fn whoever_hears_of_a_low_end_finds_the_high_one() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let brother = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    // It has no pipe, because there is none yet.
+    all.forks(brother, 2);
+    all.pipes(OWN, 0, THERE_AND_BACK[0]);
+    all.pipes(OWN, NONBLOCK.into(), THERE_AND_BACK[1]);
+    all.forks(child, 3);
+    let [low, high] = THERE_AND_BACK;
+    all.asks([CLOSE, low[1].into(), 0], ().into());
+    all.asks([CLOSE, high[1].into(), 0], ().into());
+    all.moves(READ, [low[0], 8], OWN, bytes(0));
+    all.moves(READ, [high[0], 8], OWN, bytes(0));
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    alone("whoever_hears_of_a_low_end_finds_the_high_one", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let at = |place| {
+            held.iter()
+                .find(|(_, at)| *at == place)
+                .map(|(cpu, _)| *cpu)
+        };
+        let (childs, _) = (
+            at(FIRST).expect("the child"),
+            at(SECOND).expect("its brother"),
+        );
+        host.hold_waker(childs);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let wakes = host
+            .held()
+            .iter()
+            .any(|(cpu, at)| *cpu == childs && *at != SECOND);
+        assert!(wakes, "the child is about to wake its parent");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go_waker(childs);
+        slow.serve(&mut host, |_, _| ());
+        let well = slow.news.last() == Some(&(1, EXITED));
+        assert!(
+            well,
+            "the high end has gone before the low one: {:?}",
+            slow.news
+        );
+        stop(host)
+    })
+}
+/// The same on real Linux, each time in a process of its own. There a file goes by the highest number that it has: so if one has the
+/// highest and the lowest, it goes before all that lie in between. Here its lowest one counts, see `docs/linux.md`.
+///
+/// Asked by hand too, on 6.12 (x86-64), with 3,000 files between each two numbers: the one with the higher number ended first in
+/// 132 of 150 rounds, and in 18 the two were found together. With the highest and the lowest it was 122 and 28.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_ends_the_highest_number_first() {
+    const NUMBERS: [libc::c_int; 3] = [100, 400, 700];
+    let [low, middle, high] = NUMBERS;
+    // Where the two are, and the first one ends first.
+    let rounds = [(&[high][..], &[low][..]), (&[low, high], &[middle])];
+    alone("linux_ends_the_highest_number_first", || {
+        for round in 0..400 {
+            let (first, second) = rounds[round % 2];
+            let [(hears_first, first_end), (mut hears_second, second_end)] =
+                [(); 2].map(|()| std::io::pipe().expect("a pipe"));
+            let ends = [
+                (first_end.as_raw_fd(), first),
+                (second_end.as_raw_fd(), second),
+            ];
+            // SAFETY: the child only makes calls that are safe after a fork.
+            let child = unsafe {
+                let child = libc::fork();
+                if child == 0 {
+                    let made = (low..=high).all(|to| {
+                        if let Some((end, _)) = ends.iter().find(|(_, all)| all.contains(&to)) {
+                            return libc::dup2(*end, to) == to;
+                        }
+                        // Each of the others is a file of its own.
+                        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                        libc::dup2(null, to) == to && libc::close(null) == 0
+                    });
+                    let gone = ends.iter().all(|(end, _)| libc::close(*end) == 0);
+                    libc::_exit((!made || !gone).into())
+                }
+                child
+            };
+            assert!(child > 0, "a child");
+            drop((first_end, second_end));
+            let mut all = Vec::new();
+            hears_second.read_to_end(&mut all).expect("its end");
+            let mut there = libc::pollfd {
+                fd: hears_first.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one record, and it's ours.
+            let found = unsafe { libc::poll(&mut there, 1, 0) };
+            assert_eq!(
+                (found, there.revents),
+                (1, libc::POLLHUP),
+                "{first:?} went before {second:?}"
+            );
+            let mut status = 0;
+            // SAFETY: our own child, and a place for its status.
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            assert_eq!((waited, status), (child, 0), "the child had all numbers");
+        }
+    })
+}
+/// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. One of the lowest is a pipe's, and
+/// its parent waits for that. The end closes them in several stretches, the highest first, and it looks at the clock after each. So the sleeper is
 /// ready first, and its program loads before the parent goes on. If the end looked only once all are closed, the parent would come
 /// first.
 #[test]
 fn an_end_with_many_files_looks_at_the_clock() {
-    const LAST: u32 = 302;
     const ENDS: u64 = SECOND + 8;
-    let [reads, writes] = [LAST + 1, LAST + 2];
+    let [reads, writes] = [3, 4];
     let mut all = Family::new();
     let child = all.here();
     // Both places are in one page, and with the first one it has that. So from the second one to its end nothing takes it into the
@@ -1155,8 +1278,8 @@ fn an_end_with_many_files_looks_at_the_clock() {
     all.comes_to(ENDS);
     all.ends();
     let begins = all.here();
-    all.fills(3, LAST);
     all.pipes(OWN + 16, 0, [reads, writes]);
+    all.fills(5, 304);
     // If it were interrupted before it sleeps at the pipe, it would stand in the queue before the sleeper.
     alone_with_its_cpu(&mut all);
     all.forks(child, 2);
