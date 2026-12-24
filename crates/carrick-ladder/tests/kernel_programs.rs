@@ -46,7 +46,8 @@ fn a_kill_ends_a_program() {
 }
 #[test]
 fn a_kill_finds_a_program_at_its_new_cpu() {
-    passes("a_kill_finds_a_program_at_its_new_cpu", 1_000);
+    let end = passes("a_kill_finds_a_program_at_its_new_cpu", 1_000);
+    println!("it took {} programs", end.out[1]);
 }
 #[test]
 fn killed_programs_leave_the_token() {

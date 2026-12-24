@@ -4,7 +4,11 @@ carrick_wire::mistakes! {
     RingsForNothing => [
         "carrick-ladder the_first_line" says "it rings when there is nothing",
         "carrick-ladder hello_makes_exactly_these_requests" says "it rings when there is nothing",
-        "carrick-ladder a_write_to_an_idle_stream_is_one_trip" says "a write costs more than one request and one trip"];
+        "carrick-ladder a_write_to_an_idle_stream_is_one_trip" says "a write costs more than one request and one trip",
+        "carrick-ladder a_fork_costs_exactly_this" says "calls to the host for"];
+    /// The kernel calls the host, and doesn't count it. So whoever reads only its own counts finds nothing wrong.
+    ABellIsntCounted => ["carrick-ladder a_fork_costs_exactly_this"
+        says "how often the kernel says that it has called the host"];
     /// Each request rings for itself, though more of them come at once.
     EachRequestRings => [
         "carrick-ladder the_trips_of_one_line" says "trips to the host",

@@ -56,6 +56,7 @@ macro_rules! toy {
     };
 }
 
+mod exec;
 mod family;
 mod idle_check;
 mod programs;
@@ -82,6 +83,8 @@ fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
     BELLS.store(ptr::from_ref(bells).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
     kinds.add(at, family::Kin::new())?;
+    let exec = exec::Exec::new(at)?;
+    kinds.add(at, exec)?;
     kinds.add(at, Toy::new(passed))
 }
 /// Programs take turns through this, and the first thread too.
@@ -107,7 +110,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([ROW, family::KIN, TOY, NOBODY]);
+static NOTE: ElfNote = note([ROW, family::KIN, TOY, exec::EXEC]);
 const ROW: PersonalityName = PersonalityName::of(b"row");
 const NOBODY: PersonalityName = PersonalityName::of(b"");
 
@@ -154,7 +157,13 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
     row.each_cpu_wrote_that_down();
-    let rows = [threads::row, programs::row, idle_check::row, family::row];
+    let rows = [
+        threads::row,
+        programs::row,
+        idle_check::row,
+        family::row,
+        exec::row,
+    ];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");
     OVER.store(true, Release);
@@ -219,7 +228,7 @@ impl Row<'_, '_, '_> {
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
             personality,
-            payload: Bytes::new(self.at, payload)?,
+            payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
         };
         self.kernel.launch(self.at, what)
@@ -242,17 +251,6 @@ impl Row<'_, '_, '_> {
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
         end.expect("nobody kills the first thread")
-    }
-    /// Somebody keeps a CPU from soon on, until [`Self::let_go`] or until a program runs.
-    fn keep_a_cpu(&mut self) -> Ref<Process<Machine>> {
-        RUNS_ON.store(NOWHERE, Relaxed);
-        IS_KEPT.store(false, Relaxed);
-        KEEPS.store(true, Relaxed);
-        self.launch(Does::KeepsACpu)
-    }
-    /// We go on where we are.
-    fn let_go(&mut self) {
-        KEEPS.store(false, Release)
     }
     /// For a program that computes. It would keep its CPU, so the idle check never sees that it's forgotten.
     fn end_in_time(&mut self, process: &Process<Machine>) -> End {
@@ -430,9 +428,6 @@ enum Does {
     SleepsAsLong(u32),
     /// Keeps its CPU until the other one has rung a bell, and sleeps again.
     OutlastsTheBell,
-    /// Keeps its CPU until [`KEEPS`] says no, or a program is heard of in [`RUNS_ON`]. So everybody else has to share
-    /// the others.
-    KeepsACpu,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -454,7 +449,6 @@ impl Does {
             Does::TellsNobody => [13, 0, 0],
             Does::SleepsAsLong(times) => [14, times, 0],
             Does::OutlastsTheBell => [16, 0, 0],
-            Does::KeepsACpu => [17, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -483,7 +477,6 @@ impl Does {
             Some([13, ..]) => Does::TellsNobody,
             Some([14, times, _]) => Does::SleepsAsLong(times),
             Some([16, ..]) => Does::OutlastsTheBell,
-            Some([17, ..]) => Does::KeepsACpu,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -596,9 +589,6 @@ static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
-/// For [`Does::KeepsACpu`]: whether it's to go on with that, and whether it has begun.
-static KEEPS: AtomicBool = AtomicBool::new(false);
-static IS_KEPT: AtomicBool = AtomicBool::new(false);
 /// For [`Does::KeepsALockBusy`], and how many do that.
 static BUSY: AtomicPtr<SpinLock<Machine>> = AtomicPtr::new(null_mut());
 static BUSY_CPUS: AtomicU32 = AtomicU32::new(0);
@@ -805,13 +795,7 @@ impl Personality<Machine> for Rows {
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
-            Does::KeepsACpu => {
-                IS_KEPT.store(true, Release);
-                spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
-            }
             Does::SleepAndCompute => {
-                // Whoever we wake can only go on where we sleep then.
-                spin_until(|| IS_KEPT.load(Acquire));
                 self.sleep_once(cx)?;
                 load_code(cx, toy!("toy_spins"))?;
                 RUNS_ON.store(Cpu::cpu().id.0, Release);

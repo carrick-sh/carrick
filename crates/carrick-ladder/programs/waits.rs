@@ -299,7 +299,7 @@ fn with_a_child_that_lives() {
     if child == 0 {
         // Until process 1 closes its end.
         close(ours);
-        take(end);
+        must(take(end));
         exit(4)
     }
     let mut told = info();

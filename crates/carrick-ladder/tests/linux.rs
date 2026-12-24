@@ -180,11 +180,16 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours starts with the umask of whoever runs the tests.
-        // SAFETY: umask(2) is safe after a fork.
+        // What a program starts with. Ours would start with the umask of whoever runs the tests, and with the signals that they
+        // ignore: `nohup` ignores SIGHUP, and an exec keeps that.
+        // SAFETY: umask(2) and signal(2) are safe after a fork.
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o022);
+                for signal in 1..=libc::SIGRTMAX() {
+                    // It refuses SIGKILL, SIGSTOP and those that belong to libc, and nobody can ignore the first two.
+                    let _: libc::sighandler_t = libc::signal(signal, libc::SIG_DFL);
+                }
                 Ok(())
             })
         };
@@ -239,7 +244,7 @@ fn everywhere(cases: impl IntoIterator<Item = Case>) {
 mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
-    use carrick_bare::{build_kernel, build_kernel_as};
+    use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
     use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
@@ -253,7 +258,7 @@ mod carrick {
         build_kernel_as("release", ships, ships)
     });
     /// Far longer than any test takes.
-    const LIMIT: Duration = Duration::from_secs(30);
+    const LIMIT: HangLimit = HangLimit::secs(30);
     const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks in
@@ -269,6 +274,7 @@ mod carrick {
             "has_stack",
             "is_started",
             "a thread could run, and nobody has queued it",
+            "lets_go_of_it",
         ] {
             assert!(has(&BOTH, name), "{name:?} has another name now");
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");
@@ -282,7 +288,7 @@ mod carrick {
         };
         machine
             .memory(64 << 20)
-            .start(LIMIT / 2)
+            .start(LIMIT.time() / 2)
             .expect("a machine")
     }
     pub fn machine() -> Machine {
@@ -313,10 +319,13 @@ mod carrick {
             },
             stderr: ALL,
             ..Program {
+                // It can become itself.
+                path: c"/asks".into(),
                 file: file.to_vec(),
                 args: text(&case.args),
                 env: text(&case.env),
                 features,
+                ..Program::default()
             }
             .into()
         }
@@ -337,7 +346,7 @@ mod carrick {
             for case in &cases {
                 let kernel = System::from_kernel_file(BOTH.clone());
                 let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-                let machine = machine.start(LIMIT / 2).expect("a machine");
+                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
                 runs(&machine, case);
                 stop(machine);
             }
@@ -584,6 +593,10 @@ impl Steps {
         self.hears.extend(its.hears);
         self.hears.push(status)
     }
+    /// It becomes itself, and the new program does the rest.
+    fn again(&mut self) {
+        self.words.push("again".to_owned())
+    }
     fn case(self) -> Case {
         Case {
             err: self.hears.iter().map(|n| format!("{n}\n")).collect(),
@@ -667,6 +680,23 @@ fn an_action_is_remembered() {
     act(&mut all, 10, 0, old, 8, 0);
     all.finds(old, &one);
     everywhere([all.case()]);
+}
+
+/// Whoever runs the tests may ignore a signal, as `nohup` does with SIGHUP. No program on real Linux hears of that, or it would
+/// answer something else than the record.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_ignores_no_signal_at_first() {
+    let mut all = Steps::default();
+    let asked = [libc::SIGHUP, libc::SIGUSR1, libc::SIGRTMAX()];
+    for signal in asked {
+        // SAFETY: nobody sends these to the tests, and each other test's program gets the default back too.
+        let before = unsafe { libc::signal(signal, libc::SIG_IGN) };
+        assert_ne!(before, libc::SIG_ERR, "{signal} can be ignored");
+        all.call(host::SYS_RT_SIGACTION, [signal as u64, 0, *GIVES, 8], 0);
+        all.finds(*GIVES, &[0; 4]);
+    }
+    natively::check(&all.case())
 }
 
 /// sigprocmask(2).
@@ -1072,6 +1102,89 @@ fn a_child_begins_as_its_parent_is() {
     let mut after = holds(new);
     all.words.append(&mut after.words);
     all.hears.append(&mut after.hears);
+    everywhere([all.case()]);
+}
+/// execve(2), sigaltstack(2) and get_robust_list(2): what goes with the old program, and what stays. A handler goes, because it
+/// was in the old one's memory. The man pages don't say that an ignored signal loses its flags and its mask, but Linux does it.
+///
+/// The new program has as many descriptors as its limit allows.
+#[test]
+fn a_new_program_keeps_what_linux_lets_it_keep() {
+    const FLAGS: u64 = 0x5c00_0007;
+    let (new, old) = (*TAKES, *GIVES);
+    let actions = [
+        (Signal::SIGTERM, HANDLER, 0),
+        (Signal::SIGUSR1, 1, 1),
+        (Signal::SIGUSR2, 0, 0),
+    ];
+    let stack = [new, 0, 1 << 16];
+    let limits = [(4, [5, 6]), (7, [4, 9]), (3, [1 << 20, 2 << 20])];
+    let mut all = Steps::default();
+    for (signal, handler, _) in actions {
+        all.put(new, &[handler, FLAGS, 0x2222, 4]);
+        let number = signal.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new, 0, 8], 0);
+    }
+    all.put(new, &[1 << 9]);
+    all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+    all.put(new, &stack);
+    all.call(host::SYS_SIGALTSTACK, [new, 0], 0);
+    for (what, limit) in limits {
+        all.put(new, &limit);
+        all.call(host::SYS_PRLIMIT64, [0, what, new, 0], 0);
+    }
+    all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
+    all.call(host::SYS_UMASK, [0o77], 0o22);
+    all.call(host::SYS_DUP, [0], 3);
+
+    all.again();
+    for (signal, _, handler) in actions {
+        let number = signal.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, 0, old, 8], 0);
+        all.finds(old, &[handler, 0, 0, 0]);
+    }
+    all.call(host::SYS_RT_SIGPROCMASK, [0, 0, old, 8], 0);
+    all.finds(old, &[1 << 9]);
+    all.call(host::SYS_SIGALTSTACK, [0, old], 0);
+    // SS_DISABLE
+    all.finds(old, &[0, 2, 0]);
+    for (what, limit) in limits {
+        all.call(host::SYS_PRLIMIT64, [0, what, 0, old], 0);
+        all.finds(old, &limit);
+    }
+    all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
+    all.finds(old, &[0, 24]);
+    all.call(host::SYS_UMASK, [0], 0o77);
+    all.call(host::SYS_DUP, [0], EMFILE);
+    everywhere([all.case()]);
+}
+/// A new program reads what the old one has written into a pipe: execve(2), pipe(7). The end that is there still has no
+/// close-on-exec, and the other one has. So nobody can write any more, and the reader comes to the end.
+#[test]
+fn a_new_program_has_the_pipe_of_the_old_one() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const SET_MARK: u64 = 2;
+    const GET_MARK: u64 = 1;
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let pipe = |all: &mut Steps, flags, out: u64, into: u64| {
+        all.call(host::SYS_PIPE2, [new, flags], 0);
+        all.finds(new, &[into << 32 | out])
+    };
+    pipe(&mut all, 0, 3, 4);
+    pipe(&mut all, CLOSES_ON_EXEC, 5, 6);
+    all.put(new, &[JUNK]);
+    all.call(host::SYS_WRITE, [4, new, 8], 8);
+    all.call(host::SYS_FCNTL, [4, SET_MARK, 1], 0);
+
+    all.again();
+    all.call(host::SYS_FCNTL, [3, GET_MARK], 0);
+    for closed in [4, 5, 6] {
+        all.call(host::SYS_FCNTL, [closed, GET_MARK], EBADF);
+    }
+    all.call(host::SYS_READ, [3, old, 100], 8);
+    all.finds(old, &[JUNK]);
+    all.call(host::SYS_READ, [3, old, 100], 0);
     everywhere([all.case()]);
 }
 /// A child has the handlers of its parent, and what it says about its signals doesn't save it either.

@@ -5,7 +5,8 @@ carrick_wire::mistakes! {
     /// A page of a record has no memory, and the program goes on without it.
     NobodyHearsOfNoMemory => [
         "carrick-ladder a_place_without_memory_ends_the_program" says "a page without memory",
-        "carrick-ladder no_memory_for_a_childs_record" says "a child without memory is killed"];
+        "carrick-ladder no_memory_for_a_childs_record" says "a child without memory is killed",
+        "carrick-ladder no_memory_for_a_childs_exec" says "a child without memory is killed"];
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says ": 0 pieces at 0x1000"];

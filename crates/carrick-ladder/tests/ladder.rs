@@ -6,7 +6,7 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Machine, Output, Running, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
@@ -37,7 +37,7 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 };
 
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: HangLimit = HangLimit::secs(120);
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
@@ -47,7 +47,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
@@ -71,8 +71,8 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
-const SLICE_2: [&str; 2] = ["null", "descriptors"];
+/// Of slice 2, three that need no feature. `tests/forms.rs` has all of that slice, with every feature.
+const SLICE_2: [&str; 3] = ["null", "descriptors", "manyfiles"];
 
 #[test]
 fn every_listed_program_ran() {
@@ -501,20 +501,29 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
         // So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
-        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 | Call::Pipe | Call::Pipe2 => {
+        Call::Fstat
+        | Call::Poll
+        | Call::Ppoll
+        | Call::Wait4
+        | Call::Waitid
+        | Call::Pipe
+        | Call::Pipe2 => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
+        // It came without a path, so it can't become anything.
+        Call::Execve => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
+        // Its own children are in its group too, and it waits for each of them by its number or for all.
+        Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
+        Call::SchedYield => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
         // Nobody has written these.
-        Call::Waitid
-        | Call::SchedYield
-        | Call::Umask
+        Call::Umask
         | Call::Brk
         | Call::Mmap
         | Call::Munmap

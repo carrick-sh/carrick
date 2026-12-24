@@ -1,6 +1,9 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
-use carrick_ladder::soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile};
+use carrick_ladder::{
+    programs::{TargetArch, slice_2},
+    soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile, too_slow},
+};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
@@ -30,7 +33,7 @@ fn files() -> Vec<(TestFile, String)> {
 #[test]
 fn each_file_is_on_one_list() {
     let not_yet = NOT_YET.map(|(file, _)| file);
-    let listed = [&RUN.concat()[..], &not_yet, &NO_MACHINE].concat();
+    let listed = [&RUN[..], &not_yet, &NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
     let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
@@ -43,17 +46,12 @@ fn each_file_is_on_one_list() {
     assert!(gone.is_empty(), "listed, and not there: {gone:?}");
 }
 
-/// Or a part would never run, and the job would be green.
+/// Or the name would do nothing, and nobody would take it away.
 #[test]
-fn each_part_has_its_machine() {
-    let checks = include_str!("../../../.github/workflows/checks.yml");
-    let (_, job) = (checks.split_once("\n  soft-arm64:\n")).expect("the job `soft-arm64`");
-    let job = job.split("\n\n").next().expect("its lines");
-    let numbers: Vec<_> = (1..=RUN.len()).map(|n| n.to_string()).collect();
-    let all = format!("\n        part: [{}]\n", numbers.join(", "));
-    assert!(job.contains(&all), "it has no `{}`", all.trim());
-    let runs = "--bin soft-arm64 -- ${{ matrix.part }}";
-    assert!(job.contains(runs), "it doesn't say which part to run");
+fn whoever_is_too_slow_is_a_case() {
+    let cases: BTreeSet<_> = slice_2(TargetArch::Aarch64).map(|case| case.name).collect();
+    let gone: Vec<_> = too_slow().filter(|name| !cases.contains(name)).collect();
+    assert!(gone.is_empty(), "no case has these names: {gone:?}");
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +134,7 @@ fn no_test_leaves_it_out() {
         // One test there asks which hypervisor a program links, and this CPU needs none.
         let known = usize::from(file.name == "kernel");
         let found = only_ours_differs(&text);
-        if RUN.concat().contains(&file) {
+        if RUN.contains(&file) {
             assert_eq!(
                 found.len(),
                 known,

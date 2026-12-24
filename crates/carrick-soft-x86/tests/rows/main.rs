@@ -21,7 +21,7 @@
 
 mod machine;
 
-use machine::{Machine, Moments, Ram, Run};
+use machine::{D0, Machine, Moments, OTHER, PML4, Ram, Run};
 use std::{
     hint,
     io::Write as _,
@@ -50,6 +50,8 @@ mod shared {
     pub const BADF: u64 = 0x10c;
     pub const MET: u64 = 0x110;
     pub const FAIL_C: u64 = 0x120;
+    pub const NEW_CR4: u64 = 0x400;
+    pub const SPACES: u64 = 0x410;
     /// One for each CPU, 64 bytes apart. The guest finds its own in %r11.
     pub const PROGRESS: u64 = 0x340;
 }
@@ -409,4 +411,50 @@ fn kick_before_entry() {
     ram.load(1);
     let (blocks, moved) = Machine::new(ram).enter_kicked(at!(mp_0));
     assert_eq!((blocks, moved), (0, false), "it ran a block after a kick");
+}
+
+/// `MOV CR3` takes away what the CPU knows of the space before. This is what keeps one program's pages from the next, and arm64
+/// has the same test. The CPU remembers data in two places, one for loads and one for stores.
+#[test]
+fn a_space_flush_is_for_a_programs_data() {
+    a_new_space(CR4);
+}
+/// Without `CR4.PGE` it takes away the global pages too, and that's another way through the engine.
+#[test]
+fn a_flush_of_everything_is_for_a_programs_data() {
+    a_new_space(CR4 & !(1 << 7));
+}
+/// As our kernel has it, which has no use for `PCIDE`.
+const CR4: u64 = 0x0034_06f0;
+
+fn a_new_space(cr4: u64) {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let [even, odd] = [D0 | 3, (D0 + 0x1000) | 3];
+    // Two programs with tables of their own. And two of which the second one got the first one's table.
+    for (how, spaces) in [
+        ("another table", [(PML4, even), (OTHER, even)]),
+        ("the same table", [(PML4, even), (PML4, odd)]),
+    ] {
+        let ram = Ram::new();
+        ram.load(1);
+        ram.word(SH + shared::ROUNDS).store(TURNS, Relaxed);
+        ram.put(SH + shared::NEW_CR4, cr4);
+        for (at, (table, entry)) in (SH + shared::SPACES..).step_by(16).zip(spaces) {
+            ram.put(at, table);
+            ram.put(at + 8, entry);
+        }
+        let machine = Machine::new(ram);
+        let end = machine.run(&Run {
+            cpus: &[at!(new_space_0)],
+            host_retires: None,
+            must_be_0: &[],
+        });
+        let get = |at| machine.ram().word(SH + at).load(Relaxed);
+        let [loads, stores] = [shared::FAIL_A, shared::FAIL_B].map(get);
+        assert_eq!((end.why, get(shared::MET)), (None, TURNS), "{how}");
+        assert!(
+            (loads, stores) == (0, 0),
+            "it used a page that was gone: {loads} loads and {stores} stores in {TURNS} rounds, {how}"
+        );
+    }
 }

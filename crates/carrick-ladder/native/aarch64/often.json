@@ -1,0 +1,22 @@
+{
+  "program": "often",
+  "arch": "aarch64",
+  "program_sha256": "6b6e9d3e679e081addc5a9da76fbfc1a756dedc0e965e481667b2319491b0230",
+  "args": [
+    "2000"
+  ],
+  "brings": {
+    "often": "6b6e9d3e679e081addc5a9da76fbfc1a756dedc0e965e481667b2319491b0230"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 22,
+  "stdout_sha256": "23f5bc26b042ee317a3158437d0c9c3776420fdf1515e442f6ef85ef486f0142",
+  "stdout": "that was the last one\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

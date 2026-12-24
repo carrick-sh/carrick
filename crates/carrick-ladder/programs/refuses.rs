@@ -5,9 +5,11 @@
 //! have this call: whoever makes it hears ENOSYS, and so do all children. The call is a number. A program that prints
 //! the same as on a whole Linux hasn't looked at what the call answered.
 //!
-//! `refuses calls ...` says which calls the program makes. A second process hears of each one, lets it through, and
-//! writes its number the first time. That is a bit slower, and the program has a child more, so what it prints goes to
-//! `/dev/null`. After ten seconds nobody listens any more, and all further calls are refused: that ends it.
+//! `refuses calls ...` says which calls the program makes. A second process hears of each one, writes its number if it is
+//! new, and then lets it through. That is a bit slower, and the program has a child more, so what it prints goes to
+//! `/dev/null`. After 40 seconds nobody listens any more. Then the last line is `late`, and all further calls are refused:
+//! that ends it. `exit`, `exit_group` and `rt_sigreturn` always go through unheard. A signal can end the wait for the
+//! listener, and then the call isn't made: seccomp_unotify(2). Behind `rt_sigreturn` nothing would go on after that.
 //!
 //! Both use a filter of seccomp(2). A process needs no rights for one once it has given up getting new ones.
 
@@ -44,7 +46,9 @@ const fn number(x86: u64, arm: u64) -> u64 {
     }
 }
 const WRITE: u64 = number(1, 64);
+const RT_SIGRETURN: u64 = number(15, 139);
 const IOCTL: u64 = number(16, 29);
+const EXIT: u64 = number(60, 93);
 const CLOSE: u64 = number(3, 57);
 const CLONE: u64 = number(56, 220);
 const PRCTL: u64 = number(157, 167);
@@ -74,7 +78,7 @@ const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u64 = 1;
 
 /// Where the second process writes.
 const OUTPUT: u64 = 100;
-const SECONDS: u64 = 10;
+const SECONDS: u64 = 40;
 /// More than Linux has calls.
 const CALLS: usize = 1024;
 
@@ -117,19 +121,29 @@ struct Step(u16, u8, u8, u32);
 #[repr(C)]
 struct Filter(u16, *const Step);
 
-/// From now on `verdict` meets the call with this number, or every call.
+/// From now on `verdict` meets the call with this number. Without a number it meets every call but the three that nobody
+/// hears of.
 fn filter(only: Option<u32>, verdict: u32, flags: u64) -> u64 {
-    // Load the call's number. If it is another one, skip the verdict. Return.
-    let (number, others) = match only {
-        Some(number) => (number, 1),
-        None => (0, 0),
+    // Load the call's number. Go to the verdict or past it. Return.
+    let steps = match only {
+        Some(number) => [
+            Step(0x20, 0, 0, 0),
+            Step(0x15, 1, 2, number),
+            // Nobody gets here.
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            Step(0x06, 0, 0, verdict),
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ],
+        None => [
+            Step(0x20, 0, 0, 0),
+            Step(0x15, 3, 0, EXIT as u32),
+            Step(0x15, 2, 0, EXIT_GROUP as u32),
+            Step(0x15, 1, 0, RT_SIGRETURN as u32),
+            Step(0x06, 0, 0, verdict),
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ],
     };
-    let steps = [
-        Step(0x20, 0, 0, 0),
-        Step(0x15, 0, others, number),
-        Step(0x06, 0, 0, verdict),
-        Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
-    ];
     let filter = Filter(steps.len() as u16, steps.as_ptr());
     must(call(PRCTL, [PR_SET_NO_NEW_PRIVS, 1]));
     must(call(
@@ -153,6 +167,7 @@ fn listen(listener: u64) -> ! {
     loop {
         let left = [end.saturating_sub(seconds()), 0];
         if left[0] == 0 {
+            must(call(WRITE, [OUTPUT, b"late\n".as_ptr() as u64, 5]));
             exit(0)
         }
         // A `struct pollfd`: the descriptor, and that we want to read. It isn't there before the filter is.
@@ -178,17 +193,18 @@ fn listen(listener: u64) -> ! {
             continue;
         }
         let [id, _, asked, ..] = heard;
+        if !started {
+            started = true;
+        } else if let Some(seen @ false) = seen.get_mut(asked as u32 as usize) {
+            // Before the call may go on: after its last one the program ends, and takes this process with it.
+            *seen = true;
+            say(asked as u32)
+        }
         let answer = [id, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE << 32];
         call(
             IOCTL,
             [listener, SECCOMP_IOCTL_NOTIF_SEND, answer.as_ptr() as u64],
         );
-        if !started {
-            started = true
-        } else if let Some(seen @ false) = seen.get_mut(asked as u32 as usize) {
-            *seen = true;
-            say(asked as u32)
-        }
     }
 }
 /// Writes a number and a newline.

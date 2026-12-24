@@ -5,15 +5,18 @@
 )]
 use crate::{
     AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit, drain_here, last_words,
-    trace::{count, out, trace},
+    trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
-use carrick_mem::{Memory, Ref, Space, Sys};
+use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
-use carrick_wire::{Count, CrashRecord, Event, Out, check, must, stop, wrong};
+use carrick_wire::{
+    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
+    wrong,
+};
 use core::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
@@ -167,6 +170,32 @@ impl<A: Arch> Sys for Real<A> {
     fn count(what: Count) {
         count::<Self>(what)
     }
+    fn is_about(what: Doing) {
+        if cfg!(carrick_planted)
+            && let Some(errand) = errand::<A>()
+        {
+            errand.is(what)
+        }
+    }
+    fn notes(what: Noted) {
+        if cfg!(carrick_planted)
+            && let Some(errand) = errand::<A>()
+        {
+            errand.note(what)
+        }
+    }
+    fn step() {
+        if cfg!(debug_assertions) {
+            let steps = &Desk::<A>::here().steps;
+            steps.set(steps.get().saturating_add(1))
+        }
+    }
+}
+/// The running thread's. `None` if this CPU is on its own stack.
+fn errand<'a, A: Arch>() -> Option<&'a Errand> {
+    let seat = Desk::<A>::here().seat.get()?;
+    // SAFETY: the thread runs here and asks for itself, so it is there until it has the answer.
+    Some(unsafe { &seat.as_ref().thread::<A>().as_ref().errand })
 }
 // SAFETY: the lock is one real spinlock. A thread's `park` runs once its CPU is off its stack, and
 // `queue` puts it into the run queue, which gives it to one CPU. A CPU's list and clock are in its own
@@ -236,6 +265,16 @@ unsafe impl<A: Arch> Platform for Real<A> {
         };
         tries < 100 && A::cpu().pending.load(Relaxed) & !can_wait == 0
     }
+    fn stumbles(what: Stumble) -> bool {
+        cfg!(carrick_planted) && errand::<A>().is_some_and(|errand| errand.stumbles(what))
+    }
+    #[cfg(carrick_planted)]
+    fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
+        Self::notes(Noted::Queued);
+        let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
+        // SAFETY: it's the running thread's, which may sleep now.
+        unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }
+    }
 }
 
 /// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
@@ -247,12 +286,30 @@ impl<A: Arch> RawLock for KernelLock<A> {
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let desk = Desk::<A>::here();
-        if cfg!(debug_assertions) {
-            desk.checker.lets_go_on(desk)
-        }
         let lock: &SpinLock<Real<A>> = desk.cpu.ground.lock;
+        if !cfg!(debug_assertions) {
+            // SAFETY: the caller's.
+            return unsafe { lock.hold_with(|_| spin_loop(), f) };
+        }
+        desk.checker.lets_go_on(desk);
+        let has_noted = Cell::new(false);
+        let relax = |_| {
+            if !has_noted.get() {
+                has_noted.set(desk.checker.notes_who_has_it(desk))
+            }
+            spin_loop()
+        };
+        let f = || {
+            desk.checker.takes_it(desk);
+            desk.steps.set(0);
+            let r = f();
+            let few = desk.steps.get() <= STEPS_IN_ONE_HOLD;
+            check(few, "LOCK: too many steps in one hold");
+            desk.checker.lets_go_of_it();
+            r
+        };
         // SAFETY: the caller's.
-        unsafe { lock.hold_with(|_| spin_loop(), f) }
+        unsafe { lock.hold_with(relax, f) }
     }
 }
 
@@ -563,21 +620,52 @@ impl RunQueue {
 /// looks at: the threads' words, the gates with their queues and nodes, what the personalities keep, and the
 /// CPUs' counts of waiting objects. All of that is changed by a CPU that runs kernel code, and each such change
 /// takes the kernel's lock. So the lock is where a checked build notices a CPU that went on.
-pub(crate) struct Checker(AtomicU32);
+///
+/// It also knows who has the lock: [`Event::WaitsForLock`].
+pub(crate) struct Checker {
+    looks: AtomicU32,
+    has_lock: AtomicU64,
+}
+/// So many bits of [`Checker::has_lock`] are for the CPU, and the others for how many notes it had made.
+const CPU_BITS: u32 = 16;
 impl Checker {
+    /// This CPU has the kernel's lock now, and carries out something for a thread. What it does for itself, between two threads,
+    /// belongs to nobody.
+    fn takes_it<A: Arch>(&self, desk: &Desk<A>) {
+        if desk.cpu.thread.get() != 0 {
+            let cpu = u64::from(desk.cpu.id().0) + 1;
+            let notes = noted::<Real<A>>() << CPU_BITS;
+            self.has_lock.store(notes | cpu, Relaxed)
+        }
+    }
+    fn lets_go_of_it(&self) {
+        if !wrong!(TheLastOneStillHasTheLock) {
+            self.has_lock.store(0, Relaxed)
+        }
+    }
+    /// This CPU waits for the lock. Has it noted who has it?
+    fn notes_who_has_it<A: Arch>(&self, desk: &Desk<A>) -> bool {
+        let who = self.has_lock.load(Relaxed);
+        let cpu = who & ((1 << CPU_BITS) - 1);
+        if cpu == 0 || desk.cpu.thread.get() == 0 {
+            return false;
+        }
+        trace::<Real<A>>(Event::WaitsForLock, cpu - 1, who >> CPU_BITS);
+        true
+    }
     fn begin(&self, cpu: CpuId) {
-        self.0.store(cpu.0 + 1, Relaxed)
+        self.looks.store(cpu.0 + 1, Relaxed)
     }
     /// Whoever goes on from here comes after all that the check has looked at.
     fn end(&self) {
-        self.0.store(0, Release)
+        self.looks.store(0, Release)
     }
     fn at_work(&self) -> bool {
-        self.0.load(Acquire) != 0
+        self.looks.load(Acquire) != 0
     }
     /// For a CPU that is about to take the kernel's lock.
     fn lets_go_on<A: Arch>(&self, desk: &Desk<A>) {
-        let by = self.0.load(Relaxed);
+        let by = self.looks.load(Relaxed);
         check(
             by == 0 || by == desk.cpu.id().0 + 1 || desk.asks.get(),
             "IDLE: a CPU goes on while another one looks at everything",
@@ -594,6 +682,9 @@ enum Left {
     },
     /// It could go on, but others are ready too. So it goes behind them.
     GivesWay,
+    /// The same, for a test. It goes behind everybody even if it's [prompt](Thread::is_prompt).
+    #[cfg(carrick_planted)]
+    StepsBack,
     /// For good.
     Gone,
 }
@@ -709,7 +800,11 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     {
         count::<Real<A>>(Count::Wake);
         trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
-        A::wake(cpu)
+        A::wake(cpu);
+        if wrong!(EachWakeTwice) {
+            count::<Real<A>>(Count::Wake);
+            A::wake(cpu)
+        }
     }
 }
 
@@ -780,6 +875,10 @@ pub(crate) struct Desk<A: Arch> {
     own: Cell<SavedSp>,
     /// How the last thread left.
     left: Cell<Option<Left>>,
+    /// Since this CPU took the lock. Only a checked kernel counts them.
+    ///
+    /// Bare: a count of steps.
+    steps: Cell<u32>,
 }
 impl<A: Arch> Desk<A> {
     /// # Safety
@@ -801,6 +900,7 @@ impl<A: Arch> Desk<A> {
             seat: Cell::new(None),
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
+            steps: Cell::new(0),
         };
         // SAFETY: the caller's.
         unsafe {
@@ -851,6 +951,17 @@ impl<A: Arch> Desk<A> {
                     }
                     None
                 }
+                #[cfg(carrick_planted)]
+                Left::StepsBack => {
+                    // SAFETY: as above.
+                    let wakes = unsafe {
+                        seat.as_ref().state.set(SeatState::Saved);
+                        self.queue
+                            .with(&mut at, |queue, _| queue.put(seat, Joins::AtTheEnd))
+                    };
+                    wakes.into_iter().for_each(A::wake);
+                    None
+                }
                 Left::Gone => {
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
@@ -897,7 +1008,7 @@ impl<A: Arch> Desk<A> {
                 count::<Real<A>>(Count::Switch);
                 return Ok(seat);
             }
-            // Nobody interrupts a CPU for a flush that has no space. And its last one may end now.
+            // No program's flush interrupts a CPU that has no space. And its last one may end now.
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
@@ -996,6 +1107,11 @@ impl<A: Arch> Desk<A> {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
         }
+        if let Some(test) = stumbling()
+            && kernel.is_empty(&mut idle.at())
+        {
+            test.is_quiet()
+        }
     }
     /// Returns once the thread has left this CPU again.
     ///
@@ -1018,6 +1134,8 @@ impl<A: Arch> Desk<A> {
         {
             // SAFETY: the thread has a count on it, for as long as it says so.
             unsafe { self.cpu.enter(space) }
+        } else if wrong!(TheKernelsOwnThreadGivesItBack) {
+            drop(self.cpu.space.take())
         }
         trace::<Real<A>>(Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.

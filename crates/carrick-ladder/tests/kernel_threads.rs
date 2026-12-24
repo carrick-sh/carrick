@@ -31,6 +31,10 @@ fn two_threads_pass_a_token() {
     assert!(asleep.min(awake) > 1_000, "they never met in between");
 }
 #[test]
+fn a_sleeping_cpu_is_woken_once() {
+    passes("a_sleeping_cpu_is_woken_once", 10_000);
+}
+#[test]
 fn a_load_that_fails_ends_the_process() {
     passes("a_load_that_fails_ends_the_process", 1_000);
 }

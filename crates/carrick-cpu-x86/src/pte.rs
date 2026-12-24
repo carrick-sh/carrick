@@ -11,7 +11,7 @@ pub(crate) const NO_EXECUTE: u64 = 1 << 63;
 /// One of the bits that the CPU leaves to the kernel. It tells a page from a table, which look the
 /// same to the CPU.
 const PAGE_ENTRY: u64 = 1 << 9;
-const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+pub(crate) const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 /// How this CPU writes an [`Entry`].
 pub struct Pte;

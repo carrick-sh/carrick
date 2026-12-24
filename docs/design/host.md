@@ -673,7 +673,7 @@ The guest checks replies too: a count is clamped to what was asked for.
 
 - that containers in one machine are safe from each other if the guest kernel is broken: use two machines;
 - that files a guest wrote are safe to follow: a guest may leave a link to `/etc/passwd` in a shared directory;
-- protection from timing side channels;
+- protection from side channels, by time or by what a CPU does ahead of itself (Meltdown, Spectre): use one machine for each level of trust;
 - that a hypervisor or carrick bug stays contained: the machine shares the embedder's process, so put it in a helper process if that matters.
 
 None of this has had a security review. Until it has, the rule stands: don't run untrusted code.

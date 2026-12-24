@@ -181,6 +181,17 @@ fn is_full(writing_end: u64) -> bool {
         [&raw const asked as u64, 1, no_time.as_ptr() as u64],
     )) == 0
 }
+/// Until the child is in its write, and waits for this process to read.
+fn until_it_waits(child: u64, writing_end: u64) {
+    const WNOHANG: u64 = 1;
+    while !is_full(writing_end) {
+        // If it has ended, it never will.
+        if call(WAIT4, [child, 0, WNOHANG]) != 0 {
+            exit(1)
+        }
+        call(SCHED_YIELD, []);
+    }
+}
 fn how_it_ended(words: &[u8], end: u32) {
     match end & 0x7f {
         0 => say(words, (end >> 8).into()),
@@ -200,10 +211,7 @@ fn a_writer_waits() {
         say(b"a write of 131072 answers ", write(ends[1], memory()));
         exit(0)
     }
-    // Now the child is in its write, and waits for this process to read.
-    while !is_full(ends[1]) {
-        call(SCHED_YIELD, []);
-    }
+    until_it_waits(child, ends[1]);
     close(ends[1]);
     let mut len = 0;
     let mut right = true;
@@ -327,10 +335,7 @@ fn the_reader_goes(ignores: bool, waits: bool) {
         exit(0)
     }
     if waits {
-        // Now the child is in its write, and waits for this process to read.
-        while !is_full(ends[1]) {
-            call(SCHED_YIELD, []);
-        }
+        until_it_waits(child, ends[1]);
     }
     close(ends[0]);
     close(ends[1]);

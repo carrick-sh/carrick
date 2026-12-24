@@ -2,8 +2,8 @@
 //! Linux gives to the same program.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{AuxKey, Features, FirstStack, Payload, Program, Word};
-use carrick_wire::Cursor;
+use carrick_linux_abi::{AuxKey, Ends, FirstStack, Program, Told, Word};
+use carrick_wire::{Cursor, Racy};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString},
@@ -42,7 +42,7 @@ impl Stack {
         self.from(at).text().expect("it ends").to_owned()
     }
     /// Follows every pointer, and wants the strings to lie end to end in this order, because some programs
-    /// write a new title over all of them.
+    /// write a new title over all of them. The path is the last, and behind it there are 8 zeros up to the end of a page.
     fn read(&self) -> Found {
         let mut at = self.from(self.sp);
         let count: u64 = at.take().unwrap();
@@ -67,6 +67,13 @@ impl Stack {
             // An `Aux`, but nobody else ever wants to know its number.
             let (key, value): (AuxKey, u64) = (at.take().unwrap(), at.take().unwrap());
             if key == AuxKey::NULL {
+                let path = aux[&AuxKey::EXECFN.0];
+                assert_eq!(path, next.unwrap_or(path), "a gap before the path");
+                let mut behind = self.from(path);
+                behind.text().expect("it ends");
+                assert_eq!(behind.rest(), [0; 8], "behind the path");
+                let end = self.sp + self.bytes.len() as u64;
+                assert_eq!(end % P, 0, "something is above it");
                 return Found { args, env, aux };
             }
             assert_eq!(aux.insert(key.0, value), None, "{key:?} is there twice");
@@ -74,29 +81,73 @@ impl Stack {
     }
 }
 
-/// The stack that we make, at `sp`, for a CPU that `can` do this.
-fn ours(
-    file: &[u8],
-    args: &[&CStr],
-    env: &[&CStr],
-    can: Option<u32>,
-    random: [u8; 16],
+/// A program's memory, and where the strings come from.
+struct Memory<'a> {
+    strings: &'a [u8],
+    /// No more than so many at once.
+    pieces: usize,
     sp: u64,
-) -> Stack {
+    /// `None` if nobody has written there yet.
+    bytes: Vec<Option<u8>>,
+}
+impl Ends for Memory<'_> {
+    type Error = ();
+    fn next(&mut self, into: &mut [u8]) -> Result<usize, ()> {
+        let n = into.len().min(self.pieces).min(self.strings.len());
+        let (now, later) = self.strings.split_at(n);
+        into[..n].copy_from_slice(now);
+        self.strings = later;
+        Ok(n)
+    }
+    fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), ()> {
+        let mut bytes = vec![0; piece.len()];
+        piece.copy_to(&mut bytes);
+        let from = to.get().checked_sub(self.sp).expect("below the stack") as usize;
+        let there = self.bytes.get_mut(from..from + bytes.len());
+        for (there, byte) in there.expect("behind the stack").iter_mut().zip(bytes) {
+            assert_eq!(there.replace(byte), None, "it's written twice");
+        }
+        Ok(())
+    }
+}
+const PATH: &CStr = c"/bin/a path";
+const RANDOM: [u8; 16] = *b"sixteen of these";
+/// The stack that we make for a CPU that `can` do this, if `strings` come where `told` was said.
+fn made(file: &[u8], told: Told, strings: &[u8], pieces: usize, can: Option<u32>) -> Stack {
+    let program = Program::parse(file, OURS).ok().unwrap();
     let can = can.map(|can| Word::from(u64::from(can)));
-    let mut payload = vec![0; Payload::len(args, env, file).unwrap()];
-    Payload::write(Features::default(), args, env, file, &mut payload).unwrap();
-    let payload = Payload::read(&payload).unwrap();
-    let program = Program::parse(payload.program, OURS).ok().unwrap();
-    let first = FirstStack::new(&payload, &program, PLATFORM, can, random).unwrap();
-    let mut bytes = Vec::new();
-    let write = first.write(UserVa::new(sp).unwrap(), |piece| {
-        bytes.extend_from_slice(piece);
-        Ok::<_, ()>(())
-    });
-    assert_eq!(write, Ok(()));
-    assert_eq!(bytes.len(), first.len(), "`len` and `write` don't agree");
+    let first = FirstStack::new(told, PATH, &program, PLATFORM, can, RANDOM).unwrap();
+    // It ends where a page does.
+    let sp = 0x7000_0000 - first.len() as u64;
+    let mut memory = Memory {
+        strings,
+        pieces,
+        sp,
+        bytes: vec![None; first.len()],
+    };
+    assert_eq!(first.write(UserVa::new(sp).unwrap(), &mut memory), Ok(()));
+    let bytes: Option<Vec<u8>> = memory.bytes.into_iter().collect();
+    let bytes = bytes.expect("some of it is never written");
     Stack { sp, bytes }
+}
+/// The stack that we make for a CPU that `can` do this.
+fn ours(file: &[u8], args: &[&CStr], env: &[&CStr], can: Option<u32>) -> Stack {
+    let strings = args.iter().chain(env);
+    let strings: Vec<u8> = strings
+        .flat_map(|text| text.to_bytes_with_nul())
+        .copied()
+        .collect();
+    let told = Told {
+        args: args.len(),
+        env: env.len(),
+        bytes: strings.len(),
+    };
+    let stack = made(file, told, &strings, usize::MAX, can);
+    for pieces in [1, 100] {
+        let same = made(file, told, &strings, pieces, can);
+        assert!(same.bytes == stack.bytes, "in pieces of {pieces}");
+    }
+    stack
 }
 
 /// A program that writes its `sp`, and then everything from there on, up to the end of each page, until Linux
@@ -143,7 +194,6 @@ fn dumper(first: u64, more: &[Segment]) -> Vec<u8> {
 /// Whatever the strings are, a program can read them, and the rest is where its own keys say.
 #[test]
 fn a_program_can_read_its_first_stack() {
-    let random = *b"sixteen of these";
     let texts: Vec<CString> = (0..40)
         .map(|n| CString::new(vec![b'a' + n as u8 % 26; n * n % 37]).unwrap())
         .collect();
@@ -153,7 +203,7 @@ fn a_program_can_read_its_first_stack() {
             let args: Vec<&CStr> = texts[..args].iter().map(|t| &**t).collect();
             let env: Vec<&CStr> = texts[20..20 + env].iter().map(|t| &**t).collect();
             let can = env.len().is_multiple_of(2).then_some(0x1234_5678);
-            let stack = ours(&file, &args, &env, can, random, 0x7000_0000);
+            let stack = ours(&file, &args, &env, can);
             assert_eq!(stack.bytes.len() % 16, 0);
             let found = stack.read();
             let empty = [c""];
@@ -161,12 +211,46 @@ fn a_program_can_read_its_first_stack() {
             assert!(found.args.iter().map(|t| &**t).eq(args.iter().copied()));
             assert!(found.env.iter().map(|t| &**t).eq(env.iter().copied()));
             let aux = |key: AuxKey| found.aux[&key.0];
-            assert_eq!(stack.from(aux(AuxKey::RANDOM)).bytes(16), Some(&random[..]));
+            assert_eq!(stack.from(aux(AuxKey::RANDOM)).bytes(16), Some(&RANDOM[..]));
             assert_eq!(&*stack.text(aux(AuxKey::PLATFORM)), PLATFORM);
+            assert_eq!(&*stack.text(aux(AuxKey::EXECFN)), PATH);
             let headers = AT + HEADER as u64;
             assert_eq!(aux(AuxKey::PHDR), headers, "where its headers are");
             let says = found.aux.get(&AuxKey::HWCAP.0);
             assert_eq!(says.copied(), can.map(u64::from));
+        }
+    }
+}
+/// A program that calls `execve` can change its strings after they have been counted. Whatever comes then, and however much
+/// of it: nothing is written anywhere else or twice, or left as it was, and each pointer leads to a string that ends.
+/// [`Stack::from`] and [`Memory`] look for all that.
+#[test]
+fn strings_that_change_meanwhile_do_no_harm() {
+    let file = dumper(0, &[]);
+    let three = |n: usize| (0..6).map(move |i| [0, b'a', b'b'][n / 3usize.pow(i) % 3]);
+    let changed = (0..3usize.pow(6)).map(three);
+    for strings in changed {
+        let strings: Vec<u8> = strings.collect();
+        for (args, env) in (0..16).map(|n| (n / 4, n % 4)) {
+            for bytes in args + env..=9 {
+                let told = Told { args, env, bytes };
+                if args + env == 0 && bytes > 0 {
+                    continue; // No string has a byte.
+                }
+                let can = env.is_multiple_of(2).then_some(1);
+                let stack = made(&file, told, &strings, 4, can);
+                let mut at = stack.from(stack.sp);
+                let count: u64 = at.take().unwrap();
+                assert_eq!(count, args.max(1) as u64);
+                for n in [args.max(1), env] {
+                    for _ in 0..n {
+                        let there: u64 = at.take().unwrap();
+                        assert_ne!(there, 0, "{told:?} of {strings:?}");
+                        stack.text(there);
+                    }
+                    assert_eq!(at.take::<u64>(), Some(0), "{told:?} of {strings:?}");
+                }
+            }
         }
     }
 }
@@ -181,7 +265,7 @@ fn a_moved_program_hears_where_it_is() {
         let file = file(&header, &[whole], &dumps());
         let program = Program::parse(&file, OURS).map(|program| program.entry.get());
         let entry = program.ok()?;
-        let aux = ours(&file, &[], &[], None, [7; 16], 0x7000_0000).read().aux;
+        let aux = ours(&file, &[], &[], None).read().aux;
         assert_eq!(aux[&AuxKey::ENTRY.0], entry, "its first instruction");
         let headers = entry - P + HEADER as u64;
         assert_eq!(aux[&AuxKey::PHDR.0], headers, "its headers");
@@ -237,7 +321,6 @@ mod linux {
         (28, "AT_RSEQ_ALIGN"),
         (29, "AT_HWCAP3"),
         (30, "AT_HWCAP4"),
-        (31, "AT_EXECFN"),
         (33, "AT_SYSINFO_EHDR"),
         (51, "AT_MINSIGSTKSZ"),
     ];
@@ -251,7 +334,7 @@ mod linux {
     /// The same program, with the same strings, finds the same.
     fn compare(name: &str, file: &[u8], args: &[&CStr], env: &[&CStr]) {
         let real = on_linux(file, args, env);
-        let ours = ours(file, args, env, this_cpu_can(), [7; 16], 0x7000_0000);
+        let ours = ours(file, args, env, this_cpu_can());
         assert_eq!([real.sp % 16, ours.sp % 16], [0, 0], "{name}");
         let (linux, we) = (real.read(), ours.read());
         assert_eq!((&we.args, &we.env), (&linux.args, &linux.env), "{name}");
@@ -260,6 +343,15 @@ mod linux {
             match AuxKey(key) {
                 AuxKey::RANDOM => assert!(real.from(theirs).bytes(16).is_some()),
                 AuxKey::PLATFORM => assert_eq!(ours.text(value), real.text(theirs)),
+                AuxKey::EXECFN => {
+                    assert_eq!(&*ours.text(value), PATH);
+                    // As `run` has written it. A file without a name has a path all the same.
+                    let theirs = real.text(theirs);
+                    assert!(
+                        theirs.as_bytes().starts_with(b"/proc/self/fd/"),
+                        "{theirs:?}"
+                    )
+                }
                 // On Linux it's whoever runs this test, and here it's root.
                 AuxKey::UID | AuxKey::EUID | AuxKey::GID | AuxKey::EGID => assert_eq!(value, 0),
                 key => assert_eq!(value, theirs, "{name}: {key:?}"),
@@ -308,7 +400,7 @@ mod linux {
         let one_more = long(most + 1);
         let linux = run(&file, &[c"p", &one_more], &[]);
         assert_eq!(linux.unwrap_err().raw_os_error(), Some(libc::E2BIG));
-        let found = ours(&file, &[c"p", &one_more], &[], None, [7; 16], 0x7000_0000).read();
+        let found = ours(&file, &[c"p", &one_more], &[], None).read();
         assert_eq!(found.args, [c"p", &one_more]);
     }
 

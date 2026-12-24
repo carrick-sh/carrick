@@ -1,0 +1,39 @@
+{
+  "program": "futexrealtime",
+  "arch": "x86_64",
+  "program_sha256": "e8097775f2b8536e74fa588c1b56e5531a97b0952c57faa90e27b7fe475f6ad6",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 43,
+  "stdout_sha256": "ff7b337f09d6ea9432cd9bd6e671642c15ffaaf85ce49f9bec75bae80c25f6d4",
+  "stdout": "timed_out=true\nblocked_until_deadline=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      202
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

@@ -2,6 +2,7 @@
 mod args;
 mod descriptors;
 mod door;
+mod exec;
 mod family;
 mod files;
 mod linux;
@@ -16,6 +17,7 @@ carrick_wire::mistakes_of!(
     args,
     descriptors,
     door,
+    exec,
     family,
     files,
     linux,
