@@ -62,6 +62,28 @@ fn names(at: &mut At<'_, Top>, files: &Files<Fake>, all: &[File]) -> Vec<(u32, u
     };
     files.table.with(at, table)
 }
+fn fill(at: &mut At<'_, Top>, files: &Files<Fake>, fd: Fd, file: File, closes: CloseOnExec) {
+    files.fill(at, [(fd, Descriptor { file, closes })].into_iter())
+}
+/// As `pipe2` does it. In `make`, both numbers are nobody else's.
+fn open_two(
+    at: &mut At<'_, Top>,
+    files: &Files<Fake>,
+    make: impl FnOnce(&mut At<'_, Top>, [Fd; 2]) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    files.open_new(
+        at,
+        |at| at,
+        from(0),
+        |at, both| {
+            make(at, both)?;
+            Ok([KEEPS, CLOSES].map(|closes| Descriptor {
+                file: null(at),
+                closes,
+            }))
+        },
+    )
+}
 fn drain(at: &mut At<'_, Top>) {
     own_errands(&mut at.lend())
 }
@@ -222,6 +244,8 @@ fn each_number_is_the_lowest() {
             let (mut files, _all) = with_files(at, 1);
             // The first number stays open, for `dup`.
             let mut open = BTreeSet::from([0]);
+            // Taken as well, and no program can use them.
+            let mut reserved: Vec<Fd> = vec![];
             let mut seed = 1u32;
             let mut any = |below: u32| {
                 // From Knuth: a full period, and its high bits are good enough.
@@ -230,10 +254,12 @@ fn each_number_is_the_lowest() {
             };
             for step in 0..STEPS {
                 let n = any(16);
-                match any(12) {
+                let is_reserved = reserved.contains(&fd(n));
+                match any(15) {
                     0..5 => {
                         let start = if any(2) == 0 { 0 } else { n };
-                        let want = (start..16).find(|n| !open.contains(n));
+                        let taken = |n: &u32| open.contains(n) || reserved.contains(&fd(*n));
+                        let want = (start..16).find(|n| !taken(n));
                         let got = files.dup(at, fd(0), from(start), CloseOnExec(any(8) == 0));
                         let got = got.ok().map(Fd::get);
                         assert_eq!(got, want, "the lowest from {start}, step {step}");
@@ -243,13 +269,34 @@ fn each_number_is_the_lowest() {
                         assert_eq!(files.close(at, fd(n)).is_ok(), open.remove(&n));
                     }
                     9 => {
-                        assert!(files.dup_over(at, fd(0), fd(n), LIMIT, KEEPS).is_ok());
-                        open.insert(n);
+                        let got = files.dup_over(at, fd(0), fd(n), LIMIT, KEEPS);
+                        if is_reserved {
+                            assert_eq!(got, Err(Errno::EBUSY), "over {n}, step {step}")
+                        } else {
+                            assert_eq!(got, Ok(fd(n)));
+                            open.insert(n);
+                        }
                     }
-                    10 => files = files.copy_for_a_child(at).expect("memory"),
+                    10 => {
+                        files = files.copy_for_a_child(at).expect("memory");
+                        reserved.clear()
+                    }
                     11 => {
                         open.retain(|n| files.closes_on_exec(at, fd(*n)) == Ok(KEEPS));
                         files.close_for_exec(at);
+                    }
+                    12 => reserved.extend(files.reserve(at, from(n))),
+                    13 => {
+                        if let Some(one) = reserved.pop() {
+                            let file = files.get(at, fd(0)).expect("it stays open");
+                            fill(at, &files, one, file, KEEPS);
+                            open.insert(one.get());
+                        }
+                    }
+                    14 => {
+                        if let Some(one) = reserved.pop() {
+                            files.give_back(at, [one].into_iter())
+                        }
                     }
                     _ => {}
                 }
@@ -640,4 +687,110 @@ fn a_range_is_closed_or_marked() {
             drain(at)
         })
     })
+}
+
+/// Linux 7.0 on x86-64 says the same of a number whose `open` of a FIFO still waits, in a forked child too.
+#[test]
+fn a_reserved_number_is_nobodys() {
+    alone("descriptors::tests::a_reserved_number_is_nobodys", || {
+        on(1, |_, at| {
+            const BAD: Option<Errno> = Some(Errno::EBADF);
+            let (files, all) = with_files(at, 2);
+            let one = files.reserve(at, from(0)).expect("there are more");
+            assert_eq!(one, fd(2));
+            let next = files.dup(at, fd(0), from(0), KEEPS);
+            assert_eq!(next, Ok(fd(3)), "past a reserved number");
+            assert_eq!(files.close(at, fd(2)).err(), BAD, "close of a reserved one");
+            assert_eq!(files.get(at, fd(2)).err(), BAD);
+            assert_eq!(files.closes_on_exec(at, fd(2)).err(), BAD);
+            assert_eq!(files.set_closes_on_exec(at, fd(2), CLOSES).err(), BAD);
+            let mut over = |old, new| files.dup_over(at, fd(old), fd(new), LIMIT, KEEPS);
+            assert_eq!(over(0, 2), Err(Errno::EBUSY), "dup2 onto a reserved one");
+            assert_eq!(over(2, 2).err(), BAD);
+            assert_eq!(over(2, 1).err(), BAD);
+
+            let child = files.copy_for_a_child(at).expect("memory");
+            let two = [(0, 0), (1, 1), (3, 0)];
+            assert_eq!(names(at, &child, &all), two);
+            let lowest = child.dup(at, fd(1), from(0), KEEPS);
+            assert_eq!(lowest, Ok(fd(2)), "it's free in a child");
+
+            // Whoever closes everything leaves it alone.
+            let range = FdRange {
+                first: fd(1),
+                last: fd(9),
+            };
+            let only_on_exec = false;
+            files.close_range(at, range, CloseRangeFlags { only_on_exec });
+            files.close_for_exec(at);
+            let file = files.get(at, fd(0)).expect("it's open");
+            fill(at, &files, one, file, CLOSES);
+            assert_eq!(names(at, &files, &all), [(0, 0), (2, 0)]);
+            assert_eq!(files.closes_on_exec(at, fd(2)), Ok(CLOSES));
+        })
+    })
+}
+/// The calls of pipe2(2) on real Linux: two numbers or none, and both are free again if the place for them is bad.
+#[test]
+fn two_numbers_or_none() {
+    alone("descriptors::tests::two_numbers_or_none", || {
+        on(1, |_, at| {
+            let (files, _all) = with_files(at, 14);
+            for _ in 0..2 {
+                let bad = open_two(at, &files, |_, both| {
+                    assert_eq!(both, [fd(14), fd(15)], "both are free again");
+                    Err(Errno::EFAULT)
+                });
+                assert_eq!(bad, Err(Errno::EFAULT), "both are free again");
+            }
+            assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(14)));
+            let one_free = open_two(at, &files, |_, _| panic!("there's only one"));
+            assert_eq!(one_free, Err(Errno::EMFILE));
+            assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(15)));
+            for n in [3, 7] {
+                assert_eq!(files.close(at, fd(n)), Ok(()));
+            }
+            let two = open_two(at, &files, |_, both| {
+                assert_eq!(both, [fd(3), fd(7)]);
+                Ok(())
+            });
+            assert_eq!(two, Ok(()));
+            assert_eq!(files.closes_on_exec(at, fd(3)), Ok(KEEPS));
+            assert_eq!(files.closes_on_exec(at, fd(7)), Ok(CLOSES));
+        })
+    })
+}
+/// One CPU opens two files, and its call fails. Meanwhile another one closes both numbers, and opens a file of its own. That
+/// one stays. With `open` twice and `close` to undo it, it was gone.
+#[test]
+fn an_undone_call_closes_no_strangers_file() {
+    alone(
+        "descriptors::tests::an_undone_call_closes_no_strangers_file",
+        || {
+            let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
+            on(2, |cpu, at| {
+                if cpu == 0 {
+                    let undone = open_two(at, &shared, |_, both| {
+                        assert_eq!(both, [fd(0), fd(1)]);
+                        come(&meeting);
+                        come(&meeting);
+                        Err(Errno::EFAULT)
+                    });
+                    assert_eq!(undone, Err(Errno::EFAULT));
+                    assert!(shared.get(at, fd(2)).is_ok(), "the stranger's file");
+                    assert_eq!(shared.dup(at, fd(2), from(0), KEEPS), Ok(fd(0)));
+                    shared.close_all(at)
+                } else {
+                    come(&meeting);
+                    for n in [0, 1] {
+                        let gone = shared.close(at, fd(n));
+                        assert_eq!(gone, Err(Errno::EBADF), "a stranger closes it")
+                    }
+                    let file = null(at);
+                    assert_eq!(shared.open(at, file, from(0), KEEPS), Ok(fd(2)));
+                    come(&meeting)
+                }
+            })
+        },
+    )
 }

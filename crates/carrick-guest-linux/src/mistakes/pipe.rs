@@ -14,8 +14,6 @@ carrick_wire::mistakes! {
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
-    /// `pipe2` answers EMFILE or EFAULT, and a number is taken all the same.
-    ABadPlaceKeepsTheNumbers => ["carrick-ladder a_pipe_that_fails_leaves_no_number" says "nobody has a number"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
     PipeForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
     /// Once the last writer has gone, readers don't get what it has written.

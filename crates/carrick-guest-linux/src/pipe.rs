@@ -21,7 +21,7 @@
 //! `model.rs` tries this in every order. `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
     CpuOf, LinuxRegs, Place, arguments,
-    descriptors::{FileFlags, OpenFile, What},
+    descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
     write,
@@ -546,8 +546,7 @@ where
     };
     new_pipe(cx, me, args.to.read(), closes, both)
 }
-/// Both descriptors or none. If the second one can't be, the first is closed again. Another thread could see it meanwhile,
-/// close it and get the number for a file of its own, so this has to change before a process has two of them (#4653).
+/// Both descriptors or none. Nobody can use the numbers before the program has them in its memory.
 fn new_pipe<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -555,26 +554,27 @@ fn new_pipe<S: Sys>(
     closes: CloseOnExec,
     both: FileFlags,
 ) -> Result<(), Early> {
-    let (linux, open) = (me.process.linux, &me.process.files.open);
-    let (reading, writing) = linux.pipes.open(&mut cx.at)?;
-    let mut end = |what, access| {
-        let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
-        file.change_flags(&mut cx.at, |flags| *flags = both);
-        Ok::<_, Early>(open.open(&mut cx.at, file, files::from(Fd::STDIN), closes)?)
-    };
-    let first = end(What::Reading(reading), Access::Read)?;
-    let second = end(What::Writing(writing), Access::Write);
-    let done = second.and_then(|second| {
-        let put = to.put(cx, [first, second].map(FdWord::from));
-        if put.is_err() && !wrong!(ABadPlaceKeepsTheNumbers) {
-            open.close(&mut cx.at, second)?
-        }
-        Ok(put?)
-    });
-    if done.is_err() && !wrong!(ABadPlaceKeepsTheNumbers) {
-        open.close(&mut cx.at, first)?
-    }
-    done
+    let (linux, numbers) = (me.process.linux, files::from(Fd::STDIN));
+    let open = &me.process.files.open;
+    open.open_new(
+        cx,
+        |cx| &mut cx.at,
+        numbers,
+        |cx, fds| {
+            let (reading, writing) = linux.pipes.open(&mut cx.at)?;
+            let mut end = |what, access| {
+                let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
+                file.change_flags(&mut cx.at, |flags| *flags = both);
+                Ok::<_, Early>(Descriptor { file, closes })
+            };
+            let ends = [
+                end(What::Reading(reading), Access::Read)?,
+                end(What::Writing(writing), Access::Write)?,
+            ];
+            to.put(cx, fds.map(FdWord::from))?;
+            Ok(ends)
+        },
+    )
 }
 
 #[cfg(test)]

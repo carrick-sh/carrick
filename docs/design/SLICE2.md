@@ -604,7 +604,7 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 **For slice 5: a stop must end the wait in the line,** as a signal does, and the program lines up again when it goes on. Otherwise a stopped program would be the first in line, and hold up those behind it. On Linux it holds up nobody. That is the rest of #4662.
 
-- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread: another one could see the number, close it, and get it for a file of its own. So #4653, a number that is reserved first, has to come before `clone` makes threads.
+- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. So `pipe2` reserves both numbers first (`Files::open_new`, #4653). They are free again whenever it fails, also if its thread is killed.
 - `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. Not written yet, so they count as an unwritten case, and every pipe has 16 pages. `pages` asks for them.
 - `O_DIRECT` is an unwritten case.
 - **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
@@ -633,7 +633,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 - `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
 - `a_pipe_that_fails_leaves_no_number`.
 
-*Planted:* `ABadPlaceKeepsTheNumbers` and `PipeForgetsItsFlags`. On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2 and the pipe's size.
+*Planted:* `PipeForgetsItsFlags`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2 and the pipe's size.
 
 *Done when* they pass, and the count holds a million times.
 
