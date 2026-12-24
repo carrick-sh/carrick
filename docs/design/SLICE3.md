@@ -12,9 +12,9 @@
 | *(traced)* | I ran the programs on real Linux with `strace`. x86-64, Linux 7.0.14 |
 | *(asked)* | I asked the same Linux with a small program of my own |
 | *(inferred)* | I concluded it, and nobody has tried it |
-| *(record: NAME)* | 3.0 has asked, on 6.12 for x86-64 and on 7.0 for arm64. The answer is in the record with this name, in `native/recorded-only`, and a test asks Linux again in every run |
+| *(record)* | Nobody has asked yet. 3.0 does |
 
-Everything that was traced or asked comes from **7.0.14 on x86-64 only**. Carrick answers like 6.12 where they differ, and I couldn't ask 6.12, nor any arm64 machine. So 3.0 has asked both again, and its records decide. **I built nothing, so no signature here has been compiled.** That is what 3.1 is for.
+Everything that was traced or asked comes from **7.0.14 on x86-64 only**. Carrick answers like 6.12 where they differ, and I couldn't ask 6.12, nor any arm64 machine. So 3.0 asks both again, before anybody builds on it. **I built nothing, so no signature here has been compiled.** That is what 3.1 is for.
 
 ## 1. What will work
 
@@ -63,7 +63,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 - **Start from `main`,** when what the table says has landed. Before that you can write against 3.1's stubs, in a draft.
 - **`todo!("3.4")`** stands where piece 3.4 will go. The crates deny `todo!` elsewhere, so each of these has `#[expect(clippy::todo, reason = "3.4")]`. When a piece lands, none is left with its number.
 - **Tests come in three kinds:** in an ordinary process; on the fake CPU, which runs the real kernel's code without a hypervisor; and on KVM and a Mac. Each piece says which. A name in `code letters` under *Tests* is a test to write, and under *Planted* a mistake to plant with `wrong!`. A program such as `paths` is one of 3.0's.
-- **The answers of real Linux** are in 3.0's records. The record decides, and not the text here. If a record and the text disagree, follow the record and correct the text in the same pull request.
+- **The answers of real Linux** are in 3.0's records. Where this plan says *(record)*, the record decides, and not the text here. If a record and the text disagree, follow the record and correct the text in the same pull request.
 - **A wait that a program is in** uses `signal::until_a_signal()`, never `Until::default()`. The second hears a kill and nothing else, so a process that sleeps there misses each signal that leaves a core. **A loop that a program can make long** calls `signal::breathe(cx, me)`, and not `cx.breathe()`. Both come with 2.7 *(code: `signal.rs:76`, `:416` after slice 2)*. Crates that aren't Linux's get an `Until` from their caller.
 - **A line in a list that others edit too.** These need no agreement: `Cargo.toml`, `layers.rs`, a crate's `mistakes.rs`, and
 
@@ -142,7 +142,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 
 **Everything is written once for both CPUs,** but for call numbers, `struct stat`, a few flags of `open` such as `O_DIRECTORY` and `O_NOFOLLOW` (`call.rs:251`), and `publish_code`.
 
-**The soft CPUs** need `Backend::map_image`. The one for arm64 has it once #4772 has landed, and looks into the images with `Images::bytes` *(code: `carrick-soft-arm64/src/machine.rs:91` after slice 2)*. No program has run from an image there yet, so `first_file` is its first test too. For x86-64 I found no soft backend in the library, only in the ladder. The fake CPU gets its images from 3.2: a copy of the file in the fake machine's memory.
+**The soft CPUs** need `Backend::map_image`. The one for arm64 has it once #4772 has landed, and looks into the images with `Images::bytes` *(code: `carrick-soft-arm64/src/machine.rs:91` after slice 2)*. No program has run from an image there yet, so `first_file` is its first test too. For x86-64 I found no soft backend in the library, only in the ladder. Its images come with #4601, which makes it one. The fake CPU maps the file as a real machine does (3.1), so tests with an image don't run under Miri.
 
 **Every write of the host into the guest's memory** goes through `GuestRam::write`, or ends with `GuestRam::wrote` before anybody hears of it (#4769). Otherwise a soft CPU may run what was there before. In this slice that concerns only 3.10. An image is mapped before the kernel knows its place, and never changes.
 
@@ -212,7 +212,6 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 | `first_file` | section 2 | 3.2, 3.3 |
 | `paths` | every mistake that a path can have, and which comes first; 40 and 41 links; `..` at the root; trailing slashes; each flag of `openat` | 3.5 |
 | `escape` | tries to leave its root, in each way of 3.5 | 3.5 |
-| `readfile` | `lseek`, `read`, `pread64` and `readv` of a file: its end, holes in the buffer, who shares a position, and what isn't a file | 3.5 |
 | `readonly` | what a read-only root says to `open`, `access`, and to each flag that writes | 3.5 |
 | `whatfiles` | `statx`, the stat family, `getdents64` with small buffers, seeks in a folder, a link's target | 3.7 |
 | `mapfile` | private and shared mappings of a file, its last page, the page behind it, `mprotect`, a fork, a `read` into a mapping. And three things that glibc's loader does: a mapping far longer than the file, with others put over it by `MAP_FIXED`; a reserved hole without rights, whose ends are unmapped; a writable mapping of which a part becomes read-only after some of its pages were written | 3.4 |
@@ -228,17 +227,13 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 
 **Each record has a part `refused`:** what the program says if one of its calls, each in turn, answers ENOSYS. #4735 wants that of every program of the ladder, from the day that it lands. For the pipelines from an image it's enough to do that once, for the whole line.
 
-**And one image of our own,** `yardstick`, that a test builds from a folder and from layers (`src/yardstick.rs`). It has links in chains and circles, hard links, an unreadable file, scripts, a folder with several thousand names, names of 255 bytes, and names that aren't UTF-8. In its folder form everybody's owner is whoever built it, and it can read everything, or it couldn't be packed. A Mac's file system can't hold all of these names in a folder, so there the test builds it with `Packer` alone.
+**And one image of our own,** `yardstick`, that a test builds from a folder and from layers. It has links in chains and circles, hard links, an unreadable file, scripts, a folder with several thousand names, names of 255 bytes, and names that aren't UTF-8. A Mac's file system can't hold all of these names in a folder, so there the test builds it with `Packer` alone.
 
-**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store (`src/images.rs`). `lists` has a record of everything in both. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong.
+**The demonstration's images** are Debian 13's and Alpine's official ones. 3.0 picks them, and writes the digest for each CPU into `native/images.json`, which every test reads. `carrick-oci` pulls them, and each test machine keeps them in its store. *Nothing of an image goes into the repository.* They contain programs whose licences ask for more than a copy, and somebody else's server mustn't be asked in each run. If an image can't be had, the lane says that it couldn't start, and not that carrick is wrong.
 
 **Before 3.8 can pack layers,** 3.6 already needs Debian's `true`. So 3.0 also keeps each image as one archive, from `docker export`. As soon as 3.2 has landed, somebody unpacks it on Linux, as root, and `Image::pack` makes the packed file from that folder. `Image::open` reads that on any machine, also on a Mac: the file belongs to a CPU, and not to a host. It has root as everybody's owner, which doesn't matter yet. When 3.8 has landed, all of this goes.
 
-**arm64 is traced too,** in both images, on 7.0 *(traced, <https://github.com/carrick-sh/carrick/issues/4805#issuecomment-8038138377>)*. In the place of `access`, `stat`, `dup2`, `pipe` and `fork` it has `faccessat`, `newfstatat`, `dup3`, `pipe2` and `clone`. Three things differ otherwise:
-
-- **glibc's loader calls `uname`,** once at each start. It gets along without the answer.
-- **It has no `pread64` and no `arch_prctl`,** because the loader reads the head of libc once, with `read`.
-- **It reserves libc's place first:** `mmap` without rights and without a file, then the file over it with `MAP_FIXED`, then `munmap` of both ends, and `mprotect` for the gap. `mapfile` asks for that.
+**arm64 has to be traced,** because I couldn't. Its table of calls has no `open`, `access`, `stat`, `dup2`, `pipe` or `fork` (syscalls(2)). So I expect `faccessat`, `newfstatat`, `dup3`, `pipe2` and `clone` *(inferred)*. **3.0 traces the demonstration on real arm64 Linux, in both images,** and 3.1 takes the list from there.
 
 **What the demonstration calls** *(traced, Debian 13, x86-64)*. In brackets is the slice whose table has the call, if it isn't slice 1, 2 or 3:
 
@@ -251,20 +246,9 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 | `sort` | `rt_sigaction` `sched_getaffinity` (4) `sysinfo` `prlimit64` `fadvise64` `fstat` `mmap` `munmap` `read` `write` `lseek` `close` `exit_group` |
 | `head` | `fstat` `read` `lseek` `write` `close` `exit_group` |
 
-**Alpine adds** `stat`, `fork`, `pipe`, `writev` and `ioctl`. `stat` isn't in any slice's table. The first traces also had `uname`, `setuid` and `setgid` there. Alpine 3.25.1, which 3.0 has picked, calls none of them, on neither CPU *(traced)*.
+**Alpine adds** `stat`, `fork`, `pipe`, `uname`, `writev`, `ioctl`, and `setuid` and `setgid` (7) to the ids that it has already. `stat` isn't in any slice's table.
 
-**What the demonstration can do without** is in the records `debian-demonstration` and `alpine-demonstration`, under `unnoticed`: without each of these calls the line still comes out right. The others decide:
-
-| | It needs, beside `execve`, `mmap`, `read`, `close` and `wait4` |
-|---|---|
-| Debian, x86-64 | `arch_prctl` `openat` `fstat` `pread64` `mprotect` `newfstatat` `getcwd` `pipe2` `clone` `dup2` `write` |
-| Debian, arm64 | `openat` `fstat` `mprotect` `newfstatat` `getcwd` `pipe2` `clone` `dup3` `write` |
-| Alpine, x86-64 | `arch_prctl` `stat` `pipe` `fork` `dup2` `writev` |
-| Alpine, arm64 | `newfstatat` `pipe2` `clone` `dup3` `writev` |
-
-- **`getcwd` decides whether dash's line is *clean*.** Without it the three lines are right, and dash complains on its error output. It asks because nobody has told it `PWD`.
-- **Debian's line does without all the others at once** *(asked on arm64)*, also without `uname`, `rseq`, `sched_getaffinity`, `sysinfo`, `fadvise64`, `set_robust_list`, `prlimit64` and `getrandom`. Alpine's does without each of them, but not without all: then `sh` dies of SIGSEGV on arm64. Nobody knows yet which two it is.
-- **`waits_behind` also needs `rt_sigaction` and `rt_sigsuspend`,** and `traps` needs `rt_sigaction`, `kill` and `getpid`, in both images.
+**What the demonstration can do without.** With a filter that answers ENOSYS on real Linux *(asked)*: dash's line comes out right without `rseq`, `sched_getaffinity`, `sysinfo`, `fadvise64`, `set_robust_list`, `prlimit64` and `getrandom`, also without all seven at once. Without `newfstatat` it finds no program. Alpine's does without `setuid`, `setgid`, `ioctl`, `uname`, `rseq` and `sched_getaffinity`, but not without `stat`. So only `stat` and `newfstatat` decide whether it works. The others decide whether it's *clean*.
 
 *Tests:* those of slice 2's 2.0, for more programs. *Planted:* `ARecordFromTheWrongCpu`.
 
@@ -275,6 +259,8 @@ As in slice 2: an unwritten *case* of a call returns `Early::Unwritten`. The doo
 ---
 
 ### 3.1 The signatures that several pieces share (C)
+
+**It comes in two parts.** The first brings an image into the machine, and `Container` with it (#4838). The second is on top of that and has the rest: `Recv`, `Close`, `wall`, `NotFound`, `Source` and the calls.
 
 *Files:* the new crate `carrick-files`; in `carrick-mem` the types of 3.4; `carrick-wire/src/{boot,command,slot,record,end}.rs`; `carrick-kernel/src/{control,role}.rs`; in `carrick-guest-linux` `linux.rs`, `door.rs`, `signal.rs`, and stubs for the new files; `carrick-linux-abi/src/{call,payload}.rs`; the ladder's `tests/interface/`, `tests/stumble.rs`; and the lines elsewhere that name `Recv` or `Close` and wouldn't build otherwise (`stream.rs`, `jobs.rs`, the tests' hosts).
 
@@ -290,8 +276,8 @@ record! { pub struct Command {
     pub image: u64, pub image_len: u64,
 } }
 record! { pub struct BootRecord { /* as it is, and: */
-    /// What the wall clock said when the counter was 0, in nanoseconds since 1970. It may be negative.
-    pub wall: i64,
+    /// What the wall clock said when the counter was 0. It may be before 1970.
+    pub wall: WallTime,
 } }
 
 pub enum Request {   // slot.rs. The others stay as they are
@@ -308,7 +294,7 @@ pub enum StartError { /* as it is, and: */
     NotFound = 6 }
 ```
 
-3.10 says why `Recv` and `Close` change. `PROTOCOL` goes up once for all of this. On `main` it's 4 (`boot.rs:11`), and #4759 makes it 5. The size of `BootRecord` is checked there too (`boot.rs:76`).
+3.10 says why `Recv` and `Close` change. `PROTOCOL` goes up once for all of this. The size of `BootRecord` is checked there too.
 
 ```rust
 // carrick-kernel
@@ -317,79 +303,92 @@ pub struct Launch<S: Sys> { /* as it is, and: */ pub image: Option<ImageBytes> }
 // carrick-mem: the bytes of one mapped image. Nobody writes there as long as the machine lives.
 #[derive(Clone, Copy)] pub struct ImageBytes { /* private: a place and a length */ }
 impl ImageBytes {
-    /// `None` if it isn't whole blocks of 2 MiB inside the area that the boot record keeps for images.
-    pub fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes>;
+    /// `None` if it isn't whole blocks of 2 MiB inside the area that the boot record keeps for images. Whoever calls it
+    /// promises that the host has mapped an image there.
+    pub unsafe fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes>;
     /// `None` if any of it is behind the end of this image. A `Piece` doesn't say which image it's from.
     pub fn piece(&self, what: Piece) -> Option<&'static [u8]>;
     /// The page with this number of a file. `None` behind the file's last page.
-    pub fn frame(&self, file: Piece, page: PageNr) -> Option<Frame>;
+    pub fn frame(&self, file: FileBytes, page: PageNr) -> Option<Frame>;
 }
 ```
 
-A `Piece` is a place that has been checked, and only `carrick_wire::image` makes one (3.2). The first is `Piece::HEAD`, for the head. `Tables` gives all others. So no number from the file gets to `ImageBytes` unchecked, and `frame` can't give out a page of the tables or of another file.
+A `Piece` is a place that has been checked, and only `carrick_wire::image` makes one (3.2). The first is `Piece::HEAD`, for the head. `Tables` gives all others. So no number from the file gets to `ImageBytes` unchecked. `frame` takes only a `FileBytes`, which is a file's own `Piece`, so it can't give out a page of the tables or of another file.
 
-The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machine/src/ram.rs:265`): nobody writes to or shortens the file while it's mapped. Only `carrick-files` calls it. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
+The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machine/src/ram.rs`): nobody writes to or shortens the file while it's mapped.
 
-**`carrick-files`,** which 3.3 fills in:
+- **Inside the VM nobody can.** Two things keep them from it, and each has a test of its own: the host maps the file for reading only, and the backend gives the guest no right to write there.
+- **On the host, whoever may write to the file can,** and no backend can stop them. That is the embedder's to prevent, and `Image::open` says so. What happens then:
+  - *Other bytes:* each program of the image may see them, at any moment. The kernel copies a record before it looks at it, so it never decides by one value and uses another. What makes no sense is `Damaged`.
+  - *A shorter file:* under KVM the machine breaks with an error, and the embedder's process goes on. Where a software CPU reads the file in that process, the system ends it with SIGBUS. So does any read by the host itself. Hypervisor.framework: a Mac has to show it.
+- *Not chosen:* a copy of the image in the VM's memory. It would stop all this, and give up what makes images cheap.
+
+Only `carrick-files` calls `piece`. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
+
+**`carrick-files`,** which comes whole with 3.3. It was written before anybody needed its signatures alone, so 3.1 has no stubs of it, and no user of them in `tests/interface/`:
 
 ```rust
 /// The packer and the reader of layers use the same types (3.2).
-pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name}};
+pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name, OwnerBytes}};
 
-/// Everything under one root.
-pub struct Tree<S: Sys> { /* private */ }
-impl<S: Sys> Tree<S> {
-    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
-    /// `StartError::BadProgram`.
-    pub fn of_image(bytes: ImageBytes) -> Result<Tree<S>, BadImage>;
-    pub fn root(&self) -> Node<S>;
-}
-
-/// One file, folder, link or device. Cheap to clone. It stays usable for as long as somebody has it.
-pub struct Node<S: Sys> { /* private: in this slice, a tree and a number */ }
+/// One file, folder, link or device. A small value, cheap to clone, and usable for as long as somebody has it.
+pub struct Node<S: Sys> { /* private: in this slice, an image and a number */ }
 
 pub struct FileId { pub tree: TreeId, pub nr: u64 }
 pub enum Kind { File, Folder, Link, Special }
 pub struct Attr {
-    pub id: FileId, pub kind: Kind, pub size: u64, pub links: u32, pub modified: WallTime,
+    pub id: FileId,
+    /// This one counts, also if the owner's bytes say something else.
+    pub kind: Kind,
+    pub size: u64, pub links: u32, pub modified: WallTime,
     /// May anybody run it? For a kind of program that has no other rights.
     pub runnable: bool,
     /// What only the kind that wrote it understands.
-    pub owner: [u8; 24],
+    pub owner: OwnerBytes,
 }
-/// A number for each `Tree` of a machine, from a counter, so that two images never look like one.
-pub struct TreeId(u64);
-/// A place in a folder's list. 0 is its beginning, and `n` is behind the `n`th name.
+/// Another one for each image, and the same for all containers of one image: 1 to 8,192, by its place in the area for images
+/// (`ImageBytes::number`). Trees of other kinds count from there.
+pub struct TreeId(/* private */);
+/// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
+/// and which one, says nothing.
 pub struct Mark(pub u64);
-/// Why something with a file came to nothing.
-pub enum FileEnd { Ended(Ended), NoMemory, Damaged }
+pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
+pub struct Called<S: Sys> { pub above: Node<S>, pub name: Bytes<S> }
+/// Why something with a file came to nothing. `OtherKind`: it isn't of the kind that can do this.
+pub enum FileEnd { Ended(Ended), NoMemory, Damaged, OtherKind }
+pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 
 impl<S: Sys> Node<S> {
+    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
+    /// `StartError::BadProgram`.
+    pub fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage>;
     pub fn id(&self) -> FileId;
+    pub fn attr<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Attr, FileEnd>;
+    /// What has this name in a folder. It never follows a link.
     pub fn lookup<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, name: Name<'_>, until: Until)
         -> Result<Option<Node<S>>, FileEnd>;
-    /// The root's parent is the root.
+    /// The folder that a folder is in. The root's is the root.
     pub fn parent<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Node<S>, FileEnd>;
-    pub fn attr<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Attr, FileEnd>;
-    /// To a program. Less than it wants only at the end of the file, or because of the program's own memory.
+    /// The same, and its name there. `None` for the root.
+    pub fn called<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until)
+        -> Result<Option<Called<S>>, FileEnd>;
+    /// The names in a folder behind `after`, until `each` breaks off. In the order of their bytes, without `.` and `..`.
+    pub fn list<H: MayWaitForever, B>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, after: Mark, until: Until,
+        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>) -> Result<ControlFlow<B>, FileEnd>;
+    /// To a program: as many bytes as `to` has left. It gives fewer only at the end of the file.
     pub fn read<H: MayWaitForever, L: Iterator<Item = UserRange>>(&self, at: &mut At<'_, H>, me: &Current<'_, S>,
         from: u64, to: &mut Transfer<'_, S, L>, until: Until) -> Result<usize, ReadEnd>;
     /// For the kernel's own eyes: the head of a program, and the first line of a script.
     pub fn look_at<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, from: u64, to: &mut [u8], until: Until)
         -> Result<usize, FileEnd>;
-    /// Where a link leads. All of it, or `FileEnd`.
+    /// Where a link leads. All of it: 1 to 4095 bytes without a zero.
     pub fn target<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Bytes<S>, FileEnd>;
-    /// What is in a folder, behind `after`. `each` says whether it wants more. `.` and `..` aren't among them.
-    pub fn list<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, after: Mark, until: Until,
-        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> bool) -> Result<(), FileEnd>;
-    /// What a folder is called in its parent.
-    pub fn called<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Bytes<S>, FileEnd>;
-    /// For a mapping. Whoever maps the file twice gets pages that agree.
+    /// For a mapping. Whoever maps the file twice gets pages that agree. **3.4 adds this one.**
     pub fn object<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Ref<MemObject<S>>, FileEnd>;
 }
-pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
-pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 ```
+
+#4845 has the reasons for each, and what Linux answers in the cases that lead here.
 
 **To a program, from bytes that nobody changes.** `Transfer::put` wants memory that somebody may write to, and an image's isn't. So 3.2 brings `Transfer::put_bytes(at, me, from: &[u8])`, and `Node::read` uses that.
 
@@ -405,17 +404,17 @@ pub struct Source<S: Sys> {
 }
 ```
 
-**Where Linux keeps them.** `LinuxProcess` gets a part `place: paths::OfProcess<S>` with the root and the working folder. A child gets a copy, and an `execve` changes nothing in it. Like every part it has to appear in `LinuxThread::copy` and `begin_again` (`linux.rs`), or they don't build.
+**Where Linux keeps them.** `LinuxProcess` gets a part `place: paths::OfProcess<S>` with the root and the working folder. A child gets a copy, and an `execve` changes nothing in it. Like every part it has to appear in `LinuxThread::copy` and `begin_again` (`linux.rs`), or they don't build. 3.5 brings it.
 
 ```rust
 // carrick-linux-abi
-pub struct Payload<'a> {
+impl<'a> Payload<'a> { /* its arguments and its environment, as now, and: */ pub fn first(&self) -> First<'a>; }
+pub struct First<'a> {
     /// The first program, as `execve` would get it. Without a slash it's looked for in the environment's `PATH` (3.6).
     pub path: &'a CStr,
     /// An absolute path. The program starts there.
     pub folder: &'a CStr,
     pub features: Features,
-    /* its arguments and its environment, as now */
 }
 ```
 
@@ -423,9 +422,8 @@ pub struct Payload<'a> {
 
 **Every call of this slice gets its number and an arm in `door.rs`,** which answers `Early::Unwritten`. The list is row 3 of the calls in `DESIGN.md`, section 7, and:
 
-- `stat` and `lstat`, which x86-64 programs with musl call *(traced)*, `faccessat`, which arm64's call in place of `access` *(traced)*, and `clock_getres`;
+- `stat` and `lstat`, which x86-64 programs with musl call *(traced)*, `faccessat`, which I expect on arm64, and `clock_getres`;
 - `sched_getaffinity`, from slice 4: GNU `sort` calls it *(traced)*;
-- `uname`, which glibc's loader calls on arm64 *(traced)*, and `getcwd`, without which dash complains (3.0);
 - `setuid` and `setgid`, from slice 7, for the one case that changes nothing (3.11).
 
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
@@ -433,11 +431,11 @@ pub struct Payload<'a> {
 1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise.
 2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. After slice 2 it counts as an `UnknownCall`, in two places of `signal.rs` (`a_handler_would_run`, `:128`, and `by_mistake`, `:433`), and nobody can tell it from a call that isn't written. A stop (`:227`) and a core file (`:394`) go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. *If the thin version of handlers has landed by then,* those two places are gone, and so is this item.
 3. **The host answers the new `Close` and `Recv`** as it answers the old ones: `Recv` with `Unsupported`, until 3.10. The kernel already counts what `after` says, and the host only checks that it has seen as many. Until 3.10 it always has.
-4. **The host fills in `wall`,** and `Command::image` with 0.
+4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
 
-*Tests:* `tests/interface/` has a user for each signature: a toy that opens a flat name, a Linux walk of two steps, an `mmap` of a node, a launch with an image. They compile for both CPUs and the fake one.
+*Tests:* `images.rs` and `line.rs` in the ladder take a launch with an image all the way to a program. 3.3 has a toy that opens a flat name, and 3.4 to 3.6 have the others: a Linux walk, and an `mmap` of a node.
 
-*Planted:* nothing new, because nothing here does anything new. Slice 2's `AHandlerIsForgotten` has to be noticed by the new count.
+*Planted:* for what the types say nothing, and for the image's way into the machine: a guest that may write there, a place that nobody has checked, a file that is mapped twice, a command that goes before its image. Slice 2's `AHandlerIsForgotten` has to be noticed by the new count.
 
 *Leaves out:* every body. *Done when* it compiles for every target, each stub names its piece, and nothing that worked has stopped.
 
@@ -467,7 +465,7 @@ The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`
 - **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. Only where a file's bytes lie depends on the order of the files, because they are written as they come and nobody knows before how many there will be. 3.8 always has the order of the layers. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
-- **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again.
+- **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again. `docs/linux.md` says it.
 
 **The owner's 24 bytes** are a record in `carrick-linux-abi`, because only Linux reads them. All four types are there *(code: `records.rs`)*:
 
@@ -536,11 +534,11 @@ impl From<Container> for LaunchSpec { /* … */ }
 **How it gets into the machine.** `carrick` keeps a table of the images that it has mapped, by the host file's own identity, so one that is launched twice is mapped once:
 
 ```rust
-impl Machine { fn image_at(&self, file: &File) -> Result<(Gpa, u64), Error>; }   // private. Maps it if it's new
+impl Machine { fn image_at(&self, file: &File) -> Result<Place, Error>; }   // private. Maps it if it's new
 pub struct LaunchSpec { /* as it is, and: */ pub image: Option<Arc<File>> }   // 3.10 adds `stdin`
 ```
 
-**`map_image` returns before the command is sent.** So the kernel never hears of a place where nothing is yet. **An image stays mapped until the machine ends,** and all images of one machine have 16 GiB together (`ram.rs:312`). Both are limits for `docs/linux.md`. Taking one out needs proof that no page of it is in any space, and nobody needs that yet.
+**`map_image` returns before the command is sent.** Whoever sends one with an image needs a `Place`, and only the mapping makes one. So the kernel never hears of a place where nothing is yet. **An image stays mapped until the machine ends,** and all images of one machine have 16 GiB together. Both are limits in `docs/linux.md`. Taking one out needs proof that no page of it is in any space, and nobody needs that yet.
 
 **The ladder** packs all its programs into one image for each CPU, once for each run of a test binary. Each lies in `/bin` under its name, so a `Case` that `brings` others only names them. Its helper `launch` hides the change from the tests. That change goes in together with 3.6's first cut, because only then can a program start from an image.
 
@@ -554,7 +552,7 @@ pub struct LaunchSpec { /* as it is, and: */ pub image: Option<Arc<File>> }   //
 
 ### 3.3 Names, nodes and reading (C)
 
-*Files:* `crates/carrick-files/src/{lib,name,tree,image,node}.rs`, its `mistakes.rs`.
+*Files:* `crates/carrick-files/src/{lib,image,node}.rs`, its `mistakes.rs`.
 
 **`Node` is a value: which tree, and which number.** There's no object for each open file, no table of nodes, no count and no lock. A walk allocates nothing for a step. *Why:* the packed file already is what a cache of names would be, sorted and in memory. A second copy would need a lock and an owner, and slice 9 forbids one for host folders anyway. So the answer to "who owns the dentry cache" is: **there is none, and the packed file is the directory.**
 
@@ -562,12 +560,12 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 - **A lookup is a binary search** in the folder's part of the names, by bytes. It's exact: `Makefile` isn't `makefile`.
 - **Whatever is read from the packed file is checked,** each time: numbers against the tables, places against the length. What is wrong is `FileEnd::Damaged`, and a program hears EIO. *Why each time:* the file lies on the host's disk, which can be damaged, and checking all of it at the launch would touch every page of the tables. The kernel never stops for it, because an image comes from outside. This crate can't contain `unsafe` code (`core.md:967`).
-- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So no folder is below itself. In the same way `list` finds names that are out of order. A search by halves among such names ends as always, and may not find one.
+- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So does `list`. So no folder is below itself, and whoever has a folder can go up from it without another look. `list` also finds names that are out of order, also if the list was broken off between the two. A search by halves among such names ends as always, and may not find one.
 - **`read` copies from the image's page straight into the program's,** with `Transfer::put_bytes`. That is one copy (BYTES).
-- **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 has it.
-- **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is the place *behind* that name, so a later call that gets it as `after` goes on with the next. `getdents64` adds `.` and `..`, which are Linux's.
+- **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 cuts a long read into stretches. In the same way, whoever lists a large folder breaks off after some hundred names, breathes, and goes on from the mark.
+- **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is *behind* that name, so a later call that gets it as `after` goes on with the next. In an image it's the name's place. A folder that can change (slice 6) may take other numbers. `getdents64` adds `.` and `..`, which are Linux's.
 
-*Tests:* on the host, over `Image::pack`: `every_name_is_found_and_no_other`; `a_lookup_never_leaves_its_folder`; `each_word_changed`: one number after another in a small packed file is changed, and every operation ends with an answer; `list_goes_on_where_it_was`. *Planted:* `ASearchMissesTheLastName`, `ANumberIsTrusted`, `TheRootHasNoParent`, `ReadGoesPastTheEnd`.
+*Tests* (`carrick-ladder/tests/files.rs`), over packed images on the fake CPU: `every_name_is_found_and_no_other`; `a_lookup_never_leaves_its_folder`; `each_word_changed`: one number after another in a small packed file is changed, and every operation ends with an answer; `two_wrong_numbers_are_damage` and `any_numbers_get_an_answer`: the same with several at once; `a_folder_says_the_way_to_it`; `the_roots_parent_is_the_root`; `list_goes_on_where_it_was`; `names_out_of_order_are_noticed`; `a_read_ends_with_the_file`; `another_kind_is_an_answer`; `a_zero_in_a_link_is_damage`; `a_tree_has_its_images_number`; `attr_says_what_was_packed`; `without_memory_nothing_is_damaged`. *Planted:* `ASearchMissesTheLastName`, `ASearchGoesNextDoor`, `ANumberIsTrusted`, `AnyWayIsRight`, `TheRootHasNoParent`, `AMarkIsTheNameItself`, `AnyOrderWillDo`, `ACallForgetsTheOrder`, `ReadGoesPastTheEnd`, `AFolderReadsAsAnEmptyFile`, `AZeroIsALetter`, `ALinkHasNoSize`, `EachFileHasOneName`, `AnythingRuns`, `NoMemoryIsDamage`, `AllImagesAreOne`.
 
 *Leaves out:* writing, scratch, host folders.
 
@@ -575,7 +573,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 *Stop if* this crate needs anything that only Linux wants (`DESIGN.md`, section 7, slice 3, "Stop if"). `..`, links and permissions aren't in it. `runnable` and `parent` are, because every kind of program wants them.
 
-*Done when* the toy personality opens a flat name in the same image, and reads the same bytes as `first_file`.
+*Done when* the toy personality opens a flat name in an image, and reads its bytes (`toy_image`, and `each_program_reads_its_own_image` on the fake CPU).
 
 ---
 
@@ -629,42 +627,48 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 ### 3.5 Paths (D)
 
-*Files:* `carrick-guest-linux/src/{paths,descriptors,files}.rs`. `paths.rs` is new.
+*Files:* `carrick-guest-linux/src/{paths,open,read,descriptors,files}.rs` and `carrick-linux-abi/src/open.rs`. `paths.rs`, `read.rs` and both `open.rs` are new. #4846 has the reasons for each, and what Linux answers.
 
 **The walk is Linux's own,** as `core.md:887` wants it: `carrick-files` knows single names, and links, `..`, slashes and rights are here.
 
 ```rust
-/// Where a relative path begins.
-pub(crate) enum From { WorkingFolder, Descriptor(Fd) }
-/// What becomes of a link at the very end.
-pub(crate) enum Last { Follow, Itself }
-pub(crate) struct Found<S: Sys> {
-    pub folder: Node<S>,
-    /// The last name, or `None` if the path ends with the root, `.` or `..`.
-    pub name: Option<Bytes<S>>,
-    /// `None` if the folder is there and has nothing by that name.
-    pub node: Option<Node<S>>,
-    /// It ended with a slash.
-    pub folder_wanted: bool,
-}
-pub(crate) fn walk<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: From, path: &[u8], last: Last) -> Result<Found<S>, Early>;
-/// The path that a program gave. At most 4095 bytes and a zero.
-pub(crate) fn path_of<S: Sys>(cx: &mut Cx<'_, S>, from: Text) -> Result<Array<u8, S>, Early>;   // from F5's `exec.rs`
+/// The first argument of `openat`. The third one is a number that is no descriptor. Only a relative path asks for it.
+pub enum RelativeTo { WorkingFolder, Descriptor(Fd), Nothing }          // carrick-linux-abi
+/// What `open`'s flags mean together. `None` is EINVAL.
+pub enum How { Place { .. }, File { .. }, Nameless { .. } }             // carrick-linux-abi
+
+/// What becomes of the last name. `Make` is for `O_CREAT`.
+pub(crate) enum Last { Follow, Itself, Make { follow: bool } }
+pub(crate) struct There<S: Sys> { pub node: Node<S>, pub attr: Attr }
+/// Slice 6 needs the folder and the last name too, to make something new.
+pub(crate) struct Found<S: Sys> { pub there: Option<There<S>>, pub slash: bool }
+impl<S: Sys> Found<S> { /** ENOENT, or ENOTDIR behind a slash. */ pub fn there(self) -> Result<There<S>, Errno>; }
+
+/// The path that a program gave: at most 4095 bytes. `None` if it's empty, because not every call says ENOENT then.
+pub(crate) fn path_of<S: Sys>(cx: &mut Cx<'_, S>, from: Text) -> Result<Option<Path<S>>, Early>;
+/// For a call of a program.
+pub(crate) fn find<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, to: RelativeTo, path: Path<S>, last: Last) -> Result<Found<S>, Early>;
+/// The same for whoever has no thread yet: 3.6 finds a container's first program so.
+pub(crate) fn walk<S: Sys>(by: &mut impl Loader<S>, from: Place<S>, path: Path<S>, last: Last) -> Result<Found<S>, WalkEnd>;
 /// May they do this with it? In this slice they are always root.
 pub(crate) fn may(who: Who, file: &Attr, want: Wanted) -> Result<(), Errno>;
 pub(crate) enum Who { Root }
 /// Any of the three, as in `access`. To go through a folder is `run`.
 pub(crate) struct Wanted { pub read: bool, pub write: bool, pub run: bool }
 
-pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both `Node`s, under one `Locked<_, ObjectL>` */ }
+/// A root, and a folder to begin in.
+pub(crate) struct Place<S: Sys> { pub root: Node<S>, pub folder: Node<S> }
+/// The process's own `Place`, under one lock. `None` without an image, and then every path is ENOENT.
+pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
 ```
 
-**How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs one allocation, for the path itself, and each link needs one more.
+**How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs two allocations, for its text and for that list, and each link needs one more. After 256 names it breathes, and a link counts as 8.
 
 - **Each folder on the way** is asked about with `may(.., run)`. Root may go through any folder. For a *file*, `run` needs at least one `x` in its mode, also for root. Something in the middle that isn't a folder is ENOTDIR.
 - **What `FileEnd` becomes:** `Ended` goes through `signal::ended`, `NoMemory` is ENOMEM, and `Damaged` EIO.
 - **At most 40 links in one walk.** The 41st is ELOOP *(asked; path_resolution(7) says 40)*.
 - **`..` at the process's root stays there.** It compares `FileId`s. An absolute link begins at the process's root, never at the image's.
+- **A slash at the end of a link's own text** counts as one behind the path, if that is the last link.
 - **A slash at the end** means: it must be a folder, and if it's a link, follow it, also if the call said not to. So `lstat("link/")` describes the folder *(asked)*.
 - **`..` after a link goes to the parent of where the link led,** and not back along the text. The old carrick got that wrong (#2490).
 - **Nothing is kept from one walk to the next.**
@@ -680,7 +684,7 @@ pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both 
 | A layer that writes through a link out of the image | The packer never writes to a path of the host. It builds a tree in memory | host test, 3.8 |
 | `/proc/self/root`, `/proc/self/fd` | Not there until slice 7. **They will be ways out if somebody forgets,** so slice 7 has to add them to `escape` | no |
 
-**`open`, `openat`.** The order: flags that contradict each other, then the path's text, then a reserved number (EMFILE; that's `Files::open_new` for one file, whose `make` does all that follows), then the walk *(record: `paths`)*. An empty path, one of 4096 bytes and a bad address are mistakes of the text. (That the text comes before the number is 6.12. On 7.0 the number comes first, so no record has these two together.) A name of 256 bytes and a bad descriptor are the walk's. `paths` and `readonly` also have:
+**`open`, `openat`.** The order *(asked)*: flags that contradict each other, then the path's text, then a reserved number (EMFILE; that's `Files::open_new` for one file, whose `make` does all that follows), then where the path begins, then each name, and at last what is there. `at_the_end` in `open.rs` is that last step. Linux was asked for all 1,024 sets of eight flags and an access, for 16 paths on a read-only root, and the answers are in `open_says_what_linux_said`. Some of them:
 
 | Case | Answer |
 |---|---|
@@ -699,29 +703,31 @@ pub(crate) struct OfProcess<S: Sys> { /* the root, and the working folder. Both 
 | access mode 3 | opens, and can neither read nor write |
 | a flag that nobody knows | ignored |
 
-**What an open file is.** `What` gets two more kinds, and `OpenFile` remembers its node for `fstat`:
+**What an open file is.** `What` gets three more kinds, and `fstat` of them is 3.7's:
 
 ```rust
 pub(crate) enum What<S: Sys> { Null, Stream(..), Reading(..), Writing(..),
-    File(Node<S>, Mutex<Position, PositionL, S>),
-    Folder(Node<S>, Mutex<Mark, PositionL, S>),
+    File(Node<S>, Locked<Next, ObjectL, S>),
+    Folder(Node<S>, Locked<Next, ObjectL, S>),
     /// Only a place in the tree: `O_PATH`.
-    Path(Node<S>),
+    Place(Node<S>),
 }
-/// The next byte to read, from the file's beginning.
-pub(crate) struct Position(u64);
+/// Where the next read begins: 0 to 2^63 - 1.
+pub(crate) struct Next(pub Position);
 ```
 
-- **The position is in the open file, and has a lock that may sleep** (rank 8). `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't take it.
-- **A long `read` goes in stretches of 1 MiB, and breathes between two of them** (`signal::breathe`). Nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*). So the reader gives the position back first. Afterwards it takes it again, and **goes on only if the position is where it left it.** If somebody else has read or seeked meanwhile, it answers with what it has. So each byte is still read once, and nobody's bytes are mixed. Linux would give all of them *(inferred)*, and read(2) allows fewer. For `docs/linux.md`.
+- **The position is in the open file.** `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't touch it.
+- **A `read` claims its stretch first.** In one short hold it asks how much there is from the position on, and moves the position behind that. Then it copies, in stretches of 1 MiB, and breathes between two of them. It holds nothing meanwhile. So two readers never get the same bytes, every read is whole, and nobody waits for another one's copy. That is what Linux does for its programs too, with a lock that it keeps for the whole copy *(asked: 3 MiB at a time, by two processes)*. *Why not such a lock:* nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*).
+- **If the program's memory has a hole,** the position goes back to it, but only if it's still where this read has put it. If somebody else has read or seeked meanwhile, their place stays, and nobody gets the bytes behind the hole. A seek to the very place that this read has put it to can't be told from none. `docs/linux.md` says so.
 - **The size is asked for each time,** and never kept.
+- **What `F_GETFL` shows** beside the access: `O_LARGEFILE`, the four flags that `F_SETFL` can change, and `O_DIRECTORY`, `O_NOFOLLOW`, `O_DSYNC`, `O_SYNC` and `O_ASYNC` as they were given. After `O_PATH` only that, `O_DIRECTORY` and `O_NOFOLLOW` *(asked)*.
 - **`/dev/null` in the image** becomes `What::Null`. Any other device, and a named pipe, is refused with ENXIO, "no such device" in open(2). *Docker has the usual ones in `/dev`, so this is a gap and not an answer:* it also counts as unwritten.
 - **`lseek`** *(asked)*: ESPIPE for a pipe, but EINVAL first if `whence` is wrong; EINVAL for a place below 0 or too large; behind the end is fine. `SEEK_DATA` and `SEEK_HOLE` treat a file as data to its end, and say ENXIO there. On `/dev/null` it's always 0.
-- **`read`** of a folder is EISDIR, also of 0 bytes, and with `O_PATH` EBADF *(asked)*. `pread64` with a negative place is EINVAL, also on a pipe, and otherwise ESPIPE there.
-- **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and writes from the end of its buffer to the front. It returns the length with the zero. Too small a buffer is ERANGE *(asked)*.
+- **`read`** of a folder is EISDIR, also of 0 bytes, and with `O_PATH` EBADF. But it's EINVAL first, as with a file, if the position and the length together are more than 2^63 - 1. `readv` of 0 bytes is 0, whatever it would read from *(asked)*. `pread64` with a negative place is EINVAL, also on a pipe, and otherwise ESPIPE there.
+- **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and puts the names together from the last to the first. It returns the length with the zero. Too small a buffer is ERANGE, and that comes before a bad address. It gives up with ENAMETOOLONG above 4096 bytes, before both *(asked)*.
 - **`readlink`, `readlinkat`** cut without a word. A size of 0 is EINVAL, before anybody looks at the path.
 
-*Tests:* `walk` against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. Then real Linux with the same tree, by `paths`. `forty_links`, `a_walk_is_killed`, `two_processes_share_a_position`, also with reads of 3 MiB, `a_long_read_is_killed`, `emfile_touches_nothing`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `FortyOneLinks`, `AnEmptyPathIsTheFolder`, `ReadersHaveTheirOwnPosition`, `ALongReadGoesOnAnyway`, `PreadMovesThePosition`, `RootNeedsNoX`.
+*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`; `a_program_goes_into_a_folder_and_reads_a_link`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_hole_behind_the_first_stretch`, `a_long_read_is_killed`, `a_seek_says_where_it_goes`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `OnlyAPlaceIsAFolder`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `ALinkToNothingIsNew`, `NoFollowFollows`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ALaterHoleTakesItsStretch`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `PreadMovesThePosition`, `AFolderHasNoFarPlaces`, `NoBytesOfAFolder`.
 
 *Leaves out:* `openat2`, `chroot`, `fchdir` (slice 6), mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 
@@ -781,7 +787,7 @@ impl Program {
 pub const HEAD: usize = 4096;
 ```
 
-- **A part becomes one or two mappings:** private over the file's object, and private zeros behind it. If the part may be written and its file's bytes end inside a page, the rest of that page is made zero *there and then*. That's one copied page. If it may not be written, the page stays the image's, and what the file has behind the part can be read there, as on Linux *(record: `scripts-programs`)*. Whole pages behind it are zeros in both cases.
+- **A part becomes one or two mappings:** private over the file's object, and private zeros behind it. If the part may be written and its file's bytes end inside a page, the rest of that page is made zero *there and then*. That's one copied page. If it may not be written, the page stays the image's *(record: what Linux does with a part that may not be written, and has a rest)*.
 - **`place` keeps its form, and `put_part` changes.** After slice 2, `place` ends with `begin_heap(space, at, me, behind(&program))`, and no way through it may leave that out. Without it the first `brk` stops the kernel *(code: `move_heap` in `memory.rs`, #4710)*. With an interpreter, the heap still begins behind the *program*.
 - **It never uses an image's address:** `look_at` for the head, `object` for the parts (D4.10, item 3).
 - **The interpreter** is a second program, put at a place of its own. The program counter begins in it. `AT_BASE` says where it is, and `AT_ENTRY`, `AT_PHDR` and `AT_EXECFN` stay the program's *(asked)*. If it isn't one that can move, it goes where it says, and `AT_BASE` is 0. It may be a link, or a relative path, which begins at the working folder. If it wants an interpreter itself, nobody looks at that *(asked)*.
@@ -796,17 +802,12 @@ pub const HEAD: usize = 4096;
 | a long argument | cut |
 | the interpreter isn't there, also because the line ends with `\r` | ENOENT |
 | it's a folder, or nobody may run it | EACCES |
-| a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP *(record: `scripts`)*. execve(2) says four |
+| a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP. execve(2) says four, so 6.12 has to be asked *(record)* |
 | text without `#!`, or an empty file | ENOEXEC. The shell then runs it by itself |
 
 - **`AT_EXECFN` stays the script's path,** and so does the name that `prctl` tells *(asked)*.
 - **What happens to the old program doesn't change.** `begin_again` closes descriptors, resets handlers (an ignored signal stays ignored), and tells the family. The working folder and the root stay.
-- **The first program of a container** goes the same way, in `load`: the walk, then `place`. If its path has no slash, `load` tries each folder of `PATH` in its environment, in their order, and takes the first where the file is there and may be run. That is what Docker does: `src/first.rs` has the list, and a test asks Docker. No such program is `StartError::NotFound`. Anything that `execve` would call ENOEXEC, EACCES, EIO or ELIBBAD is `BadProgram`.
-  - **If there is no `PATH`,** Docker sets `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. An empty `PATH` finds nothing.
-  - **A folder, a file that nobody may run and a dead link are passed over.** With a slash in the path they are the mistake itself.
-  - **A folder of `PATH` that doesn't begin with a slash** isn't one to look in. Docker refuses a program that it finds there.
-  - **The program hears the name as somebody wrote it,** and `AT_EXECFN` is the path that was found.
-  - **If the working folder isn't there, Docker makes it,** even on a read-only root. We can't until slice 6. Until then it's `StartError::NotFound`. For `docs/linux.md`.
+- **The first program of a container** goes the same way, in `load`: the walk, then `place`. If its path has no slash, `load` tries each folder of `PATH` in its environment, in their order, and takes the first where the file is there and may be run. That is what Docker does *(record: with which `PATH` if there is none, and which mistakes)*. No such program, or no such working folder, is `StartError::NotFound`. Anything that `execve` would call ENOEXEC, EACCES, EIO or ELIBBAD is `BadProgram`.
 - **The first stack.** Its 8 MiB come with #4710. #4520 has the entries that are missing. For glibc and musl on x86-64, I saw none that they can't do without *(inferred: `rseq` and the vDSO are optional, and the loader finds its own place)*. On arm64 they need #4711, which gets its builder before 3.1.
 - **`execve` from a path** uses 3.5's walk. The error of the walk comes before those of the strings, as in F5. `execfatalstatus` and `execvenonutf8` are its yardstick, and `forkserial` with 2.4.
 - **STACK.** F5's deepest path takes about 9,430 bytes on x86-64 and 8,610 on arm64, of the 12 KiB that are allowed (#4743). The walk ends before the loading begins, so the two don't add up. The head and the interpreter's path go into the heap, not on the stack.
@@ -838,14 +839,17 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 | mode, user, group | from the image | |
 
 - **`statx`** fills what `STATX_BASIC_STATS` names, and leaves out when the file was made. Its mask says so, which statx(2) allows. The mistakes *(asked)*: the reserved bit of the mask, and both sync flags together, are EINVAL.
-- **`newfstatat`** *(asked)*: an unknown flag is EINVAL before the path. An empty path is ENOENT without `AT_EMPTY_PATH`, and with it the descriptor itself. A null pointer with `AT_EMPTY_PATH` works for a descriptor. For `AT_FDCWD` it works on 7.0, and 6.12 says EFAULT, so no record can have it. For `statx` both work on 6.12 *(record: `whatfiles`)*.
-- **`access`, `faccessat`, `faccessat2`** *(asked)*: `W_OK` on a read-only root is EROFS. Root may read anything, but `X_OK` wants at least one `x`, or it's EACCES, and that comes before EROFS if both are asked.
+- **`newfstatat`** *(asked)*: an unknown flag is EINVAL before the path. An empty path is ENOENT without `AT_EMPTY_PATH`, and with it the descriptor itself. A null pointer with `AT_EMPTY_PATH` is an empty path too. 6.12 says so for a descriptor and EFAULT for the working folder, 7.0 says so for both *(asked)*, and we do as 7.0. The three flags about servers and mounts change nothing, and only `statx` refuses both sync flags together.
+- **`access`, `faccessat`, `faccessat2`** *(asked)*: `W_OK` on a read-only root is EROFS. Root may read anything, but `X_OK` wants at least one `x`, or it's EACCES, and that comes before EROFS if both are asked. A device and a named pipe can be written there all the same, because what is behind them isn't on that root.
 - **`getdents64`** *(asked)*: `.` and `..` come first, and `..` of the root is the root. Each record is a multiple of 8 bytes. If not even one fits, it's EINVAL. A file is ENOTDIR, and a bad buffer EFAULT. `lseek` to 0 begins again, and to an earlier `d_off` goes on from there.
-- **`getdents64` writes one record at a time,** straight from where the name lies. If the program's buffer has a hole after the first record, it answers how much went in, and the next call goes on with the second *(record: `whatfiles-lists`)*.
-- **`ioctl`** *(asked)*: `TCGETS` and `TIOCGWINSZ` are ENOTTY on all that we have. `FIOCLEX`, `FIONCLEX`, `FIONBIO` and `FIONREAD` work, the last for files and pipes. Unknown ones are ENOTTY too, and aren't counted, because that is Linux's answer.
+- **`getdents64` writes one record at a time,** straight from where the name lies. If the program's buffer has a hole after the first record, it answers how much went in *(record)*. At the end of a folder it answers 0, also without room or a place *(record)*.
+- **A list copies first and claims its place afterwards.** Only the copy tells how many names the program has room for. So it looks where the folder's position is, copies up to 256 names from there, and then, in one short hold, moves the position behind the last one if it's still where these names began. If it isn't, somebody else has listed them, and it begins again from the new position. Two processes with one descriptor get each name once, and nobody holds anything while he copies. Between two such stretches it breathes. *Not like a `read`, which claims first:* how much a file has is known before the copy.
+- **A device or a named pipe is `DT_UNKNOWN` in a list.** `carrick-files` only knows that it's something special, and its attributes say which. getdents64(2) asks every program to be ready for that. For `docs/linux.md`.
+- **An open `/dev/null` keeps its node,** so `fstat` says the same as `stat` of the path. `What::Null` has it, or `None` for an input or output that never had a path.
+- **`ioctl`** *(asked)*: `TCGETS` and `TIOCGWINSZ` are ENOTTY on all that we have. `FIOCLEX`, `FIONCLEX`, `FIONBIO` and `FIONREAD` work, the last for files and pipes. Behind a file's end `FIONREAD` is less than 0 *(asked)*. Unknown ones are ENOTTY too, and aren't counted, because that is Linux's answer. About ten that Linux knows for a file or a folder are ENOSYS, and are counted.
 - **`fadvise64`** *(asked)*: ESPIPE for a pipe, before the advice is looked at. An unknown advice is EINVAL, and so is a negative length. Otherwise 0, and it does nothing.
 
-*Tests:* `stat` in its five forms agrees with itself, for each file of the `yardstick` image. `a_list_with_each_size_of_buffer` finds each name once. *Planted:* `AHardLinkHasItsOwnNumber`, `ALinkIsItsTarget`, `AListForgetsWhereItWas`, `AListSplitsARecord`, `RootMayRunAnything`, `AMaskPromisesMore`.
+*Tests:* `linux_said_it_of_each_file` asks about each kind of file in nine ways and compares every byte; `an_open_device_is_the_file_that_was_there`, `linux_said_who_may_what`, `which_mistake_comes_first`. `a_list_with_each_size_of_buffer` finds each name once; `an_entry_says_what_the_file_is`, also behind each place that a list has given; `two_processes_list_one_folder`, `a_long_list_is_killed`, `linux_said_it_of_each_mistake`. `ioctl_says_what_linux_said`, `advice_is_taken_or_refused`. In `carrick-linux-abi`, each flag, mode, mask and record beside the `libc` crate and the Linux of the host. *Planted:* `LstatFollows`, `ALinkIsItsTarget`, `ADeviceIsOnTheRoot`, `RootNeedsNoX`, `AnOpenNullIsAnotherFile`, `AListForgetsWhereItWas`, `WhatHasNoRoomIsLost`, `TwoGetTheSameNames`, `AListNeverBreathes`, `AMaskPromisesMore`, `TimesBefore1970AreMirrored`, `AnyAdviceIsGood`. That two names of one file have one number is held where the image is packed (`AHardLinkIsACopy`).
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
@@ -879,8 +883,7 @@ So **each name in the tree remembers which layer brought it.** The old carrick k
 
 - **Two passes.** The first reads only the heads of the archives, and builds the tree. Each file remembers its layer and its place there. The second copies the bytes of those that are still there. So nothing of a removed file is in the pack.
 - **Some contents are never asked for.** Where carrick puts its own file, the image's file has lost its name, and the packer passes over it. Debian 13 and Alpine 3.22 have two such files each *(asked)*. The reader of layers gives one file after the other. So a closure that takes "the next one" gets the bytes of the wrong file. It has to go on until its own number comes.
-- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. **If a parent is a link in a lower layer, Docker doesn't follow it where it unpacks each layer alone.** It puts a real folder in the link's place, and what the link led to can't be reached by that name any more. Where it unpacks them over each other, as on GitHub's machines, it follows the link, inside the image. **We do as the first.** My guess was that it's followed inside the tree, because layers built on Debian could say `lib/x` where `lib` is a link. *Nobody has asked yet what Docker does if the link is in the same layer and leads to a folder there.*
-- **`src/layers.rs` has 33 layers and what Docker shows for each,** and a test asks Docker again. Docker has two ways to unpack a layer, and the machine's kernel decides which one: `docker info` calls it "Native Overlay Diff". They disagree about ten of the layers, so the list has an answer for each. Eight of those with a layer alone contradict the specification or make little sense, and are marked as strange. There Docker unpacks each layer without a view of the lower ones. So it refuses a hard link to a file of a lower layer, and a mark behind a name of its own layer. A folder that is removed and comes again in one layer has its old files back. And if a layer brings a file and doesn't name the folder above it, Docker makes that folder anew, so one that only its owner might enter is open to everybody. **There we follow the specification** (section 4), and `docs/linux.md` has a row for each difference
+- **Names from outside.** A leading `/` or `./` is dropped. A name with `..` in it is refused, with the layer's digest and the name. If a parent is a link, it's followed inside the tree and never leaves it, because layers built on Debian say `lib/x` where `lib` is a link *(record: what Docker does, with an image of our own)*.
 - **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits the memory that zstd may ask for.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
@@ -1101,7 +1104,7 @@ impl Room {
 |---|---|
 | `clock_gettime`, `clock_getres` | The monotonic clocks (1, 4, 6, 7, 9) from the CPU's counter, and `counter_hz` from the boot record. The real ones (0, 5, 8, 11) with the boot record's `wall` added. **The CPU time of a process or thread (2, 3) isn't written:** it needs a count at each switch, and slice 4 brings that with `getrusage`. An unknown clock is EINVAL, before a bad address is EFAULT *(asked)* |
 | `getuid` `geteuid` `getgid` `getegid` | 0 |
-| `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. An older Alpine's shell and small programs called both, and those of 3.25.1 don't *(traced)* |
+| `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
 | `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte |
 | `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
@@ -1185,7 +1188,9 @@ pub const HANDLERS_RUN: bool = false;
 | **3** | Does the first container of a machine start too slowly? On KVM the first use of each 4 KiB of a mapped image costs about 2 µs, once (#4400) | Time from the launch to the first output, first and second container | nothing. If it matters, the host reads ahead |
 | **4** | How much of a shell's `fork` is copied for nothing? A shell has touched about 170 pages of files, and its child needs few before its `execve` | The count of places that a fork copies, and its time | a fork copies all places. The cheap change would be to leave out the image's, because the mapping finds them again |
 | **5** | How deep is the stack of an `execve` with an interpreter, inside a walk of 40 links? | The idle check's marks | the limit of 12 KiB holds |
-| **6** | Does `poll` on macOS tell the truth about a terminal and about a file, as 3.10's thread for `Inherit` needs? | A small program on a Mac, before that part of 3.10 | that it does. If not, `select` is asked next, and only that thread changes |
+| **6** | What does 6.12 say where I only asked 7.0? | 3.0 | what 7.0 said |
+| **7** | What does the demonstration call on arm64? | 3.0 | my guess in 3.0 |
+| **8** | Does `poll` on macOS tell the truth about a terminal and about a file, as 3.10's thread for `Inherit` needs? | A small program on a Mac, before that part of 3.10 | that it does. If not, `select` is asked next, and only that thread changes |
 
 **Decided here, and why:**
 
@@ -1196,10 +1201,9 @@ pub const HANDLERS_RUN: bool = false;
 | Files that differ for each container wait for slice 6 | Until something can be written, each container has the same |
 | Debian's dash is the demonstration, and Alpine's shell the second image | dash calls the least that slices 1 to 3 don't have. Alpine tests the other C library, and links to one program with many names. *The static busybox isn't a test:* it runs its parts in the forked child, without any `execve` *(traced)* |
 | **Accepted:** the interpreter comes in this slice | 1.1, item 2 |
-| **Accepted:** `sched_getaffinity`, `stat`, `lstat`, and one case each of `setuid` and `setgid` come here | The two images call them, or older ones do, and each is small |
+| **Accepted:** `sched_getaffinity`, `stat`, `lstat`, and one case each of `setuid` and `setgid` come here | The two images call them, and each is small |
 | The demonstration doesn't depend on handlers | The owner has decided it. A thin version of them is a piece of its own, beside this slice (3.13) |
 | A stream has one gate, and `Recv` and `Close` say more than now | 3.10. Slice 8 needs the same, and a change of the requests later would touch both sides again |
-| **Where Docker contradicts the OCI specification about layers, we follow the specification** | The director has decided it. Docker doesn't even agree with itself: its answers depend on the machine's kernel. Where the specification is silent about a parent that is a link in an older layer, a real folder takes its place, as where Docker unpacks each layer alone, and nobody follows it. So no name in a layer leads anywhere but where it says. That is to be decided once more, with facts, before the second half of 3.8 relies on it |
 | Nothing reads ahead on standard input | A program that doesn't read mustn't take what the embedder's terminal has for somebody else |
 | `poll` that waits stays in slice 5 | Nothing that I traced calls it |
 | An image with another user isn't started | 3.8 |
@@ -1232,6 +1236,7 @@ pub const HANDLERS_RUN: bool = false;
 | **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | the same, in both orders |
 | **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_it_is_open` |
 | **22** | A child of glibc's `fork` starts on another CPU while its parent is still in `clone` | The place and the alert are there before the family's lock opens, and the child runs only after that | `the_child_knows_its_number_first` |
+| **23** | Two processes list one folder with one descriptor | Each copies some names first. Whoever then finds the position where its names began moves it, in the same hold. The other one begins again from there | `two_processes_list_one_folder` |
 
 As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meeting`).
 
@@ -1240,7 +1245,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 | Who | Locks, in their order |
 |---|---|
 | `read` of a file | position (8), then in the copy the layout (20) and the tables (80) |
-| `getdents64` | the folder's position (8), then the same |
+| `getdents64` | the folder's position, for a look and again to move it. In between it copies, with the layout (20) and the tables (80), and holds nothing else |
 | `lseek` | position (8) |
 | a walk | none while it looks. The root and the working folder are copied out under `ObjectL` (60) first |
 | a touch of a page over an image | layout (20), tables (80) |
@@ -1259,7 +1264,7 @@ As in slice 2, a test arranges each meeting and counts it (`carrick_bare::Meetin
 3. **All of arm64.** I have no trace from there. I expect other calls, but no other mechanism.
 4. **Where "shared" in `carrick-mem` silently means "copy at a write".** I found `repair` and `rights_now`. A fork, `protect` and `relocate` need the same look. Whoever builds 3.4 should search for each use of `is_shared` first.
 5. **That the packed file fits all images.** Extended attributes are dropped, and `security.capability` is one of them. A program that relies on it is one for slice 7. I haven't looked at how many images have any.
-6. **That a parent which is a link in an older layer should be a real folder.** Docker's two ways disagree about it (`src/layers.rs`), nobody has asked containerd's store, and the specification doesn't say. A layer that brings `lib/x` where `lib` is a link to `usr/lib` would lose all that `/lib` led to. I haven't looked at how many images have such a layer.
+6. **What Docker does with odd layers:** a parent that is a link, a hard link to a name that a whiteout removes in the same layer. The specification leaves room. 3.8 asks Docker.
 7. **Whether slice 6's overlay fits `Node` as it is.** I think so: a node of scratch remembers which node of the image it covers. `critique.md`'s M20 asks what a mapping of a file sees after somebody writes to that file for the first time. On Linux's overlay it goes on seeing the old one, and I'd do the same. That's slice 6's to decide, and nothing here depends on it.
 8. **The wall clock on a Mac that sleeps.** Not looked at.
 9. **That a stream with one gate does all that it does with two.** I read `stream.rs` and its tests, and built nothing. That's why the output moves first, alone, with its tests unchanged (3.10).

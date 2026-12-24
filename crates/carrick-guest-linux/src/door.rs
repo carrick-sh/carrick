@@ -87,8 +87,6 @@ where
         Call::Poll => passed.to(|args| files::poll(cx, me, args)),
         Call::Ppoll => passed.to(|args| files::ppoll(cx, me, args)),
         Call::Umask => passed.to(|args| files::umask(cx, me, args)),
-        Call::Ioctl => passed.to(|args| files::ioctl(cx, me, args)),
-        Call::Fadvise64 => passed.to(|args| files::fadvise64(cx, me, args)),
 
         Call::Pipe => passed.to(|args| pipe::pipe(cx, me, args)),
         Call::Pipe2 => passed.to(|args| pipe::pipe2(cx, me, args)),
@@ -109,7 +107,9 @@ where
         | Call::Access
         | Call::Faccessat
         | Call::Faccessat2
-        | Call::Getdents64 => about_a_file(cx, me, call, passed),
+        | Call::Getdents64
+        | Call::Ioctl
+        | Call::Fadvise64 => about_a_file(cx, me, call, passed),
 
         Call::Brk => passed.to(|args| memory::brk(cx, me, args)),
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
@@ -162,7 +162,7 @@ where
         _ => Err(Early::Unwritten),
     }
 }
-/// The calls of `attributes.rs` and `folders.rs`.
+/// The calls of `attributes.rs` and `folders.rs`, and two of `files.rs` that move no bytes either.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "`go` names every call, and sends only these"
@@ -186,6 +186,8 @@ where
         Call::Faccessat => passed.to(|args| attributes::faccessat(cx, me, args)),
         Call::Faccessat2 => passed.to(|args| attributes::faccessat2(cx, me, args)),
         Call::Getdents64 => passed.to(|args| folders::getdents64(cx, me, args)),
+        Call::Ioctl => passed.to(|args| files::ioctl(cx, me, args)),
+        Call::Fadvise64 => passed.to(|args| files::fadvise64(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

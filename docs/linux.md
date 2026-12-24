@@ -288,7 +288,8 @@ Nobody has chosen these for good. Don't rely on them.
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
-| **A `read` that runs into a hole in its memory** | If another process reads through the same descriptor meanwhile, the bytes behind the hole are passed over, and neither gets them. On Linux the second one reads them |
+| **A `read` that runs into a hole in its memory** | If another process reads through the same descriptor meanwhile, the bytes behind the hole are passed over, and neither gets them. On Linux the second one reads them. If the other one seeks meanwhile to just where this read would have ended, the next read still begins at the hole |
+| **Links in a folder like `/tmp`** | Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux |
 | **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
 | **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |

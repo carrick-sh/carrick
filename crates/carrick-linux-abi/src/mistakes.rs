@@ -96,7 +96,7 @@ carrick_wire::mistakes! {
     /// A file from before 1970 seems to be from after it, by a second or two.
     TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
     /// `statx` says that it knows when a file was made, and gives 1970.
-    AMaskPromisesMore => ["carrick-linux-abi statx_says_the_same_in_another_shape" says "left"];
+    AMaskPromisesMore => ["carrick-linux-abi statx_says_the_same_in_another_shape" says "stx_mask at 0"];
     /// The limit that holds can be above the one that it can't go over.
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.

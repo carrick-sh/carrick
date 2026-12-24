@@ -1,10 +1,11 @@
 //! What a program can ask of a file beside its bytes. Linux is asked the same below.
 use carrick_linux_abi::*;
+use carrick_wire::bytes_of;
 
 const HIGH: u64 = 1 << 32;
 /// Each bit alone, some together, and with something in the upper half, where nobody looks.
 fn some_flags() -> impl Iterator<Item = u64> {
-    let some = [0, 0x1100, 0x6000, 0x6100, 0x7900, 0x1300, 0x101];
+    let some = [0, 0x100, 0x1100, 0x6000, 0x6100, 0x7900, 0x1300, 0x101];
     let all = some.into_iter().chain((0..32).map(|bit| 1 << bit));
     all.flat_map(|low| [low, HIGH | low, 0x100 << 32 | low])
 }
@@ -111,14 +112,18 @@ fn what_ioctl_is_asked() {
     ] {
         assert_eq!(Control::from_arg(raw), want, "{raw:#x}")
     }
-    let number = |count| {
-        *carrick_wire::bytes_of(&ControlNumber::new(count))
-            .as_array()
-            .unwrap()
-    };
     // Behind the end of a file it's less than 0, and of a large file it's what is left of it.
-    for (count, said) in [(7, 7), (-7, -7), (1 << 32 | 5, 5), (1 << 31, i32::MIN)] {
-        assert_eq!(i32::from_ne_bytes(number(count)), said, "{count} bytes")
+    for (count, said) in [
+        (7, 7),
+        (-7, -7_i32 as u32),
+        (1 << 32 | 5, 5),
+        (1 << 31, 1 << 31),
+    ] {
+        assert_eq!(
+            bytes_of(&ControlNumber::new(count)),
+            bytes_of(&said),
+            "{count} bytes"
+        )
     }
     for (count, on) in [(0, false), (1, true), (-1, true), (1 << 31, true)] {
         assert_eq!(ControlNumber::new(count).is_on(), on, "{count}")

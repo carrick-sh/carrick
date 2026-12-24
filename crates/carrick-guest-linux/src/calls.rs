@@ -36,7 +36,8 @@ use std::{sync::Mutex, vec, vec::Vec};
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is in the
-/// upper half of the call's own, where nobody looks. If nothing is there, it's how long a set of signals is, for `ppoll`.
+/// upper half of the call's own, where Linux doesn't look. If nothing is there, it's how long a set of signals is, for `ppoll`.
+/// But with [`WHOLE`] there the second number is one argument.
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -48,8 +49,13 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
-        let fifth = if n >> 32 == 0 { 8 } else { n >> 32 };
-        let args = [half(one), one >> 32, half(two), two >> 32, fifth, 0];
+        let args = match n >> 32 {
+            WHOLE => [half(one), two, one >> 32, 0, 0, 0],
+            fifth => {
+                let fifth = if fifth == 0 { 8 } else { fifth };
+                [half(one), one >> 32, half(two), two >> 32, fifth, 0]
+            }
+        };
         carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
     }
     fn number(&self) -> u32 {
@@ -74,6 +80,12 @@ impl LinuxRegs for FakeRegs {
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }
+}
+/// No program has a place there, so it's never a fifth argument.
+const WHOLE: u64 = 1;
+/// lseek(2) from the start, also to where 32 bits don't lead.
+pub(crate) fn seek_far(fd: u32, to: u64) -> Step {
+    Step::Call([u64::from(SYS_LSEEK) | WHOLE << 32, fd.into(), to])
 }
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);

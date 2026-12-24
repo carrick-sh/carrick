@@ -7,7 +7,9 @@ use crate::{
     read::tests::numbers,
 };
 use carrick_ladder::{alone::alone, fake_cpu::Step, hosted::stop};
-use carrick_linux_abi::{Errno, x86_64::*};
+use carrick_linux_abi::{ControlNumber, Errno, x86_64::*};
+use carrick_wire::Cursor;
+use core::iter;
 use std::vec::Vec;
 
 const F_GETFD: u32 = 1;
@@ -129,10 +131,11 @@ fn ioctl_says_what_linux_said() {
             ),
             ("how large a block is", ask(FILE, BLOCK_SIZE, TO), unwritten),
         ]);
-        let (counts, rest) = out.as_chunks::<4>();
-        assert!(rest.is_empty());
-        let counts: Vec<_> = counts.iter().map(|one| i32::from_ne_bytes(*one)).collect();
-        assert_eq!(counts, [SIZE as i32, 10, -7, 0, 5, 5]);
+        assert_eq!(out.len() % 4, 0, "whole numbers");
+        let mut out = Cursor::new(&out);
+        let counts: Vec<ControlNumber> = iter::from_fn(|| out.take()).collect();
+        let want = [SIZE.into(), 10, -7, 0, 5, 5].map(ControlNumber::new);
+        assert_eq!(counts, want, "how much there is to read");
     })
 }
 

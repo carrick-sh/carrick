@@ -23,6 +23,8 @@ carrick_wire::mistakes! {
     AnEmptyPathIsTheFolder => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "an empty path"];
     /// A path that begins with a slash still wants a descriptor that is a folder.
     TheDescriptorIsAlwaysAsked => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "/numbers, begin"];
+    /// A path begins only at a folder that was opened with `O_PATH`.
+    OnlyAPlaceIsAFolder => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "begin in a folder"];
     /// Root runs what nobody may run.
     RootNeedsNoX => [
         "carrick-guest-linux paths::tests::root_may" says "root wants 1",

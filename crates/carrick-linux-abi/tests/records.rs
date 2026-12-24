@@ -98,14 +98,14 @@ fn length<T, Field>(_: fn(&T) -> &Field) -> usize {
 }
 /// Where the `libc` crate has a field, how long it is there, and what we have put into it.
 macro_rules! places {
-    ($libc:ty, $ours:expr, { $($field:ident = $value:expr,)+ }) => {{
+    ($libc:ty, $ours:expr, { $($($field:ident).+ = $value:expr,)+ }) => {{
         let ours = $ours;
         let bytes = bytes_of(&ours);
         assert_eq!(bytes.len(), size_of::<$libc>(), stringify!($libc));
         let mut rest = bytes.to_vec();
         $(
-            let at = offset_of!($libc, $field);
-            let len = length(|record: &$libc| &record.$field);
+            let at = offset_of!($libc, $($field).+);
+            let len = length(|record: &$libc| &record.$($field).+);
             let mut from = Cursor::starting(bytes, at).unwrap();
             let there: u64 = match len {
                 2 => from.take::<u16>().unwrap().into(),
@@ -113,7 +113,7 @@ macro_rules! places {
                 8 => from.take().unwrap(),
                 len => panic!("{len} bytes"),
             };
-            assert_eq!(there, $value, "{} at {at}", stringify!($field));
+            assert_eq!(there, $value, "{} at {at}", stringify!($($field).+));
             rest[at..at + len].fill(0);
         )+
         assert!(rest.iter().all(|byte| *byte == 0), "something else is there: {rest:?}");
@@ -166,45 +166,17 @@ fn each_field_is_where_the_libc_crate_has_it() {
     places!(libc::siginfo_t, info, { si_signo = 17, si_errno = 0, si_code = 2, });
 }
 
-/// What Linux writes for statx(2), as the `libc` crate has it. Behind these bytes are the number of a mount and other things that
-/// we leave out.
-const STATX: usize = offset_of!(libc::statx, stx_dev_minor) + 4;
 /// `STATX_BASIC_STATS`
 const BASIC: u32 = 0x7ff;
-fn statx_bytes(theirs: &libc::statx) -> [u8; STATX] {
-    // SAFETY: its fields leave no gaps, and all of them have been written.
-    unsafe { (&raw const *theirs).cast::<[u8; STATX]>().read() }
-}
+/// What `stat` says too, and 0 for all the rest.
 #[test]
 fn statx_says_the_same_in_another_shape() {
-    // SAFETY: zeros are a value of each of its fields.
-    let mut theirs: libc::statx = unsafe { std::mem::zeroed() };
-    let time = |tv_sec| {
-        // SAFETY: as above.
-        let mut time: libc::statx_timestamp = unsafe { std::mem::zeroed() };
-        time.tv_sec = tv_sec;
-        time.tv_nsec = tv_sec as u32 + 1;
-        time
-    };
-    theirs.stx_mask = BASIC;
-    theirs.stx_blksize = 9;
-    theirs.stx_nlink = 4;
-    theirs.stx_uid = 5;
-    theirs.stx_gid = 6;
-    theirs.stx_mode = 3;
-    theirs.stx_ino = 2;
-    theirs.stx_size = 8;
-    theirs.stx_blocks = 10;
-    theirs.stx_atime = time(11);
-    theirs.stx_mtime = time(13);
-    theirs.stx_ctime = time(15);
-    theirs.stx_rdev_minor = 7;
-    theirs.stx_dev_minor = 1;
-    let ours = Statx::from(info());
-    let (known, rest) = bytes_of(&ours).split_at(STATX);
-    assert_eq!(known, statx_bytes(&theirs));
-    assert!(rest.iter().all(|byte| *byte == 0));
-    assert_eq!(bytes_of(&ours).len(), size_of::<libc::statx>());
+    places!(libc::statx, Statx::from(info()), {
+        stx_mask = BASIC.into(), stx_dev_major = 0, stx_dev_minor = 1, stx_ino = 2, stx_mode = 3,
+        stx_nlink = 4, stx_uid = 5, stx_gid = 6, stx_rdev_major = 0, stx_rdev_minor = 7, stx_size = 8,
+        stx_blksize = 9, stx_blocks = 10, stx_atime.tv_sec = 11, stx_atime.tv_nsec = 12,
+        stx_mtime.tv_sec = 13, stx_mtime.tv_nsec = 14, stx_ctime.tv_sec = 15, stx_ctime.tv_nsec = 16,
+    });
 }
 /// A name in a folder, and each part of what is before it.
 #[test]
@@ -282,21 +254,25 @@ fn a_files_record_is_linuxs() {
         let stat: <Host as Cpu>::Stat = whole(|to| ask(host::SYS_FSTAT, [fd, to]));
         assert_eq!(bytes_of(&stat), bytes_of(&<Host as Cpu>::Stat::from(ours)));
 
-        // SAFETY: zeros are a value of each of its fields.
-        let mut theirs: libc::statx = unsafe { std::mem::zeroed() };
-        let (empty, to) = (
-            at(c"".to_bytes_with_nul().first().unwrap()),
-            place(&mut theirs),
-        );
-        let flags = libc::AT_EMPTY_PATH as u64;
-        ask(host::SYS_STATX, [fd, empty, flags, BASIC.into(), to]).expect("its own file");
-        // It may know more than anybody has asked for.
-        theirs.stx_mask &= BASIC;
-        (theirs.stx_attributes, theirs.stx_attributes_mask) = (0, 0);
-        // SAFETY: as above.
-        theirs.stx_btime = unsafe { std::mem::zeroed() };
-        let ours = Statx::from(ours);
-        assert_eq!(bytes_of(&ours)[..STATX], statx_bytes(&theirs));
+        let (empty, flags) = (at(&0_u8), libc::AT_EMPTY_PATH as u64);
+        let (theirs, _) = writes(|to| ask(host::SYS_STATX, [fd, empty, flags, BASIC.into(), to]));
+        let filled: u32 = Cursor::new(&theirs).take().unwrap();
+        assert_eq!(filled & BASIC, BASIC);
+        // It says more than we do: which of the fields it has filled, attributes, and when the file was made. And behind the
+        // device is what we leave out, such as the number of the mount.
+        const END: usize = offset_of!(libc::statx, stx_dev_minor) + 4;
+        const MORE: [Range<usize>; 4] = [
+            0..4,
+            offset_of!(libc::statx, stx_attributes)..offset_of!(libc::statx, stx_nlink),
+            offset_of!(libc::statx, stx_attributes_mask)..offset_of!(libc::statx, stx_atime),
+            offset_of!(libc::statx, stx_btime)..offset_of!(libc::statx, stx_ctime),
+        ];
+        let same = [&theirs, bytes_of(&Statx::from(ours))].map(|all| {
+            let mut all = all[..END].to_vec();
+            MORE.into_iter().for_each(|more| all[more].fill(0));
+            all
+        });
+        assert_eq!(same[0], same[1], "statx");
         kinds.push(linux.mode() & libc::S_IFMT);
     }
     use libc::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG};
