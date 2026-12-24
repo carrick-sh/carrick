@@ -479,7 +479,8 @@ fn random_holes(there: impl IntoIterator<Item = u64>) -> Vec<(Call, i64)> {
         .collect()
 }
 /// Holes that aren't behind a multiple of 512 bytes. There Linux has given all of them on x86-64, and up to 9 fewer on
-/// arm64: of 16, all if it was asked for 17, and 8 if for more.
+/// arm64: of 16, all if it was asked for 17, and 8 if for more. We don't count on the 9. The test takes any loss of
+/// less than 16, and refuses a call that gives nothing.
 const ODD: [u64; 9] = {
     const P: u64 = PAGE as u64;
     [1, 8, 16, 33, 511, 513, P - 1, P + 1, 5000]
