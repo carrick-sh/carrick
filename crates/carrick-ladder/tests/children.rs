@@ -210,6 +210,48 @@ fn groups_and_sessions_as_on_linux() {
         }
     })
 }
+/// A wait for a group sleeps on when the last child in there goes, and it looks again only when somebody ends that it means.
+///
+/// Only on one CPU. There whoever tells the children what to do runs only once process 1 sleeps in its wait. On real Linux it asks
+/// `/proc` whether it does, and carrick has none yet. `what_a_sleeper_hears` in `family.rs` has far more cases.
+///
+/// Not here yet is `regroup-ignored`, where process 1 ignores SIGCHLD: 2.7 brings that. Nor is a wait that only a signal ends after
+/// the last child has gone, which says ECHILD on Linux and not EINTR.
+#[test]
+fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
+    alone(|| {
+        as_on_linux(1, case("regroup"));
+    })
+}
+/// `clone` with nothing that the child sends when it ends, or with a number that no signal has. A plain wait doesn't see such a child.
+///
+/// That is three parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
+#[test]
+fn a_child_that_sends_nothing_is_as_on_linux() {
+    let part = |said: &str, first: &str| -> String {
+        let lines = said.lines().skip_while(|line| !line.starts_with(first));
+        lines.take(3).flat_map(|line| [line, "\n"]).collect()
+    };
+    alone(move || {
+        let case = case("clones");
+        let linux = record_of(case, host()).expect("its record");
+        let linux = linux.stdout.expect("it's short");
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let here = output.expect("it runs").stdout.bytes;
+            for with in ["nobody", "it with 65", "it with 255"] {
+                let first = format!("a child that tells {with} ");
+                let want = part(&linux, &first);
+                assert_eq!(want.lines().count(), 3, "{first}");
+                let here = part(&String::from_utf8_lossy(&here), &first);
+                assert_eq!(here, want, "what carrick says, on {cpus} CPUs")
+            }
+            stop(machine);
+        }
+    })
+}
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
 /// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
 /// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.

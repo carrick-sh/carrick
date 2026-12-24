@@ -248,6 +248,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("maps"),
     linux("waits"),
     linux("groups"),
+    linux("regroup"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -409,6 +410,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("maps"),
     Case::plain("waits"),
     Case::plain("groups"),
+    Case::plain("regroup"),
+    Case {
+        name: "regroup-ignored",
+        args: &["ignored"],
+        ..Case::plain("regroup")
+    },
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
