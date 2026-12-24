@@ -63,6 +63,7 @@ Slice 5 has 118. 40 are left out, to be written anew from the manual pages. The 
 - **A signal that gets lost** now makes the program wait for ever, and whoever runs it sees that. The old ones gave up after 1 to 12 seconds, so a slow machine gave another answer. The signal comes again and again in `nanosleeprem`, which sleeps for an hour: it never ends by itself.
 - **`preemptsigstorm` counts.** It ran for 2.5 seconds. Now it ends once each thread has made 1000 rounds and 200 signals of each kind have come.
 - **`mtsigrelease` sleeps for 1 second, not 3.**
+- **`signalcalls` was called `signals`.** Slice 2 has a new program with that name.
 
 ## What a record is worth
 
