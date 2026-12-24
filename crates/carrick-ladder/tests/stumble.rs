@@ -253,12 +253,19 @@ impl Stumbles {
             ..ran
         })
     }
+    /// A process has lost its life or a call. Or it has written less than it wanted, and somebody may wait for the rest.
     fn has_lost(&self, what: Lost) -> bool {
+        let does_a_part = |doing| match doing {
+            Doing::Call(number) => without_memory(call(number)).contains(&Came::Part),
+            Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
+        };
+        let is_lost = |note: Note| match note.what {
+            Noted::Ended | Noted::Refused => true,
+            Noted::Answered => does_a_part(note.doing),
+            Noted::Stumbled | Noted::NoPage | Noted::Queued => false,
+        };
         let mut notes = self.test().notes();
-        notes.any(|note| {
-            let counts = what == Lost::Anything || note.who > 1;
-            counts && matches!(note.what, Noted::Ended | Noted::Refused)
-        })
+        notes.any(|note| (what == Lost::Anything || note.who > 1) && is_lost(note))
     }
     /// Its end, and whether we had to end it.
     fn waits_for(
@@ -406,7 +413,7 @@ enum Came {
     Ended,
     /// A call has said ENOMEM.
     Refused,
-    /// The call did all the same what it always does. It had asked for memory in case it needs some.
+    /// The call answers what it always does. It had asked for memory in case it needs some.
     Nothing,
     /// The call did a part of it and said how much that is.
     Part,
@@ -532,10 +539,11 @@ impl Ran {
             }
             Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
             Doing::Call(number) => {
+                let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();
                 let came = may.find(|may| match may {
                     Came::Refused => says_so,
-                    Came::Nothing | Came::Part => came.is_empty(),
+                    Came::Nothing | Came::Part => answers,
                     Came::NotStarted | Came::Ended | Came::Queued | Came::Missed | Came::Often => {
                         false
                     }

@@ -39,6 +39,7 @@ where
         }
         Err(Early::Dying) => return,
     };
+    S::notes(Noted::Answered);
     cx.regs().answer(answer)
 }
 /// To the function of this call. If one more arm is too much for `clippy::large_stack_frames`, move a file's calls into a `match`
@@ -112,7 +113,7 @@ where
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
-/// The program hears why. A test wants to know how often that was for want of memory.
+/// The program hears why. A test wants to know whether that was for want of memory.
 fn refused<S: Sys>(cx: &mut Cx<'_, S>, why: Errno)
 where
     <S::A as Arch>::Regs: LinuxRegs,
@@ -122,6 +123,8 @@ where
             return cx.process().end(&mut cx.at, Kill::OutOfMemory);
         }
         S::notes(Noted::Refused)
+    } else {
+        S::notes(Noted::Answered)
     }
     cx.regs().answer(why.into())
 }
