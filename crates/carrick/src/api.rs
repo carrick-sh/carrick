@@ -67,6 +67,8 @@ impl Machine {
     }
     /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
     /// doesn't keep the machine.
+    ///
+    /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] on another thread ends that.
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error> {
         let (job, output) = self.0.board.launch(&what.into())?;
         Ok(Running {
@@ -335,13 +337,16 @@ pub struct Running {
     output: [Theirs; 2],
 }
 impl Running {
-    /// Waits until the program has loaded, or never will.
+    /// Waits until the program has loaded, or never will. [`Machine::give_up`] on another thread ends that.
     pub fn loaded(&self) -> Result<(), Error> {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
     /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
     /// still write.
+    ///
+    /// There is no limit. [`Machine::give_up`] on another thread ends the wait, and the machine with it. To end only the
+    /// program, there is [`kill`](Running::kill).
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
@@ -354,6 +359,8 @@ impl Running {
     /// it wrote is in the pipe, as far as that had room. The rest is lost, and [`Kept::cut`] says so. What goes to
     /// [`Stdio::Inherit`] still goes out, however long that takes, and `wait` waits for it. Only the end of the machine
     /// cuts that short.
+    ///
+    /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
     }
@@ -373,7 +380,8 @@ impl Running {
         stderr.take()
     }
     /// With all that it wrote until its end, as far as it is [`Stdio::Captured`], or [`Stdio::Piped`] and nobody has
-    /// taken the pipe. This reads both pipes meanwhile, however much that is.
+    /// taken the pipe. This reads both pipes meanwhile, however much that is, and keeps all of it in this process's memory.
+    /// For a program that may print without a limit, take [`Stdio::Captured`], which has one.
     ///
     /// It returns once the program is over, or the machine. If something that the program has started still has its
     /// output, nobody waits for that, and what it writes from then on is refused.

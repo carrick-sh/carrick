@@ -64,6 +64,16 @@ carrick_wire::mistakes! {
         says "it goes on with such a kernel"];
     /// Our end of a pipe blocks, so one program's slow reader holds up all others.
     FullPipeStopsEverybody => ["carrick output::a_full_pipe_stops_one_program" says "it is still waiting for the kernel"] only_waits 0;
+    /// Whenever anything happens, the host copies all that waits for a full pipe, only to find that it's still full.
+    TriesWhatIsFull => ["carrick reactor::tests::a_full_pipe_is_tried_once" says "copies, and nobody has read"];
+    /// Somebody has read from a pipe that was full, and the host goes on as if it were full.
+    FullForEver => ["carrick reactor::tests::a_full_pipe_is_tried_once" says "nobody answers"] only_waits 1;
+    /// Nobody waits for a full pipe any more, and the host copies each piece for it before it refuses that. One that is
+    /// small enough may even go, behind a gap.
+    TriesAllThatIsRefused => ["carrick reactor::tests::once_let_go_one_try_is_enough"
+        says "copies for a pipe that is full"];
+    /// The machine ends just when somebody has made room in a pipe, and the host doesn't look again.
+    TheEndTrustsTheLastTry => ["carrick reactor::tests::the_end_tries_once_more" says "there was room, and it's lost"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.
     CloseWaitsForAReader => ["carrick reactor::tests::a_close_waits_for_no_reader" says "nobody answers"] only_waits 1;
     /// A killed program has filled its pipe, and its end waits until somebody reads that.
