@@ -41,6 +41,9 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 /// Slice 2's last pieces land one after another, and each brings programs with records from before. They would all wait for each
 /// other if they had to be recorded again first. So for as long, a name may be here instead. It goes as soon as its records
 /// have the answers, and the whole list goes when slice 2 closes: <https://github.com/carrick-sh/carrick/issues/4823>.
+///
+/// `reads_input` is another matter. `refuses` puts the null device where its input is. All records name the `refuses` that they
+/// were taken with, so they'd all have to be taken again if it learnt to leave an input alone.
 pub const NOT_ASKED_YET: &[&str] = &[
     "becomes",
     "execs",
@@ -50,6 +53,7 @@ pub const NOT_ASKED_YET: &[&str] = &[
     "often",
     "orphans",
     "orphans-crowd",
+    "reads_input",
     "regroup",
     "regroup-ignored",
 ];

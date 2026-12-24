@@ -4,7 +4,7 @@ use carrick_ladder::native::{
     NativeRecord, RecordError, RecordStatus, compare_run, first_diff_line,
     parse_and_verify_program, sha256_hex,
 };
-use carrick_ladder::programs::recorded;
+use carrick_ladder::programs::{Input, recorded};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/early.rs"]
@@ -585,6 +585,7 @@ fn a_record_for_another_program_is_refused() {
         args: Vec::new(),
         env: Vec::new(),
         brings: BTreeMap::new(),
+        input: Input::Nothing,
         kernel: "6.8.0".to_owned(),
         taken: None,
         status: RecordStatus::Exited(7),
@@ -664,7 +665,7 @@ fn a_record_for_another_program_is_refused() {
     ));
 }
 
-/// Every case has the arguments, the environment and the second program that its record was taken with.
+/// Every case has the arguments, the environment, the second program and the input that its record was taken with.
 #[test]
 fn a_record_of_another_case_is_refused() {
     use carrick_ladder::{
@@ -690,6 +691,10 @@ fn a_record_of_another_case_is_refused() {
             },
             Case {
                 brings: &["hello"],
+                ..second
+            },
+            Case {
+                input: Input::Counted(0),
                 ..second
             },
         ] {

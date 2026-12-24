@@ -10,7 +10,7 @@ use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
-    run::{launch, status},
+    run::{launch, launch_case, status},
     toy::InUse,
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -92,9 +92,7 @@ fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
 /// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
 /// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
 fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwhile: impl FnMut()) {
-    let running = machine
-        .run(launch(case.spec(), case.args))
-        .expect("a launch");
+    let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
     let since = Instant::now();

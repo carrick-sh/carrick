@@ -1000,7 +1000,7 @@ pub enum Way { In, Out }
 1. It waits for its turn. One reader has it at a time, and the others queue for it. So two processes never mix their bytes, and nobody has to count who waits.
 2. If there is nothing, it says `want`, keeps the turn and waits for `Bytes`. The channel's own node hears that something may be asked for, and starts the `Recv`.
 3. It copies out of the ring without the lock, up to two pieces, and then says `took`. That gives the turn back.
-4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with those.
+4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with the whole pages of them, and with EFAULT if that is none: `reads_input` asks real Linux *(asked)*.
 
 - **The `Recv` belongs to the stream, and not to the thread.** If a reader is killed, it stays out, and its bytes wait for the next one. So a late answer harms nobody.
 - **`O_NONBLOCK`:** `OpenFile::waits` is `None` then *(code)*, and it's `read_at_once`: EAGAIN if there is nothing. It says `want` all the same, or the program would never get anything. So does `poll`. It finds POLLIN if there are bytes, and at the end what `pipe.rs` says for a pipe without writers. A `poll` that waits is slice 5's. No program that I traced calls it.

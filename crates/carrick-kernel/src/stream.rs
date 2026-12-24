@@ -325,7 +325,11 @@ impl<S: Sys> Stream<S> {
                 break;
             }
         }
-        let n = before - to.left();
+        let mut n = before - to.left();
+        if copied.is_err() && !wrong!(AFaultCountsEachByte) {
+            // A pipe's page comes out whole or not at all.
+            n -= n % PAGE
+        }
         if wrong!(AKilledCopyKeepsTheTurn) {
             me.word().alive().map_err(Ended::Killed)?
         }

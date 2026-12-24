@@ -3,7 +3,7 @@
 use crate::{
     early::{self, Early},
     folder::Folder,
-    programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+    programs::{self, Case, Input, ProgramKind, REFUSES, START, Spec, TargetArch},
     refused,
 };
 use carrick_wire::wrong;
@@ -50,6 +50,8 @@ pub struct NativeRecord {
     /// The program that it ran itself, and that one's SHA-256.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub brings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Input::is_nothing")]
+    pub input: Input,
     pub kernel: String,
     /// Only for a program of a slice that hasn't begun: how it was run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,8 +201,8 @@ pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
         .join(arch.name())
         .join(format!("{name}.json"))
 }
-/// How a case is run, as its record has it: the arguments, the environment, and what it brings.
-type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
+/// How a case is run, as its record has it: the arguments, the environment, what it brings, and its input.
+type How = (Vec<String>, Vec<String>, BTreeMap<String, String>, Input);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
     let strings = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect();
     let mut brings = BTreeMap::new();
@@ -208,7 +210,7 @@ fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
         let (_, bytes) = programs::brought(other, arch)?;
         brings.insert((*other).to_owned(), sha256_hex(&bytes));
     }
-    Ok((strings(case.args), strings(case.env), brings))
+    Ok((strings(case.args), strings(case.env), brings, case.input))
 }
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
@@ -252,6 +254,7 @@ pub fn record_in(json: &str, case: &Case, arch: TargetArch) -> Result<NativeReco
         record.args.clone(),
         record.env.clone(),
         record.brings.clone(),
+        record.input,
     );
     if ours != its {
         return Err(RecordError::CaseMismatch {
@@ -323,7 +326,7 @@ pub fn record_from_run(
     kernel: String,
     run: &RunDigest,
 ) -> io::Result<NativeRecord> {
-    let (args, env, brings) = how(case, arch)?;
+    let (args, env, brings, input) = how(case, arch)?;
     Ok(NativeRecord {
         program: case.program.to_owned(),
         arch: arch.name().to_owned(),
@@ -331,6 +334,7 @@ pub fn record_from_run(
         args,
         env,
         brings,
+        input,
         kernel,
         taken: None,
         status: run.status,
@@ -710,20 +714,28 @@ impl Linux {
 
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
-        self.run_by(&[START.name], case, most)
+        // `start` puts the null device where the input is. Without it Docker adds strings of its own to the environment, so no
+        // program with an input may ask for that.
+        let front: &[&str] = match case.input {
+            Input::Nothing => &[START.name],
+            Input::Counted(_) => &[],
+        };
+        self.run_by(front, case, most)
     }
     /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
     fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Relaxed);
         let name = format!("carrick-ladder-{}-{number}-{}", process::id(), case.name);
+        let interactive = case.input.bytes().map(|_| "--interactive");
         let mut create = Command::new("docker");
         create
             .args(["create", "--name", &name])
+            .args(interactive)
             .args(&self.create)
             .arg(&self.image)
-            .arg(format!("/{}", first[0]))
-            .args(&first[1..])
+            .args(first.first().map(|front| format!("/{front}")))
+            .args(first.iter().skip(1))
             .args(case.env)
             .arg(format!("/{}", case.program))
             .args(case.args);
@@ -731,8 +743,11 @@ impl Linux {
         // nothing to stop.
         docker(&mut create)?;
         let mut start = Command::new("docker");
-        start.args(["start", "--attach", &name]);
-        let run = watch(start, most);
+        start
+            .args(["start", "--attach"])
+            .args(interactive)
+            .arg(&name);
+        let run = watch(start, case.input.bytes(), most);
         let why_not =
             docker(Command::new("docker").args(["inspect", "--format", "{{.State.Error}}", &name]));
         // This also ends what still runs.
@@ -818,16 +833,21 @@ fn how_busy() -> String {
     said.join("; ")
 }
 
-/// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
+/// Runs a command, gives it this input through a pipe, or the null device, and reads both of its outputs. It is an error if that
+/// isn't over after `most`.
 #[cfg(unix)]
-fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
+fn watch(mut command: Command, input: Option<Vec<u8>>, most: Duration) -> io::Result<RunDigest> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some((mut stdin, input)) = child.stdin.take().zip(input) {
+        // If the program ends before it has read everything, nobody takes the rest, and what it says shows whether that's right.
+        thread::spawn(move || _ = stdin.write_all(&input));
+    }
     let stdout = child
         .stdout
         .take()
@@ -983,7 +1003,8 @@ mod tests {
     fn what_doesnt_end_says_how_busy_the_machine_is() {
         let mut command = Command::new("sleep");
         command.arg("5");
-        let why = watch(command, Duration::from_millis(10)).expect_err("it sleeps for longer");
+        let why =
+            watch(command, None, Duration::from_millis(10)).expect_err("it sleeps for longer");
         assert_eq!(why.kind(), io::ErrorKind::TimedOut);
         let why = why.to_string();
         assert!(why.contains("there is no exit"), "{why}");

@@ -4,7 +4,7 @@ use crate::{
     programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
-use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
+use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
 use carrick_linux::{Features, File, Program};
 use carrick_linux_abi::Status;
 use carrick_wire::wrong;
@@ -53,14 +53,18 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
         let path = path(name);
         File { path, runs, bytes }
     });
-    with_output(LaunchSpec::from(Program {
+    let launch = LaunchSpec::from(Program {
         path: path(case.program),
         file: runs.file(host()).expect("its files are committed"),
         args: iter::once(path(case.program)).chain(more).collect(),
         env: env.collect(),
         features: Features::default(),
         brings: brings.collect(),
-    }))
+    });
+    with_output(LaunchSpec {
+        stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
+        ..launch
+    })
 }
 /// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
 pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {

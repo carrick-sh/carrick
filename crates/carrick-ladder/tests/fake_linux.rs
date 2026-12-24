@@ -1432,10 +1432,12 @@ fn a_write_that_fails_leaves_an_empty_pipe() {
     })
 }
 /// Standard input is what the host brings. `poll` finds bytes once they are there, and in the end that nobody writes any more. A
-/// program that mustn't wait hears EAGAIN. In both cases the host hears that somebody wants bytes.
+/// program that mustn't wait hears EAGAIN. In both cases the host hears that somebody wants bytes. A `read` with less than a page in
+/// front of a hole has read nothing, and takes nothing away.
 #[test]
 fn a_program_reads_its_input() {
     const TO: u64 = OWN + 0x100;
+    const HOLE: u64 = OWN + PAGE as u64;
     let mut all = Family::new();
     let begins = all.here();
     // While a CPU is held, it hears no answer. So the first read waits until the stream is open.
@@ -1444,6 +1446,7 @@ fn a_program_reads_its_input() {
     all.polls(0, IN, 0);
     all.comes_to(FIRST);
     all.polls(0, IN, IN);
+    all.moves(READ, [0, 100], HOLE - 3, Errno::EFAULT.into());
     all.lists(LIST, &[(TO, 4), (TO + 8, 100)]);
     all.moves(READV, [0, 2], LIST, bytes(8));
     all.finds_at(TO, 0x3322_1100);

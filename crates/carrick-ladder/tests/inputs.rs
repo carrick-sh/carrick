@@ -262,13 +262,13 @@ fn an_input_that_breaks() {
         stop(host)
     })
 }
-/// The program's buffer ends too soon. It gets what fits, and the rest is there for its next read. A buffer that isn't there at all
-/// takes nothing away.
+/// The program's buffer isn't there, or it ends too soon. What doesn't fit is there for the next read.
 #[test]
 fn a_read_that_faults() {
     alone("a_read_that_faults", || {
         let (mut host, mut slow) = (boot(1), Slow::new(ROOM));
-        slow.input.push_back(b"some more than enough".to_vec());
+        let input: Vec<u8> = (0..=250).cycle().take(1 + 4096 + 10).collect();
+        slow.input.push_back(input.clone());
         let hears_of_it = Step::Until {
             back: 1,
             n: Refusal::BadAddress as u64,
@@ -277,13 +277,13 @@ fn a_read_that_faults() {
             copy(BUFFER, 1),
             copy(END, 10),
             hears_of_it,
-            copy(END - 3, 10),
+            copy(BUFFER, 2 * 4096),
             copy(BUFFER, 100),
             LEAVE,
         ];
         launch(&mut host, 1, [1, 2, 0], &code(&steps));
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.closed.concat(), b"some more than enough");
+        assert_eq!(slow.closed.concat(), input);
         assert_eq!(slow.news, [LOADED, (1, EXITED)]);
         stop(host)
     })
