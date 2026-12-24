@@ -745,7 +745,6 @@ fn after() {
     say(b"  it's the first thread now ", is(call(GETTID, []), me));
 }
 
-static NEVER: AtomicU32 = AtomicU32::new(0);
 /// `siginfo_t` of a child that has ended. If nothing has come, nobody says anything.
 fn say_end(info: &Info, child: i64) {
     say(b"    signal ", info.signal.into());
@@ -782,25 +781,25 @@ fn signals() {
         hears(child);
     }
     title(b"a sibling ends. Whoever has asked for it says SIGUSR1 itself when it ends");
-    let pipe = Pipe::new();
+    let (pipe, stay) = (Pipe::new(), Pipe::new());
     let middle = forks(SIGUSR1, || {
         let sibling = clone(CLONE_PARENT | SIGURG, 0, 0);
         if sibling == 0 {
             exit(4)
         }
         pipe.writer().give(sibling);
-        // Its parent ends it when that has heard of the sibling.
-        loop {
-            must(call(FUTEX, [&raw const NEVER as u64]));
-        }
+        // Its parent ends it when that has heard of the sibling, or by going itself.
+        stay.reader().wait();
     });
     must(middle);
+    let stay = stay.writer();
     let sibling = pipe.reader().take();
     must(call(WAIT4, [must(sibling), 0, WALL]));
     title(b"  their parent hears");
     hears(sibling);
     must(call(KILL, [middle as u64, SIGKILL]));
     must(call(WAIT4, [middle as u64, 0, WALL]));
+    stay.close();
     title(b"  and when the other one is killed");
     hears(middle);
     title(b"a thread ends, and it says SIGUSR1");
