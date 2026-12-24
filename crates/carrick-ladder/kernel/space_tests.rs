@@ -1345,7 +1345,33 @@ fn places_that_come_and_go(cx: &mut Cx) {
             pieces(cx),
             list,
             "pieces of {places} places that go at once"
-        )
+        );
+        // Whoever maps over them wants the addresses, and not what was there: one mapping over all, or one over each.
+        let all = range(va(place(1).get() - PAGE as u64), pages);
+        for at_once in [true, false] {
+            for n in 1..=places {
+                map(cx, &space, Some(place(n)), 1, WRITE).expect("room");
+                own(cx, &space, place(n));
+            }
+            if at_once {
+                reserve(cx, &space, Some(all.start), all.pages.0).expect("room");
+            } else {
+                for n in 1..=places {
+                    map(cx, &space, Some(place(n)), 1, WRITE).expect("room");
+                }
+            }
+            assert_eq!(
+                frames(cx),
+                little,
+                "frames of {places} places that a new mapping covers, all at once: {at_once}"
+            );
+            if !at_once {
+                own(cx, &space, place(1));
+                sees(cx, &space, place(places), 0)
+            }
+            unmap(cx, &space, all).expect("no hole in one");
+            assert_eq!(frames(cx), little, "frames once those are gone too")
+        }
     }
     // The heap gives back what it doesn't need any more.
     let start = va(1 << 40);
@@ -1844,6 +1870,11 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
         first
     };
     if cx.cpu.0 == 0 {
+        // Its block has another page. Or the block would go each time, and its list is the first frame that comes back: that needs
+        // no flush, so the two would meet before the page has gone.
+        let beside = range(va(here.get() + 8 * PAGE as u64), 1);
+        map(cx, &space, Some(beside.start), 1, WRITE).expect("room");
+        touch(cx, &space, beside);
         replace(cx, 0)
     }
     cx.meet();

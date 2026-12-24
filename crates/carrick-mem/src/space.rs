@@ -657,7 +657,11 @@ impl<S: Sys> Front<S> {
         let old = self.blocks.insert(room, nr, block);
         check(old.is_none(), "PAGE: a block takes the place of another")
     }
-    /// No mapping reaches into it any more. Returns its list, which may still have pages, and says how many page tables nobody
+    /// It's there, and no place in it has a page.
+    fn is_empty(&self, nr: BlockNr) -> bool {
+        must(self.blocks.get(&nr), NO_SLOT).list.is_empty()
+    }
+    /// No mapping reaches into it any more, or it has no page. Returns its list, which may still have pages, and says how many page tables nobody
     /// needs now that it's gone: its own, and one for each 1 GiB and each 512 GiB around it in which no other block is.
     fn remove(&mut self, nr: BlockNr) -> (List<S>, Missing) {
         let block = must(self.blocks.remove(&nr), NO_SLOT);
@@ -977,6 +981,8 @@ impl<S: Sys> Space<S> {
                 self.take_out(at, layout, now, rooms, old);
                 if now.is_whole {
                     self.give_back(at, layout, piece, old)
+                } else if !wrong!(BlocksStayUnderANewMapping) {
+                    self.give_back_empty(at, layout, piece, left, old)
                 }
                 if cfg!(debug_assertions) {
                     layout.front.has_nothing_in(piece)
@@ -1070,16 +1076,49 @@ impl<S: Sys> Space<S> {
             if layout.first_in(nr.range()).is_some() && !wrong!(ABlockGoesWithItsFirstMapping) {
                 continue;
             }
-            let (list, tables) = layout.front.remove(nr);
-            if !old.takes(tables) {
-                old.release(at)
-            }
-            if !wrong!(APageTableStays) {
-                self.tables
-                    .with(at, |all, _| all.remove(nr.start(), tables, old))
-            }
-            old.keep(list)
+            self.block_goes(at, layout, nr, old)
         }
+    }
+    /// The same for a new mapping, which reaches into all blocks of `range`: those go that have no page any more. The first touch
+    /// brings another one, as at a place that nobody has used. Whoever looks waits until the last piece in a block, with nothing
+    /// `left` behind it there, so each is looked at once.
+    fn give_back_empty(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        range: VaRange,
+        left: Option<VaRange>,
+        old: &mut Shootdown<'_, S>,
+    ) {
+        let mut next = BlockNr::of(range.start);
+        while let Some(nr) = layout.front.block_from(next) {
+            if nr.start().get() >= range.end() {
+                break;
+            }
+            next = nr.next();
+            let goes_on = left.is_some_and(|left| BlockNr::of(left.start) == nr);
+            if !goes_on && layout.front.is_empty(nr) {
+                self.block_goes(at, layout, nr, old)
+            }
+        }
+    }
+    /// With its list, and with the page tables that nobody needs then.
+    fn block_goes(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        nr: BlockNr,
+        old: &mut Shootdown<'_, S>,
+    ) {
+        let (list, tables) = layout.front.remove(nr);
+        if !old.takes(tables) {
+            old.release(at)
+        }
+        if !wrong!(APageTableStays) {
+            self.tables
+                .with(at, |all, _| all.remove(nr.start(), tables, old))
+        }
+        old.keep(list)
     }
     /// From the rights that a mapping has to others.
     fn change_rights(
