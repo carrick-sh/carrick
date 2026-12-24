@@ -100,9 +100,12 @@ impl GuestRam {
     /// of the slot table and the rings, because no code is ever there.
     ///
     /// - Call it before anybody writes, or it misses something.
-    /// - Before the listener returns, no CPU finds an old translation any more, and each that was running one has left
-    ///   it. So it has to know which pages have code, and what each CPU does. [`write`](GuestRam::write) returns then,
-    ///   and whoever waits for the bytes goes on.
+    /// - Once the listener is back, a guest that does what its architecture asks for new code runs the new bytes. x86-64
+    ///   asks for nothing. So there no CPU finds an old translation any more, and each that was running one has left it.
+    ///   arm64 asks for `IC IVAU`, `DSB` and `ISB`, and until then a CPU may go on with old instructions, as a real one
+    ///   may. Our kernel does that for each page before a program may run it. So the listener has to know which pages have
+    ///   code, and for x86-64 what each CPU does. [`write`](GuestRam::write) returns then, and whoever waits for the
+    ///   bytes goes on.
     /// - A CPU that rings the doorbell counts as out until [`Bell::ring`](crate::Bell::ring) is back. That runs on the
     ///   CPU's own thread, so whoever waits for this CPU there waits for ever.
     /// - Two may write at once, and then it runs on both threads.
@@ -132,7 +135,7 @@ impl GuestRam {
         Ok(len as u64)
     }
     /// For bytes that came in without [`write`](GuestRam::write). Call it before you tell anybody of them. When it
-    /// returns, no soft CPU runs what was there before: see [`listen`](GuestRam::listen).
+    /// returns, a soft CPU counts what was there before as old: see [`listen`](GuestRam::listen).
     ///
     /// Hold no lock that a CPU's thread may want, here or at `write`. The listener waits for the CPUs.
     pub fn wrote(&self, at: Gpa, len: u64) {

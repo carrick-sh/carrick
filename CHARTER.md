@@ -131,7 +131,8 @@ straight after the proof.
   before the core is built, including running beside Linux. One small trial
   comes right after slice 2: a Windows program that prints a line and ends, next
   to a Linux one (#4699). It is there to find where the core is shaped like Linux
-  by accident. Real work on NT waits for slice 5.
+  by accident. Real work on NT waits for slice 5. Both stand on Windows libraries
+  that we write ourselves (owner, 2026-12-24).
 - A C interface.
 
 ## Guarding against the second-system trap

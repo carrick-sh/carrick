@@ -1,7 +1,7 @@
 {
   "program": "mmaprecl",
   "arch": "aarch64",
-  "program_sha256": "99298407d18ea30e56f9f610dce4dff65019238d815d87d61d020af2e3e2e161",
+  "program_sha256": "86fdb7de3246f6848b6c5b03a34a9ab9597f3b709a002e09e7ec23407d943562",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,22 @@
   "stdout": "churn_ok=true\nreuse_zero=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      215,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
 }

@@ -7,6 +7,12 @@ on purpose, and what is missing.
 Carrick is an experiment. Most of Linux isn't there yet, and nobody has reviewed
 its security. **Never run untrusted code in it.**
 
+Containers in one machine share one kernel. Nothing keeps them apart against side
+channels of the CPU, such as Meltdown and Spectre: a program might guess what is in
+another container's memory, or in that of the process that runs the machine. **Use one
+machine for each level of trust**, on a Mac one process. That is only a precaution:
+nobody has tested whether it is enough.
+
 ## Which programs start
 
 A program starts if its file is
@@ -81,7 +87,7 @@ These work:
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
-| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
+| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
@@ -100,6 +106,7 @@ These work:
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
+| `sched_yield` | both | All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside |
 | `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
 | `exit` | both | All of it. A process has only one thread |
 | `exit_group` | both | All of it |
@@ -107,7 +114,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `sched_yield`, `tkill`, `waitid`
+- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `tkill`, `waitid`
 
 ## Features that you can switch off
 
@@ -159,6 +166,7 @@ the table above.
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
+| **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
@@ -173,6 +181,7 @@ Nobody has chosen these for good. Don't rely on them.
 |---|---|
 | **No SIGPIPE** | If nobody reads its output or its pipe any more, `write` and `writev` answer EPIPE, and the program goes on. Linux also sends a signal, which ends most programs. Each one that is missing is counted, like a call without code |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
+| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. Linux gives each of them a turn |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |

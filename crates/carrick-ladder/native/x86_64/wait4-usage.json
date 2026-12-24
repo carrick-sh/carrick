@@ -1,0 +1,31 @@
+{
+  "program": "wait4",
+  "arch": "x86_64",
+  "program_sha256": "c253c42d7f0ccdcacc4fd1ec9a90d8fd264e986376622e09e80581469bbcef8e",
+  "args": [
+    "usage"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1033,
+  "stdout_sha256": "59478b09b8ac7938937e8d3c5e27c2f722107ca0a0331fc85f5d850be5eccadd",
+  "stdout": "WNOHANG, a child that lives 0\n  the place for the usage is as before 1\na child that ends 1\n  its status 256\n  microseconds, below a million, as a program 1\n  and in the kernel 1\n  it has had faults, but no 2^40 1\n  ru_ixrss 0\n  ru_idrss 0\n  ru_isrss 0\n  ru_nswap 0\n  ru_msgsnd 0\n  ru_msgrcv 0\n  ru_nsignals 0\n  numbers that nobody has written 0\n  the memory behind it has changed 0\nno child -10\n  the place for the usage is as before 1\nthe usage and no status 1\n  it is there 1\na place for the usage where nothing is -14\n  the status 768\n  and then once more for this child -10\n    the status 1515870810\n  that is the place for the status -14\n    the usage is there 0\na place in the kernel's memory -14\n  the status 768\n  and then once more for this child -10\n    the status 1515870810\n  that is the place for the status -14\n    the usage is there 0\na place where one may only read -14\n  the status 768\n  and then once more for this child -10\n    the status 1515870810\n  that is the place for the status -14\n    the usage is there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
+}

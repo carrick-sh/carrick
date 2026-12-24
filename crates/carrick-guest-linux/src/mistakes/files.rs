@@ -13,6 +13,16 @@ carrick_wire::mistakes! {
     /// A child gets the umask of a new program, and not that of its parent.
     AChildHasTheUsualMask => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
+    /// Whoever goes through a long list keeps the CPU until the end, and nobody can kill it meanwhile.
+    ALongListNeverBreathes => [
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_copies" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_looks" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_tells" says "it went on after the kill"];
+    /// A list of more than 2 MiB has no place, because all of it has to lie in one piece.
+    AListEndsAt2MiB => ["carrick-ladder every_listed_program_ran" says "manyfiles: OutputMismatch"];
+    /// Memory ends in the middle of a long list, and nobody hears that the rest of it has no place.
+    ALongListIsCutShort => ["carrick-guest-linux long_list::tests::no_memory_for_a_long_list"
+        says "a list, Only("];
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];

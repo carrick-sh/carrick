@@ -41,6 +41,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 }
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
+const CLOSE: u64 = number(3, 57);
 const MMAP: u64 = number(9, 222);
 const MPROTECT: u64 = number(10, 226);
 const CLONE: u64 = number(56, 220);
@@ -183,14 +184,16 @@ fn take_turns(memory: *mut u8, steps: &[(Who, What)]) {
     let to = [pipe(), pipe()];
     let child = fork();
     let me = if child == 0 { Child } else { Parent };
+    // Only the other one writes for me. If it ends, so does what I read.
+    must(call(CLOSE, [to[me as usize][1]]));
     let mut turn = steps.first().map_or(me, |step| step.0);
     for &(who, what) in steps {
         if who != turn {
             // The other one's turn begins, or mine does.
             if turn == me {
-                give(to[who as usize][1]);
-            } else {
-                take(to[me as usize][0]);
+                must(give(to[who as usize][1]));
+            } else if take(to[me as usize][0]) != 1 {
+                exit(1)
             }
             turn = who;
         }

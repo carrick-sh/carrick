@@ -10,6 +10,8 @@
 //! NOT asserted — their real-Linux result depends on reserved-hugepage state and
 //! would be a false cross-machine DIFF.
 
+use conformance_probes::must;
+
 const MADV_HUGEPAGE: i32 = 14;
 const MADV_NOHUGEPAGE: i32 = 15;
 
@@ -30,7 +32,7 @@ fn main() {
         } else {
             let hp = libc::madvise(p, len, MADV_HUGEPAGE);
             let nohp = libc::madvise(p, len, MADV_NOHUGEPAGE);
-            libc::munmap(p, len);
+            must(libc::munmap(p, len));
             (hp == 0, nohp == 0)
         }
     };

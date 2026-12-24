@@ -95,7 +95,9 @@ jobs:
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
       # The job `sync` has the one that is left out.
-      - run: cargo test --locked --workspace --exclude carrick-sync --all-targets
+      # Go on after a failure: a test file may be red only because a record is missing, and a later
+      # one prints that record.
+      - run: cargo test --locked --workspace --exclude carrick-sync --all-targets --no-fail-fast
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
       - run: cargo test --locked --workspace --doc
@@ -280,6 +282,7 @@ jobs:
             a_cpu_that_wakes_waits_for_the_one_that_looks
             a_kill_meets_a_programs_own_end
             a_call_wakes_the_kernels_own_thread
+            an_old_space_waits_for_the_other_cpu
           - >-
             lib:carrick-guest-linux
             pipe::tests::small_writes_stay_whole
@@ -341,12 +344,25 @@ jobs:
       - run: cargo test --locked -p carrick-soft
       - run: scripts/mistakes.sh aarch64-linux
 
+  # The ladder on our own arm64 CPU. `src/soft_arm64.rs` in carrick-ladder says which files, and why not the others.
+  soft-arm64:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo run --locked -p carrick-ladder --bin soft-arm64
+
   # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
   # than 70% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64]
+    needs: [what, documents, lint, checks, sync, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64, soft-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

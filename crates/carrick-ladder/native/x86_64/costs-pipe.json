@@ -1,12 +1,12 @@
 {
   "program": "costs",
   "arch": "x86_64",
-  "program_sha256": "e3749de33e811b6df8507ab76d5bcdc28f59dc292a57da114919cde8cce02e32",
+  "program_sha256": "201dbbc5ed80f3f7f9ff15d68bc6162d8775b947fdce05a3607be6d5f8142942",
   "args": [
     "pipe",
     "100"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
@@ -16,5 +16,17 @@
   "stdout": "every round went well\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
 }
