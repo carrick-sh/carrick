@@ -13,7 +13,7 @@ use carrick_machine::RAM_BASE;
 use carrick_mem::{ImageBytes, PageNr};
 use carrick_wire::{
     Command, Cursor, Gpa, Record, Verb,
-    image::{BLOCK, NodeNr, PackedHead, PackedName, Piece, Tables, What},
+    image::{BLOCK, FileBytes, NodeNr, PackedHead, PackedName, Piece, Tables, What},
 };
 use std::ops::Range;
 
@@ -151,7 +151,7 @@ fn record<T: Record>(image: &ImageBytes, at: Option<Piece>) -> T {
     bytes.take().expect("as long as the record")
 }
 /// The tables, and where its one file is.
-fn the_file(image: &ImageBytes) -> (Tables, Piece) {
+fn the_file(image: &ImageBytes) -> (Tables, FileBytes) {
     let head: PackedHead = record(image, Some(Piece::HEAD));
     let tables = head.tables(image.file_len()).expect("a good head");
     let what = |nr| tables.what(nr, &record(image, tables.node(nr)));
@@ -185,11 +185,12 @@ fn a_piece_ends_with_its_image() {
             let (_, short) = mapped(image(b"short"));
             let (at, all) = mapped(image(&long));
             let (_, file) = the_file(&all);
-            assert_eq!(all.piece(file), Some(&long[..]), "the file's bytes");
-            assert_eq!(short.piece(file), None, "it's from a longer image");
+            let its = file.piece();
+            assert_eq!(all.piece(its), Some(&long[..]), "the file's bytes");
+            assert_eq!(short.piece(its), None, "it's from a longer image");
 
             // The image's pages one after the other, and none behind the last one.
-            let first = Frame((at.0 + file.at()) / PAGE as u64);
+            let first = Frame((at.0 + its.at()) / PAGE as u64);
             let pages = long.len().div_ceil(PAGE) as u64;
             for page in [0, 1, pages - 1] {
                 let frame = all.frame(file, PageNr(page));
