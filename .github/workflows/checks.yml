@@ -341,18 +341,23 @@ jobs:
       - run: cargo test --locked -p carrick-soft
       - run: scripts/mistakes.sh aarch64-linux
 
-  # The ladder on our own arm64 CPU. `src/soft_arm64.rs` in carrick-ladder says which files, and why not the others.
+  # The ladder on our own arm64 CPU. `src/soft_arm64.rs` in carrick-ladder says which files, in which
+  # part, and why not the others.
   soft-arm64:
     needs: what
     if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - run: cargo run --locked -p carrick-ladder --bin soft-arm64
+      - run: cargo run --locked -p carrick-ladder --bin soft-arm64 -- ${{ matrix.part }}
 
   # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
   # than 70% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
