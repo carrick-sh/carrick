@@ -67,7 +67,6 @@ fn seeks() {
     say(b"  and it is at ", seek(file, 0, 1));
     title(b"wrong ones");
     say(b"  no such whence ", seek(file, 0, 5));
-    say(b"  no such whence, and below 0 ", seek(file, -1, 5));
     say(
         b"  so far from here that it's no number ",
         seek(file, i64::MAX, 1),

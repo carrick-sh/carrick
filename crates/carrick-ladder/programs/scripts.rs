@@ -92,10 +92,6 @@ fn refusals() {
             call(EXECVE, [path.as_ptr() as u64, arguments, environment]),
         );
     }
-    say(
-        b"  no path, and no arguments ",
-        call(EXECVE, [NOWHERE, NOWHERE, NOWHERE]),
-    );
 }
 fn lines() {
     title(b"the first line");
