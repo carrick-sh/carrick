@@ -110,6 +110,9 @@ where
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
     me.begin_again(&mut cx.at);
+    if wrong!(AnExecForgetsItsAlert) {
+        let _forgotten = cx.me.word().take_attention();
+    }
     *cx.regs() = UserRegs::start(start.pc, start.sp);
     if !wrong!(OldVectorsStay) {
         cx.extra(|extra| *extra = Default::default())

@@ -1,7 +1,7 @@
 {
   "program": "orphans",
   "arch": "aarch64",
-  "program_sha256": "33d1a49928e1cde0a9008df4aab6bcefea3537f3299b88c0b5f3f29303ff418b",
+  "program_sha256": "341847855c64501243471b351c4092ec2f03de6a19053f9879014551d4fa7d7e",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

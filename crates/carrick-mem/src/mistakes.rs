@@ -81,7 +81,7 @@ carrick_wire::mistakes! {
     /// The frames of a stack go back while a CPU may still reach them.
     StacksGoBeforeTheFlush => ["carrick-ladder stacks_go_back_to_the_frames" says "is still a stack's"];
     /// Another stack may have a place while a CPU may still reach the one that was there.
-    PlacesGoBeforeTheFlush => ["carrick-ladder stacks_go_while_others_come" says "there is a stack at place"];
+    PlacesGoBeforeTheFlush => ["carrick-ladder a_place_is_taken_until_the_flush_is_over" says "there is a stack at place"];
     /// A stack goes, and with it what it says about how deep it was used.
     ADeepStackIsForgotten => ["carrick-ladder a_deep_stack_is_named_when_it_has_gone" says "nobody noticed"];
     /// Nobody looks how deep a thread went on its stack.
@@ -99,20 +99,58 @@ carrick_wire::mistakes! {
     /// An entry of a map doesn't look again at what is below it, once that has changed.
     AnEntryForgetsWhatIsBelow => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "a map's entry is wrong about what is below it"];
-    /// Both parts of a mapping that was cut have the pages of the first.
-    ///
-    /// So an entry and its set don't agree on a page any more. Two places look at that, `Space::frame_of` and
-    /// `Tables::change`, each with a sentence of its own. The test takes other random steps in each run, and they decide
-    /// which place comes first, also on a single CPU. Both sentences begin like this.
-    BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "PAGE: an entry "];
-    /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
-    ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
-        says "a CPU doesn't run what is in page"];
     /// A hole is cut into a mapping, and what is behind it is gone too.
     ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "what the space says of"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
-    MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
+    MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it",
+        "carrick-ladder rows::a_touch_comes_between_two_pieces"
+            says "a hole where one mapping takes the place of another"];
+    /// A mapping goes to a place that is long enough, and there is a higher one.
+    AnyGapWillDo => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "what the space says of its highest gap"];
+    /// Somebody is killed while it changes a long range, and goes on to the last page.
+    AChangeIsDeaf => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// Whoever changes a long range keeps the list from its first page to its last.
+    NobodyComesInBetween => ["carrick-ladder rows::a_touch_comes_between_two_pieces"
+        says "pieces that a touch has to wait for"];
+    /// There is a place in the list for the first piece of a change, and none for what comes behind it.
+    OnlyTheFirstPieceHasRoom => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "a place for each end was taken"];
+    /// Whoever says what a mapping allows hears of it once for each piece. Each time it's shorter, and there may be memory for
+    /// the last of them.
+    EachPieceIsAsked => ["carrick-ladder rows::a_long_change_is_one" says "what was asked about"];
+    /// Each piece of a new mapping becomes one with what is behind it, which is still the old one. So the new one has been
+    /// touched as soon as it's there.
+    EachPieceJoins => ["carrick-ladder rows::a_long_change_is_one" says "what is new, and nobody has touched"];
+    /// Every CPU is interrupted for each piece of a change of rights, and not once for all of it.
+    EachPieceFlushes => ["carrick-ladder rows::a_change_costs_one_flush" says "flushes, once the rights are"];
+    /// What was in a heap before it shrank is there again when it grows.
+    HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
+    /// A block stays when its last mapping has gone, and so does its page table.
+    BlocksStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A page table goes, and the ones above it stay though nothing is in them.
+    UpperTablesStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
+    /// A mapping goes, and with it the block that another one still reaches into.
+    ABlockGoesWithItsFirstMapping => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "PAGE: a block goes, and pages are in it"];
+    /// Somebody else gets a page table's frame while a CPU may still go through it.
+    ATableGoesBeforeTheFlush => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "a CPU may still go through a table that is somebody else's"];
+    /// A page table goes that no page was found through, and the CPUs aren't told.
+    ATablesEndIsntFlushed => ["carrick-ladder rows::what_is_gone_costs_nothing"
+        says "a CPU may still go through a table that is somebody else's"];
+    /// Two mappings side by side that are alike stay two. So the list gets longer with each page that a heap grows by, or whose
+    /// rights change and change back.
+    NeighboursStayApart => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
+        says "a heap takes more for each page it grows by",
+        "carrick-ladder rows::alike_neighbours_are_one" says "pieces for pages that are as they were"];
+    /// What a personality keeps with a space, such as where a heap begins and ends, isn't in its copy.
+    ACopyHasNoNotes => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
+        says "a program's heap begins when the program is loaded"];
+    /// Nobody can say of a mapping whether a page of it has ever been touched.
+    ATouchLeavesNoTrace => ["carrick-ladder rows::alike_neighbours_are_one" says "one that is in use",
+        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
     /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
     ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
             says "there was always a page here",
@@ -128,15 +166,21 @@ carrick_wire::mistakes! {
     TouchTakesTwoFrames => [
         "carrick-ladder rows::a_page_comes_at_the_first_touch" says "a page, a block and three tables",
         "carrick-ladder a_fork_costs_exactly_this" says "100 rounds of fork [0, 0, 0, 0] on 1 CPUs"];
+    /// A mapping takes a little of the heap for each GB.
+    AMappingPaysForItsLength => ["carrick-ladder rows::a_large_mapping_costs_nothing"
+        says "a terabyte costs more than three pages"];
     /// A child has its parent's mappings, and none of the pages.
-    ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
-        says "what the child has in page 0"];
+    ChildGetsEmptyPages => [
+        "carrick-ladder rows::a_child_sees_what_was_there" says "what the child has in page 0",
+        "carrick-ladder rows::a_child_touches_what_its_parent_never_had"
+            says "one of them sees what the other wrote"];
     /// Whoever writes to a page never looks whether others have it too.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
     LastHolderCopies => [
         "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
+        "carrick-ladder rows::a_cut_mapping_forks_its_pages_once" says "it's the only one that has page 0",
         "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one"];
     /// Nobody asks whether a piece of the heap may be taken. So no test ever tries what happens without one.
     APieceComesUnasked => ["carrick-ladder whatever_is_taken_has_a_place"
@@ -161,24 +205,27 @@ carrick_wire::mistakes! {
     /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
     AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "every table was made"];
-    /// Nobody has touched anything in a mapping, so a fork finds nothing to copy and gives the child the same set.
-    AnUntouchedSetGoesToBoth => ["carrick-ladder rows::a_child_touches_what_its_parent_never_had"
-            says "one of them sees what the other wrote",
-        "carrick-ladder rows::parent_and_child_touch_a_new_page_at_once"
-            says "one of them sees what the other wrote"];
     /// A fork lets go of the mappings while the CPUs flush, and takes them again to share the pages.
     AForkFlushesAlone => ["carrick-ladder rows::a_touch_waits_for_a_fork"
         says "a touch begins when a fork is about to flush"];
-    /// Each part of a mapping that was cut gets a copy of all its pages.
-    ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
-        says "frames for a set in three parts"];
     /// An entry stays as it is, and the CPUs flush it all the same.
     WhatStaysIsFlushed => [
         "carrick-ladder rows::each_step_costs_what_it_must" says "a second fork",
         "carrick-ladder the_first_child" says "first_child on 1 CPUs"];
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
-    ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
-        says "the parent lost a right"];
+    ForkLowersFirst => [
+        "carrick-ladder a_fork_without_memory_leaves_the_parent" says "the parent lost a right",
+        "carrick-ladder a_new_page_after_a_fork_without_memory"
+            says "a fork without memory took a right"];
+    /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
+    ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
+        says "something stayed behind"];
+    /// A fork goes on behind the next block, and not with it.
+    AChildMissesABlock => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
+        says "in the child"];
+    /// A fork takes a block for 512 addresses of the user half. The last one has only 511.
+    AForkWalksAddresses => ["carrick-ladder rows::a_child_has_the_highest_pages"
+        says "a range is in the user half"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
@@ -199,7 +246,7 @@ carrick_wire::mistakes! {
     /// Two threads fork at once. The second finds nothing to flush, and doesn't wait until the first has.
     ForksGoTogether => ["carrick-ladder rows::two_forks_of_one_space"
         says "a thread writes to a page that its child has"];
-    /// Whoever repairs a page only keeps the mappings from changing, and not the other repairs.
+    /// Whoever repairs a page only keeps the mappings from changing while it copies, and not the other repairs.
     BreaksBesideAnother => ["carrick-ladder rows::two_cpus_break_one_page"
         says "copies of one page"];
     /// A page is another one from now on, and the CPUs aren't told. Whoever wrote to it finds out first, because its own
@@ -261,12 +308,23 @@ carrick_wire::mistakes! {
         says "how far it got in all pieces"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
+    /// A copy finds no memory on its way. What it has copied by then doesn't count.
+    NoMemoryForgetsTheBytes => ["carrick-ladder a_copy_in_pieces_goes_on_after_no_memory"
+        says "after 0 bytes"];
+    /// The kernel looks for a page in another program's space, lets go of the mappings, and moves the bytes after that.
+    TheBytesComeTooLate => ["carrick-ladder rows::a_copy_beside_an_unmap"
+        says "somebody wrote to memory after it was given back"];
+    /// The kernel makes one page ready for a copy, and takes the whole copy for done.
+    RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
+        says "a new page is empty"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.
     CodeNotPublished => ["carrick-ladder code_runs_once_it_may" says "a CPU ran old code"]
         only_on "aarch64";
     /// The same for a page that may be run from the start, or whose rights had all gone.
-    ShownCodeNotPublished => ["carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code"]
+    ShownCodeNotPublished => [
+        "carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code",
+        "carrick-ladder a_cut_mappings_code_is_published" says "a CPU doesn't run what is in page 1"]
         only_on "aarch64";
 }
