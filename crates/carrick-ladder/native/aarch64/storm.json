@@ -1,0 +1,19 @@
+{
+  "program": "storm",
+  "arch": "aarch64",
+  "program_sha256": "b2408db2e27193dc3b7352378f9c21f2975728334d4435abcff07d6652da1346",
+  "brings": {
+    "storm": "b2408db2e27193dc3b7352378f9c21f2975728334d4435abcff07d6652da1346"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 319,
+  "stdout_sha256": "ff02d4eb476fb59c7cf9450c57b18e1b05c0fd14acad810645d6fdf8a27365f1",
+  "stdout": "lines of children: 500\nlines of children that leave one: 500\nlines of those that are left over: 500\nlines of those that wait: 500\nlines of new programs: 500\nother lines: 0\nall their numbers together: 2498500\nended by themselves: 1500\nall their codes together: 74000\ninherited: 500\nkilled: 500\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
