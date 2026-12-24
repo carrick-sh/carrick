@@ -65,7 +65,10 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `read` | both | Descriptor 0, which is at its end at once. An output can't be read (EBADF), and there is nothing else |
+| `read` | both | From a pipe, and from descriptor 0, which is at its end at once. An output can't be read (EBADF), and there is nothing else |
+| `readv` | both | Like one `read` that fills one buffer after the other |
+| `pipe` | x86-64 | All of it |
+| `pipe2` | both | With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets |
 | `write` | both | To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in |
 | `writev` | both | Like one `write` of all its pieces |
 | `close` | both | All of it |
@@ -73,7 +76,7 @@ These work:
 | `dup` | both | All of it |
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
-| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. ENOSYS for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on an output that is a pipe, for locks, and for the other commands that Linux knows |
+| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
@@ -100,8 +103,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `rseq`, `sched_yield`, `tkill`, `waitid`
-- Only on x86-64: `pipe`
+- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `sched_yield`, `tkill`, `waitid`
 
 ## Features that you can switch off
 
@@ -154,7 +156,8 @@ the table above.
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
-| **A pipe can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
+| **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
 
@@ -162,7 +165,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 | Where | What a program notices |
 |---|---|
-| **No SIGPIPE** | If nobody reads its output any more, `write` answers EPIPE, and the program goes on. Linux also sends a signal, which ends most programs |
+| **No SIGPIPE** | If nobody reads its output or its pipe any more, `write` and `writev` answer EPIPE, and the program goes on. Linux also sends a signal, which ends most programs. Each one that is missing is counted, like a call without code |
+| **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |
@@ -190,7 +194,7 @@ Nobody has chosen these for good. Don't rely on them.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
 - **Other programs, and threads.** A program can fork, but not with glibc's `fork()`, and
-  it can't start another program: `execve` isn't there. There is no `pipe` between a program and its child either.
+  it can't start another program: `execve` isn't there.
 - **Signals.** A program can say what it wants done with them, but it can't catch or send
   any. A fault ends it, with the signal that Linux would use.
 - **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be

@@ -28,8 +28,33 @@ where
         reason = "the one time that a call's registers are read"
     )]
     let (call, all) = cx.regs().call();
-    let passed = Passed::new(all);
-    let answer = match call {
+    let answer = match go(cx, me, call, &Passed::new(all)) {
+        Ok(answer) => answer,
+        Err(Early::Refused(why)) => why.into(),
+        Err(Early::Unwritten) => {
+            if !wrong!(UnknownCallNotCounted) {
+                S::count(Count::UnknownCall)
+            }
+            Errno::ENOSYS.into()
+        }
+        Err(Early::Dying) => return,
+    };
+    cx.regs().answer(answer)
+}
+/// To the function of this call. If one more arm is too much for `clippy::large_stack_frames`, move a file's calls into a `match`
+/// of their own, and leave the limit in `clippy.toml` alone. The lint adds up what each arm has on the stack, though only one of
+/// them ever runs.
+#[inline]
+fn go<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
         Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
@@ -41,6 +66,7 @@ where
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
+        Call::Readv => passed.to(|args| files::readv(cx, me, args)),
         Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
         Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
@@ -79,19 +105,7 @@ where
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
         Call::Unknown(_) => Err(Early::Unwritten),
-    };
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(Early::Refused(why)) => why.into(),
-        Err(Early::Unwritten) => {
-            if !wrong!(UnknownCallNotCounted) {
-                S::count(Count::UnknownCall)
-            }
-            Errno::ENOSYS.into()
-        }
-        Err(Early::Dying) => return,
-    };
-    cx.regs().answer(answer)
+    }
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {

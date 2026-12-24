@@ -3,19 +3,19 @@
 //! They find a program's mistakes in Linux's order: first the descriptor, then whether the whole buffer is in the
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
-    NotCopied, ReadOrWriteBuffer, WritevPieces,
-    args::list_of_writev,
+    NotCopied, PieceList, ReadOrWriteBuffer,
+    args::list_of_pieces,
     arguments,
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
-    pieces_of_writev,
+    pieces_of,
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Ended, Until};
-use carrick_wire::{HostError, Racy, check, must, stop, wrong};
+use carrick_sync::{At, Ended, Until};
+use carrick_wire::{Count, HostError, Racy, check, must, stop, wrong};
 use core::iter;
 
 /// Linux takes a buffer into an empty pipe in pieces of a page, counted from where the buffer begins, and each
@@ -49,7 +49,7 @@ pub(crate) fn write<S: Sys>(
     send_all(cx, &file, all.len(), iter::once(all))
 }
 arguments! {
-    pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): WritevPieces }
+    pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): PieceList }
 }
 /// writev(2). The list can be 16 KiB, so it never goes on the stack.
 ///
@@ -61,10 +61,10 @@ pub(crate) fn writev<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let file = to_write(cx, me, args.fd.read()?)?;
     let at = args.list.read()?;
-    let all = list_of_writev(cx, at)?;
+    let all = list_of_pieces(cx, at)?;
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
-        for piece in pieces_of_writev(&all)? {
+        for piece in pieces_of(&all)? {
             match send_all(cx, &file, piece.len(), iter::once(piece)) {
                 Ok(n) => done = done.saturating_add(n.get()),
                 Err(Early::Refused(_)) if done > 0 => break,
@@ -73,8 +73,8 @@ pub(crate) fn writev<S: Sys>(
         }
         return Ok(ByteCount::capped(done));
     }
-    let len = pieces_of_writev(&all)?.map(UserRange::len).sum();
-    send_all(cx, &file, len, pieces_of_writev(&all)?)
+    let len = pieces_of(&all)?.map(UserRange::len).sum();
+    send_all(cx, &file, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for writing.
 fn to_write<S: Sys>(
@@ -96,17 +96,30 @@ fn send_all<S: Sys>(
     cx: &mut Cx<'_, S>,
     file: &OpenFile<S>,
     len: usize,
-    mut buffers: impl Iterator<Item = UserRange>,
+    mut buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
+    let until = file.waits(&mut cx.at);
     let to = match file.what() {
         // It takes everything and looks at nothing.
         What::Null => return Ok(ByteCount::capped(len)),
         What::Stream(to) => to,
-        // 2.5: `pipe2` and this come together.
-        What::Reading(_) | What::Writing(_) => return Err(Early::Unwritten),
+        What::Writing(end) => {
+            let until = |at: &mut At<'_, _>| file.waits(at);
+            let mut done = 0;
+            loop {
+                let rest = behind(buffers.clone(), done);
+                let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
+                match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until) {
+                    Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
+                    Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
+                    Ok(None) => cx.breathe().map_err(|_| Early::Dying)?,
+                    Err(why) => return Err(why.early(cx)),
+                }
+            }
+        }
+        // It's never open for writing.
+        What::Reading(_) => return Err(Early::Unwritten),
     };
-    let waits = !file.flags(&mut cx.at).nonblocking || wrong!(NonblockingWaits);
-    let until = waits.then(Until::default);
     let (mut left, mut buffer) = (len, None);
     while left > 0 {
         let some = left.min(PIECE);
@@ -170,6 +183,22 @@ fn send<S: Sys>(
         None => to.write_at_once(&mut cx.at, &cx.me, &mut from),
     }
 }
+/// These pieces without their first `n` bytes.
+///
+/// Bare: a count of bytes.
+fn behind(
+    pieces: impl Iterator<Item = UserRange>,
+    mut n: usize,
+) -> impl Iterator<Item = UserRange> {
+    if wrong!(ABreathStartsOver) {
+        n = 0
+    }
+    pieces.map(move |piece| {
+        let (before, rest) = split(piece, n);
+        n = n.saturating_sub(before.len());
+        rest
+    })
+}
 /// The first `n` bytes, or as many as there are, and the rest.
 ///
 /// Bare: a count of bytes.
@@ -185,11 +214,17 @@ impl From<NotCopied> for Early {
         }
     }
 }
-fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
+/// Linux sends SIGPIPE to whoever writes where nobody reads any more. That is piece 2.7, and until then it counts as unwritten.
+pub(crate) fn no_sigpipe<S: Sys>() {
+    if !wrong!(NobodyMissesSigpipe) {
+        S::count(Count::UnknownCall)
+    }
+}
+pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
     match why {
         StreamEnd::Ended(Ended::Killed(_)) => Early::Dying,
         StreamEnd::Ended(Ended::Attention(_) | Ended::TimedOut) => {
-            stop("a write ends early only with its thread")
+            stop("a read or a write ends early only with its thread")
         }
         StreamEnd::Fault => Errno::EFAULT.into(),
         StreamEnd::NoMemory if wrong!(NoMemoryIsABadPlace) => Errno::EFAULT.into(),
@@ -198,8 +233,10 @@ fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
             cx.process().end(&mut cx.at, Kill::OutOfMemory);
             Early::Dying
         }
-        // Linux sends SIGPIPE too. Slice 5 brings signals.
-        StreamEnd::Host(HostError::Closed) => Errno::EPIPE.into(),
+        StreamEnd::Host(HostError::Closed) => {
+            no_sigpipe::<S>();
+            Errno::EPIPE.into()
+        }
         StreamEnd::Host(
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,
         ) => Errno::EIO.into(),

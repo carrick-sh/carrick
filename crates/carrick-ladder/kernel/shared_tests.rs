@@ -41,6 +41,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_reader_never_sees_the_old_page" => a_reader_never_sees_the_old_page(cx),
         "an_old_page_goes_after_the_flush" => an_old_page_goes_after_the_flush(cx),
         "parent_and_child_write_at_once" => parent_and_child_write_at_once(cx),
+        "whoever_writes_first_copies" => whoever_writes_first_copies(cx),
         "a_fork_beside_a_copy" => a_fork_beside_a_copy(cx),
         "a_copy_finds_what_another_cpu_has_mapped" => a_copy_finds_what_another_cpu_has_mapped(cx),
         "a_child_touches_what_its_parent_never_had" => {
@@ -866,6 +867,102 @@ fn parent_and_child_write_at_once(cx: &mut Cx) {
         drop(child);
         cx.drain();
         cx.meet();
+        cx.round_done()
+    }
+}
+/// When the parent writes to a page that its child writes to as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    /// The child is the last one who has the page then, and keeps it.
+    ParentFirst,
+    /// The same for the parent.
+    ChildFirst,
+    /// The child has seen that others have the page too, and has taken a frame for a copy. When it looks again, it's the last
+    /// one. So it keeps the page, and the frame goes back unused.
+    ParentBetween,
+    /// The child has looked again, and copies. So the parent copies too, and the old page has nobody.
+    BothCopy,
+}
+/// What one shared page costs depends on who comes when, and there are three costs. Each is exact, so whoever counts a
+/// whole program on two CPUs can say what it may cost: `Work` in `tests/children.rs`.
+fn whoever_writes_first_copies(cx: &mut Cx) {
+    static MIDDLE: Meeting = Meeting::new("the parent writes in the middle of the child's write");
+    const TIMES: u32 = 2;
+    let space = Active::shared(cx).leave();
+    let at = place(0);
+    let is_child = cx.cpu.0 == 0;
+    let mut stays = is_child.then(|| MIDDLE.stays(TIMES * cx.rounds()));
+    let mut comes = (!is_child).then(|| MIDDLE.comes(TIMES * cx.rounds()));
+    for _ in 0..cx.rounds() {
+        for (order, cost) in [
+            // The child needs three page tables too, whatever happens.
+            (Order::ParentFirst, [1 + 3, 0, 1]),
+            (Order::ChildFirst, [1 + 3, 0, 1]),
+            (Order::ParentBetween, [2 + 3, 1, 1]),
+            (Order::BothCopy, [2 + 3, 0, 2]),
+        ] {
+            let made = is_child.then(|| shared_page(cx, &space, 1));
+            let child = from_the_first(cx, made);
+            cx.drain();
+            cx.meet();
+            let before = OneEach::counts();
+            cx.meet();
+            if order == Order::ChildFirst && !is_child {
+                cx.meet()
+            }
+            if order == Order::ParentFirst && is_child {
+                cx.meet()
+            }
+            if let Some(middle) = &mut stays {
+                let there = match order {
+                    Order::ParentFirst | Order::ChildFirst => None,
+                    // Of all that it takes, the page comes first.
+                    Order::ParentBetween => Some(Count::FrameOut),
+                    Order::BothCopy => Some(Count::PageCopied),
+                };
+                Active::with(cx, &child, |cx, space| {
+                    let wrote = match there {
+                        None => write(cx, space, at, 3),
+                        Some(there) => {
+                            OneEach::during(Place::Counts(there), &mut || middle.stay(), || {
+                                write(cx, space, at, 3)
+                            })
+                        }
+                    };
+                    wrote.expect("it may be written");
+                    assert_eq!(see(cx, space, [0]), [3], "what the child has")
+                })
+            }
+            if let Some(middle) = &mut comes {
+                let meets = matches!(order, Order::ParentBetween | Order::BothCopy);
+                if meets {
+                    middle.wait()
+                }
+                Active::with(cx, &space, |cx, space| {
+                    write(cx, space, at, 2).expect("it may be written");
+                    if meets {
+                        middle.come()
+                    }
+                    assert_eq!(see(cx, space, [0]), [2], "what the parent has")
+                })
+            }
+            if order == Order::ParentFirst && !is_child {
+                cx.meet()
+            }
+            if order == Order::ChildFirst && is_child {
+                cx.meet()
+            }
+            cx.drain();
+            cx.meet();
+            let after = OneEach::counts();
+            let more = [Count::FrameOut, Count::FrameUnused, Count::PageCopied]
+                .map(|what| after[what as usize] - before[what as usize]);
+            assert_eq!(more, cost, "{order:?}: frames, unused ones, copies");
+            cx.meet();
+            drop(child);
+            cx.drain();
+            cx.meet()
+        }
         cx.round_done()
     }
 }
