@@ -1237,7 +1237,7 @@ fn a_cut_mappings_code_is_published() {
 fn a_dropped_shootdown_still_flushes() {
     alone("a_dropped_shootdown_still_flushes", || {
         #[cfg(carrick_planted)]
-        carrick_wire::plant(carrick_mem::mistakes::Mistake::ShootdownIsDropped.number());
+        carrick_wire::plant(carrick_mem::mistakes::ShootdownIsDropped);
         on(2, 64 << 20, 1_000, |cx| {
             let row = "an_unmapped_page_is_gone_everywhere";
             assert!(space_tests::row(cx, row));
