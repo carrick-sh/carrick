@@ -20,7 +20,12 @@
 mod machine;
 mod native;
 
-use carrick_soft_arm64::{cpu::Cpu, dispatch::Stop, exception::Syndrome};
+use carrick_soft_arm64::{
+    cpu::Cpu,
+    dispatch::Stop,
+    exception::Syndrome,
+    state::{StackSelect, VirtualAddress},
+};
 use machine::{BASE, Machine, NODES, SH};
 use std::{
     hint,
@@ -398,6 +403,39 @@ fn a_loop_in_one_block_counts_its_steps() {
     assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
     assert_eq!(steps, 98);
     assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
+}
+/// So do the choice of a stack pointer, the other one's value, and masking interrupts.
+#[test]
+fn stacks_change_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(stacks));
+    let read = |number| cpu.read_operand(machine::register(number)).0;
+    assert_eq!([9, 10, 3].map(read), [0x1020, 0x2010, 0x1060]);
+    assert_eq!([cpu.sp_el0.0, cpu.sp_el1.0], [0x1060, 0x2010]);
+    assert_eq!(
+        (cpu.pstate.sp, cpu.pstate.daif.0 & 3),
+        (StackSelect::El1, 3)
+    );
+    assert!(
+        dispatches <= 2,
+        "it left translated code {dispatches} times"
+    );
+}
+#[test]
+fn the_stack_in_use_has_no_name() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(own_stack));
+    cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+    let start = cpu.state.pc.0;
+    // As far as the instruction itself, which is undefined.
+    while cpu.state.el1.esr.0 == 0 {
+        assert_eq!(cpu.run(1).1, Stop::Budget);
+    }
+    assert_eq!(
+        (cpu.state.el1.esr.0, cpu.state.el1.elr.0),
+        (1 << 25, start + 4)
+    );
 }
 /// A system register that is only a value stays in translated code, and so does a load of what is beside the code. The kernel
 /// does both dozens of times for each call of a program.

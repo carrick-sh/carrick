@@ -149,7 +149,7 @@ fn exits_and_branches_classify() {
             0xd5381000,
             InstructionClass::Exit(ExitReason::SystemRegister),
         ), // mrs x0, sctlr_el1
-        (0xd50342df, InstructionClass::Exit(ExitReason::Pstate)), // msr daifset, #2
+        (0xd50342ff, InstructionClass::Exit(ExitReason::Pstate)), // msr daifclr, #2
         (
             0xd508871f,
             InstructionClass::Exit(ExitReason::SystemOperation),

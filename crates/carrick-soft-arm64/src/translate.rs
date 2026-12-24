@@ -9,14 +9,15 @@
 //! MRS/MSR C6.2.194/C6.2.196, B.cond C6.2.25, CBZ C6.2.45, TBZ C6.2.331).
 use crate::exception::Syndrome;
 use crate::state::{
-    CpuState, DC_ZVA_BYTES, ExceptionLevel, FPCR_MASK, FPSR_MASK, ProgramCounter, SavedPstate,
-    StackPointer, SystemValue, VirtualAddress,
+    CpuState, DC_ZVA_BYTES, ExceptionLevel, FPCR_MASK, FPSR_MASK, InterruptMasks, ProgramCounter,
+    SavedPstate, StackPointer, StackSelect, SystemValue, VirtualAddress,
 };
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
     ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, Instruction, LogicalOperand, MemoryAddress,
-    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister, PairMemory,
-    RegisterBranch, ScalarMemory, SystemAccess, SystemDirection, decode_instruction,
+    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, NamedSystemRegister, OperandRegister,
+    PairMemory, PstateField, RegisterBranch, ScalarMemory, SystemAccess, SystemDirection,
+    decode_instruction,
 };
 use alloc::vec::Vec;
 use carrick_wire::wrong;
@@ -35,6 +36,35 @@ pub enum CopyKind {
     PcRelative,
     /// MRS and MSR of a register that is only a value. While translated code runs, the frame has it.
     Value(SystemValueRegister, SystemDirection),
+    /// `MSR SPSel` at EL1. The frame has both stack pointers, and says which one is in use.
+    SelectStack(StackSelect),
+    /// MRS and MSR of `SP_EL0` at EL1. If that one is in use itself, the handler refuses it.
+    OtherStack(SystemDirection),
+    /// `MSR DAIFSet`. Whoever takes interrupts away has nothing to look at, unlike `DAIFClr`.
+    MaskInterrupts(InterruptMasks),
+}
+impl CopyKind {
+    /// What a system instruction does that changes neither translation nor what the CPU has to look at next.
+    fn of_system(instruction: Instruction, el: ExceptionLevel) -> Option<Self> {
+        let el1 = el == ExceptionLevel::El1;
+        match instruction {
+            Instruction::SystemAccess(a) if el1 && a.register == NamedSystemRegister::SpEl0 => {
+                Some(Self::OtherStack(a.direction))
+            }
+            Instruction::SystemAccess(a) => {
+                SystemValueRegister::of(a, el).map(|register| Self::Value(register, a.direction))
+            }
+            Instruction::PstateImmediate(p) if el1 => match (p.field, p.immediate) {
+                (PstateField::SpSel, 0) => Some(Self::SelectStack(StackSelect::El0)),
+                (PstateField::SpSel, 1) => Some(Self::SelectStack(StackSelect::El1)),
+                (PstateField::DaifSet, bits) => {
+                    Some(Self::MaskInterrupts(InterruptMasks(bits & 15)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// The system registers that are nothing but a value: neither reading nor writing one has an effect. An exception reads and
@@ -246,13 +276,9 @@ impl GuestInstruction {
             pc,
             word,
             instruction,
-            class: match instruction {
-                Instruction::SystemAccess(access)
-                    if let Some(register) = SystemValueRegister::of(access, el) =>
-                {
-                    InstructionClass::Copy(CopyKind::Value(register, access.direction))
-                }
-                _ => classify_instruction(instruction),
+            class: match CopyKind::of_system(instruction, el) {
+                Some(kind) => InstructionClass::Copy(kind),
+                None => classify_instruction(instruction),
             },
         }
     }
@@ -702,8 +728,14 @@ pub mod frame {
     pub const HOST_FPSR: u32 = 0x198;
     /// Each `SystemValueRegister`, in their order.
     pub const VALUES: u32 = 0x1a0;
+    /// 1 if `SP_EL1` is in use, and 0 if it is `SP_EL0`.
+    pub const STACK: u32 = 0x1d8;
+    /// `SP_EL0` and `SP_EL1`. The one in use is out of date, because `GUEST_SP` has it.
+    pub const STACKS: u32 = 0x1e0;
+    /// `PSTATE.DAIF`, as `DAIFSet` has it.
+    pub const DAIF: u32 = 0x1f0;
     /// With one that nobody uses, so that the vectors are aligned.
-    pub const SLOTS: usize = 60;
+    pub const SLOTS: usize = 64;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
     /// changes it.
@@ -813,6 +845,11 @@ impl BlockFrame {
             cpu.el1.esr.0,
             cpu.el1.far.0,
         ]);
+        let el1_stack = cpu.pstate.el == ExceptionLevel::El1 && cpu.pstate.sp == StackSelect::El1;
+        self.slots[slot(frame::STACK)] = el1_stack.into();
+        self.slots[slot(frame::STACKS)] = cpu.sp_el0.0;
+        self.slots[slot(frame::STACKS) + 1] = cpu.sp_el1.0;
+        self.slots[slot(frame::DAIF)] = cpu.pstate.daif.0.into();
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
     }
@@ -841,6 +878,16 @@ impl BlockFrame {
         cpu.el1.spsr = SavedPstate(value(SystemValueRegister::SpsrEl1));
         cpu.el1.esr = Syndrome(value(SystemValueRegister::EsrEl1));
         cpu.el1.far = VirtualAddress(value(SystemValueRegister::FarEl1));
+        // At EL0 nobody can change these, and `SP_EL0` is in use whatever `SPSel` says.
+        if cpu.pstate.el == ExceptionLevel::El1 {
+            cpu.pstate.sp = match self.slots[slot(frame::STACK)] {
+                0 => StackSelect::El0,
+                _ => StackSelect::El1,
+            };
+            cpu.sp_el0 = StackPointer(self.slots[slot(frame::STACKS)]);
+            cpu.sp_el1 = StackPointer(self.slots[slot(frame::STACKS) + 1]);
+            cpu.pstate.daif = InterruptMasks((self.slots[slot(frame::DAIF)] & 15) as u8);
+        }
         cpu.set_sp(StackPointer(self.slots[slot(frame::GUEST_SP)]));
         cpu.pstate.nzcv = ((self.slots[slot(frame::NZCV)] >> 28) & 15) as u8;
     }
@@ -974,6 +1021,10 @@ pub mod encode {
     /// STR Xt, [Xn|SP, #imm] (unsigned offset).
     pub const fn str(rt: u32, rn: u32, offset: u32) -> u32 {
         0xf900_0000 | ((offset / 8) << 10) | (rn << 5) | rt
+    }
+    /// ORR Xd, Xn, Xm.
+    pub const fn orr(rd: u32, rn: u32, rm: u32) -> u32 {
+        0xaa00_0000 | (rm << 16) | (rn << 5) | rd
     }
     /// STR Wt, [Xn|SP, #imm] (unsigned offset).
     pub const fn str_w(rt: u32, rn: u32, offset: u32) -> u32 {
@@ -1299,6 +1350,46 @@ impl Emitter {
         self.words.extend(materialize(0, pc.0));
         self.branch_to_chain(index);
         index
+    }
+
+    /// Puts the stack pointer in use back to its place, and takes the other one.
+    fn select_stack(&mut self, to: StackSelect) {
+        use encode::{add_ext, ldp, ldr, movz, stp, str};
+        /// UXTX: all 64 bits.
+        const ALL: u32 = 0b011;
+        let to = u32::from(to == StackSelect::El1);
+        self.words.extend([
+            stp(16, 17, SP, frame::SCRATCH as i32),
+            ldr(16, SP, frame::STACK),
+            add_ext(17, SP, 16, ALL, 3),
+            ldr(16, SP, frame::GUEST_SP),
+            str(16, 17, frame::STACKS),
+            ldr(16, SP, frame::STACKS + 8 * to),
+            str(16, SP, frame::GUEST_SP),
+            movz(16, to as u16, 0),
+            str(16, SP, frame::STACK),
+            ldp(16, 17, SP, frame::SCRATCH as i32),
+        ]);
+    }
+
+    fn other_stack(&mut self, i: &GuestInstruction, direction: SystemDirection) {
+        use encode::{b, cbz, ldr, str};
+        let (rt, s) = (i.word & 31, scratch_for(i.word));
+        let words = &mut self.words;
+        words.extend([str(s, SP, frame::SCRATCH), ldr(s, SP, frame::STACK)]);
+        let in_use = words.len();
+        words.extend([0, ldr(s, SP, frame::SCRATCH)]);
+        match direction {
+            SystemDirection::Read if rt == 31 => {}
+            SystemDirection::Read => words.push(ldr(rt, SP, frame::STACKS)),
+            SystemDirection::Write => words.push(str(rt, SP, frame::STACKS)),
+        }
+        let done = words.len();
+        words.push(0);
+        words[in_use] = cbz(s, false, words.len() - in_use);
+        words.push(ldr(s, SP, frame::SCRATCH));
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
     }
 
     /// A loop in one block. Links change only while no block runs, so the block need not look for itself. It only counts, as
@@ -1934,6 +2025,16 @@ pub(crate) fn emit_block_for_run(
                     }
                 }
             }
+            InstructionClass::Copy(CopyKind::SelectStack(to)) => e.select_stack(to),
+            InstructionClass::Copy(CopyKind::OtherStack(direction)) => e.other_stack(i, direction),
+            InstructionClass::Copy(CopyKind::MaskInterrupts(bits)) => e.words.extend([
+                encode::stp(16, 17, SP, frame::SCRATCH as i32),
+                encode::ldr(16, SP, frame::DAIF),
+                encode::movz(17, bits.0.into(), 0),
+                encode::orr(16, 16, 17),
+                encode::str(16, SP, frame::DAIF),
+                encode::ldp(16, 17, SP, frame::SCRATCH as i32),
+            ]),
             InstructionClass::Copy(CopyKind::PcRelative) => {
                 let Instruction::Address(a) = i.instruction else {
                     return Err(TranslateError::Encoding(i.word));

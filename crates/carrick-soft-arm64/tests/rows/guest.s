@@ -681,6 +681,34 @@ values:
         .balign 8
 1:      .quad   0x12345678fedcba98
 
+// At EL1, on SP_EL1 at first. X9 = SP_EL0, X10 = SP_EL1, X11 = DAIF at the end.
+        .globl  stacks
+stacks:
+        mov     x1, #0x1000
+        msr     sp_el0, x1
+        mov     x2, #0x2000
+        mov     sp, x2
+        msr     spsel, #1
+        add     sp, sp, #0x10
+        msr     spsel, #0
+        add     sp, sp, #0x20
+        mov     x9, sp
+        msr     spsel, #0
+        add     sp, sp, #0x40
+        msr     spsel, #1
+        mov     x10, sp
+        mrs     x3, sp_el0
+        mrs     xzr, sp_el0
+        msr     daifset, #2
+        msr     daifset, #1
+        hvc     #2
+// SP_EL0 is in use, so its name isn't.
+        .globl  own_stack
+own_stack:
+        msr     spsel, #0
+        mrs     x3, sp_el0
+        hvc     #2
+
 // X0 turns of one block, which adds 3 to X1 each time.
         .globl  turns
 turns:
