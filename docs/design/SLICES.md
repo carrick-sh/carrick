@@ -1406,14 +1406,14 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 
 - **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` comes when a program looks for it.
 - **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once with the machine's `Seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
-- **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
+- **The stack is as high as it can be without meeting the program,** and then a hole. It's 8 MiB long with all that is there at the start, as on Linux *(record: `deepstack`)*. Until the pages came with the first touch, it had 128 KiB. A program may put its own parts at the very top, so the place isn't fixed.
 - **It can run only if the file says so** (`PT_GNU_STACK`).
 - **Who decides the edges:**
 
 | A launch where | Who decides | What happens |
 |---|---|---|
-| the program is too big for the machine | `Space::map`, before it takes any memory for that part or as soon as there is none left | `NoMemory`, and what was mapped goes with the space |
-| the parts leave no room for a stack | `load.rs`, when it looks for a place, but such a program is too big for any machine that we have, so `Space::map` says it first | `NoMemory` |
+| the program is too big for the machine | `load.rs`, for one part that can be written and is larger than all memory (slice 2, 2.1). A smaller one may start | `NoMemory`, and what was mapped goes with the space |
+| the parts leave no room for a stack | `load.rs`, when it looks for a place. Only parts that nobody can write to can be so large | `NoMemory` |
 | code is in the last page of the user half | nobody has to: the stack goes below it | it runs, as on Linux |
 | there are no arguments | `stack.rs` | the program gets one that is empty, as on Linux |
 | a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` brings it in slice 3 with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |

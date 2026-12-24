@@ -1,0 +1,16 @@
+{
+  "program": "deepstack",
+  "arch": "x86_64",
+  "program_sha256": "7139ca4e7bcec23a55f4d307399e24ef1111e6d6f252829b9a01e95f59ee2f68",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 102,
+  "stdout_sha256": "28c608cf06cd5c41d570a3acddee5e7903e5287ed48d587f68e2ade80efd15dd",
+  "stdout": "the last byte 0\n1 MiB below the end 0\n8 MiB below the end 0\n  and a byte more 11\n  and a page more 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

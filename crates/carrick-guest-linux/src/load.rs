@@ -14,9 +14,9 @@ pub struct Start {
     pub sp: UserVa,
 }
 
-/// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
-/// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
-const ROOM: usize = 32 * PAGE;
+/// How long a program's stack is, with all that it finds there. That's Linux's usual limit, `RLIMIT_STACK` in setrlimit(2),
+/// and the pages come with the first touch. (`programs/deepstack.rs` asks Linux.)
+const STACK: usize = 8 << 20;
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -108,8 +108,13 @@ where
     let platform = <S::A as Arch>::Regs::PLATFORM;
     let stack = FirstStack::new(what, program, platform, random).ok_or(StartError::NoMemory)?;
     let len = stack.len();
-    let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
-    let range = pages.and_then(|pages| hole(program, pages));
+    // A launch can't be nearly as long as that, because all of its payload is shorter.
+    let room = if wrong!(StackHas128KiB) {
+        len + 32 * PAGE
+    } else {
+        STACK.max(len)
+    };
+    let range = hole(program, Pages(room.div_ceil(PAGE)));
     if wrong!(AStackAlwaysFits) {
         must(range, "there is always room for a stack");
     }

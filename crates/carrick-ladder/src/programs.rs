@@ -187,6 +187,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("forks"),
     linux("pingpong"),
     linux("maps"),
+    linux("deepstack"),
     linux("waits"),
     linux("clones"),
     linux("null"),
@@ -339,6 +340,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("pingpong"),
     // What the manuals leave open.
     Case::plain("maps"),
+    Case::plain("deepstack"),
     Case::plain("waits"),
     Case::plain("clones"),
     Case::plain("null"),

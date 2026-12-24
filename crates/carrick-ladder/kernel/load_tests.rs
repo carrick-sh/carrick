@@ -3,7 +3,7 @@
 use crate::{
     cx::Cx,
     memory_tests::{free_frames, out},
-    space_tests::{Active, Space, get, put},
+    space_tests::{Active, Space, get, put, va},
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
@@ -55,8 +55,6 @@ const LONG: &CStr = {
     }
 };
 const RANDOM: [u8; 16] = *b"sixteen of these";
-/// Room for a payload with one of the programs here. It lies on the kernel's stack.
-const SMALL: usize = 4096;
 
 /// Starts a program in a space of its own.
 fn start(
@@ -66,7 +64,10 @@ fn start(
     file: &[u8],
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
-    let mut buffer = [0; SMALL];
+    // The checks below need the kernel's stack for themselves.
+    let mut buffer = Array::<u8, OneEach>::new();
+    buffer.reserve(&mut cx.at, 4096).expect("room");
+    while buffer.push(0).is_ok() {}
     let len = Payload::write(Features::default(), args, env, file, &mut buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
@@ -132,6 +133,8 @@ fn runs(at: u64) -> bool {
     assert!(runs || trap == refused, "{trap:?} at {at:?}");
     runs
 }
+/// As on Linux: 8 MiB from the stack's end, with all that the program finds there.
+const STACK: u64 = 8 << 20;
 /// `sp` is where the stack begins, and below there is more room, and then a hole.
 fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, rights: Rights) {
     assert_eq!(sp.get() % 16, 0);
@@ -152,9 +155,13 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
     });
     assert_eq!(same, Ok(()));
     assert_eq!(at % PAGE as u64, 0, "something is above it");
-    let lowest = lowest(stack.len(), sp);
+    let lowest = at - STACK;
     let whole = sp.get() - sp.get() % PAGE as u64;
-    for page in (lowest..whole).step_by(PAGE) {
+    let there = get(cx, space, lowest, &mut [0]);
+    assert_eq!(there, Ok(()), "how far below its end a stack goes");
+    // It's one mapping, so a few pages of it say it all.
+    let some = lowest + (cx.below(((whole - lowest) as usize) / PAGE) * PAGE) as u64;
+    for page in [lowest, some, whole - PAGE as u64] {
         check_rights(cx, space, page, Some(rights));
     }
     assert_eq!(put(cx, space, sp.get() - 4, &mut [0; 4]), Ok(()));
@@ -164,11 +171,6 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
         Err(0),
         "no hole below"
     );
-}
-/// The first page of a stack that has 128 KiB below `sp`.
-fn lowest(len: usize, sp: UserVa) -> u64 {
-    let end = sp.get() + len as u64;
-    end - (len + 32 * PAGE).next_multiple_of(PAGE) as u64
 }
 
 /// Runs a program up to its next trap.
@@ -314,8 +316,9 @@ const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!
 /// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
 /// It's as high as it can be. The code itself may be in the last page.
 fn a_stack_ends_at_a_hole(cx: &mut Cx) {
-    // What is below `sp` and what is there, and the hole.
-    const NEEDS: u64 = 32 + 1 + 1;
+    const PAGES: u64 = STACK / PAGE as u64;
+    // And the hole.
+    const NEEDS: u64 = PAGES + 1;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
     for _ in 0..cx.rounds() {
         // From the top down, with gaps that are just too small or just large enough.
@@ -353,24 +356,25 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, more);
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is room");
-        let mut regs = Regs::start(start.pc, start.sp);
+        // It is nearly there already. Each page would take it a while.
+        let deep = start.sp.get() - start.sp.get() % PAGE as u64 - (PAGES - 4) * PAGE as u64;
+        let mut regs = Regs::start(start.pc, va(deep));
         // Its own pages come as it gets there.
-        let (va, access) = loop {
-            let Trap::PageFault { va, access } = next(&mut regs) else {
+        let (at, access) = loop {
+            let Trap::PageFault { va: at, access } = next(&mut regs) else {
                 panic!("it goes on without a stack")
             };
-            if space.resolve(&mut cx.at, &cx.me, va, access).is_err() {
-                break (va, access);
+            if space.resolve(&mut cx.at, &cx.me, at, access).is_err() {
+                break (at, access);
             }
         };
         assert_eq!(access, Access::Write);
         // It may also be too high, and that isn't an overflow of ours.
-        let used = expected.wrapping_sub(va.get());
-        let all = (NEEDS - 1) * PAGE as u64;
+        let used = expected.wrapping_sub(at.get());
         assert!(
-            (all + 1..=all + 16).contains(&used),
+            (STACK + 1..=STACK + 16).contains(&used),
             "no hole below, or the stack isn't where it should be: from {expected:#x} down to {:#x}",
-            va.get()
+            at.get()
         );
         drop(space);
         cx.drain();
@@ -396,15 +400,16 @@ fn run_out(cx: &mut Cx) {
         flags: SegmentFlags::READ,
         ..part
     };
-    let load_with = |cx: &mut Cx, space: &Space, part: Segment| {
-        let mut buffer = [0; SMALL];
-        let made = Made::new(CODE_AT, PUSHES, &[part]);
+    let load_with = |cx: &mut Cx, space: &Space, parts: &[Segment]| {
+        // Not from the heap, because there may be no memory left. A program that is made up here has 1 KiB at most.
+        let mut buffer = [0; 2048];
+        let made = Made::new(CODE_AT, PUSHES, parts);
         let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut buffer)
             .expect("room");
         let payload = Payload::read(&buffer[..len]).expect("we wrote it");
         place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
     };
-    let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, zeros(pages));
+    let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, &[zeros(pages)]);
     let all = (UserVa::END - FAR) as usize / PAGE;
     let Pages(most) = OneEach::memory().frames.all();
     // The heap keeps its own pages, so it gets them before anything is counted.
@@ -439,7 +444,7 @@ fn run_out(cx: &mut Cx) {
     // Nobody can fill what may only be read. So that can be as large as there are addresses, as on Linux.
     for pages in [most + 1, all / 2] {
         let space = Active::own(cx);
-        let done = load_with(cx, &space, only_read(zeros(pages)));
+        let done = load_with(cx, &space, &[only_read(zeros(pages))]);
         assert_eq!(done, Ok(()), "{pages} that can only be read");
         drop(space);
         cx.drain();
@@ -452,7 +457,8 @@ fn run_out(cx: &mut Cx) {
         only_read(memory(lowest, CODE_AT - lowest)),
         only_read(memory(after, UserVa::END - after)),
     ];
-    let (space, none) = start(cx, &[c"p"], &[], Made::new(CODE_AT, PUSHES, &all).file());
+    let space = Active::own(cx);
+    let none = load_with(cx, &space, &all);
     assert_eq!(none, Err(StartError::NoMemory), "no room for a stack");
     drop(space);
     cx.drain();

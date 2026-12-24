@@ -17,6 +17,8 @@ carrick_wire::mistakes! {
     StackAlwaysRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A program can't run what is on its stack, although its file asks for that.
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
+    /// A program gets 128 KiB for its stack, as it did when all of that had to be there from the start.
+    StackHas128KiB => ["carrick-ladder a_stack_ends_at_a_hole" says "how far below its end a stack goes"];
     /// A stack that grows too long goes on in one of the program's own parts.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
 }
