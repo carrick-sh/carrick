@@ -98,7 +98,7 @@ These work:
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
-| `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
+| `mmap` | both | Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE` for memory without a file, with `MAP_GROWSDOWN` or `MAP_32BIT`, and for a file with `MAP_SYNC`, or with a flag that `MAP_SHARED_VALIDATE` doesn't know. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
 | `munmap` | both | All of it |
 | `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
@@ -299,15 +299,15 @@ Nobody has chosen these for good. Don't rely on them.
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
 | **A `read` that runs into a hole in its memory** | If another process reads through the same descriptor meanwhile, the bytes behind the hole are passed over, and neither gets them. On Linux the second one reads them |
 | **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
-| **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does |
+| **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
 - **Input and files.** A program's input is empty. It can read the files of an image, but no
   program can start with one yet, and it can't write any. There is no `/proc` or `/tmp`.
-- **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
-  and a child gets a copy of that.
+- **Shared memory with a name.** A program shares memory only with its children. There is no
+  `memfd_create`, no `/dev/shm`, and no System V shared memory.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
   thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch
