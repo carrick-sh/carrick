@@ -95,6 +95,8 @@ pub struct Listed<'a> {
     /// Bare: [`FileId::nr`] of what has the name.
     pub nr: u64,
     pub kind: Kind,
+    /// [`Attr::owner`] of it.
+    pub owner: OwnerBytes,
     /// Behind this name.
     pub mark: Mark,
 }
@@ -285,7 +287,7 @@ impl<S: Sys> Node<S> {
             if before.is_some_and(|before| before >= name) && !wrong!(AnyOrderWillDo) {
                 return Err(FileEnd::Damaged);
             }
-            let (_, what) = image.follow(self.nr, nr, to)?;
+            let (node, what) = image.follow(self.nr, nr, to)?;
             let its_own = place;
             place = place.saturating_add(1);
             let mark = if wrong!(AMarkIsTheNameItself) {
@@ -297,6 +299,7 @@ impl<S: Sys> Node<S> {
                 name,
                 nr: to.get().into(),
                 kind: Kind::of(what),
+                owner: node.facts().owner,
                 mark: Mark(mark.into()),
             };
             if let ControlFlow::Break(why) = each(at, one) {

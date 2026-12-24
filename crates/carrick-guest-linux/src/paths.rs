@@ -447,11 +447,11 @@ fn no_name(why: BadName) -> Errno {
 pub(crate) enum Who {
     Root,
 }
-/// EACCES if not. Whether anything can be written at all, on a read-only root, is another question.
+/// EACCES if not, and EIO if the image is damaged there. Whether anything can be written at all, on a read-only root, is another question.
 ///
 /// Root may do anything, but for one thing: to run a file that nobody may run. capabilities(7), `CAP_DAC_OVERRIDE`.
 pub(crate) fn may(who: Who, file: &Attr, want: Wanted) -> Result<(), Errno> {
-    may_with(who, attributes::mode_of(file), want)
+    may_with(who, attributes::mode_of(file)?, want)
 }
 /// The same for something that is in no image, such as a pipe.
 pub(crate) fn may_with(who: Who, file: Mode, want: Wanted) -> Result<(), Errno> {

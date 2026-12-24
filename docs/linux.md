@@ -228,7 +228,6 @@ keep, see to it that only you can write to it. You may delete it at any time.
 | **How many names a folder has** | 2, and 1 for each folder in it, as on most file systems. In Docker, a folder that comes from more than one layer has 1 | Here nobody can tell how many layers there were |
 | **When a file was read, and when it was changed** | Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image | An image has only that one. So a program finds the same in each run |
 | **How much room a file takes** | Its size in whole pages. A folder has 4,096 bytes. In Docker both depend on the host's file system | It's the same on every host |
-| **A device or a named pipe in a list** | `getdents64` doesn't say of which kind it is, only that a program has to ask (`DT_UNKNOWN`). Most file systems of Linux say it | Its manual page says that every program must be ready for that. A list would have to look at each such file |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
