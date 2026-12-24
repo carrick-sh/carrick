@@ -251,7 +251,7 @@ fn a_child_does_what_process_1_does() {
 #[cfg(target_os = "linux")]
 fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::programs::Case]) {
     use carrick_ladder::{
-        native::{self, NewRecords, record_from_run, record_of, record_path, refuses_sha256},
+        native::{self, NewRecords, is_asked, record_from_run, record_of, record_path},
         programs::{Case, Form, TargetArch},
         refused::NOT_ASKED_YET,
         take,
@@ -261,7 +261,6 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
     let arch = TargetArch::host().expect("supported Linux architecture");
     let kernel = native::linux_kernel_release().expect("read kernel release");
     eprintln!("native linux kernel={kernel} arch={}", arch.name());
-    let refuses = refuses_sha256(arch).expect("it is committed");
     let missing = Mutex::new(Vec::new());
     let says = |case: &Case, record: &NativeRecord| {
         // One line, because other tests write to the same log.
@@ -329,7 +328,7 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
             .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
         let refused = record.refused.as_ref();
         let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
-        let asked = refused.is_some_and(|refused| refused.by_sha256 == refuses);
+        let asked = is_asked(&record, arch).expect("`refuses` is committed");
         if form == Form::First && !later && !asked {
             new_record(case, record)
         }

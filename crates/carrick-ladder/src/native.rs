@@ -76,7 +76,7 @@ pub struct NativeRecord {
 /// that answers ENOSYS to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
-    /// Of the program that did it: `programs/refuses.rs`.
+    /// Of all that this rests on, so that nobody can put it into the record of another program: [`asks`].
     pub by_sha256: String,
     /// Without it the program said something else than its record, as it should.
     pub noticed: Vec<u32>,
@@ -478,9 +478,23 @@ pub fn say_now(line: &str) {
     _ = io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
-/// Which `refuses` a record rests on now. If it was another one, Linux has to be asked again.
-pub fn refuses_sha256(arch: TargetArch) -> io::Result<String> {
-    Ok(sha256_hex(&programs::committed_bytes(&REFUSES, arch)?))
+/// What the list of a record's refused calls has to rest on now: `programs/refuses.rs`, the program, and what that brings.
+fn asks(record: &NativeRecord, arch: TargetArch) -> io::Result<String> {
+    let mut all = sha256_hex(&programs::committed_bytes(&REFUSES, arch)?);
+    for one in [&record.program_sha256]
+        .into_iter()
+        .chain(record.brings.values())
+    {
+        all.push('\n');
+        all.push_str(one)
+    }
+    Ok(sha256_hex(all.as_bytes()))
+}
+/// Has this very program been refused its calls, by the `refuses` that is here? If not, Linux has to be asked again.
+pub fn is_asked(record: &NativeRecord, arch: TargetArch) -> io::Result<bool> {
+    let asks = asks(record, arch)?;
+    let refused = record.refused.as_ref();
+    Ok(refused.is_some_and(|refused| refused.by_sha256 == asks || wrong!(AnyListWillDo)))
 }
 
 /// What `docker create` gets for every container, and then these.
@@ -693,7 +707,7 @@ impl Linux {
         }
         let calls = heard.calls;
         let mut refused = Refused {
-            by_sha256: refuses_sha256(arch)?,
+            by_sha256: asks(record, arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
