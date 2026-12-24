@@ -1,0 +1,842 @@
+#![no_std]
+#![no_main]
+
+//! futex(2), with a page for each operation: threads sleep on a number, and others wake them. Real Linux says what the pages leave open:
+//! which mistake wins, and what an operation makes of a number that it has no use for.
+//!
+//! - `futex` asks one thread about each operation. Nobody else is there to wake it.
+//! - `futex threads` asks who is woken, and how many.
+//! - `futex processes` asks the same of processes, which have the number together or don't.
+//! - `futex signals` asks what a handler makes of a sleep.
+//! - `futex robust` asks what becomes of the locks of a thread that ends: get_robust_list(2).
+//! - `futex pi` asks about locks that know their owner, with "priority inheritance".
+//!
+//! Nobody guesses here whether a thread sleeps already: [`Word::has`] counts those that do. In which order they are woken, the page
+//! doesn't say, so nobody asks.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+mod shared;
+use shared::*;
+
+const WAIT: u64 = 0;
+const WAKE: u64 = 1;
+const FD: u64 = 2;
+const REQUEUE: u64 = 3;
+const CMP_REQUEUE: u64 = 4;
+const WAKE_OP: u64 = 5;
+const LOCK_PI: u64 = 6;
+const UNLOCK_PI: u64 = 7;
+const TRYLOCK_PI: u64 = 8;
+const WAIT_BITSET: u64 = 9;
+const WAKE_BITSET: u64 = 10;
+const LOCK_PI2: u64 = 13;
+const PRIVATE: u64 = 128;
+const CLOCK_REALTIME: u64 = 256;
+/// As many as there are.
+const ALL: u64 = i32::MAX as u64;
+const EVERY_BIT: u64 = u32::MAX as u64;
+
+/// `struct timespec`: seconds, and nanoseconds.
+type Time = [i64; 2];
+const AT_ONCE: Time = [0, 0];
+const MILLISECOND: Time = [0, 1_000_000];
+const FOR_EVER: u64 = 0;
+fn time(time: &Time) -> u64 {
+    &raw const *time as u64
+}
+
+/// What somebody sleeps on.
+#[repr(align(8))]
+struct Word(AtomicU32);
+impl Word {
+    const fn new(value: u32) -> Word {
+        Word(AtomicU32::new(value))
+    }
+    fn at(&self) -> u64 {
+        &raw const self.0 as u64
+    }
+    fn get(&self) -> i64 {
+        self.0.load(Ordering::SeqCst).into()
+    }
+    fn set(&self, value: u32) {
+        self.0.store(value, Ordering::SeqCst)
+    }
+    fn wake(&self, count: u64) -> i64 {
+        call(FUTEX, [self.at(), WAKE | PRIVATE, count])
+    }
+    /// Comes back when so many threads sleep here, or processes.
+    ///
+    /// FUTEX_REQUEUE says how many it has moved, and moving them from here to here changes nothing.
+    #[track_caller]
+    fn has(&self, count: i64, private: u64) {
+        while must(call(
+            FUTEX,
+            [self.at(), REQUEUE | private, 0, ALL, self.at()],
+        )) != count as u64
+        {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+}
+
+fn waits_alone() {
+    let word = Word::new(5);
+    let wait = |does: u64, value: u64, time: u64| {
+        call(FUTEX, [word.at(), does, value, time, 0, EVERY_BIT])
+    };
+    let bad = [-1, 0];
+    for (words, does) in [
+        (&b"FUTEX_WAIT"[..], WAIT),
+        (b"FUTEX_WAIT_PRIVATE", WAIT | PRIVATE),
+        (
+            b"FUTEX_WAIT and FUTEX_CLOCK_REALTIME",
+            WAIT | CLOCK_REALTIME,
+        ),
+        (b"FUTEX_WAIT_BITSET", WAIT_BITSET),
+        (
+            b"FUTEX_WAIT_BITSET and FUTEX_CLOCK_REALTIME",
+            WAIT_BITSET | CLOCK_REALTIME,
+        ),
+    ] {
+        title(words);
+        say(b"  the number is another one ", wait(does, 4, FOR_EVER));
+        // For FUTEX_WAIT_BITSET that is a time by the clock, and long over.
+        say(
+            b"  it's this one, and there is a millisecond ",
+            wait(does, 5, time(&MILLISECOND)),
+        );
+        say(b"  no time ", wait(does, 5, time(&AT_ONCE)));
+        // It's 32 bits long.
+        say(b"  2^32 more ", wait(does, HIGH | 5, time(&AT_ONCE)));
+        for (words, wrong) in [
+            (&b"  -1 second "[..], [-1, 0]),
+            (b"  -1 nanosecond ", [0, -1]),
+            (b"  10^9 nanoseconds ", [0, 1_000_000_000]),
+        ] {
+            say(words, wait(does, 5, time(&wrong)));
+        }
+        say(b"  a time nowhere ", wait(does, 5, NOWHERE));
+        say(
+            b"  another number, and -1 second ",
+            wait(does, 4, time(&bad)),
+        );
+        say(b"    and a time nowhere ", wait(does, 4, NOWHERE));
+    }
+    title(b"FUTEX_WAIT_BITSET without a bit");
+    let no_bit = |value: u64, time: u64| call(FUTEX, [word.at(), WAIT_BITSET, value, time]);
+    say(b"  this number ", no_bit(5, time(&AT_ONCE)));
+    say(b"  another number ", no_bit(4, time(&AT_ONCE)));
+    say(b"  -1 second ", no_bit(5, time(&bad)));
+    title(b"how long a millisecond is");
+    const CLOCK_GETTIME: u64 = if cfg!(target_arch = "x86_64") {
+        228
+    } else {
+        113
+    };
+    let now = |clock: u64| {
+        let mut now = AT_ONCE;
+        must(call(CLOCK_GETTIME, [clock, &raw mut now as u64]));
+        now[0] * 1_000_000_000 + now[1]
+    };
+    let begin = now(1);
+    say(
+        b"  FUTEX_WAIT, from now on ",
+        wait(WAIT, 5, time(&MILLISECOND)),
+    );
+    say(
+        b"    so much has passed ",
+        (now(1) - begin >= 1_000_000).into(),
+    );
+    for (words, clock, realtime) in [
+        (
+            &b"  FUTEX_WAIT_BITSET, until then by CLOCK_MONOTONIC "[..],
+            1,
+            0,
+        ),
+        (
+            b"  FUTEX_WAIT_BITSET, until then by CLOCK_REALTIME ",
+            0,
+            CLOCK_REALTIME,
+        ),
+    ] {
+        let end = now(clock) + 1_000_000;
+        let until = [end / 1_000_000_000, end % 1_000_000_000];
+        say(words, wait(WAIT_BITSET | realtime, 5, time(&until)));
+        say(b"    it's so late ", (now(clock) >= end).into());
+    }
+}
+/// What a call says about an address, for a word that a thread itself has, and for one that others may have too.
+fn addresses() {
+    const MMAP_PRIVATE: u64 = 0x22;
+    let page = |rights: u64| {
+        must(call(
+            MMAP,
+            [0, PAGE as u64, rights, MMAP_PRIVATE, u64::MAX, 0],
+        ))
+    };
+    let (nothing, only_to_read, good) = (page(0), page(1), page(3));
+    let time = time(&AT_ONCE);
+    for (words, at) in [
+        (&b"a good address"[..], good),
+        (b"one that is no multiple of 4", good + 2),
+        (b"address 0", 0),
+        (b"nowhere", NOWHERE),
+        (b"in the kernel", KERNELS),
+        (b"a page that nobody may use", nothing),
+        (b"a page that one may only read", only_to_read),
+    ] {
+        title(words);
+        for (words, private) in [
+            (&b"  with FUTEX_PRIVATE_FLAG"[..], PRIVATE),
+            (b"  without", 0),
+        ] {
+            title(words);
+            say(
+                b"    FUTEX_WAIT ",
+                call(FUTEX, [at, WAIT | private, 0, time]),
+            );
+            say(b"    FUTEX_WAKE ", call(FUTEX, [at, WAKE | private, 1]));
+            say(
+                b"    FUTEX_WAKE_BITSET ",
+                call(FUTEX, [at, WAKE_BITSET | private, 1, 0, 0, EVERY_BIT]),
+            );
+            say(
+                b"    FUTEX_REQUEUE from there ",
+                call(FUTEX, [at, REQUEUE | private, 1, 1, good]),
+            );
+            say(
+                b"      to there ",
+                call(FUTEX, [good, REQUEUE | private, 1, 1, at]),
+            );
+            say(
+                b"    FUTEX_CMP_REQUEUE from there ",
+                call(FUTEX, [at, CMP_REQUEUE | private, 1, 1, good]),
+            );
+            say(
+                b"      to there ",
+                call(FUTEX, [good, CMP_REQUEUE | private, 1, 1, at]),
+            );
+            say(
+                b"    FUTEX_WAKE_OP, and it changes the number there ",
+                call(FUTEX, [good, WAKE_OP | private, 1, 1, at]),
+            );
+        }
+    }
+}
+fn others_alone() {
+    let (word, second) = (Word::new(5), Word::new(6));
+    title(b"nobody sleeps");
+    for (words, count) in [
+        (&b"  FUTEX_WAKE 1 "[..], 1),
+        (b"  0 ", 0),
+        (b"  as many as there are ", ALL),
+        (b"  -1 ", -1i64 as u64),
+    ] {
+        say(words, call(FUTEX, [word.at(), WAKE, count]));
+        say(
+            b"    FUTEX_WAKE_BITSET ",
+            call(FUTEX, [word.at(), WAKE_BITSET, count, 0, 0, 1]),
+        );
+        say(
+            b"    FUTEX_REQUEUE wakes so many ",
+            call(FUTEX, [word.at(), REQUEUE, count, 0, second.at()]),
+        );
+        say(
+            b"      and moves so many ",
+            call(FUTEX, [word.at(), REQUEUE, 0, count, second.at()]),
+        );
+    }
+    say(
+        b"FUTEX_WAKE_BITSET without a bit ",
+        call(FUTEX, [word.at(), WAKE_BITSET, 1]),
+    );
+    let requeue = |value: u64| call(FUTEX, [word.at(), CMP_REQUEUE, 1, 1, second.at(), value]);
+    say(
+        b"FUTEX_CMP_REQUEUE, and the number is this one ",
+        requeue(5),
+    );
+    say(b"  another one ", requeue(4));
+    say(b"  2^32 more ", requeue(HIGH | 5));
+    title(b"operations that there aren't");
+    for (words, does) in [
+        (&b"  FUTEX_FD "[..], FD),
+        (b"  14 ", 14),
+        (b"  100 ", 100),
+        (b"  127 ", 127),
+        (b"  FUTEX_WAKE and 512 ", WAKE | 512),
+        (b"  FUTEX_WAKE and 2^31 ", WAKE | 1 << 31),
+        // It's an int.
+        (b"  FUTEX_WAKE and 2^32 ", WAKE | HIGH),
+        (
+            b"  FUTEX_WAKE and FUTEX_CLOCK_REALTIME ",
+            WAKE | CLOCK_REALTIME,
+        ),
+        (
+            b"  FUTEX_REQUEUE and FUTEX_CLOCK_REALTIME ",
+            REQUEUE | CLOCK_REALTIME,
+        ),
+        (
+            b"  FUTEX_WAKE_OP and FUTEX_CLOCK_REALTIME ",
+            WAKE_OP | CLOCK_REALTIME,
+        ),
+        (
+            b"  FUTEX_WAKE_BITSET and FUTEX_CLOCK_REALTIME ",
+            WAKE_BITSET | CLOCK_REALTIME,
+        ),
+    ] {
+        say(
+            words,
+            call(FUTEX, [word.at(), does, 1, 0, second.at(), EVERY_BIT]),
+        );
+        say(
+            b"    and nowhere ",
+            call(FUTEX, [NOWHERE, does, 1, 0, second.at(), EVERY_BIT]),
+        );
+    }
+}
+/// FUTEX_OP of the page: what is done to the second number, and what it is compared with.
+fn encoded(does: u64, with: u64, compares: u64, to: u64) -> u64 {
+    (does & 0xf) << 28 | (compares & 0xf) << 24 | (with & 0xfff) << 12 | to & 0xfff
+}
+fn wake_op() {
+    const SHIFT: u64 = 8;
+    let (word, second) = (Word::new(0), Word::new(0));
+    title(b"FUTEX_WAKE_OP, and the second number is 12");
+    for (words, does, with) in [
+        (&b"  FUTEX_OP_SET 10 "[..], 0, 10),
+        (b"  FUTEX_OP_ADD 10 ", 1, 10),
+        (b"  FUTEX_OP_OR 10 ", 2, 10),
+        (b"  FUTEX_OP_ANDN 10 ", 3, 10),
+        (b"  FUTEX_OP_XOR 10 ", 4, 10),
+        (b"  5 ", 5, 10),
+        (b"  7 ", 7, 10),
+        (b"  FUTEX_OP_SET 1 << 10 ", SHIFT, 10),
+        (b"  FUTEX_OP_ADD 1 << 31 ", SHIFT | 1, 31),
+        // 12 bits are all that it has.
+        (b"  FUTEX_OP_SET 2047 ", 0, 2047),
+        (b"  FUTEX_OP_SET 2048 ", 0, 2048),
+        (b"  FUTEX_OP_ADD 4095 ", 1, 4095),
+    ] {
+        second.set(12);
+        say(
+            words,
+            call(
+                FUTEX,
+                [
+                    word.at(),
+                    WAKE_OP,
+                    1,
+                    1,
+                    second.at(),
+                    encoded(does, with, 0, 0),
+                ],
+            ),
+        );
+        say(b"    it is now ", second.get());
+    }
+    title(b"a comparison that there isn't");
+    second.set(12);
+    say(
+        b"  6 ",
+        call(
+            FUTEX,
+            [word.at(), WAKE_OP, 1, 1, second.at(), encoded(1, 1, 6, 0)],
+        ),
+    );
+    say(b"    it is now ", second.get());
+}
+
+/// A thread sleeps once, and says what the call has answered.
+struct Sleeper {
+    word: &'static Word,
+    does: u64,
+    bits: u64,
+    time: u64,
+    /// Nobody has it before the thread has ended.
+    answer: AtomicU32,
+}
+static MOVED: Word = Word::new(0);
+static FROM: Word = Word::new(0);
+impl Sleeper {
+    const fn on(word: &'static Word) -> Sleeper {
+        Sleeper {
+            word,
+            does: WAIT | PRIVATE,
+            bits: EVERY_BIT,
+            time: FOR_EVER,
+            answer: AtomicU32::new(0),
+        }
+    }
+    const fn bits(bits: u64) -> Sleeper {
+        Sleeper {
+            does: WAIT_BITSET | PRIVATE,
+            bits,
+            ..Sleeper::on(&FROM)
+        }
+    }
+    fn begin(&self) -> Thread {
+        extern "C" fn sleeps(this: u64) {
+            // SAFETY: it's there until this thread has ended, because whoever has begun it waits for that.
+            let this = unsafe { &*(this as *const Sleeper) };
+            let args = [this.word.at(), this.does, 0, this.time, 0, this.bits];
+            this.answer
+                .store(call(FUTEX, args) as u32, Ordering::SeqCst);
+        }
+        Thread::new(sleeps, &raw const *self as u64)
+    }
+    fn answer(&self) -> i64 {
+        (self.answer.load(Ordering::SeqCst) as i32).into()
+    }
+}
+/// So many begin, and all of them sleep when this comes back.
+fn begin<const N: usize>(all: &[Sleeper; N]) -> [Thread; N] {
+    let threads = all.each_ref().map(Sleeper::begin);
+    for word in [&FROM, &MOVED] {
+        let count = all
+            .iter()
+            .filter(|one| core::ptr::eq(one.word, word))
+            .count();
+        word.has(count as i64, all[0].does & PRIVATE);
+    }
+    threads
+}
+fn end<const N: usize>(all: &[Sleeper; N], threads: [Thread; N]) {
+    threads.into_iter().for_each(Thread::join);
+    for one in all {
+        say(b"    a sleeper's answer ", one.answer());
+    }
+}
+fn threads() {
+    title(b"three sleep");
+    let all = [const { Sleeper::on(&FROM) }; 3];
+    let threads = begin(&all);
+    say(b"  wake 0 ", FROM.wake(0));
+    say(b"  wake those of another number ", MOVED.wake(ALL));
+    say(
+        b"  without FUTEX_PRIVATE_FLAG ",
+        call(FUTEX, [FROM.at(), WAKE, ALL]),
+    );
+    say(b"  wake 1 ", FROM.wake(1));
+    say(b"  wake 5 ", FROM.wake(5));
+    say(b"  wake 5 again ", FROM.wake(5));
+    end(&all, threads);
+    title(b"two sleep, and nobody says FUTEX_PRIVATE_FLAG");
+    let all = [const {
+        Sleeper {
+            does: WAIT,
+            ..Sleeper::on(&FROM)
+        }
+    }; 2];
+    let threads = begin(&all);
+    say(b"  wake with it ", FROM.wake(ALL));
+    say(b"  wake without it ", call(FUTEX, [FROM.at(), WAKE, ALL]));
+    end(&all, threads);
+    title(b"three sleep, with the bits 1, 2 and 6");
+    let all = [Sleeper::bits(1), Sleeper::bits(2), Sleeper::bits(6)];
+    let threads = begin(&all);
+    let wake = |bits: u64| call(FUTEX, [FROM.at(), WAKE_BITSET | PRIVATE, ALL, 0, 0, bits]);
+    say(b"  wake 8 ", wake(8));
+    say(b"  wake 4 ", wake(4));
+    say(b"  wake 6 ", wake(6));
+    say(b"  FUTEX_WAKE ", FROM.wake(ALL));
+    end(&all, threads);
+    title(b"FUTEX_WAIT, and somebody wakes only one bit");
+    let all = [Sleeper::on(&FROM)];
+    let threads = begin(&all);
+    say(b"  wake 2^31 ", wake(1 << 31));
+    end(&all, threads);
+    title(b"four sleep. FUTEX_CMP_REQUEUE wakes one of them, and moves two");
+    let all = [const { Sleeper::on(&FROM) }; 4];
+    let threads = begin(&all);
+    let requeue = |value: u64| {
+        call(
+            FUTEX,
+            [FROM.at(), CMP_REQUEUE | PRIVATE, 1, 2, MOVED.at(), value],
+        )
+    };
+    say(b"  the number is another one ", requeue(1));
+    say(b"  it's this one ", requeue(0));
+    say(b"  wake those that have moved ", MOVED.wake(ALL));
+    say(b"  wake the others ", FROM.wake(ALL));
+    end(&all, threads);
+    title(b"three sleep. FUTEX_REQUEUE wakes none, and moves all");
+    let all = [const { Sleeper::on(&FROM) }; 3];
+    let threads = begin(&all);
+    say(
+        b"  ",
+        call(FUTEX, [FROM.at(), REQUEUE | PRIVATE, 0, ALL, MOVED.at()]),
+    );
+    say(b"  wake those that haven't moved ", FROM.wake(ALL));
+    say(b"  wake those that have moved ", MOVED.wake(ALL));
+    end(&all, threads);
+    title(b"FUTEX_WAKE_OP. Two sleep on the first number, and two on the second, which is 0");
+    for (words, compares, to) in [
+        (&b"  FUTEX_OP_CMP_EQ 0 "[..], 0, 0),
+        (b"  FUTEX_OP_CMP_NE 0 ", 1, 0),
+        (b"  FUTEX_OP_CMP_LT 0 ", 2, 0),
+        (b"  FUTEX_OP_CMP_LE 0 ", 3, 0),
+        (b"  FUTEX_OP_CMP_GT 0 ", 4, 0),
+        (b"  FUTEX_OP_CMP_GE 0 ", 5, 0),
+        (b"  FUTEX_OP_CMP_GT 4095 ", 4, 4095),
+    ] {
+        let all = [
+            Sleeper::on(&FROM),
+            Sleeper::on(&FROM),
+            Sleeper::on(&MOVED),
+            Sleeper::on(&MOVED),
+        ];
+        let threads = begin(&all);
+        let does = encoded(1, 1, compares, to);
+        say(
+            words,
+            call(
+                FUTEX,
+                [FROM.at(), WAKE_OP | PRIVATE, 1, 1, MOVED.at(), does],
+            ),
+        );
+        say(b"    the first number has so many left ", FROM.wake(ALL));
+        say(b"    the second ", MOVED.wake(ALL));
+        MOVED.set(0);
+        threads.into_iter().for_each(Thread::join);
+    }
+    title(b"somebody sleeps for a millisecond, and nobody wakes them");
+    let soon = MILLISECOND;
+    let one = Sleeper {
+        time: time(&soon),
+        ..Sleeper::on(&FROM)
+    };
+    one.begin().join();
+    say(b"    the sleeper's answer ", one.answer());
+}
+
+/// After a `fork`, both have a page together, and each has its own variables.
+fn processes() {
+    let args = [0, PAGE as u64, 3, 0x21, u64::MAX, 0];
+    let page = must(call(MMAP, args));
+    // SAFETY: the page is there from now on, it's all 0, and everybody uses it as this.
+    let together = unsafe { &*(page as *const Word) };
+    let own = Word::new(0);
+    let wait = |word: &Word, private: u64| call(FUTEX, [word.at(), WAIT | private, 0]);
+    let wake = |word: &Word, private: u64| call(FUTEX, [word.at(), WAKE | private, ALL]);
+    title(b"a child sleeps on a number that both have");
+    let child = fork();
+    if child == 0 {
+        let answer = wait(together, 0);
+        say(b"  the child's answer ", answer);
+        exit(0)
+    }
+    together.has(1, 0);
+    say(
+        b"  its parent wakes it with FUTEX_PRIVATE_FLAG ",
+        wake(together, PRIVATE),
+    );
+    title(b"  and without");
+    let woken = wake(together, 0);
+    ended(child, 0);
+    say(b"  so many are awake ", woken);
+    title(b"a child sleeps on a number of its own, at the same address");
+    let ready = Pipe::new();
+    let child = fork();
+    if child == 0 {
+        extern "C" fn sleeps(own: u64) {
+            // SAFETY: the word is on the first thread's stack, which waits for this one.
+            let own = unsafe { &*(own as *const Word) };
+            call(FUTEX, [own.at(), WAIT, 0]);
+        }
+        let thread = Thread::new(sleeps, &raw const own as u64);
+        own.has(1, 0);
+        ready.writer().give(1);
+        // Its parent has asked when this comes.
+        together.set(1);
+        while together.get() != 2 {
+            must(call(SCHED_YIELD, []));
+        }
+        say(b"  another thread of the child wakes it ", wake(&own, 0));
+        thread.join();
+        exit(0)
+    }
+    ready.reader().take();
+    say(b"  its parent wakes it ", wake(&own, 0));
+    while together.get() != 1 {
+        must(call(SCHED_YIELD, []));
+    }
+    together.set(2);
+    ended(child, 0);
+}
+
+fn signals() {
+    const SA_RESTART: u64 = 0x1000_0000;
+    let long: Time = [1000, 0];
+    let word = Word::new(0);
+    // Without these two, the child below ends early, and its parent sleeps for ever.
+    must(call(SCHED_YIELD, []));
+    must(call(NANOSLEEP, [&raw const AT_ONCE as u64]));
+    block_only(NONE_AT_ALL);
+    for (words, does) in [
+        (&b"FUTEX_WAIT"[..], WAIT),
+        (b"FUTEX_WAIT_BITSET", WAIT_BITSET),
+    ] {
+        title(words);
+        let wait = |time: u64| {
+            let caller = Caller::new(SIGUSR1);
+            let answer = call(FUTEX, [word.at(), does, 0, time, 0, EVERY_BIT]);
+            caller.enough();
+            answer
+        };
+        let counts = Counts::new();
+        counts.action(0).set(SIGUSR1);
+        say(
+            b"  a handler hears a signal, again and again ",
+            wait(FOR_EVER),
+        );
+        let time_left = if does == WAIT {
+            long
+        } else {
+            [i64::MAX / 2_000_000_000, 0]
+        };
+        say(b"  and there is a long time ", wait(time(&time_left)));
+        counts.action(SA_RESTART).set(SIGUSR1);
+        say(
+            b"  with SA_RESTART, and there is a long time ",
+            wait(time(&time_left)),
+        );
+        // It goes on with that until somebody wakes it.
+        let args = [0, PAGE as u64, 3, 0x21, u64::MAX, 0];
+        let page = must(call(MMAP, args));
+        // SAFETY: the page is there from now on, it's all 0, and everybody uses it as this.
+        let together = unsafe { &*(page as *const Word) };
+        let caller = Caller::new(SIGUSR1);
+        let child = fork();
+        if child == 0 {
+            counts.wait_for_more(20);
+            // Whoever sleeps already is woken, and whoever doesn't sees another number.
+            together.set(1);
+            while must(call(FUTEX, [together.at(), WAKE, 1])) == 0 && together.get() != 2 {
+                must(call(SCHED_YIELD, []));
+            }
+            exit(0)
+        }
+        let answer = call(FUTEX, [together.at(), does, 0, FOR_EVER, 0, EVERY_BIT]);
+        together.set(2);
+        ended(child, 0);
+        caller.enough();
+        // -11: a signal has come just then, and the call has begun again after the number has changed.
+        say(
+            b"  with SA_RESTART, and somebody wakes it: 0 or -11 ",
+            (answer == 0 || answer == -11).into(),
+        );
+    }
+}
+
+const FUTEX_WAITERS: u32 = 1 << 31;
+const FUTEX_OWNER_DIED: u32 = 1 << 30;
+const TID: u32 = (1 << 30) - 1;
+/// A thread's list of the locks that it has: the first one, how far the number is from there, and the one that it is about to take.
+#[repr(C)]
+struct List {
+    first: u64,
+    offset: i64,
+    pending: u64,
+}
+/// A lock in that list. It says where the next one is.
+#[repr(C)]
+struct Lock {
+    next: u64,
+    word: Word,
+}
+struct Locks {
+    list: List,
+    locks: [Lock; 4],
+}
+fn robust() {
+    static mut LOCKS: Locks = Locks {
+        list: List {
+            first: 0,
+            offset: 8,
+            pending: 0,
+        },
+        locks: [const {
+            Lock {
+                next: 0,
+                word: Word::new(0),
+            }
+        }; 4],
+    };
+    /// It takes three of them and is about to take the last one. Then it ends, and gives none back.
+    extern "C" fn takes(end: u64) {
+        let me = must(call(GETTID, [])) as u32;
+        // SAFETY: the first thread waits until this one has gone.
+        let all = unsafe { &mut *(&raw mut LOCKS) };
+        let list = &raw const all.list as u64;
+        let at = all.locks.each_ref().map(|lock| &raw const *lock as u64);
+        all.list.first = at[0];
+        all.locks[0].next = at[1];
+        all.locks[1].next = at[2];
+        all.locks[2].next = list;
+        all.list.pending = at[3];
+        all.locks[0].word.set(me);
+        // Somebody waits for this one.
+        all.locks[1].word.set(me | FUTEX_WAITERS);
+        // This one belongs to somebody else.
+        all.locks[2].word.set(me + 1);
+        all.locks[3].word.set(me);
+        must(call(SET_ROBUST_LIST, [list, size_of::<List>() as u64]));
+        if end != 0 {
+            exit(0)
+        }
+    }
+    title(b"a thread ends, and has locks");
+    Thread::new(takes, 0).join();
+    // SAFETY: that thread has gone.
+    let locks = unsafe { &(*(&raw const LOCKS)).locks };
+    for (words, lock) in [
+        (&b"  its lock"[..], &locks[0]),
+        (b"  its lock, and somebody waits for it", &locks[1]),
+        (b"  somebody else's", &locks[2]),
+        (b"  the one that it is about to take", &locks[3]),
+    ] {
+        let word = lock.word.get() as u32;
+        title(words);
+        say(
+            b"    FUTEX_OWNER_DIED ",
+            (word & FUTEX_OWNER_DIED != 0).into(),
+        );
+        say(b"    FUTEX_WAITERS ", (word & FUTEX_WAITERS != 0).into());
+        say(b"    there is an owner ", (word & TID != 0).into());
+    }
+    wakes_one();
+}
+/// "If there are waiters, one of them is woken": two wait for the lock of a thread that ends.
+fn wakes_one() {
+    struct Dying {
+        lock: Lock,
+        list: List,
+        go: Word,
+    }
+    static mut DYING: Dying = Dying {
+        lock: Lock {
+            next: 0,
+            word: Word::new(0),
+        },
+        list: List {
+            first: 0,
+            offset: 8,
+            pending: 0,
+        },
+        go: Word::new(0),
+    };
+    extern "C" fn owns(_: u64) {
+        let me = must(call(GETTID, [])) as u32;
+        // SAFETY: nobody else writes to the list, and everybody else only looks at the numbers.
+        let all = unsafe { &mut *(&raw mut DYING) };
+        all.list.first = &raw const all.lock as u64;
+        all.lock.next = &raw const all.list as u64;
+        all.lock.word.set(me | FUTEX_WAITERS);
+        must(call(
+            SET_ROBUST_LIST,
+            [&raw const all.list as u64, size_of::<List>() as u64],
+        ));
+        all.go.set(1);
+        while all.go.get() != 2 {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+    extern "C" fn waits(expected: u64) {
+        // SAFETY: it stays there.
+        let word = unsafe { &(*(&raw const DYING)).lock.word };
+        call(FUTEX, [word.at(), WAIT, expected]);
+    }
+    // SAFETY: these numbers are for all threads.
+    let (word, go) = unsafe { (&(*(&raw const DYING)).lock.word, &(*(&raw const DYING)).go) };
+    title(b"two sleep, and the owner ends");
+    let owner = Thread::new(owns, 0);
+    while go.get() != 1 {
+        must(call(SCHED_YIELD, []));
+    }
+    let expected = word.get() as u64;
+    let both = [(); 2].map(|()| Thread::new(waits, expected));
+    word.has(2, 0);
+    go.set(2);
+    owner.join();
+    say(
+        b"  so many sleep still ",
+        call(FUTEX, [word.at(), WAKE, ALL]),
+    );
+    say(
+        b"  FUTEX_OWNER_DIED ",
+        (word.get() as u32 & FUTEX_OWNER_DIED != 0).into(),
+    );
+    both.into_iter().for_each(Thread::join);
+}
+
+fn pi() {
+    static LOCK: Word = Word::new(0);
+    let me = must(call(GETTID, [])) as u32;
+    let does = |what: u64| call(FUTEX, [LOCK.at(), what | PRIVATE]);
+    let say_lock = || {
+        let word = LOCK.get() as u32;
+        say(b"    it's this thread's ", (word & TID == me).into());
+        say(b"    it's nobody's ", (word == 0).into());
+        say(b"    FUTEX_WAITERS ", (word & FUTEX_WAITERS != 0).into());
+    };
+    title(b"a lock that is free");
+    for (words, what) in [
+        (&b"  FUTEX_LOCK_PI "[..], LOCK_PI),
+        (b"  FUTEX_LOCK_PI2 ", LOCK_PI2),
+        (b"  FUTEX_TRYLOCK_PI ", TRYLOCK_PI),
+    ] {
+        say(words, does(what));
+        say_lock();
+        say(b"    once more ", does(what));
+        say(b"    FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+        say_lock();
+    }
+    say(b"  FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+    title(b"a second thread has it, and gives it back when this one sleeps");
+    static STEP: Word = Word::new(0);
+    extern "C" fn owns(_: u64) {
+        must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
+        STEP.set(1);
+        // Whoever waits for it says so in the number.
+        while LOCK.get() as u32 & FUTEX_WAITERS == 0 {
+            must(call(SCHED_YIELD, []));
+        }
+        must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
+    }
+    let owner = Thread::new(owns, 0);
+    while STEP.get() != 1 {
+        must(call(SCHED_YIELD, []));
+    }
+    say(b"  FUTEX_TRYLOCK_PI ", does(TRYLOCK_PI));
+    say(b"  FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+    say(b"  FUTEX_LOCK_PI ", does(LOCK_PI));
+    say(
+        b"    it's this thread's ",
+        (LOCK.get() as u32 & TID == me).into(),
+    );
+    owner.join();
+    say(b"  FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+    say_lock();
+    title(b"it has an owner that there isn't");
+    LOCK.set(NOBODY as u32);
+    say(b"  FUTEX_LOCK_PI ", does(LOCK_PI));
+    say(b"  FUTEX_TRYLOCK_PI ", does(TRYLOCK_PI));
+}
+
+fn main(start: Start) {
+    match start.part {
+        b"" => {
+            waits_alone();
+            addresses();
+            others_alone();
+            wake_op();
+        }
+        b"threads" => threads(),
+        b"processes" => processes(),
+        b"signals" => signals(),
+        b"robust" => robust(),
+        b"pi" => pi(),
+        _ => no_such_part(),
+    }
+}
