@@ -68,6 +68,22 @@ fn names(at: &mut At<'_, Top>, files: &Files<Fake>, all: &[File]) -> Vec<(u32, u
 fn fill(at: &mut At<'_, Top>, files: &Files<Fake>, fd: Fd, file: File, closes: CloseOnExec) {
     files.fill(at, [(fd, Descriptor { file, closes })].into_iter())
 }
+/// All of a child's table, as a fork takes it.
+fn copied(at: &mut At<'_, Top>, files: &Files<Fake>) -> Result<Files<Fake>, NoMemory> {
+    let mut copying = Copying::new(files, at)?;
+    loop {
+        if let Some(copy) = copying.goes_on(at)? {
+            return Ok(copy);
+        }
+    }
+}
+/// All of a range, as close_range(2) goes over it.
+fn close_all_of(at: &mut At<'_, Top>, files: &Files<Fake>, range: FdRange, flags: CloseRangeFlags) {
+    let mut rest = Some(range);
+    while let Some(range) = rest {
+        rest = files.close_some(at, range, flags)
+    }
+}
 /// As `pipe2` does it. In `make`, both numbers are nobody else's.
 fn open_two(
     at: &mut At<'_, Top>,
@@ -97,7 +113,7 @@ fn rows(at: &mut At<'_, Top>, files: &Files<Fake>) -> Vec<(Fd, *const OpenFile<F
 /// One hold of a fork's copy, in which it gets so many descriptors at most.
 fn piece(at: &mut At<'_, Top>, copying: &mut Copying<'_, Fake>, n: usize) -> Option<Files<Fake>> {
     copying.missing = n;
-    copying.goes_on(at).expect("memory").map(Files::of)
+    copying.goes_on(at).expect("memory")
 }
 fn drain(at: &mut At<'_, Top>) {
     own_errands(&mut at.lend())
@@ -293,7 +309,7 @@ fn each_number_is_the_lowest() {
                         }
                     }
                     10 => {
-                        files = files.copy_for_a_child(at).expect("memory");
+                        files = copied(at, &files).expect("memory");
                         reserved.clear()
                     }
                     11 => {
@@ -332,12 +348,12 @@ fn a_copy_of_very_many() {
                 let numbers = Numbers { from: fd(0), below };
                 assert_eq!(files.dup(at, fd(0), numbers, KEEPS), Ok(fd(n)));
             }
-            let child = files.copy_for_a_child(at).expect("memory");
+            let child = copied(at, &files).expect("memory");
             let mut copying = Copying::new(&files, at).expect("memory");
             let mut holds = 1;
             let same = loop {
                 match copying.goes_on(at).expect("memory") {
-                    Some(copy) => break Files::of(copy),
+                    Some(copy) => break copy,
                     None => holds += 1,
                 }
             };
@@ -385,7 +401,7 @@ fn a_copy_shares_the_flags() {
         on(1, |_, at| {
             let (files, _all) = with_files(at, 2);
             assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(2)));
-            let child = files.copy_for_a_child(at).expect("memory");
+            let child = copied(at, &files).expect("memory");
             let new = FileFlags {
                 nonblocking: true,
                 append: false,
@@ -416,7 +432,7 @@ fn close_on_exec_belongs_to_the_number() {
                 assert_eq!(files.set_closes_on_exec(at, fd(0), CLOSES), Ok(()));
                 assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(1)));
                 assert_eq!(files.dup(at, fd(1), from(0), CLOSES), Ok(fd(2)));
-                let child = files.copy_for_a_child(at).expect("memory");
+                let child = copied(at, &files).expect("memory");
                 for files in [&files, &child] {
                     let all = [0, 1, 2].map(|n| files.closes_on_exec(at, fd(n)));
                     assert_eq!(all, [Ok(CLOSES), Ok(KEEPS), Ok(CLOSES)], "close on exec");
@@ -552,11 +568,8 @@ fn a_copy_is_of_one_moment() {
         })
     })
 }
-/// Four calls have a number and no file yet, and a fork has gone past three of these. Then two files come, and there is no
-/// memory. The child has both. A number that still waits at the end is free in the child, and so is one that was given back.
 /// Several threads of a process may fork at once, and each has a number while it copies. It is free again when that is over,
-/// whether the copy is whole or there was no memory for it. A kill in the middle changes nothing: a fork that copies waits for
-/// nobody, so it goes on to one of these two ends.
+/// whether the copy is whole, there was no memory for it, or its thread was killed in the middle.
 #[test]
 fn each_fork_has_its_own_number() {
     alone("descriptors::tests::each_fork_has_its_own_number", || {
@@ -572,6 +585,9 @@ fn each_fork_has_its_own_number() {
             with_rooms(at, 0, |at| assert!(fails.goes_on(at).is_err()));
             let mut last = begins(at);
             assert_eq!(last.nth, Nth(1), "after one that failed");
+            last.breaks_off(at);
+            let mut last = begins(at);
+            assert_eq!(last.nth, Nth(1), "after one that was killed");
             for copying in [&mut stays, &mut next, &mut last] {
                 assert!(piece(at, copying, 16).is_some())
             }
@@ -580,6 +596,8 @@ fn each_fork_has_its_own_number() {
         })
     })
 }
+/// Four calls have a number and no file yet, and a fork has gone past three of these. Then two files come, and there is no
+/// memory. The child has both. A number that still waits at the end is free in the child, and so is one that was given back.
 #[test]
 fn a_file_comes_beside_a_fork() {
     alone("descriptors::tests::a_file_comes_beside_a_fork", || {
@@ -658,7 +676,7 @@ fn two_copies_beside_any_change() {
                         let marks = CloseRangeFlags {
                             only_on_exec: marks,
                         };
-                        files.close_range(at, range, marks)
+                        close_all_of(at, &files, range, marks)
                     }
                     _ => {
                         let mine = &mut copies[any(2) as usize];
@@ -729,7 +747,7 @@ fn a_file_on_the_move_is_in_every_copy() {
                     }
                 } else {
                     for round in 0..ROUNDS {
-                        let child = shared.copy_for_a_child(at).expect("memory");
+                        let child = copied(at, &shared).expect("memory");
                         let there = [low, high].map(|fd| child.get(at, fd).is_ok());
                         assert_ne!(there, [false; 2], "a child has lost a file, round {round}");
                         drop(child);
@@ -763,7 +781,7 @@ fn two_cpus_with_one_table() {
                 let file = null(at);
                 let other = shared.open(at, file, from(4), CLOSES).expect("a number");
                 assert_eq!(shared.dup_over(at, mine, other, LIMIT, KEEPS), Ok(other));
-                let child = shared.copy_for_a_child(at).expect("memory");
+                let child = copied(at, &shared).expect("memory");
                 for fd in [mine, other] {
                     assert_eq!(shared.close(at, fd), Ok(()), "somebody else closed ours");
                     assert!(child.get(at, fd).is_ok(), "the child's {fd:?}");
@@ -825,7 +843,7 @@ fn no_memory_for_a_descriptor() {
             });
             // One for each descriptor, one for the list of them, and one for the copy while it isn't whole.
             for rooms in 0..=5 {
-                let copy = with_rooms(at, rooms, |at| files.copy_for_a_child(at).ok());
+                let copy = with_rooms(at, rooms, |at| copied(at, &files).ok());
                 let got = copy.map(|child| names(at, &child, &all));
                 let want = (rooms == 5).then(|| vec![(0, 0), (1, 1), (2, 2)]);
                 assert_eq!(got, want, "with {rooms} rooms");
@@ -881,17 +899,17 @@ fn a_range_is_closed_or_marked() {
                 FdRange { first, last }
             };
             let marks = |only_on_exec| CloseRangeFlags { only_on_exec };
-            files.close_range(at, range(1, 2), marks(true));
+            close_all_of(at, &files, range(1, 2), marks(true));
             let marked = (0..6).map(|n| files.closes_on_exec(at, fd(n)));
             let marked: Vec<_> = marked.collect();
             let want = [KEEPS, CLOSES, CLOSES, KEEPS, KEEPS, KEEPS].map(Ok);
             assert_eq!(marked, want, "on exec");
             files.close(at, fd(3)).unwrap();
-            files.close_range(at, range(2, 4), marks(false));
+            close_all_of(at, &files, range(2, 4), marks(false));
             let left = [(0, 0), (1, 1), (5, 5)];
             assert_eq!(names(at, &files, &all), left, "from 2 to 4");
-            files.close_range(at, range(1000, i32::MAX as u32), marks(false));
-            files.close_range(at, range(0, i32::MAX as u32), marks(false));
+            close_all_of(at, &files, range(1000, i32::MAX as u32), marks(false));
+            close_all_of(at, &files, range(0, i32::MAX as u32), marks(false));
             assert_eq!(names(at, &files, &all), []);
             drop((files, all));
             drain(at)
@@ -921,7 +939,7 @@ fn a_reserved_number_is_nobodys() {
             let above = files.dup_over(at, fd(0), fd(2), Limit(2), KEEPS);
             assert_eq!(above.err(), BAD, "the limit comes first");
 
-            let child = files.copy_for_a_child(at).expect("memory");
+            let child = copied(at, &files).expect("memory");
             let two = [(0, 0), (1, 1), (3, 0)];
             assert_eq!(names(at, &child, &all), two);
             let lowest = child.dup(at, fd(1), from(0), KEEPS);
@@ -930,8 +948,9 @@ fn a_reserved_number_is_nobodys() {
             // Whoever closes everything leaves it alone, and whoever marks everything marks it too.
             for only_on_exec in [true, false] {
                 let (first, last) = (fd(1), fd(9));
-                files.close_range(
+                close_all_of(
                     at,
+                    &files,
                     FdRange { first, last },
                     CloseRangeFlags { only_on_exec },
                 );
@@ -1122,7 +1141,7 @@ fn a_child_gets_both_files_or_none() {
                     shared.close_all(at)
                 } else {
                     come(&meeting);
-                    let child = shared.copy_for_a_child(at).expect("memory");
+                    let child = copied(at, &shared).expect("memory");
                     let marks = [0, 1].map(|n| child.closes_on_exec(at, fd(n)).ok());
                     match marks.map(|mark| mark.is_some()) {
                         [true, true] => {
@@ -1190,16 +1209,15 @@ fn no_hold_is_long() {
                 let done = files.open_new(at, |at| at, numbers(2), |_, _| Ok::<_, Errno>(new));
                 assert_eq!(done, Ok(()))
             });
-            let child = short(at, "a fork", |at| {
-                files.copy_for_a_child(at).expect("memory")
-            });
+            let child = short(at, "a fork", |at| copied(at, &files).expect("memory"));
             short(at, "an exec", |at| child.close_for_exec(at));
             assert!(child.get(at, fd(MANY / 2)).is_err() && files.get(at, fd(MANY / 2)).is_ok());
             short(at, "close_range", |at| {
                 let (first, last) = (fd(0), fd(MANY / 2));
                 let only_on_exec = false;
-                files.close_range(
+                close_all_of(
                     at,
+                    &files,
                     FdRange { first, last },
                     CloseRangeFlags { only_on_exec },
                 )
@@ -1270,7 +1288,7 @@ fn how_long_the_lock_is_held() {
             });
             row(at, many, "all of a fork's copy", |at| {
                 let start = Instant::now();
-                let copy = files.copy_for_a_child(at);
+                let copy = copied(at, &files);
                 let took = start.elapsed();
                 assert!(copy.is_ok());
                 took

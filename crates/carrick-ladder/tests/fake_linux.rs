@@ -923,6 +923,67 @@ fn a_long_write_breathes() {
         in_this_order_on(linux_with(1), all, begins, &[FIRST]);
     })
 }
+const CLOSE_RANGE: u64 = 436;
+/// With this descriptor, a table is more than one piece for a fork, and for `close_range`.
+const MANY: u64 = 100;
+/// There is one CPU. A program with many files has a child that waits for it, and makes this call. The child writes one byte into
+/// a pipe that nobody ever waits at, and then it comes to a place where a test can hold it. If the call gives way, the byte is
+/// there right after it.
+fn beside_a_long_call(call: impl FnOnce(&mut Family, Begin)) -> (Family, Begin) {
+    let mut all = Family::new();
+    let child = all.here();
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    all.0.push(Step::Call([DUP, 0, 0]));
+    let last = Fd::new(MANY).expect("a descriptor");
+    let n = Answer::from(last).register();
+    all.0.push(Step::Until { back: 1, n });
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    call(&mut all, child);
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.ends();
+    (all, begins)
+}
+#[test]
+fn a_fork_with_many_files_gives_way() {
+    let (all, begins) = beside_a_long_call(|all, child| all.forks(child, 3));
+    alone("a_fork_with_many_files_gives_way", || {
+        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
+#[test]
+fn a_long_close_range_gives_way() {
+    let (all, begins) =
+        beside_a_long_call(|all, _| all.asks([CLOSE_RANGE, 5, u32::MAX.into()], ().into()));
+    alone("a_long_close_range_gives_way", || {
+        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
+/// The first child has the CPU in the middle of a fork, as the test above shows. There both of them are killed. So the fork
+/// breaks off, and nothing is left of its copy.
+#[test]
+fn a_kill_ends_a_fork_with_many_files() {
+    let (all, begins) = beside_a_long_call(|all, child| all.forks(child, 3));
+    alone("a_kill_ends_a_fork_with_many_files", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        kill(&mut host, 1);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
 /// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
 /// parent takes one page. The child stands behind him, although it's the first to run. If it took that page, the brother would
 /// find the pipe full, and their parent would wait for him for ever.

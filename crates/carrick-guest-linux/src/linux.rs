@@ -57,9 +57,9 @@ impl<S: Sys> LinuxThread<S> {
     /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
     pub(crate) fn copy(
         &self,
-        at: &mut At<'_, Top>,
+        cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -85,15 +85,16 @@ impl<S: Sys> LinuxThread<S> {
                 member: member.clone(),
             },
             files: if wrong!(AChildStartsWithThree) {
-                files::OfProcess::first(at, &linux.files, &[None, None, None])?
+                files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
             } else {
-                files.copy(at)?
+                files.copy(cx)?
             },
             pipe: pipe.clone(),
             memory: memory.clone(),
-            signal: signal.copy(at)?,
-            start: start.copy(at),
+            signal: signal.copy(&mut cx.at)?,
+            start: start.copy(&mut cx.at),
         };
+        let at = &mut cx.at;
         let (signal, start) = (self.signal.copy(at), self.start.for_a_child(at));
         let thread = |process| LinuxThread {
             process,
@@ -105,7 +106,7 @@ impl<S: Sys> LinuxThread<S> {
             start,
         };
         let process = Ref::new(at, &linux.processes, process)?;
-        linux.roles(at, process, thread)
+        Ok(linux.roles(at, process, thread)?)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>

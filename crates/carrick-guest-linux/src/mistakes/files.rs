@@ -13,6 +13,12 @@ carrick_wire::mistakes! {
     /// A child gets the umask of a new program, and not that of its parent.
     AChildHasTheUsualMask => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
+    /// A fork copies a long table of descriptors without a break, and nobody else gets its CPU meanwhile.
+    ALongForkNeverBreathes => ["carrick-ladder a_fork_with_many_files_gives_way"
+        says "a wait takes them in the order"];
+    /// `close_range` does the same.
+    ALongCloseNeverBreathes => ["carrick-ladder a_long_close_range_gives_way"
+        says "a wait takes them in the order"];
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];
