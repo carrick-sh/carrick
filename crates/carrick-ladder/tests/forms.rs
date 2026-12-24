@@ -73,7 +73,7 @@ fn does(case: &Case) -> Result<Did, String> {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // In `init` and `kills` a child computes for ever, and there are no time slices yet. So on one CPU process 1 would never get a
     // turn again. `thousand` needs 84 MiB.
-    let machine = Machine::builder(kernel).cpus(2).memory(128 << 20);
+    let machine = Machine::builder(kernel).cpus(2).memory(256 << 20);
     let machine = machine.start(HANGS).map_err(says)?;
     let running = machine.run(launch_case(case)).map_err(says)?;
     let hangs = thread::scope(|all| {
