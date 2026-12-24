@@ -1,15 +1,18 @@
 {
   "program": "pingpong",
   "arch": "x86_64",
-  "program_sha256": "b4fa41665f210c2fd8e27bdbc6fdd172f0e436e973d70bf15e81fb9db34e6086",
+  "program_sha256": "0274133c758d084e6b374d260283dbfb4cd16ac6605ffab3fb0cddcfb561fc4e",
+  "args": [
+    "5000"
+  ],
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 61,
-  "stdout_sha256": "ffa48295868c6c533c88bf6f21b96a96165601d86604f6e4d15783114342efa4",
-  "stdout": "times that the byte came back: 120000\nthe child ended with 7\n",
+  "stdout_bytes": 59,
+  "stdout_sha256": "e0e6ca6fa1bf194f0f6423d7ec52bc7bceaa601a3833fc659a2b6ce94814e50b",
+  "stdout": "times that the byte came back: 5000\nthe child ended with 7\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""

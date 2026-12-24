@@ -108,14 +108,14 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `first_child`, `first_program` | section 2 | new |
 | `exitfork`, `subshell` | a parent that ignores SIGCHLD forks while its children exit; a child exits while its own child forks | #4386, rewritten from C. The original retries with `usleep`, which is slice 4's call. Ours retries with `sched_yield` |
 | `inherits` | process 1 sleeps until any child has ended, and then one ends that has up to 20 children itself, 1,000 times | #4694, for F4 |
-| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, 30 times | #4394, rewritten from C |
+| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times. How often is its argument | #4394, rewritten from C |
 | `untouched` | the private cases of `fork_untouched_anon.c`: pages that nobody had touched before the fork | row 5. Its other cases need `MAP_SHARED` or a file |
 | `pipes` | a full pipe with a blocked writer; whole small writes from four writers; the end of the data; a reader that has gone | new, because no program on the list ever fills a pipe |
 | `kills` | a deadly signal to a child that computes, reads, waits, has ended, or has blocked it. The same to process 1 | new |
 | `init` | process 1 ends while its children run | new |
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
 | `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
-| `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
+| `storm`, `forks`, `pingpong` | the demonstration, and two timed programs. How often those two do it is their argument: little in a test, much for `against-docker` | D7 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
 
@@ -744,7 +744,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
-**Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
+**Timed against Docker:** `forks` with 45,000 children, `pingpong` with 300,000 bytes, and `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4. A test of the same programs does far less. If one still ends within a second in Docker, `against-docker` says how many rounds would do, and takes that number: `forks=90000`.
 
 ### 3.4 Programs on the list that I doubted
 

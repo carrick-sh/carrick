@@ -182,7 +182,7 @@ fn programs_that_only_need_children() {
         }
     })
 }
-/// The first ones that talk to their children. In `pingpong` a byte goes to a child and back 120,000 times, and the child ends when
+/// The first ones that talk to their children. In `pingpong` a byte goes to a child and back 5,000 times, and the child ends when
 /// its parent closes the pipe. In `thousand` as many children sleep in a `read` at once, until their parent lets them go.
 ///
 /// On KVM (x86-64) `thousand` needs 84 MiB, with one CPU or two, and `pingpong` 20. With less, some children are killed, and on

@@ -1,5 +1,5 @@
 //! What `against-docker` makes of its times: D7's rule for closing a slice.
-use crate::native::RecordStatus;
+use crate::{native::RecordStatus, programs::Rounds};
 use std::{fmt, os::unix::process::ExitStatusExt, process::ExitStatus, time::Duration};
 
 /// How often each program runs on each side.
@@ -63,11 +63,26 @@ impl fmt::Display for Times {
     }
 }
 
+/// With so many it takes a little longer than [`LEAST`] in Docker, if the time goes with the rounds. It has a fifth to spare,
+/// and is rounded up to a number that is easy to read.
+fn enough(rounds: Rounds, docker: &Times) -> Rounds {
+    let more = 1.2 * LEAST.as_secs_f64() / docker.median().as_secs_f64();
+    let want = (f64::from(rounds.0) * more).ceil() as u32;
+    let step = 10u32.pow(want.max(1).ilog10().saturating_sub(1));
+    Rounds(want.div_ceil(step).saturating_mul(step))
+}
 /// How many times Docker's time carrick took, and why that can't close a slice.
-pub fn judge(carrick: &Times, docker: &Times) -> (f64, Result<(), String>) {
+pub fn judge(carrick: &Times, docker: &Times, rounds: Option<Rounds>) -> (f64, Result<(), String>) {
     let ratio = carrick.median().as_secs_f64() / docker.median().as_secs_f64();
     let verdict = if docker.median() < LEAST {
-        Err(format!("it takes less than {LEAST:?} in Docker"))
+        let short = format!("it takes less than {LEAST:?} in Docker");
+        Err(match rounds {
+            None => short,
+            Some(asked) => {
+                let Rounds(enough) = enough(asked, docker);
+                format!("{short} with {} rounds. {enough} would do", asked.0)
+            }
+        })
     } else if ratio > MOST {
         Err(format!("it takes more than {MOST} times as long"))
     } else {
@@ -89,7 +104,7 @@ mod tests {
         let docker = times([1300, 1100, 9000, 1200, 1000, 1400, 1500, 1600, 1700, 10]);
         assert_eq!(docker.median(), Duration::from_millis(1350));
         assert_eq!(docker.to_string(), "1.350s, from 10.000ms to 9.000s");
-        let verdict = |median| judge(&times([median; TURNS]), &docker);
+        let verdict = |median| judge(&times([median; TURNS]), &docker, None);
         assert_eq!(verdict(2700), (2.0, Ok(())));
         assert_eq!(verdict(1350), (1.0, Ok(())));
         let (ratio, verdict) = verdict(2701);
@@ -100,8 +115,29 @@ mod tests {
     fn a_program_that_ends_at_once_is_no_measure() {
         let (carrick, docker) = (times([500; TURNS]), times([999; TURNS]));
         let short = Err("it takes less than 1s in Docker".into());
-        assert_eq!(judge(&carrick, &docker).1, short);
-        assert_eq!(judge(&carrick, &times([1000; TURNS])).1, Ok(()));
+        assert_eq!(judge(&carrick, &docker, None).1, short);
+        assert_eq!(judge(&carrick, &times([1000; TURNS]), None).1, Ok(()));
+    }
+    #[test]
+    fn a_short_one_says_how_many_rounds_would_do() {
+        let says = |millis, asked| {
+            let docker = times([millis; TURNS]);
+            judge(&docker, &docker, Some(Rounds(asked))).1
+        };
+        let short = |what: &str| {
+            Err(format!(
+                "it takes less than 1s in Docker with {what} would do"
+            ))
+        };
+        assert_eq!(says(400, 15_000), short("15000 rounds. 45000"));
+        // 54,054.05 of them would take 1.2 seconds.
+        assert_eq!(says(999, 45_000), short("45000 rounds. 55000"));
+        assert_eq!(says(600, 3), short("3 rounds. 6"));
+        assert_eq!(
+            says(1, 4_000_000_000),
+            short("4000000000 rounds. 4294967295")
+        );
+        assert_eq!(says(1000, 45_000), Ok(()));
     }
     #[test]
     fn a_run_says_four_things() {

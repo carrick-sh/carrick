@@ -2,12 +2,12 @@
 #![no_main]
 
 //! A process with 64 MiB forks, and writes to all of its pages while the child lives. Then the child looks at each page: it has to
-//! have what was there at the fork. All of that happens 30 times, so that it is long enough to be
-//! timed: more than a second in Docker.
+//! have what was there at the fork. All of that happens as often as its argument says. `against-docker` will time it, with more
+//! rounds than a test takes.
 //!
 //! The old carrick ran out of memory when such a process forked again and again (#4394).
 
-use core::{arch::asm, panic::PanicInfo};
+use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -153,7 +153,23 @@ const LEN: usize = 64 << 20;
 const PAGE: usize = 4096;
 const PAGES: usize = LEN / PAGE;
 
-extern "C" fn main(_: *const u64) -> ! {
+/// How often it does that: its one argument. With any other arguments it ends with 2.
+fn rounds(stack: *const u64) -> i64 {
+    // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
+    let (count, second) = unsafe { (*stack, *stack.add(2)) };
+    if count != 2 {
+        exit(2)
+    }
+    // SAFETY: there are two, and each is a string.
+    let digits = unsafe { CStr::from_ptr(second as *const _) }.to_str();
+    match digits.map(str::parse) {
+        Ok(Ok(rounds)) => rounds,
+        _ => exit(2),
+    }
+}
+
+extern "C" fn main(stack: *const u64) -> ! {
+    let rounds = rounds(stack);
     let memory = map(LEN, 3);
     let write_all = |byte: u8| {
         for page in 0..PAGES {
@@ -167,7 +183,9 @@ extern "C" fn main(_: *const u64) -> ! {
         (0..PAGES).filter(has).count() as i64
     };
     write_all(0);
-    for round in 1..=30 {
+    for round in 1..=rounds {
+        // Each round has another byte than the one before it.
+        let (before, now) = ((round - 1) as u8, round as u8);
         let written = pipe();
         let child = fork();
         if child == 0 {
@@ -175,17 +193,17 @@ extern "C" fn main(_: *const u64) -> ! {
             take(written[0]);
             say(
                 b"child: pages as they were at the fork: ",
-                pages_with(round - 1),
+                pages_with(before),
             );
             exit(0)
         }
         close(written[0]);
-        write_all(round);
+        write_all(now);
         close(written[1]);
         if end_of(child) != 0 {
             exit(1)
         }
-        say(b"parent: pages with what it wrote: ", pages_with(round));
+        say(b"parent: pages with what it wrote: ", pages_with(now));
     }
     exit(0)
 }
