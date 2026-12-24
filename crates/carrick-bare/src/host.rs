@@ -446,10 +446,8 @@ fn run_inner<B: Backend>(
     let Loaded { entry, record, own } = loaded;
     let mut told = record;
     change(&mut told);
-    let (at, len) = (Gpa(entry.record), size_of_val(&told) as u64);
-    let place = ram.bytes(at, len).expect("inside RAM");
-    place.copy_from(bytes_of(&told));
-    ram.wrote(at, len);
+    ram.write(Gpa(entry.record), &[bytes_of(&told)])
+        .expect("inside RAM");
     let shared = ram
         .bytes(own, start.own)
         .expect("inside RAM")
@@ -792,6 +790,8 @@ mod tests {
         kicked: AtomicBool,
         /// The runner has given up, and nobody looks any more.
         over: AtomicBool,
+        /// Where the host wrote, and how much.
+        heard: Mutex<Vec<(Gpa, u64)>>,
     }
     struct ToyVm {
         ram: Arc<GuestRam>,
@@ -813,6 +813,8 @@ mod tests {
             _: Arc<dyn Bell>,
         ) -> Result<(Self, HostFacts), CreateError> {
             let ram = Arc::new(GuestRam::new(carrick_machine::RAM_BASE, cfg.ram)?);
+            let news = told.clone();
+            ram.listen(move |at, len| news.heard.lock().unwrap().push((at, len)));
             let facts = HostFacts {
                 counter_hz: NonZeroU64::new(1).unwrap(),
                 max_ram: cfg.ram,
@@ -930,6 +932,15 @@ mod tests {
         stuck_after: Duration,
         act: impl Fn(CpuId, &Shared, &Told) -> Stop + Send + Sync + 'static,
     ) -> String {
+        let end = runs(rounds, stuck_after, act);
+        panic_message(end.expect_err("nobody is stuck"))
+    }
+    /// Runs a test on two CPUs.
+    fn runs(
+        rounds: u32,
+        stuck_after: Duration,
+        act: impl Fn(CpuId, &Shared, &Told) -> Stop + Send + Sync + 'static,
+    ) -> thread::Result<End> {
         let told = Arc::new(Told::default());
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_inner::<ToyVm>(
@@ -945,9 +956,24 @@ mod tests {
             )
         }));
         told.over.store(true, SeqCst);
-        panic_message(res.expect_err("nobody is stuck"))
+        res
     }
 
+    /// The loader writes the boot record. The runner changes it, and has to tell a soft CPU again.
+    #[test]
+    fn the_runner_tells_of_the_record_that_it_changes() {
+        let (tell, news) = channel();
+        let act = move |_, _: &Shared, told: &Told| {
+            tell.send(told.heard.lock().unwrap().clone()).unwrap();
+            Stop::Halted(HaltCode::DONE)
+        };
+        assert!(runs(1, Duration::from_secs(5), act).is_ok());
+        let heard = news.recv().unwrap();
+        let record = size_of::<BootRecord>() as u64;
+        let records: Vec<_> = heard.iter().filter(|(_, len)| *len == record).collect();
+        assert_eq!(records.len(), 2, "{heard:?}");
+        assert_eq!(records[0], records[1]);
+    }
     #[test]
     fn a_cpu_ignoring_kicks_times_out_naming_it() {
         let msg = fails(1, Duration::from_secs(5), |cpu, _, told| {

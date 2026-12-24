@@ -9,6 +9,9 @@ carrick_wire::mistakes! {
     AnswerAfterPush => [
         "carrick link::tests::each_answer_comes_once_and_whole" says "not every answer comes once and whole",
         "carrick-ladder the_first_line" says "the host sent a command that makes no sense"];
+    /// The host writes a command over what was code, and a soft CPU doesn't hear of it.
+    FillTellsNobody => ["carrick link::tests::whoever_listens_hears_what_is_filled"
+        says "it is filled, and nobody hears of it"];
     /// Two threads answer the same CPU at once.
     TwoSendersNoLock => ["carrick link::tests::each_answer_comes_once_and_whole"
         says "not every answer comes once and whole"];
