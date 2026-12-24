@@ -130,11 +130,7 @@ fn el0_static_census_admits_baseline_families_and_rejects_extensions() {
         ),
         ("extr x0, x0, x1, #1", 0x93c1_0400, Copy(CopyKind::Verbatim)),
         ("clz x0, x0", 0xdac0_1000, Copy(CopyKind::Verbatim)),
-        (
-            "isb",
-            0xd503_3fdf,
-            Exit(ExitReason::InstructionSynchronization),
-        ),
+        ("isb", 0xd503_3fdf, Copy(CopyKind::Synchronize)),
         (
             "mrs x0, nzcv",
             0xd53b_4200,
