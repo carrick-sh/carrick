@@ -38,6 +38,8 @@ pub enum Until {
     Slice(u8),
     /// No slice has its calls yet. Once carrick has all of them, it has to pass.
     ItsCalls,
+    /// Carrick may do without it until somebody's program asks for it. No check can tell when that is.
+    AProgramNeedsIt,
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
@@ -90,6 +92,7 @@ const SLICE_3: Early = Early {
     slice: 3,
     programs: &[
         three("accessx"),
+        linux("advice"),
         linux("clocks"),
         three("closedstdio"),
         three("devnullseek"),
@@ -103,6 +106,7 @@ const SLICE_3: Early = Early {
         three("mapfixedfork"),
         three("mmaptrimprotect"),
         three("mmapv8align"),
+        linux("moves"),
         three("mremapgrow"),
         linux("newfstatat"),
         three("openempty"),
@@ -116,6 +120,17 @@ const SLICE_3: Early = Early {
     ],
     cases: &[
         Case::plain("accessx"),
+        Case::plain("advice"),
+        Case {
+            name: "advice-children",
+            args: &["children"],
+            ..Case::plain("advice")
+        },
+        Case {
+            name: "advice-rare",
+            args: &["rare"],
+            ..Case::plain("advice")
+        },
         Case::plain("clocks"),
         Case {
             name: "clocks-cpu-time",
@@ -145,6 +160,7 @@ const SLICE_3: Early = Early {
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
         Case::plain("mmapv8align"),
+        Case::plain("moves"),
         Case::plain("mremapgrow"),
         Case::plain("newfstatat"),
         Case::plain("openempty"),
@@ -173,6 +189,16 @@ const SLICE_3: Early = Early {
     ],
     not_ready: &[],
     later: &[
+        Later {
+            case: "advice-children",
+            until: Until::AProgramNeedsIt,
+            why: "it asks for `DONTFORK` and `WIPEONFORK`",
+        },
+        Later {
+            case: "advice-rare",
+            until: Until::ItsCalls,
+            why: "it calls `mlock`",
+        },
         Later {
             case: "clocks-cpu-time",
             until: Until::Slice(4),

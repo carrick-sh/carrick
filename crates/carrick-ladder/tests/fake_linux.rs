@@ -204,14 +204,16 @@ fn a_child_without_memory(call: [u64; 3]) {
         })
     });
     let steps = [
-        // The child. If it lives on, it ends with 3.
+        // The child. The page with both places is a new one, and takes memory. It has to have that before the thief comes, or
+        // it would be killed there, and never make its call. If it lives on, it ends with 3.
+        Step::Load(OWN),
         Step::Load(FIRST),
         Step::Load(SECOND),
         Step::Call(call),
         Step::Call([EXIT_GROUP, 3, 0]),
         // The parent. Its first child has number 2. It ends with 3 too, unless that has been killed.
         Step::Call([CLONE, SIGCHLD, 0]),
-        Step::Until { back: 5, n: 2 },
+        Step::Until { back: 6, n: 2 },
         Step::Store(OWN, 0),
         Step::Call([WAIT4, u32::MAX.into(), OWN]),
         Step::Load(OWN),
@@ -225,9 +227,10 @@ fn a_child_without_memory(call: [u64; 3]) {
     [FIRST, SECOND, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 4));
+    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 5));
     slow.serve(&mut host, |_, _| ());
-    assert_eq!(host.held().len(), 1, "the child has begun");
+    // The child has its page.
+    only_one_is_at(&host, FIRST);
 
     let thief = [
         Step::Call([TAKE, 0, 0]),
@@ -235,7 +238,9 @@ fn a_child_without_memory(call: [u64; 3]) {
         Step::Call([GIVE, 0, 0]),
     ];
     launch(&mut host, 2, [0; 3], &code(&thief));
-    // Only one CPU hears of that. If it's the child's, it does so now, and before the child's next step.
+    // Only one CPU hears of that. If it's the other one, the thief has all the memory after this.
+    slow.serve(&mut host, |_, _| ());
+    // If it's the child's, it hears of it now, and before the child's next step.
     host.let_go(FIRST);
     slow.serve(&mut host, |_, _| ());
     let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
@@ -1353,6 +1358,35 @@ fn a_pipe_that_fails_leaves_no_number() {
     all.ends();
     alone("a_pipe_that_fails_leaves_no_number", || {
         does(all, begins, "nobody has a number")
+    })
+}
+/// As many files are open as a program may have at first. It looks for a free number from different places on, and forks. The
+/// kernel counts its steps in each hold of its one lock, and stops if there are too many. Every other CPU would wait meanwhile.
+#[test]
+fn a_full_table_holds_nobody_up() {
+    const LAST: u32 = 1023;
+    const FROM: u64 = 0;
+    let fd = |n: u32| Fd::new(n.into()).expect("a descriptor");
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    let above = |all: &mut Family, from: u32, answer: Answer| {
+        all.asks([FCNTL, with_a_third(0, from), FROM], answer)
+    };
+    all.0.push(Step::Call([DUP, 0, 0]));
+    let none = Answer::from(Errno::EMFILE).register();
+    all.0.push(Step::Until { back: 1, n: none });
+    all.asks([CLOSE, 4, 0], ().into());
+    above(&mut all, 5, Errno::EMFILE.into());
+    above(&mut all, 2, fd(4).into());
+    all.asks([CLOSE, LAST.into(), 0], ().into());
+    above(&mut all, 5, fd(LAST).into());
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_full_table_holds_nobody_up", || {
+        does(all, begins, "nobody waits for long")
     })
 }
 /// A write into an empty pipe fails, because its buffer goes on where nothing is mapped. Then nothing is in the pipe, `poll` says
