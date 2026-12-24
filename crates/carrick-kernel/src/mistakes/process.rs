@@ -31,4 +31,20 @@ carrick_wire::mistakes! {
     /// `Stop` ends every program first, and one that comes just after that still starts.
     ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
+    /// A program is killed while it becomes another, after it was asked for the last time. The other one runs.
+    ReopenForgetsAKill => ["carrick-ladder a_kill_beside_a_commit"
+        says "LEAVE: the last thread left a process that hadn't ended"];
+    /// The same, and nobody even writes it down.
+    AnExecCantBeKilled => ["carrick-ladder a_kill_beside_a_commit"
+        says "the program of a killed exec runs"];
+    /// A program is another one now, and the old one's memory stays.
+    AnOldSpaceIsKept => [
+        "carrick-ladder a_program_changes_2000_times" says "frames, pieces and stacks that are out",
+        "carrick-ladder an_old_space_waits_for_every_cpu" says "the old space never went"];
+    /// Whoever has an old space drops it without a word, and a parent may wait for that.
+    NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
+        says "failed: halt 0 (done="];
+    /// A thread changes its process's space with a proof that another process has only one thread.
+    AnyonesSoleWillDo => ["carrick-ladder a_sole_is_only_its_own_threads"
+        says "failed: halt 0 (done="];
 }
