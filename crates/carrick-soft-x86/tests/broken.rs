@@ -151,7 +151,8 @@ fn breaks(test: &str, insn: &[u8], data: u64, what: Panics) {
         let mut child = Command::new(std::env::current_exe().unwrap());
         let end = child.args(["--exact", test]).env(CHILD, "1").output();
         let end = end.unwrap();
-        let said = String::from_utf8_lossy(&end.stdout);
+        // Indented, so that nobody takes the child's lines for this process's own.
+        let said = String::from_utf8_lossy(&end.stdout).replace('\n', "\n    ");
         let why = match end.status.code() {
             Some(_) => "it went wrong",
             None => "the process ended with its CPU",
