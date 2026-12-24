@@ -112,3 +112,7 @@ fn a_fork_in_the_middle_of_a_touch() {
 fn a_touch_waits_for_a_fork() {
     passes("a_touch_waits_for_a_fork", 5_000);
 }
+#[test]
+fn a_touch_comes_between_two_pieces() {
+    passes("a_touch_comes_between_two_pieces", 300);
+}

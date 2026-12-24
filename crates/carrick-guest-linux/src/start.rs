@@ -36,6 +36,11 @@ impl<S: Sys> OfProcess<S> {
         }
         self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
     }
+    /// How much of its memory the program may lock.
+    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+        let limits = self.limits.with(at, |all, _| all.0);
+        limits.of(Resource::LockedMemory).soft
+    }
     /// For a child: getrlimit(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasTheFirstLimits) {

@@ -310,15 +310,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             used: 0,
         }
     }
-    /// For so many pages more.
-    ///
-    /// Bare: a count of pages.
-    pub(crate) fn room(&self) -> usize {
-        ROOM - self.used
-    }
     /// Whether there is room for so many page tables.
     pub(crate) fn takes(&self, Missing(n): Missing) -> bool {
-        n <= self.room()
+        n <= ROOM - self.used
     }
     /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
     pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {

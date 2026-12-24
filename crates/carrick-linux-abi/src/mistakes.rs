@@ -75,6 +75,8 @@ carrick_wire::mistakes! {
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
     NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
+    /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
+    ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.

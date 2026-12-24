@@ -452,6 +452,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 |---:|---|---|---|---|
 | 0 | `Top` | — | nothing held | |
 | 10 | `ClaimL` | sleeping, wait forever | a file position, one name in one directory, one file's size | per object |
+| 15 | `ChangeL` | sleeping, wait forever | who may change what is mapped in a space, however long that takes | per space |
 | 20 | `LayoutL` | sleeping, prompt | an address space's mappings | per space |
 | 30 | `FamilyL` (Linux) | spin | parents, groups, sessions, pid tables | per Linux family |
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
@@ -533,7 +534,7 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
   - `Reserved`
   - `Shared(Ref<MemObject>, offset)`
   - `Private(Option<(Ref<MemObject>, offset)>)`
-- **`Space`**: `{ layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front.
+- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are two addresses for the personality.
 
 A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.
 

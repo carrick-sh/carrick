@@ -23,10 +23,11 @@ pub use programs::{FakeExtra, FakeRegs, Step};
 use crate::{
     alone,
     one_each::{Errands, OwnSeat, errands},
+    toy::map_pages,
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, RAM_BASE};
-use carrick_mem::{Mapped, NewMapping, Promise, Space, Where};
+use carrick_mem::Space;
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -550,17 +551,13 @@ impl Fake {
         f: impl FnOnce(&mut At<'_, Top>, &Space<Fake>, UserVa) -> R,
     ) -> R {
         let space = Space::new(at).expect("memory for a space");
-        let new = NewMapping {
-            at: Where::Over(UserVa::new(1 << 22).expect("a program's address")),
-            pages: Pages(pages),
-            rights: Some(Rights {
-                write: true,
-                execute: false,
-            }),
-            promise: Promise::Wanted,
-            what: Mapped::Private(None),
+        let start = UserVa::new(1 << 22).expect("a program's address");
+        let pages = Pages(pages);
+        let rights = Rights {
+            write: true,
+            execute: false,
         };
-        let start = space.map(at, me, new).expect("memory for its pages");
+        map_pages(&space, at, me, VaRange { start, pages }, rights).expect("memory for its list");
         // SAFETY: `space` stays until `deactivate`.
         unsafe { space.activate() };
         let done = f(at, &space, start);

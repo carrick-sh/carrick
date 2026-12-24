@@ -27,4 +27,5 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("parent_and_child_touch_a_new_page_at_once"),
     each_cpu("a_fork_in_the_middle_of_a_touch"),
     each_cpu("a_touch_waits_for_a_fork"),
+    each_cpu("a_touch_comes_between_two_pieces"),
 ];
