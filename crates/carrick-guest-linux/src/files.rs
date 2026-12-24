@@ -203,7 +203,10 @@ fn in_stretches<S: Sys, T>(
 ) -> Result<(), Early> {
     let mut left = one(&mut cx.at, all);
     while let Some(some) = left {
-        cx.breathe().or(Err(Early::Dying))?;
+        let alive = cx.breathe();
+        if !wrong!(ClosingIsDeaf) {
+            alive.or(Err(Early::Dying))?
+        }
         if wrong!(ClosingStopsAtABreath) {
             break;
         }

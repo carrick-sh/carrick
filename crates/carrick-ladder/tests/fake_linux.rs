@@ -970,10 +970,17 @@ fn whoever_closes_many_gives_way() {
             if is_killed {
                 kill(&mut host, job)
             }
+            let turns = |host: &Host| host.counts()[Count::Switch as usize];
+            let before = turns(&host);
             host.let_go(FIRST);
             slow.serve(&mut host, |_, _| ());
             let end = if is_killed { KILLED } else { EXITED };
             assert_eq!(slow.news.last(), Some(&(job, end)), "how the parent ended");
+            if is_killed {
+                // The kernel's own thread does the kill, then the child hears of it, and then the parent does. If the child
+                // went on, it would give way to its parent after the next stretch, and have one more.
+                assert_eq!(turns(&host) - before, 3, "turns after a kill")
+            }
         }
         stop(host)
     })
