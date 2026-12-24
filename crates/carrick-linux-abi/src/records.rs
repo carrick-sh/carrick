@@ -293,13 +293,12 @@ impl Device {
     pub const fn unnamed(nr: u64) -> Device {
         Device(nr & 0xff | (nr & 0xf_ff00) << 12)
     }
-    /// The two numbers, as statx(2) has them.
-    fn both(self) -> [u32; 2] {
+    fn parts(self) -> DeviceParts {
         let Device(all) = self;
-        [
+        DeviceParts([
             low_half(all >> 8 & 0xfff),
             low_half(all & 0xff | all >> 12 & 0xf_ff00),
-        ]
+        ])
     }
     /// What a file has that is no device.
     pub const NONE: Device = Device(0);
@@ -451,8 +450,8 @@ impl From<FileInfo> for StatArm {
 record! {
     /// What statx(2) writes, on both CPUs.
     ///
-    /// Bare: `at_once`, `size` and the parts of a device are as wide as C has them. The rest is always 0: attributes, and what
-    /// this kernel doesn't know.
+    /// Bare: `at_once` and `size` are counts of bytes, as wide as C has them. `attributes` and `attributes_known` are always 0,
+    /// because no file here has any.
     pub struct Statx {
         /// Which of the others mean something.
         filled: StatxFields,
@@ -472,13 +471,14 @@ record! {
         born: StatxTime,
         changed: StatxTime,
         modified: StatxTime,
-        is: [u32; 2],
-        device: [u32; 2],
+        is: DeviceParts,
+        device: DeviceParts,
+        /// Always 0: what we leave out, such as the number of the mount.
         _rest: [u64; 14],
     }
     /// The same as a [`TimeSpec`], in another shape.
     ///
-    /// Bare: both numbers come from one.
+    /// Bare: `secs` and `nanos` are one's two numbers.
     pub struct StatxTime {
         secs: u64,
         nanos: u32,
@@ -487,6 +487,10 @@ record! {
 }
 record! {
     struct StatxFields(u32);
+}
+record! {
+    /// Both numbers of a [`Device`], one behind the other. The first one is its kind: makedev(3).
+    pub struct DeviceParts([u32; 2]);
 }
 const _: () = {
     laid_out(size_of::<Statx>() == 256);
@@ -532,8 +536,8 @@ impl From<FileInfo> for Statx {
             born: TimeSpec { secs: 0, nanos: 0 }.into(),
             changed: file.changed.into(),
             modified: file.modified.into(),
-            is: file.is.both(),
-            device: file.device.both(),
+            is: file.is.parts(),
+            device: file.device.parts(),
             _rest: [0; 14],
         }
     }
