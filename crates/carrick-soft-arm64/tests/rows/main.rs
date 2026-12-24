@@ -539,16 +539,25 @@ fn a_loop_in_one_block_counts_its_steps() {
 #[test]
 fn a_swapped_pair_stays_in_translated_code() {
     let _one = one();
-    let machine = Machine::new();
-    let mut cpu = machine.cpu(at!(add_casp));
-    cpu.state
-        .write_operand(machine::register(28), RegisterValue(1000));
-    let (_, stop) = cpu.run(100_000);
-    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
-    assert_eq!(machine.get(SH), 1000);
-    let times = cpu.work.memory_exits;
-    // The load at the start finds no page either.
-    assert!(times <= 1, "it left translated code {times} times");
+    // A lent page has its place by the last bits of its number. The two pairs differ in the bit that doesn't count, so a look
+    // at the wrong place finds one of them all the same.
+    for pair in [SH, SH + (2 << 20)] {
+        let machine = Machine::new();
+        let mut cpu = machine.cpu(at!(add_casp));
+        for (number, value) in [(0, machine.seen(pair)), (28, 1000)] {
+            cpu.state
+                .write_operand(machine::register(number), RegisterValue(value));
+        }
+        let (_, stop) = cpu.run(100_000);
+        assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+        assert_eq!(machine.get(pair), 1000);
+        let times = cpu.work.memory_exits;
+        // The load at the start finds no page either.
+        assert!(
+            times <= 1,
+            "it left translated code {times} times for {pair:#x}"
+        );
+    }
 }
 /// A `CASP` or a `CAS` isn't part of any exclusive that was there before it. It finishes, and stays in translated code. Only
 /// a load that nobody stored behind keeps the CPU out of it, and no longer than its window.

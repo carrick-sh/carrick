@@ -51,6 +51,12 @@ carrick_wire::mistakes! {
         "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of a space left some",
         "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of everything left some"] only_on "aarch64-linux";
 
+    /// The engine looks for a page that it has just lent where the page would be if it had one place. For half of all pages
+    /// that is their second one.
+    LoansAreSoughtInOnePlace => ["carrick-soft-arm64 a_swapped_pair_stays_in_translated_code" says "times for 0x40220000"] only_on "aarch64-linux";
+    /// A piece of a large page counts as a small page once it has moved to its second place.
+    MovedLoansAreSmall => ["carrick-soft tlb::tests::a_lent_page_has_one_of_two_places" says "a piece of a large page is still lent"] only_on "x86_64";
+
     // Storing.
     /// A helper stores the same bytes twice, as C's `memcpy` does with a short piece (bug 6).
     StoresTwice => [

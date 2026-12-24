@@ -250,6 +250,9 @@ impl SoftTlbPlane {
     }
     /// What translated code finds for this address, or [`SoftTlbEntry::INVALID`].
     fn loan(&self, va: GuestVa) -> SoftTlbEntry {
+        if wrong!(LoansAreSoughtInOnePlace) {
+            return self.entries[SoftTlb::index_for(va)];
+        }
         let found = Self::loan_places(va).map(|place| self.entries[place]);
         let of_page =
             |entry: &SoftTlbEntry| entry.is_valid() && entry.va_page() == page_base_4k(va);
@@ -609,6 +612,11 @@ impl InlinePlaneStorage {
             && !wrong!(LoansHaveOnePlace)
         {
             self.plane.entries[second] = thrown_out;
+            let its_shift = if wrong!(MovedLoansAreSmall) {
+                12
+            } else {
+                its_shift
+            };
             self.occupy(second, its_shift);
         } else if self.plane.entry(second).tag == va_page.raw() {
             // An older loan of the same page. Its first place was free again.
@@ -2369,7 +2377,8 @@ mod layout_pin_tests {
         // And two pieces of one large page.
         lend(&mut lease, 0, 30);
         lend(&mut lease, 1, 30);
-        assert_eq!(lease.evict_va(page(3), VaMatch::Low56), 2);
+        let gone = lease.evict_va(page(3), VaMatch::Low56);
+        assert_eq!(gone, 2, "a piece of a large page is still lent");
         assert!(lease.is_empty());
     }
 }
