@@ -56,6 +56,7 @@ macro_rules! toy {
     };
 }
 
+mod exec;
 mod family;
 mod idle_check;
 mod programs;
@@ -82,6 +83,8 @@ fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
     BELLS.store(ptr::from_ref(bells).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
     kinds.add(at, family::Kin::new())?;
+    let exec = exec::Exec::new(at)?;
+    kinds.add(at, exec)?;
     kinds.add(at, Toy::new(passed))
 }
 /// Programs take turns through this, and the first thread too.
@@ -107,7 +110,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([ROW, family::KIN, TOY, NOBODY]);
+static NOTE: ElfNote = note([ROW, family::KIN, TOY, exec::EXEC]);
 const ROW: PersonalityName = PersonalityName::of(b"row");
 const NOBODY: PersonalityName = PersonalityName::of(b"");
 
@@ -154,7 +157,13 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
     row.each_cpu_wrote_that_down();
-    let rows = [threads::row, programs::row, idle_check::row, family::row];
+    let rows = [
+        threads::row,
+        programs::row,
+        idle_check::row,
+        family::row,
+        exec::row,
+    ];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");
     OVER.store(true, Release);
@@ -219,7 +228,7 @@ impl Row<'_, '_, '_> {
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
             personality,
-            payload: Bytes::new(self.at, payload)?,
+            payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
         };
         self.kernel.launch(self.at, what)

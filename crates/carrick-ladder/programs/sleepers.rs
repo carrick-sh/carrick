@@ -188,8 +188,12 @@ fn writer(ends: [u64; 2], letter: u8, len: usize) -> u64 {
         must(write(begins[1], b"."));
         exit((write(ends[1], bytes) != len as i64).into())
     }
-    read(begins[0], &mut [0]);
-    close_both(begins);
+    // Then nobody else holds the writing end, and a child that fails doesn't leave us here for ever.
+    close(begins[1]);
+    if read(begins[0], &mut [0]) != 1 {
+        exit(1)
+    }
+    close(begins[0]);
     time_to_sleep();
     child
 }

@@ -44,7 +44,7 @@ pub const RUN: [Part; 4] = [
         libraries: &["carrick"],
     },
     Part {
-        files: &[ladder("linux"), ladder("shared")],
+        files: &[ladder("exec"), ladder("linux"), ladder("shared")],
         libraries: &[],
     },
     Part {
@@ -57,7 +57,11 @@ pub const RUN: [Part; 4] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("children"), ladder("kernel_programs")],
+        files: &[
+            ladder("children"),
+            ladder("kernel_exec"),
+            ladder("kernel_programs"),
+        ],
         libraries: &[],
     },
 ];

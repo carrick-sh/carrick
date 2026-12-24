@@ -1,7 +1,7 @@
 {
   "program": "syscallregpreserve",
   "arch": "aarch64",
-  "program_sha256": "e09e90a3064cdad8d4941082fd9c8dd5e3b45e00361a58c02491a6432b9282db",
+  "program_sha256": "ac58cd137e8cca090bacd484ff6f2372b9f2164ac23f0987b7745d5406ff4267",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,23 @@
   "stdout": "getpid_returned_positive=true\ngetpid_preserved_x10=true\ngetpid_preserved_x12=true\ngetpid_preserved_x16=true\ngetpid_preserved_x18=true\ngetpid_preserved_nzcv=true\ngetpid_preserved_d0=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      172,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }
