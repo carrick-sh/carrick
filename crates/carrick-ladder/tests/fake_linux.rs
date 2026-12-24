@@ -2799,8 +2799,13 @@ fn a_new_program_fits_into_its_limits() {
     const ALL: u64 = 1 + DATA + 33;
     const NEW_ONE: u64 = OWN + 16;
     const ANYTHING: u64 = u64::MAX;
+    // The new program has the old one's limits. So it knows that it didn't start before they were large enough.
     let mut other = Family::new();
     let begins = other.here();
+    for (what, most) in [(Resource::AddressSpace, ALL), (Resource::Data, DATA)] {
+        other.does(limit(what.number(), 0, GIVES));
+        other.finds(&[most * PAGES, ANYTHING])
+    }
     other.ends();
     let other = file(&[], &other.0, begins.0);
 
