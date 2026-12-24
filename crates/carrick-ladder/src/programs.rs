@@ -476,6 +476,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("prlimit64")
     },
     Case {
+        name: "prlimit64-memory",
+        args: &["memory"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
