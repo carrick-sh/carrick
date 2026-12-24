@@ -5,7 +5,8 @@
 //! has answered that.
 //!
 //! - `rt_sigsuspend` asks about signals that have come before, so nobody depends on when they come.
-//! - `rt_sigsuspend pause` asks about `pause`, which has no set of its own, and about signals that come while it sleeps.
+//! - `rt_sigsuspend sleeps` asks about signals that come while it sleeps.
+//! - `rt_sigsuspend pause` asks the same about `pause`, which has no set of its own. Only x86-64 has that call.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -132,67 +133,66 @@ fn mistakes() {
 }
 
 /// On arm64 there is no such call. A libc does it with another one there, and this is the same: what is blocked now stays blocked.
-fn pause() -> i64 {
-    const PAUSE: u64 = 34;
-    if cfg!(target_arch = "x86_64") {
-        call(PAUSE, [])
-    } else {
-        suspend(blocked())
-    }
-}
-fn asleep() {
+/// The set that is blocked has SIGUSR2 in it, before and while it sleeps.
+fn asleep(sleeps: fn() -> i64) {
     block_only(only(SIGUSR2));
     Action::plain(DEFAULT).set(SIGURG);
-    for (words, sleeps) in [
-        (&b"pause "[..], pause as fn() -> i64),
-        (b"sigsuspend ", || suspend(only(SIGUSR2))),
+    for (words, flags) in [
+        (&b"a handler hears a signal "[..], 0),
+        (b"  with SA_RESTART ", SA_RESTART),
     ] {
-        for flags in [0, SA_RESTART] {
-            Action {
-                handler: counts as *const () as u64,
-                ..Action::heard(flags)
-            }
-            .set(SIGUSR1);
-            let caller = Caller::new(SIGUSR1);
-            let answer = sleeps();
-            caller.enough();
-            say(words, answer);
-            say(b"  with SA_RESTART ", (flags != 0).into());
-            say_set(b"  blocked afterwards ", blocked());
+        Action {
+            handler: counts as *const () as u64,
+            ..Action::heard(flags)
         }
-        // These come first, and many of them while it sleeps. The one with a handler ends it.
-        COUNT.store(0, Ordering::Relaxed);
-        let parent = must(call(GETPID, []));
-        let child = fork();
-        if child == 0 {
-            for signal in [SIGURG; 20].into_iter().chain([SIGUSR2, SIGUSR1]) {
-                must(call(KILL, [parent, signal]));
-                must(call(NANOSLEEP, [[0u64, 1_000_000].as_ptr() as u64]));
-            }
-            exit(0)
-        }
+        .set(SIGUSR1);
+        let caller = Caller::new(SIGUSR1);
         let answer = sleeps();
-        say(
-            b"  signals that are ignored, one that is blocked, and one with a handler ",
-            answer,
-        );
-        say(
-            b"    the handler has run ",
-            COUNT.load(Ordering::Relaxed) as i64,
-        );
-        ended(child, 0);
-        say_set(b"    waiting ", waiting() & only(SIGUSR2));
-        Action::plain(IGNORE).set(SIGUSR2);
-        Action::plain(DEFAULT).set(SIGUSR2);
-        // This one waits for a signal, and one that it has no handler for ends it.
-        let child = fork();
-        if child == 0 {
-            sleeps();
-            exit(0)
-        }
-        must(call(KILL, [child, SIGTERM]));
-        say(b"  SIGTERM ends a child that sleeps ", end_of(child).into());
+        caller.enough();
+        say(words, answer);
+        say_set(b"    blocked afterwards ", blocked());
     }
+    // Most of the first ones come while it sleeps. Only the one with a handler ends that, and it comes until this process is awake.
+    COUNT.store(0, Ordering::Relaxed);
+    let awake = Together::new();
+    let parent = must(call(GETPID, []));
+    let child = fork();
+    if child == 0 {
+        let tell = |signal: u64| {
+            must(call(KILL, [parent, signal]));
+            must(call(NANOSLEEP, [[0u64, 1_000_000].as_ptr() as u64]));
+        };
+        for signal in [SIGURG; 20].into_iter().chain([SIGUSR2]) {
+            tell(signal)
+        }
+        while awake.get() == 0 {
+            tell(SIGUSR1)
+        }
+        exit(0)
+    }
+    let answer = sleeps();
+    let heard = COUNT.load(Ordering::Relaxed);
+    awake.add();
+    // One more may come, and it would end the wait for the child.
+    block_only(only(SIGUSR1) | only(SIGUSR2));
+    ended(child, 0);
+    say(
+        b"signals that are ignored, one that is blocked, and one with a handler ",
+        answer,
+    );
+    say(b"  the handler has run ", (heard > 0).into());
+    say_set(b"  waiting ", waiting() & only(SIGUSR2));
+    block_only(only(SIGUSR2));
+    Action::plain(IGNORE).set(SIGUSR2);
+    Action::plain(DEFAULT).set(SIGUSR2);
+    // This one waits for a signal, and one that it has no handler for ends it.
+    let child = fork();
+    if child == 0 {
+        sleeps();
+        exit(0)
+    }
+    must(call(KILL, [child, SIGTERM]));
+    say(b"SIGTERM ends a child that sleeps ", end_of(child).into());
 }
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn counts(_: i32) {
@@ -205,7 +205,12 @@ fn main(start: Start) {
             what_is_there();
             mistakes();
         }
-        b"pause" => asleep(),
+        b"sleeps" => asleep(|| suspend(only(SIGUSR2))),
+        b"pause" => {
+            only_on_x86();
+            const PAUSE: u64 = 34;
+            asleep(|| call(PAUSE, []))
+        }
         _ => no_such_part(),
     }
 }
