@@ -672,10 +672,8 @@ mod tests {
 
     #[test]
     fn rustc_version_uses_pinned_channel_in_temp_dir() {
-        let dir = std::env::temp_dir().join(format!("carrick-rustc-dir-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = crate::folder::Folder::new("rustc").expect("a folder");
         let reported = rustc_version_in(OsStr::new("rustc"), &dir, None);
-        let _ = fs::remove_dir_all(&dir);
         let pinned = pinned_channel().expect("rust-toolchain.toml must pin a channel");
         assert!(
             reported.contains(&format!("rustc {pinned} ")) && !reported.contains("NOT pinned"),

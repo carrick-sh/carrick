@@ -18,6 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
+    "by_sha256": "d390ef3d8f92261c39d2dad5429f146fb1f2c2651768a1aa35f4debe51c383b2",
     "noticed": [
       64,
       73,

@@ -2,7 +2,9 @@
 
 use crate::{
     early::{self, Early},
+    folder::Folder,
     programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+    refused,
 };
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -60,7 +62,7 @@ pub struct NativeRecord {
     pub stderr_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
-    /// Only for a program of a slice that hasn't begun: which of its calls it needs for this answer.
+    /// Which of its calls the program needs for this answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refused>,
 }
@@ -69,9 +71,11 @@ pub struct NativeRecord {
 /// that answers ENOSYS to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
+    /// Of the program that did it: `programs/refuses.rs`.
+    pub by_sha256: String,
     /// Without it the program said something else than its record, as it should.
     pub noticed: Vec<u32>,
-    /// Without it the program said the very same. Which may be here is in [`early::NEEDNT_BE_NOTICED`].
+    /// Without it the program said the very same. Which may be here is in [`refused::EXCEPTIONS`].
     pub unnoticed: Vec<u32>,
 }
 
@@ -419,6 +423,11 @@ const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
 /// A number that no call has. A program that is refused only this one has to say what its record says.
 const NO_CALL: u32 = 99_999;
 
+/// Which `refuses` a record rests on now. If it was another one, Linux has to be asked again.
+pub fn refuses_sha256(arch: TargetArch) -> io::Result<String> {
+    Ok(sha256_hex(&programs::committed_bytes(&REFUSES, arch)?))
+}
+
 /// What `docker create` gets for every container, and then these.
 fn options(more: &[String]) -> Vec<String> {
     let mut all = [
@@ -506,11 +515,7 @@ impl Linux {
         more: Vec<String>,
         files: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<Linux> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Relaxed);
-        let root = format!("carrick-ladder-root-{}-{number}", process::id());
-        let root = std::env::temp_dir().join(root);
-        fs::create_dir(&root)?;
+        let root = Folder::new("root")?;
         for spec in ours.filter(|spec| spec.is_for(arch)) {
             put(&root, spec.name, spec, arch)?
         }
@@ -518,7 +523,7 @@ impl Linux {
         let mut tar = Command::new("tar")
             .args(["--create", "--owner=0", "--group=0", "--mode=755"])
             .arg("--directory")
-            .args([&root, Path::new(".")])
+            .args([&*root, Path::new(".")])
             .stdout(Stdio::piped())
             .spawn()?;
         let archive = tar
@@ -527,7 +532,6 @@ impl Linux {
             .ok_or_else(|| io::Error::other("tar has no output"))?;
         let image = docker(Command::new("docker").args(["import", "-"]).stdin(archive))?;
         let tar = tar.wait()?;
-        fs::remove_dir_all(root)?;
         if !tar.success() {
             return Err(io::Error::other(format!("tar: {tar}")));
         }
@@ -593,12 +597,13 @@ impl Linux {
         let calls = self.run_by(&[REFUSES.name, "calls"], case, REFUSED_TIMEOUT)?;
         let calls = calls.stdout.unwrap_or_default();
         let mut refused = Refused {
+            by_sha256: refuses_sha256(arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
         for call in calls.lines() {
             let call = call.parse().map_err(io::Error::other)?;
-            if early::NEVER_RETURN
+            if refused::NEVER_RETURN
                 .iter()
                 .any(|never| never.on(arch) == Some(call))
             {

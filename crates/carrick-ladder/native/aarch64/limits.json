@@ -1,7 +1,7 @@
 {
   "program": "limits",
   "arch": "aarch64",
-  "program_sha256": "6ad58add6de6f0ed502ce4a141e07ed4f588e61a0a542606685383b2e1d22d04",
+  "program_sha256": "b2b14ffefbb1e5ad5b70d49240f062aadf977913772fe18d52d49e83961d6db5",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

@@ -1,7 +1,7 @@
 {
   "program": "waits",
   "arch": "aarch64",
-  "program_sha256": "f5c664ff6ade9ffbed485900a3cfbf0b2528860829f5d63ce3e9e99798620de1",
+  "program_sha256": "7f1a657462053f3c0553fcfee63751d62a3c425d96e06a76c6f6574b41768434",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

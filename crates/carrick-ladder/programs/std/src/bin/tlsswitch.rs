@@ -10,7 +10,7 @@
 //!   2. A buffer on the stack still holds the thread's pattern.
 //!   3. A variable of the thread holds the number that `gettid` gives.
 
-use conformance_probes::report;
+use conformance_probes::{must, report};
 use std::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -27,7 +27,7 @@ thread_local! {
 }
 
 fn gettid() -> i64 {
-    unsafe { libc::syscall(libc::SYS_gettid) as i64 }
+    must(unsafe { libc::syscall(libc::SYS_gettid) }) as i64
 }
 
 fn thread_pointer() -> u64 {

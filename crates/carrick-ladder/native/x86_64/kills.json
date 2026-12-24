@@ -1,7 +1,7 @@
 {
   "program": "kills",
   "arch": "x86_64",
-  "program_sha256": "ab0f417fc06c56a921affba4da5049f81104168dc8411497b8ea0c155bc50b00",
+  "program_sha256": "7de4be4a527073dc91caa03fc08a8fcd0d3b45ce107b3ca4cc30edc1274847ed",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

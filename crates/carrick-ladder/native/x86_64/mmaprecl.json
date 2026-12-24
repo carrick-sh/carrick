@@ -1,7 +1,7 @@
 {
   "program": "mmaprecl",
   "arch": "x86_64",
-  "program_sha256": "ed26a572ed5481d00552fc0d5b2a60619e2a8034773f345e67d1ef01c65225ac",
+  "program_sha256": "4194747feb5fa16ece881e5a31a56cd89b5b2304ebb80b4d5d1968cc230d1646",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

@@ -237,6 +237,9 @@ impl Seen {
 
 extern "C" fn main(_: *const u64) -> ! {
     let (lines, never) = (pipe(), pipe());
+    // Its own line first. If no line came through, it would wait for its children's for ever.
+    send(lines[1], line(b"It works      ", 0));
+    Seen::default().line(lines[0]);
     let mut seen = Seen::default();
     for number in 0..CHILDREN {
         let it = fork();

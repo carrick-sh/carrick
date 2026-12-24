@@ -1,7 +1,7 @@
 {
   "program": "pipeszcrossend",
   "arch": "aarch64",
-  "program_sha256": "9a1620b9a246003b43629583d29cc939bd9a7b3d6519ab5229e06df3a2ae4d32",
+  "program_sha256": "500d5f971c3bfd96e08bd072bb20de5674aa94632e128d2e3fe0b0220eb0c5bd",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

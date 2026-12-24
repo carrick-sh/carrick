@@ -1,7 +1,7 @@
 {
   "program": "mmaprecl",
   "arch": "aarch64",
-  "program_sha256": "99298407d18ea30e56f9f610dce4dff65019238d815d87d61d020af2e3e2e161",
+  "program_sha256": "86fdb7de3246f6848b6c5b03a34a9ab9597f3b709a002e09e7ec23407d943562",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

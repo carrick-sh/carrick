@@ -11,6 +11,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 - **`bigread` takes only the two answers that Linux can give:** 4 bytes, or EFAULT. It took every number of bytes, so also 0.
 - **`forkfpregs` asks on x86-64 too,** about XMM0 and XMM15.
 - **`ctrel0`, `mailboxregs`, `nativex18` and `syscallregpreserve` are for arm64 only.** They ask about registers that no other CPU has. The last three used to print "not applicable" on x86-64, and passed there.
+- **A `close` or `munmap` that fails is seen.** It was a tidying up that nobody listened to in `bigread`, `forkaltstack`, `forkfpregs`, `forksnapshot`, `mmaprecl`, `mmapzerofill`, `pidnsroot`, `pipeszcrossend` and `ppid`. Now `must` in `src/lib.rs` ends the program.
 - What no program here uses is gone: most of `src/lib.rs`, and `flate2`.
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
@@ -30,6 +31,7 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 - **`mmapv8align` runs on x86-64 too, and uses its memory.** It made its calls with arm64 instructions, and now it uses the C library's `mmap`, `munmap` and `madvise`. It never touched what it had got.
 - **`mmaptrimprotect` looks at what `madvise` answers.**
 - **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`, `closedstdio` wants EBADF from `isatty`, and `selfhostnameresolve` wants 127.0.1.1.** They took every number that is no error, every error, and every address.
+- **`mremapgrow` looks at what `mprotect` answers.** Without that, its pages were never split, and it said the same. The `close` or `munmap` of `devnullseek`, `hugepage`, `mapfixed`, `mapfixedfork`, `openempty`, `rlimitasdata`, `rlimitnofile` and `rosharedbus` is seen too.
 - **`accessx` and `prctldumpable` have Linux's answers in their comments.** Their code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
 
@@ -40,7 +42,7 @@ Slice 4 has all of its 36, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.a
 - **`clone3args` prints which error it got.** It took ENOSYS for a right answer everywhere, because Docker answers that when it filters calls. Here nothing is filtered.
 - **`futexdeadline` and `futexrealtime` want the whole wait.** Half of it was enough.
 - **`forkfpreclaim` looks at arm64's registers too.** There it only said that all was well. On both CPUs the registers are now written, kept over the blocking call and read in one piece of assembly.
-- **`tlsswitch` runs on x86-64 too,** where the thread pointer is the base of FS. It makes a fixed number of rounds and no longer takes 4 seconds.
+- **`tlsswitch` runs on x86-64 too,** where the thread pointer is the base of FS. It makes a fixed number of rounds and no longer takes 4 seconds. It also wants a number from `gettid`: an error is the same in every thread, and it took that.
 - **`mtidlesleep` sleeps for 1 second, not 20.** The 20 were there to count something from outside.
 - **`vforkvmshare` also sees a parent that doesn't wait** for its child.
 - **`exitgroupmainthreads` ends with 37,** because 0 is also what a process has that just returns.
@@ -51,7 +53,9 @@ Slice 4 has all of its 36, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.a
 
 **Every run of the tests asks real Linux about each case once,** and compares: `the_records_are_what_linux_says`. For a record that is missing, or whose program or container has changed, it does more. It asks 20 times, half of them at once, and wants the same answer each time. Then it prints the new record, and fails until that is committed. `CARRICK_RECORD=all` makes it do so for all of them.
 
-**A record has to be wrong for a kernel that can't do the thing.** So with each new record, the program also runs once without each call that it makes: `../refuses.rs` puts it on a Linux that answers ENOSYS there. It has to end, and to say something else than its record. The record keeps which calls it noticed. `NEEDNT_BE_NOTICED` in `../../src/early.rs` has the few that a program may miss, with the reason. This is how we know that no other program does as `recursionguard` did.
+**A record has to be wrong for a kernel that can't do the thing.** So with each new record, also of the programs that must pass, the program runs once without each call that it makes: `../refuses.rs` puts it on a Linux that answers ENOSYS there. It has to end, and to say something else than its record. The record keeps which calls it noticed. A program must notice every call that it makes itself. What only the C library or Rust's standard library asks for, it may miss, if `EXCEPTIONS` in `../../src/refused.rs` has that call. The few programs that may miss more are named there, with the reason.
+
+**This doesn't find a kernel that answers 0 and does nothing.** Nor does it say much about a call that the C library needs too: the program may fail there, before it comes to its own. `exit` and `exit_group` are never refused, because no program can say that they failed.
 
 **When carrick knows every call that a slice's programs make, they can't stay here:** then `a_slice_whose_calls_are_here_isnt_early` fails until they have moved to the list of what must pass.
 

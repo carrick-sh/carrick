@@ -8,7 +8,7 @@
 //!
 //! Deterministic: prints only booleans, never raw pids.
 
-use conformance_probes::{Child, errno};
+use conformance_probes::{Child, errno, must};
 
 fn main() {
     let parent_pid = unsafe { libc::getpid() };
@@ -23,7 +23,7 @@ fn main() {
 
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        unsafe { libc::close(fds[0]) };
+        must(unsafe { libc::close(fds[0]) });
         let ppid = unsafe { libc::getppid() };
         let bytes = ppid.to_ne_bytes();
         unsafe { libc::write(fds[1], bytes.as_ptr() as *const libc::c_void, bytes.len()) };
@@ -31,7 +31,7 @@ fn main() {
     }
     let child = Child::of(pid);
 
-    unsafe { libc::close(fds[1]) };
+    must(unsafe { libc::close(fds[1]) });
     let mut bytes = [0u8; 4];
     let n = unsafe { libc::read(fds[0], bytes.as_mut_ptr() as *mut libc::c_void, bytes.len()) };
     let status = unsafe { child.ended() };

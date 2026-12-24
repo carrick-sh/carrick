@@ -1,7 +1,7 @@
 {
   "program": "mmapzerofill",
   "arch": "x86_64",
-  "program_sha256": "7e46fc8bc2e5a2645fe5808379dfba5ce241c56887bccf18c4e3ea1f4d33cb7d",
+  "program_sha256": "c0641bf18ceea7377c32efa2271fb25fde5d63646a9f37f3c759624ad9a9a382",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

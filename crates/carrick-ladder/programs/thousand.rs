@@ -137,10 +137,12 @@ extern "C" fn main(_: *const u64) -> ! {
     for _ in 0..CHILDREN {
         if fork() == 0 {
             close(gate[1]);
-            give(ready[1]);
+            must(give(ready[1]));
             exit(if take(gate[0]) == 0 { 7 } else { 1 })
         }
     }
+    // Now the data ends if all children do.
+    close(ready[1]);
     let mut alive = 0;
     for _ in 0..CHILDREN {
         alive += take(ready[0]);

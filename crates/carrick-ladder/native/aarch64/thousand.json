@@ -1,7 +1,7 @@
 {
   "program": "thousand",
   "arch": "aarch64",
-  "program_sha256": "7032681a87e5ea7301735642b8cb7311273f652ebedad4f433b7a53da9f77cc6",
+  "program_sha256": "bae8f3039045b22584d35c9998ca2725469175a88cf9f837640cc50f61bc9885",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

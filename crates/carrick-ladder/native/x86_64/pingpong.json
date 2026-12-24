@@ -1,7 +1,7 @@
 {
   "program": "pingpong",
   "arch": "x86_64",
-  "program_sha256": "b4fa41665f210c2fd8e27bdbc6fdd172f0e436e973d70bf15e81fb9db34e6086",
+  "program_sha256": "03e7f5cb8d25f4525f0236d18f0eee86591fa7103d18c7a1e60206bbc1a4c43c",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

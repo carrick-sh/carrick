@@ -1,7 +1,7 @@
 {
   "program": "init",
   "arch": "x86_64",
-  "program_sha256": "8603fddcad8a5dd0b45075d012581760886f20aec55765c292102e2018fe4caf",
+  "program_sha256": "007f7b3dcfcdad6955b128480666a5795d28b12fd48be03a4f42667396a128b0",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

@@ -1,7 +1,7 @@
 {
   "program": "storm",
   "arch": "aarch64",
-  "program_sha256": "53f167145f7eaaac39ce2febed7b08df27a32fdd776c70b4604ab7eeacdfe55c",
+  "program_sha256": "1f469e25a4a00f204796f9d086b7dc817034e50055e51522a2037f9cac5c1280",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

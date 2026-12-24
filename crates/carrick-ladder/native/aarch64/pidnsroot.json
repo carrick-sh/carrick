@@ -1,7 +1,7 @@
 {
   "program": "pidnsroot",
   "arch": "aarch64",
-  "program_sha256": "36fb5821cf359a3efe4a1f1822e179b3e607c97a7e01cc392c13be832070153c",
+  "program_sha256": "a680d681522ad89a5b4653a0f6452823eebbe6cbc4ebfb30e1f77d91ff8f3fc5",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

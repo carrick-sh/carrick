@@ -1,7 +1,7 @@
 {
   "program": "bigread",
   "arch": "aarch64",
-  "program_sha256": "a947d259d2553e69563e989246792a17382070d1465f7c8876c34807a3ddff6b",
+  "program_sha256": "1e0b36907fe4a3b97dc5e300ef7cca6c2186d98f0d86d251e27fc2836e91de36",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

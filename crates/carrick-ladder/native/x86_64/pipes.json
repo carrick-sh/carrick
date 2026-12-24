@@ -1,7 +1,7 @@
 {
   "program": "pipes",
   "arch": "x86_64",
-  "program_sha256": "273f2d3ab4b81cce01a51393547d2ecafac3f320263d3bcd770f2aea157bd507",
+  "program_sha256": "526b24d721d6cdbd4c44d8b735453e910c7eb1f5c14d7fd1f26c2c5427b30d43",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

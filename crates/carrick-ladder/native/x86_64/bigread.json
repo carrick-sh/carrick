@@ -1,7 +1,7 @@
 {
   "program": "bigread",
   "arch": "x86_64",
-  "program_sha256": "baf46eb73cdefb70e4e996fea794f844aa93c7984e6aaed7dc4ba9e9a29201cd",
+  "program_sha256": "20bc6d34b59fc938dc0989e9892462d025477a79705294885977e6560d4b0d6d",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

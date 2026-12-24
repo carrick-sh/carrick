@@ -9,7 +9,7 @@
 //! Crash-class: the read runs in a forked child so the parent can observe how
 //! the child terminated (clean short read vs killed).
 
-use conformance_probes::{Child, errno, report};
+use conformance_probes::{Child, errno, must, report};
 
 // Returns (rc, errno). Linux says EFAULT if the buffer with all of its 1<<46 bytes
 // would go past the last address that a program can have. Where a program has more
@@ -23,11 +23,11 @@ unsafe fn read_huge_from_pipe() -> (i64, i32) {
     }
     let data = b"data";
     libc::write(fds[1], data.as_ptr() as *const libc::c_void, data.len());
-    libc::close(fds[1]);
+    must(libc::close(fds[1]));
     let mut buf = [0u8; 16];
     let r = libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, 1usize << 46);
     let e = if r < 0 { errno() } else { 0 };
-    libc::close(fds[0]);
+    must(libc::close(fds[0]));
     (r as i64, e)
 }
 

@@ -1,7 +1,7 @@
 {
   "program": "clones",
   "arch": "aarch64",
-  "program_sha256": "b556a18abe518d6c80d4d0389886f790cbbaf2abb008b22339555ed2611d44ae",
+  "program_sha256": "52ecf0e19528b2f31a375b518f9db6cf5d124be55e72fc282c880d3e6156de3c",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

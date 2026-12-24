@@ -1,7 +1,7 @@
 {
   "program": "waits",
   "arch": "x86_64",
-  "program_sha256": "4be72e0a36c321386169421c9babbd35f0d2d3bbd38eb17e953b225e7cd7feaf",
+  "program_sha256": "d951c18e10a99649acd9435707b293598c992605b3763f77cb5d8add59cfc978",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

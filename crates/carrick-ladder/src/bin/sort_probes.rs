@@ -29,6 +29,8 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    #[cfg(test)]
+    use carrick_ladder::folder::Folder;
     use serde::{Deserialize, Serialize};
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -2871,8 +2873,7 @@ mod linux {
 
     #[test]
     fn a_traced_program_finds_no_vdso() {
-        let folder = env::temp_dir().join(format!("carrick-vdso-{}", std::process::id()));
-        fs::create_dir_all(&folder).expect("make a folder");
+        let folder = Folder::new("vdso").expect("a folder");
         let (from, to) = (folder.join("from"), folder.join("to"));
         fs::write(
             &from,
@@ -2881,7 +2882,6 @@ mod linux {
         .expect("write it");
         let NoVdso(copy) = hide_vdso(&from, &to);
         let hidden = fs::read(copy).expect("read it");
-        fs::remove_dir_all(&folder).expect("remove the folder");
         assert_eq!(
             hidden,
             b"..__none_clock_gettime\0__none_time\0__absent_clock_gettime\0vdso"
@@ -2890,13 +2890,13 @@ mod linux {
 
     #[test]
     fn a_program_that_changed_on_main_is_named() {
-        let folder = env::temp_dir().join(format!("carrick-changed-{}", std::process::id()));
+        let folder = Folder::new("changed").expect("a folder");
         let programs = folder.join("conformance-probes/src/bin");
         fs::create_dir_all(&programs).expect("make a folder");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .arg("-C")
-                .arg(&folder)
+                .arg(&*folder)
                 .args(["-c", "user.name=a", "-c", "user.email=a@b"])
                 .args(args)
                 .output()
@@ -2919,7 +2919,6 @@ mod linux {
         );
         let changed = changed_programs(&folder, "sorted", "new");
         changed_programs(&folder, "sorted", "nowhere").expect_err("there is no such commit");
-        fs::remove_dir_all(&folder).expect("remove the folder");
         assert_eq!(
             changed.as_deref(),
             Ok("A\tconformance-probes/src/bin/b.rs\n")
@@ -3198,8 +3197,8 @@ mod linux {
 
     #[test]
     fn run_with_timeout_kills_setsid_descendant() {
-        let fifo = env::temp_dir().join(format!("carrick-setsid-test-{}.fifo", std::process::id()));
-        let _ = fs::remove_file(&fifo);
+        let folder = Folder::new("setsid").expect("a folder");
+        let fifo = folder.join("fifo");
         let mk = Command::new("/usr/bin/mkfifo")
             .arg(&fifo)
             .status()

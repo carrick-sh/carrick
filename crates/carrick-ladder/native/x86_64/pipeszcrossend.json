@@ -1,7 +1,7 @@
 {
   "program": "pipeszcrossend",
   "arch": "x86_64",
-  "program_sha256": "2a645586d9d1ddfe7f3dd02427d703bb6710f5b1de9b9cfc3943fb831d029946",
+  "program_sha256": "eb13f861521504e77dc4eaebacbd6c06e7f89d5000348fd8766cb185472417c1",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

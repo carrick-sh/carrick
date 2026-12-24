@@ -1,7 +1,7 @@
 {
   "program": "pingpong",
   "arch": "aarch64",
-  "program_sha256": "3e429c56c5664bfe7571c167e49e9157459b8a5603222fa0823734d1037531ca",
+  "program_sha256": "17be42734e64833422adc1057c3bf6d975b8be13ffcd2d0487f32441d16d390d",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
