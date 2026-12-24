@@ -293,10 +293,10 @@ fn a_container_ends_for_one_reason() {
 }
 
 /// A child has the only output of its container, and leaves. Its parent sleeps, so the container goes on, and nothing else is
-/// to be told. The host hears at once that the output is closed.
+/// to be told. The host hears that the output is closed before the only CPU sleeps.
 #[test]
-fn a_childs_output_closes_beside_its_parent() {
-    alone("a_childs_output_closes_beside_its_parent", || {
+fn a_childs_close_is_heard_while_its_parent_sleeps() {
+    alone("a_childs_close_is_heard_while_its_parent_sleeps", || {
         let mut host = boot_with(1, 64 << 20, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
         });

@@ -38,5 +38,5 @@ carrick_wire::mistakes! {
     NobodyRingsForWhoLeaves => [
         "carrick-guest-linux calls::a_closed_output_is_heard_beside_a_busy_program" says "nobody rings",
         "carrick-guest-linux calls::a_closed_output_is_heard_before_the_cpu_sleeps" says "nobody rings",
-        "carrick-ladder a_childs_output_closes_beside_its_parent" says "nobody rings"];
+        "carrick-ladder a_childs_close_is_heard_while_its_parent_sleeps" says "nobody rings"];
 }
