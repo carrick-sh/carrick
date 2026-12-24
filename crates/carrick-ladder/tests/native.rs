@@ -812,7 +812,15 @@ fn who_is_heard_says_the_same() {
                 .run(&case, std::time::Duration::from_secs(60))
                 .expect("it runs");
             let (run, heard) = linux.run_heard(&case).expect("somebody hears it");
-            assert_eq!(run, plain, "{name}");
+            assert_eq!(run.status, plain.status, "{name}");
+            // `/proc` says what a filter is: there is one, of the kind 2, and nobody gets new rights with it: proc(5). Nothing else may
+            // differ.
+            let plain = plain.stdout.expect("it's short");
+            let filtered = plain
+                .replace("\nno new ones 0\n", "\nno new ones 1\n")
+                .replace("\nfiltered calls 0\n", "\nfiltered calls 2\n");
+            assert_eq!(filtered != plain, name == SURROUNDINGS.name, "{name}");
+            assert_eq!(run.stdout, Some(filtered), "{name}");
             assert!(!heard.late && !heard.calls.is_empty(), "{name}: {heard:?}");
         }
     }
