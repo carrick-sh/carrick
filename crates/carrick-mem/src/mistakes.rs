@@ -25,6 +25,8 @@ carrick_wire::mistakes! {
         says "the kernel opens the stream"];
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
+    /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
+    TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
