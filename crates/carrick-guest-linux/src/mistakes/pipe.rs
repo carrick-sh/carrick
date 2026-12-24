@@ -16,6 +16,10 @@ carrick_wire::mistakes! {
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
     PipeForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    /// A pipe grows, and a writer that waits for room sleeps on.
+    ANewSizeTellsNobody => ["carrick-ladder a_pipe_grows_and_its_writer_goes_on" says "a wait takes them in the order"];
+    /// A pipe gets smaller than what is in it, and the last pages are gone.
+    ASmallPipeLosesPages => ["carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end"];
     /// The last writer goes, and no reader hears of it.

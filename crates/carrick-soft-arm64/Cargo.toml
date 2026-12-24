@@ -1,0 +1,24 @@
+[package]
+name = "carrick-soft-arm64"
+description = "A soft CPU for arm64 guests on arm64 Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-wire.workspace = true
+
+# On x86-64 only its tests are of use: they check the decoder, the translator and the dispatcher without running a block.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+carrick-machine.workspace = true
+carrick-soft.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+libc = "0.2"

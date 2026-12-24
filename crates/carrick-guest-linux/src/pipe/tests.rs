@@ -34,6 +34,7 @@ macro_rules! cases { ($($name:ident = $test:expr;)*) => { $(
 )* } }
 
 type File = Ref<OpenFile<Fake>>;
+const PAGES: usize = PipeSize::FIRST.pages();
 const FULL: usize = PAGES * PAGE;
 /// More than a pipe holds.
 const PROGRAMS: usize = 24;

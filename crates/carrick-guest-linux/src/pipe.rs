@@ -20,7 +20,7 @@
 //!
 //! `model.rs` tries this in every order. `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
-    CpuOf, LinuxRegs, Place, arguments,
+    Arg, CpuOf, LinuxRegs, Place, arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
@@ -29,18 +29,18 @@ use crate::{
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, StreamEnd};
 use carrick_linux_abi::{
-    Access, CloseOnExec, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PollEvent, PollEvents,
+    Access, CloseOnExec, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize, PollEvent,
+    PollEvents,
 };
-use carrick_mem::{AccessError, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{
+    AccessError, Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
+};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, PositionL,
     SizeL, State, Top, Until,
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::ops::Range;
-
-/// How many pages a pipe has, unless somebody changes it.
-const PAGES: usize = 16;
 
 /// No other pipe of this kernel ever had this number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +68,7 @@ impl<S: Sys> Pipes<S> {
         &'static self,
         at: &mut At<'_, Top>,
     ) -> Result<(Reading<S>, Writing<S>), NoMemory> {
+        let ring = Ring::new(at, PipeSize::FIRST)?;
         let id = self.next.with(at, |next, _| {
             let id = *next;
             next.0 = id.0.saturating_add(1);
@@ -75,7 +76,7 @@ impl<S: Sys> Pipes<S> {
         });
         let pipe = Pipe {
             id,
-            turn: Mutex::new(Ring::new()),
+            turn: Mutex::new(ring),
             readers: Side::new(There::Nothing),
             writers: Side::new(There::Something),
         };
@@ -203,7 +204,7 @@ impl<S: Sys> Pipe<S> {
                 return end;
             }
             let there = |is| if is { There::Something } else { There::Nothing };
-            let (bytes, room) = (there(ring.len > 0), there(ring.len < PAGES));
+            let (bytes, room) = (there(ring.len > 0), there(ring.has_room()));
             self.readers.seen.with(at, |seen, _| seen.there = bytes);
             self.writers.seen.with(at, |seen, _| seen.there = room);
             end
@@ -247,23 +248,55 @@ impl InPage {
 
 /// The pages in the order in which they are read.
 struct Ring<S: Sys> {
-    slots: [Option<Page<S>>; PAGES],
+    size: PipeSize,
+    /// As many as the size says.
+    slots: Array<Option<Page<S>>, S>,
     /// Bare: which of the slots has the first one.
     first: usize,
     /// Bare: a count of pages.
     len: usize,
 }
 impl<S: Sys> Ring<S> {
-    fn new() -> Ring<S> {
-        Ring {
-            slots: [const { None }; PAGES],
+    fn new(at: &mut At<'_, Top>, size: PipeSize) -> Result<Ring<S>, NoMemory> {
+        let mut slots = Array::new();
+        slots.reserve(at, size.pages())?;
+        for _ in 0..size.pages() {
+            must(slots.push(None).ok(), "there is room for each")
+        }
+        Ok(Ring {
+            size,
+            slots,
             first: 0,
             len: 0,
+        })
+    }
+    fn has_room(&self) -> bool {
+        if wrong!(ANewSizeTellsNobody) {
+            return self.len < PipeSize::FIRST.pages();
         }
+        self.len < self.slots.len()
+    }
+    /// All pages go into an empty ring of another size, which takes the place of this one. EBUSY if they don't fit.
+    fn moves_into(&mut self, mut other: Ring<S>) -> Result<(), Errno> {
+        if self.len > other.slots.len() && !wrong!(ASmallPipeLosesPages) {
+            return Err(Errno::EBUSY);
+        }
+        while other.has_room()
+            && let Some(page) = self.pop()
+        {
+            other.push(page)
+        }
+        *self = other;
+        Ok(())
+    }
+    /// Bare: which slot has the `n`th page in the line.
+    fn place(&self, n: usize) -> usize {
+        let n = self.first.wrapping_add(n).checked_rem(self.slots.len());
+        must(n, "a pipe has at least a page")
     }
     /// Bare: a place in the line, counted from the first page.
     fn slot(&mut self, n: usize) -> &mut Option<Page<S>> {
-        let n = self.first.wrapping_add(n) % PAGES;
+        let n = self.place(n);
         must(self.slots.get_mut(n), "below the number of slots")
     }
     fn last(&mut self) -> Option<&mut Page<S>> {
@@ -278,7 +311,7 @@ impl<S: Sys> Ring<S> {
     }
     fn pop(&mut self) -> Option<Page<S>> {
         let page = self.slot(0).take()?;
-        self.first = self.first.wrapping_add(1) % PAGES;
+        self.first = self.place(1);
         self.len = self.len.saturating_sub(1);
         Some(page)
     }
@@ -333,7 +366,7 @@ impl<S: Sys> Ring<S> {
             copied?;
             *done = to.len()
         }
-        while from.left() > 0 && self.len < PAGES {
+        while from.left() > 0 && self.has_room() {
             let frame = S::memory().frames.take(at)?;
             let bytes = InPage(0..from.left().min(PAGE));
             from.get(at, me, &bytes.of(&frame))?;
@@ -499,6 +532,41 @@ impl<S: Sys> Writing<S> {
 pub(crate) struct OfProcess {}
 #[derive(Clone, Default)]
 pub(crate) struct OfThread {}
+
+/// `F_GETPIPE_SZ` in fcntl(2). Both ends say the same.
+pub(crate) fn size<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> Result<PipeSize, Early> {
+    let pipe = pipe_of(file)?;
+    let size = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.size;
+    let size = pipe.turn.with(&mut cx.at, &cx.me, Until::default(), size);
+    size.map_err(|why| PipeEnd::from(why).early(cx))
+}
+/// `F_SETPIPE_SZ`. Linux 7.0 (x86-64) says EBADF before it looks at the size, and what is in the pipe counts in whole pages. If
+/// the pipe grows, a writer that sleeps goes on.
+pub(crate) fn set_size<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    file: &OpenFile<S>,
+    asked: Arg,
+) -> Result<PipeSize, Early> {
+    let pipe = pipe_of(file)?;
+    let size: PipeSize = asked.read(Errno::EINVAL)?;
+    if size > PipeSize::MOST {
+        return Err(Errno::EPERM.into());
+    }
+    let ring = Ring::new(&mut cx.at, size)?;
+    let turn = pipe.turn(&mut cx.at, &cx.me, |now, _| {
+        now.moves_into(ring)?;
+        Ok(Turn::Over)
+    });
+    turn.map(|_| size).map_err(|why| why.early(cx))
+}
+fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&Pipe<S>, Early> {
+    match file.what() {
+        What::Reading(Reading(pipe)) | What::Writing(Writing(pipe)) => Ok(pipe),
+        What::Null => Err(Errno::EBADF.into()),
+        // To a program it's a pipe, and nobody has asked for its size yet.
+        What::Stream(_) => Err(Early::Unwritten),
+    }
+}
 
 arguments! {
     pub(crate) struct PipeArgs {

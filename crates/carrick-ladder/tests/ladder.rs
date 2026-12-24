@@ -335,10 +335,11 @@ fn token(program: &str, meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) ->
 /// One CPU asks for the token and has to wait, while the other one is just about to hand it on. Whatever a gate does
 /// wrong between its look and its queue shows only there. Mostly both programs share a CPU, or take turns on two that
 /// never come that close, so a number of passes says nothing, and nor does how often a CPU was woken. Here the toy
-/// counts those moments, and the programs go on until there were enough of them.
+/// arranges it: whoever has to wait keeps the lock until the other one stands in line at it, and so goes first. It counts
+/// those moments, and the programs go on until there were enough of them.
 #[test]
 fn a_token_between_two_cpus() {
-    /// `toy_meets` knows it too. A gate with the gap survives at most about every second meeting.
+    /// `toy_meets` knows it too. A gate with the gap survived one meeting in 100 on KVM.
     const ENOUGH: u32 = 20;
     alone(|| {
         let met = token("toy_meets", |_, _| ());

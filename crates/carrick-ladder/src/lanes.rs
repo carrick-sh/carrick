@@ -40,12 +40,13 @@ pub const LANES: &[Lane] = &[
     },
     Lane {
         name: "soft",
-        owns: &["carrick_soft", "carrick_soft_x86"],
+        owns: &["carrick_soft", "carrick_soft_arm64", "carrick_soft_x86"],
     },
     Lane {
         name: "files",
         owns: &[
             "carrick_linux",
+            "carrick_oci",
             "carrick_guest_linux::descriptors",
             "carrick_guest_linux::files",
             "carrick_guest_linux::pipe",

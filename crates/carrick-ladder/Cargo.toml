@@ -48,7 +48,10 @@ carrick-kvm.workspace = true
 carrick.workspace = true
 carrick-linux.workspace = true
 carrick-machine.workspace = true
+# For its list of mistakes.
+carrick-oci.workspace = true
 carrick-soft.workspace = true
+carrick-soft-arm64.workspace = true
 carrick-soft-x86.workspace = true
 libc = "0.2"
 loom.workspace = true
