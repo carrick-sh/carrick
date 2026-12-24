@@ -400,7 +400,7 @@ impl<S: Sys> Members<S> {
     }
     /// `me` is to be the only one. If the process is ending, that stays, and `me` hears of it as it waits.
     fn narrow(&mut self, me: ThreadId) {
-        if self.phase == Phase::Open {
+        if self.phase == Phase::Open || wrong!(NarrowForgetsAKill) {
             self.phase = Phase::Narrowing(me)
         }
     }
