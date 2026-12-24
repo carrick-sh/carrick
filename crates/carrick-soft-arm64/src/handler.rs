@@ -8,6 +8,7 @@
 //! Data alignment is checked before translation; with SCTLR_EL1.M set every
 //! access uses stage-1 translation (`mmu`) and its faults are
 //! taken as EL1 data aborts.
+use crate::cpu_profile;
 use crate::exception::{
     DataAccess, Exception, ExceptionOutcome, ProviderExit, WaitInstruction, eret, take_exception,
 };
@@ -21,14 +22,14 @@ use crate::state::{
 use crate::translate::{GuestInstruction, STACK_ALIGNMENT};
 use crate::{
     AtomicRmwOp, AtomicTransferKind, Barrier, BarrierKind, Branch, Crc32, CrcPolynomial, Decoded,
-    ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, IcOperation, Immediate16, Instruction,
-    MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister,
-    PstateField, RegisterBranch, StructureLayout, StructureMemory, StructureWriteback,
-    SystemDirection, SystemRegister, TlbiOperation, Width,
+    ExceptionKind, Extend, Hint, IcOperation, Immediate16, Instruction, MemoryAddress, MemoryIndex,
+    MemoryOperation, MemoryRegister, MemorySize, OperandRegister, PstateField, RegisterBranch,
+    StructureLayout, StructureMemory, StructureWriteback, SystemDirection, SystemRegister,
+    TlbiOperation, Width,
 };
 use alloc::vec::Vec;
 use carrick_soft::{FrameGpa, GuestVa, InlineRamPage, LeafAccess, Stage1Leaf};
-use carrick_wire::Gpa;
+use carrick_wire::{Gpa, wrong};
 /// A guest access guest memory cannot serve (an unbacked physical address,
 /// such as MMIO). Not an architectural abort: stage-1 faults are delivered
 /// as aborts through `mmu`; this is the provider's boundary.
@@ -499,7 +500,8 @@ struct ExclusiveReservation {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     reservation: Option<ExclusiveReservation>,
-    /// The next load-exclusive takes the handler.
+    /// The next window that translated code would copy runs in Rust, from its load-exclusive on. Nothing else changes for
+    /// the guest, so it does no harm if there is no such window.
     pub(crate) whole_window: bool,
 }
 
@@ -558,7 +560,7 @@ pub enum Event {
     /// Not retired: the stage-1 walk could not run (descriptor memory
     /// refused, or translation enabled under an unadmitted TCR_EL1).
     Translation(Stage1Error),
-    /// Not retired: a load-exclusive that needs the other CPUs stopped ([`ExclusiveRefusal::NotAlone`]).
+    /// Not retired: a load-exclusive or a `CASP` that needs the other CPUs stopped ([`ExclusiveRefusal::NotAlone`]).
     NotAlone,
     /// Not retired: decoded, but not implemented by this slice.
     Unsupported,
@@ -600,8 +602,12 @@ fn read_system_register(
     register: SystemRegister,
     rt: OperandRegister,
 ) -> Result<SystemValue, SystemAccessException> {
-    if let Some(value) = GUEST_CPU_PROFILE.read_id(register, cpu.pstate.el) {
-        return Ok(value);
+    if cpu.pstate.el == ExceptionLevel::El1 {
+        if let Some(value) = cpu_profile::read_id(register) {
+            return Ok(value);
+        }
+    } else if cpu_profile::asks_the_kernel(register) {
+        return Err(SystemAccessException::sys64(register, rt, true));
     }
     // D13.8 CNTPCT_EL0 and CNTKCTL_EL1. Without an EL2 counter offset,
     // physical and virtual views read the same provider-owned count.
@@ -655,9 +661,6 @@ pub fn execute(
     i: &GuestInstruction,
 ) -> Outcome {
     debug_assert_eq!(cpu.pc, i.pc());
-    if !GUEST_CPU_PROFILE.admits(i.instruction(), cpu.pstate.el) {
-        return undefined(cpu);
-    }
     match i.instruction() {
         Instruction::Crc32(crc) => {
             execute_crc32(cpu, crc);
@@ -1343,6 +1346,7 @@ fn base_of(i: &Instruction) -> Option<OperandRegister> {
         Instruction::AtomicTransfer(t) => Some(t.base),
         Instruction::AtomicRmw(a) => Some(a.base),
         Instruction::AtomicCas(c) => Some(c.base),
+        Instruction::AtomicPairCas(c) => Some(c.base),
         _ => None,
     }
 }
@@ -1661,6 +1665,42 @@ fn memory_operation(
             )?;
             monitor.invalidate_range(pa, width.bytes());
             set_operand(cpu, c.compare, old);
+        }
+        // Nobody else runs between its load and its store, as with an exclusive pair.
+        Instruction::AtomicPairCas(c) => {
+            let shape = match c.size {
+                MemorySize::Word => ExclusiveShape::PairU64,
+                MemorySize::Double => ExclusiveShape::PairU128,
+                _ => return Ok(None),
+            };
+            let [expected, desired] = [c.compare, c.value].map(|pair| {
+                let [low, high] = pair.map(|half| operand(cpu, half));
+                match c.size {
+                    MemorySize::Word => ExclusiveValue::PairU64(low as u32, high as u32),
+                    _ => ExclusiveValue::PairU128(low, high),
+                }
+            });
+            let address = operand(cpu, c.base);
+            check_alignment(address, shape.bytes() as u64, DataAccess::Read)?;
+            let data = DataAccessor {
+                class: AccessClass::Ordinary,
+            };
+            let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
+            let (at, both) = (VirtualAddress(pa), AtomicOrdering::AcqRel);
+            let found = memory.exclusive_load(at, shape, both)?;
+            let swaps = found == expected || wrong!(PairsAreNotCompared);
+            if swaps && !memory.exclusive_store(at, shape, desired, both)? {
+                return Err(MemoryAccessError::NotAlone);
+            }
+            monitor.invalidate_range(pa, shape.bytes());
+            let halves = match found {
+                ExclusiveValue::PairU64(low, high) => [low, high].map(u64::from),
+                ExclusiveValue::PairU128(low, high) => [low, high],
+                ExclusiveValue::Scalar(_) => return Ok(None),
+            };
+            for (register, half) in c.compare.into_iter().zip(halves) {
+                set_operand(cpu, register, half);
+            }
         }
         _ => return Ok(None),
     }

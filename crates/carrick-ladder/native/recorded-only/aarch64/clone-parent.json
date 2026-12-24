@@ -1,0 +1,37 @@
+{
+  "program": "clone",
+  "arch": "aarch64",
+  "program_sha256": "7bffc1f2ad52ece22f2d9972a9fc94a5ad2733e2404ac8f72c6c8ab60efcdbc6",
+  "args": [
+    "parent"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 703,
+  "stdout_sha256": "f7a711d193897c9ec29a5ee0c9141b88bc7cc7d19c716f66e2a70e9db0ae6fbc",
+  "stdout": "a child that says SIGCHLD when it ends asks for a sibling\n  one that says nothing\n    a wait for children that say SIGCHLD 1\n    a wait for the others -10\n    its sibling waited for it, and that was error 10\n  one that says SIGCHLD\n    a wait for children that say SIGCHLD 1\n    a wait for the others -10\n    its sibling waited for it, and that was error 10\na child that says nothing asks for a sibling\n  one that says nothing\n    a wait for children that say SIGCHLD -10\n    a wait for the others 1\n    its sibling waited for it, and that was error 10\n  one that says SIGCHLD\n    a wait for children that say SIGCHLD -10\n    a wait for the others 1\n    its sibling waited for it, and that was error 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
