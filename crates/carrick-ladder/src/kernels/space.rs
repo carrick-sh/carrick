@@ -25,4 +25,5 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_mapping_takes_anothers_place"),
     each_cpu("more_than_64_pages_go_in_turns"),
     each_cpu("ids_are_reused_safely"),
+    each_cpu("touches_in_time"),
 ];
