@@ -57,6 +57,25 @@ const MAIR: u64 = 0xff;
 /// MMU, caches, `DC ZVA` and `CTR_EL0` at EL0, and `DC CVAU` at EL0.
 const SCTLR: u64 = 1 | (1 << 2) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 26);
 
+/// What a flush names.
+#[derive(Clone, Copy, Debug)]
+pub enum Flushed {
+    Page = 1,
+    Space,
+    Everything,
+}
+/// What a program found in pages with the same places. All that it loaded and that their code answered goes into one sum
+/// before the flush, and one after it. And what did its stores leave in each frame?
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    sums: [u64; 2],
+    stored: [Vec<u64>; 2],
+}
+/// So many pages apart are two that have the same places in every table of a CPU.
+const SAME_PLACES: u64 = RAM;
+/// How often a program goes round.
+const ROUNDS: u64 = 3;
+
 pub struct Machine {
     pub ram: Arc<GuestRam>,
     /// Where the guest sees its RAM.
@@ -120,6 +139,16 @@ pub fn stay_apart(share: usize, shares: usize) {
     assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
 }
 
+impl Found {
+    /// If each load, store and call went to the first frame before the flush, and to the second one after it.
+    pub fn all_right(pages: u64) -> Self {
+        Self {
+            // A load and a call for each page in each round.
+            sums: [1, 2].map(|answer| 2 * answer * pages * ROUNDS),
+            stored: [1, 2].map(|time| vec![time; pages as usize]),
+        }
+    }
+}
 impl Machine {
     /// For the engine.
     pub fn new() -> Machine {
@@ -333,13 +362,93 @@ impl Machine {
         self.put(entry_of(table), leaf(table));
         let mut cpu = self.cpu(at!(program_reads));
         cpu.state.el1.vbar = VirtualAddress(at!(next_page_vectors));
-        for (number, with) in [(11, second), (12, entry), (14, 0)] {
+        for (number, with) in [(2, 0), (11, second), (12, entry), (14, 0)] {
             cpu.state
                 .write_operand(register(number), RegisterValue(with));
         }
         go(&mut cpu, at!(program_reads), ExceptionLevel::El0);
         let read = [13, 15].map(|number| value(&cpu.state, number));
         [read, FRAMES.map(|frame| self.get(frame + 8))]
+    }
+    /// A CPU, about to run a program that uses so many pages by turns. They have the same places in every table of a CPU, and
+    /// are all the window's first frame.
+    fn goes_round(&self, shared: Arc<Shared>, id: u32, pages: u64, rounds: u64) -> Cpu {
+        self.two_answers();
+        for (number, frame) in (1..).zip(FRAMES) {
+            self.put(frame + 8, number);
+        }
+        self.give_pages_to_programs();
+        // All the RAM is there again behind itself, a few times.
+        for big in 0..pages * (RAM >> 21) {
+            let table = TABLES + big % (RAM >> 21) * PAGE;
+            self.put(BASE + 2 * PAGE + 8 * big, table | 3);
+        }
+        let [first, second] = FRAMES.map(|frame| leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
+        let entry = entry_of(WINDOW);
+        self.put(entry, first);
+        let table = entry & !(PAGE - 1);
+        self.put(entry_of(table), leaf(table));
+        let start = self.start(id as usize, at!(program_goes_round), 0);
+        let mut cpu = Cpu::new(shared, CpuId(id), start).unwrap();
+        cpu.state.el1.vbar = VirtualAddress(at!(next_page_vectors));
+        let with = [
+            (10, SAME_PLACES),
+            (11, second),
+            (12, entry),
+            (14, 1),
+            (19, rounds),
+            (21, 0),
+            (22, 0),
+            (23, 1),
+            (24, pages),
+        ];
+        for (number, with) in with {
+            (cpu.state).write_operand(register(number), RegisterValue(with));
+        }
+        cpu
+    }
+    /// The walks of a program that uses so many pages by turns, and how often its code left for a load or a store.
+    pub fn costs_of_going_round(&self, pages: u64, rounds: u64) -> [u64; 2] {
+        let mut cpu = self.goes_round(self.shared(1), 0, pages, rounds);
+        go(&mut cpu, at!(program_goes_round), ExceptionLevel::El0);
+        [cpu.work.stage1_walks, cpu.work.memory_exits]
+    }
+    /// A program uses pages by turns, all of them get another frame, and a flush says so. It comes from the program's own
+    /// CPU, which doesn't stop for that, or from another one. What does the program find before and after?
+    pub fn finds(&self, pages: u64, flushed: Flushed, by_another: bool) -> Found {
+        let shared = self.shared(2);
+        let mut cpu = self.goes_round(shared.clone(), 0, pages, ROUNDS);
+        let set = |cpu: &mut Cpu, number, to| {
+            (cpu.state).write_operand(register(number), RegisterValue(to));
+        };
+        set(&mut cpu, 2, flushed as u64);
+        let mut sums = 0;
+        if by_another {
+            go(&mut cpu, at!(program_goes_round), ExceptionLevel::El0);
+            sums = value(&cpu.state, 21) + value(&cpu.state, 22);
+            let mut other = self.goes_round(shared, 1, pages, ROUNDS);
+            set(&mut other, 2, flushed as u64);
+            go(&mut other, at!(change_the_page), ExceptionLevel::El1);
+            for (number, to) in [(21, 0), (22, 0), (23, 2)] {
+                set(&mut cpu, number, to);
+            }
+        } else {
+            set(&mut cpu, 14, 0);
+        }
+        go(&mut cpu, at!(program_goes_round), ExceptionLevel::El0);
+        if !by_another {
+            sums = value(&cpu.state, 27) + value(&cpu.state, 28);
+        }
+        let stored = FRAMES.map(|frame| {
+            (0..pages)
+                .map(|page| self.get(frame + 16 + 8 * page))
+                .collect()
+        });
+        let after = value(&cpu.state, 21) + value(&cpu.state, 22);
+        Found {
+            sums: [sums, after],
+            stored,
+        }
     }
     /// The kernel calls the window's global code in two spaces, gives that page its other frame, and flushes it in the second
     /// one. What do both of them hear before and after?
