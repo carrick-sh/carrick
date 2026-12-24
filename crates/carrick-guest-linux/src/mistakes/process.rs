@@ -16,6 +16,9 @@ carrick_wire::mistakes! {
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4: not as on Linux"];
+    /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
+    AnyLastSignalWillDo => ["carrick-ladder a_child_with_another_last_signal_is_unwritten"
+        says "how the parent ended"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
         "carrick-ladder storm" says "not how this one ended: 1",
@@ -34,4 +37,6 @@ carrick_wire::mistakes! {
     AStrangerIsForbidden => ["carrick-ladder groups_and_sessions_as_on_linux" says "groups: not as on Linux"];
     /// `waitid` finds no child, and leaves the place for its news as it was. Linux writes zeros there.
     NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
+    /// A child has ended, and that ends its parent's wait. A signal has come to the parent just then, and nobody ever looks at it.
+    AWaitForgetsTheSignal => ["carrick-ladder a_signal_comes_just_after_a_wait" says "how the parent ended"];
 }
