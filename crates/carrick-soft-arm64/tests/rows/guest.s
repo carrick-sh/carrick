@@ -593,9 +593,17 @@ spin:
         .globl  \name
 \name:
         .endm
+// The stack's two pages are in use before that. Otherwise the engine would take its slow way for the page's sake, and
+// nobody would see whether translated code looks at the stack pointer.
         .macro  on_odd_stack, name, instruction:vararg
         faulting \name
+        ldr     x9, [x0]
+        str     x9, [x0]
+        ldr     x9, [x0, #-16]
+        str     x9, [x0, #-16]
         mov     sp, x1
+        b       1f
+1:
         \instruction
         through
         .endm

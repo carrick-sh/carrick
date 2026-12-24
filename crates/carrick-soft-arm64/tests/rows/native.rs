@@ -133,6 +133,11 @@ fn listen() {
     });
 }
 
+/// No guest runs any more. The next engine may get the same addresses, and a fault there would be its own.
+fn leave() {
+    GUEST[1].store(0, SeqCst);
+}
+
 impl Machine {
     /// The host's CPU may run what is in `ram` now, and whoever faults there comes back.
     fn let_it_run(&self) {
@@ -161,7 +166,8 @@ impl Machine {
         // SAFETY: the guest is whole, may run, and comes back through the handler. Its stack is in `ram`, with room for
         // the handler too.
         unsafe { native_enter(&raw const registers, &raw mut end) };
-        (end.signal as libc::c_int, end.pc - GUEST[0].load(SeqCst))
+        leave();
+        (end.signal as libc::c_int, end.pc - self.seen(BASE))
     }
     /// Like `run`, with threads for the CPUs.
     pub fn run_natively(&self, cpus: &[u64], rounds: u64) -> Result<Vec<Said>, String> {
@@ -171,7 +177,7 @@ impl Machine {
         let threads: Vec<AtomicI32> = cpus.iter().map(|_| AtomicI32::new(0)).collect();
         let ready = Barrier::new(cpus.len());
         let (tell, news) = channel();
-        thread::scope(|s| {
+        let said = thread::scope(|s| {
             for (id, &entry) in cpus.iter().enumerate() {
                 let (ready, tell, thread) = (&ready, tell.clone(), &threads[id]);
                 let mut registers = [0; 31];
@@ -200,11 +206,13 @@ impl Machine {
                 }
             };
             watch(cpus, &places, &news, &kick_all)
-        })
+        });
+        leave();
+        said
     }
 
     fn said(&self, end: &End) -> Result<Said, String> {
-        let into = end.pc - GUEST[0].load(SeqCst);
+        let into = end.pc - self.seen(BASE);
         let at = self.ram.bytes(Gpa(BASE + into), 4).unwrap();
         if end.signal != libc::SIGILL as u64 || at.read::<u32>(0) != Some(THROUGH) {
             return Err(format!(
