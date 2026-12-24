@@ -86,6 +86,8 @@ impl<S: Sys> LinuxThread<S> {
             },
             files: if wrong!(AChildStartsWithThree) {
                 files::OfProcess::first(at, &linux.files, &[None, None, None])?
+            } else if wrong!(AChildOpensItsOwn) {
+                files.copy_with_its_own_input(at, &linux.files)?
             } else {
                 files.copy(at)?
             },
