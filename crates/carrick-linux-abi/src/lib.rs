@@ -44,7 +44,9 @@ pub use fd::{
     OpenFlags, PipeFlags,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
-pub use mapping::{Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights};
+pub use mapping::{
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, Stretch,
+};
 pub use payload::Payload;
 pub use pid::{ChildTid, Group, ParentTid, Pid, Tid, WaitKind, WaitsFor, Whom};
 pub use program::{BadProgram, Part, Program};

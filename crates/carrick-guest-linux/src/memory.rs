@@ -11,6 +11,7 @@ use carrick_arch::{Arch, PAGE, Pages, UserVa, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights,
+    Stretch,
 };
 use carrick_mem::{MapError, Mapped, NewMapping, Promise, Sys, Where};
 use carrick_wire::{must, stop, wrong};
@@ -65,11 +66,11 @@ where
     if !flags.is_anonymous() {
         me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     }
-    let pages = match args.len.read() {
-        Length::None => return Err(Errno::EINVAL.into()),
-        Length::Pages(pages) => pages,
-        Length::TooLong => return Err(Errno::ENOMEM.into()),
-    };
+    let len = args.len.read();
+    if len.is_none() {
+        return Err(Errno::EINVAL.into());
+    }
+    let pages = len.pages().ok_or(Errno::ENOMEM)?;
     let at = args.at.read();
     let at = match flags.place() {
         MapPlace::Hint => near::<CpuOf<S>>(at, pages),
@@ -145,11 +146,14 @@ pub(crate) fn munmap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let start = args.at.read().address().ok_or(Errno::EINVAL)?;
-    let Length::Pages(pages) = args.len.read() else {
+    let (at, len) = (args.at.read(), args.len.read());
+    let Stretch::Whole(range) = at.stretch(len) else {
         return Err(Errno::EINVAL.into());
     };
-    let gone = cx.space.unmap(&mut cx.at, &cx.me, VaRange { start, pages });
+    if len.is_none() || !at.is_whole_page() {
+        return Err(Errno::EINVAL.into());
+    }
+    let gone = cx.space.unmap(&mut cx.at, &cx.me, range);
     gone.map_err(|why| match why {
         MapError::NoMemory => Errno::ENOMEM.into(),
         MapError::Refused | MapError::NoRoom | MapError::Taken => Errno::EINVAL.into(),
@@ -159,11 +163,13 @@ arguments! {
     pub(crate) struct MprotectArgs<C: Cpu> {
         at: MarkedVa<C>,
         len: Length,
-        rights: NewRights | EINVAL,
+        rights: NewRights,
     }
 }
-/// mprotect(2). Linux's order: an address inside a page (EINVAL), nothing to do (0), the rights (EINVAL), then all that is
-/// ENOMEM: a hole, or more to write to than there is memory. What came before that has its new rights.
+/// mprotect(2). Linux's order: an address inside a page and rights that contradict each other (EINVAL), nothing to do (0), a
+/// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page, and all that can
+/// stop it is ENOMEM: a hole, the end of the user half, or more to write to than there is memory. What came before that has
+/// its new rights.
 pub(crate) fn mprotect<S: Sys>(
     cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -172,19 +178,27 @@ pub(crate) fn mprotect<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let start = args.at.read().address();
-    if start.is_some_and(|start| !is_whole(start)) {
+    let (at, len, rights) = (args.at.read(), args.len.read(), args.rights.read());
+    if !at.is_whole_page() || rights == NewRights::BothWays {
         return Err(Errno::EINVAL.into());
     }
-    let len = args.len.read();
-    if len == Length::None {
+    if len.is_none() {
         return Ok(());
     }
-    let NewRights(rights) = args.rights.read()?;
-    let (Some(start), Length::Pages(pages)) = (start, len) else {
+    let stretch = at.stretch(len);
+    let rights = match (stretch, rights) {
+        (Stretch::Wraps, _) => return Err(Errno::ENOMEM.into()),
+        (_, NewRights::These(rights)) => rights,
+        (_, NewRights::Unknown | NewRights::AsItGrows | NewRights::BothWays) => {
+            return Err(Errno::EINVAL.into());
+        }
+    };
+    let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
-    let range = VaRange { start, pages };
     let done = cx.space.protect(&mut cx.at, &cx.me, range, rights);
-    Ok(done.or(Err(Errno::ENOMEM))?)
+    if done.is_err() || matches!(stretch, Stretch::CutOff(_)) && !wrong!(TheEndIsNoHole) {
+        return Err(Errno::ENOMEM.into());
+    }
+    Ok(())
 }

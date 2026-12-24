@@ -1,5 +1,5 @@
 //! What mmap(2), munmap(2) and mprotect(2) take. `maps` and `mappings` ask Linux, and `carrick-ladder` compares.
-use carrick_arch::{PAGE, Pages, Rights, UserVa};
+use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_linux_abi::*;
 
 const READ: Option<Rights> = rights(false, false);
@@ -22,19 +22,29 @@ fn rights_as_mmap_and_mprotect_take_them() {
         (9, READ),
     ] {
         assert_eq!(MapRights::from_any_arg(raw).0, want, "mmap takes {raw:#x}");
-        let new = NewRights::from_arg(raw).map(|new| new.0);
-        assert_eq!(new, Some(want), "mprotect takes {raw:#x}");
+        let new = NewRights::from_any_arg(raw);
+        assert_eq!(new, NewRights::These(want), "mprotect takes {raw:#x}");
     }
-    // Growing down and up, and bits that nobody knows.
-    for more in [0x10, 0x100, 0x100_0000, 0x200_0000, 1 << 32, 1 << 63] {
+    use NewRights::{AsItGrows, BothWays, Unknown};
+    for (more, want) in [
+        (0x10, Unknown),
+        (0x100, Unknown),
+        (1 << 32, Unknown),
+        (1 << 63, Unknown),
+        (0x100_0000, AsItGrows),
+        (0x200_0000, AsItGrows),
+        (0x100_0010, Unknown),
+        (0x300_0000, BothWays),
+        (0x300_0010, BothWays),
+    ] {
         assert_eq!(
             MapRights::from_any_arg(1 | more).0,
             READ,
             "mmap takes {more:#x}"
         );
         assert_eq!(
-            NewRights::from_arg(1 | more),
-            None,
+            NewRights::from_any_arg(1 | more),
+            want,
             "mprotect takes {more:#x}"
         );
     }
@@ -44,17 +54,50 @@ fn a_length_is_in_whole_pages() {
     let page = PAGE as u64;
     let most = UserVa::END / page;
     for (raw, want) in [
-        (0, Length::None),
-        (1, Length::Pages(Pages(1))),
-        (page, Length::Pages(Pages(1))),
-        (page + 1, Length::Pages(Pages(2))),
-        (UserVa::END, Length::Pages(Pages(most as usize))),
-        (UserVa::END + 1, Length::TooLong),
-        (1 << 62, Length::TooLong),
-        // Rounded up it would be 0.
-        (u64::MAX, Length::TooLong),
+        (0, Some(0)),
+        (1, Some(1)),
+        (page, Some(1)),
+        (page + 1, Some(2)),
+        (UserVa::END, Some(most as usize)),
+        (UserVa::END + 1, None),
+        (1 << 62, None),
+        // Rounded up in bytes it would be 0.
+        (u64::MAX, None),
     ] {
-        assert_eq!(Length::from_any_arg(raw), want, "{raw} bytes");
+        let len = Length::from_any_arg(raw);
+        assert_eq!(len.pages(), want.map(Pages), "{raw} bytes");
+        assert_eq!(len.is_none(), raw == 0, "whether {raw} bytes are none");
+    }
+}
+/// A program may name an end that no address space has. How much of that is inside, and whether it has an end at all, are two
+/// questions.
+#[test]
+fn where_a_stretch_ends() {
+    let page = PAGE as u64;
+    let last = UserVa::END - page;
+    let range = |start, pages| VaRange {
+        start: UserVa::new(start).expect("inside"),
+        pages: Pages(pages),
+    };
+    for (at, len, want) in [
+        (0x5000, 2 * page, Stretch::Whole(range(0x5000, 2))),
+        (0x5000, 0, Stretch::Whole(range(0x5000, 0))),
+        (last, page, Stretch::Whole(range(last, 1))),
+        (last, 2 * page, Stretch::CutOff(range(last, 1))),
+        (last - page, 1 << 63, Stretch::CutOff(range(last - page, 2))),
+        (UserVa::END, page, Stretch::Outside),
+        (1 << 63, page, Stretch::Outside),
+        (
+            0x5000,
+            0_u64.wrapping_sub(0x6000),
+            Stretch::CutOff(range(0x5000, (last / page) as usize - 4)),
+        ),
+        (0x5000, 0_u64.wrapping_sub(0x5000), Stretch::Wraps),
+        (0x5000, u64::MAX, Stretch::Wraps),
+        (1 << 63, 1 << 63, Stretch::Wraps),
+    ] {
+        let got = MarkedVa::<X86_64>::from_any_arg(at).stretch(Length::from_any_arg(len));
+        assert_eq!(got, want, "{len:#x} bytes from {at:#x} on");
     }
 }
 #[test]
@@ -78,10 +121,15 @@ fn only_arm64_has_marks() {
         (0xffff_8000_0000_1000, None, None),
         (1 << 48, None, None),
     ] {
-        let at = MarkedVa::<X86_64>::from_any_arg(raw).address();
-        assert_eq!(at.map(UserVa::get), x86, "{raw:#x} on x86-64");
-        let at = MarkedVa::<Aarch64>::from_any_arg(raw).address();
-        assert_eq!(at.map(UserVa::get), arm, "{raw:#x} on arm64");
+        let page = Length::from_any_arg(PAGE as u64);
+        let start = |stretch| match stretch {
+            Stretch::Whole(range) | Stretch::CutOff(range) => Some(range.start.get()),
+            Stretch::Outside | Stretch::Wraps => None,
+        };
+        let at = start(MarkedVa::<X86_64>::from_any_arg(raw).stretch(page));
+        assert_eq!(at, x86, "{raw:#x} on x86-64");
+        let at = start(MarkedVa::<Aarch64>::from_any_arg(raw).stretch(page));
+        assert_eq!(at, arm, "{raw:#x} on arm64");
     }
 }
 #[test]

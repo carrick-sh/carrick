@@ -1,6 +1,6 @@
 //! What a program says about its memory: mmap(2), munmap(2), mprotect(2). The program `mappings` asks real Linux.
 use crate::{Cpu, FromAnyArg, FromArg, call::only_here::OnlyHere};
-use carrick_arch::{PAGE, Pages, Rights, UserVa};
+use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
 use core::marker::PhantomData;
 
@@ -9,6 +9,9 @@ const WRITE: u64 = 2;
 const EXEC: u64 = 4;
 /// `PROT_SEM`. It means nothing on either CPU, and mprotect(2) doesn't refuse it.
 const SEM: u64 = 8;
+/// `PROT_GROWSDOWN` and `PROT_GROWSUP`.
+const GROWS_DOWN: u64 = 0x100_0000;
+const GROWS_UP: u64 = 0x200_0000;
 
 /// `PROT_READ`, `PROT_WRITE` and `PROT_EXEC`, in any combination. `None` is `PROT_NONE`. mmap(2) doesn't look at any other
 /// bit.
@@ -27,27 +30,52 @@ impl FromAnyArg for MapRights {
         }))
     }
 }
-/// The same for mprotect(2), where any other bit is EINVAL. So are `PROT_GROWSDOWN` and `PROT_GROWSUP`, because no mapping
-/// grows here. On Linux they are EINVAL for one that doesn't.
+/// The same for mprotect(2), which looks at every bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NewRights(pub Option<Rights>);
+pub enum NewRights {
+    These(Option<Rights>),
+    /// `PROT_GROWSDOWN` or `PROT_GROWSUP`: as far as the mapping goes in that direction. It's EINVAL for one that doesn't
+    /// grow, and none does here.
+    AsItGrows,
+    /// Both of them, which is EINVAL whatever else is wrong.
+    BothWays,
+    /// EINVAL.
+    Unknown,
+}
 impl OnlyHere for NewRights {}
-impl FromArg for NewRights {
-    fn from_arg(raw: u64) -> Option<NewRights> {
-        let MapRights(rights) = MapRights::from_any_arg(raw);
-        let known = raw & !(READ | WRITE | EXEC | SEM) == 0;
-        (known || wrong!(MprotectTakesAnyRight)).then_some(NewRights(rights))
+impl FromAnyArg for NewRights {
+    fn from_any_arg(raw: u64) -> NewRights {
+        let grows = raw & (GROWS_DOWN | GROWS_UP);
+        let known = raw & !(READ | WRITE | EXEC | SEM | GROWS_DOWN | GROWS_UP) == 0;
+        if grows == GROWS_DOWN | GROWS_UP {
+            NewRights::BothWays
+        } else if !known && !wrong!(MprotectTakesAnyRight) {
+            NewRights::Unknown
+        } else if grows != 0 {
+            NewRights::AsItGrows
+        } else {
+            NewRights::These(MapRights::from_any_arg(raw).0)
+        }
     }
 }
 
-/// How many pages it takes for so many bytes. What none and too many are depends on the call.
+/// A length in bytes, as the whole pages that it takes. What none and too many are depends on the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Length {
-    None,
-    Pages(Pages),
-    /// More than the user half has.
-    TooLong,
+pub struct Length(Pages);
+impl Length {
+    pub const fn is_none(self) -> bool {
+        self.0.0 == 0
+    }
+    /// `None` if the user half hasn't that many.
+    pub const fn pages(self) -> Option<Pages> {
+        if self.0.0 <= USERS_PAGES {
+            Some(self.0)
+        } else {
+            None
+        }
+    }
 }
+const USERS_PAGES: usize = index(UserVa::END.div_ceil(PAGE as u64));
 impl OnlyHere for Length {}
 impl FromAnyArg for Length {
     fn from_any_arg(raw: u64) -> Length {
@@ -57,11 +85,7 @@ impl FromAnyArg for Length {
         } else {
             raw
         };
-        match raw.div_ceil(PAGE_LEN) {
-            0 => Length::None,
-            some if some <= UserVa::END.div_ceil(PAGE_LEN) => Length::Pages(Pages(index(some))),
-            _ => Length::TooLong,
-        }
+        Length(Pages(index(raw.div_ceil(PAGE_LEN))))
     }
 }
 /// Where in a file a mapping begins. That has to be a whole page, or it's EINVAL.
@@ -77,18 +101,51 @@ impl FromArg for MapOffset {
 /// The address that munmap(2) and mprotect(2) take. A program on arm64 may keep a mark of its own in the top byte, and these
 /// two look away from it. mmap(2) and brk(2) don't, nor do calls that copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MarkedVa<C: Cpu>(Option<UserVa>, PhantomData<C>);
+pub struct MarkedVa<C: Cpu>(
+    /// Without the mark.
+    ///
+    /// Bare: any number that a program passes for an address.
+    u64,
+    PhantomData<C>,
+);
+/// What a [`MarkedVa`] and a [`Length`] say together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stretch {
+    Whole(VaRange),
+    /// It begins in the user half, and goes on behind that. This is what lies inside.
+    CutOff(VaRange),
+    /// It begins outside of the user half.
+    Outside,
+    /// It would end before it begins.
+    Wraps,
+}
 impl<C: Cpu> MarkedVa<C> {
-    /// `None` if it's outside the user half.
-    pub const fn address(self) -> Option<UserVa> {
-        self.0
+    pub const fn is_whole_page(self) -> bool {
+        self.0.is_multiple_of(PAGE as u64)
+    }
+    /// So many pages from here on. This has to be the start of one.
+    pub fn stretch(self, Length(pages): Length) -> Stretch {
+        let first = index(self.0.div_ceil(PAGE as u64));
+        let end = first.saturating_add(pages.0);
+        // The last address is the last byte of the last page.
+        if end >= index(u64::MAX.div_ceil(PAGE as u64)) {
+            return Stretch::Wraps;
+        }
+        let Some(start) = UserVa::new(self.0) else {
+            return Stretch::Outside;
+        };
+        if end <= USERS_PAGES {
+            return Stretch::Whole(VaRange { start, pages });
+        }
+        let pages = Pages(USERS_PAGES.saturating_sub(first));
+        Stretch::CutOff(VaRange { start, pages })
     }
 }
 impl<C: Cpu> OnlyHere for MarkedVa<C> {}
 impl<C: Cpu> FromAnyArg for MarkedVa<C> {
     fn from_any_arg(raw: u64) -> Self {
         let mark = if wrong!(AMarkIsAnAddress) { 0 } else { C::MARK };
-        MarkedVa(UserVa::new(raw & !mark), PhantomData)
+        MarkedVa(raw & !mark, PhantomData)
     }
 }
 
