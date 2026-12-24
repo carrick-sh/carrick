@@ -9,7 +9,7 @@ use carrick_ladder::{
     },
     programs::WRITTEN,
 };
-use carrick_linux_abi::{Answer, Call, Errno, Feature, Features, LINUX, x86_64};
+use carrick_linux_abi::{Answer, Call, Errno, Feature, Features, x86_64};
 use carrick_wire::{Count, News, StartError, Writer};
 
 /// All that `fork` asks of `clone`: a signal when the child ends.

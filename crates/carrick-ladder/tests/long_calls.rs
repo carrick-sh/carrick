@@ -10,7 +10,7 @@ use carrick_ladder::{
         only_one_is_at, stop, with_a_third,
     },
 };
-use carrick_linux_abi::{Features, LINUX, PollFd, x86_64};
+use carrick_linux_abi::{Features, PollFd, x86_64};
 use carrick_wire::{End, How, News};
 
 /// A program wants 64 KiB of random bytes, and is killed before it has them. There is one CPU, so nobody even hears of

@@ -5,10 +5,11 @@ use crate::{
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
+use carrick_elf::Machine as Cpu;
 use carrick_linux::{
     About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
-use carrick_linux_abi::{First, Payload, Status};
+use carrick_linux_abi::{First, HEAD, Parsed, Payload, Program, Status};
 use carrick_wire::wrong;
 use std::{
     collections::HashMap,
@@ -39,6 +40,19 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
         }
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
+    }
+}
+/// One of our programs for this machine's CPU, as the kernel reads it. All of their headers are in the first page.
+pub fn parsed(file: &[u8]) -> Program<'_> {
+    let machine = match host() {
+        TargetArch::X86_64 => Cpu::X86_64,
+        TargetArch::Aarch64 => Cpu::AARCH64,
+    };
+    let head = file.get(..HEAD).unwrap_or(file);
+    match Program::parse(head, file.len() as u64, machine) {
+        Ok(Parsed::Program(program)) => program,
+        Ok(Parsed::More(_)) => panic!("its headers are further back"),
+        Err(why) => panic!("it's no program: {why:?}"),
     }
 }
 /// A file for an image. It lies at `/` and its name.

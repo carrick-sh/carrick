@@ -5,12 +5,15 @@
 //! carrick.
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use carrick_arch::PAGE;
-use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
+use carrick_ladder::{
+    programs::{ASKS, TargetArch, committed_bytes},
+    run::parsed,
+};
 #[cfg(target_arch = "aarch64")]
 use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
-use carrick_linux_abi::{AuxKey, Program as Parsed, Signal, Status};
+use carrick_linux_abi::{AuxKey, Program, Signal, Status};
 use std::{collections::BTreeMap, sync::LazyLock};
 
 /// What a program's standard output is, and what comes out there.
@@ -87,14 +90,8 @@ static END: LazyLock<u64> = LazyLock::new(|| {
     let (_, end) = *parts().last().expect("it has a buffer");
     end
 });
-fn program() -> Parsed<'static> {
-    use carrick_elf::Machine;
-    let machine = if X86 {
-        Machine::X86_64
-    } else {
-        Machine::AARCH64
-    };
-    Parsed::parse(&FILE, machine).expect("a program")
+fn program() -> Program<'static> {
+    parsed(&FILE)
 }
 /// Where each part of the program begins and ends, in order.
 fn parts() -> Vec<(u64, u64)> {
@@ -248,7 +245,9 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
-    use carrick_linux::{Features, Program};
+    use carrick_ladder::run::{self, InRoot, image_of};
+    use carrick_linux::{Features, Image};
+    use carrick_linux_abi::First;
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
 
@@ -311,9 +310,21 @@ mod carrick {
         spec_with(Features::default(), file, case)
     }
     pub fn spec_with(features: Features, file: &[u8], case: &Case) -> LaunchSpec {
+        // A machine keeps each image that it has seen.
+        static ASKS: LazyLock<Image> = LazyLock::new(|| image(&FILE));
+        let image = if *file == **FILE {
+            ASKS.clone()
+        } else {
+            image(file)
+        };
         let text = |all: &[String]| -> Vec<CString> {
             let all = all.iter().map(|one| CString::new(one.as_str()));
             all.collect::<Result<_, _>>().expect("no zeros")
+        };
+        let first = First {
+            path: c"/asks",
+            folder: c"/",
+            features,
         };
         LaunchSpec {
             stdout: match case.out {
@@ -321,17 +332,16 @@ mod carrick {
                 Out::Bytes(_) | Out::Any(_) => ALL,
             },
             stderr: ALL,
-            ..Program {
-                // It can become itself.
-                path: c"/asks".into(),
-                file: file.to_vec(),
-                args: text(&case.args),
-                env: text(&case.env),
-                features,
-                ..Program::default()
-            }
-            .into()
+            ..run::start(image, &first, &text(&case.args), &text(&case.env))
         }
+    }
+    /// It can become itself.
+    fn image(file: &[u8]) -> Image {
+        image_of(vec![InRoot {
+            name: "asks".into(),
+            runs: true,
+            bytes: file.into(),
+        }])
     }
     pub fn run(machine: &Machine, spec: LaunchSpec) -> Result<Output, Error> {
         machine.run(spec)?.wait_with_output()
@@ -2173,20 +2183,22 @@ mod on_carrick {
     fn a_hole_costs_no_random_byte() {
         check(vec![Case::into_nothing(&random_holes(ODD))]);
     }
-    /// The longest that the kernel takes, and one byte more. A program doesn't mind what is behind its last part.
+    /// The most that the kernel takes, and one byte more.
     #[test]
-    fn a_program_as_long_as_a_request() {
-        let mut long = FILE.clone();
-        let short = spec(&long, &random_and_others()).payload.len();
+    fn a_launch_as_long_as_a_request() {
+        let mut case = Case {
+            env: vec!["LONG=".into()],
+            ..random_and_others()
+        };
+        let short = spec(&FILE, &case).payload.len();
         let most = carrick_wire::MOST_BYTES as usize - size_of::<carrick_wire::Command>();
-        long.resize(long.len() + most - short, 0);
+        case.env[0].push_str(&"x".repeat(most - short));
         alone(move || {
             let machine = machine();
-            let run = |file: &[u8]| run(&machine, spec(file, &random_and_others()));
-            let got = run(&long).expect("it runs");
+            let got = run(&machine, spec(&FILE, &case)).expect("it runs");
             are_random("carrick", &got.stdout.bytes);
-            long.push(0);
-            match run(&long) {
+            case.env[0].push('x');
+            match run(&machine, spec(&FILE, &case)) {
                 Err(Error::TooBig { most: says }) => assert_eq!(says, most),
                 other => panic!("a byte too many: {other:?}"),
             }
