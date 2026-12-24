@@ -37,6 +37,7 @@ struct Expected {
 }
 impl Expected {
     /// Without another file.
+    #[cfg(target_os = "linux")]
     fn runs_alone(&self) -> bool {
         self.interpreter == Ok(None)
     }
