@@ -180,7 +180,8 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
                 }
                 // Somebody has stored there just now, but it has kept nothing, so it can read again.
             }
-            Open::Becoming(since) => {
+            open @ (Open::Becoming(since) | Open::HalfWay(since)) => {
+                ctx.found_half_way += u64::from(open == Open::HalfWay(since));
                 // SAFETY: the seat and the translations are this CPU's.
                 unsafe { ctx.seat.make_code(&mut ctx.tlb, frame, since) }.map_err(
                     |InventoryTerminal| {
@@ -236,19 +237,38 @@ fn is_gone(bytes: &[u8]) -> bool {
 /// that it has too few bytes if it gets less than 15. So this leaves out every prefix that changes nothing about the length.
 /// An instruction that is too long always has one.
 ///
-/// `F2` and `F3` make another instruction of some. If there is none like that, its length is that of the one without.
+/// Some bytes are no instruction at all, and the CPU knows a length even so (seen on a Zen 4):
+///
+/// - `F2` and `F3` make another instruction of some. If there is none like that, its length is that of the one without.
+/// - Some opcodes are only there with a `66`. Without it they are as long as with it.
+/// - All opcodes behind `0F 38` have the same form, and so do all behind `0F 3A`, whether there is such an instruction or not.
+///   So here `PSHUFB` and `PALIGNR` stand for them.
 fn is_too_long(bytes: &[u8; MAX_INSN_BYTES]) -> bool {
     let (front, rest) = bytes.split_at(prefixes(bytes));
     // Of several, the last one counts.
     let last = |of: &[u8]| front.iter().rev().find(|b| of.contains(b)).copied();
-    let sizes = [last(&[0x66]), last(&[0x67])].into_iter().flatten();
-    [last(&[0xf2, 0xf3]), None].into_iter().any(|repeat| {
-        let front = sizes.clone().chain(repeat);
+    let (size, address, repeat) = (last(&[0x66]), last(&[0x67]), last(&[0xf2, 0xf3]));
+    let mut rest = rest.to_vec();
+    if let [0x40..=0x4f, 0x0f, map, opcode, ..] | [0x0f, map, opcode, ..] = &mut rest[..] {
+        match map {
+            0x38 => *opcode = 0x00,
+            0x3a => *opcode = 0x0f,
+            _ => {}
+        }
+    }
+    for (size, repeat) in [(size, repeat), (size, None), (Some(0x66), None)] {
+        let front = [size, address, repeat].into_iter().flatten();
         let short: Vec<u8> = front.chain(rest.iter().copied()).collect();
         let mut decoder = Decoder::new(64, &short, DecoderOptions::NONE);
         let _ = decoder.decode();
-        short.len() < MAX_INSN_BYTES && decoder.last_error() == DecoderError::NoMoreBytes
-    })
+        match decoder.last_error() {
+            // This is what the CPU takes it for, and it has an end.
+            DecoderError::None => return false,
+            DecoderError::NoMoreBytes if short.len() < MAX_INSN_BYTES => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn fetch_one_insn<M: SoftMmuMemory>(
