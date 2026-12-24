@@ -15,6 +15,13 @@ use std::{iter, sync::LazyLock, vec::Vec};
 
 /// The first process of a new family gets this machine for itself. In the end nobody is left.
 fn first_process(test: impl Fn(&mut At<'_, Top>, &Ref<Member<Fake>>) + Sync) {
+    first_process_of_each(1, |_, at, first| test(at, first))
+}
+/// So many families, one after the other.
+fn first_process_of_each(
+    families: usize,
+    test: impl Fn(usize, &mut At<'_, Top>, &Ref<Member<Fake>>) + Sync,
+) {
     static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
     let setup = Setup {
         cpus: 1,
@@ -22,13 +29,15 @@ fn first_process(test: impl Fn(&mut At<'_, Top>, &Ref<Member<Fake>>) + Sync) {
         drain: own_errands,
     };
     Fake::run(setup, |_, at, _| {
-        let first = ALL.first(at).expect("memory");
-        Member::begins(&first, at);
-        test(at, &first);
-        Member::never_ran(&first, &mut at.lend());
-        drop(first);
-        own_errands(&mut at.lend());
-        assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+        for n in 0..families {
+            let first = ALL.first(at).expect("memory");
+            Member::begins(&first, at);
+            test(n, at, &first);
+            Member::never_ran(&first, &mut at.lend());
+            drop(first);
+            own_errands(&mut at.lend());
+            assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+        }
     });
 }
 /// Every number that is taken, but for the first process's.
@@ -54,70 +63,178 @@ fn end_of(pid: Pid) -> WaitStatus {
     let code = ExitCode::new(pid.get() & 0xff).expect("it's small");
     Status::Exited(code).into()
 }
-/// Two parents' rows beside two plain lists. All that the first one has goes to the second one, some of it over and some not,
-/// and then the second one waits for all.
+/// `first` waits for any child, and gets them all, in this order. Each has ended.
+fn gets_all(at: &mut At<'_, Top>, first: &Member<Fake>, row: &[Pid]) {
+    for (n, one) in row.iter().enumerate() {
+        let look = |all: &mut Children<Fake>, _: &mut At<'_, _>| {
+            assert!(all.ready(&Who::Any) && all.ready(&Who::One(*one)));
+            all.take(&Who::Any)
+        };
+        match first.children.with(at, look) {
+            Got::Child(got, how) => {
+                assert_eq!(got, *one, "whom a wait takes, number {n} of {row:?}");
+                assert_eq!(how, end_of(got))
+            }
+            Got::Nobody => panic!("nobody is there, and it should be {one:?}"),
+        }
+        first.forgets(at, *one)
+    }
+    let nobody = first.children.with(at, |all, _| all.take(&Who::Any));
+    assert!(matches!(nobody, Got::Nobody), "somebody else is there")
+}
+/// The first process has some children, then another one leaves it more, half of them over, and then it gets some again. When all
+/// have ended, it waits for any of them, again and again.
 ///
 /// The first round is what real Linux did with these very numbers (6.12, x86-64): process 1 had 304 and 302, and got the
 /// four of a parent that had made them just when the numbers began again. Then it made 303, and all ended. It got them as
 /// they stand here.
 #[test]
 fn a_row_keeps_its_order() {
-    const ROUNDS: u32 = if cfg!(miri) { 5 } else { 500 };
+    const ROUNDS: usize = if cfg!(miri) { 5 } else { 500 };
     alone("family::tests::a_row_keeps_its_order", || {
-        first_process(|at, _| {
-            let mut seed = 1u32;
-            let mut any = |below: usize| {
-                // From Knuth: a full period, and its high bits are good enough.
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed >> 16) as usize % below
+        first_process_of_each(ROUNDS, |round, at, first| {
+            let mut seed = round as u32;
+            let mut mixed = |mut all: Vec<Pid>| {
+                for n in 1..all.len() {
+                    // From Knuth: a full period, and its high bits are good enough.
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    all.swap(n, (seed >> 16) as usize % (n + 1))
+                }
+                all
             };
-            for round in 0..ROUNDS {
-                let mut mixed = |mut all: Vec<Pid>| {
-                    (1..all.len()).for_each(|n| all.swap(n, any(n + 1)));
-                    all
-                };
-                // The heir's own, then the orphans, and then those that the heir gets later.
-                let linuxs = [304, 302, 4_194_302, 4_194_303, 300, 301, 303];
-                let (all, from, to) = if round == 0 {
-                    (linuxs.map(pid).to_vec(), 2, 6)
-                } else {
-                    let all = mixed((2..42).map(pid).collect());
-                    (all, round as usize % 9, 9 + round as usize % 31)
-                };
-                let (mut parent, mut heir) = (Children::<Fake>::new(), Children::<Fake>::new());
-                let mut comes = |to: &mut Children<Fake>, who: &[Pid]| {
-                    for &pid in who {
-                        to.gets(Place::new(at).expect("memory"), pid, Life::Lives)
-                    }
-                };
-                comes(&mut heir, &all[..from]);
-                comes(&mut parent, &all[from..to]);
-                // Half of the orphans are over before they move.
-                let ends = mixed(all[from..to].to_vec());
-                let (early, _) = ends.split_at(ends.len() / 2);
-                early.iter().for_each(|&one| parent.ends(one, end_of(one)));
-                while let Some((pid, place, life)) = parent.loses_one() {
-                    heir.gets(place, pid, life)
+            // The first one's own, then the orphans, and then those that the first one gets later.
+            let linuxs = [304, 302, 4_194_302, 4_194_303, 300, 301, 303];
+            let (row, from, to) = if round == 0 {
+                (linuxs.map(pid).to_vec(), 2, 6)
+            } else {
+                let row = mixed((1_000..1_040).map(pid).collect());
+                (row, round % 9, 9 + round % 31)
+            };
+            let parent = has_a_child(at, first);
+            let comes = |at: &mut At<'_, Top>, to: &Member<Fake>, who: &[Pid]| {
+                let mut all = Vec::new();
+                for one in who {
+                    let before = pid(one.get() - 1);
+                    first.family.known.with(at, |known, _| known.last = before);
+                    let child = has_a_child(at, to);
+                    assert_eq!(child.pid, *one);
+                    all.push(child)
                 }
-                assert!(!parent.has(Who::Any), "somebody stays behind");
-                comes(&mut heir, &all[to..]);
-                for one in mixed(all.clone()) {
-                    if !early.contains(&one) {
-                        assert!(heir.has(Who::One(one)) && heir.over(Who::One(one)).is_none());
-                        heir.ends(one, end_of(one))
-                    }
+                all
+            };
+            let mut children = comes(at, first, &row[..from]);
+            children.extend(comes(at, &parent, &row[from..to]));
+            let ends = |at: &mut At<'_, Top>, all: &[Ref<Member<Fake>>], who: &[Pid]| {
+                for one in who {
+                    let child = all.iter().find(|child| child.pid == *one);
+                    let child = child.expect("one of them");
+                    child.leaves(&mut at.lend(), end_of(*one))
                 }
-                for one in &all {
-                    let (got, how) = heir.over(Who::Any).expect("all have ended");
-                    assert_eq!(got, *one, "whom a wait takes, round {round}: {all:?}");
-                    assert_eq!(how, end_of(got));
-                    assert_eq!(heir.over(Who::One(got)).map(|(pid, _)| pid), Some(got));
-                    assert!(heir.loses(got).is_some());
-                    assert!(!heir.has(Who::One(got)))
-                }
-                assert!(!heir.has(Who::Any));
-                own_errands(&mut at.lend())
+            };
+            let orphans = mixed(row[from..to].to_vec());
+            let (early, _) = orphans.split_at(orphans.len() / 2);
+            ends(at, &children, early);
+            parent.leaves(&mut at.lend(), end_of(parent.pid));
+            children.extend(comes(at, first, &row[to..]));
+            let mut late = mixed(row.clone());
+            late.retain(|one| !early.contains(one));
+            ends(at, &children, &late);
+            gets_all(at, first, &[&[parent.pid], &row[..]].concat());
+            assert_eq!(taken(at, first), [])
+        })
+    })
+}
+/// As after a fork.
+fn has_a_child(at: &mut At<'_, Top>, parent: &Member<Fake>) -> Ref<Member<Fake>> {
+    let child = parent.expects(at).ok().expect("memory");
+    let Unborn { member, place } = child;
+    parent.family.known.with(at, |known, at| {
+        (parent.children).with(at, |all, _| all.gets(place, member.pid, Life::Lives));
+        known.begins(member.clone(), Some(parent.pid))
+    });
+    member
+}
+/// The first process leaves beside another one, which has more children for it than go in one hold. Each of the two takes one
+/// hold of the lock after the other, in every order. Whoever is over by then has nobody who could wait for it, so its number is
+/// free, and nobody who lives has a parent.
+#[test]
+fn two_that_leave_at_once() {
+    /// More holds than the two need, with a planted mistake too.
+    const HOLDS: usize = 6;
+    alone("family::tests::two_that_leave_at_once", || {
+        first_process_of_each(1 << HOLDS, |order, at, first| {
+            let parent = has_a_child(at, first);
+            let mut all = Vec::new();
+            for (whose, n) in [(first, 3), (&parent, AT_ONCE + 1)] {
+                all.extend((0..n).map(|_| has_a_child(at, whose)))
             }
+            // Every other one is over.
+            let mut lives = Vec::new();
+            for (n, child) in all.into_iter().enumerate() {
+                if n % 2 == 0 {
+                    child.leaves(&mut at.lend(), end_of(child.pid))
+                } else {
+                    lives.push(child)
+                }
+            }
+            let mut both = [first, &parent].map(|who| Some(Leaving::new(who, end_of(who.pid))));
+            let mut one_hold = |at: &mut At<'_, Top>, which: usize| {
+                if let Some(leaving) = &mut both[which] {
+                    let known = &first.family.known;
+                    let gone = known.with(at, |known, at| leaving.goes_on(known, at));
+                    if gone.is_some() {
+                        both[which] = None
+                    }
+                }
+            };
+            (0..HOLDS).for_each(|n| one_hold(at, order >> n & 1));
+            (0..2 * HOLDS).for_each(|n| one_hold(at, n % 2));
+            assert!(both.iter().all(Option::is_none), "both have left");
+            let left: Vec<_> = lives.iter().map(|child| child.pid).collect();
+            assert_eq!(
+                taken(at, first),
+                left,
+                "whose number is taken, in order {order:b}"
+            );
+            for child in lives {
+                assert_eq!(child.parent(at), None, "a parent that has gone");
+                child.leaves(&mut at.lend(), end_of(child.pid))
+            }
+            assert_eq!(taken(at, first), []);
+        });
+    })
+}
+
+/// A process has more orphans than go in one hold. Between two holds the first one gets a child of its own. That one came before
+/// all of the orphans or after them, but never in the middle. Until their parent has gone, no wait of the first process ends.
+#[test]
+fn a_fork_beside_many_orphans() {
+    alone("family::tests::a_fork_beside_many_orphans", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let mut row: Vec<_> = (0..2 * AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
+            row.insert(0, parent.clone());
+            for orphan in &row[1..] {
+                orphan.leaves(&mut at.lend(), end_of(orphan.pid))
+            }
+            let mut leaving = Leaving::new(&parent, end_of(parent.pid));
+            let known = &first.family.known;
+            let mut one_hold = |at: &mut At<'_, Top>| {
+                let gone = known.with(at, |known, at| leaving.goes_on(known, at));
+                gone.is_some()
+            };
+            let ready =
+                |at: &mut At<'_, Top>, who| first.children.with(at, |all, _| all.ready(&who));
+            assert!(!one_hold(at) && !ready(at, Who::Any));
+            row.push(has_a_child(at, first));
+            assert!(!ready(at, Who::One(row[1].pid)), "an orphan that has moved");
+            assert!(!ready(at, Who::One(pid(4_000))), "nobody");
+            while !one_hold(at) {}
+            let last = row.last().expect("the one just now");
+            last.leaves(&mut at.lend(), end_of(last.pid));
+            let row: Vec<_> = row.iter().map(|one| one.pid).collect();
+            gets_all(at, first, &row);
+            assert_eq!(taken(at, first), [])
         })
     })
 }

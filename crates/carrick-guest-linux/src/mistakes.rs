@@ -88,8 +88,18 @@ carrick_wire::mistakes! {
     ARowGoesByTheNumbers => [
         "carrick-guest-linux family::tests::a_row_keeps_its_order" says "whom a wait takes",
         "carrick-ladder orphans_come_after_the_others" says "in the order in which they came"];
-    /// A parent's children go to process 1, and those that have ended get there before the others.
-    TheDeadMoveFirst => ["carrick-guest-linux family::tests::a_row_keeps_its_order"
+    /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
+    /// wait, although their parent hasn't gone yet and stands before them.
+    OrphansComeBeforeTheirParentGoes => [
+        "carrick-ladder a_sleeper_gets_the_parent_before_its_orphans"
+        says "in the order in which they came"];
+    /// A process sees that it has no child left, and leaves in the next hold of the lock. In between it gets an orphan, whose
+    /// number nobody gets back.
+    LeavesAfterItsLastLook => ["carrick-guest-linux family::tests::two_that_leave_at_once"
+        says "whose number is taken"];
+    /// A parent leaves process 1 more children than go in one hold of the lock. Process 1 forks in between, and its new child
+    /// stands in the middle of them.
+    OrphansStandApart => ["carrick-guest-linux family::tests::a_fork_beside_many_orphans"
         says "whom a wait takes"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];

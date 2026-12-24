@@ -1058,12 +1058,17 @@ fn a_wait_without_children() {
     ])])
 }
 
-/// Two children end at once, and their parent waits for the first of them, or for the `second`. Then for the other one.
-fn two_children(second: bool) {
-    let [one, other] = if second { [9, 7] } else { [7, 9] };
+/// Two children end at once with these codes, and their parent waits for the first of them, or for the `second`. Then for the
+/// other one. It hears the low byte of each.
+fn two_children(codes: [u32; 2], second: bool) {
+    let [mut one, mut other] = codes.map(|code| code & 0xff);
+    if second {
+        (one, other) = (other, one)
+    }
+    let [first, last] = codes;
     let case = || Case {
         err: format!("{}\n{}\n", one << 8, other << 8),
-        ..Case::asks([format!("children:7,9,{}", u8::from(second))])
+        ..Case::asks([format!("children:{first:x},{last:x},{}", u8::from(second))])
     };
     #[cfg(target_os = "linux")]
     natively::check(&case());
@@ -1075,11 +1080,16 @@ fn two_children(second: bool) {
 /// On one CPU the parent sleeps before either child has taken a step: a fork doesn't give the CPU away.
 #[test]
 fn a_wait_that_comes_first() {
-    two_children(false)
+    two_children([7, 9], false)
 }
 /// On one CPU the first child has ended by the time that the second one does, because each goes behind whoever waits for
 /// the CPU already.
 #[test]
 fn a_child_that_ends_first() {
-    two_children(true)
+    two_children([7, 9], true)
+}
+/// The codes 0x1234 and -1.
+#[test]
+fn a_parent_hears_the_low_byte() {
+    two_children([0x1234, u32::MAX], false)
 }
