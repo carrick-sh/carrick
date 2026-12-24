@@ -118,6 +118,15 @@ pub enum Error {
     },
     /// What came is no image that we know how to read.
     NotAnImage(String),
+    /// A layer is here as it came, and yet nobody can make files of it.
+    BadLayer {
+        /// The digest of the layer as it is in the store, packed.
+        layer: Digest,
+        /// The file in it that is wrong, if it's one, as the layer calls it.
+        name: Option<String>,
+        /// What is wrong.
+        why: String,
+    },
     /// There is such an image, but not for this CPU.
     NotForThisCpu {
         /// The CPU that was asked for.
@@ -187,6 +196,13 @@ impl fmt::Display for Error {
                 write!(f, "{what} is too big: we take {most} bytes at most")
             }
             Error::NotAnImage(why) => write!(f, "this is no image that we can read: {why}"),
+            Error::BadLayer { layer, name, why } => {
+                write!(f, "nobody can unpack the layer {layer}: ")?;
+                if let Some(name) = name {
+                    write!(f, "\"{name}\": ")?;
+                }
+                f.write_str(why)
+            }
             Error::NotForThisCpu { wanted, has } => {
                 write!(f, "there is no image for {wanted}, only for {has}")
             }

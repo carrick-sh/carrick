@@ -3,14 +3,19 @@
 #[expect(dead_code, reason = "the test of the memory uses the rest of it")]
 mod registry;
 
+mod archive;
+mod docker;
 mod hostile;
 mod kill;
 mod locks;
 mod other;
 mod pull;
+mod random;
 mod real;
+mod rules;
 mod secure;
 mod store;
+mod tree;
 
 use carrick_oci::{Error, Image, Limits, Platform, Reference, Step, Store};
 use registry::Registry;

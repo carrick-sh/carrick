@@ -1,4 +1,4 @@
-//! Pulls container images from a registry, and keeps them on disk.
+//! Pulls container images from a registry, keeps them on disk, and says which files are in them.
 //!
 //! ```no_run
 //! # use carrick_oci::{Limits, Platform, Store};
@@ -12,11 +12,15 @@
 //! # Ok::<_, carrick_oci::Error>(())
 //! ```
 //!
-//! It only gets an image and keeps it. It doesn't unpack layers and knows nothing of a machine. Each call blocks
-//! until it's done, and none needs an async runtime. Whoever doesn't pull images doesn't need this crate, and none
-//! of carrick's libraries depends on it.
+//! [`Image::tree`] puts the layers of an image over each other, as Docker does. It makes no files on the host. The
+//! tree says what is there, and its [`contents`](Tree::contents) are read straight out of the layers. A layer that is
+//! packed with zstd is refused for now. `docs/linux.md` says what else is missing, and where Docker makes something
+//! else of a layer.
 //!
-//! From `crates/carrick-image` and `crates/carrick-spec` of the old carrick, at 0dca8939e7.
+//! This crate knows nothing of a machine. Each call blocks until it's done, and none needs an async runtime. Whoever
+//! doesn't pull images doesn't need this crate, and none of carrick's libraries depends on it.
+//!
+//! What pulls and keeps images is from `crates/carrick-image` and `crates/carrick-spec` of the old carrick, at 0dca8939e7.
 #![deny(clippy::todo)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -34,6 +38,9 @@ mod reference;
 mod registry;
 mod settings;
 mod store;
+mod tar;
+mod tree;
+mod unpack;
 
 pub use {
     digest::Digest,
@@ -43,6 +50,10 @@ pub use {
     reference::Reference,
     settings::Settings,
     store::{Freed, Image, Layer, Listed, Listing, Name, Store},
+    tree::{
+        Attributes, Content, Contents, Device, Entry, FileId, GroupId, Kind, Mode, Time, Tree,
+        TreeLimits, UserId, Walk,
+    },
 };
 
 use std::{ops::ControlFlow, path::Path, time::Duration};

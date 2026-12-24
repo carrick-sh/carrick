@@ -1,0 +1,516 @@
+//! Small layers, and what becomes of them. `docker/rules.txt` has what Docker makes of the same bytes.
+use super::archive::*;
+use carrick_oci::Digest;
+
+/// What we make of these layers.
+pub enum Ours {
+    /// The same as Docker.
+    AsDocker,
+    /// We refuse them, and Docker does too. This is a part of what we say.
+    BothRefuse(&'static str),
+    /// We refuse them, and Docker doesn't. `docs/linux.md` says why.
+    Refused(&'static str),
+    /// Something else than Docker, on purpose. `docs/linux.md` says why.
+    Instead(Vec<String>),
+}
+use Ours::{AsDocker, BothRefuse, Instead, Refused};
+
+pub struct Rule {
+    pub name: &'static str,
+    pub tars: Vec<Vec<u8>>,
+    pub ours: Ours,
+}
+
+/// The line of an ordinary file, as in `docker/list.py`.
+fn f(name: &str, text: &str) -> String {
+    let digest = Digest::of(text.as_bytes());
+    format!("f 644 0:0 1000 {},{} - {name}", text.len(), digest.hex())
+}
+fn d(name: &str) -> String {
+    format!("d 755 0:0 1000 - - {name}")
+}
+fn lines(all: &[String]) -> Ours {
+    Instead(all.to_vec())
+}
+
+/// What is in most lowest layers here.
+fn below() -> Vec<One> {
+    vec![
+        folder("usr"),
+        folder("usr/lib"),
+        file("usr/lib/old", "old"),
+        link("lib", "usr/lib"),
+        folder("a"),
+        file("a/f", "one"),
+        file("a/g", "two"),
+    ]
+}
+/// Its part beside `a`.
+fn rest() -> [String; 4] {
+    let lib = "l 777 0:0 1000 usr/lib - lib".to_owned();
+    [lib, d("usr"), d("usr/lib"), f("usr/lib/old", "old")]
+}
+fn with_rest(a: &[String]) -> Ours {
+    Instead([a, &rest()].concat())
+}
+
+/// One layer on top of [`below`].
+fn over(name: &'static str, ours: Ours, layer: Vec<One>) -> Rule {
+    rule(name, ours, &[below(), layer])
+}
+/// A layer alone.
+fn alone(name: &'static str, ours: Ours, layer: Vec<One>) -> Rule {
+    rule(name, ours, &[layer])
+}
+fn rule(name: &'static str, ours: Ours, layers: &[Vec<One>]) -> Rule {
+    let tars = layers.iter().map(|layer| tar(layer)).collect();
+    Rule { name, tars, ours }
+}
+fn raw(name: &'static str, ours: Ours, tar: Vec<u8>) -> Rule {
+    let tars = vec![tar];
+    Rule { name, tars, ours }
+}
+
+/// A file with a hole at its beginning, as GNU's tar writes it: 512 of its 1,024 bytes are there.
+fn sparse() -> Vec<u8> {
+    let mut head = head(b"s", b'S', 512);
+    put(&mut head, 257, b"ustar  \0");
+    put(&mut head, 386, b"00000001000\x0000000001000\0");
+    put(&mut head, 483, b"00000002000\0");
+    summed(&mut head);
+    whole(&head, &[b'x'; 512])
+}
+
+pub fn rules() -> Vec<Rule> {
+    let long = |n: usize| "n".repeat(n);
+    let deep = |parts: usize| format!("{}f", format!("{}/", long(200)).repeat(parts));
+    let private = |name: &str| folder(name).mode(0o700).owner(5, 6);
+    vec![
+        // What is over what.
+        over(
+            "file-over-a-file",
+            AsDocker,
+            vec![folder("a"), file("a/f", "new")],
+        ),
+        over("file-over-a-folder", AsDocker, vec![file("a", "file")]),
+        over(
+            "folder-over-a-file",
+            AsDocker,
+            vec![folder("a"), folder("a/f")],
+        ),
+        over("folder-over-a-folder", AsDocker, vec![private("a")]),
+        over("folder-over-a-link", AsDocker, vec![private("lib")]),
+        over(
+            "file-in-a-lower-file",
+            AsDocker,
+            vec![folder("a"), file("a/f/x", "x")],
+        ),
+        alone(
+            "file-in-its-own-file",
+            BothRefuse("\"f/x\": what it's in is no folder"),
+            vec![file("f", "f"), file("f/x", "x")],
+        ),
+        alone(
+            "one-name-twice",
+            lines(&[f("f", "two")]),
+            vec![file("f", "one"), file("f", "two")],
+        ),
+        alone(
+            "folders-that-nobody-names",
+            AsDocker,
+            vec![file("p/q/r", "r")],
+        ),
+        rule(
+            "folder-that-is-only-passed",
+            lines(&["d 700 5:6 1000 - - a".into(), f("a/f", "f"), f("a/g", "g")]),
+            &[vec![private("a"), file("a/f", "f")], vec![file("a/g", "g")]],
+        ),
+        // Marks.
+        over("whiteout", AsDocker, vec![folder("a"), file("a/.wh.f", "")]),
+        over("whiteout-of-a-folder", AsDocker, vec![file(".wh.a", "")]),
+        over(
+            "whiteout-before-its-own",
+            AsDocker,
+            vec![folder("a"), file("a/.wh.f", ""), file("a/f", "new")],
+        ),
+        over(
+            "whiteout-after-its-own",
+            with_rest(&[d("a"), f("a/f", "new"), f("a/g", "two")]),
+            vec![folder("a"), file("a/f", "new"), file("a/.wh.f", "")],
+        ),
+        over(
+            "whiteout-and-the-same-folder-again",
+            with_rest(&[d("a"), f("a/n", "n")]),
+            vec![file(".wh.a", ""), folder("a"), file("a/n", "n")],
+        ),
+        over(
+            "whiteout-of-nothing",
+            AsDocker,
+            vec![folder("a"), file("a/.wh.z", ""), file("q/.wh.z", "")],
+        ),
+        over(
+            "whiteout-that-is-a-link",
+            AsDocker,
+            vec![folder("a"), link("a/.wh.f", "g")],
+        ),
+        over(
+            "opaque-before-its-own",
+            AsDocker,
+            vec![folder("a"), file("a/.wh..wh..opq", ""), file("a/n", "n")],
+        ),
+        over(
+            "opaque-after-its-own",
+            AsDocker,
+            vec![folder("a"), file("a/n", "n"), file("a/.wh..wh..opq", "")],
+        ),
+        // The specification's own example.
+        rule(
+            "opaque-with-the-same-folders-again",
+            AsDocker,
+            &[
+                vec![
+                    folder("a"),
+                    folder("a/b"),
+                    folder("a/b/c"),
+                    file("a/b/c/bar", "bar"),
+                ],
+                vec![
+                    folder("a"),
+                    folder("a/b"),
+                    folder("a/b/c"),
+                    file("a/b/c/foo", "foo"),
+                    file("a/.wh..wh..opq", ""),
+                ],
+            ],
+        ),
+        over(
+            "opaque-root",
+            lines(&[f("n", "n")]),
+            vec![file(".wh..wh..opq", ""), file("n", "n")],
+        ),
+        rule(
+            "a-removed-name-comes-back",
+            AsDocker,
+            &[
+                below(),
+                vec![folder("a"), file("a/.wh.f", "")],
+                vec![folder("a"), file("a/f", "three")],
+            ],
+        ),
+        rule(
+            "a-removed-name-becomes-a-folder",
+            AsDocker,
+            &[
+                below(),
+                vec![folder("a"), file("a/.wh.f", "")],
+                vec![folder("a"), folder("a/f"), file("a/f/x", "x")],
+            ],
+        ),
+        over(
+            "marks-of-an-old-docker",
+            AsDocker,
+            vec![folder(".wh..wh.plnk"), file(".wh..wh.aufs", "")],
+        ),
+        over(
+            "folder-with-the-name-of-a-mark",
+            Refused("\".wh.q/x\": it's in a folder that has the name of a mark"),
+            vec![folder(".wh.q"), file(".wh.q/x", "x")],
+        ),
+        over(
+            "whiteout-without-a-name",
+            BothRefuse("\".wh.\": it's a mark for a name that can't be"),
+            vec![file(".wh.", "")],
+        ),
+        over(
+            "whiteout-of-the-folder-itself",
+            BothRefuse("\"a/.wh..\": it's a mark for a name that can't be"),
+            vec![file("a/.wh..", "")],
+        ),
+        over(
+            "whiteout-of-the-folder-above",
+            BothRefuse("\"a/.wh...\": it's a mark for a name that can't be"),
+            vec![file("a/.wh...", "")],
+        ),
+        over(
+            "device-that-docker-uses-as-a-mark",
+            with_rest(&[d("a"), "c 644 0:0 1000 0,0 - a/f".into(), f("a/g", "two")]),
+            vec![folder("a"), one("a/f", b'3', "")],
+        ),
+        // Folders that are links.
+        over("in-a-lower-link", AsDocker, vec![file("lib/new", "new")]),
+        alone(
+            "in-its-own-link",
+            AsDocker,
+            [below(), vec![file("lib/new", "new")]].concat(),
+        ),
+        alone(
+            "in-its-own-link-to-the-root",
+            AsDocker,
+            vec![folder("d"), link("l", "/d"), file("l/x", "x")],
+        ),
+        alone(
+            "in-its-own-link-far-upwards",
+            AsDocker,
+            vec![
+                folder("d"),
+                folder("e"),
+                link("d/l", "../../../e"),
+                file("d/l/x", "x"),
+            ],
+        ),
+        rule(
+            "in-its-own-link-to-a-lower-folder",
+            lines(&[
+                "l 777 0:0 1000 usr/lib - lib".into(),
+                d("usr"),
+                d("usr/lib"),
+                f("usr/lib/x", "x"),
+            ]),
+            &[
+                vec![folder("usr"), folder("usr/lib")],
+                vec![link("lib", "usr/lib"), file("lib/x", "x")],
+            ],
+        ),
+        alone(
+            "in-a-circle-of-links",
+            BothRefuse("\"l/x\": the way there is too long"),
+            vec![link("l", "m"), link("m", "l"), file("l/x", "x")],
+        ),
+        alone(
+            "link-over-its-own-folder",
+            AsDocker,
+            vec![folder("d"), file("lib/x", "x"), link("lib", "d")],
+        ),
+        // More names for one file.
+        alone(
+            "hard-link",
+            AsDocker,
+            [below(), vec![same("h", "a/f")]].concat(),
+        ),
+        alone(
+            "hard-link-from-the-root",
+            AsDocker,
+            vec![file("f", "f"), same("h", "/f")],
+        ),
+        alone(
+            "hard-link-through-a-link",
+            AsDocker,
+            vec![
+                folder("d"),
+                file("d/f", "f"),
+                link("l", "d"),
+                same("h", "l/f"),
+            ],
+        ),
+        alone(
+            "hard-link-to-a-link",
+            AsDocker,
+            vec![link("s", "z"), same("h", "s")],
+        ),
+        alone(
+            "hard-link-says-whose-it-is",
+            AsDocker,
+            vec![file("f", "f"), same("h", "f").mode(0o640).owner(2, 3)],
+        ),
+        alone(
+            "hard-link-with-a-length",
+            AsDocker,
+            vec![
+                file("f", "f"),
+                same("h", "f").more("size", "5"),
+                file("i", "i"),
+            ],
+        ),
+        rule(
+            "hard-link-stays-when-the-other-name-is-replaced",
+            AsDocker,
+            &[
+                [below(), vec![same("h", "a/f")]].concat(),
+                vec![folder("a"), file("a/f", "new")],
+            ],
+        ),
+        over(
+            "hard-link-into-a-lower-layer",
+            with_rest(&[
+                d("a"),
+                f("a/f", "one"),
+                f("a/g", "two"),
+                "= 644 0:0 1000 a/f - h".into(),
+            ]),
+            vec![same("h", "a/f")],
+        ),
+        over(
+            "hard-link-to-what-the-layer-removes",
+            with_rest(&[d("a"), f("a/g", "two"), f("h", "one")]),
+            vec![folder("a"), file("a/.wh.f", ""), same("h", "a/f")],
+        ),
+        over(
+            "hard-link-into-a-lower-folder-that-is-a-file-now",
+            lines(&[&[f("a", "file"), f("h", "one")][..], &rest()].concat()),
+            vec![file("a", "file"), same("h", "a/f")],
+        ),
+        alone(
+            "hard-link-to-a-folder",
+            BothRefuse("\"h\": it's another name for a folder"),
+            vec![folder("d"), same("h", "d")],
+        ),
+        alone(
+            "hard-link-to-nothing",
+            BothRefuse("\"h\": it's another name for a file that isn't there"),
+            vec![same("h", "nope")],
+        ),
+        alone(
+            "hard-link-with-dots",
+            Refused("\"h\": its name has `..` in it"),
+            vec![file("f", "f"), same("h", "../f")],
+        ),
+        // Names.
+        over(
+            "names-from-the-root",
+            AsDocker,
+            vec![file("/b", "b"), file("./c", "c")],
+        ),
+        alone(
+            "names-with-more-slashes",
+            AsDocker,
+            vec![folder("a//b/./c/"), file("a/b/c/f", "f")],
+        ),
+        over(
+            "dots-in-a-name",
+            Refused("\"a/../b\": its name has `..` in it"),
+            vec![file("a/../b", "b")],
+        ),
+        over(
+            "dots-that-lead-out",
+            Refused("\"../b\": its name has `..` in it"),
+            vec![file("../b", "b")],
+        ),
+        alone("name-of-255-bytes", AsDocker, vec![file(&long(255), "x")]),
+        alone(
+            "name-of-256-bytes",
+            BothRefuse("a part of its name has more than 255 bytes"),
+            vec![file(&long(256), "x")],
+        ),
+        alone("way-that-is-long", AsDocker, vec![file(&deep(19), "x")]),
+        alone(
+            "way-that-is-too-long",
+            BothRefuse("its name is longer than Linux takes"),
+            vec![file(&deep(21), "x")],
+        ),
+        alone(
+            "name-that-is-no-text",
+            AsDocker,
+            vec![one(b"caf\xe9 \\\n", b'0', "x")],
+        ),
+        alone(
+            "the-root-is-a-file",
+            Refused("\"./\": the root has to be a folder"),
+            vec![file("./", "x")],
+        ),
+        // What stands in the head.
+        alone(
+            "modes-and-owners",
+            AsDocker,
+            vec![
+                file("f", "x").mode(0o6755).owner(70000, 3_000_000),
+                folder("d").mode(0o1777),
+                file("old", "x").mode(0o100_600),
+            ],
+        ),
+        alone(
+            "owner-that-is-nobody",
+            Refused("\"f\": its owner has a number that Linux doesn't have"),
+            vec![file("f", "x").owner(u32::MAX.into(), 0)],
+        ),
+        alone(
+            "owner-with-too-large-a-number",
+            Refused("\"f\": its owner has a number that Linux doesn't have"),
+            vec![file("f", "x").owner(0, 1 << 32)],
+        ),
+        alone(
+            "times",
+            AsDocker,
+            vec![
+                file("below-zero", "x").more("mtime", "-5.5"),
+                file("fraction", "x").more("mtime", "5.75"),
+                file("last", "x").more("mtime", "9223372036"),
+                file("too-late", "x").more("mtime", "9223372037"),
+            ],
+        ),
+        alone("devices-and-pipes", AsDocker, {
+            let mut all = vec![one("c", b'3', ""), one("b", b'4', ""), one("p", b'6', "")];
+            (all[0].device, all[1].device) = ((1, 3), (8, 17));
+            all
+        }),
+        alone(
+            "link-that-leads-nowhere",
+            BothRefuse("\"s\": it's a link that leads nowhere"),
+            vec![link("s", "")],
+        ),
+        alone(
+            "link-of-4095-bytes",
+            AsDocker,
+            vec![link("s", &"t".repeat(4095))],
+        ),
+        alone(
+            "link-of-4096-bytes",
+            BothRefuse("\"s\": it's a link with more text than Linux takes"),
+            vec![link("s", &"t".repeat(4096))],
+        ),
+        alone(
+            "extended-attribute",
+            AsDocker,
+            vec![file("f", "x").more(
+                "SCHILY.xattr.security.capability",
+                b"\x01\0\0\x02\0\x20\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            )],
+        ),
+        alone(
+            "folder-from-before-posix",
+            AsDocker,
+            vec![one("d/", 0, ""), one("f", 0, "x")],
+        ),
+        raw("head-for-all-files", AsDocker, {
+            let line = line("uid", b"42");
+            let head = whole(&head(b"all", b'g', line.len() as u64), &line);
+            [head, tar(&[file("f", "x")])].concat()
+        }),
+        raw("long-names-of-gnu", AsDocker, {
+            let name = |kind, text: &str| {
+                whole(
+                    &head(b"././@LongLink", kind, text.len() as u64),
+                    text.as_bytes(),
+                )
+            };
+            let names = [
+                name(b'L', &format!("{}\0", long(150))),
+                name(b'K', &format!("{}\0", long(200))),
+            ];
+            [names.concat(), tar(&[link("short", "short")])].concat()
+        }),
+        raw("name-in-two-parts", AsDocker, {
+            let mut head = head(b"f", b'0', 0);
+            put(&mut head, 345, b"p/q");
+            summed(&mut head);
+            [head, vec![0; 1024]].concat()
+        }),
+        raw(
+            "file-with-holes",
+            BothRefuse("\"s\": it's a sparse file, and we can't read those"),
+            [sparse(), vec![0; 1024]].concat(),
+        ),
+        alone(
+            "kind-that-nobody-knows",
+            BothRefuse("\"f\": it's of a kind that we don't know"),
+            vec![one("f", b'Z', "")],
+        ),
+        // Where a tar ends.
+        raw("an-end-without-zeros", AsDocker, file("f", "x").bytes()),
+        raw(
+            "something-behind-the-end",
+            AsDocker,
+            [tar(&[file("f", "x")]), vec![b'x'; 700]].concat(),
+        ),
+        raw("nothing-at-all", AsDocker, vec![0; 1024]),
+    ]
+}

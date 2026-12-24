@@ -105,3 +105,9 @@ opt-level = 3
 # The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.
 [profile.test.package.carrick-cpu-x86]
 opt-level = 3
+
+# Every byte of a layer goes through these two. Unoptimised, they took most of the time of the tests that unpack.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

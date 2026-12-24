@@ -105,6 +105,41 @@ code yet:
 
 - On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `sched_yield`, `tkill`, `waitid`
 
+## Container images
+
+`carrick-oci` pulls an image from a registry, keeps it, and says which files are in it. **Carrick
+can't start a program from an image yet.**
+
+The files follow the
+[specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
+Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, owners, times,
+sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
+will show a difference.
+
+| A layer with | Docker 26.1.5 with overlay2 | carrick | Why |
+|---|---|---|---|
+| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
+| **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
+| **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
+| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755 | The folder stays as the lower layers have it | The layer says nothing about it |
+| **folders that no layer names** | They were changed when Docker unpacked them | They were changed on 1 January 1970 | The same image always has the same files |
+| **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
+| **one name twice** | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
+| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
+| **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
+| **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
+| **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+
+What else is refused, with an error that names the layer:
+
+- **Layers packed with zstd.** Most images have gzip. This will come
+  ([#4817](https://github.com/carrick-sh/carrick/issues/4817)).
+- **Sparse files,** which leave out their holes. Docker refuses them too.
+- **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
+  than 1 GiB of memory, is refused, unless you say otherwise in `TreeLimits`.
+
 ## Features that you can switch off
 
 You can start a program without some of Linux. It then sees a Linux that was built
