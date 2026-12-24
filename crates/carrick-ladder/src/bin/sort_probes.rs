@@ -2964,7 +2964,7 @@ mod linux {
     #[cfg(test)]
     fn not_on_the_page(page: &str) -> Vec<String> {
         use carrick_arch::UserVa;
-        use carrick_guest_linux::STACK_ROOM;
+        use carrick_guest_linux::{OPEN_FILES, STACK_ROOM};
         use carrick_kernel::{COMMAND_ROOM, WHOLE};
         use carrick_ladder::programs::WRITTEN;
         use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, aarch64, x86_64};
@@ -3029,7 +3029,10 @@ mod linux {
 
         let kib = |bytes: u64| {
             assert_eq!(bytes % 1024, 0, "write {bytes} in another unit");
-            format!("{} KiB", bytes / 1024)
+            match bytes / 1024 {
+                kib if kib % 1024 == 0 => format!("{} MiB", kib / 1024),
+                kib => format!("{kib} KiB"),
+            }
         };
         let bits = UserVa::END.next_power_of_two().ilog2();
         for (what, much) in [
@@ -3041,6 +3044,7 @@ mod linux {
                 "Stack, beside what is on it at the start",
                 kib(STACK_ROOM as u64),
             ),
+            ("Open files of a program", OPEN_FILES.soft.0.to_string()),
             ("Segments in the program's file", MOST_SEGMENTS.to_string()),
             ("Addresses", format!("{bits} bits")),
             (
@@ -3048,7 +3052,7 @@ mod linux {
                 kib(UserVa::LOWEST.get()),
             ),
             (
-                "A `write` that nobody else's bytes can split, at most",
+                "A `write` or `writev` that nobody else's bytes can split, at most",
                 kib(WHOLE as u64),
             ),
         ] {

@@ -15,7 +15,7 @@ mod guest {
     use carrick_arch::*;
     use carrick_bare::peer::{COMMAND_LEN, COMMANDS, PERSONALITY, Step, commands, data};
     use carrick_wire::{
-        BootRecord, Command, CrashRecord, Cursor, MAX_CPUS, Racy, Request, SLOTS, SlotId,
+        BootRecord, Command, CpuRings, CrashRecord, Cursor, MAX_CPUS, Racy, Request, SLOTS, SlotId,
         SlotTable, Span, Verb,
     };
     use core::{
@@ -215,6 +215,11 @@ mod guest {
                     A::wake(CpuId(0));
                     self.wait_for(1)
                 }
+                Step::LATE => {
+                    while self.replies_there() < n {
+                        core::hint::spin_loop()
+                    }
+                }
                 Step::HALT => A::halt(HaltCode(n)),
                 Step::PANIC => {
                     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -256,7 +261,13 @@ mod guest {
         fn outbox_tail(self) -> &'static AtomicU32 {
             self.number(0)
         }
-        /// So many bytes into this CPU's outbox.
+        /// How many replies have come to this CPU that it hasn't taken. It takes none.
+        fn replies_there(self) -> u32 {
+            let ring = core::mem::offset_of!(CpuRings, replies) as u64;
+            let (tail, head) = (self.number(ring), self.number(ring + 128));
+            tail.load(Acquire).wrapping_sub(head.load(Relaxed))
+        }
+        /// So many bytes into this CPU's rings. Its outbox is the first.
         fn number(self, skip: u64) -> &'static AtomicU32 {
             let rings = (&raw const self.table().cpus[self.cpu.0 as usize]).addr();
             let table = core::ptr::from_ref(self.table()).addr();

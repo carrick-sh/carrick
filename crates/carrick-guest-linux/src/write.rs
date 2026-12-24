@@ -1,22 +1,29 @@
-//! write(2), into a pipe or into nothing.
+//! write(2) and writev(2), into a pipe or into nothing.
 //!
-//! It finds a program's mistakes in Linux's order: first the descriptor, then whether the whole buffer is in the
+//! They find a program's mistakes in Linux's order: first the descriptor, then whether the whole buffer is in the
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
-    NotCopied, ReadOrWriteBuffer, arguments,
+    NotCopied, ReadOrWriteBuffer, WritevPieces,
+    args::list_of_writev,
+    arguments,
+    descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
+    pieces_of_writev,
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
-use carrick_mem::{Sys, Transfer, UserRange};
+use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
 use carrick_wire::{HostError, Racy, check, must, stop, wrong};
+use core::iter;
 
 /// Linux takes a buffer into an empty pipe in pieces of a page, counted from where the buffer begins, and each
 /// piece whole or not at all. So 8 good bytes before a hole are EFAULT, and 5000 are 4096. Seen on Linux 6.12,
 /// and `carrick-ladder/tests/linux.rs` asks again. If the pipe isn't empty, the first piece may be a shorter one,
 /// but that depends on the reader. The stream takes a piece whole or not at all too.
+///
+/// `writev` counts from where its first buffer begins, and on through the others.
 const PIECE: usize = PAGE;
 const _: () = check(PIECE <= WHOLE, "the stream takes a piece whole");
 
@@ -32,61 +39,139 @@ pub(crate) fn write<S: Sys>(
     me: &LinuxThread<S>,
     args: WriteArgs,
 ) -> Result<ByteCount, Early> {
-    let [out, err] = &me.process.out;
-    let place = |fd| match fd {
-        Fd::STDOUT => Ok(out),
-        Fd::STDERR => Ok(err),
-        _ => Err(Errno::EBADF),
-    };
-    let (to, all) = if wrong!(AddressBeforeDescriptor) {
+    let (file, all) = if wrong!(AddressBeforeDescriptor) {
         let all = args.data.read()?;
-        (place(args.fd.read()?)?, all)
+        (to_write(cx, me, args.fd.read()?)?, all)
     } else {
-        (place(args.fd.read()?)?, args.data.read()?)
+        (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
     };
-    let most = ByteCount::capped(all.len());
-    match to {
-        Some(to) => send_all(cx, to, split(all, most.get()).0),
-        // As into `/dev/null`, which takes everything and looks at nothing.
-        None => Ok(most),
-    }
+    let (all, _) = split(all, ByteCount::MAX);
+    send_all(cx, &file, all.len(), iter::once(all))
 }
-fn send_all<S: Sys>(
+arguments! {
+    pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): WritevPieces }
+}
+/// writev(2). The list can be 16 KiB, so it never goes on the stack.
+///
+/// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), where the list is (EFAULT), and then what is in it.
+pub(crate) fn writev<S: Sys>(
     cx: &mut Cx<'_, S>,
-    to: &Stream<S>,
-    mut rest: UserRange,
+    me: &LinuxThread<S>,
+    args: WritevArgs,
 ) -> Result<ByteCount, Early> {
-    let mut done = 0usize;
-    while !rest.is_empty() {
-        let (piece, later) = split(rest, PIECE);
-        rest = later;
-        match send(cx, to, piece).map_err(|why| early(cx, why)) {
-            Ok(n) => done = done.saturating_add(n),
-            // Whoever asks for the rest hears of it.
-            Err(Early::Refused(_)) if done > 0 => break,
-            Err(why) => return Err(why),
+    let file = to_write(cx, me, args.fd.read()?)?;
+    let at = args.list.read()?;
+    let all = list_of_writev(cx, at)?;
+    if wrong!(EachPieceIsAWrite) {
+        let mut done = 0usize;
+        for piece in pieces_of_writev(&all)? {
+            match send_all(cx, &file, piece.len(), iter::once(piece)) {
+                Ok(n) => done = done.saturating_add(n.get()),
+                Err(Early::Refused(_)) if done > 0 => break,
+                Err(why) => return Err(why),
+            }
         }
+        return Ok(ByteCount::capped(done));
     }
-    Ok(ByteCount::capped(done))
+    let len = pieces_of_writev(&all)?.map(UserRange::len).sum();
+    send_all(cx, &file, len, pieces_of_writev(&all)?)
 }
-/// The stream takes a piece whole or not at all.
+/// EBADF if it isn't open for writing.
+fn to_write<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    fd: Fd,
+) -> Result<Ref<OpenFile<S>>, Errno> {
+    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    if file.access().writes() || wrong!(AnyFileIsWritten) {
+        Ok(file)
+    } else {
+        Err(Errno::EBADF)
+    }
+}
+/// One buffer behind the other, and `len` bytes in all.
 ///
 /// Bare: a count of bytes.
-fn send<S: Sys>(cx: &mut Cx<'_, S>, to: &Stream<S>, piece: UserRange) -> Result<usize, StreamEnd> {
-    if wrong!(APieceIsFetchedTwice) {
-        let (some, _) = split(piece, 64);
+fn send_all<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    file: &OpenFile<S>,
+    len: usize,
+    mut buffers: impl Iterator<Item = UserRange>,
+) -> Result<ByteCount, Early> {
+    let to = match file.what() {
+        // It takes everything and looks at nothing.
+        What::Null => return Ok(ByteCount::capped(len)),
+        What::Stream(to) => to,
+    };
+    let waits = !file.flags(&mut cx.at).nonblocking || wrong!(NonblockingWaits);
+    let until = waits.then(Until::default);
+    let (mut left, mut buffer) = (len, None);
+    while left > 0 {
+        let some = left.min(PIECE);
+        let mut wanted = some;
+        // As many buffers, or parts of them, as there are in one piece.
+        let piece = iter::from_fn(|| {
+            let whole = buffer.take().or_else(|| buffers.next())?;
+            let (now, later) = split(whole, wanted);
+            wanted = wanted.saturating_sub(now.len());
+            buffer = Some(later).filter(|later| !later.is_empty());
+            Some(now)
+        });
+        let why = match send(cx, to, piece, some, until) {
+            Ok(Some(n)) => {
+                left = left.saturating_sub(n);
+                // The stream takes a piece whole. If it ever didn't, the answer would still be what has gone.
+                if n < some {
+                    break;
+                }
+                continue;
+            }
+            Ok(None) => Errno::EAGAIN.into(),
+            Err(why) => early(cx, why),
+        };
+        // Whoever asks for the rest hears of it.
+        let forgotten = wrong!(WhatWentInIsForgotten);
+        if left < len && matches!(why, Early::Refused(_)) && !forgotten {
+            break;
+        }
+        return Err(why);
+    }
+    Ok(ByteCount::capped(len.saturating_sub(left)))
+}
+/// The stream takes a piece whole or not at all. Without an `until` it mustn't wait, and `None` says that it would have
+/// to.
+///
+/// Bare: counts of bytes.
+fn send<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    to: &Stream<S>,
+    piece: impl Iterator<Item = UserRange>,
+    len: usize,
+    until: Option<Until>,
+) -> Result<Option<usize>, StreamEnd> {
+    let mut piece = piece.peekable();
+    if wrong!(APieceIsFetchedTwice)
+        && let Some(first) = piece.peek()
+    {
+        let (some, _) = split(*first, 64);
         let mut buffer = [0; 64];
         let buffer = Racy::of(&mut buffer);
         let buffer = must(buffer.part(0, some.len()), "at most as long as the buffer");
         Transfer::new(&cx.space, some).get(&mut cx.at, &cx.me, &buffer)?;
     }
-    let mut from = Transfer::new(&cx.space, piece);
-    to.write(&mut cx.at, &cx.me, &mut from, Until::default())
+    let mut from = Transfer::of_pieces(&cx.space, piece, len);
+    match until {
+        Some(until) => {
+            let sent = to.write(&mut cx.at, &cx.me, &mut from, until)?;
+            Ok(Some(sent))
+        }
+        None => to.write_at_once(&mut cx.at, &cx.me, &mut from),
+    }
 }
 /// The first `n` bytes, or as many as there are, and the rest.
 ///
 /// Bare: a count of bytes.
-fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
+pub(crate) fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
     let parts = all.split_at(n.min(all.len()));
     must(parts, "a range is as long as it says")
 }

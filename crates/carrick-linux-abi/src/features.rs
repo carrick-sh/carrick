@@ -180,7 +180,8 @@ features! {
         needs: ;
         both: flock 73 32,;
         x86_64: ;
-        flags: fcntl F_GETLK open, fcntl F_SETLK open, fcntl F_SETLKW open,;
+        flags: fcntl F_GETLK EINVAL, fcntl F_SETLK EINVAL, fcntl F_SETLKW EINVAL, fcntl F_OFD_GETLK EINVAL,
+            fcntl F_OFD_SETLK EINVAL, fcntl F_OFD_SETLKW EINVAL,;
         files: "/proc/locks",;
     }
     /// Files by a handle instead of a name.

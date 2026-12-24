@@ -13,16 +13,21 @@ A program starts if its file is
 
 - a 64-bit ELF file for the CPU of the host, x86-64 or arm64,
 - static, so that it needs no `ld.so`,
-- linked for fixed addresses (many compilers make a "static PIE" unless you ask for
-  something else, and carrick refuses that),
+- linked for fixed addresses, or able to go anywhere (a "static PIE"),
 - and small enough for the limits below.
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
-root. All of its memory is there from the start, and its stack doesn't grow.
+root. Its stack doesn't grow.
 
-On x86-64, no program with a C library gets as far as `main`. musl needs `arch_prctl`
-before that, and glibc asks for memory with `brk` and `mmap`. None of these calls is
-written yet. On arm64 nobody has tried.
+A page of its memory is there once the program touches it, so it may have more than the
+machine. Only a single writable part that is larger than the whole machine is refused,
+with `StartError::NoMemory`. Linux 7.0 does the same.
+
+Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
+
+A program with a C library starts, but doesn't get far: `mmap` and `brk` aren't written
+yet. Five were tried on x86-64, with musl and Rust's standard library, and each ended
+with SIGSEGV. For arm64 there is no record of a try.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
 
@@ -30,12 +35,13 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 
 | What | How much |
 |---|---|
-| File, arguments and environment together, less a few bytes | 64 KiB |
+| File, arguments and environment together, less a few bytes | 1 MiB |
 | Stack, beside what is on it at the start | 128 KiB |
+| Open files of a program | 1024 |
 | Segments in the program's file | 73 |
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
-| A `write` that nobody else's bytes can split, at most | 4 KiB |
+| A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
 
@@ -45,20 +51,34 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `write` | both | To descriptor 1 and 2. Any other is EBADF. Both are like pipes, or like `/dev/null` if nobody wants the output |
+| `read` | both | Descriptor 0, which is at its end at once. An output can't be read (EBADF), and there is nothing else |
+| `write` | both | To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in |
+| `writev` | both | Like one `write` of all its pieces |
+| `close` | both | All of it |
+| `close_range` | both | All of it |
+| `dup` | both | All of it |
+| `dup2` | x86-64 | All of it |
+| `dup3` | both | All of it |
+| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. ENOSYS for `O_ASYNC` and `O_DIRECT` on an output, for `O_NOATIME`, for locks, and for the other commands that Linux knows |
+| `fstat` | both | An output is a pipe that belongs to root. All times are 1970 |
+| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
+| `ppoll` | both | The same. The signal mask changes nothing yet |
+| `getrandom` | both | All of it |
+| `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
 | `exit_group` | both | All of it |
 
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `clone`, `close`, `dup`, `dup3`, `exit`, `fcntl`, `fstat`, `get_robust_list`, `getpid`, `getppid`, `getrandom`, `gettid`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `ppoll`, `prlimit64`, `read`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `set_robust_list`, `set_tid_address`, `sigaltstack`, `tkill`, `umask`, `uname`, `wait4`, `waitid`, `writev`
-- Only on x86-64: `arch_prctl`, `dup2`, `fork`, `pipe`, `poll`
+- On both CPUs: `brk`, `clone`, `exit`, `get_robust_list`, `getpid`, `getppid`, `gettid`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `prlimit64`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `set_robust_list`, `set_tid_address`, `sigaltstack`, `tkill`, `umask`, `uname`, `wait4`, `waitid`
+- Only on x86-64: `fork`, `pipe`
 
 ## Features that you can switch off
 
 You can start a program without some of Linux. It then sees a Linux that was built
-without that part: its calls answer ENOSYS, and nothing can switch it on again.
-Everything is on unless you say otherwise:
+without that part: its calls answer ENOSYS, and nothing can switch it on again. Without
+`file-locks`, the lock commands of `fcntl` answer EINVAL, as Linux does for any command
+that it doesn't know. Everything is on unless you say otherwise:
 
 ```rust
 let program = Program {
@@ -93,14 +113,15 @@ the table above.
 
 | Where | What a program notices | Why |
 |---|---|---|
-| **arm64 programs have shorter addresses** | Linux gives an arm64 program 48. One that is linked for a higher address doesn't start, and a call with such an address answers EFAULT | Programs have the same addresses on both CPUs |
+| **Addresses end at 47 bits, on every CPU** | Linux has 48 on arm64, and more on x86-64 too if the CPU has five levels of page tables. Here a program that is linked for a higher address doesn't start. A call with such an address answers EFAULT, and `arch_prctl` refuses it as a base with EPERM. The last page below 2^47 is refused too | Programs have the same addresses on both CPUs. And no code may run right beside the end of the lower half, where some CPUs make mistakes |
 | **The x86-64 CPU is always the same one** | `CPUID` describes an Intel CPU of the level x86-64-v3, on any host. AES, PCLMULQDQ, UMIP and a steady clock show if the host has them. Newer things are hidden, such as AVX-512 | Programs choose their code by it. So they choose the same on every host. And the kernel doesn't save the registers of AVX-512 |
-| **Addresses are the same in each run** | A program always finds its stack at the same address. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)) | A run that fails can be repeated exactly, and that is worth more while carrick is an experiment |
+| **Addresses are the same in each run** | A program always finds its stack at the same address. One that can go anywhere is always 2^46 above the addresses in its file. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)) | A run that fails can be repeated exactly, and that is worth more while carrick is an experiment |
 | **Nothing at the lowest addresses** | A program with a part there doesn't start. On Linux the limit is a setting. Debian has the same number, and root may go below it | A null pointer must find nothing |
 | **Few segments** | A program with more than the limit doesn't start. Linux 6.12 has the same limit, and newer ones take more | Each part is compared with all the others, so a file with very many could keep the kernel busy |
 | **Zeros around the parts of a program** | A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there | A part is mapped as if it were alone. The specification leaves this open |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
+| **An output is always a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal | A container's output is one under Docker too |
 | **A pipe can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -110,9 +131,9 @@ Nobody has chosen these for good. Don't rely on them.
 | Where | What a program notices |
 |---|---|
 | **No SIGPIPE** | If nobody reads its output any more, `write` answers EPIPE, and the program goes on. Linux also sends a signal, which ends most programs |
-| **Memory that a program doesn't touch** | All of it is taken at the start. If the machine hasn't got so much, you get `StartError::NoMemory`. Linux gives memory only when it's touched, so a program with gigabytes of zeros runs there |
+| **No memory left** | The program that touches a new page then is ended, and you get `How::OutOfMemory`. Linux chooses which program to end, and that may be another one |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`. Linux runs it, and gives the page the rights of the last part |
-| **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, or if its header doesn't say 64-bit and little-endian. You get `StartError::BadProgram`. Linux runs some of these |
+| **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`. Linux runs some of these. The other way round, Linux 6.12 on x86-64 kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
 | **A full disk** | With `Stdio::Inherit` into a file, a `write` succeeds before the bytes are on the disk. If that fails, a later `write` answers EIO, whatever the reason was. If there is no later one, the program never hears of it. On Linux the `write` itself answers ENOSPC |
 | **Code that may only be executed** | A program can read it. On Linux that is a fault, if the CPU can tell the two apart |
 | **Old ways into the kernel on x86-64** | `int 0x80`, a jump to 32-bit code, and a call into the vsyscall page each end the program with SIGSEGV. Linux takes all three |
@@ -121,12 +142,14 @@ Nobody has chosen these for good. Don't rely on them.
 | **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64** | If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers |
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
 | **What a program can ask about its start** | The auxiliary vector has no `AT_HWCAP` or `AT_HWCAP2`, no `AT_EXECFN`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, and no vDSO |
+| **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
+| **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
-- **Input and files.** A program can't read or open anything. There is no `/proc`,
-  `/dev` or `/tmp`.
+- **Input and files.** A program's input is empty, and it can't open anything. There is no
+  `/proc`, `/dev` or `/tmp`.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
 - **Children and threads.** `fork`, `clone`, `execve` and `wait4` aren't there.

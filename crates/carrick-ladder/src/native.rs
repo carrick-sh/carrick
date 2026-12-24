@@ -1,6 +1,10 @@
 //! Native Linux records and runner helpers for verifying the committed ladder programs.
 
-use crate::programs::{self, Case, ProgramKind, START, TargetArch};
+use crate::{
+    early::{self, Early},
+    programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+};
+use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -44,6 +48,9 @@ pub struct NativeRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub brings: BTreeMap<String, String>,
     pub kernel: String,
+    /// Only for a program of a slice that hasn't begun: how it was run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken: Option<Taken>,
     pub status: RecordStatus,
     pub stdout_bytes: u64,
     pub stdout_sha256: String,
@@ -53,6 +60,28 @@ pub struct NativeRecord {
     pub stderr_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
+    /// Only for a program of a slice that hasn't begun: which of its calls it needs for this answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refused>,
+}
+
+/// The calls that a program makes, by their numbers. Each was refused once: the program and its children ran on a Linux
+/// that answers ENOSYS to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    /// Without it the program said something else than its record, as it should.
+    pub noticed: Vec<u32>,
+    /// Without it the program said the very same. Which may be here is in [`early::NEEDNT_BE_NOTICED`].
+    pub unnoticed: Vec<u32>,
+}
+
+/// Says when real Linux has to be asked again: if the runner is another one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    /// Of the image's files and of how a container is made.
+    pub runner_sha256: String,
+    /// So many runs gave this answer, and none gave another one.
+    pub runs: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,8 +136,18 @@ pub enum RecordError {
     OutputMismatch {
         detail: String,
     },
+    /// The image, the container or the number of runs has changed since.
+    TakenOtherwise {
+        now: Taken,
+        then: Option<Taken>,
+    },
     UnstableRuns {
         detail: String,
+    },
+    /// It was run without this call, by its number, and didn't end.
+    HangsWithout {
+        call: u32,
+        why: io::Error,
     },
 }
 
@@ -140,6 +179,14 @@ pub fn record_path(name: &str, arch: TargetArch) -> PathBuf {
         .join(arch.name())
         .join(format!("{name}.json"))
 }
+/// The same for a slice that hasn't begun: [`early`]. They have a folder of their own, so that nobody takes one of
+/// them for something that carrick can do.
+pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("native/recorded-only")
+        .join(arch.name())
+        .join(format!("{name}.json"))
+}
 /// How a case is run, as its record has it: the arguments, the environment, and what it brings.
 type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
@@ -153,8 +200,25 @@ fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
 }
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
+    record_at(record_path(case.name, arch), case, arch)
+}
+/// The same for a slice that hasn't begun. It is an error too if the record was taken in another way than `now`.
+pub fn early_record_of(
+    case: &Case,
+    arch: TargetArch,
+    now: &Taken,
+) -> Result<NativeRecord, RecordError> {
+    let record = record_at(early_record_path(case.name, arch), case, arch)?;
+    if record.taken.as_ref() == Some(now) || wrong!(AnotherRunnerIsTheSame) {
+        return Ok(record);
+    }
+    Err(RecordError::TakenOtherwise {
+        now: now.clone(),
+        then: record.taken,
+    })
+}
+fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
     let program = programs::committed_bytes(case.spec(), arch)?;
-    let path = record_path(case.name, arch);
     let record = load_and_verify_program(&path, case.program, arch.name(), &program)?;
     let ours = how(case, arch)?;
     let its = (
@@ -239,6 +303,7 @@ pub fn record_from_run(
         env,
         brings,
         kernel,
+        taken: None,
         status: run.status,
         stdout_bytes: run.stdout_bytes,
         stdout_sha256: run.stdout_sha256.clone(),
@@ -246,6 +311,7 @@ pub fn record_from_run(
         stderr_bytes: run.stderr_bytes,
         stderr_sha256: run.stderr_sha256.clone(),
         stderr: run.stderr.clone(),
+        refused: None,
     })
 }
 
@@ -265,7 +331,7 @@ pub fn compare_run(
             detail: format!("status expected {:?}, got {:?}", record.status, run.status),
         });
     }
-    if carrick_wire::wrong!(OnlyTheEndIsCompared) {
+    if wrong!(OnlyTheEndIsCompared) {
         return Ok(());
     }
     let of = |bytes, sha256, text| Output {
@@ -345,6 +411,46 @@ const LIMITS: [&str; 15] = [
     "stack=8388608:-1",
 ];
 
+/// How often an early record's program runs, one after the other and then all at once.
+const IN_TURN: usize = 10;
+const AT_ONCE: usize = 10;
+/// How long a program may go on without one of its calls. Those that end take as long as ever.
+const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
+/// A number that no call has. A program that is refused only this one has to say what its record says.
+const NO_CALL: u32 = 99_999;
+
+/// What `docker create` gets for every container, and then these.
+fn options(more: &[String]) -> Vec<String> {
+    let mut all = [
+        "--network",
+        "none",
+        "--read-only",
+        "--log-driver",
+        "none",
+        // Linux has to answer, and not what Docker puts before it.
+        "--security-opt",
+        "seccomp=unconfined",
+        "--security-opt",
+        "apparmor=unconfined",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    all.extend(LIMITS.map(|limit| format!("--ulimit={limit}")));
+    all.extend_from_slice(more);
+    all
+}
+fn early_options() -> Vec<String> {
+    vec![
+        format!("--hostname={}", early::HOSTNAME),
+        format!("--add-host={}", early::HOSTS),
+        format!("--dns={}", early::DNS),
+    ]
+}
+/// The program, at this path of the root folder.
+fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
+    fs::write(root.join(path), programs::committed_bytes(spec, arch)?)
+}
+
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
 /// `programs/surroundings.rs` asks for all that a program finds there.
 ///
@@ -352,19 +458,63 @@ const LIMITS: [&str; 15] = [
 /// Nothing comes from the internet. The image goes when this does.
 pub struct Linux {
     image: String,
+    /// What every container is made with.
+    create: Vec<String>,
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
+        let ours = programs::all().filter(|spec| spec.kind != ProgramKind::Toy);
+        Linux::with(arch, ours, Vec::new(), |_| Ok(()))
+    }
+    /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
+    pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
+        let ours = early.programs.iter().chain([&START, &REFUSES]);
+        Linux::with(arch, ours, early_options(), |root| {
+            for folder in early::FOLDERS {
+                fs::create_dir(root.join(folder))?
+            }
+            for (path, text) in early::TEXTS {
+                fs::write(root.join(path), text)?
+            }
+            for (path, program) in early::PROGRAMS {
+                put(root, path, programs::named(program), arch)?
+            }
+            Ok(())
+        })
+    }
+    /// How an early record is taken now. It rests on this, and on its program.
+    pub fn taken(arch: TargetArch) -> io::Result<Taken> {
+        let mut all = format!(
+            "{:?} {:?} {:?}",
+            options(&early_options()),
+            early::FOLDERS,
+            early::TEXTS
+        );
+        let first = [START.name, REFUSES.name].map(|name| (name, name));
+        for (path, program) in early::PROGRAMS.iter().chain(&first) {
+            let bytes = programs::committed_bytes(programs::named(program), arch)?;
+            let _ = write!(all, " {path} {}", sha256_hex(&bytes));
+        }
+        Ok(Taken {
+            runner_sha256: sha256_hex(all.as_bytes()),
+            runs: IN_TURN + AT_ONCE,
+        })
+    }
+    fn with<'a>(
+        arch: TargetArch,
+        ours: impl Iterator<Item = &'a Spec>,
+        more: Vec<String>,
+        files: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Linux> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Relaxed);
         let root = format!("carrick-ladder-root-{}-{number}", process::id());
         let root = std::env::temp_dir().join(root);
         fs::create_dir(&root)?;
-        for spec in programs::all().filter(|spec| spec.kind != ProgramKind::Toy) {
-            if spec.is_for(arch) {
-                fs::write(root.join(spec.name), programs::committed_bytes(spec, arch)?)?
-            }
+        for spec in ours.filter(|spec| spec.is_for(arch)) {
+            put(&root, spec.name, spec, arch)?
         }
+        files(&root)?;
         let mut tar = Command::new("tar")
             .args(["--create", "--owner=0", "--group=0", "--mode=755"])
             .arg("--directory")
@@ -381,7 +531,39 @@ impl Linux {
         if !tar.success() {
             return Err(io::Error::other(format!("tar: {tar}")));
         }
-        Ok(Linux { image })
+        Ok(Linux {
+            image,
+            create: options(&more),
+        })
+    }
+
+    /// Runs it 20 times, and wants the same each time: 10 times in turn, and then 10 at once, so that they are in each
+    /// other's way.
+    pub fn run_often(&self, case: &Case) -> Result<RunDigest, RecordError> {
+        let first = self.run(case, RUN_TIMEOUT)?;
+        let same = |run: usize, next: io::Result<RunDigest>| {
+            let next = next?;
+            if next == first {
+                return Ok(());
+            }
+            Err(RecordError::UnstableRuns {
+                detail: format!("run {run} differed from run 1: {first:?} vs {next:?}"),
+            })
+        };
+        for run in 2..=IN_TURN {
+            same(run, self.run(case, RUN_TIMEOUT))?
+        }
+        thread::scope(|scope| {
+            let all = [(); AT_ONCE].map(|()| scope.spawn(|| self.run(case, RUN_TIMEOUT)));
+            // All of them have ended when this returns, also after an error.
+            all.into_iter().enumerate().try_for_each(|(n, run)| {
+                let run = run
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("panicked")));
+                same(IN_TURN + 1 + n, run)
+            })
+        })?;
+        Ok(first)
     }
 
     /// Runs it three times, and wants the same three times.
@@ -398,30 +580,58 @@ impl Linux {
         Ok(first)
     }
 
+    /// Refuses it each of its calls, one after the other, and compares what it says with its record.
+    pub fn refuse_each(
+        &self,
+        case: &Case,
+        arch: TargetArch,
+        record: &NativeRecord,
+    ) -> Result<Refused, RecordError> {
+        let without =
+            |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
+        compare_run(record, &record.kernel, &without(NO_CALL)?)?;
+        let calls = self.run_by(&[REFUSES.name, "calls"], case, REFUSED_TIMEOUT)?;
+        let calls = calls.stdout.unwrap_or_default();
+        let mut refused = Refused {
+            noticed: Vec::new(),
+            unnoticed: Vec::new(),
+        };
+        for call in calls.lines() {
+            let call = call.parse().map_err(io::Error::other)?;
+            if early::NEVER_RETURN
+                .iter()
+                .any(|never| never.on(arch) == Some(call))
+            {
+                continue;
+            }
+            let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
+            let list = match compare_run(record, &record.kernel, &run) {
+                Ok(()) => &mut refused.unnoticed,
+                Err(_) => &mut refused.noticed,
+            };
+            list.push(call)
+        }
+        refused.noticed.sort_unstable();
+        refused.unnoticed.sort_unstable();
+        Ok(refused)
+    }
+
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
+        self.run_by(&[START.name], case, most)
+    }
+    /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
+    fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Relaxed);
         let name = format!("carrick-ladder-{}-{number}-{}", process::id(), case.name);
         let mut create = Command::new("docker");
         create
-            .args([
-                "create",
-                "--name",
-                &name,
-                "--network",
-                "none",
-                "--read-only",
-            ])
-            .args(["--log-driver", "none"])
-            // Linux has to answer, and not what Docker puts before it.
-            .args(["--security-opt", "seccomp=unconfined"])
-            .args(["--security-opt", "apparmor=unconfined"]);
-        for limit in LIMITS {
-            create.args(["--ulimit", limit]);
-        }
-        create
-            .args([&self.image, &format!("/{}", START.name)])
+            .args(["create", "--name", &name])
+            .args(&self.create)
+            .arg(&self.image)
+            .arg(format!("/{}", first[0]))
+            .args(&first[1..])
             .args(case.env)
             .arg(format!("/{}", case.program))
             .args(case.args);

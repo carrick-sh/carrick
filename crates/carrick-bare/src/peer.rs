@@ -49,6 +49,8 @@ impl Step {
     /// Sleeps until one more reply has come to this CPU. CPU 0 sends slot `n` once this one has looked and found
     /// nothing, and waits for its own answer. So if that is what the reply waits for, it has to wake this CPU.
     pub const SLEEP: u32 = 15;
+    /// Doesn't look for replies before `n` of them are there. So this CPU is as late as one can be.
+    pub const LATE: u32 = 16;
 }
 
 pub const PERSONALITY: PersonalityName = PersonalityName::of(b"peer");

@@ -12,13 +12,14 @@ use carrick_arch::PAGE;
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Command, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of, check,
-    index, low_half, must, wrong,
+    Command, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError, Verb,
+    bytes_of, check, index, low_half, must, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
-/// For a command and its payload.
-pub const ROOM: usize = 64 << 10;
+/// For a command and its payload. It's as much as one request may name, and a program with a C library needs about
+/// 440 KB of that.
+pub const ROOM: usize = index(MOST_BYTES as u64);
 
 /// It never waits for a file or a program, so a stuck load can still be killed. It ends when the embedder
 /// wants the machine to stop. The machine is over once every program is, and each job has been reported.
@@ -28,7 +29,12 @@ pub(crate) fn control<S: Sys>(
     kernel: &'static Kernel<S>,
 ) {
     let requests = kernel.requests;
-    let words = S::memory().keep_zeroed(at, ROOM / size_of::<AtomicU64>());
+    let room = if wrong!(OnlyShortCommands) {
+        64 << 10
+    } else {
+        ROOM
+    };
+    let words = S::memory().keep_zeroed(at, room / size_of::<AtomicU64>());
     let words = must(words.ok(), "no memory for the first command");
     let (buffer, into) = shared::<S>(words);
     requests.ask_for_command(at, into);

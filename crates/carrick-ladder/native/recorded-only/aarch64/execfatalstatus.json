@@ -1,0 +1,39 @@
+{
+  "program": "execfatalstatus",
+  "arch": "aarch64",
+  "program_sha256": "02164086a0fd6d222c6c3b9b90022e03a12ccba860296395efd31476747f3875",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 86,
+  "stdout_sha256": "40bf6591211aa4cfa372d5e3a8307ca3a04a4ef1de5a152eeb3e45f16b661bdb",
+  "stdout": "reaped=true\nchild_exited=true\nchild_exit_status=0\nchild_signaled=false\nchild_signal=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

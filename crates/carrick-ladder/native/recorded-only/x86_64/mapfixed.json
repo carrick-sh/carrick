@@ -1,0 +1,42 @@
+{
+  "program": "mapfixed",
+  "arch": "x86_64",
+  "program_sha256": "7ef9ffd44c5b0beb3cad338d8e78a1eaff610596827e4667a29d0328e6a1daff",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 123,
+  "stdout_sha256": "ba612b7a38601401f62317cf43cf00ed34bd597ecb2b9c499908fd49ec472225",
+  "stdout": "setup_ok=true\nchild_ended_well=true\nchild_map_fixed_ok=true\nparent_value_preserved=true\nparent_not_clobbered_by_child=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      7,
+      9,
+      10,
+      13,
+      22,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      3,
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
