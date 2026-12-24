@@ -1784,7 +1784,7 @@ impl<S: Sys> Mappings<'_, S> {
     ///
     /// Only a kill can stop it in the middle. Without memory nothing has changed. It needs some only if a mapping is cut, because
     /// then the list gets longer. Pages that another space has too need none: at worst they stay in the list that both have,
-    /// where nobody sees them ([`Rooms::lists`]).
+    /// where nobody sees them (`Rooms::lists`).
     pub fn unmap(
         &mut self,
         at: &mut At<'_, ChangeL>,
