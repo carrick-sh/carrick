@@ -141,6 +141,11 @@ fn the_early_programs_are_built_from_their_source() {
                     .unwrap_or_else(|why| panic!("build {}: {why:?}", spec.name));
                 let committed = committed_bytes(spec, arch).expect("it is committed");
                 let (name, arch) = (spec.name, arch.name());
+                let path = b"/registry/src/";
+                assert!(
+                    !committed.windows(path.len()).any(|here| here == path),
+                    "{name} for {arch} names a folder of whoever built it, so another machine gives other bytes"
+                );
                 assert!(
                     built == committed,
                     "the committed {name} for {arch} isn't what its source gives"
