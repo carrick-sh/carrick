@@ -254,6 +254,22 @@ impl Together {
     }
 }
 
+/// Gives up its turn and asks, again and again, until somebody else has done it. It gives up its turn at least once, so that nobody
+/// needs luck to make this call.
+#[track_caller]
+pub fn until(is_so: impl Fn() -> bool) {
+    until_some(|| is_so().then_some(()))
+}
+/// The same, and what has come of it.
+#[track_caller]
+pub fn until_some<T>(ask: impl Fn() -> Option<T>) -> T {
+    loop {
+        must(call(SCHED_YIELD, []));
+        if let Some(answer) = ask() {
+            break answer;
+        }
+    }
+}
 pub const NANOSLEEP: u64 = number(35, 101);
 /// A child that sends its parent a signal every millisecond, until its parent has had enough. So nobody has to know when a call has
 /// begun to sleep: if a signal has come too early, the next one comes. In between, the parent gets on.
@@ -607,9 +623,7 @@ impl Counts {
     #[track_caller]
     pub fn wait_for_more(self, more: usize) {
         let enough = self.0.get() + more;
-        while self.0.get() < enough {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| self.0.get() >= enough);
     }
 }
 

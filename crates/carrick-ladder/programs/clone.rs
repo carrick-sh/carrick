@@ -310,9 +310,7 @@ fn pidfd() {
 fn pidfd_of_a_thread() {
     static ENDS: AtomicU32 = AtomicU32::new(0);
     extern "C" fn waits(_: u64) {
-        while ENDS.load(Ordering::SeqCst) == 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| ENDS.load(Ordering::SeqCst) != 0);
     }
     let place = fresh();
     let flags = A_THREAD | CLONE_PIDFD;
@@ -331,12 +329,7 @@ fn pidfd_of_a_thread() {
     ENDS.store(1, Ordering::SeqCst);
     // First one can read there. When nothing of the thread is left, a moment later, POLLHUP comes to that.
     const POLLHUP: i64 = 16;
-    let after = loop {
-        match poll(pidfd) {
-            events if events & POLLHUP != 0 => break events,
-            _ => must(call(SCHED_YIELD, [])),
-        };
-    };
+    let after = until_some(|| Some(poll(pidfd)).filter(|events| events & POLLHUP != 0));
     say(b"    and after its end ", after);
     say(b"    a wait for it ", {
         const P_PIDFD: u64 = 3;
@@ -471,9 +464,7 @@ fn clears() {
         const REQUEUE: u64 = 3;
         const ALL: u64 = i32::MAX as u64;
         // That says how many it has moved, and moving them from here to here changes nothing.
-        while place != 0 && must(call(FUTEX, [place, REQUEUE, 0, ALL, place])) == 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| place == 0 || must(call(FUTEX, [place, REQUEUE, 0, ALL, place])) != 0);
     }
     title(b"CLONE_CHILD_CLEARTID, and the child ends. The number was 7, and both have it");
     for (words, flags) in [
@@ -702,9 +693,7 @@ fn threads(path: &CStr) {
             looks,
             0,
         );
-        while id > 0 && here.load(Ordering::SeqCst) != 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| id <= 0 || here.load(Ordering::SeqCst) == 0);
         id
     };
     let place = 0u64;
@@ -745,18 +734,11 @@ fn threads(path: &CStr) {
         }
         pipe.reader().take();
         CHILD.store(child, Ordering::SeqCst);
-        while CHILD.load(Ordering::SeqCst) != 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| CHILD.load(Ordering::SeqCst) == 0);
     }
     const WNOTHREAD: u64 = 0x2000_0000;
     let thread = Thread::new(asks, 0);
-    let child = loop {
-        match get(&CHILD) {
-            0 => must(call(SCHED_YIELD, [])),
-            child => break child as i64,
-        };
-    };
+    let child = until_some(|| Some(get(&CHILD) as i64).filter(|child| *child != 0));
     say(
         b"  the first thread waits for its own children only ",
         wait(child, WNOTHREAD),
@@ -814,9 +796,7 @@ fn threads(path: &CStr) {
         loop {}
     }
     extern "C" fn goes_last(_: u64) {
-        while FIRST.load(Ordering::SeqCst) != 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| FIRST.load(Ordering::SeqCst) == 0);
         let [told, tells] = [0, 1].map(|which| PIPES[which].load(Ordering::SeqCst));
         let number = 1u64;
         let at = &raw const number as u64;
@@ -947,9 +927,7 @@ fn signals() {
         nothing_at_all,
         0,
     ));
-    while here.load(Ordering::SeqCst) != 0 {
-        must(call(SCHED_YIELD, []));
-    }
+    until(|| here.load(Ordering::SeqCst) == 0);
     hears(0);
     title(b"a process with two threads ends");
     let child = forks(SIGCHLD, || {

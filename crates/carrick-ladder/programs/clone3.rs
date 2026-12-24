@@ -319,9 +319,7 @@ fn stacks() {
     };
     let thread = must(args.does(changes, 2));
     // The kernel puts a 0 there when it has gone.
-    while HERE.load(Ordering::SeqCst) != 0 {
-        must(call(SCHED_YIELD, []));
-    }
+    until(|| HERE.load(Ordering::SeqCst) == 0);
     say(
         b"  what it has written ",
         CHANGED.load(Ordering::SeqCst).into(),

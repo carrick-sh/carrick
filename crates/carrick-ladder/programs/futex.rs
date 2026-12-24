@@ -75,9 +75,7 @@ impl Word {
     /// Comes back when somebody has set it to this.
     #[track_caller]
     fn is(&self, value: i64) {
-        while self.get() != value {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| self.get() == value);
     }
     fn wake(&self, count: u64) -> i64 {
         call(FUTEX, [self.at(), WAKE | PRIVATE, count])
@@ -87,13 +85,12 @@ impl Word {
     /// FUTEX_REQUEUE says how many it has moved, and moving them from here to here changes nothing.
     #[track_caller]
     fn has(&self, count: i64, private: u64) {
-        while must(call(
-            FUTEX,
-            [self.at(), REQUEUE | private, 0, ALL, self.at()],
-        )) != count as u64
-        {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| {
+            must(call(
+                FUTEX,
+                [self.at(), REQUEUE | private, 0, ALL, self.at()],
+            )) == count as u64
+        });
     }
 }
 
@@ -556,18 +553,14 @@ fn processes() {
         ready.writer().give(1);
         // Its parent has asked when this comes.
         together.set(1);
-        while together.get() != 2 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| together.get() == 2);
         say(b"  another thread of the child wakes it ", wake(&own, 0));
         thread.join();
         exit(0)
     }
     ready.reader().take();
     say(b"  its parent wakes it ", wake(&own, 0));
-    while together.get() != 1 {
-        must(call(SCHED_YIELD, []));
-    }
+    until(|| together.get() == 1);
     together.set(2);
     ended(child, 0);
     locks_of_processes(together);
@@ -591,9 +584,7 @@ fn locks_of_processes(lock: &Word) {
             must(does(LOCK_PI));
             ready.writer().give(1);
             // Only when somebody sleeps, FUTEX_WAKE says that this isn't the way to wake them.
-            while call(FUTEX, [lock.at(), WAKE, 1]) == 0 {
-                must(call(SCHED_YIELD, []));
-            }
+            until(|| call(FUTEX, [lock.at(), WAKE, 1]) != 0);
             if !ends {
                 must(does(UNLOCK_PI));
             }
@@ -659,9 +650,7 @@ fn signals() {
             counts.wait_for_more(20);
             // Whoever sleeps already is woken, and whoever doesn't sees another number.
             together.set(1);
-            while must(call(FUTEX, [together.at(), WAKE, 1])) == 0 && together.get() != 2 {
-                must(call(SCHED_YIELD, []));
-            }
+            until(|| must(call(FUTEX, [together.at(), WAKE, 1])) != 0 || together.get() == 2);
             exit(0)
         }
         let answer = call(FUTEX, [together.at(), does, 0, FOR_EVER, 0, EVERY_BIT]);
@@ -684,9 +673,7 @@ fn waits_for_a_lock() {
         let counts = unsafe { *(counts as *const Counts) };
         must(call(FUTEX, [GOAL.at(), LOCK_PI | PRIVATE]));
         DONE.set(1);
-        while GOAL.wake(1) == 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| GOAL.wake(1) != 0);
         counts.wait_for_more(20);
         must(call(FUTEX, [GOAL.at(), UNLOCK_PI | PRIVATE]));
     }
@@ -695,9 +682,7 @@ fn waits_for_a_lock() {
         let counts = unsafe { *(counts as *const Counts) };
         counts.wait_for_more(20);
         // Whoever has stopped to sleep can't be moved.
-        while requeue(1, GOAL.at(), 0) == 0 && DONE.get() != 2 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| requeue(1, GOAL.at(), 0) != 0 || DONE.get() == 2);
     }
     let counts = Counts::new();
     let begin = |does: extern "C" fn(u64)| {
@@ -852,9 +837,7 @@ fn wakes_one() {
             [&raw const all.list as u64, size_of::<List>() as u64],
         ));
         all.go.set(1);
-        while all.go.get() != 2 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| all.go.get() == 2);
     }
     extern "C" fn waits(expected: u64) {
         // SAFETY: it stays there.
@@ -865,9 +848,7 @@ fn wakes_one() {
     let (word, go) = unsafe { (&(*(&raw const DYING)).lock.word, &(*(&raw const DYING)).go) };
     title(b"two sleep, and the owner ends");
     let owner = Thread::new(owns, 0);
-    while go.get() != 1 {
-        must(call(SCHED_YIELD, []));
-    }
+    until(|| go.get() == 1);
     let expected = word.get() as u64;
     let both = [(); 2].map(|()| Thread::new(waits, expected));
     word.has(2, 0);
@@ -913,9 +894,7 @@ fn pi() {
         must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
         STEP.set(1);
         // Whoever waits for it says so in the number.
-        while LOCK.get() as u32 & FUTEX_WAITERS == 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| LOCK.get() as u32 & FUTEX_WAITERS != 0);
         must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
     }
     let owner = Thread::new(owns, 0);
@@ -963,9 +942,7 @@ fn pi() {
         STEP.set(2);
         // FUTEX_WAITERS comes before Linux knows whom the other thread waits for. FUTEX_WAKE finds it only when it sleeps, and says
         // that this isn't the way to wake it.
-        while LOCK.wake(1) == 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| LOCK.wake(1) != 0);
     }
     LOCK.set(0);
     let owner = Thread::new(dies, 0);
@@ -1085,9 +1062,7 @@ extern "C" fn takes(lock: u64) {
 /// says that this isn't the way to wake it.
 fn waits_for(lock: &'static Word) -> Thread {
     let thread = Thread::new(takes, lock.at());
-    while lock.wake(1) == 0 {
-        must(call(SCHED_YIELD, []));
-    }
+    until(|| lock.wake(1) != 0);
     thread
 }
 /// The way that locks are meant for: nobody asks the kernel for one that is free.
@@ -1097,9 +1072,7 @@ fn locks_by_hand() {
     extern "C" fn owns(_: u64) {
         LOCK.set(must(call(GETTID, [])) as u32);
         STEP.set(1);
-        while LOCK.get() as u32 & FUTEX_WAITERS == 0 {
-            must(call(SCHED_YIELD, []));
-        }
+        until(|| LOCK.get() as u32 & FUTEX_WAITERS != 0);
         // Without a waiter that Linux knows, the lock is still free after this, and whoever comes takes it.
         must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
     }
@@ -1144,9 +1117,7 @@ fn each_waits_for_the_other() {
     title(b"another thread has a lock and waits for this one's, and this one wants that lock");
     must(call(FUTEX, [FIRST.at(), LOCK_PI | PRIVATE]));
     let thread = Thread::new(takes_both, 0);
-    while FIRST.wake(1) == 0 {
-        must(call(SCHED_YIELD, []));
-    }
+    until(|| FIRST.wake(1) != 0);
     for (words, does) in [
         (&b"  FUTEX_LOCK_PI "[..], LOCK_PI),
         (b"  FUTEX_LOCK_PI2 ", LOCK_PI2),
@@ -1318,12 +1289,7 @@ fn requeue(wake: u64, to: u64, value: u64) -> i64 {
 }
 /// Asks until somebody is there. Whoever is moved sleeps, so nobody has to know since when.
 fn until_it_sleeps(does: impl Fn() -> i64) -> i64 {
-    loop {
-        match does() {
-            0 => must(call(SCHED_YIELD, [])),
-            answer => break answer,
-        };
-    }
+    until_some(|| Some(does()).filter(|answer| *answer != 0))
 }
 fn say_moved(thread: Thread) {
     thread.join();
