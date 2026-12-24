@@ -1,0 +1,19 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "fd70cc9a3ef716164c136f96d70e7b5e868d097828919241dfa1d79e77e09653",
+  "args": [
+    "groups"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 942,
+  "stdout_sha256": "4dbc469c6e6c554295c3c3527dfc018efca53010591cc7f2bf528e06ee3cccd6",
+  "stdout": "no child\n  a wait for the caller's own group -10\n    the status 1515870810\n  for nobody's group -10\n    the status 1515870810\n  for the lowest number -3\n    the status 1515870810\n  the same, and WNOHANG -3\n    the status 1515870810\na child gets a group of its own 0\n  a wait for the caller's group -10\n    the status 1515870810\n  for the child's group 0\n    the status 1515870810\n  for any child 0\n    the status 1515870810\nanother one joins it 0\na third one stays, and a wait for the caller's group 1\n    the status 768\n  once more -10\n    the status 1515870810\nthe second one ends, a wait for its group 1\n    the status 512\n  for a group with its number -10\n    the status 1515870810\nthe first one ends, a wait for its group 1\n    the status 256\n  once more -10\n    the status 1515870810\n  for the lowest number -3\n    the status 1515870810\na child goes to a group of its own 0\n  and ends there, a wait for that group 1\n    the status 1024\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

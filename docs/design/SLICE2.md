@@ -140,6 +140,8 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `fstat` of an output | A pipe with mode 600 and one link, root's, size 0, blocks of 4096. Its two outputs are two files | `descriptors` |
 | Descriptors with two mistakes | EBADF comes before EMFILE, before a wrong command of `fcntl`, and before a bad address. Only `dup3` looks at its flags first, and then whether both numbers are the same | `descriptors` |
 | `ppoll` with two mistakes | The time, then the mask and its length, then the count, and the list last | `descriptors` |
+| A program raises its limit for open files | The highest number is one less than the soft limit, for `dup3` (EBADF) and for `fcntl` (EINVAL). `poll` takes as many entries as the soft limit says, and one more is EINVAL | `manyfiles` |
+| A long list for `poll` that isn't all there | EFAULT, and the program hears of none of its descriptors | `manyfiles` |
 | Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
 | Process 1 ends | The run ends with its code, and its children go too | `init` |
 | Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
@@ -239,7 +241,7 @@ impl<S: Sys> Cx<'_, S> {
 
 *Files:* `carrick-linux-abi/src/{call,errno,status}.rs` and new `{pid,signal,records}.rs`; `carrick-guest-linux/src/door.rs`; and one new file there for each family: `family`, `files`, `pipe`, `memory`, `signal`, `start`, `exec`.
 
-- **`Call` gets this slice's calls** (D7), each CPU with its own numbers and argument order. `clone`'s last two arguments change places between x86-64 and arm64 (clone(2)). x86-64 also has `fork`, `pipe` and `tkill`, and both need `get_robust_list`, for `robustlist`.
+- **`Call` gets this slice's calls** (D7), each CPU with its own numbers and argument order. `clone`'s last two arguments change places between x86-64 and arm64 (clone(2)). x86-64 also has `fork`, `pipe` and `tkill`, and both need `get_robust_list`, for `robust_list`.
 - **The door sends each call to a function in its family's file.** All of them start as "unwritten".
 - **New types,** each defined once: `Pid`, `Group`, `Signal`, `SignalSet`, `WaitStatus`, `Limit`, and `record!`s for `stat` (one for each CPU), `utsname`, `rlimit64`, `iovec`, `pollfd`, `sigaction`, `stack_t` and `siginfo`.
 - **`Answer`** can hold only a byte count today *(code)*. It gets `From<Pid>`, `From<Fd>` and `From<UserVa>`, and still no way in from a bare number.
@@ -388,15 +390,44 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 
 *Files:* `carrick-guest-linux/src/exec.rs`; `carrick-kernel/src/process.rs` for `narrow`, `commit_space`, `reopen` and `OldSpace`; `carrick-linux-abi/src/payload.rs`; `carrick-linux/src/lib.rs`.
 
-- **What is real:** all of exec but for finding the file. Build the new space from the arguments in the old one. All that can fail comes first. Then `narrow`, `commit_space`, reset what exec resets (execve(2)), `reopen`, and `OldSpace::release`. What has close-on-exec is closed after `commit_space`, because an `execve` that fails closes nothing: `Files::close_for_exec` (2.3) can't fail and needs no memory. By then the process has one thread, and that function relies on it.
-- **What is faked:** the launch brings several programs, each with a path. `execve` finds a path that is exactly one of them, and says ENOENT for any other. Slice 3 puts `Dir::lookup` in place of that one function.
-- **`narrow`, `commit_space` and `reopen` are `Cx`'s** since F0. `commit_space` had no way to `Thread::space`, which the scheduler reads at each switch *(code)*. It and `reopen` first `check` that the `Sole` has their own thread's number, because another's would build.
-- **Without memory, it matters whose page it was.** If the new space has none, `execve` says ENOMEM and the old program goes on. If an argument's page in the old one has none, the program ends (section 4, item 6). Both are `AccessError::NoMemory`, so no `From` may decide it.
-- **It needs copies into a space that isn't active,** for the new program's first stack. That is 2.1's held copy. If F5 comes first, it brings the first cut of it.
+- **What is real:** all of exec but for finding the file. Build the new space from the arguments in the old one. All that can fail comes first. Then `narrow`, `commit_space`, reset what exec resets, `reopen`, and `OldSpace::release`. What has close-on-exec is closed after `commit_space`, because an `execve` that fails closes nothing: `Files::close_for_exec` (2.3) can't fail and needs no memory. By then the process has one thread, and that function relies on it.
+- **What is faked:** the launch brings several programs, each with a path. `execve` finds a path that is exactly one of them, and says ENOENT for any other. Slice 3 puts `Dir::lookup` in place of that one function, `look_up` in `exec.rs`.
+- **What the files cost.** The kernel keeps a launch's payload once for all processes that come from it, and gives it back when the last of them has ended. That is never more than a launch may have, which is the control thread's buffer (`ROOM` in `control.rs`). If no file has a path, nobody could find one, and the payload goes as soon as the program has loaded.
+- **`narrow`, `commit_space` and `reopen` are `Cx`'s** since F0. `commit_space` had no way to `Thread::space`, which the scheduler reads at each switch *(code)*. It and `reopen` first `check` that the `Sole` has their own thread's number, because another's would build. A `Sole` that is dropped instead of spent stops a test build, as an `OldSpace` does: the process could never have a second thread again, and until slice 4 no program would notice.
+- **Which mistake wins,** as on Linux (#4690): the path (EFAULT, ENAMETOOLONG, and an empty one is ENOENT); the file (ENOENT, EACCES); both lists up to their null pointers (EFAULT); how much the path and the pointers alone take (E2BIG); the strings, from the environment's last back to the first argument (EFAULT, E2BIG); what is in the file (ENOEXEC); and memory for the new program (ENOMEM).
+- **How much fits.** All strings with their zeros, the path with its zero, and 8 bytes for each string may be a quarter of the soft stack limit, but never less than 128 KiB or more than 6 MiB. That is 2 MiB for the usual 8 MiB. With a limit below 128 KiB, the strings, the path and 8 zeros also have to fit into its whole pages, of which there is always one *(real Linux; no man page says so)*. A program without arguments gets an empty one, and that counts too. The null pointers at the ends don't count. A single string may have 128 KiB with its zero, and Linux doesn't look at the byte behind that. Nothing here depends on the control thread's buffer, because the strings are copied 512 bytes at a time.
+- **The strings are read twice,** to count them and to copy them. If they change in between, the new program finds others, but no more bytes than were counted, and each string ends. So a program can't harm the kernel that way, and no memory is needed for them.
+- **A long one gives way.** The usual 2 MiB can be 232,996 empty strings, and they take three walks: to count them, to measure them and to copy them. The kernel isn't preempted, so `Steps` in `load.rs` counts pieces of at most 512 bytes and breathes after every 256 of them. A kill is heard there. The launch of a large program does the same. It doesn't breathe after each piece, because whoever breathes gives its CPU away, perhaps to a program that computes.
+- **What a new program finds:** its registers are 0 but for `sp`, and so are its thread pointers and vectors. The floating-point control words are as at a start. A caught signal has its default action again, an ignored one stays ignored, and all lose their flags, restorers and masks. There is no alternate stack, and the robust list is empty. The signals that are held back stay so, and so do the limits, the umask, the numbers in the family and every descriptor without close-on-exec, even above the limit. `LinuxThread::begin_again` names every part of a thread and a process, and says what becomes of it. So whoever gives a part something new decides there: what waits for a signal, the end of the heap, the place that `set_tid_address` names, `rseq` in slice 4, and the signal that a parent hears (it's SIGCHLD again after an exec: execve(2)).
+- **The new stack's length doesn't go by the limit yet,** as for a launch: #4669. Linux ends a program with SIGSEGV if it needs more than a tiny limit allows, and here it runs.
+- **A difference on purpose: ENOEXEC where Linux ends the program.** Linux lets go of the old program before it has looked at all of a file. Some files stop it after that, and then nobody is left who could hear of an error, so it ends the process with SIGSEGV. Our loader looks at the whole file first. So `execve` says ENOEXEC, and the old program goes on. A shell may then try the file as a script. Those files have a part with more bytes in the file than in memory; a part in the kernel's half, at address 0, or at another place in its page than in the file's; no part at all; or an entry where nothing is or nothing may run.
+- **What is ENOEXEC here and runs on Linux.** These are all of them, and `program.rs` has the reasons:
 
-*Tests:* `first_program`; `an_exec_that_fails_changes_nothing`, at every allocation; `a_kill_beside_an_exec`, on each side of the commit; `an_exec_frees_the_old_space`, also when another CPU still has it. *Planted:* `ReopenForgetsAKill`, `OldSpaceStaysActive`, `HandlersSurviveAnExec`.
+  | Ordinary files | |
+  |---|---|
+  | a script with `#!` | slice 3, with the paths |
+  | a program that wants an interpreter, so every dynamic one | slice 3 |
+  | a program for the 32-bit CPU of the same family | no slice has it |
 
-*Yardstick:* `first_program`; and `execpermitchurn` with `EXECPERMITCHURN_MODE=execve`, which needs a second record.
+  | Files that no ordinary linker makes | |
+  |---|---|
+  | its first bytes say 32-bit or big-endian, and all the rest is as it should be | Linux doesn't look at them |
+  | more than 73 program headers | 6.12 refuses them too, and 7.0 runs up to 1,170 |
+  | two parts that share a page or have the same address | Linux gives the page the rights of the last one |
+  | a part that goes on behind the end of the file | a program that looks there gets SIGBUS: mmap(2) |
+  | an entry in the page of a part, but not in the part itself | |
+  | a part below 64 KiB | on Linux it's a setting of the machine (`vm.mmap_min_addr`) |
+  | a part above 47 bits | on Linux it depends on the CPU |
+  | it can go anywhere, and has addresses above 46 bits all the same | Linux moves its lowest part, and we add the same to all |
+
+  And the other way round, a program that can go anywhere and whose first part has nothing in the file runs here, and 6.12 kills it. For ELF files, two tests keep this list whole: `a_program_runs_here_if_it_runs_on_linux` asks Linux about one of each kind, and `a_random_program_runs_here_if_it_runs_on_linux` about 3,000 others, and fails for any difference that isn't here.
+- **ENOMEM, and not SIGSEGV or a later end,** is for a file whose parts leave no room for a stack, or that has more writable memory than the machine.
+- **Without memory, it matters whose page it was.** If the new space has none, `execve` says ENOMEM and the old program goes on. If an argument's page in the old one has none, the program ends (section 4, item 6). Both are `AccessError::NoMemory`, so no `From` may decide it: `Failed` in `exec.rs` has a case for each.
+- **It needs copies into a space that isn't active,** for the new program's first stack. That is 2.1's held copy.
+
+*Tests:* `first_program` in `a_child_becomes_another_program`; `becomes`, the same without a child; `execs`, all that is refused and which mistake wins; `fresh` and `a_new_program_keeps_what_linux_lets_it_keep`, what the next program finds. *On the fake CPU:* `a_child_becomes_another_beside_its_parent`, which sleeps in `wait4` meanwhile; `a_pipe_says_that_a_child_is_another_program`, as the libraries that start programs do it (and `a_new_program_has_the_pipe_of_the_old_one` on real Linux too); `no_memory_for_a_childs_exec`; `an_argument_goes_while_it_is_copied`, because another CPU changes its page between two walks; `an_exec_that_fails_changes_nothing`, at every allocation; `a_kill_ends_a_long_exec`, in each of its three walks, and `a_kill_ends_a_long_load`; `a_kill_beside_a_commit`, and the same in the model in every order, `model::execs`; `a_program_changes_2000_times`; `an_old_space_waits_for_every_cpu`, and `an_old_space_waits_for_the_other_cpu` on the fake CPU. *Planted:* `NarrowForgetsAKill`, `ReopenForgetsAKill`, `AnExecCantBeKilled`, `OldSpaceStaysActive`, `AnOldSpaceIsKept`, `NobodyMissesARelease`, `NobodyMissesAReopen`, `AnExecNeverReopens`, `AKilledExecKeepsItsNewSpace`, `TheKernelsOwnThreadGivesItBack`, `AnyonesSoleWillDo`, `CountingIsOneStretch`, `MeasuringIsOneStretch`, `StringsAreOneStretch`, `AProgramIsOneStretch`, `AStretchIsTooLong`, `AChildFindsNoFiles`, `TheOldOnesNeedIsRefused`, `ClosesTooEarly`, `ExecClosesNothing`, `OnlyThreeSurviveAnExec`, `AnExecForgetsTheStackLimit`, `ASmallStackHoldsAll`, `HandlersSurviveAnExec`, `NobodyIgnoresAnyMore`, `FlagsSurviveAnExec`, `TheOtherStackStays`, `AnExecHoldsNothingBack`, `ARobustListStays`.
+
+*Yardstick:* `first_program`; and `execpermitchurn` with `EXECPERMITCHURN_MODE=execve`, which needs a second record. It has Rust's standard library and asks for memory first of all, so it waits for 2.2.
 
 *Done when* both pass, with as many frames in use after 2,000 execs as after 1,000.
 
@@ -497,6 +528,7 @@ pub(crate) struct Files<S: Sys> { table: Locked<Table<S>, ObjectL, S> }
 impl<S: Sys> Files<S> {
     pub fn get(&self, at, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno>;                     // one look, and the number isn't used again
     pub fn open(&self, at, file: Ref<OpenFile<S>>, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;  // the lowest free one of these
+    pub fn open_new<const N: usize>(&self, cx, at, numbers: Numbers, make: impl FnOnce(cx, [Fd; N]) -> Result<[Descriptor<S>; N], E>) -> Result<(), E>;
     pub fn dup(&self, at, old: Fd, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;
     pub fn dup_over(&self, at, old: Fd, new: Fd, below: Limit, closes: CloseOnExec) -> Result<Fd, Errno>;        // dup2 and dup3
     pub fn close(&self, at, fd: Fd) -> Result<(), Errno>;
@@ -508,6 +540,10 @@ impl<S: Sys> Files<S> {
 
 **Each change is one hold of the lock, and its memory is there before.** So `copy_for_a_child` counts under the lock, takes memory without it, and looks again. If there are more by then, it does that once more. The first plan had `lowest_free` and `put`, and between those two another CPU could take the same number. And `dup2` in two steps could make two crosswise calls swap their files, which Linux never did.
 
+**A call that makes new files reserves their numbers first** (`open_new`, #4653), as `pipe2` does, and `open` in slice 3. A number in the table is either open or reserved. `make` gets the numbers once all of them are reserved, so EMFILE comes before anything is made. It may copy to the program, wait and fail. Then all of them get their files in one hold, which needs no memory, or all are free again. No call can forget one, because it never has more than the numbers inside `make`.
+
+What others see of a reserved number is what Linux 7.0 on x86-64 says of an `open` of a FIFO that still waits: EBADF for `close`, `fcntl` and `dup`, EBUSY for `dup2` onto it, the next free number is above it, and it is free in a child. `close_range` doesn't close it, but `CLOSE_RANGE_CLOEXEC` marks it, and its file has the mark later. *One thing is stricter than on Linux:* no child ever gets one end of a pipe without the other. On Linux 1 of 204,796 did *(by the review of #4734, by hand)*. `docs/linux.md` has it too.
+
 **The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. How long the lock is held with so many, and what may shorten that, is in #4652.
 
 *It has* `read`, `readv`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
@@ -516,9 +552,13 @@ impl<S: Sys> Files<S> {
 
 **`poll` asks the stream** (`Stream::look`), which waits for nothing. An output is writable if 4,096 bytes would go in at once, as with a pipe of Linux *(record: `pipes`)*.
 
-*Tests of the calls:* `descriptors`, compared with real Linux. And whole programs on the fake CPU, in `carrick-guest-linux/src/calls.rs`, where the host does as the test wants: `a_nonblocking_write_doesnt_wait`, `a_full_output_that_nobody_reads` (with the kernel's `BrokenLooksFull`), `an_output_closes_with_its_last_descriptor`, `a_closed_output_is_heard_beside_a_busy_program` and `a_closed_output_is_heard_before_the_cpu_sleeps` (with the kernel's `NobodyRingsForWhoLeaves`), `an_unwritten_case_is_counted`, `the_first_mistake_counts`. *Planted:* `EachPieceIsAWrite`, `NonblockingWaits`, `AnEndLeavesFilesOpen`, `PollNeverWaits`, `AnyFileIsWritten`, `DescriptorsBeforeTheFlags`, `NoSuchNumberIsNoneFree`.
+**Its list can be long:** 4 MiB for 524,288 descriptors. So the kernel's copy is in pages that may lie anywhere (`LongList`), and there is room for all of them before the first byte is copied. `poll` goes over it three times: it copies it, looks at each descriptor, and tells what it has found. After each page it breathes, so others get the CPU, and a kill ends it.
 
-*Tests of the table:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. For `close_range`: `a_range_is_closed_or_marked`, with `RangeHasNoEnd` and `CloseRangeAlwaysCloses`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInManyHolds`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
+*Tests of the calls:* `descriptors` and `manyfiles`, compared with real Linux. The second one raises its limit to 524,288, and gives `poll` a list of so many. And whole programs on the fake CPU, in `carrick-guest-linux/src/calls.rs`, where the host does as the test wants: `a_nonblocking_write_doesnt_wait`, `a_full_output_that_nobody_reads` (with the kernel's `BrokenLooksFull`), `an_output_closes_with_its_last_descriptor`, `a_closed_output_is_heard_beside_a_busy_program` and `a_closed_output_is_heard_before_the_cpu_sleeps` (with the kernel's `NobodyRingsForWhoLeaves`), `an_unwritten_case_is_counted`, `the_first_mistake_counts`. *Planted:* `EachPieceIsAWrite`, `NonblockingWaits`, `AnEndLeavesFilesOpen`, `PollNeverWaits`, `AnyFileIsWritten`, `DescriptorsBeforeTheFlags`, `NoSuchNumberIsNoneFree`, `NobodyOpensMoreThanAtFirst`.
+
+*Tests of a long list:* `manyfiles`, `no_memory_for_a_long_list`, and `a_kill_ends_a_long_poll_while_it_copies`, `a_kill_ends_a_long_poll_while_it_looks` and `a_kill_ends_a_long_poll_while_it_tells` in `carrick-ladder/tests/long_calls.rs`. *Planted:* `AListEndsAt2MiB`, `ALongListIsCutShort`, `ALongListNeverBreathes`.
+
+*Tests of the table:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. For `close_range`: `a_range_is_closed_or_marked`, with `RangeHasNoEnd` and `CloseRangeAlwaysCloses`. For reserved numbers: `a_reserved_number_is_nobodys`, `two_numbers_or_none`, `a_reserved_number_needs_no_more_memory`, `the_second_number_is_the_lowest_too`, and where two CPUs meet, `an_undone_call_closes_no_strangers_file` and `a_child_gets_both_files_or_none`, with `AReservationIsALook`, `CloseTakesAReservedNumber`, `DupCoversAReservedNumber`, `ACopyHidesWhatWasReserved`, `NobodyMarksAReservedNumber`, `AReservedNumberIsLost`, `NoNumberIsHeardOfLate`, `FillNeedsMemory` and `FillsOneByOne`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInManyHolds`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
 
 *Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` and `null` before that. That one needs no pipe and no child.
 
@@ -527,12 +567,12 @@ impl<S: Sys> Files<S> {
 *Files:* `carrick-linux-abi/src/program.rs`, `carrick-guest-linux/src/{load,start,signal}.rs`, `carrick-kernel/src/{random,control}.rs`.
 
 - **A program that can go anywhere** (`static-pie`): the loader picks its place. All 32 listed programs for x86-64 that have a C library are of this kind, and none of those for arm64 is *(their headers)*. The place is 2^46 higher than the file says, in every run. The program sees to the addresses in its own memory itself.
-- **The first stack** gets what getauxval(3) lists and a static program needs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_BASE`, `AT_PAGESZ`, `AT_RANDOM`, `AT_EXECFN`, `AT_SECURE`, `AT_HWCAP` and the user and group ids. `AT_EXECFN` comes with F5, which keeps the path of the program's file. `AT_HWCAP` is what CPUID says too, and on arm64 it waits for #4711, which decides what a program sees of its CPU there. The stack is one mapping of 8 MiB whose pages come when touched, so it never has to grow.
+- **The first stack** gets what getauxval(3) lists and a static program needs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_BASE`, `AT_PAGESZ`, `AT_RANDOM`, `AT_EXECFN`, `AT_SECURE`, `AT_HWCAP` and the user and group ids. `AT_EXECFN` is the path of the program's file, just as whoever started it wrote it. `AT_HWCAP` is what CPUID says too, and on arm64 it waits for #4711, which decides what a program sees of its CPU there. The stack is one mapping of 8 MiB whose pages come when touched, so it never has to grow.
 - **Calls that a program makes before `main`:** `arch_prctl`, through `Cx::extra`; `set_tid_address`, whose answer is a number of F4's; `set_robust_list`, `get_robust_list`, `sigaltstack`, `rt_sigaction` and `rt_sigprocmask`, which remember; `prlimit64`, `uname`, `getrandom`, `umask`. A fork copies what is remembered, but for pending signals (fork(2)), the robust list, and the place that `set_tid_address` names. Real Linux says so, in `a_child_begins_with_what_its_parent_said` in `carrick-linux-abi` and in `a_child_begins_as_its_parent_is`.
 - **A call about another process is an unwritten case,** also about a parent, a child, or nobody at all: `prlimit64` and `get_robust_list`. The family knows who is called so, but only 2.7 can find the process by its number. A process may name itself.
 - **For SIGCHLD only the default action is written.** A handler for it, ignoring it, and `SA_NOCLDWAIT` are unwritten cases, until 2.7 sends that signal and 2.6 lets such children leave nothing behind. Otherwise a handler would never run, or a wait would find a child that Linux has lost already, and nobody would count that.
 - **`rseq` stays unwritten,** so it answers ENOSYS, as if its feature were off, and is counted. After a thread has registered, Linux writes the CPU's number into its memory each time it moves, and ends short pieces of code early. A call that only remembered would promise that and not do it. It comes whole in slice 4, with the threads that need it.
-- **A limit that a program sets has to hold.** So `prlimit64` can lower or raise one only if somebody goes by it, or if there is nothing yet that it counts. For CPU time, data, address space and the number of processes, a change is unwritten until somebody counts them. A new stack limit is for the next `execve`: a program's own stack is 8 MiB long whatever the limit says. Every program is one without `CAP_SYS_RESOURCE`, so a hard limit never goes up.
+- **A limit that a program sets has to hold.** So `prlimit64` can lower or raise one only if somebody goes by it, or if there is nothing yet that it counts. For CPU time, data, address space and the number of processes, a change is unwritten until somebody counts them. A new stack limit says how many strings the next `execve` takes: a program's own stack is 8 MiB long whatever the limit says. Every program is one without `CAP_SYS_RESOURCE`, so a hard limit never goes up.
 - **`uname` says that this is carrick:** Linux, `6.12.0-carrick`, `#1 SMP`, on the host `carrick`, without a domain. It's different from every Linux on purpose, and `start.rs` is the only place that has the release.
 - **The command buffer has 1 MiB,** and not the 2 MiB of D7 (section 4, item 9). So the kernel needs 3 MiB at its start, because the buffer begins at a multiple of its length.
 
@@ -544,7 +584,7 @@ impl<S: Sys> Files<S> {
 
 *Tests of what is remembered,* each on real Linux and on carrick: `an_action_is_remembered`, `a_mask_is_remembered`, `another_stack_is_remembered`, `a_robust_list_is_remembered`, `a_limit_is_remembered`, `a_umask_is_remembered`, `a_program_hears_that_this_is_linux`. *Planted:* `AnySignalCanBeHeldBack`, `ABlockForgetsTheOthers`, `EveryActionFlagIsKept`, `AnyStackIsLongEnough`, `AFullStackIsInUse`, `TheStackInUseCanChange`, `HowIsAlwaysRead`, `SoftAboveHard`, `AnybodyRaisesALimit`, `ALimitThatNobodyHolds`.
 
-*Yardstick:* `getrandomflags`, `rlimitresource`, `rlimitroundtrip`, `nofiledefault`, `robustlist`, `dsrconstantpool`, `syscallregpreserve`, `mailboxregs`, `nativex18`, `ctrel0`. Then those that waited for a C library: 2.1's, 2.2's and 2.3's, and with F4 `forkcow`, `forkheapalloc`, `forkhighva`, `clonestack`, `exitstatus127`, `budget_two_proc`, `waitexitstorm` and `execpermitchurn`.
+*Yardstick:* our `getrandom`, `prlimit64` and `robust_list`, and `rlimitroundtrip`, `nofiledefault`, `dsrconstantpool`, `syscallregpreserve`, `mailboxregs`, `nativex18`, `ctrel0`. Then those that waited for a C library: 2.1's, 2.2's and 2.3's, and with F4 `forkcow`, `forkheapalloc`, `forkhighva`, `clonestack`, `exitstatus127`, `budget_two_proc`, `waitexitstorm` and `execpermitchurn`.
 
 *Done when* all of these pass on both machines.
 
@@ -633,7 +673,7 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_copy_into_the_last_page` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
 
-*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* what a byte there and back costs, in 2.10. On one CPU nobody has to be woken from idle. On several, a turn wakes the other side before it's given back, so the woken one may find the turn taken and sleep once more.
+*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `getppid`, `pipes`, `pages` and `sleepers`. *Exact:* what a byte there and back costs, in 2.10. On one CPU nobody has to be woken from idle. On several, a turn wakes the other side before it's given back, so the woken one may find the turn taken and sleep once more.
 
 `the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does.
 
@@ -683,7 +723,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 | 22, 23 | What a fork's child has of its parent's settings. For the blocked signals and what waits: `ChildInheritsWhatWaits` | 2.4, and 2.7 for signals |
 | 9 | A group keeps its leader's number | Slice 5, in `Known::is_free` |
 
-*Yardstick:* `waitpgid`, and our `exitfork`, `subshell` and `init`. *Done when* `exitfork` and `subshell` pass a thousand times on each machine, with 2 and with 4 CPUs.
+*Yardstick:* our `wait4`, `exitfork`, `subshell` and `init`. *Done when* `exitfork` and `subshell` pass a thousand times on each machine, with 2 and with 4 CPUs.
 
 ### 2.7 Signals that kill (D)
 
@@ -734,6 +774,8 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 ### 2.10 The storm, the counts, and Docker (A, and the director)
 
+*`sched_yield` came first.* It is `Cx::give_way`. `pipes`, `sleepers` and `exitfork` call it while they wait for something that another process has to do. If it did nothing, they would keep the CPU from that process until slice 4 brings time slices. Two loops like that at once had both CPUs of a small machine for ever (#4794). `a_yield_costs_exactly_this` counts the switches on one CPU. *Planted:* `AYieldKeepsTheCpu`.
+
 *Files:* `carrick-ladder/tests/ladder.rs`, `src/bin/against-docker.rs`.
 
 | Test | What it shows |
@@ -744,6 +786,25 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | the counts below, on one CPU and on two |
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
+
+**The storm has to be one.** A storm that is too small for two CPUs to do anything at the same moment shows nothing, and passes. So the test counts its meetings. Two calls meet if one of them has the kernel's lock at the moment when the other one wants it. The kernel has one lock under all its spinlocks, so then both have begun, neither is over, and two CPUs of the host really run. That two calls overlap in time isn't enough: on a host with one CPU they do that too, and there the test refuses to run.
+
+Whoever takes the lock in a checked build says which CPU it is and how many notes that one has made. A CPU that finds the lock taken notes both in its trace ring. Which calls those were follows from the other notes of the two, without looking at a clock: each CPU notes when a program leaves for the kernel, from where, and when it goes on. `storm` makes each kind of call from one place, and `storm places` says which. What a CPU does between two threads belongs to no call. The kernel that ships has none of this.
+
+On four CPUs, one storm begins after the other until two exits, two forks, a fork and an exit, a wait and an exit, and a wait and a fork have each met a thousand times. Two waits may never meet, because only process 1 waits. If a program doesn't end, the test says in which call each thread was last, and what the CPUs did.
+
+`storm` has 2,000 children in four kinds: one ends, one leaves an orphan to process 1, one is killed, and one becomes another program. Process 1 knows them by the numbers that `fork` gave it, and each has to end with its own code. After every 32 it waits until nobody is left, so that an end that nobody heard can't be made good by the next one. The first two kinds run now (`storm-exit-orphan`), and the others join with `kill` and `execve`.
+
+| Row of section 5 | In the storm |
+|---|---|
+| 12, 14 | counted, and each status has to reach the right parent |
+| 13 | it happens, but looks like any other fork and exit |
+| 5, 18, 21 | they happen, and nobody counts them |
+| 9, 11, 15, 16, 17, 19, 20 | not before `kill` and `execve` join. Then those have to meet too |
+| 10, 25 | never: process 1 is the last to end |
+| the others | they need two CPUs in one process, or have tests that arrange them |
+
+*Planted:* `TwoSwapTheirEnds`, `EveryWaitSays1`, `AnEndIsntSeen`, `OrphansComeBeforeTheirParentGoes`, `TheLastOneStillHasTheLock`, and for the counting itself `ANewChildForks`, `SleepersAreStillAtIt`, `WhoeverHasTheLockIsInACall` and `AStormBeginsWithTheLastOne`.
 
 **How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. So far a child can only exit. Each other kind of end joins with its piece.
 
@@ -763,7 +824,8 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 - *The 13 frames:* the child's first page table and four lists of its pages, six more tables on the way to its code and to its stack, a page for the byte in the pipe, and one copy of the stack page that both write to. All of them come back.
 - *A byte's 2 frames:* an empty pipe has no page, so each byte brings one, and whoever reads it gives it back.
 - *Neither asks the host for anything.* A fork takes one kernel stack, and gives it back.
-- *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte. All the rest is exact there too.
+- *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte there and back. All the rest is exact there too.
+- *On any number of CPUs* no machine ever wakes a CPU more often than one takes a thread, and none calls the host more often than it has a request. The host counts those calls too, and both must have the same number. How many wakes there are still depends on who is faster, because a CPU that hasn't gone to sleep yet needs none. So the row `a_sleeping_cpu_is_woken_once` waits until a CPU surely sleeps, and wants exactly one wake for one thread, 10,000 times. *Planted:* `EachWakeTwice`, `ABellIsntCounted`, `RingsForNothing`.
 
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 
@@ -774,7 +836,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | Program | Doubt | Now |
 |---|---|---|
 | `execpermitchurn` | It passed without ever calling `execve`, because that needs an environment variable | It has two cases, with the variable and without |
-| `nofiledefault`, `rlimitresource` | They print limits, so they pass only if carrick's fixed limits are those of the record | They stay. The record has carrick's limits, and `surroundings` checks each of them |
+| `nofiledefault` | It prints limits, so it passes only if carrick's fixed limits are those of the record | It stays. The record has carrick's limits, and `surroundings` checks each of them |
 | `ctrel0`, `forkfpregs` | They built only for arm64 | `forkfpregs` asks on both. `ctrel0` is about arm64's own registers and stays |
 | `syscallregpreserve`, `mailboxregs`, `nativex18` | On x86-64 they printed "not applicable" and proved nothing | They are for arm64 only, and there is no x86-64 build |
 | `forkaltstack` | It repeated `wait4` for as long as that failed. With a wrong `wait4` it would hang, and not fail | It asks once, and says how the child ended. So do `forkhighva` and `forkfpregs`, which did the same |
@@ -837,9 +899,9 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **11** | A child killed before its first instruction | It ends as any other, and gives everything back | Real: F3 |
 | **12** | Exit beside `wait4` | The status arrives once, whichever comes first | The gate's own models cover the wait. Real: F4 |
 | **13** | A child that ends before its parent's `fork` has returned | The parent can wait for it | Real: F4 |
-| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. In every order of the holds: `two_that_leave_at_once`. Real: `exitfork`, `subshell`, `inherits` |
+| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | Two exits, in every order of the holds: `two_that_leave_at_once`. **Missing:** an exit beside a fork or a wait of a relative meets only by chance, and `storm` counts how often. Fake: `a_crowd_that_forks_is_killed`. Real: `exitfork`, `subshell`, `inherits`, `storm`. A model of three processes under `FamilyL` would have every order (below) |
 | **15** | A kill beside a wait that takes the child's number | The signal goes to the old process or to nobody, never to a new one with its number | Real: 2.7. `kill` turns the number into a `Ref` once, under `FamilyL` |
-| **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1. Real: F5 |
+| **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1, in every order: `model/execs.rs`. Real: F5, `a_kill_beside_a_commit` |
 | **17** | Exec beside a CPU that still has the old space | The old pages stay until that CPU has let go | Fake, Real: F5 |
 | **18** | The last writer closes as the reader falls asleep | The reader wakes and finds the end | Fake, Real: 2.5. The close is an errand on the *writer's* CPU |
 | **19** | A signal at each moment of a blocked call | It is heard at once | `carrick-sync`'s models have the wait. Real: 2.7 |
@@ -850,7 +912,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
 | **25** | Process 1 ends as another parent leaves it an orphan | The orphan goes to process 1 while that one can still give it on, or it belongs to nobody. Its number comes back either way | In every order of the holds: `two_that_leave_at_once`. Planted: `LeavesAfterItsLastLook`, which leaves in a hold of its own after the last look. Fake: `a_crowd_that_forks_is_killed` meets it only now and then |
 
-**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit` and `end` over loom's platform, and later the family code too, with small numbers: three processes, one fork, one exit, one kill. It is `carrick-kernel/src/model/`, and has 9 and 10. The shipped code needed no trait for that: the model gives it a small CPU and a scheduler, and `carrick-mem`'s own memory. *14 needs Linux's family,* which is in a crate that the model can't use, because that one builds on the kernel. Until 14 is there, the model has a small family of its own, `model/family.rs`, and what that notices says nothing about Linux's. With 14 comes the shipped `family.rs`, compiled into the model by its path, as `carrick-sync`'s loom machine is already.
+**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit` and `end` over loom's platform, and later the family code too, with small numbers: three processes, one fork, one exit, one kill. It is `carrick-kernel/src/model/`, and has 9, 10 and 16. The shipped code needed no trait for that: the model gives it a small CPU and a scheduler, and `carrick-mem`'s own memory. *14 needs Linux's family,* which is in a crate that the model can't use, because that one builds on the kernel. Until 14 is there, the model has a small family of its own, `model/family.rs`, and what that notices says nothing about Linux's. With 14 comes the shipped `family.rs`, compiled into the model by its path, as `carrick-sync`'s loom machine is already.
 
 ### 5.1 Which locks are held together
 
@@ -871,7 +933,17 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
 | `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
 
-All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`.
+All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. If the container is ending, `CpuL` is the fourth, because the parent is killed right there (`Census::tell`).
+
+**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `SizeL` 12, `LayoutL` 20, `FrontL` 70, `TablesL` 80, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
+
+| Held | Taken under it | By whom | For what |
+|---|---|---|---|
+| `PositionL` | `SizeL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
+| `SizeL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
+| `LayoutL` | `FrontL`, `TablesL`, `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | the pages and their entries. A fork and an unmapping also take memory for their lists |
+| `FrontL` | `TablesL` | every change of a page | the page and its entry change in one hold. With #4710 (2.2) `FrontL` goes, and `LayoutL` alone guards the pages |
+| `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object. With the clock, only test kernels do that yet |
 
 **Five orders that would be wrong, and what is done instead:**
 

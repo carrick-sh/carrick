@@ -366,7 +366,12 @@ unsafe impl Arch for Arm64 {
         for (entry, page) in entries[first..].iter().zip(pages) {
             entry.store(page.start().0 | KERNEL | pte::VALID, Relaxed);
         }
-        arm::finish_flush(); // so that every CPU's next look finds them
+        // So that every CPU's next look finds the stack. These entries are ours, so our barrier is enough: see
+        // `publish_entries`. The table's own entry may be another CPU's that hasn't come to its barrier yet. But we have read
+        // it, before this barrier, and no later look of this CPU can miss what it has read. That is our own reasoning: we know
+        // of no sentence in the manual that says so. Any other CPU gets the stack's address from the thread's record, under
+        // the kernel's lock, so it looks only after all of this.
+        arm::finish_flush();
         let lowest = lowest(place);
         // SAFETY: mapped above with nothing below it, and `place` is the caller's.
         (unsafe { KernelStack::new(lowest) }, spare)
