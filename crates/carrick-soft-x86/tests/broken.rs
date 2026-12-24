@@ -334,12 +334,9 @@ fn a_panic_between_two_blocks() {
                         clock.stopped.store(false, SeqCst);
                         drop(session);
                         clock.stopped.store(true, SeqCst);
-                        drop(write_guest_bytes(
-                            cpu.context_mut(),
-                            &mut its,
-                            data,
-                            &[0; 2],
-                        ));
+                        let ctx = cpu.context_mut();
+                        let end = write_guest_bytes(ctx, &mut its, data, &[0; 2]);
+                        unreachable!("the clock let it through: {end:?}");
                     }
                     Between::TheEnd => drop(session),
                 }
