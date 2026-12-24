@@ -28,4 +28,21 @@ case "$(uname -m)" in
 arm64 | aarch64) planted="$arm" ;;
 esac
 export RUSTFLAGS="$planted"
+# Only to prove #4869, and never to land.
+if [ $# = 0 ]; then
+    five() {
+        for i in 1 2 3 4 5; do
+            code=0
+            env ${1:+CARRICK_PLANTED="$1"} cargo test --locked -p "$2" --test "$3" "$4" -- --exact || code=$?
+            echo "PROOF ${1:-nothing} $4 $i: exit $code"
+        done
+    }
+    for plant in "" carrick_cpu_x86::BootLoadsNoTable; do
+        five "$plant" carrick-bare kvm x86_every_cpu_starts_with_a_table
+    done
+    for plant in "" carrick_mem::PlacesGoBeforeTheFlush; do
+        five "$plant" carrick-ladder fake_memory a_place_is_taken_until_the_flush_is_over
+    done
+    exit 1
+fi
 exec cargo run --locked -p carrick-ladder --bin mistakes -- "$@"
