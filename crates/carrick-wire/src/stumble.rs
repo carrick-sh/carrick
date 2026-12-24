@@ -457,7 +457,11 @@ impl Stumbling {
         match self.how.load(Relaxed) {
             Spots::NOWHERE => false,
             // The control thread comes there again, for its next command.
-            Spots::AT => word == at && self.now_it_is(Spots::AT, Spots::NOWHERE),
+            Spots::AT => {
+                let its =
+                    word == at && (place.is_of_a_launch() || !crate::wrong!(OnlyLaunchesStumble));
+                its && self.now_it_is(Spots::AT, Spots::NOWHERE)
+            }
             Spots::FROM => {
                 word == at && self.now_it_is(Spots::FROM, Spots::OFTEN.saturating_add(1))
             }

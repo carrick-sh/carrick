@@ -714,7 +714,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 ```
 
 - **One machine runs a program again and again.** Each launch stumbles at another place.
-- **A place has a name, and no number.** An answer of the host can come sooner or later, and then a count of all places says something else. What a thread asks for in its 5th call doesn't depend on that. So a place that a run never reaches is rare, and then the program must do what it does on Linux.
+- **A place has a name, and no number.** An answer of the host can come sooner or later, and then a count of all places says something else. What a thread asks for in its 5th call doesn't depend on that. With one CPU each place has to come up again when its turn comes, and the test fails if one doesn't, because then it would try nothing. With two CPUs it depends on who is faster. There a place is missing now and then, and the program must do what it does on Linux.
 - **The kernel makes the list.** It notes each place, and each *kind* of place: who, which call or fault, which step. A new program needs no word from anybody.
 - **`WaitOnce`:** the thread joins the queue though it could go on, others run, and then the gate's own rule grants it. The output must be the same as ever. Whoever takes the lock next lets it go on, so nobody else can see the wait.
 - **`NoMemory`:** the kernel notes who stumbled, whose page was missing, who was ended, and which call said ENOMEM. What may come of a place follows from its name:
@@ -736,7 +736,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 - **`try_now` is left out,** though D3 names it. Its "no" is an answer that a program sees, such as `wait4` with `WNOHANG`. So only programs that go on asking can take it, and `exitfork` is one. `wait_any` has no hook either. So far only its own tests use it.
 - **What runs out and isn't memory** has no hook: the numbers of threads, streams and requests, and the addresses for stacks.
 
-*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`, `GrantOutsideLock`.
+*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `OnlyLaunchesStumble`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`, `GrantOutsideLock`.
 
 *Done when* both tests pass, on KVM in each pull request and on the m4. If that takes too long, every place runs at night and a sample from a printed seed in the pull request.
 
