@@ -20,4 +20,6 @@ carrick_wire::mistakes! {
     NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
     /// A child has ended, and that ends its parent's wait. A signal has come to the parent just then, and nobody ever looks at it.
     AWaitForgetsTheSignal => ["carrick-ladder a_signal_comes_just_after_a_wait" says "how the parent ended"];
+    /// A program lets others go first, and none of them does.
+    AYieldKeepsTheCpu => ["carrick-ladder a_yield_costs_exactly_this" says "100 rounds of yield on 1 CPUs"];
 }

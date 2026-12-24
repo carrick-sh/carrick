@@ -109,6 +109,7 @@ These work:
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
+| `sched_yield` | both | All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside |
 | `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
 | `exit` | both | All of it. A process has only one thread |
 | `exit_group` | both | All of it |

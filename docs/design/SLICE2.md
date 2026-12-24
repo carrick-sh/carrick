@@ -794,6 +794,9 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 ### 2.10 The storm, the counts, and Docker (A, and the director)
 
 *Files:* `carrick-ladder/tests/ladder.rs`, `tests/forms.rs`, `src/forms.rs`, `src/bin/against-docker.rs`.
+*`sched_yield` came first:* it is `Cx::give_way`, and `storm` needs it. A grandchild asks for its parent again and again until that one has ended, and calls `sched_yield` in between. If two such parents wait for a CPU, their children would have both CPUs of a small machine for ever, until slice 4 brings time slices. `a_yield_costs_exactly_this` counts the switches on one CPU. *Planted:* `AYieldKeepsTheCpu`.
+
+*Files:* `carrick-ladder/tests/ladder.rs`, `src/bin/against-docker.rs`.
 
 | Test | What it shows |
 |---|---|
