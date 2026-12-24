@@ -761,6 +761,10 @@ pub enum Where { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
+**How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. So far a child can only exit. Each other kind of end joins with its piece.
+
+`COUNT` doesn't see what the host still has to do. A stream whose `Close` it hasn't answered is still out. So no program with a pipe or a file may end just before a count. Here the parents live until the last one, and the toy's own output stays in the machine's own process, where the answer comes before the CPU sleeps. The kernel that ships has no `COUNT` and nothing that it needs, and a test looks at that file. Whether ends and forks really met is for `storm` to say, not for this test.
+
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 
 ### 3.4 Programs on the list that I doubted

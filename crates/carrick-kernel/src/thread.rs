@@ -9,7 +9,7 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
     ObjectL, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Racy, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -282,6 +282,19 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
+    }
+    /// What is out of the kernel's memory, if nobody but this thread does anything just now: every other CPU sleeps, and no
+    /// thread waits for one. Otherwise `None`, because somebody may be in the middle of something. So a test can say that a
+    /// program that goes on has left nothing behind (CLEAN). The caller's own is in it too.
+    ///
+    /// It can't see what the host still has to do. A program has ended, and the host hasn't answered yet that one of its
+    /// streams is closed: then that stream is in it, and so are its pages. Whoever compares two of these sees to it that no
+    /// program with a pipe or a file has ended just before.
+    ///
+    /// Only for a test, so the kernel that ships doesn't have it, and stops.
+    pub fn out_if_alone(&mut self) -> Option<Out> {
+        let checks = self.kernel().sched.checks.as_ref();
+        (must(checks, "only a checked build counts").out_if_alone)(&mut self.at)
     }
     /// Says whether the new program may run.
     fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {

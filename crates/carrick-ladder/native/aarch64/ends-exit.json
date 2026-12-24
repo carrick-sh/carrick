@@ -1,0 +1,19 @@
+{
+  "program": "ends",
+  "arch": "aarch64",
+  "program_sha256": "5f8dad6338d35ae39fcb4a358358e6b2a8baef7ba0e54a1462711b0075d58162",
+  "args": [
+    "exit",
+    "2000"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 41,
+  "stdout_sha256": "0c79fe0f834ed2550aab0bf7b535cfdf0a06f617dc799a10de5cbe11a8ef273a",
+  "stdout": "children that ended as they should: 2000\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413"
+}

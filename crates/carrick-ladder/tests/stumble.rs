@@ -440,11 +440,13 @@ fn without_memory(call: Call) -> &'static [Came] {
 }
 /// How a program ends once it has lost a child or a call has said ENOMEM: these codes, as its source says. All others end with
 /// 1.
-const AFTER: [(&str, &[u32]); 5] = [
+const AFTER: [(&str, &[u32]); 6] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[0, 1]),
     ("null", &[0]),
     ("pingpong", &[0, 1]),
+    // It counts the children that have ended as they should.
+    ("ends-exit", &[0, 1]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts.
     ("inherits", &[0, 1]),
     ("subshell", &[0, 1]),
