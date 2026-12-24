@@ -764,7 +764,13 @@ fn hold_things(cx: &mut Cx) {
         let keys = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|e| *e.0));
         assert_eq!(keys, [below, above]);
     }
-    drop(map);
+    // Half of it comes one by one, and what is left goes with the rest.
+    let mut apart = map.into_iter();
+    for want in (0..KEYS / 2).filter_map(|key| value(key, there[key])) {
+        let next = apart.next().map(|t| t.0);
+        assert_eq!(next, Some(want), "a map that comes apart loses something");
+    }
+    drop(apart);
     assert_eq!(all.load(Relaxed), 0);
     cx.drain();
 

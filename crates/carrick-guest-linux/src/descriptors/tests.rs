@@ -108,13 +108,6 @@ fn close_for_exec(at: &mut At<'_, Top>, files: &Files<Fake>) {
         next = files.close_for_exec(at, first)
     }
 }
-/// The same for the end of a process.
-fn close_all(at: &mut At<'_, Top>, files: &Files<Fake>) {
-    let mut next = Some(Fd::STDIN);
-    while let Some(first) = next {
-        next = files.close_all(at, first)
-    }
-}
 /// One hold of a fork's copy, in which it gets so many descriptors at most.
 fn piece(at: &mut At<'_, Top>, copying: &mut Copying<'_, Fake>, n: usize) -> Option<Files<Fake>> {
     copying.missing = n;
@@ -266,7 +259,7 @@ fn the_lowest_free_number() {
             // A number that isn't open comes before none that is free.
             let missing = files.dup(at, fd(16), from(0), KEEPS);
             assert_eq!(missing, Err(Errno::EBADF));
-            close_all(at, &files);
+            drop(files.close_all(at));
             assert_eq!(files.get(at, fd(0)).err(), Some(Errno::EBADF));
         })
     })
@@ -364,7 +357,7 @@ fn a_copy_of_very_many() {
             };
             let at_least = (MANY as usize).div_ceil(AT_ONCE);
             assert_eq!(holds, at_least, "too many are copied in one hold");
-            close_all(at, &files);
+            drop(files.close_all(at));
             let want: Vec<_> = (0..MANY).map(|n| (n, 0)).collect();
             for child in [child, same] {
                 assert_eq!(names(at, &child, &all), want);
@@ -482,7 +475,7 @@ fn two_never_get_one_number() {
             });
             if let Some(ours) = ours {
                 assert_eq!(ours, Ok(fd(2)), "both got one number");
-                close_all(at, &shared)
+                drop(shared.close_all(at))
             }
         })
     })
@@ -528,7 +521,7 @@ fn two_that_dup_crosswise() {
             let both = in_the_middle(cpu, &meeting, at, |at| over(at, 0, 1), |at| over(at, 1, 0));
             if both.is_some() {
                 assert_eq!(names(at, &shared, &all), [(0, 1), (1, 1)], "one file twice");
-                close_all(at, &shared)
+                drop(shared.close_all(at))
             }
         })
     })
@@ -594,7 +587,7 @@ fn each_fork_has_its_own_number() {
             for copying in [&mut stays, &mut next, &mut last] {
                 assert!(piece(at, copying, 16).is_some())
             }
-            close_all(at, &files);
+            drop(files.close_all(at));
             drain(at)
         })
     })
@@ -761,7 +754,7 @@ fn a_file_on_the_move_is_in_every_copy() {
                 }
                 come(&meeting);
                 if cpu == 0 {
-                    close_all(at, &shared)
+                    drop(shared.close_all(at))
                 }
             })
         },
@@ -797,7 +790,7 @@ fn two_cpus_with_one_table() {
             if cpu == 0 {
                 let first = shared.get(at, fd(0)).expect("open");
                 assert_eq!(names(at, &shared, &[first]), [(0, 0)]);
-                close_all(at, &shared)
+                drop(shared.close_all(at))
             }
         })
     })
@@ -886,7 +879,7 @@ fn no_memory_for_a_descriptor() {
                 assert_eq!(files.set_closes_on_exec(at, fd(0), CLOSES), Ok(()));
                 close_for_exec(at, &files);
                 assert_eq!(files.close(at, fd(1)), Ok(()));
-                close_all(at, &files);
+                drop(files.close_all(at));
             });
         })
     })
@@ -1027,7 +1020,7 @@ fn an_undone_call_closes_no_strangers_file() {
                     assert_eq!(undone, Err(Errno::EFAULT));
                     assert!(shared.get(at, fd(2)).is_ok(), "the stranger's file");
                     assert_eq!(shared.dup(at, fd(2), from(0), KEEPS), Ok(fd(0)));
-                    close_all(at, &shared)
+                    drop(shared.close_all(at))
                 } else {
                     come(&meeting);
                     for n in [0, 1] {
@@ -1142,7 +1135,7 @@ fn a_child_gets_both_files_or_none() {
                     });
                     assert_eq!(done, Ok::<_, Errno>(()));
                     assert!(met.get(), "nobody met");
-                    close_all(at, &shared)
+                    drop(shared.close_all(at))
                 } else {
                     come(&meeting);
                     let child = shared.copy_for_a_child(at).expect("memory");
@@ -1259,8 +1252,8 @@ fn no_hold_is_long() {
                 )
             });
             short(at, "an end", |at| {
-                close_all(at, &files);
-                close_all(at, &child)
+                drop(files.close_all(at));
+                drop(child.close_all(at))
             });
         });
     })
@@ -1345,7 +1338,7 @@ fn how_long_the_lock_is_held() {
                 (0..OFTEN).for_each(|_| dup_and_close(at, 0, 1));
                 start.elapsed() / OFTEN
             });
-            close_all(at, &files);
+            drop(files.close_all(at));
             drain(at)
         }
     });

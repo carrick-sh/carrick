@@ -566,19 +566,49 @@ fn turn_left<K, V, S: Sys, A: About<K, V>>(mut entry: Owned<K, V, S, A>) -> Owne
     top
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
-    /// One by one. While the top has a left side, that goes on top of it.
     fn drop(&mut self) {
-        let mut tree = self.top.take();
-        while let Some(mut entry) = tree {
+        drop(Apart(self.top.take()))
+    }
+}
+impl<K: Ord, V, S: Sys, A: About<K, V>> IntoIterator for Map<K, V, S, A> {
+    type Item = V;
+    type IntoIter = Apart<K, V, S, A>;
+    fn into_iter(mut self) -> Apart<K, V, S, A> {
+        Apart(self.top.take())
+    }
+}
+/// A map that is taken apart, from its lowest key on. That needs no search, and only a few steps for each. So whoever has very
+/// many to drop can do something else in between. What is left goes with this.
+pub struct Apart<K: Ord, V, S: Sys, A: About<K, V> = ()>(Tree<K, V, S, A>);
+impl<K: Ord, V, S: Sys, A: About<K, V>> Apart<K, V, S, A> {
+    /// While the top has a left side, that goes on top of it.
+    fn lowest(&mut self) -> Tree<K, V, S, A> {
+        let mut top = self.0.take()?;
+        S::step();
+        while let Some(mut left) = top.left.take() {
             S::step();
-            tree = match entry.left.take() {
-                Some(mut left) => {
-                    entry.left = left.right.take();
-                    left.right = Some(entry);
-                    Some(left)
-                }
-                None => entry.right.take(),
+            let between = left.right.take();
+            if !wrong!(ComingApartLosesASide) {
+                top.left = between
             }
+            left.right = Some(top);
+            top = left
+        }
+        self.0 = top.right.take();
+        Some(top)
+    }
+}
+impl<K: Ord, V, S: Sys, A: About<K, V>> Iterator for Apart<K, V, S, A> {
+    type Item = V;
+    fn next(&mut self) -> Option<V> {
+        let (entry, _memory) = self.lowest()?.apart();
+        Some(entry.value)
+    }
+}
+impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Apart<K, V, S, A> {
+    fn drop(&mut self) {
+        while let Some(entry) = self.lowest() {
+            drop(entry)
         }
     }
 }

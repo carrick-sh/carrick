@@ -1,7 +1,7 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
     Brought, LinuxRegs,
-    descriptors::OpenFile,
+    descriptors::{Closing, OpenFile},
     door, exec,
     family::{Families, Member},
     files,
@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Fd, Features, File, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, Doing, End, PersonalityName, StartError, must, stop, wrong};
@@ -308,14 +308,11 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             member.leaves(&mut last.at(), how)
         }
         // It may have half a million, so others have a turn in between.
-        let mut left = (!wrong!(AnEndLeavesFilesOpen)).then_some(Fd::STDIN);
-        while let Some(first) = left {
-            left = self.files.open.close_all(&mut last.at(), first);
-            if left.is_some() && !wrong!(AnEndNeverPauses) {
+        let files = &self.files.open;
+        let mut closing = (!wrong!(AnEndLeavesFilesOpen)).then(|| files.close_all(&mut last.at()));
+        while closing.as_mut().is_some_and(Closing::goes_on) && !wrong!(AnEndStopsAtItsFirstPause) {
+            if !wrong!(AnEndNeverPauses) {
                 last.pauses()
-            }
-            if wrong!(AnEndStopsAtItsFirstPause) {
-                break;
             }
         }
         let mut at = last.at();
