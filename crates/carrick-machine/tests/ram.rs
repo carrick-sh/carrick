@@ -110,11 +110,14 @@ fn a_forked_child_has_no_guest_ram() {
 
 /// A file with no name, holding `len` bytes.
 fn file(len: usize) -> File {
+    file_of(7, len)
+}
+fn file_of(byte: u8, len: usize) -> File {
     static MADE: AtomicU32 = AtomicU32::new(0);
     let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
     let path = std::env::temp_dir().join(format!("carrick-image-{}", name.join("-")));
     let mut file = File::create_new(&path).unwrap();
-    file.write_all(&vec![7; len]).unwrap();
+    file.write_all(&vec![byte; len]).unwrap();
     let file = File::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     file
@@ -195,6 +198,51 @@ fn images_follow_ram_without_gaps() {
     assert!(matches!(refused, Err(MapError::Host(_))));
     let next = Gpa(end + 2 * BLOCK);
     assert_eq!(add(1, (next, 1)).unwrap(), next);
+}
+
+/// It has no hypervisor that does it. What isn't whole in one image isn't there.
+#[test]
+fn a_soft_cpu_looks_into_the_images() {
+    let images = Images::after(2 * BLOCK, 1 << 48).unwrap();
+    let start = BASE + 2 * BLOCK;
+    let look = |at, len| images.bytes(Gpa(at), len);
+    let add = |byte, blocks: u64| {
+        let image = ImageFile::open(file_of(byte, (blocks * BLOCK) as usize)).unwrap();
+        images.add(image, |_, _, _| Ok(())).unwrap()
+    };
+    assert_eq!(look(start, 1), None, "nothing is mapped yet");
+    assert_eq!(add(1, 1), Gpa(start));
+    let all = look(start, BLOCK).expect("the first image");
+    let next = start + BLOCK;
+    assert_eq!(look(next, 1), None, "behind the last image");
+    assert_eq!(add(2, 2), Gpa(next));
+    let end = next + 2 * BLOCK;
+    for (at, len) in [(start, 1), (next - 5, 5), (start + 4096, 4096)] {
+        assert_eq!(look(at, len), Some(&vec![1; len as usize][..]), "{at:#x}");
+    }
+    for (at, len) in [(next, 1), (next + BLOCK - 1, 2), (end - 9, 9)] {
+        let wanted = vec![2; len as usize];
+        assert_eq!(
+            look(at, len),
+            Some(&wanted[..]),
+            "in the second image: {at:#x}"
+        );
+    }
+    for (at, len) in [
+        (start - 1, 1),
+        (start - 1, 2),
+        (next - 1, 2), // the end of one image and the beginning of the next
+        (start, BLOCK + 1),
+        (end - 1, 2),
+        (end, 1),
+        (start, u64::MAX),
+        (u64::MAX, 1),
+        (0, 1),
+    ] {
+        assert_eq!(look(at, len), None, "{at:#x}+{len:#x}");
+    }
+    // What somebody got stays, whatever is mapped after it.
+    assert!(all.iter().all(|&byte| byte == 1), "another image");
 }
 
 #[test]
