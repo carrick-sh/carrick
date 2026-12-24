@@ -161,15 +161,14 @@ impl Watched {
             return says("the machine has gone".into());
         };
         says(up.link.stands().join("\n"));
-        says(match Machine(up).give_up() {
-            // That has been said.
-            Error::Kernel(wreck) => {
-                let mut wreck = Wreck::clone(&wreck);
-                wreck.stood.clear();
-                wreck.to_string()
-            }
-            other => other.to_string(),
-        })
+        let why = Machine(up).give_up();
+        let Error::Kernel(wreck) = &why else {
+            return says(why.to_string());
+        };
+        // How it stood has been said.
+        let mut wreck = Wreck::clone(wreck);
+        wreck.stood.clear();
+        says(wreck.to_string())
     }
 }
 impl Up {
