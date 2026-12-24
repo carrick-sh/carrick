@@ -19,6 +19,15 @@ carrick_wire::mistakes! {
         "carrick-bare x86_flush_waits_out_masked_section"
             says "Flush::wait returned early while reader had IF=0"
     ] only_on "x86_64";
+    /// A thread's stack is mapped as if it stayed for ever. So a CPU that is asked to flush keeps the old one.
+    StacksAreGlobal => ["carrick-bare a_stack_takes_anothers_place"
+        says "it still sees the stack that was there before"] only_on "x86_64";
+    /// A flush of the stacks looks for CPUs with a program's space, and those that have none forget nothing.
+    NobodyFlushesStacks => ["carrick-cpu-x86 a_flush_of_the_stacks_leaves_nobody_out" says "safety violation"];
+    /// A CPU doesn't say that it has the kernel's table, until it leaves its first program's. So a flush of the stacks
+    /// leaves it out.
+    BootLoadsNoTable => ["carrick-bare a_stack_takes_anothers_place"
+        says "it still sees the stack that was there before"] only_on "x86_64";
     /// It waits for the last one that it has asked. Whoever has waited for that one has often waited for all.
     AFlushWaitsForTheLast => ["carrick-cpu-x86 a_flush_waits_for_every_reader"
         says "it went on before all had answered"];

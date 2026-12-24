@@ -420,6 +420,139 @@ fn no_place_for_a_stack_is_no_memory() {
     })
 }
 
+/// Of each size, how many pages the heap keeps although nobody has a piece of them.
+const PAGES_STAY: usize = 4;
+/// Many pieces of each size, and then none. The frames are free again, but for the few pages that stay. And with those, a
+/// piece comes and goes without a frame.
+#[test]
+fn the_heap_gives_its_pages_back() {
+    alone("the_heap_gives_its_pages_back", || {
+        once(16 << 20, |cx| {
+            let before = free_frames(cx);
+            for size in (6..=12).map(|n| 1 << n) {
+                let piece = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &vec![1; size]);
+                let pages = 100;
+                let mut all: Vec<_> = (0..pages * PAGE / size)
+                    .map(|_| piece(cx).expect("room"))
+                    .collect();
+                // Not one page after the other: every second piece first, so each page is whole only at the very end.
+                let mut n = 0;
+                all.retain(|_| {
+                    n += 1;
+                    n % 2 == 0
+                });
+                assert_eq!(finding(cx), Ok(()), "half of them, {size} bytes long");
+                drop(all);
+                nothing_is_out(cx, "pieces of one size");
+                let (few, refused) = Refuse::From(0).during(|| {
+                    let few = (0..PAGES_STAY * PAGE / size).map(|_| piece(cx));
+                    few.collect::<Result<Vec<_>, _>>()
+                });
+                assert!(few.is_ok() && !refused, "no page of {size} bytes stayed");
+                drop(few);
+                nothing_is_out(cx, "those that stayed");
+            }
+            let stays = 7 * PAGES_STAY;
+            assert!(free_frames(cx) + stays >= before, "pages are missing");
+        })
+    })
+}
+/// So many stacks stay at most, although nobody has them.
+const STACKS_STAY: usize = 15;
+/// The same for stacks. The next ones take the first places again, so they need no new page tables.
+#[test]
+fn stacks_go_back_to_the_frames() {
+    const MANY: usize = 100;
+    alone("stacks_go_back_to_the_frames", || {
+        once(16 << 20, |cx| {
+            let mut most = 0;
+            let before = free_frames(cx);
+            for round in 0..5 {
+                let all: Vec<_> = (0..MANY)
+                    .map(|_| memory().stacks.take(&mut cx.at).expect("a stack"))
+                    .collect();
+                let mut places: Vec<_> = all.iter().map(|stack| stack.lowest()).collect();
+                places.sort();
+                let first: Vec<_> = (0..MANY).map(FakeCpu::stack_at).collect();
+                assert_eq!(
+                    places, first,
+                    "round {round}: a new place, though one was free"
+                );
+                let flushes = Fake::counts()[Count::Flush as usize];
+                for stack in all {
+                    memory().stacks.give(&mut cx.at.lend(), stack)
+                }
+                nothing_is_out(cx, "many stacks");
+                let flushes = Fake::counts()[Count::Flush as usize] - flushes;
+                assert!(flushes <= MANY as u64 / 8, "{flushes} flushes");
+                let missing = before - free_frames(cx);
+                // And a page table for every 64 places.
+                let stay = STACKS_STAY * KernelStack::PAGES + MANY.div_ceil(64);
+                assert!(missing <= stay, "{missing} frames are missing");
+                most = most.max(missing);
+                assert_eq!(missing, most, "round {round}: memory got lost")
+            }
+        })
+    })
+}
+/// Two CPUs have many stacks and few in turns. So one takes stacks, and often places, while the other's go away.
+#[test]
+fn stacks_go_while_others_come() {
+    alone("stacks_go_while_others_come", || {
+        on(2, 32 << 20, 200, |cx| {
+            for _ in 0..cx.rounds() {
+                let many = 10 + cx.below(30);
+                let all: Vec<_> = (0..many)
+                    .map(|_| memory().stacks.take(&mut cx.at).expect("a stack"))
+                    .collect();
+                let mark = cx.cpu.0 as usize + 1;
+                let word =
+                    |stack: &KernelStack| stack.lowest().cast::<[usize; KernelStack::LEN / 8]>();
+                for stack in &all {
+                    // SAFETY: the test has the stack, and nothing runs on it.
+                    unsafe { (*word(stack).as_ptr())[KernelStack::LEN / 8 - 1] = mark }
+                }
+                for stack in all {
+                    // SAFETY: as above.
+                    let still = unsafe { (*word(&stack).as_ptr())[KernelStack::LEN / 8 - 1] };
+                    assert_eq!(still, mark, "two have this stack");
+                    memory().stacks.give(&mut cx.at.lend(), stack);
+                    cx.drain()
+                }
+                cx.round_done()
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "all of them")
+            }
+            cx.meet()
+        })
+    })
+}
+/// It can go away before anybody looks.
+#[test]
+fn a_deep_stack_is_named_when_it_has_gone() {
+    alone("a_deep_stack_is_named_when_it_has_gone", || {
+        once(SMALL, |cx| {
+            let all: Vec<_> = (0..=STACKS_STAY)
+                .map(|_| memory().stacks.take(&mut cx.at).expect("a stack"))
+                .collect();
+            let last = all.last().expect("the one that goes first");
+            use_stack(last, (12 << 10) + 8);
+            let flushes = Fake::counts()[Count::Flush as usize];
+            for stack in all {
+                memory().stacks.give(&mut cx.at.lend(), stack)
+            }
+            assert_eq!(
+                Fake::counts()[Count::Flush as usize],
+                flushes + 1,
+                "some have gone"
+            );
+            assert_eq!(finding(cx), DEEP, "nobody noticed");
+        })
+    })
+}
+
 /// As if a thread had been so deep.
 fn use_stack(stack: &KernelStack, bytes: usize) {
     for i in (KernelStack::LEN - bytes..KernelStack::LEN).step_by(8) {

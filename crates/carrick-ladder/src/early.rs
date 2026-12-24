@@ -94,6 +94,7 @@ const SLICE_3: Early = Early {
     image: Image::Small,
     programs: &[
         three("accessx"),
+        linux("advice"),
         three("closedstdio"),
         three("devnullseek"),
         three("etchostnamefile"),
@@ -105,6 +106,7 @@ const SLICE_3: Early = Early {
         three("mapfixedfork"),
         three("mmaptrimprotect"),
         three("mmapv8align"),
+        linux("moves"),
         three("mremapgrow"),
         linux("newfstatat"),
         three("openempty"),
@@ -118,6 +120,17 @@ const SLICE_3: Early = Early {
     ],
     cases: &[
         Case::plain("accessx"),
+        Case::plain("advice"),
+        Case {
+            name: "advice-children",
+            args: &["children"],
+            ..Case::plain("advice")
+        },
+        Case {
+            name: "advice-rare",
+            args: &["rare"],
+            ..Case::plain("advice")
+        },
         Case::plain("closedstdio"),
         Case::plain("devnullseek"),
         Case::plain("etchostnamefile"),
@@ -135,6 +148,7 @@ const SLICE_3: Early = Early {
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
         Case::plain("mmapv8align"),
+        Case::plain("moves"),
         Case::plain("mremapgrow"),
         Case::plain("newfstatat"),
         Case::plain("openempty"),
@@ -162,7 +176,13 @@ const SLICE_3: Early = Early {
         Case::plain("sysinfo"),
     ],
     not_ready: &[],
-    later: &[],
+    later: &[
+        (
+            "advice-children",
+            "asks for `DONTFORK` and `WIPEONFORK`, which carrick gets once a program needs them",
+        ),
+        ("advice-rare", "calls `mlock`, and no slice has that yet"),
+    ],
 };
 
 /// One part of a program: its argument.

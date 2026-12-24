@@ -75,9 +75,10 @@ pub fn free_frames(cx: &mut Cx) -> usize {
     n
 }
 
-/// What `free_frames` finds if no frame is missing: every one, but for the frame table and that list.
+/// What `free_frames` finds if no frame is missing: every one, but for the two tables and that list.
 fn all_frames(cx: &Cx) -> usize {
-    let given = (cx.free.end.0 - cx.free.start.0) as usize;
+    let stacks = Cpu::STACKS.div_ceil(8 * PAGE);
+    let given = (cx.free.end.0 - cx.free.start.0) as usize - stacks;
     given - given.div_ceil(1 + PAGE / 4) - 64
 }
 
@@ -328,7 +329,7 @@ fn all_is_there(cx: &mut Cx) -> usize {
         runs = how_many(cx);
         // Exactly, so it doesn't matter when one got lost. The heap keeps a page for `how_many`.
         assert_eq!(free_frames(cx) + 1, all_frames(cx), "memory got lost");
-        // The frame table and the first few pages may lie in one of the longest.
+        // The two tables and the first few pages may lie in one of the longest.
         let long = LONGEST as u64;
         let whole = cx.free.end.0 / long - cx.free.start.0.div_ceil(long);
         let joined = runs as u64 + 1 >= whole;

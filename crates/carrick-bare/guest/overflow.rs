@@ -1,4 +1,5 @@
-//! Verifies that running off the bottom of a kernel stack faults into the crash record.
+//! Verifies that running off the bottom of a kernel stack faults into the crash record, and that using one
+//! that has gone does too, in other words.
 use crate::{stacks, support::*};
 use carrick_arch::*;
 
@@ -29,6 +30,20 @@ pub fn is_caught(cx: &mut Cx) {
     // SAFETY: only CPU 0 touches `HOME`, and `stack` is freshly mapped and never reused.
     unsafe { A::switch(HOME.0.get(), target) };
     unreachable!("stack overflow returned")
+}
+
+pub fn has_gone(cx: &mut Cx) {
+    if cx.cpu != FIRST {
+        return;
+    }
+    let lowest = new_stack(STACK_PLACE).lowest();
+    cx.shared.out[1].store(lowest.as_ptr() as u64, Release);
+    // SAFETY: nobody has ever run on it.
+    unsafe { A::unmap_stack(STACK_PLACE) };
+    A::flush_stacks(&[STACK_PLACE]).wait();
+    // SAFETY: none. That's the mistake.
+    unsafe { lowest.write_volatile(1) };
+    unreachable!("a stack that has gone was written to")
 }
 
 extern "C" fn recurse_entry(lowest: usize) -> ! {

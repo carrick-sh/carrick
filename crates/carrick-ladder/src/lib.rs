@@ -13,6 +13,8 @@ pub mod fake_cpu;
 pub mod first;
 #[cfg(not(target_os = "none"))]
 pub mod folder;
+#[cfg(not(target_os = "none"))]
+pub mod forms;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
@@ -40,6 +42,8 @@ pub mod refused;
 pub mod run;
 #[cfg(not(target_os = "none"))]
 pub mod soft_arm64;
+#[cfg(not(target_os = "none"))]
+pub mod take;
 #[cfg(not(target_os = "none"))]
 pub mod times;
 pub mod toy;

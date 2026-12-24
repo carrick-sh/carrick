@@ -369,8 +369,9 @@ fn an_archive_of_an_official_image_is_the_whole_image() {
 #[cfg(target_os = "linux")]
 fn ask_linux(which: impl Fn(Image) -> bool) {
     {
-        use carrick_ladder::native::{
-            self, NativeRecord, NewRecords, compare_run, record_from_run,
+        use carrick_ladder::{
+            native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
+            take,
         };
         use std::{
             sync::{
@@ -421,10 +422,8 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
                 });
                 match record {
                     Ok(record) => {
-                        let json = serde_json::to_string(&record).expect("a record");
                         // One line, because other tests write to the same log.
-                        let on = arch.name();
-                        native::say_now(&format!("EARLY RECORD {on} {} {json}", case.name));
+                        native::say_now(&take::early_line(case.name, &record));
                         say(format!("{}: its new record is above", case.name))
                     }
                     Err(why) => say(format!("{}: {why:?}", case.name)),

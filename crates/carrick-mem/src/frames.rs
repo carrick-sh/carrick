@@ -12,7 +12,8 @@ use crate::{
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, Racy, StartError, check, index, laid_out, low_byte, must, order, wrong,
+    Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
+    wrong,
 };
 use core::{
     alloc::Layout,
@@ -39,6 +40,20 @@ impl From<NoMemory> for StartError {
     }
 }
 
+/// Goes wherever somebody wants memory, once for each thing: a page, a piece of the heap, a buffer, a stack. A test
+/// has any of them fail. It is asked before anybody looks whether one is spare. So a program always has the same places,
+/// whatever ran before it.
+///
+/// This is what whoever wants memory sees. What a single frame that is missing does in here, such as the third of a new
+/// stack, is for the tests that refuse those: [`Sys::may_allocate`].
+pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
+    if S::stumbles(Stumble::NoMemory) {
+        Err(NoMemory)
+    } else {
+        Ok(())
+    }
+}
+
 /// The machine's memory. There is one, at [`Sys::memory`].
 pub struct Memory<S: Sys> {
     pub frames: Frames<S>,
@@ -51,17 +66,21 @@ pub struct Memory<S: Sys> {
     pub(crate) objects: Pool<MemObject<S>>,
 }
 impl<S: Sys> Memory<S> {
-    /// Takes the start of `free` for its own table: 4 bytes for each frame.
+    /// Takes the start of `free` for two tables of its own: a bit for each place that a stack can have, and 4 bytes for
+    /// each frame.
     ///
     /// # Safety
     /// Called once in the life of the machine. `free` is whole frames of RAM that nobody has used,
     /// so they are zero. The result goes where [`Sys::memory`] finds it before it is used, and
     /// never moves again.
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S> {
+        let rest = Gpa(free.start.0 + Stacks::<S>::TABLE as u64);
+        check(rest.0 <= free.end.0, "there is no free memory");
         Memory {
             // SAFETY: the caller's.
-            frames: unsafe { Frames::new(free) },
-            stacks: Stacks::new(),
+            stacks: unsafe { Stacks::new(free.start) },
+            // SAFETY: the caller's.
+            frames: unsafe { Frames::new(rest..free.end) },
             heap: Heap::new(),
             spaces: Pool::new::<S>(),
             fronts: Pool::new::<S>(),
@@ -80,7 +99,7 @@ impl<S: Sys> Memory<S> {
     /// isn't mapped yet.
     pub unsafe fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         self.frames.check(at)?;
-        self.heap.check(at)?;
+        self.heap.check(at, &self.frames)?;
         // SAFETY: the caller's.
         unsafe { self.stacks.check(at) }
     }
@@ -182,6 +201,8 @@ pub struct Frames<S: Sys> {
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
     first: Frame,
+    /// Where the table itself is.
+    start: Frame,
 }
 struct FreeFrames {
     /// Runs of 2ⁿ neighbours, each aligned to its own size.
@@ -241,14 +262,21 @@ impl<S: Sys> Frames<S> {
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
+            start: Frame(start),
         }
     }
     /// All that the machine has, whoever has them.
     pub fn all(&self) -> Pages {
         Pages(self.table.len())
     }
+    /// So many nobody has now.
+    pub fn free(&self, at: &mut At<'_, Drain>) -> Pages {
+        let out = self.free.with(at, |free, _| index(free.out));
+        Pages(self.table.len() - out)
+    }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
+        may_run_out::<S>()?;
         let frame = self.take_run(at, 0)?.into_first();
         S::count(Count::FrameOut);
         Ok(Counted {
@@ -431,8 +459,8 @@ impl<S: Sys> Frames<S> {
     }
     /// All of RAM is in one window, so a place in it says which frame it is.
     pub fn frame_at(&self, place: NonNull<u8>) -> Frame {
-        let from = S::A::window(self.first).addr().get();
-        Frame(self.first.0 + ((place.addr().get() - from) / PAGE) as u64)
+        let from = S::A::window(self.start).addr().get();
+        Frame(self.start.0 + ((place.addr().get() - from) / PAGE) as u64)
     }
     fn word(&self, frame: Frame) -> Option<&'static AtomicU32> {
         self.table.get(index(frame.0.checked_sub(self.first.0)?))
@@ -448,7 +476,7 @@ impl<S: Sys> Frames<S> {
         must(self.word(frame), "this frame isn't ours to count")
     }
     /// One less has it. True if that was the last one.
-    fn let_go(&self, frame: Frame) -> bool {
+    pub(crate) fn let_go(&self, frame: Frame) -> bool {
         // As for a `Ref`: the next owner's writes come after all of ours.
         let order = order!(Release, AFrameGoesInSilence);
         let old = self.count_of(frame).fetch_sub(1, order);
@@ -462,14 +490,14 @@ impl<S: Sys> Frames<S> {
         old == 1
     }
     /// One more has it.
-    fn share(&self, frame: Frame) {
+    pub(crate) fn share(&self, frame: Frame) {
         let old = self.count_of(frame).fetch_add(1, Relaxed);
         let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
         check(fits, "PAGE: a frame's count is wrong")
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
     /// there.
-    fn is_shared(&self, frame: Frame) -> bool {
+    pub(crate) fn is_shared(&self, frame: Frame) -> bool {
         let order = order!(Acquire, TheLastOwnerDoesntLook);
         self.count_of(frame).load(order) > 1
     }
@@ -533,6 +561,7 @@ impl<S: Sys> Buffer<S> {
     /// Bare until #4616: how long a run is, as a power of two.
     pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
+        may_run_out::<S>()?;
         let run = S::memory().frames.take_longest(at, least..=n)?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))
