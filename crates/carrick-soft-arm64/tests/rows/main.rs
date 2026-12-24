@@ -321,6 +321,16 @@ fn a_clean_faults_like_a_load() {
     );
 }
 
+/// The wall in front of pages that several share: an atomic stores, so it needs a page that may be written, though it
+/// loads too.
+#[test]
+fn a_page_that_may_only_be_read() {
+    let _one = one();
+    let said = Machine::new().run(&[at!(read_only)], 1000).unwrap();
+    assert_eq!(said[0].met, 0, "an atomic wrote to it");
+    assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
+}
+
 /// A kick that is there already when somebody enters the CPU.
 #[test]
 fn kick_before_entry() {

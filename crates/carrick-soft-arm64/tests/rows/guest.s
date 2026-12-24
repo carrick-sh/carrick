@@ -533,6 +533,33 @@ clean:
         sub     x21, x16, #1
         through
 
+// Atomics and exclusives on a page that may only be read, after a load has found it. Each has to fault, and the word
+// stays as it is. x20 and x21 say how many of each kind wrote.
+        .globl  read_only
+read_only:
+        orr     x9, x5, #0x80
+        str     x9, [x4]
+        dsb     ish
+        isb
+1:      mov     x16, #1
+        ldr     x10, [x3]
+        mov     x9, #1
+        ldadd   x9, x11, [x3]
+        swp     x9, x11, [x3]
+        cas     x10, x9, [x3]
+        add     x20, x20, #4
+        sub     x20, x20, x16
+        mov     x16, #1
+        ldr     x10, [x3]
+        mov     w12, #0
+        ldxr    x11, [x3]
+        add     x11, x11, #1
+        stxr    w12, x11, [x3]
+        cbnz    w12, 2f
+        add     x21, x21, #2
+        sub     x21, x21, x16
+2:      again   1b
+
         .globl  spin
 spin:
         add     x19, x19, #1

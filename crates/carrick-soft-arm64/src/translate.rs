@@ -1414,7 +1414,8 @@ impl Emitter {
             }) | InlineMemory::DataCacheZero(_)
                 | InlineMemory::Lse { .. }
         );
-        let tlb_slot = if store {
+        let only_reads = matches!(op, InlineMemory::Lse { .. }) && wrong!(AtomicsNeedOnlyRead);
+        let tlb_slot = if store && !only_reads {
             frame::INLINE_WRITE_TLB
         } else {
             frame::INLINE_READ_TLB
@@ -1621,7 +1622,12 @@ impl Emitter {
             w.push(0);
             w.len() - 1
         });
-        w.push(encode::ldr(entry, SP, frame::INLINE_WRITE_TLB));
+        let tlb = if wrong!(WindowsNeedOnlyRead) {
+            frame::INLINE_READ_TLB
+        } else {
+            frame::INLINE_WRITE_TLB
+        };
+        w.push(encode::ldr(entry, SP, tlb));
         let no_tlb = w.len();
         w.push(0);
         w.push(encode::ubfx(temp, address, 12, carrick_soft::SOFT_TLB_BITS));
