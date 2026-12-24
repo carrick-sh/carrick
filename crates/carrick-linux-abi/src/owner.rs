@@ -1,6 +1,6 @@
 //! What an image says about a file that only Linux understands.
 use crate::{Device, Gid, Mode, Uid};
-use carrick_wire::{image::OwnerBytes, laid_out, record};
+use carrick_wire::{image::OwnerBytes, laid_out, record, wrong};
 use core::mem::offset_of;
 
 record! {
@@ -53,7 +53,12 @@ impl Mode {
         Mode(self.0 & 0o7777 | kind as u32)
     }
     /// May anybody run the file?
-    pub const fn lets_somebody_run(self) -> bool {
-        self.0 & 0o111 != 0
+    pub fn lets_somebody_run(self) -> bool {
+        let rights = if wrong!(OnlyItsOwnerRunsIt) {
+            0o100
+        } else {
+            0o111
+        };
+        self.0 & rights != 0
     }
 }

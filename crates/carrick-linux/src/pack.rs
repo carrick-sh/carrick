@@ -31,7 +31,8 @@ impl TreePath {
             b"/" => true,
             [b'/', names @ ..] => {
                 let mut names = names.split(|byte| *byte == b'/');
-                names.all(|name| Name::new(name).is_ok())
+                let fits = |name| !wrong!(OnlyTextIsAName) || str::from_utf8(name).is_ok();
+                names.all(|name| Name::new(name).is_ok() && fits(name))
             }
             _ => false,
         };
@@ -269,7 +270,10 @@ impl<'a> Packer<'a> {
         self.add(at, about, Inside::Special(which)).map(drop)
     }
 
-    /// Writes the tree into the file, and nothing of what was in there stays. The same tree always gives the same bytes.
+    /// Writes the tree into the file, and nothing of what was in there stays.
+    ///
+    /// The same tree gives the same bytes on every host, if its files were added in the same order. In another order each
+    /// file's bytes lie elsewhere, because they are written as they come, and all else is the same.
     pub fn write(self, into: &mut File) -> Result<(), PackError> {
         self.write_up_to(image::MOST, into)
     }
@@ -442,7 +446,11 @@ impl<'a> Packer<'a> {
         while let Some(row) = rows.all.get_mut(place) {
             row.first = name_nr;
             let (folder, nr) = (row.id, row.nr);
-            for (name, id) in self.names_in(folder).unwrap_or_default() {
+            let mut names = self.names_in(folder).unwrap_or_default();
+            if wrong!(WhoCameFirstIsFirst) {
+                names.sort_by_key(|(_, id)| *id);
+            }
+            for (name, id) in names {
                 let is = &self.node(id)?.is;
                 if let Some(again) = rows.find(id) {
                     again.links = again.links.checked_add(1)?;
@@ -455,11 +463,14 @@ impl<'a> Packer<'a> {
                             let above = rows.all.get_mut(place)?;
                             above.links = above.links.checked_add(1)?;
                         }
+                        Inside::Link(_) if wrong!(LinksTakeNoRoom) => {}
                         Inside::Link(way) => rows.has_text(way)?,
                         Inside::File | Inside::Special(_) => {}
                     }
                 }
-                rows.has_text(name)?;
+                if !wrong!(NamesTakeNoRoom) {
+                    rows.has_text(name)?;
+                }
                 rows.sizes.names = rows.sizes.names.checked_add(1)?;
                 name_nr = name_nr.next()?;
             }

@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// A folder's names come in some other order, and whoever looks for one in the middle doesn't find it.
     NamesAreNotSorted => ["carrick-linux names_are_sorted_by_bytes" says "aren't sorted"];
+    /// An archive has a name in some old encoding, and nobody can make an image of it.
+    OnlyTextIsAName => ["carrick-linux a_name_needs_no_text" says "a name of any bytes"];
     /// A program that maps a file sees something behind its end.
     TheLastPageHasMore => ["carrick-linux nothing_lies_between_two_files" says "behind the end of a file"];
     /// So does one if the packed file was longer once.
@@ -18,6 +20,8 @@ carrick_wire::mistakes! {
     ContentsComeByName => ["carrick-linux contents_are_asked_for_in_their_order" says "in another order"];
     /// The host's order of names decides what the image looks like.
     AsTheHostListsThem => ["carrick-linux packing_twice_gives_the_same_bytes" says "as the host lists the names"];
+    /// A file's number depends on what was added before it, so two packs of one tree differ.
+    WhoCameFirstIsFirst => ["carrick-linux who_was_added_first_shows_nowhere" says "somebody sees which folder came first"];
     /// `/etc/hosts` has the name that some machine had when somebody made the image.
     TheImagesOwnFilesStay => ["carrick-linux carrick_has_files_of_its_own" says "the image's own files stay"];
     /// Whoever opens a named pipe of the image gets a device that nobody has.
@@ -26,6 +30,11 @@ carrick_wire::mistakes! {
     OtherBytesHaveTheSameVersion => ["carrick-linux other_bytes_have_another_version" says "raise `VERSION`"];
     /// An image without an end fills the disk.
     AnyAmountIsPacked => ["carrick-linux pack::tests::an_image_that_no_machine_can_map_is_refused" says "there is no room"];
+    /// The room for all texts is as large as the names need, and a file's bytes lie where the links lead. Nobody sees it in a
+    /// small image, because the texts are filled up to a page.
+    LinksTakeNoRoom => ["carrick-linux long_texts_have_room" says "a long text has lost its room"];
+    /// The same with the names.
+    NamesTakeNoRoom => ["carrick-linux long_texts_have_room" says "a long text has lost its room"];
     /// The head of a packed file is damaged, and the kernel gets it.
     NobodyLooksAtTheHead => ["carrick-linux a_damaged_head_is_refused" says "nobody says so"];
 }

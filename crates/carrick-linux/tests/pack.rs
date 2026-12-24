@@ -274,11 +274,17 @@ fn as_the_host_says(top: &Path) -> BTreeMap<Vec<u8>, (Found, (u64, u64))> {
     all
 }
 
-/// Files with sizes on each side of a page, some deep folders, links, and names that aren't text.
+/// Files with sizes on each side of a page, some deep folders, links, and an odd name. That one isn't text where the host
+/// takes such a name. A Mac refuses it, and may take an accent off its letter, but not this stroke.
+/// [`a_name_needs_no_text`] is for all hosts.
 #[expect(clippy::disallowed_methods, reason = "nobody runs what is in there")]
 fn some_folder() -> Scratch {
     let top = Scratch::new();
-    let odd = std::ffi::OsStr::from_bytes(b"\xff\n \xc3");
+    let odd = match cfg!(target_os = "macos") {
+        true => "\n ø".as_bytes(),
+        false => b"\xff\n \xc3",
+    };
+    let odd = std::ffi::OsStr::from_bytes(odd);
     for (i, size) in [0, 1, 4095, 4096, 4097, 3 * 4096 + 17]
         .into_iter()
         .enumerate()
@@ -326,20 +332,24 @@ fn a_folder_comes_back_as_it_was() {
 
 #[test]
 fn packing_twice_gives_the_same_bytes() {
-    let names: Vec<_> = (0..40).map(|i| format!("{:x}", i * 7919 % 4093)).collect();
+    let above = ["", "y/", "x/", "y/z/"];
+    let names = (0..160).map(|i| format!("{}{:x}", above[i % 4], i * 7919 % 4093));
+    let names: Vec<_> = names.collect();
+    let one_file = names[3].clone();
     let folder = |names: &mut dyn Iterator<Item = &String>| {
         let top = Scratch::new();
         for name in names {
-            fs::write(top.join(name), name).unwrap();
+            let path = top.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name).unwrap();
         }
+        // One file with a name in each of two folders.
+        fs::hard_link(top.join(&one_file), top.join("x/again")).unwrap();
         let when = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 5);
-        for name in names_of(&top) {
-            File::open(top.join(name))
-                .unwrap()
-                .set_modified(when)
-                .unwrap();
+        for path in as_the_host_says(&top).keys() {
+            let path = top.join(std::ffi::OsStr::from_bytes(&path[1..]));
+            File::open(path).unwrap().set_modified(when).unwrap();
         }
-        File::open(&*top).unwrap().set_modified(when).unwrap();
         top
     };
     let (one, other) = (folder(&mut names.iter()), folder(&mut names.iter().rev()));
@@ -360,7 +370,7 @@ fn packing_twice_gives_the_same_bytes() {
             What::Folder(_) | What::Link(_) | What::Special => None,
         });
     let bytes: Vec<_> = bytes.collect();
-    assert_eq!(bytes.len(), names.len());
+    assert_eq!(bytes.len(), names.len() / above.len());
     assert!(
         bytes.is_sorted(),
         "the bytes lie as the host lists the names"
@@ -369,10 +379,6 @@ fn packing_twice_gives_the_same_bytes() {
         first.all == pack(&other).all,
         "the same names give other bytes"
     );
-}
-fn names_of(folder: &Path) -> Vec<std::ffi::OsString> {
-    let all = fs::read_dir(folder).unwrap();
-    all.map(|entry| entry.unwrap().file_name()).collect()
 }
 
 #[test]
@@ -405,6 +411,31 @@ fn names_are_sorted_by_bytes() {
         let found = &tree[&[b"/names/", name].concat()];
         assert_eq!(found.what, Inside::File(name.into()));
     }
+}
+
+/// Any byte but `/` and zero, in the name of a folder, a file and a link, and in where a link leads. No folder of the host is
+/// asked, because a Mac's can't have such names.
+#[test]
+fn a_name_needs_no_text() {
+    let mut packer = Packer::new();
+    let mut all = BTreeMap::new();
+    for byte in (1..=u8::MAX).filter(|byte| *byte != b'/') {
+        let folder = [&b"/folder"[..], &[byte]].concat();
+        let file = [&folder[..], b"/", &[byte], b"\n \xc3"].concat();
+        let link = [&folder[..], b"/link", &[byte]].concat();
+        let at = |path: &Vec<u8>| TreePath::new(path.clone()).expect("a name of any bytes");
+        packer.folder(&at(&folder), ABOUT).unwrap();
+        let bytes = Contents::Here(vec![byte]);
+        packer.file(&at(&file), ABOUT, bytes).unwrap();
+        packer.link(&at(&link), ABOUT, &[byte]).unwrap();
+        all.insert(folder, Inside::Folder);
+        all.insert(file, Inside::File(vec![byte]));
+        all.insert(link, Inside::Link(vec![byte]));
+    }
+    let tree = without_ours(tree(&Image::of(packer).unwrap())).into_iter();
+    let tree = tree.map(|(path, found)| (path, found.what));
+    let tree: BTreeMap<_, _> = tree.filter(|(path, _)| path != b"/").collect();
+    assert!(tree == all, "a name of any bytes comes back as it was");
 }
 
 #[test]
@@ -749,6 +780,96 @@ fn one_of_each() -> Packer<'static> {
         packer.device(&at(path), ABOUT, which).unwrap();
     }
     packer
+}
+
+/// Folders, links and devices can come in any order, and the file is the same. If the files do, their bytes lie elsewhere,
+/// and a program sees no difference, not even in a file's number.
+#[test]
+fn who_was_added_first_shows_nowhere() {
+    let add = |others: [usize; 5], files: [usize; 3]| {
+        let mut packer = Packer::new();
+        packer.folder(&at("/"), ABOUT).unwrap();
+        for which in others {
+            match which {
+                0 => packer.folder(&at("/b"), ABOUT),
+                1 => packer.folder(&at("/a"), ABOUT),
+                2 => packer.link(&at("/c"), ABOUT, b"a/one"),
+                3 => packer.device(&at("/d"), ABOUT, Special::Pipe),
+                _ => packer.link(&at("/0"), ABOUT, b"b"),
+            }
+            .unwrap();
+        }
+        for which in files {
+            let path = ["/a/one", "/b/two", "/three"][which];
+            packer.file(&at(path), ABOUT, here(path)).unwrap();
+        }
+        Packed::of(Image::of(packer).unwrap().file())
+    };
+    let first = add([0, 1, 2, 3, 4], [0, 1, 2]);
+    for others in [[4, 3, 2, 1, 0], [2, 1, 4, 0, 3]] {
+        let same = add(others, [0, 1, 2]).all == first.all;
+        assert!(same, "somebody sees which folder came first");
+    }
+    let other = add([0, 1, 2, 3, 4], [2, 0, 1]);
+    assert_eq!(other.tree(), first.tree());
+}
+
+/// The names and the ways of the links need many pages, and the files' bytes begin right behind them.
+#[test]
+fn long_texts_have_room() {
+    let mut packer = Packer::new();
+    packer.folder(&at("/"), ABOUT).unwrap();
+    let mut all = BTreeMap::new();
+    for i in 0..400 {
+        let path = format!("/{i:03}{}", "n".repeat(240));
+        let text = format!("{i:03}{}", "w".repeat(700));
+        if i % 2 == 0 {
+            packer.link(&at(&path), ABOUT, text.as_bytes()).unwrap();
+            all.insert(path.into_bytes(), Inside::Link(text.into_bytes()));
+        } else {
+            packer.file(&at(&path), ABOUT, here(&text)).unwrap();
+            all.insert(path.into_bytes(), Inside::File(text.into_bytes()));
+        }
+    }
+    let there = Packed::of(Image::of(packer).unwrap().file()).tree();
+    let there = there.map(|tree| {
+        let named = without_ours(tree).into_iter();
+        let named = named.filter(|(path, _)| path != b"/");
+        named.map(|(path, found)| (path, found.what)).collect()
+    });
+    assert!(there == Ok(all), "a long text has lost its room");
+}
+/// Its owner, its group or everybody else.
+#[test]
+fn whoever_may_run_it_counts() {
+    let modes = [0o100, 0o010, 0o001, 0o111, 0o4755, 0o666, 0o7666, 0];
+    let mut packer = Packer::new();
+    packer.folder(&at("/"), ABOUT).unwrap();
+    for mode in modes {
+        let about = About {
+            mode: Mode(mode),
+            ..ABOUT
+        };
+        packer
+            .file(&at(&format!("/{mode:o}")), about, here(""))
+            .unwrap();
+    }
+    let tree = tree(&Image::of(packer).unwrap());
+    let runs = modes.map(|mode| {
+        let runs = tree[format!("/{mode:o}").as_bytes()].runnable;
+        format!("mode {mode:o} runs: {runs}")
+    });
+    let should = [
+        "mode 100 runs: true",
+        "mode 10 runs: true",
+        "mode 1 runs: true",
+        "mode 111 runs: true",
+        "mode 4755 runs: true",
+        "mode 666 runs: false",
+        "mode 7666 runs: false",
+        "mode 0 runs: false",
+    ];
+    assert_eq!(runs, should);
 }
 
 /// Whoever keeps packed images looks for one by its version. If it said nothing about what the packer does, old ones would be
