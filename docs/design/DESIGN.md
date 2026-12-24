@@ -61,7 +61,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder | carrick, linux-abi |
-| `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux |
+| `carrick-oci` | image pull and store *(#4693)*, unpack, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde` and `sha2` |
+| `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
 | `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | wire, machine, cpu-model; from outside, `libc` and `iced-x86` |
@@ -1034,6 +1035,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 
 - **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back. On a Mac that works only by unmapping and mapping again, which leaves a hole in the guest's view for about 15 µs per 2 MiB, so the kernel must hold the memory back until the host answers. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
+- **How many processes there may be:** `RLIMIT_NPROC` comes with slice 4, because Linux counts threads for it too. A container's own limit, which Linux has as `pids.max`, comes with slice 9 or later. Until then only the machine's memory is a limit, so one container that forks without end can use up the memory of the others.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.

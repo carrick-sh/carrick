@@ -27,6 +27,7 @@ carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-model = { path = "crates/carrick-model" }
+carrick-oci = { path = "crates/carrick-oci" }
 carrick-soft = { path = "crates/carrick-soft" }
 carrick-soft-arm64 = { path = "crates/carrick-soft-arm64" }
 carrick-soft-x86 = { path = "crates/carrick-soft-x86" }

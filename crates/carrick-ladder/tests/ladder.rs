@@ -336,10 +336,11 @@ fn token(program: &str, meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) ->
 /// One CPU asks for the token and has to wait, while the other one is just about to hand it on. Whatever a gate does
 /// wrong between its look and its queue shows only there. Mostly both programs share a CPU, or take turns on two that
 /// never come that close, so a number of passes says nothing, and nor does how often a CPU was woken. Here the toy
-/// counts those moments, and the programs go on until there were enough of them.
+/// arranges it: whoever has to wait keeps the lock until the other one stands in line at it, and so goes first. It counts
+/// those moments, and the programs go on until there were enough of them.
 #[test]
 fn a_token_between_two_cpus() {
-    /// `toy_meets` knows it too. A gate with the gap survives at most about every second meeting.
+    /// `toy_meets` knows it too. A gate with the gap survived one meeting in 100 on KVM.
     const ENOUGH: u32 = 20;
     alone(|| {
         let met = token("toy_meets", |_, _| ());
@@ -498,27 +499,24 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
     let [first, second, _] = args;
     let (first, second) = (first as u32, second as u32);
     match call {
-        Call::ExitGroup => true,
+        Call::Exit | Call::ExitGroup => true,
         Call::Close => first == ERROR,
         Call::Dup2 | Call::Dup3 => second == ERROR,
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        Call::Fstat | Call::Poll | Call::Ppoll => {
+        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Write | Call::Writev | Call::Dup => false,
+        Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
+        // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
+        // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
+        Call::Clone | Call::Fork => false,
         // Nobody has written these.
-        Call::Clone
-        | Call::Fork
-        | Call::Wait4
-        | Call::Waitid
-        | Call::Exit
-        | Call::Getpid
-        | Call::Getppid
-        | Call::Gettid
+        Call::Waitid
         | Call::SchedYield
         | Call::Umask
         | Call::Pipe
@@ -533,7 +531,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::RtSigprocmask
         | Call::Sigaltstack
         | Call::ArchPrctl
-        | Call::SetTidAddress
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq
@@ -548,15 +545,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 5] = [
+    const KINDS: [&[Call]; 6] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
         &[Call::Fcntl],
         &[Call::Fstat, Call::Poll, Call::Ppoll],
+        &[Call::Clone, Call::Fork, Call::Wait4],
     ];
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 5]);
+        let (mut left_out, mut others) = (0, [0; 6]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;

@@ -7,6 +7,9 @@ carrick_wire::mistakes! {
     /// The bytes of a `write` are fetched from the program twice.
     APieceIsFetchedTwice => ["carrick-ladder on_carrick::a_write_copies_each_piece_once"
         says "copies for a write"];
+    /// There is no memory for a page that a program writes from, and it hears that its address is bad.
+    NoMemoryIsABadPlace => ["carrick-ladder no_memory_for_a_childs_write"
+        says "a child without memory is killed"];
     /// The first pages of a write are in, there's no room for the next one, and the program hears only of that. So it writes
     /// all of them again.
     WhatWentInIsForgotten => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait" says "with room for a page"];
