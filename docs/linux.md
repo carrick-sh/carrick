@@ -51,6 +51,7 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 | File, arguments and environment together, less a few bytes | 1 MiB |
 | Stack, beside what is on it at the start | 128 KiB |
 | Open files of a program | 1024 |
+| Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
@@ -78,8 +79,16 @@ These work:
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
-| `clone` | both | Only what `fork` does, also with another stack for the child. ENOSYS with any other flag than SIGCHLD |
-| `fork` | x86-64 | All of it |
+| `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. No handler runs yet. For SIGCHLD only the default is taken: ENOSYS for a handler, for ignoring it, and for `SA_NOCLDWAIT` |
+| `rt_sigprocmask` | both | It remembers the mask, and gives it back. No signal is sent yet that it could hold back |
+| `sigaltstack` | both | It remembers the stack, and gives it back. No handler runs on it yet |
+| `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
+| `get_robust_list` | both | About the caller only. ENOSYS for any other process |
+| `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
+| `umask` | both | It remembers the mask. There are no files yet that would need it |
+| `uname` | both | All of it. See "Different on purpose" for what it says |
+| `clone` | both | Only what `fork` does, also with another stack for the child. ENOSYS unless the flags are exactly SIGCHLD. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, or for any. ENOSYS with an option, for a group, or if the usage is wanted |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
@@ -91,7 +100,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `get_robust_list`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `prlimit64`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `set_robust_list`, `sigaltstack`, `tkill`, `umask`, `uname`, `waitid`
+- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `rseq`, `sched_yield`, `tkill`, `waitid`
 - Only on x86-64: `pipe`
 
 ## Features that you can switch off
@@ -142,6 +151,8 @@ the table above.
 | **Zeros around the parts of a program** | A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there | A part is mapped as if it were alone. The specification leaves this open |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
+| **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
+| **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **A pipe can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
@@ -152,8 +163,11 @@ Nobody has chosen these for good. Don't rely on them.
 | Where | What a program notices |
 |---|---|
 | **No SIGPIPE** | If nobody reads its output any more, `write` answers EPIPE, and the program goes on. Linux also sends a signal, which ends most programs |
-| **No memory left** | The program that touches a new page then is ended, and you get `How::OutOfMemory`. Linux chooses which program to end, and that may be another one |
-| **How many processes there may be** | Only the machine's memory is a limit. So one program that forks without end can use up the memory of the others |
+| **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
+| **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
+| **A child that ends** | Its parent gets no SIGCHLD |
+| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above |
+| **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
 | **A full disk** | With `Stdio::Inherit` into a file, a `write` succeeds before the bytes are on the disk. If that fails, a later `write` answers EIO, whatever the reason was. If there is no later one, the program never hears of it. On Linux the `write` itself answers ENOSPC |
@@ -163,9 +177,9 @@ Nobody has chosen these for good. Don't rely on them.
 | **The CPU's ID registers on arm64** | A program that reads one with `mrs` gets SIGILL, and Linux answers. This is read from the code, and nobody has seen it ([#4711](https://github.com/carrick-sh/carrick/issues/4711)) |
 | **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64** | If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers |
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
-| **What a program can ask about its start** | The auxiliary vector has no `AT_HWCAP` or `AT_HWCAP2`, no `AT_EXECFN`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, and no vDSO |
+| **What a program can ask about its start** | The auxiliary vector has no `AT_HWCAP` on arm64, and on both CPUs no `AT_HWCAP2`, no `AT_EXECFN`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, and no vDSO |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
-| **`wait4` with a status that is half in a bad address** | It answers EFAULT, and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
+| **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
@@ -175,10 +189,10 @@ Nobody has chosen these for good. Don't rely on them.
   `/proc`, `/dev` or `/tmp`.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
-- **Other programs, and threads.** A program can fork, but not start another one:
-  `execve` isn't there. There is no `pipe` between a program and its child either.
-- **Signals.** A program can't catch or send any. A fault ends it, with the signal that
-  Linux would use.
+- **Other programs, and threads.** A program can fork, but not with glibc's `fork()`, and
+  it can't start another program: `execve` isn't there. There is no `pipe` between a program and its child either.
+- **Signals.** A program can say what it wants done with them, but it can't catch or send
+  any. A fault ends it, with the signal that Linux would use.
 - **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be
   read.
 - **The network, and terminals.**

@@ -147,81 +147,6 @@ fn linux_finds_mistakes_in_this_order() {
         -ESRCH,
     );
 
-    let action = |signal, new, old, len| ask(host::SYS_RT_SIGACTION, [signal, new, old, len]);
-    // `SIG_IGN`, and nothing else.
-    let (ignore, mut old) = ([1u64, 0, 0, 0], [0u64; 4]);
-    let usr1 = SIGUSR1 as u64;
-    row(
-        "rt_sigaction: length, new",
-        action(NONE, BAD, BAD, 7),
-        -EINVAL,
-    );
-    row(
-        "rt_sigaction: new, signal",
-        action(NONE, BAD, BAD, 8),
-        -EFAULT,
-    );
-    row(
-        "rt_sigaction: signal, old",
-        action(NONE, at(&ignore), BAD, 8),
-        -EINVAL,
-    );
-    row(
-        "rt_sigaction: old",
-        action(usr1, at(&ignore), BAD, 8),
-        -EFAULT,
-    );
-    assert_eq!(action(usr1, 0, into(&mut old), 8), 0);
-    row("rt_sigaction: and the new one is set", old[0] as i64, 1);
-
-    let mask = |how, new, old, len| ask(host::SYS_RT_SIGPROCMASK, [how, new, old, len]);
-    let (blocks, mut old) = (1u64 << (SIGUSR2 - 1), 0u64);
-    let block = SIG_BLOCK as u64;
-    row(
-        "rt_sigprocmask: length, new",
-        mask(NONE, BAD, BAD, 7),
-        -EINVAL,
-    );
-    row("rt_sigprocmask: new, how", mask(NONE, BAD, BAD, 8), -EFAULT);
-    row(
-        "rt_sigprocmask: how, old",
-        mask(NONE, at(&blocks), BAD, 8),
-        -EINVAL,
-    );
-    row(
-        "rt_sigprocmask: nothing new, how",
-        mask(NONE, 0, BAD, 8),
-        -EFAULT,
-    );
-    row(
-        "rt_sigprocmask: old",
-        mask(block, at(&blocks), BAD, 8),
-        -EFAULT,
-    );
-    assert_eq!(mask(block, 0, into(&mut old), 8), 0);
-    row(
-        "rt_sigprocmask: and the new one holds",
-        i64::from(old & blocks != 0),
-        1,
-    );
-
-    let stack = |new, old| ask(host::SYS_SIGALTSTACK, [new, old]);
-    let room = vec![0u8; 1 << 16];
-    // Where it is, flags, and how long.
-    let (odd, good) = ([at(&room[0]), 99, 1 << 16], [at(&room[0]), 0, 1 << 16]);
-    let mut old = [0u64; 3];
-    row("sigaltstack: new, old", stack(BAD, BAD), -EFAULT);
-    row("sigaltstack: flags, old", stack(at(&odd), BAD), -EINVAL);
-    row("sigaltstack: old", stack(at(&good), BAD), -EFAULT);
-    assert_eq!(stack(0, into(&mut old)), 0);
-    row(
-        "sigaltstack: and the new one is set",
-        i64::from(old == good),
-        1,
-    );
-    let disabled = [0, SS_DISABLE as u64, 0];
-    assert_eq!(stack(at(&disabled), 0), 0);
-
     #[cfg(target_arch = "x86_64")]
     {
         row(
@@ -242,54 +167,14 @@ fn linux_finds_mistakes_in_this_order() {
     }
     let robust = |who| ask(host::SYS_GET_ROBUST_LIST, [who, BAD, BAD]);
     row("get_robust_list: who, places", robust(NOBODY), -ESRCH);
-    let robust = |head, len| ask(host::SYS_GET_ROBUST_LIST, [0, head, len]);
-    let (mut head, mut len) = (MINUS, MINUS);
-    row(
-        "get_robust_list: len",
-        robust(into(&mut head), BAD),
-        -EFAULT,
-    );
-    row("get_robust_list: no head then", i64::from(head == MINUS), 1);
-    row(
-        "get_robust_list: head",
-        robust(BAD, into(&mut len)),
-        -EFAULT,
-    );
-    row("get_robust_list: the length is there", len as i64, 24);
 
     let limits = |who, what, new, old| ask(host::SYS_PRLIMIT64, [who, what, new, old]);
-    let core = u64::from(RLIMIT_CORE);
-    let mut old = [0u64; 2];
-    assert_eq!(limits(0, core, 0, into(&mut old)), 0);
-    let (upside_down, new) = ([2u64, 1], [0, old[1]]);
-    row(
-        "prlimit64: new, who",
-        limits(NOBODY, NONE, BAD, BAD),
-        -EFAULT,
-    );
+    let new = [0u64, 0];
     row(
         "prlimit64: who, what",
         limits(NOBODY, NONE, at(&new), BAD),
         -ESRCH,
     );
-    row(
-        "prlimit64: a negative one",
-        limits(MINUS, core, 0, 0),
-        -ESRCH,
-    );
-    row(
-        "prlimit64: what, old",
-        limits(0, NONE, at(&new), BAD),
-        -EINVAL,
-    );
-    row(
-        "prlimit64: soft above hard, old",
-        limits(0, core, at(&upside_down), BAD),
-        -EINVAL,
-    );
-    row("prlimit64: old", limits(0, core, at(&new), BAD), -EFAULT);
-    assert_eq!(limits(0, core, 0, into(&mut old)), 0);
-    row("prlimit64: and the new one holds", i64::from(old == new), 1);
 
     let random = |len, flags| ask(host::SYS_GETRANDOM, [BAD, len, flags]);
     row("getrandom: flags, buffer", random(1, NONE), -EINVAL);

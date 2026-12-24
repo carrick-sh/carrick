@@ -2019,8 +2019,8 @@ mod linux {
                 // Exact table from `docs/design/DESIGN.md` section 7 (plus musl x86-64 synonyms).
                 "fork" | "wait4" | "waitid" | "waitpid" | "pipe" | "pipe2" | "read" | "getpid"
                 | "getppid" | "gettid" | "dup" | "dup2" | "dup3" | "close" | "fstat" | "writev"
-                | "set_robust_list" | "rseq" | "prlimit64" | "getrandom" | "uname"
-                | "sched_yield" | "umask" => {
+                | "set_robust_list" | "prlimit64" | "getrandom" | "uname" | "sched_yield"
+                | "umask" => {
                     bump(&mut reasons, "2", call.clone());
                 }
                 "execveat" | "stat" | "lstat" | "newfstatat" | "access" | "faccessat"
@@ -2030,7 +2030,7 @@ mod linux {
                 | "clock_gettime" | "fadvise64" | "madvise" | "mremap" => {
                     bump(&mut reasons, "3", call.clone());
                 }
-                "vfork" | "futex" | "futex_waitv" | "clock_getres" | "clock_nanosleep"
+                "vfork" | "futex" | "rseq" | "futex_waitv" | "clock_getres" | "clock_nanosleep"
                 | "nanosleep" | "sched_getaffinity" | "sched_setaffinity" | "getrusage"
                 | "restart_syscall" | "membarrier" => {
                     bump(&mut reasons, "4", call.clone());
@@ -2964,10 +2964,10 @@ mod linux {
     #[cfg(test)]
     fn not_on_the_page(page: &str) -> Vec<String> {
         use carrick_arch::UserVa;
-        use carrick_guest_linux::{OPEN_FILES, STACK_ROOM};
+        use carrick_guest_linux::{STACK_ROOM, first_limit};
         use carrick_kernel::{COMMAND_ROOM, WHOLE};
         use carrick_ladder::programs::WRITTEN;
-        use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, aarch64, x86_64};
+        use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, Resource, aarch64, x86_64};
         let name = |call: &Call| {
             let mut name = String::new();
             for c in format!("{call:?}").chars() {
@@ -3034,6 +3034,7 @@ mod linux {
                 kib => format!("{kib} KiB"),
             }
         };
+        let files = first_limit(Resource::OpenFiles);
         let bits = UserVa::END.next_power_of_two().ilog2();
         for (what, much) in [
             (
@@ -3044,7 +3045,11 @@ mod linux {
                 "Stack, beside what is on it at the start",
                 kib(STACK_ROOM as u64),
             ),
-            ("Open files of a program", OPEN_FILES.soft.0.to_string()),
+            ("Open files of a program", files.soft.0.to_string()),
+            (
+                "Open files, if it asks for more with `prlimit64`",
+                files.hard.0.to_string(),
+            ),
             ("Segments in the program's file", MOST_SEGMENTS.to_string()),
             ("Addresses", format!("{bits} bits")),
             (
