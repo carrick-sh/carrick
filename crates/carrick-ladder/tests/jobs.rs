@@ -79,13 +79,13 @@ fn a_kill_doesnt_wait_for_the_host() {
         let code = code(&[&fill()[..], &[LEAVE]].concat());
         launch(&mut host, 1, [0, 1, 0], &code);
         let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
-        let [frames, pieces, stacks] = host.out();
+        let before = host.out();
         kill(&mut host, 1);
         assert!(host.next_request().is_none(), "the host hasn't the bytes");
-        let [fewer_frames, fewer_pieces, fewer_stacks] = host.out();
-        let gone = fewer_frames < frames && fewer_pieces < pieces;
+        let after = host.out();
+        let gone = after.frames < before.frames && after.pieces < before.pieces;
         assert!(
-            gone && fewer_stacks + 1 == stacks,
+            gone && after.stacks + 1 == before.stacks,
             "the program is still there"
         );
         slow.take(&mut host, sends.pop().expect("it writes"));
@@ -417,7 +417,7 @@ fn an_answer_without_an_interrupt() {
         launch(&mut host, 1, [0, 1, 0], &writer);
         let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
         about_to_call(&mut host, &mut slow, 2);
-        let [_, _, both] = host.out();
+        let both = host.out().stacks;
         host.hold(WAIT);
         let send = sends.pop().expect("it writes");
         host.answer_without_interrupt(send, took(PAGE));
@@ -425,7 +425,7 @@ fn an_answer_without_an_interrupt() {
         // An answer to what the writer says next would be an interrupt.
         let kept = slow.keep(&mut host, |_, _| true);
         only_one_is_at(&host, WAIT);
-        let [_, _, one] = host.out();
+        let one = host.out().stacks;
         assert_eq!(one, both - 1, "its answer is here, and no interrupt comes");
         for asked in kept {
             slow.take(&mut host, asked)
@@ -513,12 +513,12 @@ fn a_kill_while_every_cpu_computes() {
         launch(&mut host, 2, [0; 3], &code(&[Step::Load(THERE), LEAVE]));
         serve(&mut host, &mut slow);
         assert_eq!(host.held().len(), 2, "each CPU has a program");
-        let [_, _, without] = host.out();
+        let without = host.out().stacks;
         host.hold(HERE);
         host.let_go(NEXT);
         serve(&mut host, &mut slow);
         assert_eq!(host.held().len(), 2, "both compute again");
-        let [_, _, stacks] = host.out();
+        let stacks = host.out().stacks;
         assert_eq!(
             stacks, without,
             "a killed program waits for programs that compute"
@@ -542,8 +542,7 @@ fn goes_on(host: &mut Host, slow: &mut Slow, from: u64, to: u64) -> u64 {
     host.let_go(from);
     serve(host, slow);
     only_one_is_at(host, to);
-    let [_, _, stacks] = host.out();
-    stacks
+    host.out().stacks
 }
 /// One CPU. A program is held there before some calls, and computes after them. The CPU has seen each answer of the
 /// host, but for the question for a command.

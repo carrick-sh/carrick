@@ -10,6 +10,8 @@ carrick_wire::mistakes! {
     AFaultTellsNobody => ["carrick-guest-linux pipe::tests::a_fault_in_the_middle_wakes_the_reader" says "every CPU is idle"];
     /// A write into the last page fails, and readers get what it should have written.
     HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
+    /// A write into a new page fails, and the page is in the pipe all the same.
+    AFailedWriteLeavesAPage => ["carrick-ladder a_write_that_fails_leaves_an_empty_pipe" says "how a program with a failed write ended"];
     /// What a reader couldn't take is gone.
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.

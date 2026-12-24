@@ -391,9 +391,13 @@ impl<S: Sys> Ring<S> {
         while from.left() > 0 && self.has_room() {
             let frame = S::memory().frames.take(at)?;
             let bytes = InPage(0..from.left().min(PAGE));
-            from.get(at, me, &bytes.of(&frame))?;
-            *done = done.saturating_add(bytes.len());
-            self.push(Page { frame, bytes })
+            let len = bytes.len();
+            let copied = from.get(at, me, &bytes.of(&frame));
+            if copied.is_ok() || wrong!(AFailedWriteLeavesAPage) {
+                self.push(Page { frame, bytes })
+            }
+            copied?;
+            *done = done.saturating_add(len)
         }
         Ok(())
     }

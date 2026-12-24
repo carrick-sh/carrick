@@ -1,6 +1,6 @@
-//! A second personality, with twelve calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
-//! start a program and wait for it or not, kill it, go on twice, and pass a token in two ways. It shows that nothing in
-//! the core belongs to Linux.
+//! A second personality, with thirteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
+//! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, and count what the whole kernel
+//! has in use. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -9,7 +9,7 @@ use carrick_mem::*;
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How, PersonalityName, Racy, StartError};
+use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
 use core::{
     convert::Infallible,
     fmt::Write,
@@ -49,6 +49,10 @@ pub const IS_BROKEN: u32 = 2;
 pub const FORK: u64 = 11;
 /// As `WRITE_LINE`, but it doesn't wait for the host. If there is no room for the line, nothing goes out.
 pub const WRITE_NOW: u64 = 12;
+/// Writes an [`Out`] to the range, and answers 0. It waits until nobody else does anything: every other CPU sleeps, and no
+/// thread waits for one. So a program that computes for ever makes it wait for ever, and so do two programs that ask at once.
+/// [What it can't see](Cx::out_if_alone).
+pub const COUNT: u64 = 13;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -379,6 +383,23 @@ impl<S: Sys> ToyThread<S> {
         let sent = out.write_at_once(&mut cx.at, &cx.me, &mut from)?;
         Ok(sent.ok_or(Refusal::NoRoom)? as u64)
     }
+    /// Whoever else is about to go to sleep needs no word from us, and nobody tells us once all of them do. So this looks
+    /// again and again, as `meet` does.
+    fn count(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
+        let out = loop {
+            if let Some(out) = cx.out_if_alone() {
+                break out;
+            }
+            cx.breathe()?;
+            spin_loop()
+        };
+        let mut to = Transfer::new(&cx.space, into);
+        if to.left() != size_of::<Out>() {
+            return Err(Refusal::BadAddress.into());
+        }
+        sent(out, |from| to.put(&mut cx.at, &cx.me, from)).map_err(StreamEnd::from)?;
+        Ok(0)
+    }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
         let handed = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
@@ -502,6 +523,7 @@ where
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
             MEET => self.meet(cx),
+            COUNT => range.and_then(|into| self.count(cx, into)),
             FORK => self.fork(cx),
             KILL => {
                 self.kill(cx);

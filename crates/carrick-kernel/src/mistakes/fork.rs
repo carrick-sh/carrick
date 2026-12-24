@@ -37,4 +37,8 @@ carrick_wire::mistakes! {
     /// The personality has news for the whole family, so there can't be a child just now. There is one all the same.
     RefusalIsIgnored => ["carrick-ladder an_abandoned_child_leaves_nothing"
         says "the family refuses"];
+    /// A piece of the heap stays for each parent and not for each child. So two parents have the same, unless one of them never
+    /// had a child.
+    FirstChildLeavesAPiece => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "what a process has after 1000 children, on 1 CPUs"];
 }
