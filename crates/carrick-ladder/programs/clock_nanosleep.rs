@@ -11,7 +11,7 @@
 //! How long a sleep has been is only asked against the least: nobody knows how much longer it takes. The clocks that wake a machine
 //! up are for those who may do that, so nobody asks for them.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 mod shared;
 mod shared_signals;
@@ -318,41 +318,70 @@ fn signals() {
     say(b"    it says what is left ", (left != UNKNOWN).into());
     stopped();
 }
-/// A sleep goes on after a stop, and it isn't longer for that.
+/// A child that sleeps, and what it and its parent know of that. Both have it.
+struct Stopped {
+    /// Linux writes here what is left whenever it interrupts the sleep, for a stop too. So its parent knows that a stop has come in the
+    /// middle of it, and not before.
+    left: [AtomicI64; 2],
+    answer: AtomicI64,
+    is_long_enough: AtomicI64,
+}
+/// A sleep goes on after a stop: `restart_syscall`. How much longer than that it was, nobody knows on a busy machine.
 fn stopped() {
+    const NOT_YET: i64 = -7;
+    const READ_WRITE: u64 = 3;
+    const SHARED_ANONYMOUS: u64 = 0x21;
+    title(b"a child is stopped twice while it sleeps, and goes on");
+    let args = [0, PAGE as u64, READ_WRITE, SHARED_ANONYMOUS, u64::MAX, 0];
+    let page = must(call(MMAP, args));
+    // SAFETY: the page is there from now on, it's all 0, and everybody uses it as this.
+    let both = unsafe { &*(page as *const Stopped) };
+    let (mut stops, mut status) = (0, 0);
+    // On a busy machine, a child may have slept enough before two stops have come. A few do it one after the other then.
+    for _ in 0..20 {
+        both.left[0].store(NOT_YET, Ordering::SeqCst);
+        (stops, status) = stops_a_child(both, || {
+            both.left[0].swap(NOT_YET, Ordering::SeqCst) != NOT_YET
+        });
+        if stops == 2 || status != 0 {
+            break;
+        }
+    }
+    say(b"  so many stops have come while it slept ", stops);
+    say(b"  50 milliseconds ", both.answer.load(Ordering::SeqCst));
+    say(
+        b"    so much has passed ",
+        both.is_long_enough.load(Ordering::SeqCst),
+    );
+    say(b"  its end ", status.into());
+}
+/// How many stops have come while the child slept, up to two, and how it has ended.
+fn stops_a_child(both: &Stopped, has_come_in_between: impl Fn() -> bool) -> (i64, u32) {
     const WUNTRACED: u64 = 2;
-    title(b"a child is stopped while it sleeps, and goes on");
-    let pipe = Pipe::new();
     let child = fork();
     if child == 0 {
-        let writer = pipe.writer();
         let begin = time_by(MONOTONIC);
-        writer.give(1);
-        // Linux tells what is left at each stop too, so that is luck, and nobody asks for it.
-        let answer = sleep(MONOTONIC, 0, &time(50 * MILLISECOND), 0);
-        let end = time_by(MONOTONIC);
-        say(b"  50 milliseconds ", answer);
-        say(
-            b"    so much has passed ",
-            (end - begin >= 50 * MILLISECOND).into(),
-        );
+        let left = &raw const both.left as u64;
+        let answer = sleep(MONOTONIC, 0, &time(50 * MILLISECOND), left);
+        let is_long_enough = time_by(MONOTONIC) - begin >= 50 * MILLISECOND;
+        both.answer.store(answer, Ordering::SeqCst);
+        both.is_long_enough
+            .store(is_long_enough.into(), Ordering::SeqCst);
         exit(0)
     }
-    pipe.reader().take();
-    let mut status = 0u32;
-    for _ in 0..3 {
-        // On a busy machine, the child may have ended before the last ones. It says the same then.
+    let (mut stops, mut status) = (0, 0u32);
+    while stops < 2 {
+        // The child gets on in between.
+        must(sleep(MONOTONIC, 0, &time(MILLISECOND), 0));
         must(call(KILL, [child, SIGSTOP]));
         must(call(WAIT4, [child, &raw mut status as u64, WUNTRACED]));
         if status & 0xff != 0x7f {
-            break;
+            return (stops, status);
         }
+        stops += i64::from(has_come_in_between());
         must(call(KILL, [child, SIGCONT]));
     }
-    if status & 0xff == 0x7f {
-        status = end_of(child);
-    }
-    say(b"  its end ", status.into());
+    (stops, end_of(child))
 }
 
 fn main(start: Start) {

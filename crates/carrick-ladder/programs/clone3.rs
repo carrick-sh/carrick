@@ -8,7 +8,7 @@
 //! A user who has no rights gets EPERM for a namespace, a cgroup or a number of one's own choice, so nobody asks for them. In a
 //! container of Docker everybody gets ENOSYS for the whole call, because Docker's list of allowed calls says so.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod shared;
 mod shared_signals;
@@ -50,15 +50,6 @@ fn asks(args: CloneArgs) -> i64 {
     clone3(at(&args), LEN)
 }
 const FORK: CloneArgs = CloneArgs::FORK;
-/// A child does this. It has no children itself, whatever this program has, so that a wait for any child asks about its own.
-fn without_children(does: fn()) {
-    let child = fork();
-    if child == 0 {
-        does();
-        exit(0)
-    }
-    ended(child, 0)
-}
 
 /// As much as a program may give, and one byte more.
 #[repr(C, align(4096))]
@@ -325,6 +316,47 @@ fn stacks() {
         CHANGED.load(Ordering::SeqCst).into(),
     );
     say(b"  a wait for it ", call(WAIT4, [thread, 0, WALL]));
+    title(b"a thread, and CLONE_SETTLS. A C library begins each one like this");
+    static TLS: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn looks(_: u64) {
+        TLS.store(tls(), Ordering::SeqCst);
+    }
+    let (own, old) = (&raw const TLS as u64, tls());
+    HERE.store(1, Ordering::SeqCst);
+    must(
+        CloneArgs {
+            flags: args.flags | CLONE_SETTLS,
+            tls: own,
+            ..args
+        }
+        .does(looks, 0),
+    );
+    until(|| HERE.load(Ordering::SeqCst) == 0);
+    say(
+        b"  its thread register is what one asks for ",
+        (TLS.load(Ordering::SeqCst) == own).into(),
+    );
+    say(
+        b"    and this one's is still the old one ",
+        (tls() == old).into(),
+    );
+    title(b"CLONE_VM and CLONE_VFORK. A C library begins another program like this");
+    extern "C" fn takes_its_time(to: u64) {
+        // Whoever doesn't wait for this child sees the old number.
+        let millisecond = [0u64, 1_000_000];
+        must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+        changes(to)
+    }
+    let args = CloneArgs {
+        flags: CLONE_VM | CLONE_VFORK,
+        ..FORK
+    };
+    let child = must(args.does(takes_its_time, 3));
+    say(
+        b"  what the child has written before its parent goes on ",
+        CHANGED.load(Ordering::SeqCst).into(),
+    );
+    ended(child, 0);
 }
 fn handlers() {
     title(b"CLONE_CLEAR_SIGHAND");

@@ -198,6 +198,9 @@ const SLICE_3: Early = Early {
 const fn four(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice4"))
 }
+/// `docs/design/core.md`, "I'd refuse to add before the first proof".
+const LOCKS_WITH_AN_OWNER: &str =
+    "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[
@@ -288,6 +291,11 @@ const SLICE_4: Early = Early {
             ..Case::plain("futex")
         },
         Case {
+            name: "futex-pi-processes",
+            args: &["pi-processes"],
+            ..Case::plain("futex")
+        },
+        Case {
             name: "futex-processes",
             args: &["processes"],
             ..Case::plain("futex")
@@ -335,7 +343,11 @@ const SLICE_4: Early = Early {
         },
     ],
     not_ready: &[],
-    later: &[],
+    later: &[
+        ("futex-pi", LOCKS_WITH_AN_OWNER),
+        ("futex-pi-mistakes", LOCKS_WITH_AN_OWNER),
+        ("futex-pi-processes", LOCKS_WITH_AN_OWNER),
+    ],
 };
 const SLICE_5: Early = Early {
     slice: 5,
@@ -385,6 +397,11 @@ const SLICE_5: Early = Early {
             name: "epoll-wait",
             args: &["wait"],
             ..Case::plain("epoll")
+        },
+        Case {
+            name: "futex-pi-signals",
+            args: &["pi-signals"],
+            ..Case::plain("futex")
         },
         Case {
             name: "futex-signals",
@@ -520,7 +537,7 @@ const SLICE_5: Early = Early {
         },
     ],
     not_ready: &[],
-    later: &[],
+    later: &[("futex-pi-signals", LOCKS_WITH_AN_OWNER)],
 };
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,

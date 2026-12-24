@@ -30,10 +30,8 @@ const UMASK: u64 = if cfg!(target_arch = "x86_64") {
 };
 const CLONE_PIDFD: u64 = 0x1000;
 const CLONE_PTRACE: u64 = 0x2000;
-const CLONE_VFORK: u64 = 0x4000;
 const CLONE_PARENT: u64 = 0x8000;
 const CLONE_SYSVSEM: u64 = 0x4_0000;
-const CLONE_SETTLS: u64 = 0x8_0000;
 const CLONE_DETACHED: u64 = 0x40_0000;
 const CLONE_UNTRACED: u64 = 0x80_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
@@ -73,15 +71,6 @@ fn wait(child: i64, options: u64) -> i64 {
     }
     must(if status == 0 { 0 } else { -i64::from(status) });
     is(answer, child as u64)
-}
-/// A child does this. It has no children itself, whatever this program has, so that a wait for any child asks about its own.
-fn without_children(does: fn()) {
-    let child = fork();
-    if child == 0 {
-        does();
-        exit(0)
-    }
-    ended(child, 0)
 }
 fn fresh() -> AtomicU32 {
     AtomicU32::new(7)
@@ -464,7 +453,11 @@ fn clears() {
         const REQUEUE: u64 = 3;
         const ALL: u64 = i32::MAX as u64;
         // That says how many it has moved, and moving them from here to here changes nothing.
-        until(|| place == 0 || must(call(FUTEX, [place, REQUEUE, 0, ALL, place])) != 0);
+        let sleeps = || must(call(FUTEX, [place, REQUEUE, 0, ALL, place])) != 0;
+        // If nobody can sleep there, its parent says so with a 0.
+        // SAFETY: the page is there for as long as anybody.
+        let number = || unsafe { &*(place as *const AtomicU32) }.load(Ordering::SeqCst);
+        until(|| place == 0 || sleeps() || number() == 0);
     }
     title(b"CLONE_CHILD_CLEARTID, and the child ends. The number was 7, and both have it");
     for (words, flags) in [
@@ -495,26 +488,9 @@ fn clears() {
                 b"    whoever sleeps there is woken ",
                 call(FUTEX, [place, 0, 7]),
             );
+            number.store(0, Ordering::SeqCst);
             ended(child, 0);
         }
-    }
-}
-/// The structure of a `clone` with a thread register: which one that is depends on the CPU.
-fn tls() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        const ARCH_PRCTL: u64 = 158;
-        const ARCH_GET_FS: u64 = 0x1003;
-        let mut fs = 0u64;
-        must(call(ARCH_PRCTL, [ARCH_GET_FS, &raw mut fs as u64]));
-        fs
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let tls;
-        // SAFETY: that only reads the register.
-        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls) };
-        tls
     }
 }
 
@@ -829,6 +805,7 @@ fn threads(path: &CStr) {
     );
     say(b"    signal ", (status_of_both & 0x7f).into());
     status(b"  another one writes nowhere ", &|| {
+        no_core_dumps();
         extern "C" fn fails(_: u64) {
             // SAFETY: it isn't. Nothing is there, and that is what this is for.
             unsafe { (NOWHERE as *mut u64).write_volatile(0) }
