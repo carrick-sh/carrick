@@ -205,7 +205,8 @@ fn from_a_descriptor() {
         must(call(CLOSE, [each]));
     }
 }
-/// Which of two mistakes is looked for first: the flags, the path's text, whether there is a number left for the file, or the way to it.
+/// Which of two mistakes is looked for first: the flags, whether there is a number left for the file, or the way to it. And the flags or
+/// the path's text.
 fn order() {
     title(b"no number is left for a file");
     let next = must(open(c"/greeting", 0));
@@ -222,10 +223,8 @@ fn order() {
     ));
     ask(b"  a file ", c"/greeting");
     ask(b"  no such file ", c"/there is nothing");
-    ask(b"  an empty path ", c"");
-    ask(b"  a path of 4096 bytes ", long(b"", b"/", PATH_MAX, b""));
+    // Nobody asks about an empty path, one of 4096 bytes or no text here: 6.12 looks at the text first, and 7.0 at the number.
     ask(b"  a name of 256 bytes ", long(b"/", b"x", 256, b""));
-    say(b"  no text ", call(OPENAT, [AT_FDCWD, NOWHERE, 0, 0]));
     say(b"  from no descriptor ", open_from(MISSING, c"x", 0));
     say(
         b"  flags that contradict each other ",

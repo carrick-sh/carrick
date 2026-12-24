@@ -432,6 +432,7 @@ fn as_a_loader(file: u64) {
 }
 
 fn main(_: Start) {
+    no_core_dumps();
     let file = must(open(c"/pages", 0));
     refusals(file);
     what_is_there(file);
