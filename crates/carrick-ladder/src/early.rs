@@ -291,6 +291,7 @@ const SLICE_4: Early = Early {
         Case::plain("waitidcputime"),
     ],
     not_ready: &[],
+    later: &[],
 };
 const SLICE_5: Early = Early {
     slice: 5,
