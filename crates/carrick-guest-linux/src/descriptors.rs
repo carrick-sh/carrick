@@ -12,7 +12,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{StreamId, check, must, stop, wrong};
-use core::{iter, ops::ControlFlow, time::Duration};
+use core::{iter, mem, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
@@ -269,16 +269,28 @@ impl<S: Sys> Files<S> {
                 }
             }
         }
-        if wrong!(NoNumberIsHeardOfLate) {
-            all = Ok(())
-        }
-        let made = all.and_then(|()| {
-            let numbers = reserved.map(|fd| must(fd, "each has been reserved"));
-            make(cx, numbers)
-        });
+        let made = match all {
+            Ok(()) => make(cx, reserved.map(|fd| must(fd, "each has been reserved"))),
+            Err(why) if wrong!(NoNumberIsHeardOfLate) => {
+                make(cx, reserved.map(|fd| fd.unwrap_or(Fd::STDIN))).and(Err(why))
+            }
+            Err(why) => Err(why),
+        };
         match made {
-            Ok(files) => {
-                let mut all = reserved.into_iter().flatten().zip(files);
+            Ok(mut files) => {
+                let numbers = reserved.into_iter().flatten();
+                if wrong!(AMarkComesAfterItsFile) {
+                    let no = CloseOnExec(false);
+                    let marks = files
+                        .each_mut()
+                        .map(|one| mem::replace(&mut one.closes, no));
+                    self.fill(at(cx), numbers.clone().zip(files));
+                    for (fd, closes) in numbers.zip(marks) {
+                        self.set_closes_on_exec(at(cx), fd, closes)?
+                    }
+                    return Ok(());
+                }
+                let mut all = numbers.zip(files);
                 if wrong!(FillsOneByOne) {
                     for one in all.by_ref() {
                         self.fill(at(cx), iter::once(one))
@@ -522,7 +534,7 @@ impl<S: Sys> Files<S> {
     pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
         let all = self
             .table
-            .with(at, |table, _| core::mem::replace(table, Table::new()));
+            .with(at, |table, _| mem::replace(table, Table::new()));
         drop(all)
     }
 }

@@ -752,14 +752,17 @@ fn two_numbers_or_none() {
                 });
                 assert_eq!(bad, Err(Errno::EFAULT), "both are free again");
             }
-            assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(14)));
-            let one_free = open_two(at, &files, |_, _| panic!("there's only one"));
-            assert_eq!(one_free, Err(Errno::EMFILE));
-            assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(15)));
+            for n in [14, 15] {
+                assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(n)));
+            }
             // `open` wants one number. If none is free, it makes no file, and cuts none.
             let makes = |_: &mut _, [_]: [Fd; 1]| panic!("a file without a number");
             let none_free = files.open_new(at, |at| at, from(0), makes);
             assert_eq!(none_free, Err(Errno::EMFILE));
+            assert_eq!(files.close(at, fd(15)), Ok(()));
+            let one_free = open_two(at, &files, |_, _| panic!("there's only one"));
+            assert_eq!(one_free, Err(Errno::EMFILE));
+            assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(15)));
             for n in [3, 7] {
                 assert_eq!(files.close(at, fd(n)), Ok(()));
             }
@@ -881,9 +884,9 @@ fn a_child_gets_both_files_or_none() {
             let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
             on(2, |cpu, at| {
                 if cpu == 0 {
-                    let two = [0, 1].map(|_| Descriptor {
-                        file: null(at),
-                        closes: KEEPS,
+                    let two = [KEEPS, CLOSES].map(|closes| {
+                        let file = null(at);
+                        Descriptor { file, closes }
                     });
                     let (made, met) = (Cell::new(false), Cell::new(false));
                     let forks = || {
@@ -911,8 +914,16 @@ fn a_child_gets_both_files_or_none() {
                 } else {
                     come(&meeting);
                     let child = shared.copy_for_a_child(at).expect("memory");
-                    let there = [0, 1].map(|n| child.get(at, fd(n)).is_ok());
-                    assert_eq!(there, [true; 2], "a child has one of two files");
+                    let marks = [0, 1].map(|n| child.closes_on_exec(at, fd(n)).ok());
+                    match marks.map(|mark| mark.is_some()) {
+                        [true, true] => {
+                            let want = [KEEPS, CLOSES].map(Some);
+                            assert_eq!(marks, want, "a file without its mark")
+                        }
+                        // It would be right too. But then nobody has looked where it matters.
+                        [false, false] => panic!("the fork came before the files"),
+                        _ => panic!("a child has one of two files"),
+                    }
                     drop(child);
                     drain(at);
                     come(&meeting)
