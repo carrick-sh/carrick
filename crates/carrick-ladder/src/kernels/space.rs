@@ -25,6 +25,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("what_is_gone_costs_nothing"),
     each_cpu("every_cpu_cuts_one_space"),
     each_cpu("unmap_beside_a_copy"),
+    each_cpu("a_copy_beside_an_unmap"),
     each_cpu("a_mapping_takes_anothers_place"),
     each_cpu("more_than_64_pages_go_in_turns"),
     each_cpu("ids_are_reused_safely"),

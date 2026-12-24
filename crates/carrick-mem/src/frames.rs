@@ -438,6 +438,12 @@ impl<S: Sys> Frames<S> {
     fn now(&self, frame: Frame) -> Option<Now> {
         Some(Now::read(self.word(frame)?.load(Relaxed)))
     }
+    /// It is in a free run, so the poison is in it. That comes some time after its last count has gone.
+    #[cfg(carrick_planted)]
+    pub(crate) fn is_free(&self, frame: Frame) -> bool {
+        let run = |n: u8| Frame(frame.0 >> n << n);
+        (0..=LARGEST).any(|n| self.now(run(n)) == Some(Now::Free(n)))
+    }
     fn set(&self, frame: Frame, now: Now) {
         self.count_of(frame).store(now.word(), Relaxed)
     }
@@ -691,7 +697,9 @@ impl<S: Sys> PageSlot<S> {
     }
     /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
     /// it could (PAGE).
-    pub(crate) fn share(&self) -> PageSlot<S> {
+    ///
+    /// That's a change for this one as well, so whoever does it has the slot alone.
+    pub(crate) fn share(&mut self) -> PageSlot<S> {
         if let Some(frame) = self.counted() {
             S::memory().frames.share(frame)
         }
