@@ -2,7 +2,7 @@
 use crate::{
     cx::Cx,
     shared_tests::{self, dares, glances},
-    space_tests::{self, Active, RUN, Space, WRITE, map, protect, put, range, unmap, va},
+    space_tests::{self, Active, RUN, Space, WRITE, map, protect, put, range, touch, unmap, va},
     start,
 };
 use carrick_arch::{Access, Arch, PAGE, Ticks, Trap, UserRegs, UserVa};
@@ -248,7 +248,7 @@ fn looks_of(regs: &<Cpu as Arch>::Regs) -> u64 {
     #[cfg(target_arch = "aarch64")]
     return regs.general[4];
 }
-/// One CPU maps a page, and another one's program touches it. That CPU may refuse although the page is there by now. Then
+/// One CPU touches a new page, and then another one's program does. That CPU may refuse although the page is there by now. Then
 /// the kernel changes nothing, and the program reads the page at its second try.
 ///
 /// Each round has it twice. First the refusal is out of date for certain: the page comes after it, and before the
@@ -279,6 +279,7 @@ fn a_page_mapped_just_now(cx: &mut Cx) {
             cx.meet();
             refused.wait();
             map(cx, &space, Some(at), 1, WRITE).expect("room");
+            touch(cx, &space, range(at, 1));
             // The other side counts what was done from here on.
             fence(Release);
             refused.come();
@@ -288,6 +289,7 @@ fn a_page_mapped_just_now(cx: &mut Cx) {
             cx.meet();
             cx.meet();
             map(cx, &space, Some(at), 1, WRITE).expect("room");
+            touch(cx, &space, range(at, 1));
             assert!(dares(told, word(round)), "it may be written");
             cx.meet();
             unmap(cx, &space, range(at, 1)).expect("it's mapped");

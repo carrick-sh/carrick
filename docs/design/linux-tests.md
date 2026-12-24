@@ -21,9 +21,9 @@ Slice 1 only writes and exits, and every one of these programs does more than th
 
 | What we do with it | | Programs |
 |---|---|---:|
-| **keep** | It gives the same answer every time on real Linux, so it can judge carrick as it is | 490 |
+| **keep** | It gives the same answer every time on real Linux, so it can judge carrick as it is | 489 |
 | **change** | It doesn't, or it fails there. Somebody has to change it before it can judge anything | 43 |
-| **leave** | It stays behind: a benchmark, a test of the old carrick's inside, or a copy of another program | 31 |
+| **leave** | It stays behind: a benchmark, a test of the old carrick's inside, or a copy of another program | 32 |
 
 ## How a program gets its slice
 
@@ -42,9 +42,9 @@ cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 
 `bigallocfree`, `bigread`, `brkheapgrow`, `budget_two_proc`, `clonestack`, `ctrel0` (arm64 only, change it first), `dsrconstantpool`, `dupclosestdin`, `execpermitchurn`, `exitstatus127`, `fcntlstdio`, `forkaltstack`, `forkcow`, `forkfpregs` (arm64 only, change it first), `forkheapalloc`, `forkhighva`, `forksnapshot`, `getrandomflags`, `mailboxregs` (arm64 only), `mmapanonreuse`, `mmapcage`, `mmaprecl`, `mmapreuse`, `mmapzerofill`, `nativex18` (arm64 only), `nofiledefault`, `pagetablegrow`, `pidnsroot`, `pipeszcrossend`, `ppid`, `rlimitresource`, `rlimitroundtrip`, `robustlist`, `syscallregpreserve` (arm64 only), `waitexitstorm`, `waitpgid`
 
-## Programs that slice 3 must pass (23)
+## Programs that slice 3 must pass (22)
 
-`accessx`, `closedstdio`, `devnullseek`, `dirfdnotdir`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `linuxsysinfo`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `prctldumpable`, `probeinit`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
+`accessx`, `closedstdio`, `devnullseek`, `dirfdnotdir`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `linuxsysinfo`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `prctldumpable`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
 
 ## Programs that slice 4 must pass (36)
 
@@ -395,7 +395,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `mmaprecl` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmapreuse` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmaptrimprotect` | 3 | `fork`, `madvise`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `mmapv8align` | 3 | — | — | doesn't build | — | aarch64 | change | Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. |
+| `mmapv8align` | 3 | — | — | doesn't build | — | aarch64 | change | Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. The one in crates/carrick-ladder calls through libc, and runs on both. |
 | `mmapzerofill` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmsgmatrix` | 7 | `close`, `recvmmsg`, `sendmmsg`, `setitimer`, `socketpair` | — | yes, exit [0] | — | — | keep | — |
 | `mock_network_socket` | 8 | `close`, `dup`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `read`, `select`, `sendto`, `shutdown`, `socket`, `socketpair` | — | yes, exit [0] | — | network | keep | — |
@@ -507,7 +507,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `preadv2flags` | 6 | `close`, `open`, `preadv2`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `preadvwronly` | 6 | `close`, `mkdir`, `open`, `preadv` | — | yes, exit [0] | — | — | keep | — |
 | `preemptsigstorm` | 5 | `clock_gettime`, `clone`, `close`, `futex`, `getpid`, `gettid`, `nanosleep`, `openat`, `restart_syscall`, `rt_sigreturn`, `sched_yield`, `setitimer`, `tgkill` | `/dev/null` | yes, exit [0] | — | multi-thread | keep | — |
-| `probeinit` | 3 | `access` | — | yes, exit [0] | — | — | keep | — |
+| `probeinit` | 3 | `access` | — | yes, exit [0] | — | — | leave | A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none. |
 | `procconfigloop` | later | `open` | `/proc/config.gz` | yes, exit [0] | — | — | keep | — |
 | `processvmsparse` | later | `close`, `fork`, `kill`, `pause`, `pipe`, `process_vm_readv`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `procexeidentity` | 7 | `access`, `chmod`, `clock_gettime`, `close`, `copy_file_range`, `execveat`, `fchmod`, `fcntl`, `fork`, `fstat`, `getpid`, `link`, `lseek`, `mkdir`, `nanosleep`, `open`, `pread64`, `readlink`, `readv`, `rename`, `restart_syscall`, `rmdir`, `sendfile`, `unlink`, `wait4` | `/proc/<pid>/exe`, `/proc/<pid>/fd/<n>` | yes, exit [0] | — | — | keep | — |
