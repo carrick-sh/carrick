@@ -259,7 +259,9 @@ fn no_path(open: &Open) {
         say_kind(words, from, b"\0", AT_EMPTY_PATH);
     }
     title(b"no path, and AT_EMPTY_PATH");
-    for (words, from) in all {
+    // Not from where this process is, and not from -1. The page says that this is the folder where it is, and Linux 7.0 does that, but
+    // 6.12 answers EFAULT.
+    for (words, from) in all.into_iter().filter(|(_, from)| *from as i64 >= 0) {
         let mut stat = ask(AT_FDCWD, NO_FILE, 0).1;
         let args = [from, 0, &raw mut stat as u64, AT_EMPTY_PATH];
         let answer = call(NEWFSTATAT, args);
