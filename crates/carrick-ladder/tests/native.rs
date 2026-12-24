@@ -197,7 +197,9 @@ fn native_linux_agrees_with_the_record() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            native::{self, Linux, record_from_run, record_of, record_path, refuses_sha256},
+            native::{
+                self, Linux, NewRecords, record_from_run, record_of, record_path, refuses_sha256,
+            },
             programs::{Case, TargetArch},
         };
         use std::sync::Mutex;
@@ -214,7 +216,13 @@ fn native_linux_agrees_with_the_record() {
         let refuses = refuses_sha256(arch).expect("it is committed");
         let missing = Mutex::new(Vec::new());
         // Refuses it each of its calls too, and prints what the record has to be.
+        let time = NewRecords::begin();
         let new_record = |case: &Case, observed: NativeRecord| {
+            let path = record_path(case.name, arch).display().to_string();
+            if time.time_is_up() {
+                let later = format!("{path}: only in the next run, once those above are committed");
+                return missing.lock().expect("nobody panics with it").push(later);
+            }
             let refused = linux
                 .refuse_each(case, arch, &observed)
                 .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
@@ -224,7 +232,6 @@ fn native_linux_agrees_with_the_record() {
                 ..observed
             });
             let json = json.expect("serialize record");
-            let path = record_path(case.name, arch).display().to_string();
             // One line, because other tests write to the same log.
             eprintln!("MISSING RECORD {path} {json}");
             missing.lock().expect("nobody panics with it").push(path);

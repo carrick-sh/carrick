@@ -51,7 +51,7 @@ Slice 4 has all of its 36, in `../std-slice4.x86_64.tar.xz` and `../std-slice4.a
 
 ## What a record is worth
 
-**Every run of the tests asks real Linux about each case once,** and compares: `the_records_are_what_linux_says`. For a record that is missing, or whose program or container has changed, it does more. It asks 20 times, half of them at once, and wants the same answer each time. Then it prints the new record, and fails until that is committed. `CARRICK_RECORD=all` makes it do so for all of them.
+**Every run of the tests asks real Linux about each case once,** and compares: `the_records_are_what_linux_says`. For a record that is missing, or whose program or container has changed, it does more. It asks 20 times, half of them at once, and wants the same answer each time. Then it prints the new record, and fails until that is committed. After five minutes it begins no other one, because GitHub ends a job that takes too long, and then its log is lost. So many new records take several runs. `CARRICK_RECORD=all` makes it do so for all of them.
 
 **A record has to be wrong for a kernel that can't do the thing.** So with each new record, also of the programs that must pass, the program runs once without each call that it makes: `../refuses.rs` puts it on a Linux that answers ENOSYS there. It has to end, and to say something else than its record. The record keeps which calls it noticed. A program must notice every call that it makes itself. What only the C library or Rust's standard library asks for, it may miss, if `EXCEPTIONS` in `../../src/refused.rs` has that call. The few programs that may miss more are named there, with the reason.
 

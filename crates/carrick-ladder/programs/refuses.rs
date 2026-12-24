@@ -7,7 +7,8 @@
 //!
 //! `refuses calls ...` says which calls the program makes. A second process hears of each one, lets it through, and
 //! writes its number the first time. That is a bit slower, and the program has a child more, so what it prints goes to
-//! `/dev/null`. After ten seconds nobody listens any more, and all further calls are refused: that ends it.
+//! `/dev/null`. After 20 seconds nobody listens any more. Then the last line is `late`, and all further calls are refused:
+//! that ends it. `exit` and `exit_group` always go through unheard.
 //!
 //! Both use a filter of seccomp(2). A process needs no rights for one once it has given up getting new ones.
 
@@ -45,6 +46,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 }
 const WRITE: u64 = number(1, 64);
 const IOCTL: u64 = number(16, 29);
+const EXIT: u64 = number(60, 93);
 const CLOSE: u64 = number(3, 57);
 const CLONE: u64 = number(56, 220);
 const PRCTL: u64 = number(157, 167);
@@ -71,10 +73,14 @@ const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xc018_2101;
 const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u64 = 1;
+/// Whoever makes a call sleeps until the listener has answered, so the listener can take over its CPU. That is much faster
+/// for a program with many calls. A Linux before 6.6 refuses, and then it is only slower.
+const SECCOMP_IOCTL_NOTIF_SET_FLAGS: u64 = 0x4008_2104;
+const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
 
 /// Where the second process writes.
 const OUTPUT: u64 = 100;
-const SECONDS: u64 = 10;
+const SECONDS: u64 = 20;
 /// More than Linux has calls.
 const CALLS: usize = 1024;
 
@@ -117,19 +123,27 @@ struct Step(u16, u8, u8, u32);
 #[repr(C)]
 struct Filter(u16, *const Step);
 
-/// From now on `verdict` meets the call with this number, or every call.
+/// From now on `verdict` meets the call with this number. Without a number it meets every call but the two that end a
+/// program.
 fn filter(only: Option<u32>, verdict: u32, flags: u64) -> u64 {
-    // Load the call's number. If it is another one, skip the verdict. Return.
-    let (number, others) = match only {
-        Some(number) => (number, 1),
-        None => (0, 0),
+    // Load the call's number. Go to the verdict or past it. Return.
+    let steps = match only {
+        Some(number) => [
+            Step(0x20, 0, 0, 0),
+            Step(0x15, 1, 2, number),
+            // Nobody gets here.
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            Step(0x06, 0, 0, verdict),
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ],
+        None => [
+            Step(0x20, 0, 0, 0),
+            Step(0x15, 2, 0, EXIT as u32),
+            Step(0x15, 1, 0, EXIT_GROUP as u32),
+            Step(0x06, 0, 0, verdict),
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ],
     };
-    let steps = [
-        Step(0x20, 0, 0, 0),
-        Step(0x15, 0, others, number),
-        Step(0x06, 0, 0, verdict),
-        Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
-    ];
     let filter = Filter(steps.len() as u16, steps.as_ptr());
     must(call(PRCTL, [PR_SET_NO_NEW_PRIVS, 1]));
     must(call(
@@ -153,6 +167,7 @@ fn listen(listener: u64) -> ! {
     loop {
         let left = [end.saturating_sub(seconds()), 0];
         if left[0] == 0 {
+            must(call(WRITE, [OUTPUT, b"late\n".as_ptr() as u64, 5]));
             exit(0)
         }
         // A `struct pollfd`: the descriptor, and that we want to read. It isn't there before the filter is.
@@ -184,7 +199,14 @@ fn listen(listener: u64) -> ! {
             [listener, SECCOMP_IOCTL_NOTIF_SEND, answer.as_ptr() as u64],
         );
         if !started {
-            started = true
+            started = true;
+            // The listener is there only now.
+            let flags = [
+                listener,
+                SECCOMP_IOCTL_NOTIF_SET_FLAGS,
+                SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP,
+            ];
+            call(IOCTL, flags);
         } else if let Some(seen @ false) = seen.get_mut(asked as u32 as usize) {
             *seen = true;
             say(asked as u32)

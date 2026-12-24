@@ -244,7 +244,9 @@ fn every_source_is_on_a_list() {
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::native::{self, NativeRecord, compare_run, record_from_run};
+        use carrick_ladder::native::{
+            self, NativeRecord, NewRecords, compare_run, record_from_run,
+        };
         use std::{
             sync::{
                 Mutex,
@@ -260,6 +262,7 @@ fn the_records_are_what_linux_says() {
         let wrong = Mutex::new(Vec::new());
         let say = |what: String| wrong.lock().expect("nobody panics with it").push(what);
         let compared = AtomicUsize::new(0);
+        let time = NewRecords::begin();
         let mut cases = 0;
         for early in SLICES {
             let all: Vec<_> = early.cases(arch).collect();
@@ -277,6 +280,10 @@ fn the_records_are_what_linux_says() {
                         Err(why) => say(format!("{}: {why:?}", case.name)),
                     }
                     return;
+                }
+                if time.time_is_up() {
+                    let later = "only in the next run, once those above are committed";
+                    return say(format!("{}: {later}", case.name));
                 }
                 let record = linux.run_often(case).and_then(|run| {
                     let record = NativeRecord {

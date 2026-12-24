@@ -153,6 +153,8 @@ pub enum RecordError {
         call: u32,
         why: io::Error,
     },
+    /// It makes calls for so long that nobody heard the last ones.
+    TooManyCalls,
 }
 
 impl From<io::Error> for RecordError {
@@ -423,6 +425,23 @@ const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
 /// A number that no call has. A program that is refused only this one has to say what its record says.
 const NO_CALL: u32 = 99_999;
 
+/// New records take long, and a job on GitHub that takes too long is ended before it has said a word. So a test begins
+/// no new one after this time, and the next run goes on where it stopped.
+const NEW_RECORDS: Duration = Duration::from_secs(300);
+pub struct NewRecords {
+    since: Instant,
+}
+impl NewRecords {
+    pub fn begin() -> NewRecords {
+        NewRecords {
+            since: Instant::now(),
+        }
+    }
+    pub fn time_is_up(&self) -> bool {
+        self.since.elapsed() > NEW_RECORDS
+    }
+}
+
 /// Which `refuses` a record rests on now. If it was another one, Linux has to be asked again.
 pub fn refuses_sha256(arch: TargetArch) -> io::Result<String> {
     Ok(sha256_hex(&programs::committed_bytes(&REFUSES, arch)?))
@@ -594,8 +613,14 @@ impl Linux {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
-        let calls = self.run_by(&[REFUSES.name, "calls"], case, REFUSED_TIMEOUT)?;
+        let calls = self.run_by(&[REFUSES.name, "calls"], case, RUN_TIMEOUT)?;
         let calls = calls.stdout.unwrap_or_default();
+        let calls = match calls.strip_suffix("late\n") {
+            None => &calls,
+            // It makes millions of the same.
+            Some(calls) if refused::NEED_NOTHING.contains(&case.name) => calls,
+            Some(_) => return Err(RecordError::TooManyCalls),
+        };
         let mut refused = Refused {
             by_sha256: refuses_sha256(arch)?,
             noticed: Vec::new(),
