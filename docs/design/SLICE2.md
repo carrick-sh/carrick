@@ -723,17 +723,20 @@ pub enum Where { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 |---|---|
 | a launch | `StartError::NoMemory` |
 | a fault, or a call that needs a page of its program | that process ends as `OutOfMemory`, and no other |
-| `clone`, `pipe`, `dup`, `fcntl`, `poll`, a write into a pipe | ENOMEM, or the count of what has gone in already |
+| `clone`, `poll` | ENOMEM |
+| `pipe`, `dup`, `fcntl` | ENOMEM. A call that fails anyway, or that copies a number over itself, says what it always says |
+| a write into a pipe | ENOMEM, or the count of what has gone in already |
 | any other call | nothing that a program could notice. A new call that needs memory fails the test, until somebody has said here and there what it may do |
 
 - **After that** the kernel must go on, the next program must print the right thing, and nothing may be left. Each program ends as its source says.
 - **`again` goes on after ENOMEM,** so it must do at every place exactly what it does on Linux. It sees what the kernel's own notes can't show: a refused fork that has made a child, a turn that nobody gives back.
+- **A page can want several things:** its own frame, up to three tables, a block of its set, and two pieces of the heap. Each of them is missing in turn. What had come before it must go back, and the kernel counts the frames that did.
 - **Memory can be missing for good,** from one place on, or at one place of 512. Then nobody can say what the program does. But whoever is ended needed a page, and nothing is left.
 - **Which places.** `again` and every short program stumble at all of theirs. A long one tries the first of each kind, again where something had to grow, and then any others, for as long as its share of the work lasts. That is counted in calls and faults, so a slow machine tries the same ones. The seed is printed. `CARRICK_STUMBLES=20` does 20 times as much, for the night.
 - **`try_now` is left out,** though D3 names it. Its "no" is an answer that a program sees, such as `wait4` with `WNOHANG`. So only programs that go on asking can take it, and `exitfork` is one. `wait_any` has no hook either. So far only its own tests use it.
 - **What runs out and isn't memory** has no hook: the numbers of threads, streams and requests, and the addresses for stacks.
 
-*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`.
+*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`, `GrantOutsideLock`.
 
 *Done when* both tests pass, on KVM in each pull request and on the m4. If that takes too long, every place runs at night and a sample from a printed seed in the pull request.
 

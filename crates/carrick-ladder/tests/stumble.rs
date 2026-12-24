@@ -43,9 +43,9 @@ use carrick_wire::{
     Count, Doing, How, Kind, Note, Noted, Place, StartError, Stumble, Stumbling, Turns, Where,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fmt,
-    ops::Range,
+    ops::{ControlFlow, Range},
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -173,7 +173,7 @@ struct Stumbles {
 /// One run of a program, and what the kernel says about it.
 struct Ran {
     end: Result<Output, StartError>,
-    /// It would never have ended.
+    /// It might never have ended, so the test has told the machine to end it.
     was_killed: bool,
     notes: Vec<Note>,
     /// How often a page was missing, and a process was ended for want of memory.
@@ -373,7 +373,7 @@ enum Came {
     Ended,
     /// A call has said ENOMEM.
     Refused,
-    /// The call did all the same what it should. It had asked for memory in case it needs some.
+    /// The call did all the same what it always does. It had asked for memory in case it needs some.
     Nothing,
     /// The call did a part of it and said how much that is.
     Part,
@@ -388,18 +388,14 @@ enum Came {
 /// ends, whichever call that is.
 fn without_memory(call: Call) -> &'static [Came] {
     match call {
-        // ENOMEM is in the manuals: clone(2), dup(2), poll(2). For `fcntl` and `pipe2` they don't have it, but a new number
-        // takes the same memory there as with `dup`.
-        Call::Clone
-        | Call::Fork
-        | Call::Dup
-        | Call::Dup3
-        | Call::Pipe
-        | Call::Pipe2
-        | Call::Poll
-        | Call::Ppoll => &[Came::Refused],
-        // These get the memory first and look then. If the number is bad, or is its own copy, they don't need any.
-        Call::Dup2 | Call::Fcntl => &[Came::Refused, Came::Nothing],
+        // ENOMEM is in the manuals: clone(2), poll(2).
+        Call::Clone | Call::Fork | Call::Poll | Call::Ppoll => &[Came::Refused],
+        // dup(2) has it too. For `fcntl` and `pipe2` the manuals don't, but a new number takes the same memory there. All of
+        // them get that first, and then the program's own mistakes come before a lack of it. So a call that
+        // fails anyway, or that copies a number over itself, says what it always says.
+        Call::Dup | Call::Dup2 | Call::Dup3 | Call::Fcntl | Call::Pipe | Call::Pipe2 => {
+            &[Came::Refused, Came::Nothing]
+        }
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
@@ -440,11 +436,14 @@ fn without_memory(call: Call) -> &'static [Came] {
 }
 /// How a program ends once it has lost a child or a call has said ENOMEM: these codes, as its source says. All others end with
 /// 1.
-const AFTER: [(&str, &[u32]); 6] = [
+const AFTER: [(&str, &[u32]); 8] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[0, 1]),
     ("null", &[0]),
     ("pingpong", &[0, 1]),
+    // These want a word from each child. If one is lost after that, they go on to their end.
+    ("init", &[1, 5]),
+    ("thousand", &[0, 1]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[0, 1]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts.
@@ -511,13 +510,14 @@ impl Ran {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
             Came::Nothing => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
-            Came::Ended | Came::Refused | Came::Part if self.was_killed => end.how == How::Killed,
             // Process 1 says how its child has ended, and then does what the child did.
             Came::Ended if program.name == "kills-fault" => end.how == How::Faulted,
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
                 let codes = its.map_or(&[1][..], |(_, codes)| codes);
-                end.how == How::Exited && codes.contains(&end.code)
+                // It may have come to its own end just before we ended it.
+                let is_ours = self.was_killed && end.how == How::Killed;
+                is_ours || end.how == How::Exited && codes.contains(&end.code)
             }
             Came::NotStarted | Came::Queued | Came::Missed | Came::Often => false,
         };
@@ -581,8 +581,9 @@ impl Budget {
     fn of_one_in(programs: usize) -> Budget {
         Budget(Self::ALL * u64::from(times()) / programs as u64)
     }
-    fn has_room_for(&self, runs: u64, work: u64) -> bool {
-        self.0 >= runs * (work + Self::RUN)
+    /// For one more run. Nobody knows how much that will do, so the last one may do more than what is left.
+    fn has_room(&self) -> bool {
+        self.0 >= Self::RUN
     }
     /// A run has done so much.
     fn spend(&mut self, work: u64) {
@@ -609,6 +610,15 @@ impl Chance {
         let len = u128::from(all.end - all.start);
         all.start + ((u128::from(self.0) * len) >> 64) as u64
     }
+    /// For whoever has a chance of its own.
+    fn seed(&mut self) -> u64 {
+        self.among(0..u64::MAX)
+    }
+    fn shuffle<T>(&mut self, all: &mut [T]) {
+        for i in 1..all.len() {
+            all.swap(i, self.among(0..i as u64 + 1) as usize)
+        }
+    }
 }
 /// Where a program can stumble.
 struct Places {
@@ -620,60 +630,32 @@ struct Places {
     /// How many calls and faults the program has.
     work: u64,
 }
-/// Those that are tried.
-struct Tried {
-    must: Vec<Where>,
-    /// In this order, for as long as the budget lasts.
-    may: Vec<Where>,
-}
 impl Places {
-    fn some(
-        &self,
-        what: Stumble,
-        all_of_them: bool,
-        budget: &Budget,
-        chance: &mut Chance,
-    ) -> Tried {
+    /// More than once in one run. A program with fewer places than that would hardly ever stumble at all.
+    fn often(&self, what: Stumble, chance: &mut Chance) -> Vec<Where> {
         let often: &[u32] = match what {
             Stumble::NoMemory => &[512, 4_096],
             Stumble::WaitOnce => &[1, 8, 64, 512],
         };
-        let often = often
-            .iter()
-            .filter(|one_in| u64::from(**one_in) <= self.all);
-        let must = often.map(|&one_in| {
-            let seed = chance.among(0..u64::MAX);
-            Where::Often { one_in, seed }
+        let often = often.iter().copied();
+        let often = often.filter(|one_in| u64::from(*one_in) <= self.all);
+        let each = often.map(|one_in| Where::Often {
+            one_in,
+            seed: chance.seed(),
         });
-        let mut must: Vec<_> = must.collect();
-        // Where memory can be missing once, it can be missing for good.
-        let both = |place| [Where::At(place), Where::From(place)];
-        let ways = match what {
-            Stumble::NoMemory => 2,
-            Stumble::WaitOnce => 1,
-        };
-        let each = |place| both(place).into_iter().take(ways);
-        if let Some(list) = &self.list
-            && (all_of_them || budget.has_room_for(self.all * ways as u64, self.work))
-        {
-            must.extend(list.iter().copied().flat_map(each));
-            return Tried {
-                must,
-                may: Vec::new(),
-            };
-        }
+        each.collect()
+    }
+    /// First what is most unlike the rest. If the kernel has a list of all places, they are all in here.
+    fn in_turn(&self, chance: &mut Chance) -> Vec<Place> {
         // Whatever comes first of all is the same in every program. So each begins somewhere else.
         let mut kinds = self.kinds.clone();
-        for i in 1..kinds.len() {
-            kinds.swap(i, chance.among(0..i as u64 + 1) as usize)
-        }
+        chance.shuffle(&mut kinds);
+        let mut rest = self.list.clone().unwrap_or_default();
+        chance.shuffle(&mut rest);
         let first = kinds.iter().map(|turns| turns.first);
         let any = kinds.iter().map(|turns| turns.any);
         let places = first.chain(self.after_it_grew()).chain(any);
-        Tried {
-            must,
-            may: places.flat_map(each).collect(),
-        }
+        places.chain(rest).collect()
     }
     /// If a call or a fault has more steps than its like had before, something had to grow for it. That may be anywhere among
     /// them, so these are all of its steps.
@@ -720,67 +702,134 @@ fn call(number: u32) -> Call {
     numbers(number.into(), [(); 6]).0
 }
 
+/// One program, which stumbles at one place after another.
+struct Trial<'a> {
+    program: &'a Program,
+    what: Stumble,
+    cpus: u32,
+    test: Stumbles,
+    budget: Budget,
+    chance: Chance,
+    all: BTreeMap<Came, u32>,
+    wrong: Vec<String>,
+    /// Some program has gone wrong.
+    enough: &'a AtomicBool,
+}
+impl Trial<'_> {
+    const TOO_MANY: usize = 10;
+
+    /// At all of its places, or at as many as the budget has room for. Breaks if it would be of no use to go on.
+    fn goes_through(&mut self, its: &Places) -> ControlFlow<()> {
+        for place in its.often(self.what, &mut self.chance) {
+            self.stumbles(its, place)?
+        }
+        // Where memory can be missing once, it can be missing for good.
+        let ways: &[fn(Place) -> Where] = match self.what {
+            Stumble::NoMemory => &[Where::At, Where::From],
+            Stumble::WaitOnce => &[Where::At],
+        };
+        let has_all = its.list.is_some();
+        let must = has_all && self.program.name == AGAIN;
+        let mut done = BTreeSet::new();
+        let mut next = its.in_turn(&mut self.chance);
+        loop {
+            for place in next {
+                if !done.insert(place) {
+                    continue;
+                }
+                for way in ways {
+                    if !must && !self.budget.has_room() {
+                        return ControlFlow::Continue(());
+                    }
+                    self.stumbles(its, way(place))?
+                }
+            }
+            if has_all || !self.budget.has_room() {
+                return ControlFlow::Continue(());
+            }
+            // There are too many for a list. So the kernel picks others.
+            let others = self.looks()?;
+            self.budget.spend(others.work);
+            next = others.kinds.iter().map(|turns| turns.any).collect()
+        }
+    }
+    /// Where can it stumble? Until then, nothing happens to it.
+    fn looks(&mut self) -> ControlFlow<(), Places> {
+        let seed = self.chance.seed();
+        match self.test.looks_at(self.program, self.what, seed) {
+            Ok(places) => ControlFlow::Continue(places),
+            Err(why) => {
+                self.goes_wrong(format!(", and nothing happens to it: {why}"));
+                ControlFlow::Break(())
+            }
+        }
+    }
+    fn stumbles(&mut self, its: &Places, place: Where) -> ControlFlow<()> {
+        // Once one program has gone wrong, the others needn't go on.
+        if self.wrong.is_empty() && self.enough.load(Relaxed) {
+            return ControlFlow::Break(());
+        }
+        let came = (self.test).stumble(self.program, self.what, place, &mut self.budget);
+        match came {
+            Ok(came) => *self.all.entry(came).or_insert(0) += 1,
+            Err(why) => {
+                self.goes_wrong(format!(" at {}: {why}", its.name(place)));
+                if why.starts_with(HANGS_ON) || self.wrong.len() == Self::TOO_MANY {
+                    return ControlFlow::Break(());
+                }
+                // Whatever is left in there, the next one shouldn't pay for it.
+                self.test = Stumbles::new(self.cpus)
+            }
+        }
+        ControlFlow::Continue(())
+    }
+    fn goes_wrong(&mut self, why: String) {
+        let what = format!("{} on {} CPUs{why}", self.program.name, self.cpus);
+        // At once, in case the rest takes too long.
+        println!("{what}");
+        self.wrong.push(what);
+        self.enough.store(true, Relaxed)
+    }
+}
 /// Says what is wrong with this program, for each place.
 fn stumbles(
     program: &Program,
     what: Stumble,
     cpus: u32,
-    mut budget: Budget,
-    chance: &mut Chance,
+    budget: Budget,
+    chance: Chance,
     enough: &AtomicBool,
 ) -> Vec<String> {
-    const TOO_MANY: usize = 10;
     let begin = Instant::now();
     let name = program.name;
-    let mut test = Stumbles::new(cpus);
-    let its = match test.looks_at(program, what, chance.among(0..u64::MAX)) {
-        Ok(places) => places,
-        Err(why) => {
-            return vec![format!(
-                "{name} on {cpus} CPUs, and nothing happens to it: {why}"
-            )];
-        }
+    let mut trial = Trial {
+        program,
+        what,
+        cpus,
+        test: Stumbles::new(cpus),
+        budget,
+        chance,
+        all: BTreeMap::new(),
+        wrong: Vec::new(),
+        enough,
     };
-    let nowhere = match what {
-        Stumble::NoMemory => "has no place where memory may run out",
-        Stumble::WaitOnce => "has no place where a wait may take a while",
-    };
-    assert!(its.all > 0, "{name} {nowhere}");
-    let Tried { must, may } = its.some(what, name == AGAIN, &budget, chance);
-    let must = must.into_iter().map(|place| (place, true));
-    let may = may.into_iter().map(|place| (place, false));
-    let mut wrong = Vec::new();
-    let mut all = BTreeMap::new();
-    for (place, must) in must.chain(may) {
-        // Once one program has gone wrong, the others needn't go on.
-        let stop = wrong.is_empty() && enough.load(Relaxed) || wrong.len() == TOO_MANY;
-        if stop || !(must || budget.has_room_for(1, 0)) {
-            break;
-        }
-        match test.stumble(program, what, place, &mut budget) {
-            Ok(came) => *all.entry(came).or_insert(0) += 1,
-            Err(why) => {
-                let place = its.name(place);
-                let what = format!("{name} on {cpus} CPUs at {place}: {why}");
-                // At once, in case the rest takes too long.
-                println!("{what}");
-                wrong.push(what);
-                enough.store(true, Relaxed);
-                if why.starts_with(HANGS_ON) {
-                    break;
-                }
-                // Whatever is left in there, the next one shouldn't pay for it.
-                test = Stumbles::new(cpus)
-            }
-        }
+    if let ControlFlow::Continue(its) = trial.looks() {
+        let nowhere = match what {
+            Stumble::NoMemory => "has no place where memory may run out",
+            Stumble::WaitOnce => "has no place where a wait may take a while",
+        };
+        assert!(its.all > 0, "{name} {nowhere}");
+        // Either way it has said what is wrong.
+        let (ControlFlow::Continue(()) | ControlFlow::Break(())) = trial.goes_through(&its);
+        println!(
+            "{name} on {cpus} CPUs: {} places of {} kinds, {:?}, {:?}",
+            its.all,
+            its.kinds.len(),
+            trial.all,
+            begin.elapsed()
+        )
     }
-    println!(
-        "{name} on {cpus} CPUs: {} places of {} kinds, {all:?}, {:?}",
-        its.all,
-        its.kinds.len(),
-        begin.elapsed()
-    );
-    wrong
+    trial.wrong
 }
 /// Each program stumbles on one CPU and on two.
 fn everywhere(what: Stumble) {
@@ -802,15 +851,9 @@ fn everywhere(what: Stumble) {
                 return Vec::new();
             }
             // So the seed says it all, whoever comes first.
-            let mut chance = Chance(seed.wrapping_add(i as u64));
-            stumbles(
-                program,
-                what,
-                cpus,
-                Budget::of_one_in(all.len()),
-                &mut chance,
-                &enough,
-            )
+            let chance = Chance(seed.wrapping_add(i as u64));
+            let budget = Budget::of_one_in(all.len());
+            stumbles(program, what, cpus, budget, chance, &enough)
         });
         let wrong = wrong.concat();
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len())
