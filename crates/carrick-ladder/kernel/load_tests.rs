@@ -90,14 +90,7 @@ fn start(
     let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
     if let Ok(start) = &start {
         check_parts(cx, &space, &program);
-        check_stack(
-            cx,
-            &space,
-            &stack,
-            payload.strings(),
-            start.sp,
-            program.stack(),
-        );
+        check_stack(cx, &space, &stack, payload.strings(), start.sp);
     }
     (space, start)
 }
