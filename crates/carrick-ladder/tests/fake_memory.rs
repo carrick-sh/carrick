@@ -1077,6 +1077,42 @@ fn a_repair_without_memory_changes_nothing() {
         })
     })
 }
+/// Nobody has touched this page, nor any near it. So its first touch takes a page, a block of slots and three page tables, and
+/// a piece of the heap for the block's place. Whatever is missing, all that came is unused, and goes back.
+#[test]
+fn a_first_touch_without_memory_changes_nothing() {
+    alone("a_first_touch_without_memory_changes_nothing", || {
+        once(16 << 20, |cx| {
+            let refused = each_refused(cx, |cx, refuse, now| {
+                let at = pages(3, 1).start;
+                let space = Active::own(cx);
+                map(cx, &space, Some(at), 1, WRITE).expect("room");
+                now(cx);
+                let all = [Count::FrameOut, Count::FrameUnused, Count::FrameBack];
+                let count = |what: Count| Fake::counts()[what as usize];
+                let before = all.map(count);
+                let (wrote, no) = refuse.during(|| shared_tests::write(cx, &space, at, 77));
+                cx.drain();
+                let after = all.map(count);
+                let [out, unused, back] = [0, 1, 2].map(|n| after[n] - before[n]);
+                if no {
+                    assert!(matches!(wrote, Err(AccessError::NoMemory)));
+                    assert_eq!(
+                        [unused, back],
+                        [out; 2],
+                        "all that was taken for it is unused"
+                    );
+                    shared_tests::write(cx, &space, at, 77).expect("now there is memory");
+                } else {
+                    assert_eq!([out, unused, back], [5, 0, 0], "a touch with enough memory")
+                }
+                assert_eq!(shared_tests::glances(at), Some(77));
+                no
+            });
+            assert_eq!(refused, [5, 1], "frames and pieces that were refused");
+        })
+    })
+}
 /// A program ran code in a page that has gone since. Its frame is another page now, which nobody has written to, and may
 /// be run from the start. Whoever runs that finds zeros.
 #[test]

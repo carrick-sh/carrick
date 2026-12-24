@@ -403,6 +403,10 @@ struct NewBlock<S: Sys>(Vacant<BlockNr, Block<S>, S>, Block<S>);
 impl<S: Sys> NewBlock<S> {
     fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
         // The frame comes last. So if either is missing, no frame was taken for nothing.
+        if wrong!(ABlocksFrameComesFirst) {
+            let block = Block(S::memory().frames.take(at)?);
+            return Ok(NewBlock(Vacant::new(at)?, block));
+        }
         let vacant = Vacant::new(at)?;
         Ok(NewBlock(vacant, Block(S::memory().frames.take(at)?)))
     }
