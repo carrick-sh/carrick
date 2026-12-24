@@ -6,7 +6,7 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Machine, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch},
@@ -22,7 +22,7 @@ use std::{
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(60);
+const LIMIT: HangLimit = HangLimit::secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
@@ -35,7 +35,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {

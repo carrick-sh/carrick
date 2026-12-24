@@ -247,7 +247,7 @@ fn everywhere(cases: impl IntoIterator<Item = Case>) {
 mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
-    use carrick_bare::{build_kernel, build_kernel_as};
+    use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
     use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
@@ -261,7 +261,7 @@ mod carrick {
         build_kernel_as("release", ships, ships)
     });
     /// Far longer than any test takes.
-    const LIMIT: Duration = Duration::from_secs(30);
+    const LIMIT: HangLimit = HangLimit::secs(30);
     const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks in
@@ -291,7 +291,7 @@ mod carrick {
         };
         machine
             .memory(64 << 20)
-            .start(LIMIT / 2)
+            .start(LIMIT.time() / 2)
             .expect("a machine")
     }
     pub fn machine() -> Machine {
@@ -349,7 +349,7 @@ mod carrick {
             for case in &cases {
                 let kernel = System::from_kernel_file(BOTH.clone());
                 let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-                let machine = machine.start(LIMIT / 2).expect("a machine");
+                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
                 runs(&machine, case);
                 stop(machine);
             }

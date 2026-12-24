@@ -18,8 +18,9 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 13] = [
+pub const RUN: [TestFile; 14] = [
     ladder("linux"),
+    ladder("embedder"),
     ladder("exec"),
     ladder("kernel_exec"),
     ladder("copies"),
@@ -49,7 +50,7 @@ pub const LIBRARIES: [&str; 1] = ["carrick"];
 pub const NOT_YET: [(TestFile, &str); 8] = [
     (
         ladder("children"),
-        "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
+        "nobody has tried since its programs became shorter: `forks` had 15,000 children, and `pingpong` sent a byte back and forth 120,000 times",
     ),
     (
         ladder("code"),
@@ -82,29 +83,11 @@ pub const NOT_YET: [(TestFile, &str); 8] = [
     ),
 ];
 
-/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form, and all others
-/// together take 2 minutes. None gave a wrong answer. This list may get shorter, never longer.
-const TOO_SLOW: [(&str, &str); 3] = [
-    ("forks", "it has 15,000 children, one after the other"),
-    ("pingpong", "it sends a byte back and forth 120,000 times"),
-    ("getrandom", "it fills 32 MiB"),
-];
-/// Cases that may take longer in `tests/forms.rs` there, and there only, before they count as hanging. This list may get shorter,
-/// never longer.
-const TAKES_LONGER: [(&str, &str); 1] = [(
-    "inherits",
-    "it has some 11,500 processes, one after the other. In a child that took between 10 and 20.1 s on GitHub's Arm machines",
-)];
-/// Is this one of them, on that CPU?
-pub fn takes_longer_here(case: &Case) -> bool {
-    here() && TAKES_LONGER.iter().any(|(name, _)| *name == case.name)
-}
-/// The names on both lists, wherever this runs.
-pub fn slow_ones() -> impl Iterator<Item = &'static str> {
-    too_slow().chain(TAKES_LONGER.into_iter().map(|(name, _)| name))
-}
+/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
+/// answer. This list may get shorter, never longer.
+const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
 /// The names of those that are left out, wherever this runs.
-fn too_slow() -> impl Iterator<Item = &'static str> {
+pub fn too_slow() -> impl Iterator<Item = &'static str> {
     let old = wrong!(ASlowOneIsNoCase).then_some("ppid");
     TOO_SLOW.into_iter().map(|(name, _)| name).chain(old)
 }
@@ -117,9 +100,9 @@ fn here() -> bool {
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
 }
 
-/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
-/// above.
-pub const NO_MACHINE: [TestFile; 25] = [
+/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. `kernel_times` measures, and only when a person
+/// asks. Each file is on this list or on one of the two above.
+pub const NO_MACHINE: [TestFile; 26] = [
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -145,6 +128,7 @@ pub const NO_MACHINE: [TestFile; 25] = [
     ladder("habits"),
     ladder("interface"),
     ladder("jobs"),
+    ladder("kernel_times"),
     ladder("last_count"),
     ladder("layers"),
     ladder("limits"),

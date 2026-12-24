@@ -1,0 +1,3 @@
+#!/bin/sh
+# Somebody else's `rustc-wrapper`. It changes whatever is built through it.
+exec "$@" -C overflow-checks=off

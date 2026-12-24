@@ -1,11 +1,13 @@
 //! What a long call does for others. The kernel is whole, with Linux, and on the fake CPU, whose host can hold a call in the
 //! middle.
+use carrick_guest_linux::Linux;
+use carrick_kernel::run;
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::Step,
+    fake_cpu::{FakeCpu, Step},
     hosted::{
-        MEMORY, PAGE, Slow, boot_linux, kill, launch_as, linux_payload, only_one_is_at, stop,
-        with_a_third,
+        EXITED, MEMORY, PAGE, Slow, boot_linux, boot_with, kill, launch_as, linux_payload,
+        only_one_is_at, stop, with_a_third,
     },
 };
 use carrick_linux_abi::{Features, LINUX, PollFd, x86_64};
@@ -62,6 +64,62 @@ fn a_kill_ends_a_long_poll_while_it_looks() {
 fn a_kill_ends_a_long_poll_while_it_tells() {
     alone("a_kill_ends_a_long_poll_while_it_tells", || {
         is_killed_in_a_long_poll(&[LAST, TOLD_FIRST], TOLD_LAST)
+    })
+}
+/// A program asks for more kernel memory than there is, and hears ENOMEM. Once it has ended, that memory is free again, and the
+/// next program starts. This machine has 14 MiB, and most of that is the kernel's from the start.
+#[test]
+fn a_program_starts_after_a_long_list_without_memory() {
+    // Every entry's descriptor is 0, and none of them has to be there: memory is taken before the first look.
+    leaves_room_for_the_next(
+        "a_program_starts_after_a_long_list_without_memory",
+        Step::Call([
+            x86_64::SYS_POLL.into(),
+            with_a_third(0x1000_0000, 0),
+            MOST_FILES,
+        ]),
+    )
+}
+#[test]
+fn a_program_starts_after_many_files_without_memory() {
+    leaves_room_for_the_next(
+        "a_program_starts_after_many_files_without_memory",
+        Step::Call([x86_64::SYS_DUP.into(), 0, 0]),
+    )
+}
+/// As many as a program may have, and as many entries as `poll` takes.
+const MOST_FILES: u64 = 524_288;
+/// The program does this until it hears ENOMEM.
+fn leaves_room_for_the_next(test: &str, until_enomem: Step) {
+    const NOFILE: u64 = 7;
+    const ENOMEM: u64 = -12_i64 as u64;
+    alone(test, || {
+        let mut host = boot_with(1, 14 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
+        });
+        let greedy = [
+            Step::Store(MEMORY, MOST_FILES),
+            Step::Store(MEMORY + 8, MOST_FILES),
+            Step::Call([
+                x86_64::SYS_PRLIMIT64.into(),
+                with_a_third(0, MEMORY as u32),
+                NOFILE,
+            ]),
+            until_enomem,
+            Step::Until { back: 1, n: ENOMEM },
+            Step::Call([x86_64::SYS_EXIT_GROUP.into(), 0, 0]),
+        ];
+        let modest = &greedy[5..];
+        let mut slow = Slow::new(PAGE);
+        for (job, steps) in [(1, &greedy[..]), (2, modest), (3, &greedy[..]), (4, modest)] {
+            let program = linux_payload(Features::default(), steps, PAGE);
+            launch_as(&mut host, LINUX, job, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            let news = [(job, News::Loaded), (job, EXITED)];
+            assert_eq!(slow.news, news, "program {job}");
+            slow.news.clear()
+        }
+        stop(host)
     })
 }
 /// Two pages of descriptors, which are all zeros. A program may ask for no more at first. The time comes before them, and is

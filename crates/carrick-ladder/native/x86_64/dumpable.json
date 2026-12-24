@@ -2,6 +2,9 @@
   "program": "dumpable",
   "arch": "x86_64",
   "program_sha256": "40269841455a1a0cd3a8a379692ffddebbb6dcbdab3274d758cb58374a1216f1",
+  "brings": {
+    "dumpable": "40269841455a1a0cd3a8a379692ffddebbb6dcbdab3274d758cb58374a1216f1"
+  },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

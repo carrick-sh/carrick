@@ -6,12 +6,13 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Machine, Output, Running, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
+    times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{Call, FileCommand, FromArg, aarch64, x86_64};
@@ -37,7 +38,7 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 };
 
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: HangLimit = HangLimit::secs(120);
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
@@ -47,7 +48,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
@@ -71,8 +72,15 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Of slice 2, three that need no feature. `tests/forms.rs` has all of that slice, with every feature.
-const SLICE_2: [&str; 3] = ["null", "descriptors", "manyfiles"];
+/// Of slice 2, those that need no feature. `tests/forms.rs` has all of that slice, with every feature.
+const SLICE_2: [&str; 6] = [
+    "null",
+    "descriptors",
+    "manyfiles",
+    "maps",
+    "mappings",
+    "orders",
+];
 
 #[test]
 fn every_listed_program_ran() {
@@ -120,6 +128,24 @@ fn all_run(features: Features) {
         let all = LINUX.len() + SLICE_2.len();
         assert_eq!(ran + NOT_HERE.len(), all, "programs of the list");
         NOT_HERE.iter().for_each(|(name, _)| _ = listed(name));
+    })
+}
+/// `against-docker` names each program of the slice that it can't time yet. Once one has all that it asks for, it has to be timed,
+/// or the slice closes without it.
+#[test]
+fn whatever_isnt_timed_yet_lacks_something() {
+    alone(|| {
+        for (name, why) in not_timed_yet() {
+            let machine = with_memory(2, 256 << 20);
+            let running = machine.run(launch(programs::named(name), &["1"]));
+            let output = running.expect("a launch").wait_with_output();
+            output.expect("it runs");
+            let lacks = count(&stop(machine), Count::UnknownCall);
+            assert!(
+                lacks > 0,
+                "{name} lacks nothing, so it's no longer true that {why}. Move it from `NOT_TIMED_YET` to `TIMED`"
+            )
+        }
     })
 }
 /// So that a comparison that sees nothing doesn't pass.
@@ -511,6 +537,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
+        // All pages of a stretch, on arm64 also if its address is marked.
+        Call::Munmap | Call::Mprotect => {
+            let from = args[0] & !(0xff << 56);
+            let to = from.saturating_add(args[1]);
+            [IMAGE, STACK]
+                .iter()
+                .any(|needed| from < needed.end && needed.start < to)
+        }
+        // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
+        Call::Brk | Call::Mmap => false,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -529,10 +565,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // Nobody has written these.
         Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
         | Call::ArchPrctl
         | Call::Prctl
         | Call::SetRobustList
@@ -549,16 +581,17 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 6] = [
+    const KINDS: [&[Call]; 7] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
         &[Call::Fcntl],
         &[Call::Fstat, Call::Poll, Call::Ppoll],
         &[Call::Clone, Call::Fork, Call::Wait4],
+        &[Call::Munmap, Call::Mprotect],
     ];
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 6]);
+        let (mut left_out, mut others) = (0, [0; 7]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;

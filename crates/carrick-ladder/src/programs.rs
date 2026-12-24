@@ -31,6 +31,10 @@ pub const WRITTEN: &[Call] = &[
     Call::Fcntl,
     Call::Poll,
     Call::Ppoll,
+    Call::Brk,
+    Call::Mmap,
+    Call::Munmap,
+    Call::Mprotect,
     Call::Getrandom,
     Call::ArchPrctl,
     Call::Prctl,
@@ -234,7 +238,7 @@ pub const START: Spec = linux("start");
 pub const REFUSES: Spec = linux("refuses");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
-/// Runs another one on real Linux and says how long that took: for `against-docker`.
+/// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
 pub const TIMES: Spec = linux("times");
 /// Not a program by itself: [`Form::Child`] puts it in front of one.
 const IN_A_CHILD: Spec = Spec {
@@ -271,6 +275,9 @@ pub const CHILDREN: &[Spec] = &[
     linux("forks"),
     linux("pingpong"),
     linux("maps"),
+    linux("mappings"),
+    linux("orders"),
+    linux("deepstack"),
     linux("waits"),
     linux("groups"),
     linux("packs"),
@@ -487,6 +494,44 @@ pub fn named(name: &str) -> &'static Spec {
     found.unwrap_or_else(|| panic!("no program is called {name}"))
 }
 
+/// How often a timed program does what it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rounds(pub u32);
+/// A program that `against-docker` times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timed {
+    pub program: &'static str,
+    /// Its one argument. A program without one always does the same.
+    pub rounds: Option<Rounds>,
+}
+/// Two of slice 1, and then those of slice 2 that carrick can run so far. In Docker each of them has to take a second at
+/// least, on every machine that we time.
+pub const TIMED: &[Timed] = &[
+    Timed {
+        program: "calls",
+        rounds: None,
+    },
+    Timed {
+        program: "lines",
+        rounds: None,
+    },
+    Timed {
+        program: "forks",
+        rounds: Some(Rounds(45_000)),
+    },
+    Timed {
+        program: "pingpong",
+        rounds: Some(Rounds(300_000)),
+    },
+    Timed {
+        program: "rewrite",
+        rounds: Some(Rounds(100)),
+    },
+];
+/// Slice 2 can't close before these are timed too, and here is what each still lacks. `tests/ladder.rs` notices once one lacks
+/// nothing any more: then it moves up to [`TIMED`].
+pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
+
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "pidnsroot";
@@ -561,7 +606,10 @@ const SLICE_2: &[Case] = &[
         args: &["crowd"],
         ..Case::plain("orphans")
     },
-    Case::plain("rewrite"),
+    Case {
+        args: &["6"],
+        ..Case::plain("rewrite")
+    },
     Case::plain("untouched"),
     Case::plain("pipes"),
     Case::plain("thousand"),
@@ -575,11 +623,25 @@ const SLICE_2: &[Case] = &[
         args: &["exit", "orphan"],
         ..Case::plain("storm")
     },
-    // The next two are for timing: more than a second each in Docker.
-    Case::plain("forks"),
-    Case::plain("pingpong"),
+    // `against-docker` times these two, and `rewrite`. There they do far more: `programs::TIMED`.
+    Case {
+        args: &["1000"],
+        ..Case::plain("forks")
+    },
+    Case {
+        args: &["5000"],
+        ..Case::plain("pingpong")
+    },
     // What the manuals leave open.
     Case::plain("maps"),
+    Case::plain("mappings"),
+    Case::plain("orders"),
+    Case {
+        name: "mappings-child",
+        args: &["child"],
+        ..Case::plain("mappings")
+    },
+    Case::plain("deepstack"),
     Case::plain("waits"),
     Case::plain("groups"),
     Case::plain("packs"),
@@ -740,54 +802,17 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     list.iter().any(its)
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
-    ("exitfork", Lacks::Everywhere),
-    ("rewrite", Lacks::Everywhere),
-    ("untouched", Lacks::Everywhere),
-    ("maps", Lacks::Everywhere),
     ("waits", Lacks::Everywhere),
     // In a child it says that it has to be process 1, and ends.
     ("regroup", Lacks::As(Form::First)),
     ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
-    ("pages", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
     ("wait4-clones", Lacks::Everywhere),
     ("wait4-options", Lacks::Everywhere),
     ("wait4-usage", Lacks::Everywhere),
-    ("bigallocfree", Lacks::Everywhere),
-    ("bigread", Lacks::Everywhere),
-    ("brkheapgrow", Lacks::Everywhere),
-    ("budget_two_proc", Lacks::Everywhere),
-    ("clonestack", Lacks::Everywhere),
-    ("ctrel0", Lacks::Everywhere),
-    ("dsrconstantpool", Lacks::Everywhere),
-    ("dupclosestdin", Lacks::Everywhere),
-    ("execpermitchurn", Lacks::Everywhere),
-    ("execpermitchurn-execve", Lacks::Everywhere),
-    ("exitstatus127", Lacks::Everywhere),
-    ("fcntlstdio", Lacks::Everywhere),
-    ("forkaltstack", Lacks::Everywhere),
-    ("forkcow", Lacks::Everywhere),
-    ("forkfpregs", Lacks::Everywhere),
-    ("forkheapalloc", Lacks::Everywhere),
-    ("forkhighva", Lacks::Everywhere),
-    ("forksnapshot", Lacks::Everywhere),
-    ("mailboxregs", Lacks::Everywhere),
-    ("mmapanonreuse", Lacks::Everywhere),
-    ("mmapcage", Lacks::Everywhere),
-    ("mmaprecl", Lacks::Everywhere),
-    ("mmapreuse", Lacks::Everywhere),
-    ("mmapzerofill", Lacks::Everywhere),
-    ("nativex18", Lacks::Everywhere),
-    ("nofiledefault", Lacks::Everywhere),
-    ("pagetablegrow", Lacks::Everywhere),
-    ("pidnsroot", Lacks::Everywhere),
-    ("pipeszcrossend", Lacks::Everywhere),
-    ("rlimitroundtrip", Lacks::Everywhere),
-    ("syscallregpreserve", Lacks::Everywhere),
-    ("waitexitstorm", Lacks::Everywhere),
 ];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from

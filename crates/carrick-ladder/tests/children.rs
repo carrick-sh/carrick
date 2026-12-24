@@ -5,12 +5,12 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
-    run::{launch, status},
+    run::{launch, launch_case, status},
     toy::InUse,
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -29,9 +29,9 @@ use std::{
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: HangLimit = HangLimit::secs(120);
 /// Far longer than one program takes.
-const HANGS: Duration = Duration::from_secs(60);
+const HANGS: HangLimit = HangLimit::secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
@@ -39,7 +39,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
@@ -92,21 +92,20 @@ fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
 /// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
 /// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
 fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwhile: impl FnMut()) {
-    let running = machine
-        .run(launch(case.spec(), case.args))
-        .expect("a launch");
+    let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
     let since = Instant::now();
     let output = loop {
         match ended.recv_timeout(Duration::from_micros(200)) {
             Ok(output) => break output.expect("it runs"),
-            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS => meanwhile(),
+            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS.time() => meanwhile(),
             Err(RecvTimeoutError::Timeout) => {
                 let mut latest = Meetings::default();
                 latest.look(machine);
-                let (last, cpus) = (latest.last_words(places), machine.give_up());
-                panic!("{} hasn't ended after {HANGS:?}\n{last}{cpus}", case.name)
+                let (last, limit) = (latest.last_words(places), HANGS.time());
+                let (name, cpus) = (case.name, machine.give_up());
+                panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
         }
@@ -209,22 +208,22 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u6
 /// after its wait. That is one page for each fork.
 ///
 /// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
-/// more, its `.got`: a page and a list of pages, and a list more in each child. The one for arm64 has a second page of code,
-/// and is longer than two pages, so its launch is copied into four frames and not into two. With one fork that is three
-/// frames each, and with two it's four and three.
+/// more, its `.got`, and that is one page. The one for arm64 has a second page of code, and is longer than two pages, so its
+/// launch is copied into four frames and not into two. That makes three. A child needs a block for the program's parts and one
+/// for the stack, however many parts there are.
 #[test]
 fn the_first_child() {
     let first = |alone| Work {
         calls: 7,
         pages_copied: 2,
-        frames: 65,
+        frames: if cfg!(target_arch = "x86_64") { 59 } else { 61 },
         both_write: 1,
         alone,
     };
     let second = |alone| Work {
         calls: 10,
         pages_copied: 3,
-        frames: if cfg!(target_arch = "x86_64") { 77 } else { 76 },
+        frames: if cfg!(target_arch = "x86_64") { 69 } else { 71 },
         both_write: 2,
         alone,
     };
@@ -255,7 +254,13 @@ fn the_first_child() {
 #[test]
 fn programs_that_only_need_children() {
     alone(|| {
-        for name in ["forks", "kills-fault", "subshell", "inherits"] {
+        for name in [
+            "forks",
+            "kills-fault",
+            "subshell",
+            "inherits",
+            "mappings-child",
+        ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }
@@ -437,7 +442,7 @@ fn waits_say_what_linux_says() {
         }
     })
 }
-/// The first one that talks to its child: a byte goes there and back 120,000 times, and the child ends when its parent closes the
+/// The first one that talks to its child: a byte goes there and back 5,000 times, and the child ends when its parent closes the
 /// pipe. On KVM (x86-64) it needs 20 MiB, with one CPU or two.
 #[test]
 fn programs_that_talk_through_pipes() {
@@ -798,8 +803,9 @@ fn a_fork_costs_exactly_this() {
     let cost = |[parent, child, read, after]: [i64; 4]| {
         // Both write to their stack as soon as they go on. Whoever is first gets a copy, and the other one keeps the page.
         let copies = 1 + parent + child;
-        // A new space has its first table, and a list of pages for each part of the program and for the stack.
-        let space = 1 + (3 + 1);
+        // A new space has its first table, and a block for each 2 MiB in which its parent has touched a page. All parts of the
+        // program are in one, and the stack is in another.
+        let space = 1 + 2;
         // The child's tables are empty. So they come with the first page that it touches near its code, and with its stack.
         let tables = 2 * TABLES;
         // The byte that the child waits for is in a page of the pipe.

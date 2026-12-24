@@ -24,7 +24,7 @@ A program starts if its file is
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
-others in there are killed. Its stack doesn't grow.
+others in there are killed. Its stack can grow to 8 MiB.
 
 It can run other programs with `execve`. There are no images yet, so you bring their files
 with the launch, each with a path (`Program::brings`). They come under the same rules.
@@ -41,15 +41,15 @@ it.
 
 Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
 
-How far a program with a C library gets depends on the library, because `mmap` and
-`brk` aren't written yet:
+How far a program with a C library gets depends on the library. All of this was seen on
+x86-64:
 
-- **C with musl:** nobody has run one on carrick. On real Linux, with only 15 of
-  the calls below allowed, one that calls `printf` runs to its end.
-- **C with glibc:** nobody has run one on carrick. On real Linux, with the same 15 calls,
-  it gives up before `main`.
-- **Rust's standard library with musl:** five were run on carrick on x86-64, and each
-  ended with SIGSEGV.
+- **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
+  waits for its child, all as on Linux.
+- **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
+  fails with ENOSYS.
+- **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
+  real Linux.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
 
@@ -58,7 +58,7 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 | What | How much |
 |---|---|
 | All files of a launch, its arguments and its environment together, less a few bytes | 1 MiB |
-| Stack, beside what is on it at the start | 128 KiB |
+| Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |
@@ -89,8 +89,13 @@ These work:
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
+| `brk` | both | All of it |
+| `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
+| `munmap` | both | All of it |
+| `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
+| `prctl` | both | Only `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
 | `rt_sigprocmask` | both | All of it |
 | `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
@@ -124,7 +129,43 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `mmap`, `mprotect`, `munmap`, `rseq`
+- On both CPUs: `rseq`
+
+## Container images
+
+`carrick-oci` pulls an image from a registry, keeps it, and says which files are in it. **Carrick
+can't start a program from an image yet.**
+
+The files follow the
+[specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
+Debian 13 and Alpine 3.22, for both CPUs, have the same names, kinds, modes, owners, times,
+sizes and bytes as under Docker 26.1.5. Few images have layers like the ones below, so few
+will show a difference.
+
+| A layer with | Docker 26.1.5 with overlay2 | carrick | Why |
+|---|---|---|---|
+| **a mark that removes a folder, and a new folder of that name** | What the old folder had is still there | The new folder has only what this layer and later ones put in | The specification: a mark hides all from below |
+| **a mark that empties the image's root** | Nothing goes | Everything from below goes | The specification makes no exception |
+| **a mark behind the file that it names** | Refuses the image | The file stays, as when the mark comes first | The specification: a mark hides only what is in lower layers |
+| **a file in a folder that the layer itself doesn't name** | The folder becomes root's, with mode 755 | The folder stays as the lower layers have it | The layer says nothing about it |
+| **folders that no layer names** | They were changed when Docker unpacked them | They were changed on 1 January 1970 | The same image always has the same files |
+| **a device with the number 0:0** | It works as a mark, and the name goes | It is a device | Only overlay2 uses it as a mark, and the specification doesn't know it |
+| **one name twice** | Refuses the image | The last one counts | It's the same as unpacking one after the other |
+| **another name for a file of a lower layer** | Refuses the image | Both names have the file, also if this layer removes the first | The layer is a list of changes to what is there |
+| **a link to a folder that only a lower layer has, and files behind that link** | Refuses the image | The files are in the folder where the link leads | The same as if the folder were in this layer |
+| **`..` in a name** | Doesn't go further up than the root | Refuses the image | No tool that makes images writes these, and a guess might hide what somebody meant |
+| **a file in a folder whose name begins with `.wh.`** | It is there | Refuses the image | The specification keeps such names for marks |
+| **a file in the place of the root** | Goes on without it | Refuses the image | It can't be what somebody meant |
+| **an owner with the number 2^32 - 1 or above** | It becomes root's | Refuses the image | Nobody should become root by mistake |
+
+What else is refused, with an error that names the layer:
+
+- **Layers packed with zstd.** Most images have gzip. This will come
+  ([#4817](https://github.com/carrick-sh/carrick/issues/4817)).
+- **Sparse files,** which leave out their holes. Docker refuses them too.
+- **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
+  than 1 GiB, is refused, unless you say otherwise in `TreeLimits`. The work with the names
+  counts there, and not only their memory.
 
 ## Features that you can switch off
 
@@ -162,6 +203,29 @@ the table above.
 | `cgroups` | Groups of processes with limits, and their files |  |  |
 | `rseq` | Short pieces of code that begin again if another thread gets the CPU |  | `rseq` |
 
+## Files that carrick puts into each image
+
+`carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
+will map. **No program can start from one yet.** Docker mounts some files over each image, and carrick
+has no mounts yet. So it puts these into the packed file, in place of what the image has there:
+
+| Where | What is there | Under Docker |
+|---|---|---|
+| `/dev/null` | The null device. Nothing else is in `/dev`, unless the image has it | More devices, such as `/dev/zero` and `/dev/tty` |
+| `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
+| `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
+| `/etc/resolv.conf` | Nothing | The host's name servers |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there | File systems of their own at `/dev`, `/proc` and `/sys` |
+
+An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
+is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
+image meant to have there, and nobody says so.
+
+If you pack a folder of the host with `Image::pack`, everything in it belongs to root, and files lose the
+bits that run them as their owner or its group. Pipes, sockets and devices in the folder are an error.
+
+A packed image may have 16 GiB, and all images of a machine together have no more than that.
+
 ## Different on purpose
 
 | Where | What a program notices | Why |
@@ -181,6 +245,8 @@ the table above.
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
+| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -196,7 +262,9 @@ Nobody has chosen these for good. Don't rely on them.
 | **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing |
 | **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
-| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above. Another limit changes only how many arguments `execve` takes |
+| **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
+| **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
+| **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
@@ -217,8 +285,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Input and files.** A program's input is empty, and it can't open anything. There is no
   `/proc`, `/dev` or `/tmp`.
-- **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
-  for.
+- **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
+  and a child gets a copy of that.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
   thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch

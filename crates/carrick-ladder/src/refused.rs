@@ -45,18 +45,10 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 /// `packs`, `strikes` and `targets` can't be asked yet. They send signals to everybody or to their own group, and `refuses calls`
 /// is one of those: it ends, and the program hears ENOSYS from then on.
 pub const NOT_ASKED_YET: &[&str] = &[
-    "becomes",
     "carries",
-    "execs",
-    "fresh",
-    "groups",
-    "manyfiles",
-    "often",
-    "orphans",
-    "orphans-crowd",
+    "mappings",
+    "mappings-child",
     "packs",
-    "regroup",
-    "regroup-ignored",
     "signals",
     "strikes",
     "targets",
@@ -234,6 +226,12 @@ pub const EXCEPTIONS: &[Exception] = &[
             "threadspawn",
             "vforkvmshare",
         ]),
+    },
+    Exception {
+        name: "openat",
+        call: both(257, 56),
+        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these two off",
+        whose: Cases(&["regroup", "regroup-ignored"]),
     },
     Exception {
         name: "pipe2",

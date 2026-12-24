@@ -28,8 +28,10 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod owner;
 mod payload;
 mod pid;
 mod program;
@@ -47,6 +49,11 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use mapping::{
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
+    Stretch,
+};
+pub use owner::{FileKind, Owner};
 pub use payload::{File, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
@@ -58,5 +65,7 @@ pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 
+/// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.
+pub const HOST_NAME: &core::ffi::CStr = c"carrick";
 /// What a launch asks for, and what a kernel file says it has.
 pub const LINUX: carrick_wire::PersonalityName = carrick_wire::PersonalityName::of(b"linux");
