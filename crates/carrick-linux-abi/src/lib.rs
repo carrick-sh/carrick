@@ -28,6 +28,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod owner;
@@ -48,6 +49,10 @@ pub use fd::{
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use mapping::{
+    Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights, PageSize,
+    Stretch,
+};
 pub use owner::{FileKind, Owner};
 pub use payload::{File, Payload, Told};
 pub use pid::{
@@ -56,7 +61,7 @@ pub use pid::{
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
-pub use signal::{MaskChange, Signal, SignalSet};
+pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 

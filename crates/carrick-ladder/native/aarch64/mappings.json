@@ -1,0 +1,16 @@
+{
+  "program": "mappings",
+  "arch": "aarch64",
+  "program_sha256": "832f6b7334fba0185bd252953d6492166e68ba351fa57a8806dde510108ca721",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1931,
+  "stdout_sha256": "715f0ecb8da6c3b21f67c190828c47f14624332e933cbf551b9d41238fe8a0b9",
+  "stdout": "much to write -12\nmuch to write, without a promise 0\nmuch to read 0\nmuch without rights 0\n  and then to write -12\n  the same without a promise 0\n  from reading -12\na page, and much behind it, to write -12\n  the page 0\na heap that large grows by 0\na hint that is free is taken 1\na hint that is taken 0\na hint that is half taken 0\na hint inside a page takes that page 1\na hint outside is outside 0\na hint at the second page gives 32768\n  and once more, the same 0\nfixed at the second page -1\ntwo without a hint are apart by -4096\nwhat is given back is taken again 1\nfixed over the middle: a0c\nfixed, but not over another -17\n  inside a page -22\n  where nothing is 1\n  now: a0c\nfixed, and refused -22\n  what was there: ab\na page and a byte: 00-\nthe middle without rights 0\n  now: a-c\n  and back 0\n  now: abc\na byte only to read 0\n  its page -14\n  the next one 0\nonly to write 0\n  the kernel reads: a\nfor semaphores 0\ngrowing down -22\ngrowing up -22\na new page without rights: -\n  then to read: 0\n  to write -14\na heap of 100 bytes 100\n  down to 10 10\n  and up again 100\n  bytes 50 and 4000: qr\nto two pages 8192\n  a page less 4096\n  now: 0-\n  and again 8192\n  now: 00\nto four pages 16384\na hole in it, and the end is 16384\n  a page more 20480\n  now: 0-0k0\n  down over the hole 0\n  now: -----\nto three pages 12288\n  with another mapping in it: 0mk\n  down over that 4096\n  now: 0--\n  and up again 12288\n  now: 000\nto one page 4096\n  that can only be read, and one more 8192\n  the first -14\n  the new one 0\n  down to nothing 0\nto four pages 16384\nthe last is gone, and the end is 16384\n  down by that page 16384\n  down by a byte 16383\n  down by two 8192\n  up to five 20480\n  now: 00000\nall is gone, and the end is 20480\n  down to the start 20480\n  up by a page 24576\n  now: -----0\n  down to one 4096\nto a page and a byte 4097\n  the second page 0\nup to a page before another mapping 12288\n  a page further 12288\n  once that is gone 16384\n",
+  "stderr_bytes": 39,
+  "stderr_sha256": "65e72960b3190501d16f5213c55ed330e4365b1584602984aa5777a37c118159",
+  "stderr": "a\u0000ca\u0000cab\u0000\u0000acabca\u0000qr\u0000\u0000\u0000\u0000\u0000k\u0000\u0000mk\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+}
