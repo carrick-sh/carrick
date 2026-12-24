@@ -9,10 +9,8 @@
 #![deny(clippy::todo)]
 
 mod args;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the calls that use it come next: #4643")
-)]
+#[cfg(test)]
+mod calls;
 mod descriptors;
 mod door;
 mod family;
@@ -39,4 +37,4 @@ pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{Start, place};
 use regs::CpuOf;
-pub use regs::LinuxRegs;
+pub use regs::{Base, LinuxRegs};

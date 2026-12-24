@@ -1,10 +1,12 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
+use carrick_soft::arena::{ArenaCode, ArenaError, CodeArena, Placed};
 use carrick_soft::block_cache::{
-    BlockCache, BlockCacheL1Stats, BlockLink, ChainSlot, ChainSlots, CodeBytes, Kept,
+    BlockCache, BlockCacheL1Stats, BlockLink, ChainPlace, ChainSlot, ChainSlots, CodeBytes, Kept,
     RegimeChainGeneration, RegimeChainState, RegimeChainTransition, RegimeHandle, ResidencyBudget,
-    ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
+    ResidencyCensus, SlotMask, block_cache_l1_hash,
 };
+use carrick_soft::budget::{CpuBudget, HostBytes};
 use carrick_soft::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_soft::{
     ExtentTable, ExtentTableId, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester,
@@ -16,12 +18,14 @@ use std::mem::offset_of;
 use std::sync::atomic::{Ordering::SeqCst, fence};
 
 use crate::GuestCpuidView;
-use crate::block::{BlockExit, BlockFetchFault, PlannedBlock, plan_block_from_memory};
+#[cfg(test)]
+use crate::block::PlannedBlock;
+use crate::block::{BlockExit, BlockFetchFault, KeptPlan, plan_block_from_memory};
 use crate::cflow::{compute_effective_va, resolve_cflow};
 use crate::context::{
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_RESTART, EXIT_REASON_SENSITIVE,
     EXIT_REASON_SYSCALL, GUEST_MXCSR_MASK, GatewayTrampolines, HostCode, SoftCpuContext,
-    X86Exception, X86ExceptionVector, reg,
+    X86Exception, X86ExceptionVector, prepare_block, reg,
 };
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{Lacking, SensitiveOp};
@@ -91,29 +95,21 @@ const fn block_key_hash(rip: u64, mode: ModeKey, regime: RegimeKey) -> usize {
     block_cache_l1_hash(rip, mode.0 ^ ((regime.1 as u64) << 16))
 }
 
-/// The x86 soft CPU's resident code budget (#2717): use-aware eviction.
-/// Each block owns one slot of the CPU's shared code arena (#3710), and
-/// `CodeBytes` counts that slot: the block's code rounded up to a host cache
-/// line. What a block keeps besides is more than that. [`SoftCpu::code_residency`]
-/// counts it, but this doesn't bound it yet (#4592).
+/// What a CPU keeps of the code that it has translated, if nobody says anything else (#2717). It takes no more of the host's
+/// memory for that than [`CpuBudget::DEFAULT`], with everything that it keeps beside the code (#4592).
 ///
 /// The block bound is sized to a language runtime's working set (#3863). An
 /// x86 block ends at every branch, so the same code needs several times the
 /// blocks an AArch64 translation does: one CPython regrtest row
 /// (`test_fnmatch`) translates about 93,000 distinct blocks. Under the
 /// earlier 16,384-block bound that row translated 1.85 million times, about
-/// half its wall time. The byte bound keeps the earlier 4 KiB a block.
-pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
-    ResidentBlocks::new(core::num::NonZeroUsize::new(X86_RESIDENT_BLOCKS).unwrap()),
-    CodeBytes::new(X86_RESIDENT_BLOCKS * 4096),
-);
-
-const X86_RESIDENT_BLOCKS: usize = 64 * 1024;
+/// half its wall time.
+pub const X86_RESIDENCY: ResidencyBudget = CpuBudget::DEFAULT.residency();
 
 struct CachedBlock {
-    plan: PlannedBlock,
+    plan: KeptPlan,
     prepared: crate::context::PreparedBlock,
-    _code: carrick_soft::arena::ArenaCode,
+    _code: ArenaCode,
     entry: crate::mmu::HostVa,
     validated_epoch: core::cell::Cell<u64>,
     /// The blocks that last followed this one (#3644): a conditional branch's
@@ -122,35 +118,35 @@ struct CachedBlock {
     /// is validated on entry like any cached block.
     successors: [core::cell::Cell<(BlockKey, BlockLink)>; 2],
     next_successor: core::cell::Cell<bool>,
-    /// In-JIT chaining (#3863). `chain` is `Some` when the block was emitted
-    /// with a chained-entry prologue and chain tails: then `own` are the
-    /// link words its exits jump through, and `incoming` the link words that
-    /// were pointed at its entry. Both are given back when the block dies,
+    /// In-JIT chaining (#3863). `Some` when the block was emitted
+    /// with a chained-entry prologue and chain tails. It is given back when the block dies,
     /// before its code is.
     chain: Option<BlockChain>,
 }
 
 struct BlockChain {
     slots: std::sync::Arc<ChainSlots>,
-    own: Vec<ChainSlot>,
-    incoming: core::cell::RefCell<Vec<ChainSlot>>,
-    entry: u64,
+    /// `None` only while it drops.
+    place: Option<ChainPlace>,
+}
+
+impl BlockChain {
+    fn new(slots: &std::sync::Arc<ChainSlots>) -> Option<BlockChain> {
+        Some(BlockChain {
+            place: Some(slots.enter()?),
+            slots: std::sync::Arc::clone(slots),
+        })
+    }
 }
 
 impl Drop for BlockChain {
     fn drop(&mut self) {
         // No link word may name this block's code once it is gone.
-        for &slot in self.incoming.get_mut().iter() {
-            self.slots.unlink_if(slot, self.entry);
-        }
-        for &slot in &self.own {
-            self.slots.release(slot);
+        if let Some(place) = self.place.take() {
+            self.slots.leave(place);
         }
     }
 }
-
-/// Link words per soft x86 CPU: two chained exits for every resident block.
-const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 
 /// Multi-regime chain generation (#3863, #4036, #4038): outer domain is
 /// the `CpuId`, pooled regime is `SoftTlbRegimeKey (cr3_root_gpa, pcid)`,
@@ -174,21 +170,6 @@ struct PendingChainSite {
 }
 
 impl CachedBlock {
-    /// The host's memory that it keeps. The links into it are missing: a few bytes each, and they change.
-    fn kept(&self) -> Kept {
-        fn room<T>(list: &Vec<T>) -> usize {
-            list.capacity() * size_of::<T>()
-        }
-        Kept {
-            code: CodeBytes::new(self._code.slot_bytes()),
-            beside: size_of::<CachedBlock>()
-                + room(&self.plan.code_pages)
-                + room(&self.plan.insns)
-                + room(&self.plan.insn_bytes)
-                + size_of_val(&*self.prepared.insns),
-        }
-    }
-
     #[inline(always)]
     fn successor(&self, key: &BlockKey) -> Option<BlockLink> {
         self.successors
@@ -226,10 +207,10 @@ pub struct SoftCpu {
     translations: u64,
     emissions: u64,
     preparations: u64,
-    blocks: BlockCache<BlockKey, CachedBlock>,
-    /// Executable memory for `blocks`. Declared after it: the cache's blocks
+    blocks: BlockCache<BlockKey, Placed<CachedBlock>>,
+    /// Memory for `blocks`, for their code and for all else that they have. Declared after it: the cache's blocks
     /// return their slots before the arena's last handle goes.
-    arena: carrick_soft::arena::CodeArena,
+    arena: CodeArena,
     /// The block that just ran, when it ended in plain control flow, and the
     /// RIP it flowed to: the next entry looks its successor up through it.
     chain_pred: BlockLink,
@@ -238,10 +219,11 @@ pub struct SoftCpu {
     linked_entries: u64,
     cflow: CflowCounters,
     last_exit_plain: bool,
-    /// In-JIT chaining (#3863, #4036, #4038): the link words, the per-regime
-    /// linked slots, and the multi-regime generation state machine.
+    budget: CpuBudget,
+    /// What the tables for translated code take of the host's memory. They never grow.
+    tables: HostBytes,
+    /// In-JIT chaining (#3863, #4036, #4038): the link words, and the multi-regime generation state machine.
     chain_slots: std::sync::Arc<ChainSlots>,
-    chain_linked: [Vec<ChainSlot>; SOFT_TLB_REGIME_SLOTS],
     chain_state: X86ChainState,
     jit_chaining: bool,
     /// The link word the last launch left through, its native SIMD class,
@@ -467,12 +449,22 @@ impl SoftCpu {
         extents: &ExtentTable,
         cpuid: Box<dyn CpuidAuthority>,
     ) -> Result<Self, SoftCpuNewError> {
-        Self::with_view_but(extents, cpuid, None)
+        Self::with_view_but(extents, cpuid, CpuBudget::DEFAULT, None)
+    }
+
+    /// As [`with_cpuid_view`](Self::with_cpuid_view), for a CPU that has no more than `budget` for translated code.
+    pub fn with_budget(
+        extents: &ExtentTable,
+        cpuid: Box<dyn CpuidAuthority>,
+        budget: CpuBudget,
+    ) -> Result<Self, SoftCpuNewError> {
+        Self::with_view_but(extents, cpuid, budget, None)
     }
 
     fn with_view_but(
         extents: &ExtentTable,
         cpuid: Box<dyn CpuidAuthority>,
+        budget: CpuBudget,
         without: Option<&str>,
     ) -> Result<Self, SoftCpuNewError> {
         qualify_native_cpuid(&*cpuid, without)?;
@@ -487,11 +479,18 @@ impl SoftCpu {
         ctx.bmi1 = cpuid.cpuid(7, 0).ebx & (1 << 3) != 0;
         ctx.lapic.set_apic_id(cpuid.apic_id());
         let host = HostCode::new();
-        // Without a gateway nothing ever runs, so nothing is linked.
-        let (slots, exit) = host
+        let residency = budget.residency();
+        let blocks = BlockCache::new(residency);
+        // A new block is there before an old one goes. Without a gateway nothing ever runs, so nothing is linked.
+        let linked = u32::try_from(residency.blocks.get() + 1).unwrap_or(u32::MAX);
+        let (linked, exit) = host
             .gateway(0)
-            .map_or((0, 0), |at| (CHAIN_SLOTS, at.exit_trampoline));
-        let chain_slots = std::sync::Arc::new(ChainSlots::new(slots, exit));
+            .map_or((0, 0), |at| (linked, at.exit_trampoline));
+        let regimes = SOFT_TLB_REGIME_SLOTS as u32;
+        let chain_slots = std::sync::Arc::new(ChainSlots::new(linked, regimes, exit));
+        let tables = (blocks.bytes())
+            .plus(chain_slots.bytes())
+            .plus(budget.for_pages(SOFT_TLB_REGIME_SLOTS));
         Ok(Self {
             translated: ctx.seat.inventory(),
             ctx: Box::new(ctx),
@@ -502,8 +501,10 @@ impl SoftCpu {
             translations: 0,
             emissions: 0,
             preparations: 0,
-            blocks: BlockCache::new(X86_RESIDENCY),
-            arena: carrick_soft::arena::CodeArena::new(),
+            blocks,
+            budget,
+            tables,
+            arena: CodeArena::new(),
             chain_pred: BlockLink::NONE,
             chain_next_rip: 0,
             chain_links: true,
@@ -511,8 +512,10 @@ impl SoftCpu {
             cflow: CflowCounters::default(),
             last_exit_plain: false,
             chain_slots,
-            chain_linked: core::array::from_fn(|_| Vec::new()),
-            chain_state: RegimeChainState::new(VaMatch::Full64),
+            chain_state: RegimeChainState::new(
+                VaMatch::Full64,
+                budget.pages(SOFT_TLB_REGIME_SLOTS),
+            ),
             jit_chaining: true,
             chain_site: None,
             chained_blocks: 0,
@@ -763,16 +766,7 @@ impl SoftCpu {
     /// Link words that currently name a successor's entry across all pooled regimes.
     #[must_use]
     pub fn chain_link_count(&self) -> usize {
-        let exit = self.chain_slots.unlinked_value();
-        let mut linked: Vec<_> = self
-            .chain_linked
-            .iter()
-            .flat_map(|slots| slots.iter())
-            .filter(|&&slot| self.chain_slots.target(slot).is_some_and(|t| t != exit))
-            .collect();
-        linked.sort_by_key(|slot| self.chain_slots.word_address(**slot));
-        linked.dedup();
-        linked.len()
+        self.chain_slots.linked()
     }
 
     /// Blocks the last dispatcher entry ran beyond its first, chained inside
@@ -787,28 +781,47 @@ impl SoftCpu {
         cause: Option<LinkDropCause>,
     ) {
         let mut had_links = false;
-        for slot_idx in mask.iter() {
-            if !self.chain_linked[slot_idx].is_empty() {
-                had_links = true;
-                for slot in self.chain_linked[slot_idx].drain(..) {
-                    self.chain_slots.unlink(slot);
-                }
-            }
+        for regime in mask.iter() {
+            had_links |= self.chain_slots.unlink_under(regime);
         }
         if had_links {
             self.chain_work.record_link_drop(cause);
         }
     }
 
-    fn unlink_all_chains(&mut self, cause: Option<LinkDropCause>) {
-        let mut had_links = false;
-        for slots in &mut self.chain_linked {
-            if !slots.is_empty() {
-                had_links = true;
-                for slot in slots.drain(..) {
-                    self.chain_slots.unlink(slot);
+    /// All of the host's memory that this CPU takes for translated code now. It stays within the budget. Two things aren't in it:
+    /// what the CPU has anyway, such as its TLB, and what it needs for a moment while it translates one block.
+    #[must_use]
+    pub fn translation_bytes(&self) -> HostBytes {
+        self.tables.plus(self.arena.bytes())
+    }
+
+    /// Finds room for something in the arena: `take` does so if the arena takes no more than it says then. If there is none
+    /// within the budget, other blocks go.
+    fn find_room<T>(
+        &mut self,
+        va: u64,
+        mut take: impl FnMut(&CodeArena, HostBytes) -> Result<T, ArenaError>,
+    ) -> Result<T, EmitError> {
+        let most = self.budget.bytes().less(self.tables);
+        loop {
+            match take(&self.arena, most) {
+                Ok(taken) => return Ok(taken),
+                Err(ArenaError::Full) if self.blocks.evict_one() => {}
+                Err(refused) => {
+                    return Err(EmitError::EncodeFailed {
+                        va,
+                        detail: format!("translation cache publication failed: {refused:?}"),
+                    });
                 }
             }
+        }
+    }
+
+    fn unlink_all_chains(&mut self, cause: Option<LinkDropCause>) {
+        let mut had_links = false;
+        for regime in 0..SOFT_TLB_REGIME_SLOTS {
+            had_links |= self.chain_slots.unlink_under(regime);
         }
         if had_links {
             self.chain_work.record_link_drop(cause);
@@ -848,6 +861,11 @@ impl SoftCpu {
     /// What this CPU's code arena has asked the host to map and unmap.
     pub fn code_mapping_calls(&self) -> carrick_soft::arena::MappingCalls {
         self.arena.mapping_calls()
+    }
+
+    /// The same for what its translated blocks have besides their code.
+    pub fn data_mapping_calls(&self) -> carrick_soft::arena::MappingCalls {
+        self.arena.data_mapping_calls()
     }
 
     /// The host address ranges this CPU's translated blocks are mapped at.
@@ -1125,10 +1143,10 @@ impl SoftCpu {
         // The block runs borrowed from its cache slot: nothing between here
         // and its exit can reach the cache, so the entry needs no reference
         // count of its own (two atomic pairs a block, #3644).
-        let (block, translated) = match cached {
+        let block = match cached {
             Some(block) => {
                 self.linked_entries += u64::from(was_linked);
-                (block, false)
+                block
             }
             None => {
                 self.translations += 1;
@@ -1146,44 +1164,52 @@ impl SoftCpu {
                     }
                 };
                 self.preparations += 1;
-                let prepared = self.host.prepare_block(&self.ctx, &plan)?;
-                // A block prepared again on every entry has no fixed
-                // instruction table for a chained entry to publish.
-                let mut chain_emit = (chainable && !prepared.has_deferred_avx).then(|| ChainEmit {
-                    insns_ptr: prepared.insns.as_ptr() as u64,
-                    insns_len: prepared.insns.len() as u64,
-                    slots: &self.chain_slots,
-                    allocated: Vec::new(),
+                let (mut prepared, helped, leaves) = prepare_block(&plan)?;
+                // This comes before anything looks for room. The block that has just run may go for that, and the exit that it
+                // left through would become an exit of this block: a link to itself.
+                let mut chain = None;
+                if chainable && !wrong!(ExitsComeAfterTheRoom) {
+                    chain = BlockChain::new(&self.chain_slots);
+                }
+                if !helped.is_empty() {
+                    let placed = self.find_room(rip, |arena, most| arena.place(&helped, most))?;
+                    prepared.helped = Some(placed);
+                }
+                if chainable && wrong!(ExitsComeAfterTheRoom) {
+                    chain = BlockChain::new(&self.chain_slots);
+                }
+                let mut chain_emit = chain.as_ref().and_then(|chain| {
+                    Some(ChainEmit {
+                        insns_ptr: prepared.helped().as_ptr() as u64,
+                        insns_len: prepared.helped().len() as u64,
+                        slots: &chain.slots,
+                        exits: chain.slots.exits(chain.place.as_ref()?).into_iter(),
+                    })
                 });
-                let emitted = emit_block_chained(&plan, chain_emit.as_mut());
-                // The link words belong to the block from here: an early
-                // return gives them back.
-                let mut chain = chain_emit.map(|emit| BlockChain {
-                    slots: std::sync::Arc::clone(&self.chain_slots),
-                    own: emit.allocated,
-                    incoming: core::cell::RefCell::new(Vec::new()),
-                    entry: 0,
-                });
-                let emitted = emitted?;
+                let mut emitted = emit_block_chained(&plan, chain_emit.as_mut())?;
                 self.emissions += 1;
+                let leaves_from = leaves.append_to(&mut emitted.code);
                 if emitted.code.len() > DEFAULT_JIT_CAPACITY {
                     return Err(EmitError::EncodeFailed {
                         va: rip,
                         detail: "translated block exceeds JIT buffer capacity".to_string(),
                     });
                 }
-                let code = self.arena.publish(&emitted.code).map_err(|refused| {
-                    EmitError::EncodeFailed {
-                        va: rip,
-                        detail: format!("translation cache publication failed: {refused:?}"),
-                    }
-                })?;
+                let code =
+                    self.find_room(rip, |arena, most| arena.publish_within(&emitted.code, most))?;
                 let entry = crate::mmu::HostVa::new(code.entry() as usize);
-                if let Some(chain) = chain.as_mut() {
-                    chain.entry = entry.raw() as u64;
+                // SAFETY: the leaves were appended to this code, which lives as long as the block that has both.
+                unsafe {
+                    prepared.bind(&leaves, crate::mmu::HostVa::new(entry.raw() + leaves_from));
                 }
-                let block = CachedBlock {
-                    plan,
+                let pages =
+                    self.find_room(rip, |arena, most| arena.place(&plan.code_pages, most))?;
+                let room = self.find_room(rip, CodeArena::room)?;
+                let code_bytes = CodeBytes::new(code.slot_bytes());
+                let beside = Placed::slot_bytes(&pages)
+                    + prepared.helped.as_ref().map_or(0, Placed::slot_bytes);
+                let block = room.put(CachedBlock {
+                    plan: plan.translated(pages),
                     prepared,
                     _code: code,
                     entry,
@@ -1194,8 +1220,11 @@ impl SoftCpu {
                     successors: Default::default(),
                     next_successor: core::cell::Cell::new(false),
                     chain,
+                });
+                let kept = Kept {
+                    code: code_bytes,
+                    beside: beside + Placed::slot_bytes(&block),
                 };
-                let kept = block.kept();
                 this_link = self.blocks.insert_hashed_link(key, key_hash, block, kept);
                 // An insert never evicts the value it inserted. Read it back
                 // without marking it used: a block is hot once it is entered
@@ -1206,7 +1235,7 @@ impl SoftCpu {
                         detail: "translated block is not resident".to_string(),
                     });
                 };
-                (block, true)
+                block
             }
         };
         if !was_linked && let Some(from) = self.blocks.peek_linked(pred) {
@@ -1236,30 +1265,16 @@ impl SoftCpu {
         if exec_pages_tracked
             && let Some(handle) = active_handle
             && let Some(PendingChainSite { slot, simd, .. }) = chain_site
-            && let Some(chain) = block.chain.as_ref()
+            && let Some(to) = block.chain.as_ref().and_then(|chain| chain.place.as_ref())
             && block.prepared.uses_native_simd == simd
-            && let Some(newly) = self.chain_slots.link(slot, chain.entry)
+            && let entry = block.entry.raw() as u64
+            && self.chain_slots.link(slot, to, entry, handle.slot_index()) == Some(true)
         {
-            if newly {
-                self.chain_linked[handle.slot_index()].push(slot);
-                self.chain_work.record_link_written();
-            }
-            let mut incoming = chain.incoming.borrow_mut();
-            if !incoming.contains(&slot) {
-                incoming.push(slot);
-            }
+            self.chain_work.record_link_written();
         }
         let single_step = self.ctx.rflags & (1 << 8) != 0;
         let had_sti_shadow = self.ctx.interrupt_shadow;
-        let deferred;
-        let prepared = if block.prepared.has_deferred_avx && !translated {
-            self.preparations += 1;
-            deferred = self.host.prepare_block(&self.ctx, &block.plan)?;
-            &deferred
-        } else {
-            &block.prepared
-        };
-        let launch_simd = prepared.uses_native_simd;
+        let launch_simd = block.prepared.uses_native_simd;
         // Fuel above one lets translated code follow links: only where the
         // links are valid (`chainable`) and the block has chained exits.
         let fuel = if chainable && block.chain.is_some() {
@@ -1274,7 +1289,8 @@ impl SoftCpu {
             last_exit_plain: &mut self.last_exit_plain,
             cflow: &mut self.cflow,
         };
-        let launched = engine.launch_block_at(&block.plan, prepared, mem, block.entry, gateway);
+        let launched =
+            engine.launch_block_at(&block.plan, &block.prepared, mem, block.entry, gateway);
         // Chained blocks are counted before anything reads a counter.
         let (chained, left_through) = engine.ctx.finish_chain();
         self.chained_blocks = chained;
@@ -1368,7 +1384,14 @@ impl SoftCpu {
         planned: &PlannedBlock,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
-        let emitted = emit_block_chained(planned, None)?;
+        self.preparations += 1;
+        let (mut prepared, helped, leaves) = prepare_block(planned)?;
+        let arena = CodeArena::new();
+        if !helped.is_empty() {
+            prepared.helped = Some(arena.place(&helped, HostBytes::UNBOUNDED).unwrap());
+        }
+        let mut emitted = emit_block_chained(planned, None)?;
+        let leaves_from = leaves.append_to(&mut emitted.code);
         let entry = self
             .jit
             .publish(&emitted.code)
@@ -1377,17 +1400,14 @@ impl SoftCpu {
                 detail: "test translation publication failed".to_string(),
             })?;
         let gateway = self.host.gateway(self.ctx.rip)?;
-        self.preparations += 1;
-        let prepared = self.host.prepare_block(&self.ctx, planned)?;
+        let entry = crate::mmu::HostVa::new(entry as usize);
+        // SAFETY: the leaves were appended to this code, and nothing is published over it before it has run.
+        unsafe { prepared.bind(&leaves, crate::mmu::HostVa::new(entry.raw() + leaves_from)) };
+        let pages = arena.place(&planned.code_pages, HostBytes::UNBOUNDED);
+        let planned = &planned.clone().translated(pages.unwrap());
         self.ctx.arm_chain(1, 0);
         let mut engine = self.engine();
-        let launched = engine.launch_block_at(
-            planned,
-            &prepared,
-            mem,
-            crate::mmu::HostVa::new(entry as usize),
-            gateway,
-        );
+        let launched = engine.launch_block_at(planned, &prepared, mem, entry, gateway);
         let _ = engine.ctx.finish_chain();
         match launched? {
             Launched::Left(raw_exit) => engine.conclude_block(planned, raw_exit, false, mem),
@@ -1427,35 +1447,37 @@ impl Engine<'_> {
     /// of the launch (this one, or one it chained to) leaves.
     fn launch_block_at<M: SoftMmuMemory>(
         &mut self,
-        planned: &PlannedBlock,
+        planned: &KeptPlan,
         prepared: &crate::context::PreparedBlock,
         mem: &mut M,
         exec_addr: crate::mmu::HostVa,
         gateway: GatewayTrampolines,
     ) -> Result<Launched, EmitError> {
-        if (self.ctx.cr0 & 0xc) != 0
-            && prepared.first_is_legacy_xmm
-            && let Some(first) = planned.insns.first()
-        {
+        if (self.ctx.cr0 & 0xc) != 0 && prepared.first_is_legacy_xmm {
             if (self.ctx.cr0 & (1 << 2)) != 0 {
                 return self
-                    .raise(X86Exception::invalid_opcode(first.va))
+                    .raise(X86Exception::invalid_opcode(planned.start))
                     .map(Launched::Refused);
             }
             if (self.ctx.cr0 & (1 << 3)) != 0 {
                 return self
-                    .raise(X86Exception::device_not_available(first.va))
+                    .raise(X86Exception::device_not_available(planned.start))
                     .map(Launched::Refused);
             }
         }
         // SAFETY: entry belongs to an RX buffer owned by this CPU for this call,
-        // `gateway` and the leaves in `prepared` to its `HostCode`, and
-        // `prepared.insns` outlives the call. Every block a chain reaches
+        // the leaves in `prepared` too, `gateway` to its `HostCode`, and
+        // `prepared.helped` outlives the call. Every block a chain reaches
         // is resident for the whole call (nothing can reach the cache) and
         // publishes its own instruction table on entry.
         let raw_exit = unsafe {
-            self.ctx
-                .execute(mem, exec_addr.raw() as u64, planned, prepared, gateway)
+            self.ctx.execute(
+                mem,
+                exec_addr.raw() as u64,
+                planned.start,
+                prepared,
+                gateway,
+            )
         };
         Ok(Launched::Left(raw_exit))
     }
@@ -1464,7 +1486,7 @@ impl Engine<'_> {
     /// `chained` says the launch reached it through a link.
     fn conclude_block<M: SoftMmuMemory>(
         &mut self,
-        planned: &PlannedBlock,
+        planned: &KeptPlan,
         raw_exit: u64,
         chained: bool,
         mem: &mut M,
@@ -2126,7 +2148,12 @@ mod cpuid_admission_tests {
     fn legacy_crypto_profile_does_not_require_host_vector_storage() {
         let extents = ExtentTable::new();
         let mut cpu = SoftCpu::new(&extents).unwrap();
-        let constructed = SoftCpu::with_view_but(&extents, Box::new(CryptoOnly), Some("avx2"));
+        let constructed = SoftCpu::with_view_but(
+            &extents,
+            Box::new(CryptoOnly),
+            CpuBudget::DEFAULT,
+            Some("avx2"),
+        );
         let replaced = cpu.set_view_but(Box::new(CryptoOnly), Some("avx2"));
         assert!(constructed.is_ok());
         assert_eq!(replaced, Ok(()));
@@ -2156,7 +2183,8 @@ mod cpuid_admission_tests {
             let view = crate::GuestCpuidView::default()
                 .with_apic_id(7)
                 .with_tsc_hz(1_000_000_000);
-            let result = SoftCpu::with_view_but(&extents, Box::new(view), Some(feature));
+            let result =
+                SoftCpu::with_view_but(&extents, Box::new(view), CpuBudget::DEFAULT, Some(feature));
             let replaced = cpu.set_view_but(Box::new(view), Some(feature));
             assert!(
                 matches!(result, Err(SoftCpuNewError::UnsupportedHostFeature(f)) if f == feature),

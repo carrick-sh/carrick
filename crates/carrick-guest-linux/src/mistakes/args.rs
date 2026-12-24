@@ -22,4 +22,6 @@ carrick_wire::mistakes! {
     /// Each piece of `writev`'s stays within the limit, and together they don't. So its answer isn't what it wrote.
     PiecesHaveNoLimitTogether => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
         says "together"];
+    /// `writev`'s list runs into a hole, and a wrong length before that goes unnoticed.
+    AHoleHidesALength => ["carrick-guest-linux calls::a_list_that_runs_into_a_hole" says "of a list with a hole"];
 }

@@ -3,6 +3,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
+#[expect(dead_code, reason = "none of these stops")]
 mod machine;
 
 use carrick_bare::{End, TestKernel};
@@ -31,6 +32,22 @@ fn a_space_gives_back_every_frame() {
     passes("a_space_gives_back_every_frame", 300);
 }
 #[test]
+fn a_page_comes_at_the_first_touch() {
+    passes("a_page_comes_at_the_first_touch", 200);
+}
+#[test]
+fn two_cpus_touch_one_new_page() {
+    passes("two_cpus_touch_one_new_page", 5_000);
+}
+#[test]
+fn a_large_mapping_costs_nothing() {
+    passes("a_large_mapping_costs_nothing", 200);
+}
+#[test]
+fn memory_runs_out_at_a_touch() {
+    passes("memory_runs_out_at_a_touch", 5);
+}
+#[test]
 fn a_transfer_stops_at_a_hole() {
     passes("a_transfer_stops_at_a_hole", 5_000);
 }
@@ -39,10 +56,12 @@ fn a_copy_carries_on_where_it_stopped() {
     passes("a_copy_carries_on_where_it_stopped", 1_000);
 }
 #[test]
-fn control_copy_into_another_space() {
-    let crash = machine::stops(&KERNEL, "control_copy_into_another_space", 1);
-    let says = "slice 2: another program's memory";
-    assert!(crash.why.contains(says), "{crash:?}");
+fn a_copy_into_another_space() {
+    passes("a_copy_into_another_space", 5_000);
+}
+#[test]
+fn a_copy_in_pieces_into_another_space() {
+    passes("a_copy_in_pieces_into_another_space", 5_000);
 }
 #[test]
 fn what_a_space_refuses() {
