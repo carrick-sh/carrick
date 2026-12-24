@@ -1,23 +1,24 @@
 {
   "program": "clocks",
   "arch": "aarch64",
-  "program_sha256": "e173e9f4b37f2d3c97b52293f71898be802e98b5b42ccc640607971dd39adb91",
+  "program_sha256": "fe41042e3ecbff1eea9eced96aa719eb05f394bc0498ed5e14a3d4048cbaff77",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
     "runs": 20
   },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1684,
-  "stdout_sha256": "769935fc8aeeaa119a705cf17d47857e6acc193c7e872ef29c3ee1ca5aa90a06",
-  "stdout": "realtime 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nmonotonic 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nmonotonic, raw 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nrealtime, coarse 0\n  a time 1\n  how fine it is 0\n    between 2 ns and 10 ms 1\nmonotonic, coarse 0\n  a time 1\n  how fine it is 0\n    between 2 ns and 10 ms 1\nsince the start 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\natomic time 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nnumbers that aren't clocks\n  of 10\n    -22\n  of 12\n    -22\n  of 15\n    -22\n  of 1000\n    -22\n  of 2147483648\n    -22\n  of -1\n    -22\nonly the low half of the number counts 0\n10000 looks at each clock, and how many of them went back\nmonotonic 0\nmonotonic, raw 0\nmonotonic, coarse 0\nsince the start 0\ntwo processes, 1000 times each in turn, and how often one was behind the other\nmonotonic 0\nmonotonic, raw 0\nmonotonic, coarse 0\nsince the start 0\none clock, and then another one that can't be behind it\n  monotonic, and since the start 1\n  coarse, and monotonic 1\n  coarse, and realtime 1\nrealtime is after the year 2020 1\nclock_gettime of a clock, to\n  0 -14\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nclock_gettime of no clock, to\n  0 -22\n  nowhere -22\nclock_getres of a clock, to\n  0 0\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nclock_getres of no clock, to\n  0 -22\n  nowhere -22\n",
+  "stdout_bytes": 1991,
+  "stdout_sha256": "645aaba572c4bac36d69e6c370aaebe4cb972ca08f46e6622e36c098f437f63a",
+  "stdout": "realtime 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nmonotonic 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nmonotonic, raw 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nrealtime, coarse 0\n  a time 1\n  how fine it is 0\n    between 2 ns and 10 ms 1\nmonotonic, coarse 0\n  a time 1\n  how fine it is 0\n    between 2 ns and 10 ms 1\nsince the start 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\natomic time 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nnumbers that aren't clocks\n  of 10\n    -22\n  of 12\n    -22\n  of 15\n    -22\n  of 1000\n    -22\n  of 2147483648\n    -22\n  of -1\n    -22\nonly the low half of the number counts 0\nlooked at often enough, each clock shows another time\nrealtime 1\nmonotonic 1\nmonotonic, raw 1\nrealtime, coarse 1\nmonotonic, coarse 1\nsince the start 1\natomic time 1\n10000 looks at each clock, and how many of them went back\nmonotonic 0\nmonotonic, raw 0\nmonotonic, coarse 0\nsince the start 0\ntwo processes, 1000 times each in turn, and how often one was behind the other\nmonotonic 0\nmonotonic, raw 0\nmonotonic, coarse 0\nsince the start 0\nin 50 ms, each clock goes on as far as the monotonic one\nmonotonic, raw 1\nmonotonic, coarse 1\nsince the start 1\none clock, and then another one that can't be behind it\n  monotonic, and since the start 1\n  coarse, and monotonic 1\n  coarse, and realtime 1\nafter the year 2020\nrealtime 1\nrealtime, coarse 1\natomic time 1\nclock_gettime of a clock, to\n  0 -14\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nclock_gettime of no clock, to\n  0 -22\n  nowhere -22\nclock_getres of a clock, to\n  0 0\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nclock_getres of no clock, to\n  0 -22\n  nowhere -22\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
     "noticed": [
       57,
       59,

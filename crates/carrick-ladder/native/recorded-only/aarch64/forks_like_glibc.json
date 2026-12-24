@@ -1,23 +1,24 @@
 {
   "program": "forks_like_glibc",
   "arch": "aarch64",
-  "program_sha256": "6a3add862a572cb9d48ae7087f950092917c1c9c4a50cde605fe0ca165d79f0b",
+  "program_sha256": "a1561bd624b659c76ed1fe692365ed827e1e782ed26dc78fc75f48bc976684fa",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
     "runs": 20
   },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 915,
-  "stdout_sha256": "8461d38d103c47a472d51ff2505c66c383a6b97a61c2dd172771943b98f93269",
-  "stdout": "below, 1 is one's own number, 2 is as before, 3 is 0, and 4 is something else\nlike glibc: the child finds 1\n  and its parent 2\nin a page that nobody has touched 1\n  and its parent 3\nten children at once, and right are 10\na child of a child finds 1\n  and the child's own word has stayed 1\nno flag at all 2\nonly to be told 1\nonly to be cleared 2\nshared, only to be told 1\n  the child's number is left 1\n  it is 0 0\nshared, like glibc 1\n  the child's number is left 1\n  it is 0 0\nshared, only to be cleared 2\n  the child's number is left 0\n  it is 0 0\nthe parent is told too: the child finds there 2\n  and in its own word 1\n  the parent finds the child's number 1\n  and in the child's word 2\nthe child ends with 7, and its word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\nand its parent's word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\n    written there 0\n",
+  "stdout_bytes": 956,
+  "stdout_sha256": "2ae43cfe2b6bea603ee213dd4d08b0819af240b12ddbfe20d37822661c7b553c",
+  "stdout": "below, 1 is one's own number, 2 is as before, 3 is 0, and 4 is something else\nlike glibc: the child finds 1\n  and its parent 2\nin a page that nobody has touched 1\n  and its parent 3\nten children at once, and right are 10\na child of a child finds 1\n  and the child's own word has stayed 1\nno flag at all 2\nonly to be told 1\nonly to be cleared 2\nshared, only to be told 1\n  and once it has gone, its parent 1\nshared, like glibc 1\n  and once it has gone, its parent 1\nshared, only to be cleared 2\n  and once it has gone, its parent 2\nthe parent is told too: the child finds there 2\n  and in its own word 1\n  the parent finds the child's number 1\n  and in the child's word 2\nthe child ends with 7, or with 8 if somebody has written where one may only read, and its word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\nand its parent's word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\n    written there 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
     "noticed": [
       57,
       59,
