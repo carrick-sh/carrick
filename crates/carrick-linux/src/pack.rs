@@ -462,11 +462,14 @@ impl<'a> Packer<'a> {
                             let above = rows.all.get_mut(place)?;
                             above.links = above.links.checked_add(1)?;
                         }
+                        Inside::Link(_) if wrong!(LinksTakeNoRoom) => {}
                         Inside::Link(way) => rows.has_text(way)?,
                         Inside::File | Inside::Special(_) => {}
                     }
                 }
-                rows.has_text(name)?;
+                if !wrong!(NamesTakeNoRoom) {
+                    rows.has_text(name)?;
+                }
                 rows.sizes.names = rows.sizes.names.checked_add(1)?;
                 name_nr = name_nr.next()?;
             }

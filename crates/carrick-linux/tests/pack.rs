@@ -783,6 +783,64 @@ fn who_was_added_first_shows_nowhere() {
     assert_eq!(other.tree(), first.tree());
 }
 
+/// The names and the ways of the links need many pages, and the files' bytes begin right behind them.
+#[test]
+fn long_texts_have_room() {
+    let mut packer = Packer::new();
+    packer.folder(&at("/"), ABOUT).unwrap();
+    let mut all = BTreeMap::new();
+    for i in 0..400 {
+        let path = format!("/{i:03}{}", "n".repeat(240));
+        let text = format!("{i:03}{}", "w".repeat(700));
+        if i % 2 == 0 {
+            packer.link(&at(&path), ABOUT, text.as_bytes()).unwrap();
+            all.insert(path.into_bytes(), Inside::Link(text.into_bytes()));
+        } else {
+            packer.file(&at(&path), ABOUT, here(&text)).unwrap();
+            all.insert(path.into_bytes(), Inside::File(text.into_bytes()));
+        }
+    }
+    let there = Packed::of(Image::of(packer).unwrap().file()).tree();
+    let there = there.map(|tree| {
+        let named = without_ours(tree).into_iter();
+        let named = named.filter(|(path, _)| path != b"/");
+        named.map(|(path, found)| (path, found.what)).collect()
+    });
+    assert!(there == Ok(all), "a long text has lost its room");
+}
+/// Its owner, its group or everybody else.
+#[test]
+fn whoever_may_run_it_counts() {
+    let modes = [0o100, 0o010, 0o001, 0o111, 0o4755, 0o666, 0o7666, 0];
+    let mut packer = Packer::new();
+    packer.folder(&at("/"), ABOUT).unwrap();
+    for mode in modes {
+        let about = About {
+            mode: Mode(mode),
+            ..ABOUT
+        };
+        packer
+            .file(&at(&format!("/{mode:o}")), about, here(""))
+            .unwrap();
+    }
+    let tree = tree(&Image::of(packer).unwrap());
+    let runs = modes.map(|mode| {
+        let runs = tree[format!("/{mode:o}").as_bytes()].runnable;
+        format!("mode {mode:o} runs: {runs}")
+    });
+    let should = [
+        "mode 100 runs: true",
+        "mode 10 runs: true",
+        "mode 1 runs: true",
+        "mode 111 runs: true",
+        "mode 4755 runs: true",
+        "mode 666 runs: false",
+        "mode 7666 runs: false",
+        "mode 0 runs: false",
+    ];
+    assert_eq!(runs, should);
+}
+
 /// Whoever keeps packed images looks for one by its version. If it said nothing about what the packer does, old ones would be
 /// used for ever.
 #[test]
