@@ -24,10 +24,4 @@ carrick_wire::mistakes! {
     /// The personality has news for the whole family, so there can't be a child just now. There is one all the same.
     RefusalIsIgnored => ["carrick-ladder an_abandoned_child_leaves_nothing"
         says "the family refuses"];
-    /// A child is there, and its family hears of it only in the next hold of its lock.
-    FamilyHearsLater => [
-        "carrick-kernel model::forks::many::a_kill_of_everybody"
-            says "1 children, and so many made a step",
-        "carrick-kernel model::forks::one::a_kill_of_everybody"
-            says "1 children, and so many made a step"];
 }

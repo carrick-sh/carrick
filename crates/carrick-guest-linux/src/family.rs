@@ -1,7 +1,9 @@
 //! One PID namespace: who is in it, who is whose parent, and how a parent hears of its child's end. pid_namespaces(7).
 //!
-//! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the model `families`
-//! in `carrick-kernel` can run this very file.
+//! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the loom model `families`
+//! in `carrick-kernel` can run this very file, by its path. Whatever this takes from its own crate comes through the first `use`,
+//! and the model has something there that goes by the same name.
+use super::{tests_beside, wrong};
 use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{Pid, Sees, Signal, Status, WaitOptions, Whom};
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
@@ -9,7 +11,7 @@ use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
     Until,
 };
-use carrick_wire::{check, must, stop, wrong};
+use carrick_wire::{check, must, stop};
 use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
@@ -116,7 +118,7 @@ pub(crate) enum Found<'a, S: Sys> {
         #[cfg_attr(not(test), expect(dead_code, reason = "2.7: its signals"))]
         member: &'a Ref<Member<S>>,
         /// To end it, or to tell its thread something. See [`Person::Lives`].
-        #[expect(dead_code, reason = "2.7: `kill`")]
+        #[cfg_attr(not(test), expect(dead_code, reason = "2.7: `kill`"))]
         runs: Option<&'a Forked<S>>,
     },
     /// It has ended, and nobody has waited for it. `kill` finds it all the same, and a signal does nothing to it: kill(2).
@@ -460,6 +462,16 @@ impl<S: Sys> Member<S> {
             at_its_end,
         } = child;
         let pid = member.pid;
+        #[cfg(carrick_planted)]
+        if wrong!(FamilyHearsLater) {
+            let known = &self.family.known;
+            let forked = known.with(at, |_, at| ready.commit(at, |_| Ok::<_, Killed>(())))?;
+            known.with(at, |known, at| {
+                (self.children).with(at, |all, _| all.gets(place, pid, at_its_end));
+                known.begins(member, Some(self.pid), Some(forked))
+            });
+            return Ok(pid);
+        }
         let done = self.family.known.with(at, |known, at| {
             // 2.7: has a signal been sent to the whole group?
             let forked = ready.commit(at, |_| Ok::<_, Killed>(()))?;
@@ -817,5 +829,4 @@ impl<S: Sys> State for Children<S> {
     }
 }
 
-#[cfg(test)]
-mod tests;
+tests_beside!();

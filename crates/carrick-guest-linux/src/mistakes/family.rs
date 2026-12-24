@@ -74,4 +74,10 @@ carrick_wire::mistakes! {
     ClonesAreAll => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it goes on waiting"];
     /// `waitid` waits for a child that stops, and gets one that has ended.
     AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it gets"];
+    /// A child is there, and its family hears of it only in the next hold of its lock.
+    FamilyHearsLater => [
+        "carrick-kernel model::forks::many::a_kill_of_everybody"
+            says "1 children, and so many made a step",
+        "carrick-kernel model::forks::one::a_kill_of_everybody"
+            says "1 children, and so many made a step"];
 }

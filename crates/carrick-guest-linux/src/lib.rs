@@ -8,6 +8,18 @@
 #![warn(unreachable_pub)]
 #![deny(clippy::todo)]
 
+mod beside {
+    /// The tests beside a file that the loom model in `carrick-kernel` compiles too, by its path. There this means nothing.
+    macro_rules! tests_beside {
+        () => {
+            #[cfg(test)]
+            mod tests;
+        };
+    }
+    pub(crate) use tests_beside;
+}
+use {beside::tests_beside, carrick_wire::wrong};
+
 mod args;
 #[cfg(test)]
 mod calls;
