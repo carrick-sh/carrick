@@ -1,7 +1,7 @@
 {
   "program": "mremap",
   "arch": "x86_64",
-  "program_sha256": "f4d5322d1de27e725bc17f1369b08f1f2ffda0349e5e15b6cec4a0db3542c36c",
+  "program_sha256": "9a8f7aa0c27bfc8fd9ac16d62c136dace0887468a0f1da6aba5db0457a998121",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
@@ -27,6 +27,7 @@
       10,
       11,
       25,
+      157,
       293
     ],
     "unnoticed": []
