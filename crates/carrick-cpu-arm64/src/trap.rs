@@ -7,7 +7,7 @@ pub(crate) const fn class(syndrome: u64) -> u64 {
     syndrome >> 26 & 0x3f
 }
 /// For a refused access: which kind of refusal, whatever the table's level.
-const TRANSLATION: u64 = 0b0001;
+pub(crate) const TRANSLATION: u64 = 0b0001;
 const PERMISSION: u64 = 0b0011;
 const ALIGNMENT: u64 = 0b10_0001;
 

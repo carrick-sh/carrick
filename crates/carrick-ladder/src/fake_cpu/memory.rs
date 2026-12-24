@@ -360,8 +360,21 @@ pub(super) fn activate_kernel() {
     lock(machine().cpu(here())).active = None
 }
 
+pub enum FakeFlush {
+    Pages(SpaceFlush),
+    /// The kernel's stacks in these places.
+    Stacks(Vec<usize>),
+}
+impl Flush for FakeFlush {
+    fn wait(self) {
+        match self {
+            FakeFlush::Pages(flush) => flush.wait(),
+            FakeFlush::Stacks(places) => super::stacks_are_gone(places),
+        }
+    }
+}
 /// Every CPU has been told to flush, and has looked at the entries again at once.
-pub struct FakeFlush {
+pub struct SpaceFlush {
     space: SpaceId,
     pages: Range<u64>,
     number: u64,
@@ -373,16 +386,16 @@ pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
     spaces.publish();
     spaces.flushes += 1;
     let start = Page::of(range.start.get()).0;
-    let mut flush = FakeFlush {
+    let mut flush = SpaceFlush {
         space: root.space,
         pages: start..start + range.pages.0 as u64,
         number: spaces.flushes,
         seen: Vec::new(),
     };
     flush.look(root.table);
-    flush
+    FakeFlush::Pages(flush)
 }
-impl FakeFlush {
+impl SpaceFlush {
     fn look(&mut self, first: Frame) {
         self.seen.clear();
         each_page(first, |page, now, _| {
@@ -391,8 +404,6 @@ impl FakeFlush {
             }
         })
     }
-}
-impl Flush for FakeFlush {
     fn wait(mut self) {
         let mut spaces = spaces();
         if let Some(space) = spaces.there.get_mut(&self.space) {

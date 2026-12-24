@@ -83,6 +83,14 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             *features
         };
+        let files = if wrong!(AChildStartsWithThree) {
+            files::OfProcess::first(at, &linux.files, &[None, None, None])?
+        } else {
+            files.copy(at)?
+        };
+        if wrong!(AChildOpensItsOwn) {
+            files.opens_its_own_input(at, &linux.files)?
+        }
         let process = LinuxProcess {
             linux,
             features,
@@ -90,11 +98,7 @@ impl<S: Sys> LinuxThread<S> {
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files: if wrong!(AChildStartsWithThree) {
-                files::OfProcess::first(at, &linux.files, &[None, None, None])?
-            } else {
-                files.copy(at)?
-            },
+            files,
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.copy(at)?,
@@ -249,6 +253,11 @@ impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    fn begins(&self, cx: &mut Cx<'_, S>) {
+        let (process, thread) = (cx.process().clone(), cx.thread().clone());
+        let member = &self.process.family.member;
+        member.runs_on(&mut cx.at, Forked { process, thread })
+    }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)
@@ -316,7 +325,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         let (member, mut at) = (&self.family.member, last.at());
         let somebody_hears = member.parent(&mut at).is_some();
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
         if !wrong!(AnEndLeavesFilesOpen) {
             self.files.open.close_all(&mut at)
@@ -327,7 +336,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             drain_here::<S>(&mut at)
         }
         if !wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how.into())
+            member.leaves(&mut at, how)
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]

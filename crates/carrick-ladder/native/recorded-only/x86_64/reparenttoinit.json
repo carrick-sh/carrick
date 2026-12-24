@@ -1,0 +1,44 @@
+{
+  "program": "reparenttoinit",
+  "arch": "x86_64",
+  "program_sha256": "b63b9e9291792059bd6ae7481c18155ab6f3f5fbe354a7f225661279f4363f27",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "b4d002e1d0f8505b1a14ad0866b6cc6511fd2b2ce1e61ca58d9b1a60fb5012d8",
+  "stdout": "reparent_ppid_was_first_parent=true\nreparent_first_parent_ended_well=true\nreparent_grandchild_ppid_is_1=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      57,
+      61,
+      110,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
