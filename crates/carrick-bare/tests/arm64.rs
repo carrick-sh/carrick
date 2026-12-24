@@ -1,11 +1,14 @@
-//! The shared `carrick-bare` tests on Apple's hypervisor.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//! The shared `carrick-bare` tests on arm64: on Apple's hypervisor, and on the soft CPU where Linux is the host.
+#![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use carrick_bare::{
     End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw,
     switch_cost::{self, SwitchCost},
 };
-use carrick_hvf::Hvf;
+#[cfg(target_os = "macos")]
+use carrick_hvf::Hvf as Vm;
+#[cfg(target_os = "linux")]
+use carrick_soft_arm64::Soft as Vm;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
     path::PathBuf,
@@ -81,11 +84,11 @@ fn alone<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn run(test: &str, cpus: u32, rounds: u32) -> End {
-    alone(|| passes::<Hvf>(guest(), (), test, cpus, rounds))
+    alone(|| passes::<Vm>(guest(), (), test, cpus, rounds))
 }
 
 fn run_expecting_fatal(test: &str, cpus: u32, rounds: u32) -> End {
-    alone(|| run_raw::<Hvf>(guest(), (), test, cpus, rounds))
+    alone(|| run_raw::<Vm>(guest(), (), test, cpus, rounds))
 }
 
 #[test]
