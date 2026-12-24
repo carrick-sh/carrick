@@ -14,7 +14,7 @@ use core::{
     convert::Infallible,
     fmt::Write,
     hint::spin_loop,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
@@ -161,7 +161,11 @@ pub struct Toy<S: Sys> {
     passed: fn(),
     /// How many are in `MEET` and haven't had the token's lock yet.
     coming: AtomicU32,
+    /// In `MEET`, whoever is refused has the token's lock.
+    refuses: AtomicBool,
 }
+/// How often one in `MEET` looks for the other at most. That one may be on the same CPU, or have ended.
+const LOOKS: u32 = 10_000;
 impl<S: Sys> Toy<S> {
     /// Calls `passed` each time that somebody has handed the token on.
     pub fn new(passed: fn()) -> Self {
@@ -173,6 +177,7 @@ impl<S: Sys> Toy<S> {
             family: Locked::new(Family),
             passed,
             coming: AtomicU32::new(0),
+            refuses: AtomicBool::new(false),
         }
     }
     fn roles(
@@ -410,15 +415,37 @@ impl<S: Sys> ToyThread<S> {
     /// first, that one is on another CPU, and is the next to hand the token on. A gate that looks and queues in two
     /// holds of its lock would let it in between them. So that this isn't left to chance, we keep the lock until it
     /// stands in line there.
+    ///
+    /// Those steps are only a few instructions apart, so two CPUs seldom come there together. So whoever will be refused
+    /// waits for the other's first step, and that one waits with its second until the lock is taken.
     fn meet(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
-        let Toy { token, coming, .. } = self.toy;
-        coming.fetch_add(1, Relaxed);
+        let Toy {
+            token,
+            coming,
+            refuses,
+            ..
+        } = self.toy;
+        if token.with(&mut cx.at, |token, _| token.ready(&self.number)) {
+            coming.fetch_add(1, Relaxed);
+            // It keeps its CPU, or whoever has the lock would wait for a thread that doesn't run.
+            for _ in (0..LOOKS).take_while(|_| !refuses.load(Relaxed)) {
+                spin_loop()
+            }
+        } else {
+            for _ in (0..LOOKS).take_while(|_| coming.load(Relaxed) == 0) {
+                cx.breathe()?;
+                spin_loop()
+            }
+            coming.fetch_add(1, Relaxed);
+        }
         let look = |token: &mut Token, at: &mut At<'_, ObjectL>| {
             let others = coming.fetch_sub(1, Relaxed) > 1;
             if others && !token.ready(&self.number) {
+                refuses.store(true, Relaxed);
                 while !ThisCpu::<S>::others_want_the_lock(at) {
                     spin_loop()
                 }
+                refuses.store(false, Relaxed);
                 token.meetings += 1
             }
             Ok(())
