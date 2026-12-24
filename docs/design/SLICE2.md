@@ -758,7 +758,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 - *The 13 frames:* the child's first page table and four lists of its pages, six more tables on the way to its code and to its stack, a page for the byte in the pipe, and one copy of the stack page that both write to. All of them come back.
 - *A byte's 2 frames:* an empty pipe has no page, so each byte brings one, and whoever reads it gives it back.
 - *Neither asks the host for anything.* A fork takes one kernel stack, and gives it back.
-- *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps and who is woken depends on who is faster. So the tests only want no more than 3 switches and 3 wakes for a fork, and 2 of each for a byte there and back, and a tenth more. All the rest is exact there too.
+- *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte. All the rest is exact there too.
 
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 

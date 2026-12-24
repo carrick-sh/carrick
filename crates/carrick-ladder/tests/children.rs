@@ -251,14 +251,13 @@ impl Rounds {
             .collect();
         assert_eq!(did, want, "{ROUNDS} rounds of {name}")
     }
-    /// That, and hardly more. On two CPUs these depend on who is faster, also while the machine starts and ends. And whoever is
-    /// woken may find that the other CPU isn't quite done, and sleeps once more.
+    /// That, or less. On two CPUs these depend on who is faster.
     fn each_cost_at_most(&self, name: &str, want: &[(Count, i64)]) {
         for (what, n) in want {
             let (did, most) = (self.0[*what as usize], n * ROUNDS as i64);
             assert!(
-                did <= most + most / 10,
-                "{ROUNDS} rounds of {name}: {what:?} {did} times, and not {most}"
+                did <= most,
+                "{ROUNDS} rounds of {name}: {what:?} {did} times, and not {most} at most"
             )
         }
     }
@@ -284,6 +283,11 @@ const NEVER: [(Count, i64); 5] = [
     // Nobody asks for the host, so nobody rings for it.
     (Count::Doorbell, 0),
 ];
+/// So often can two CPUs make somebody sleep for one byte through an empty pipe. The writer waits if the reader is just looking. The
+/// reader waits for the byte, and is woken before the writer is quite done with the pipe, so it may wait for that too. Whether any
+/// of the three happens depends on who is faster. On GitHub's machines 100 rounds there and back have taken 225 wakes, and
+/// elsewhere 200.
+const SLEEPS_FOR_A_BYTE: i64 = 3;
 /// How many page tables are on the way to a page, below the first one.
 const TABLES: i64 = 3;
 
@@ -326,11 +330,14 @@ fn a_fork_costs_exactly_this() {
             (Count::Copy, 3),
         ]
     };
-    // The parent sleeps until its child has ended. On two CPUs the child may come too early for its byte, and sleeps once too. Then
-    // the byte wakes a CPU, as the child itself does and its end.
+    // On one CPU the parent sleeps until its child has ended, and the child finds its byte there already. On two, a CPU switches to
+    // a thread that is new or has slept, and at most one is woken for that: for the child, for one byte, and for the child's end.
     let turns = |cpus| match cpus {
         1 => [(Count::Switch, 2), (Count::Wake, 0)],
-        _ => [(Count::Switch, 3), (Count::Wake, 3)],
+        _ => [
+            (Count::Switch, 2 + SLEEPS_FOR_A_BYTE),
+            (Count::Wake, 2 + SLEEPS_FOR_A_BYTE),
+        ],
     };
     alone(move || {
         for cpus in [1, 2] {
@@ -370,11 +377,13 @@ fn a_pipe_costs_exactly_this() {
         (Count::StackOut, 0),
         (Count::StackBack, 0),
     ];
-    // Whoever has sent the byte sleeps until it is back. With one CPU that is always so, and nobody has to wake that one. With two,
-    // the byte may be back before anybody has gone to sleep.
+    // On one CPU whoever has sent the byte sleeps until it is back, and nobody has to wake the CPU.
     let turns = |cpus| match cpus {
         1 => [(Count::Switch, 2), (Count::Wake, 0)],
-        _ => [(Count::Switch, 2), (Count::Wake, 2)],
+        _ => [
+            (Count::Switch, 2 * SLEEPS_FOR_A_BYTE),
+            (Count::Wake, 2 * SLEEPS_FOR_A_BYTE),
+        ],
     };
     alone(move || {
         for cpus in [1, 2] {
