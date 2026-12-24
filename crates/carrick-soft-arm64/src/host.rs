@@ -16,7 +16,7 @@ use carrick_soft::block_cache::{
 };
 use carrick_soft::budget::{CpuBudget, HostBytes};
 use carrick_wire::wrong;
-use core::num::NonZeroU64;
+use core::{num::NonZeroU64, ops::Range};
 
 /// Why a block could not be launched on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,16 +147,11 @@ impl ExecuteBlock for HostBlockRunner {
     }
 
     fn unlink_slot(&mut self, slot: usize) -> bool {
-        let Some(el_banks) = self.links.get_mut(slot).and_then(Option::as_mut) else {
-            return false;
-        };
-        let mut removed = false;
-        for simd_banks in el_banks.iter_mut() {
-            for bank in simd_banks.iter_mut() {
-                removed |= bank.unlink_all(&SEAL) > 0;
-            }
-        }
-        removed
+        self.unlink_levels(slot, 0..2)
+    }
+
+    fn unlink_programs(&mut self, slot: usize) -> bool {
+        self.unlink_levels(slot, 0..1)
     }
 
     fn link_block(&mut self, resident: &Held<ResidentBlock<HostCode>>) -> bool {
@@ -275,6 +270,18 @@ impl ExecuteBlock for HostBlockRunner {
 }
 
 impl HostBlockRunner {
+    /// `levels` are those of the exceptions.
+    fn unlink_levels(&mut self, slot: usize, levels: Range<usize>) -> bool {
+        let Some(banks) = self.links.get_mut(slot).and_then(Option::as_mut) else {
+            return false;
+        };
+        let mut removed = false;
+        for bank in banks[levels].iter_mut().flatten() {
+            removed |= bank.unlink_all(&SEAL) > 0;
+        }
+        removed
+    }
+
     fn launch(
         &mut self,
         block: &KeptBlock,

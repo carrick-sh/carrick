@@ -6,7 +6,7 @@ use alloc::{boxed::Box, vec};
 use carrick_soft::{
     GuestVa, LeafAccess, PAGE_BASE_MASK_4K, PAGE_OFFSET_MASK_4K, SOFT_TLB_ENTRIES, SoftTlb, VaMatch,
 };
-use carrick_wire::Gpa;
+use carrick_wire::{Gpa, wrong};
 
 /// Each [`LeafAccess`] has entries of its own.
 const ACCESSES: usize = 3;
@@ -23,10 +23,43 @@ struct Entry<Mode, Attr> {
 
 type BankEntries<Mode, Attr> = Box<[Option<Entry<Mode, Attr>>]>;
 
+/// Which large pages a bank may have pieces of. A flush of one page looks for the other pieces only then, because it has
+/// to look at every entry. Two pages can share a bit, and a bit stays when its page goes by itself, so a set one says
+/// little, but a clear one is certain.
+#[derive(Clone, Copy, Default)]
+struct LargePages {
+    /// One bit for each page of 2 MiB in 1 GiB, and one for each of 1 GiB in 512 GiB. A kernel's half has its own.
+    seen: [[[u64; 8]; 2]; 2],
+}
+
+impl LargePages {
+    /// Its word and its bit. They come from the bits of the address that each [`VaMatch`] compares.
+    fn place(&mut self, va: GuestVa, leaf_shift: u8) -> (&mut u64, u64) {
+        let page = (va.raw() >> leaf_shift) as usize % 512;
+        let upper = (va.raw() >> 55) as usize & 1;
+        let words = &mut self.seen[usize::from(leaf_shift == 30)][upper];
+        (&mut words[page / 64], 1 << (page % 64))
+    }
+
+    fn add(&mut self, va: GuestVa, leaf_shift: u8) {
+        if leaf_shift > 12 && !wrong!(ForgetsLargePages) {
+            let (word, bit) = self.place(va, leaf_shift);
+            *word |= bit;
+        }
+    }
+
+    fn may_have(&mut self, va: GuestVa) -> bool {
+        [21, 30].iter().any(|&shift| {
+            let (word, bit) = self.place(va, shift);
+            *word & bit != 0
+        })
+    }
+}
+
 struct RegimeBank<Regime, Mode, Attr> {
     regime: Option<Regime>,
     last_used: u64,
-    large_page_entries: u32,
+    large: LargePages,
     entries: Option<BankEntries<Mode, Attr>>,
 }
 
@@ -35,7 +68,9 @@ impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
         Self {
             regime: None,
             last_used: 0,
-            large_page_entries: 0,
+            large: LargePages {
+                seen: [[[0; 8]; 2]; 2],
+            },
             entries: None,
         }
     }
@@ -44,7 +79,7 @@ impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
         if let Some(entries) = &mut self.entries {
             entries.fill(None);
         }
-        self.large_page_entries = 0;
+        self.large = LargePages::default();
     }
 
     fn clear_all(&mut self) {
@@ -68,6 +103,9 @@ pub struct PhysicalTlb<Regime, Mode, Attr = (), const SLOTS: usize = 1> {
     banks: [RegimeBank<Regime, Mode, Attr>; SLOTS],
     active: Option<usize>,
     lru_clock: u64,
+    /// How often a flush of one page has looked at every entry of a bank.
+    #[cfg(test)]
+    searches: u64,
 }
 
 impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize> Default
@@ -81,6 +119,8 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize> Default
             banks: core::array::from_fn(|_| RegimeBank::empty()),
             active: None,
             lru_clock: 0,
+            #[cfg(test)]
+            searches: 0,
         }
     }
 }
@@ -180,7 +220,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         va: GuestVa,
         access: LeafAccess,
         mode: Mode,
-    ) -> Option<(Gpa, Attr, u8)> {
+    ) -> Option<(Gpa, Attr, u8, bool)> {
         let bank_idx = self.select_bank(regime);
         let entries = self.banks[bank_idx].entries.as_deref()?;
         let entry = entries[Self::index(va, access)]?;
@@ -190,6 +230,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
                 Gpa(entry.physical_page.0 | (va.raw() & PAGE_OFFSET_MASK_4K)),
                 entry.attr,
                 entry.leaf_shift,
+                entry.global,
             ))
         } else {
             None
@@ -206,7 +247,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         mode: Mode,
     ) -> Option<(Gpa, Attr)> {
         self.probe_with_leaf(regime, va, access, mode)
-            .map(|(gpa, attr, _)| (gpa, attr))
+            .map(|(gpa, attr, _, _)| (gpa, attr))
     }
 
     #[cfg(test)]
@@ -219,7 +260,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         mode: Mode,
     ) -> Option<Gpa> {
         self.probe_with_leaf(regime, va, access, mode)
-            .map(|(gpa, _, _)| gpa)
+            .map(|(gpa, _, _, _)| gpa)
     }
 
     /// Fill the active regime installed by the preceding probe with full leaf
@@ -253,14 +294,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         let entries = bank
             .entries
             .get_or_insert_with(|| vec![None; SOFT_TLB_ENTRIES * ACCESSES].into_boxed_slice());
-        if let Some(prev) = entries[idx]
-            && prev.leaf_shift > 12
-        {
-            bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
-        }
-        if leaf_shift > 12 {
-            bank.large_page_entries = bank.large_page_entries.saturating_add(1);
-        }
+        bank.large.add(va, leaf_shift);
         entries[idx] = Some(Entry {
             guest_page: GuestVa::new(va.raw() & PAGE_BASE_MASK_4K),
             physical_page: Gpa(output.0 & PAGE_BASE_MASK_4K),
@@ -316,25 +350,29 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
                     && (entry.global || regime_matches)
                     && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)
                 {
-                    if entry.leaf_shift > 12 {
-                        bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
-                    }
                     entries[idx] = None;
                     evicted += 1;
                 }
             }
-            if bank.large_page_entries > 0 {
+            if bank.large.may_have(va) {
+                let mut left = LargePages::default();
+                #[cfg(test)]
+                {
+                    self.searches += 1;
+                }
                 for slot in entries.iter_mut() {
-                    if let Some(entry) = *slot
-                        && entry.leaf_shift > 12
+                    let Some(entry) = *slot else { continue };
+                    if entry.leaf_shift > 12
                         && (entry.global || regime_matches)
                         && match_kind.covers(entry.guest_page.raw(), va.raw(), entry.leaf_shift)
                     {
-                        bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
                         *slot = None;
                         evicted += 1;
+                    } else {
+                        left.add(entry.guest_page, entry.leaf_shift);
                     }
                 }
+                bank.large = left;
             }
         }
         evicted
@@ -362,9 +400,6 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
                 if let Some(entry) = *slot
                     && !entry.global
                 {
-                    if entry.leaf_shift > 12 {
-                        bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
-                    }
                     *slot = None;
                     evicted += 1;
                 }
@@ -393,7 +428,12 @@ mod tests {
 
         // All 4 regimes hit simultaneously with strict isolation.
         for asid in [1u16, 2, 3, 4, 2, 1, 4, 3] {
-            let expected = (Gpa(u64::from(asid) * 0x10_0000 + 0x234), asid as u8, 12);
+            let expected = (
+                Gpa(u64::from(asid) * 0x10_0000 + 0x234),
+                asid as u8,
+                12,
+                false,
+            );
             assert_eq!(
                 tlb.probe_with_leaf(asid, shared_va, LeafAccess::Read, 1),
                 Some(expected)
@@ -510,9 +550,32 @@ mod tests {
         // 3. Evicting a different 4 KiB subpage of the 2 MiB leaf evicts va_2m_sub.
         assert_eq!(
             tlb.evict_va(va_2m_other_sub, VaMatch::Low56, |&a| a == 1),
-            1
+            1,
+            "a piece of a large page is still there"
         );
         assert_eq!(tlb.probe(1, va_2m_sub, LeafAccess::Execute, 0), None);
+
+        // A piece of a large page is still there, and only a flush that could be for it looks for it.
+        let _ = tlb.probe(1, va_2m_sub, LeafAccess::Execute, 0);
+        assert!(tlb.fill_with_leaf(
+            va_2m_sub,
+            LeafAccess::Execute,
+            0,
+            Gpa(0x40_5000),
+            (),
+            21,
+            true
+        ));
+        let before = tlb.searches;
+        assert_eq!(
+            tlb.evict_va(GuestVa::new(0x7000_0000), VaMatch::Low56, |_| true),
+            0
+        );
+        assert_eq!(
+            tlb.searches, before,
+            "a flush of another page searched everything"
+        );
+        assert_eq!(tlb.evict_va(va_2m_other_sub, VaMatch::Low56, |_| false), 1);
 
         // 4. Low56 eviction with untagged VA evicts the TBI-tagged entry.
         assert_eq!(
@@ -554,7 +617,7 @@ mod tests {
         ));
         assert_eq!(
             tlb.probe_with_leaf(1, va, LeafAccess::Read, 0),
-            Some((Gpa(0x2000), (), 12))
+            Some((Gpa(0x2000), (), 12, false))
         );
     }
 

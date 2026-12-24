@@ -381,6 +381,27 @@ fn a_flush_is_for_what_it_names() {
     assert_eq!(few, many, "each flush cost a walk");
 }
 
+/// A flush of a space is for the pages that aren't global, whichever level runs their code.
+#[test]
+fn a_space_flush_is_for_its_own_code() {
+    let _one = one();
+    let answers = Machine::new().calls_its_own();
+    assert_eq!(answers, [1, 2], "it called a page that was gone");
+}
+/// And not for the global ones, which are the kernel's. It flushes a space each time that it goes to one, and mustn't have
+/// to find its own blocks again.
+#[test]
+fn a_space_flush_leaves_the_kernels_code() {
+    let _one = one();
+    let [few, many] = [10, 110].map(|flushes| Machine::new().leaves_beside_flushes(flushes));
+    let each = (many - few) / 100;
+    // One is for the flush itself, and one for the block behind it.
+    assert!(
+        each <= 2,
+        "it left translated code {each} times for each flush"
+    );
+}
+
 /// `DC CVAU` translates its address, so it faults where a load would.
 #[test]
 fn a_clean_faults_like_a_load() {

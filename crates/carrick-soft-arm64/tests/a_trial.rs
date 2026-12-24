@@ -87,22 +87,21 @@ fn trial() {
         .args(["-c", "lscpu | head -20; nproc"])
         .status();
     let files = [
+        ("carrick-ladder", "linux_too"),
+        ("carrick-ladder", "kernel_idle_check"),
+        ("carrick-ladder", "kernel"),
+        ("carrick-ladder", "kernel_threads"),
+        ("carrick-ladder", "kernel_programs"),
+        ("carrick-ladder", "ladder"),
+        ("carrick-bare", "arm64"),
+        ("carrick-ladder", "line"),
+        ("carrick-ladder", "memory"),
+        ("carrick-ladder", "space"),
         ("carrick-ladder", "shared"),
         ("carrick-ladder", "load"),
         ("carrick-ladder", "code"),
         ("carrick", "machine"),
-        ("carrick-soft-arm64", "adapter"),
         ("carrick-ladder", "kernel_family"),
-        ("carrick-ladder", "space"),
-        ("carrick-ladder", "kernel_threads"),
-        ("carrick-ladder", "kernel_programs"),
-        ("carrick-ladder", "ladder"),
-        ("carrick-ladder", "kernel"),
-        ("carrick-ladder", "line"),
-        ("carrick-ladder", "linux_too"),
-        ("carrick-ladder", "kernel_idle_check"),
-        ("carrick-ladder", "memory"),
-        ("carrick-bare", "arm64"),
     ];
     let built: Vec<_> = files
         .iter()
