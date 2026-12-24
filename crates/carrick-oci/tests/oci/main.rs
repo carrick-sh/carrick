@@ -9,6 +9,7 @@ mod locks;
 mod other;
 mod pull;
 mod real;
+mod secure;
 mod store;
 
 use carrick_oci::{Error, Image, Limits, Platform, Reference, Step, Store};

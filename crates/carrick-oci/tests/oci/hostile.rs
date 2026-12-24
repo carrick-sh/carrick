@@ -25,7 +25,7 @@ fn refused_with(registry: &Registry, folder: &Folder, limits: &Limits) -> Error 
     assert!(!words.contains("secret"), "a token is in this: {words}");
     why
 }
-fn blob_path(bytes: &[u8]) -> String {
+pub fn blob_path(bytes: &[u8]) -> String {
     format!("/v2/a/blobs/{}", Digest::of(bytes))
 }
 /// An image in the registry whose manifest says that its only layer is this.

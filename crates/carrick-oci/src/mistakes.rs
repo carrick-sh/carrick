@@ -60,6 +60,8 @@ carrick_wire::mistakes! {
     ABodyHasNoDeadline => ["carrick-oci hostile::a_registry_that_drips_is_given_up" says "we waited for these to the end"];
     /// Whoever watches hears of nothing before the next piece of a layer is whole.
     NobodyLooksUp => ["carrick-oci hostile::a_slow_layer_can_be_stopped" says "nobody could stop it"];
+    /// Nobody looks at the certificate of a server. Then anybody on the way can be the registry.
+    AnyCertificateWillDo => ["carrick-oci secure::only_the_right_certificate_will_do" says "wrong with these certificates"];
     /// A manifest is checked less strictly.
     ReadsLoosely => ["carrick-oci hostile::an_image_that_is_too_large_is_refused" says "it should have been refused at once"];
     /// A layer that a manifest names twice is also read twice.

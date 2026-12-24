@@ -4,7 +4,7 @@ use carrick_oci::Reference;
 use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -19,7 +19,20 @@ pub struct Other {
 }
 impl Other {
     pub fn new(test: &str, folder: &Folder, image: &str) -> Other {
+        Other::start(
+            Command::new(env::current_exe().unwrap()),
+            test,
+            folder,
+            image,
+        )
+    }
+    /// It believes whoever has a certificate from one of these, and nobody else.
+    pub fn who_trusts(issuers: &Path, test: &str, folder: &Folder, image: &str) -> Other {
         let mut it = Command::new(env::current_exe().unwrap());
+        it.env_remove("SSL_CERT_DIR").env("SSL_CERT_FILE", issuers);
+        Other::start(it, test, folder, image)
+    }
+    fn start(mut it: Command, test: &str, folder: &Folder, image: &str) -> Other {
         it.args(["--exact", test, "--nocapture"]);
         it.env(FOLDER, folder.path()).env(IMAGE, image);
         it.stdin(Stdio::piped()).stdout(Stdio::piped());

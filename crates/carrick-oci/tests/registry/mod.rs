@@ -64,37 +64,65 @@ struct State {
     token_lasts: AtomicUsize,
     /// How many the current one has seen, and how many there were.
     token: Mutex<(usize, usize)>,
-    over: AtomicBool,
     /// Those who still wait for an answer. They are let go at the end.
     waiting: Mutex<Vec<TcpStream>>,
+}
+
+/// Somebody who listens on this machine, and does the same with each caller. It's gone when this is over.
+pub struct Door {
+    pub address: SocketAddr,
+    over: Arc<AtomicBool>,
+    waits: Option<JoinHandle<()>>,
+}
+
+impl Door {
+    /// Whoever goes away in the middle is no concern of a server's.
+    pub fn new(serve: impl Fn(TcpStream) -> std::io::Result<()> + Send + Sync + 'static) -> Door {
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = door.local_addr().unwrap();
+        let (over, serve) = (Arc::new(AtomicBool::new(false)), Arc::new(serve));
+        let ends = over.clone();
+        let waits = thread::spawn(move || {
+            for caller in door.incoming() {
+                if ends.load(SeqCst) {
+                    return;
+                }
+                let (serve, caller) = (serve.clone(), caller.unwrap());
+                thread::spawn(move || serve(caller).ok());
+            }
+        });
+        Door {
+            address,
+            over,
+            waits: Some(waits),
+        }
+    }
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.over.store(true, SeqCst);
+        // It waits for one more caller.
+        TcpStream::connect(self.address).unwrap();
+        self.waits.take().unwrap().join().unwrap();
+    }
 }
 
 pub struct Registry {
     pub address: SocketAddr,
     state: Arc<State>,
-    door: Option<JoinHandle<()>>,
+    _door: Door,
 }
 
 impl Registry {
     pub fn new() -> Registry {
-        let door = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = door.local_addr().unwrap();
         let state = Arc::new(State::default());
         let ours = state.clone();
-        let door = thread::spawn(move || {
-            for caller in door.incoming() {
-                if ours.over.load(SeqCst) {
-                    return;
-                }
-                let (ours, caller) = (ours.clone(), caller.unwrap());
-                // Whoever goes away in the middle is no concern of a server's.
-                thread::spawn(move || ours.serve(caller).ok());
-            }
-        });
+        let door = Door::new(move |caller| ours.serve(caller));
         Registry {
-            address,
+            address: door.address,
             state,
-            door: Some(door),
+            _door: door,
         }
     }
     /// The name of something in here.
@@ -138,11 +166,7 @@ impl Registry {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        self.state.over.store(true, SeqCst);
         self.state.waiting.lock().unwrap().clear();
-        // It waits for one more caller.
-        TcpStream::connect(self.address).unwrap();
-        self.door.take().unwrap().join().unwrap();
     }
 }
 
@@ -244,18 +268,26 @@ impl State {
             }
             Reply::Drips(at_once, slowly) => {
                 to.write_all(&at_once)?;
-                to.set_read_timeout(Some(DRIP))?;
-                for byte in slowly {
-                    to.write_all(&[byte])?;
-                    // Nothing more comes from the other side. So this ends when they have gone, or the time is over.
-                    if to.read(&mut [0]).is_ok_and(|n| n == 0) {
-                        break;
-                    }
-                }
-                Ok(())
+                drips(&mut to, slowly.chunks(1))
             }
         }
     }
+}
+
+/// Sends one piece after the other, with a pause after each, until they are gone.
+pub fn drips<'a>(
+    to: &mut TcpStream,
+    pieces: impl Iterator<Item = &'a [u8]>,
+) -> std::io::Result<()> {
+    to.set_read_timeout(Some(DRIP))?;
+    for piece in pieces {
+        to.write_all(piece)?;
+        // Nothing more comes from the other side. So this ends when they have gone, or the time is over.
+        if to.read(&mut [0]).is_ok_and(|n| n == 0) {
+            break;
+        }
+    }
+    to.set_read_timeout(None)
 }
 
 /// So many bytes, one piece at a time.

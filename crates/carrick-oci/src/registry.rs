@@ -328,6 +328,7 @@ fn tls() -> Result<TlsConfig, Error> {
     }
     Ok(TlsConfig::builder()
         .root_certs(RootCerts::new_with_certs(&roots))
+        .disable_verification(wrong!(AnyCertificateWillDo))
         .unversioned_rustls_crypto_provider(Arc::new(rustls_graviola::default_provider()))
         .build())
 }
