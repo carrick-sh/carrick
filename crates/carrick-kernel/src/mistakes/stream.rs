@@ -59,6 +59,11 @@ carrick_wire::mistakes! {
     /// The host closes its end, whoever waited for room hears of that, and nobody behind it does.
     BrokenKeepsTheTurn => ["carrick-ladder a_turn_that_ends_without_room"
         says "one of the two still waits"];
+    /// A write that mustn't wait hears that there is no room, only because somebody else is just copying.
+    AnotherWriterLooksFull => ["carrick-ladder a_write_that_mustnt_wait_beside_a_copy" says "its line is lost"];
+    /// It waits as long as another writer does, and that one waits for the host.
+    WaitsForWhoeverWaits => ["carrick-ladder a_write_that_mustnt_wait_beside_one_that_waits"
+        says "one CPU should be at"];
     /// A short write runs into a hole, and the bytes before it go.
     HalfALineGoes => ["carrick-ladder a_line_that_faults_halfway" says "half a line has gone",
         "carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
@@ -67,6 +72,8 @@ carrick_wire::mistakes! {
         says "a look with 4095 bytes free"];
     /// The host has refused a stream, and `poll` doesn't say so.
     LooksUnbroken => ["carrick-ladder a_look_at_a_broken_stream" says "a look at it"];
+    /// The host takes no more, and a write that mustn't wait hears that there is no room yet. So it tries for ever.
+    BrokenLooksFull => ["carrick-guest-linux calls::a_full_output_that_nobody_reads" says "nobody reads"];
     /// A long write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];

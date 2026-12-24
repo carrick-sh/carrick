@@ -26,4 +26,7 @@ carrick_wire::mistakes! {
         says "the program's end after 1 rounds"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
+    /// A new block gets its exits only after others have gone to make room. So it may get those of the block that has just run,
+    /// and the link that this one waits for leads the new block to itself.
+    ExitsComeAfterTheRoom => ["carrick-soft-x86 a_block_may_go_while_the_next_one_comes" says "it went another way"] only_on "x86_64";
 }

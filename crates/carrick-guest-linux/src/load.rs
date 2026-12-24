@@ -54,7 +54,7 @@ fn refused(why: BadProgram) -> StartError {
     match why {
         BadProgram::Overlaps(_) => StartError::SharedPage,
         BadProgram::Elf(_)
-        | BadProgram::NotFixed(_)
+        | BadProgram::NotAProgram(_)
         | BadProgram::NotStatic
         | BadProgram::TooMany
         | BadProgram::BadPart(_)

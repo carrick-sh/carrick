@@ -1,0 +1,45 @@
+{
+  "program": "closedstdio",
+  "arch": "x86_64",
+  "program_sha256": "762f448766ea8979ba68ef8db401bde9946af43423881a4dd95bd4fc64accb20",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 187,
+  "stdout_sha256": "a8197e21e8022e1cccdf174f34abf27fd49919b7d4592daba12a641ef7425814",
+  "stdout": "close0_ok=true\nfstat0_ebadf=true\ngetfl0_ebadf=true\ngetfd0_ebadf=true\nisatty0_ebadf=true\ndup0_ebadf=true\nlseek0_ebadf=true\nread0_ebadf=true\ndevnull_reuses_fd0=true\ndevnull_is_chardev=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      7,
+      8,
+      9,
+      10,
+      13,
+      16,
+      32,
+      72,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

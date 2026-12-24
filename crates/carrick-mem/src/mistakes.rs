@@ -205,7 +205,11 @@ carrick_wire::mistakes! {
     FlushesOnePage => ["carrick-ladder a_change_costs_one_flush" says ", with "];
     /// The CPU's own copy goes to the program that runs here, whichever was meant.
     CopiesIntoAnySpace => ["carrick-ladder rows::a_copy_into_another_space"
-        says "what the other one has"];
+        says "what the other one has",
+        "carrick-ladder rows::a_copy_in_pieces_into_another_space" says "it was for another program"];
+    /// A copy over several pieces stops, and says how far it got in the last one alone.
+    OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
+        says "how far it got in all pieces"];
     /// The kernel looks for a page in another program's space, lets go of the mappings, and moves the bytes after that.
     TheBytesComeTooLate => ["carrick-ladder rows::a_copy_beside_an_unmap"
         says "somebody wrote to memory after it was given back"];
