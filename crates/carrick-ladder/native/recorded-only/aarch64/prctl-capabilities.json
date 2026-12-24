@@ -1,7 +1,7 @@
 {
   "program": "prctl",
   "arch": "aarch64",
-  "program_sha256": "9c07a0f337a67348a90f5f081cc17804aaf49a23228d535cf6221c773c181823",
+  "program_sha256": "c4be5501510b4327f8e3a070809b2b4fdc8b0fccc7eadfd62b602460cd8a5e07",
   "args": [
     "capabilities"
   ],

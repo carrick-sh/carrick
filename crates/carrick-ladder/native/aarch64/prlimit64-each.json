@@ -1,7 +1,7 @@
 {
   "program": "prlimit64",
   "arch": "aarch64",
-  "program_sha256": "322ad4853fd09c1d15ba0cf5bbc51441c19a68168df727ec8ba2b8b391bd3a6a",
+  "program_sha256": "f93b64d0faf912e09b618c2275ffa31b98ee3c1dcbc67912fbe59ab8a9a2d470",
   "args": [
     "each"
   ],

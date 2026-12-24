@@ -260,6 +260,10 @@ const IN_A_CHILD: Spec = Spec {
 };
 /// Ends with 0. It is `/bin/true` for the programs that are only recorded.
 pub const NOTHING: Spec = linux("nothing");
+/// Says how it was started. The scripts of our own image want it: [`yardstick`](crate::yardstick).
+pub const INTERPRETS: Spec = linux("interprets");
+/// Keeps the standard input for a program that reads it, because [`START`] and [`REFUSES`] open `/dev/null` in its place.
+pub const KEEPS_INPUT: Spec = linux("keeps_input");
 
 /// Slice 2, children: the programs of our own.
 pub const CHILDREN: &[Spec] = &[
@@ -385,6 +389,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
+        &INTERPRETS,
+        &KEEPS_INPUT,
         &IN_A_CHILD,
     ];
     let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
@@ -408,13 +414,18 @@ pub enum Form {
 pub struct Case {
     /// The record's file has this name.
     pub name: &'static str,
+    /// One of ours, by its name. Or [`Case::is_ours`] says no, and this is a path in the image: somebody else's program.
     pub program: &'static str,
+    pub is_ours: bool,
     /// Behind its name.
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    /// Its standard input isn't `/dev/null`. Whoever runs it answers each of its lines `more N` with so many letters, and closes it
+    /// after the line `the end`.
+    pub wants_letters: bool,
     pub form: Form,
 }
 impl Case {
@@ -423,9 +434,11 @@ impl Case {
         Case {
             name: program,
             program,
+            is_ours: true,
             args: &[],
             env: &[],
             brings: &[],
+            wants_letters: false,
             form: Form::First,
         }
     }
@@ -460,6 +473,10 @@ impl Case {
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+    /// The same, or nothing for somebody else's program.
+    pub fn ours(&self) -> Option<&'static Spec> {
+        self.is_ours.then(|| self.spec())
     }
 }
 /// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
