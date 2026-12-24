@@ -96,9 +96,17 @@ impl<S: Sys> Requests<S> {
         let commands = self
             .commands
             .with(at, |commands, _| matches!(commands, Commands::Unasked(_)));
+        commands && self.no_other_is_out(at)
+    }
+    /// Is nothing out but the control thread's question for its next command? For when no program is left.
+    pub(crate) fn only_a_command_is_out(&self, at: &mut At<'_, Drain>) -> bool {
+        let asked = |commands: &mut Commands| matches!(commands, Commands::Asked);
+        self.commands.with(at, |commands, _| asked(commands)) && self.no_other_is_out(at)
+    }
+    fn no_other_is_out(&self, at: &mut At<'_, Drain>) -> bool {
         let reports = self.reports.with(at, |reports, _| reports.is_here());
         let none = |ids: &mut Ids| ids.0.iter().all(|word| *word == 0);
-        commands && reports && self.ids.with(at, |ids, _| none(ids))
+        reports && self.ids.with(at, |ids, _| none(ids))
     }
     /// The control thread asks for its next command.
     pub(crate) fn ask_for_command<H: Level>(&self, at: &mut At<'_, H>, into: Span) {

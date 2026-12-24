@@ -685,6 +685,23 @@ fn an_action_is_remembered() {
     everywhere([all.case()]);
 }
 
+/// Whoever runs the tests may ignore a signal, as `nohup` does with SIGHUP. No program on real Linux hears of that, or it would
+/// answer something else than the record.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_ignores_no_signal_at_first() {
+    let mut all = Steps::default();
+    let asked = [libc::SIGHUP, libc::SIGUSR1, libc::SIGRTMAX()];
+    for signal in asked {
+        // SAFETY: nobody sends these to the tests, and each other test's program gets the default back too.
+        let before = unsafe { libc::signal(signal, libc::SIG_IGN) };
+        assert_ne!(before, libc::SIG_ERR, "{signal} can be ignored");
+        all.call(host::SYS_RT_SIGACTION, [signal as u64, 0, *GIVES, 8], 0);
+        all.finds(*GIVES, &[0; 4]);
+    }
+    natively::check(&all.case())
+}
+
 /// sigprocmask(2).
 #[test]
 fn a_mask_is_remembered() {

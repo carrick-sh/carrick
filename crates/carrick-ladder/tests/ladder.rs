@@ -71,7 +71,7 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
+/// Of slice 2, three that need no feature. `tests/forms.rs` has all of that slice, with every feature.
 const SLICE_2: [&str; 3] = ["null", "descriptors", "manyfiles"];
 
 #[test]

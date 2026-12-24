@@ -15,7 +15,7 @@ use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, PersonalityName, StartError, must, wrong};
+use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
@@ -246,6 +246,7 @@ where
     }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
     /// Each of these signals ends the program.
