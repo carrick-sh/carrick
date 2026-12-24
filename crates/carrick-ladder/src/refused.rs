@@ -34,9 +34,6 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
         aarch64: Some(aarch64),
     }
 }
-/// `rt_sigreturn`. Nobody can listen to it: a signal at that moment would end the program. So every program is refused it,
-/// and only one that notices is taken to make it.
-pub const UNHEARD: Number = both(15, 139);
 
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
 pub const NEED_NOTHING: &[&str] = &["calls", "fault"];

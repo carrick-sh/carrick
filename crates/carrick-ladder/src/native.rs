@@ -642,12 +642,9 @@ impl Linux {
         if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
             return Err(RecordError::LostCalls(calls));
         }
-        let unheard = refused::UNHEARD.on(arch);
-        for call in calls.into_iter().chain(unheard) {
+        for call in calls {
             let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
             let list = match compare_run(record, &record.kernel, &run) {
-                // Nobody knows whether it made this one.
-                Ok(()) if Some(call) == unheard => continue,
                 Ok(()) => &mut refused.unnoticed,
                 Err(_) => &mut refused.noticed,
             };
