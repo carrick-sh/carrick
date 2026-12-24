@@ -48,10 +48,24 @@ pub trait FlushOps {
     fn wait_hint(&self) -> Result<(), Self::Yield>;
 }
 
+/// Whose translations a flush is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Whose {
+    /// A program's, by its first table's address.
+    Space(u64),
+    /// The kernel's. Every CPU may have them, whatever its space, from its first [`arrive`] on. Before that it is on none
+    /// of the stacks that come and go.
+    Kernel,
+}
+
 /// Checks `next` before `active` so a CPU switching into `space` cannot slip past the scan.
 #[inline(always)]
-pub fn has<O: FlushOps>(ops: &O, cpu: usize, space: u64) -> Result<bool, O::Yield> {
-    Ok(ops.load_next(cpu)? == space || ops.load_active(cpu)? == space)
+pub fn has<O: FlushOps>(ops: &O, cpu: usize, whose: Whose) -> Result<bool, O::Yield> {
+    let may = |space| match whose {
+        Whose::Space(its) => space == its,
+        Whose::Kernel => space != 0 && !wrong!(NobodyFlushesStacks),
+    };
+    Ok(may(ops.load_next(cpu)?) || may(ops.load_active(cpu)?))
 }
 
 /// Switches CPU `me` to `space` (or the kernel table) with interrupts masked.
@@ -76,12 +90,12 @@ pub fn answer<O: FlushOps>(ops: &O, me: usize) -> Result<(), O::Yield> {
     ops.store_seen(me, seen)
 }
 
-/// Starts a flush for `space` from CPU `me`, returning `(asked_mask, ticket)`.
+/// Starts a flush from CPU `me`, returning `(asked_mask, ticket)`.
 #[inline(always)]
 pub fn start_flush<O: FlushOps>(
     ops: &O,
     me: usize,
-    space: u64,
+    whose: Whose,
     cpus: usize,
 ) -> Result<(u64, u64), O::Yield> {
     let number = ops.fetch_add_asked()? + 1;
@@ -92,7 +106,7 @@ pub fn start_flush<O: FlushOps>(
         cpus
     };
     for id in 0..cpus {
-        if !has(ops, id, space)? {
+        if !has(ops, id, whose)? {
             continue;
         }
         if id == me {
@@ -105,12 +119,12 @@ pub fn start_flush<O: FlushOps>(
     Ok((asked, number))
 }
 
-/// Waits until every CPU in `asked` has acknowledged `number`, left `space`, or been parked with
+/// Waits until every CPU in `asked` has acknowledged `number`, left the space, or been parked with
 /// a host flush requested.
 #[inline(always)]
 pub fn wait_flush<O: FlushOps>(
     ops: &O,
-    space: u64,
+    whose: Whose,
     asked: u64,
     number: u64,
     cpus: usize,
@@ -119,7 +133,7 @@ pub fn wait_flush<O: FlushOps>(
         if asked >> id & 1 == 0 || wrong!(AFlushWaitsForTheLast) && asked >> id != 1 {
             continue;
         }
-        while ops.load_seen(id)? < number && has(ops, id, space)? && !ops.flush_if_parked(id)? {
+        while ops.load_seen(id)? < number && has(ops, id, whose)? && !ops.flush_if_parked(id)? {
             ops.wait_hint()?;
         }
         if wrong!(AFlushWaitsForOne) {

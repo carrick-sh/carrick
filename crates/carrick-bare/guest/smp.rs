@@ -282,3 +282,67 @@ pub fn space_switch_drops_old(cx: &mut Cx) {
         cx.record_done(round + 1);
     }
 }
+
+/// The stack that the first CPU has mapped, for the others to look at.
+static STACK_ROUND: AtomicU32 = AtomicU32::new(0);
+static STACK_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// A kernel stack goes away, and another one takes its place. No CPU may still see the old one, not even one that has never
+/// had a program. Each round every CPU reads it, so that it has the translation, and then waits without touching it.
+pub fn a_stack_takes_anothers_place(cx: &mut Cx) {
+    // Nobody else has this one.
+    let place = A::STACKS - 1;
+    let rounds = cx.rounds();
+    let look = |round: u32| {
+        for page in 0..KernelStack::PAGES {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "one number, which the first CPU wrote"
+            )]
+            // SAFETY: it is mapped until every CPU has said that it has looked.
+            let got = unsafe {
+                A::stack_at(place)
+                    .add(page * PAGE)
+                    .cast::<u32>()
+                    .read_volatile()
+            };
+            let why = "it still sees the stack that was there before";
+            assert_eq!(got, round, "page {page}: {why}");
+        }
+    };
+    if cx.cpu != FIRST {
+        for round in 1..=rounds {
+            while STACK_ROUND.load(Acquire) != round {
+                core::hint::spin_loop()
+            }
+            look(round);
+            cx.record_done(round);
+            STACK_SEEN.fetch_add(1, AcqRel);
+        }
+        return;
+    }
+    let stacks: [[Frame; KernelStack::PAGES]; 2] =
+        core::array::from_fn(|_| core::array::from_fn(|_| new_frame()));
+    let mut table = Some(new_frame());
+    for round in 1..=rounds {
+        let pages = stacks[round as usize % 2];
+        for page in pages {
+            // SAFETY: the frame is ours, and no stack has it now.
+            unsafe { A::window(page).cast::<u32>().write_volatile(round) }
+        }
+        let new = table.take().unwrap_or_else(new_frame);
+        // SAFETY: the place is free, and every CPU has flushed since it had a stack. The frames are ours.
+        table = unsafe { A::map_stack(place, pages, new).1 };
+        look(round);
+        STACK_SEEN.store(0, Release);
+        STACK_ROUND.store(round, Release);
+        while STACK_SEEN.load(Acquire) < cx.cpus - 1 {
+            core::hint::spin_loop()
+        }
+        // SAFETY: all have looked, and nobody does so again before the next round.
+        assert_eq!(unsafe { A::unmap_stack(place) }, pages, "its frames");
+        A::flush_stacks(&[place]).wait();
+        cx.shared.out[0].store(round.into(), Relaxed);
+        cx.record_done(round);
+    }
+}

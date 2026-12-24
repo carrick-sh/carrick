@@ -1,0 +1,39 @@
+{
+  "program": "threadrecycle",
+  "arch": "x86_64",
+  "program_sha256": "5d2d23f0f42e3358cb4b59b3f4c8b30fc02ba17b54009e1412c6020865cf2306",
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 18,
+  "stdout_sha256": "d3c96b664d9bd98512460f9120fec8748117e4f4b65edc9ed7e4643596a82c85",
+  "stdout": "recycle ok ran=40\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      158
+    ],
+    "unnoticed": [
+      11,
+      14,
+      131,
+      202,
+      218
+    ]
+  }
+}

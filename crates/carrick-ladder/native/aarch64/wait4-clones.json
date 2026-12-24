@@ -15,5 +15,18 @@
   "stdout": "a child that ends with SIGCHLD\n  it lives, WNOHANG 0\n    any child 0\n  and __WCLONE -10\n    any child -10\n  and __WALL 0\n    any child 0\n  and both 0\n    any child 0\n  it ends, and a wait for the other kind -10\n    the status 1515870810\n  for its own kind 1\n    the status 256\n  once more, for all kinds -10\n    the status 1515870810\n  another one, for all kinds 1\n    the status 512\na child that ends with SIGUSR1\n  it lives, WNOHANG -10\n    any child -10\n  and __WCLONE 0\n    any child 0\n  and __WALL 0\n    any child 0\n  and both 0\n    any child 0\n  it ends, and a wait for the other kind -10\n    the status 1515870810\n  for its own kind 1\n    the status 256\n  once more, for all kinds -10\n    the status 1515870810\n  another one, for all kinds 1\n    the status 512\na child that ends without a signal\n  it lives, WNOHANG -10\n    any child -10\n  and __WCLONE 0\n    any child 0\n  and __WALL 0\n    any child 0\n  and both 0\n    any child 0\n  it ends, and a wait for the other kind -10\n    the status 1515870810\n  for its own kind 1\n    the status 256\n  once more, for all kinds -10\n    the status 1515870810\n  another one, for all kinds 1\n    the status 512\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      134,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }

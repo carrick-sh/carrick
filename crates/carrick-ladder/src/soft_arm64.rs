@@ -1,6 +1,9 @@
 //! Which tests with a machine run on arm64 Linux, where our own CPU is the only one. The program `soft-arm64` runs them,
 //! and `tests/soft_arm64.rs` looks that each such file has its place here.
 
+use crate::programs::Case;
+use carrick_wire::wrong;
+
 /// A file of tests, and the package that it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TestFile {
@@ -15,11 +18,12 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 12] = [
+pub const RUN: [TestFile; 13] = [
     ladder("linux"),
     ladder("exec"),
     ladder("kernel_exec"),
     ladder("copies"),
+    ladder("forms"),
     ladder("kernel"),
     ladder("kernel_idle_check"),
     ladder("kernel_threads"),
@@ -42,10 +46,10 @@ pub const LIBRARIES: [&str; 1] = ["carrick"];
 /// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
 /// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
 /// shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 7] = [
+pub const NOT_YET: [(TestFile, &str); 8] = [
     (
         ladder("children"),
-        "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
+        "nobody has tried since its programs became shorter: `forks` had 15,000 children, and `pingpong` sent a byte back and forth 120,000 times",
     ),
     (
         ladder("code"),
@@ -71,7 +75,29 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
         ladder("space"),
         "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
     ),
+    // The list got longer by this one, because the file is new: nothing that ran there has stopped.
+    (
+        ladder("stumble"),
+        "it isn't built for arm64 Linux, so no test in it got to run there. Three of them need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
+    ),
 ];
+
+/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
+/// answer. This list may get shorter, never longer.
+const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
+/// The names of those that are left out, wherever this runs.
+pub fn too_slow() -> impl Iterator<Item = &'static str> {
+    let old = wrong!(ASlowOneIsNoCase).then_some("ppid");
+    TOO_SLOW.into_iter().map(|(name, _)| name).chain(old)
+}
+
+/// Is this one of them, on that CPU?
+pub fn too_slow_here(case: &Case) -> bool {
+    here() && too_slow().any(|name| name == case.name)
+}
+fn here() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+}
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
 /// above.
