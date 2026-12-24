@@ -257,7 +257,12 @@ fn somebody_elses_crate() {
     fs::create_dir_all(&image).expect("a folder");
     let hello = image.join("hello");
     fs::copy(committed_path(named("hello"), arch), &hello).expect("a program");
-    fs::set_permissions(&hello, Permissions::from_mode(0o755)).expect("a program that runs");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "nobody runs this file here: it goes into an image"
+    )]
+    let anybody_runs_it = Permissions::from_mode(0o755);
+    fs::set_permissions(&hello, anybody_runs_it).expect("a program that runs");
     let done = theirs.cargo("run").arg("--").arg(image).output();
     assert_eq!(good(done.expect("run cargo")), "hello from carrick\n");
 }
