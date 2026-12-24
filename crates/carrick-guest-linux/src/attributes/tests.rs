@@ -7,7 +7,7 @@ use carrick_ladder::{alone::alone, fake_cpu::Step, hosted::stop};
 use carrick_linux::{About, Contents, Image, Packer, Special, TreePath};
 use carrick_linux_abi::{Gid, StatX86, Uid, x86_64::*};
 use carrick_wire::{WallTime, bytes_of};
-use std::{vec, vec::Vec};
+use std::{format, os::unix::fs::FileExt, vec, vec::Vec};
 
 const CWD: u32 = -100_i32 as u32;
 const NOFOLLOW: u32 = 0x100;
@@ -425,6 +425,91 @@ fn which_mistake_comes_first() {
         ];
         let (_, answers) = runs_in(&mut host, None, 2, &program(&steps, &texts.0));
         assert_eq!(answers, [missing, missing, 0], "without an image");
+        stop(host)
+    })
+}
+
+/// An image says of a device which one it is, and only Linux's half of the kernel understands that. If it names no kind, one that
+/// has a word of its own in the image, or more than the 16 bits of a mode, the image is damaged. So that is EIO, and a list ends in
+/// front of it.
+#[test]
+fn a_device_of_no_kind_is_damage() {
+    alone("attributes::tests::a_device_of_no_kind_is_damage", || {
+        let of_a = |kind| Mode(0o600).of_a(kind);
+        let [damaged, fine, unwritten] = [no(Errno::EIO), 0, no(Errno::ENXIO)];
+        let rows = [
+            (of_a(FileKind::Pipe), fine),
+            (of_a(FileKind::Characters), fine),
+            (of_a(FileKind::Blocks), fine),
+            (Mode(0o600), damaged),
+            (of_a(FileKind::Folder), damaged),
+            (of_a(FileKind::File), damaged),
+            (of_a(FileKind::Link), damaged),
+            // A socket.
+            (Mode(0o140_600), damaged),
+            (Mode(0o170_600), damaged),
+            (Mode(1 << 16 | of_a(FileKind::Characters).0), damaged),
+            (Mode(1 << 31 | of_a(FileKind::Pipe).0), damaged),
+        ];
+        let (user, group, mode) = (Uid(7), Gid(8), Mode(0o600));
+        // Each device has a number of its own, by which the test finds it in the image.
+        let device = |n: usize| Device(0x700 + n as u64);
+        let mut packer = Packer::new();
+        for n in 0..rows.len() {
+            let about = About {
+                user,
+                group,
+                mode,
+                modified: THEN,
+            };
+            let at = |path| TreePath::new(path).expect("a path");
+            let folder = packer.folder(&at(format!("/{n}")), about);
+            let it = packer.device(&at(format!("/{n}/it")), about, Special::Blocks(device(n)));
+            folder.and(it).expect("they are new")
+        }
+        let image = Image::of(packer).expect("room for it");
+        let file = image.file();
+        let mut bytes = vec![0; file.metadata().expect("it's ours").len() as usize];
+        file.read_exact_at(&mut bytes, 0).expect("all of it");
+        for (n, (says, _)) in rows.iter().enumerate() {
+            let owner = |mode| Owner::new(device(n), user, group, mode);
+            let packed = owner(of_a(FileKind::Blocks));
+            let packed = bytes_of(&packed);
+            let mut places = bytes.windows(packed.len()).enumerate();
+            let place = places.find(|(_, bytes)| *bytes == packed);
+            let (place, _) = place.expect("the packer wrote it");
+            let done = file.write_all_at(bytes_of(&owner(*says)), place as u64);
+            done.expect("it's ours")
+        }
+
+        let mut texts = Texts::default();
+        let ask = (0..rows.len()).flat_map(|n| {
+            let [folder, it] = [format!("/{n}"), format!("/{n}/it")].map(|path| texts.at(&path));
+            [
+                call(SYS_LSTAT, [it, TO]),
+                call(SYS_STATX, [CWD, it, NOFOLLOW, BASIC, TO]),
+                call(SYS_ACCESS, [it, 0]),
+                call(SYS_OPEN, [it, 0]),
+                call(SYS_OPEN, [folder, 0]),
+                call(SYS_GETDENTS64, [3, TO, 1000]),
+                call(SYS_GETDENTS64, [3, TO, 1000]),
+                call(SYS_CLOSE, [3]),
+            ]
+        });
+        let steps: Vec<_> = ask.collect();
+        let mut host = boot_on(1);
+        let there = host.map_image(file);
+        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        assert_eq!(answers.len(), steps.len());
+        for ((Mode(mode), is), said) in rows.iter().zip(answers.chunks(8)) {
+            // `.` and `..` take 24 bytes each, and so does its name.
+            let want = if *is == damaged {
+                [damaged, damaged, damaged, damaged, 3, 48, damaged, 0]
+            } else {
+                [fine, fine, fine, unwritten, 3, 72, 0, 0]
+            };
+            assert_eq!(said, want, "a device with the mode {mode:#o}")
+        }
         stop(host)
     })
 }

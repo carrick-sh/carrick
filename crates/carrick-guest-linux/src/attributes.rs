@@ -8,7 +8,7 @@ use crate::{
     paths::{Last, Who, early, find, may_with, path_of},
 };
 use carrick_arch::Arch;
-use carrick_files::{Attr, FileId, Kind, Node};
+use carrick_files::{Attr, FileId, Kind, Node, OwnerBytes};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, Inode, Links, Mode, Owner,
@@ -26,7 +26,7 @@ const PAGE: u32 = 4096;
 /// What the stat family says of something in an image.
 ///
 /// There is only one time, and all three are that one. The host's packer keeps no other, because an image has no other.
-pub(crate) fn info_of(file: &Attr) -> FileInfo {
+pub(crate) fn info_of(file: &Attr) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
     let FileId { tree, nr } = file.id;
     let size = match file.kind {
@@ -34,10 +34,10 @@ pub(crate) fn info_of(file: &Attr) -> FileInfo {
         Kind::File | Kind::Link | Kind::Special => file.size,
     };
     let time = TimeSpec::from(file.modified);
-    FileInfo {
+    Ok(FileInfo {
         device: Device::unnamed(tree.get().saturating_add(BEFORE_THE_TREES)),
         inode: Inode(nr),
-        mode: mode_of(file),
+        mode: mode_of(file)?,
         links: Links(file.links),
         user: owner.user,
         group: owner.group,
@@ -48,7 +48,7 @@ pub(crate) fn info_of(file: &Attr) -> FileInfo {
         accessed: time,
         modified: time,
         changed: time,
-    }
+    })
 }
 /// Whole pages, in units of 512 bytes.
 ///
@@ -56,15 +56,26 @@ pub(crate) fn info_of(file: &Attr) -> FileInfo {
 fn in_blocks(size: u64) -> Blocks {
     Blocks(size.div_ceil(PAGE.into()).saturating_mul(8))
 }
-/// Its rights, and its kind. What an image says about the kind counts more than what its owner's bytes say, but for a device or a
-/// named pipe: only those say which.
-pub(crate) fn mode_of(file: &Attr) -> Mode {
-    let mode = file.owner.read::<Owner>().mode;
-    match file.kind {
-        Kind::File => mode.of_a(FileKind::File),
-        Kind::Folder => mode.of_a(FileKind::Folder),
-        Kind::Link => mode.of_a(FileKind::Link),
-        Kind::Special => mode,
+/// Its rights, and its kind. EIO if the image is [damaged](kind_of) there.
+pub(crate) fn mode_of(file: &Attr) -> Result<Mode, Errno> {
+    let kind = kind_of(file.kind, &file.owner).ok_or(Errno::EIO)?;
+    Ok(file.owner.read::<Owner>().mode.of_a(kind))
+}
+/// What an image says about the kind counts more than what its owner's bytes say, but for a device or a named pipe: only those say
+/// which. `None` if they name anything else, and then the image is damaged.
+pub(crate) fn kind_of(kind: Kind, owner: &OwnerBytes) -> Option<FileKind> {
+    match kind {
+        Kind::File => Some(FileKind::File),
+        Kind::Folder => Some(FileKind::Folder),
+        Kind::Link => Some(FileKind::Link),
+        Kind::Special => {
+            let kind = owner.read::<Owner>().mode.kind()?;
+            let is_special = match kind {
+                FileKind::Pipe | FileKind::Characters | FileKind::Blocks => true,
+                FileKind::Folder | FileKind::File | FileKind::Link => false,
+            };
+            (is_special || wrong!(ADeviceMayBeAFolder)).then_some(kind)
+        }
     }
 }
 
@@ -85,7 +96,7 @@ fn at<S: Sys>(
         Last::Itself
     };
     match path {
-        Some(path) => Ok(info_of(&find(cx, me, to, &path, last)?.there()?.attr)),
+        Some(path) => Ok(info_of(&find(cx, me, to, &path, last)?.there()?.attr)?),
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
     }
@@ -116,7 +127,7 @@ fn now<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Resul
     let attr = file.attr(&mut cx.at, &cx.me, Until::default());
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| early(cx, me, why, Errno::EIO))?;
-    Ok(info_of(&attr))
+    Ok(info_of(&attr)?)
 }
 
 arguments! {

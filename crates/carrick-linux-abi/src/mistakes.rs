@@ -116,6 +116,8 @@ carrick_wire::mistakes! {
     ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
     /// A program can give advice that nobody knows, and hears that all is well.
     AnyAdviceIsGood => ["carrick-linux-abi there_are_six_kinds_of_advice" says "advice 0x6"];
+    /// A mode with more bits than there are seems to be a good one, and a program gets all of them.
+    AModeHasMoreBits => ["carrick-linux-abi each_kind_is_linuxs" says "more than a mode"];
     /// A file from before 1970 seems to be from after it, by a second or two.
     TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
     /// `statx` says that it knows when a file was made, and gives 1970.

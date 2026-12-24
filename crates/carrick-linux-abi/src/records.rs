@@ -3,8 +3,8 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, Errno, FdWord, FromAnyArg, FromArg, Pid, Position, Signal, SignalSet, Status,
-    call::only_here::OnlyHere,
+    Answer, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal, SignalSet,
+    Status, call::only_here::OnlyHere,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{Record, WallTime, Writer, check, laid_out, low_half, must, record, wrong};
@@ -570,25 +570,16 @@ impl EntryHead {
     /// `None` if the name is longer than any. `next` is where a list goes on behind this name.
     ///
     /// Bare: a count of bytes.
-    pub fn new(inode: Inode, next: Position, name: usize, kind: EntryKind) -> Option<EntryHead> {
+    pub fn new(inode: Inode, next: Position, name: usize, kind: FileKind) -> Option<EntryHead> {
         let len = u16::try_from(Self::whole(name)).ok()?;
         let mut all = [0; Self::LEN];
         let mut to = Writer::new(&mut all);
         to.put(&inode)?;
         to.put(&next.get())?;
         to.put(&len)?;
-        to.put(&(kind as u8))?;
+        to.put(&kind.in_a_list())?;
         Some(EntryHead(all))
     }
-}
-/// `d_type` in getdents64(2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryKind {
-    /// The page says that every program has to be ready for this one, and ask `stat`.
-    Unknown = 0,
-    Folder = 4,
-    File = 8,
-    Link = 10,
 }
 
 // The system.

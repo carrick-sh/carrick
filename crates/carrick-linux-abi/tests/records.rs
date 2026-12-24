@@ -199,8 +199,8 @@ fn a_folders_entry_is_linuxs() {
             .count_bytes();
         assert_eq!(EntryHead::whole(name), len.into(), "for a name of {name}");
         let kind = match kind {
-            libc::DT_DIR => EntryKind::Folder,
-            libc::DT_REG => EntryKind::File,
+            libc::DT_DIR => FileKind::Folder,
+            libc::DT_REG => FileKind::File,
             other => panic!("what is of kind {other}?"),
         };
         let next = Position::new(next).expect("a place");
@@ -209,9 +209,33 @@ fn a_folders_entry_is_linuxs() {
         kinds.push(kind);
         rest = &rest[usize::from(len)..]
     }
-    assert!(kinds.contains(&EntryKind::File) && kinds.contains(&EntryKind::Folder));
-    assert_eq!(EntryKind::Link as u8, libc::DT_LNK);
-    assert_eq!(EntryKind::Unknown as u8, libc::DT_UNKNOWN);
+    assert!(kinds.contains(&FileKind::File) && kinds.contains(&FileKind::Folder));
+}
+/// In a mode, and in a list of a folder. Whatever else a mode says is no kind.
+#[test]
+fn each_kind_is_linuxs() {
+    let all = [
+        (libc::S_IFIFO, libc::DT_FIFO, FileKind::Pipe),
+        (libc::S_IFCHR, libc::DT_CHR, FileKind::Characters),
+        (libc::S_IFDIR, libc::DT_DIR, FileKind::Folder),
+        (libc::S_IFBLK, libc::DT_BLK, FileKind::Blocks),
+        (libc::S_IFREG, libc::DT_REG, FileKind::File),
+        (libc::S_IFLNK, libc::DT_LNK, FileKind::Link),
+    ];
+    for bits in 0..16 {
+        let mode = bits << 12;
+        let is = all.iter().find(|(linux, ..)| *linux == mode);
+        let is = is.map(|(.., kind)| *kind);
+        for rights in [0, 0o644, 0o7777] {
+            assert_eq!(Mode(mode | rights).kind(), is, "{mode:#o} with {rights:o}");
+            let more = [1 << 16, 1 << 31].map(|more| Mode(mode | rights | more).kind());
+            assert_eq!(more, [None; 2], "{mode:#o} and more than a mode")
+        }
+    }
+    for (_, linux, kind) in all {
+        let head = EntryHead::new(Inode(1), Position::START, 1, kind).expect("a short name");
+        assert_eq!(bytes_of(&head)[18], linux, "{kind:?} in a list");
+    }
 }
 #[test]
 fn a_device_without_hardware_has_a_number_of_its_own() {
@@ -257,7 +281,8 @@ fn a_files_record_is_linuxs() {
         let (empty, flags) = (at(&0_u8), libc::AT_EMPTY_PATH as u64);
         let (theirs, _) = writes(|to| ask(host::SYS_STATX, [fd, empty, flags, BASIC.into(), to]));
         let filled: u32 = Cursor::new(&theirs).take().unwrap();
-        assert_eq!(filled & BASIC, BASIC);
+        // On some file systems that don't write down when a file was read (`noatime`), Linux leaves that one out.
+        assert_eq!((filled | libc::STATX_ATIME) & BASIC, BASIC);
         // It says more than we do: which of the fields it has filled, attributes, and when the file was made. And behind the
         // device is what we leave out, such as the number of the mount.
         const END: usize = offset_of!(libc::statx, stx_dev_minor) + 4;
