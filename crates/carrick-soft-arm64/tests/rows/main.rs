@@ -20,7 +20,7 @@
 mod machine;
 mod native;
 
-use carrick_soft_arm64::exception::Syndrome;
+use carrick_soft_arm64::{cpu::Cpu, dispatch::Stop, exception::Syndrome};
 use machine::{BASE, Machine, NODES, SH};
 use std::{
     hint,
@@ -378,6 +378,57 @@ fn a_page_that_may_only_be_read() {
     assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
 }
 
+/// A block that jumps to its own start goes there without a look at its link. It counts its steps and its instructions all the
+/// same, and stops after as many as it may do.
+#[test]
+fn a_loop_in_one_block_counts_its_steps() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(turns));
+    let read = |cpu: &Cpu, number| cpu.state.read_operand(machine::register(number)).0;
+    // The first block, and then so many turns.
+    for (steps, turns) in [(1, 0), (1, 1), (2, 3), (300, 303), (600, 903)] {
+        assert_eq!(cpu.run(steps), (steps, Stop::Budget));
+        assert_eq!([read(&cpu, 0), read(&cpu, 1)], [1000 - turns, 3 * turns]);
+        assert_eq!(cpu.work.executed_blocks, 1 + turns);
+        assert_eq!(cpu.work.retired_instructions, 3 + 3 * turns);
+    }
+    let (steps, stop) = cpu.run(1_000);
+    // 97 turns are left, and the block with the `hvc`.
+    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+    assert_eq!(steps, 98);
+    assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
+}
+/// A system register that is only a value stays in translated code, and so does a load of what is beside the code. The kernel
+/// does both dozens of times for each call of a program.
+#[test]
+fn a_mere_value_stays_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(values));
+    let read = |number| cpu.read_operand(machine::register(number)).0;
+    let (all, word) = (u64::MAX, u64::from(u32::MAX));
+    // SPSR_EL1 and ESR_EL1 have 32 bits.
+    let written = [all, all - 1, word - 2, word - 3, all - 4, all - 5, all - 6];
+    assert_eq!([7, 8, 9, 10, 11, 12, 13].map(read), written);
+    assert_eq!(read(14), 0);
+    let beside = 0x1234_5678_fedc_ba98;
+    assert_eq!(
+        [15, 16, 17].map(read),
+        [0xfedc_ba98, beside, 0xffff_ffff_fedc_ba98]
+    );
+    let el1 = &cpu.el1;
+    let kept = [el1.tpidr.0, el1.elr.0, el1.spsr.0, el1.esr.0, el1.far.0];
+    assert_eq!(kept, [0, written[1], written[2], written[3], written[4]]);
+    assert_eq!(
+        [cpu.named.tpidrel0.0, cpu.named.tpidrroel0.0],
+        [written[5], written[6]]
+    );
+    // One for the block, and one more after the first load has asked for its page.
+    assert!(
+        dispatches <= 3,
+        "it left translated code {dispatches} times"
+    );
+}
 /// The signal that Linux gives a program for this exception (Arm ARM D13.2.37 for the numbers).
 fn signal_for(exception: Syndrome) -> libc::c_int {
     let (class, status) = (exception.0 >> 26, exception.0 & 0x3f);

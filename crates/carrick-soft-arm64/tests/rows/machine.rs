@@ -237,6 +237,18 @@ impl Machine {
         (cpu.state.el1.esr, cpu.state.el1.elr.0 - BASE)
     }
 
+    /// Runs a program at EL1 to its `hvc`. Gives its CPU then, and how often it left translated code.
+    pub fn alone(&self, entry: u64) -> (CpuState, u64) {
+        let mut cpu = self.cpu(entry);
+        let (_, stop) = cpu.run(PART);
+        assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+        (cpu.state.clone(), cpu.work.dispatches)
+    }
+    /// The only CPU, about to run this.
+    pub fn cpu(&self, entry: u64) -> Cpu {
+        let start = self.start(0, entry, 0);
+        Cpu::new(self.shared(1), CpuId(0), start).unwrap()
+    }
     /// What so many CPUs share.
     fn shared(&self, cpus: usize) -> Arc<Shared> {
         let no_images = Images::after(0, 1 << 40).unwrap();
@@ -306,7 +318,7 @@ impl Machine {
 fn kick(shared: &Shared, cpu: usize) {
     shared.interrupts.door(CpuId(cpu as u32)).control.kick();
 }
-fn register(number: u8) -> OperandRegister {
+pub fn register(number: u8) -> OperandRegister {
     OperandRegister::Gpr(Gpr::new(number).unwrap())
 }
 fn value(cpu: &CpuState, number: u8) -> u64 {

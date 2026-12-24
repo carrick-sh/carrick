@@ -34,6 +34,8 @@ carrick_wire::mistakes! {
     BarrierDropped => ["carrick-soft-arm64 sb_dmb" says "both missed the other's store"] only_on "aarch64-linux";
     /// Translated code doesn't look whether the stack pointer is a multiple of 16.
     OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
+    /// A loop in one block looks for itself in the table each time.
+    LoopsLookForThemselves => ["carrick-soft-arm64 a_loop_in_one_block_goes_straight_back" says "it looked for itself"];
     /// A block goes, and a link to it still holds its memory.
     LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
     /// The same, for the address spaces that aren't running.
