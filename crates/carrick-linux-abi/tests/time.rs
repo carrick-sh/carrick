@@ -62,3 +62,24 @@ fn linux_refuses_the_same_times() {
         );
     }
 }
+
+#[test]
+fn how_long_poll_waits() {
+    use carrick_linux_abi::{FromAnyArg, Patience};
+    for (raw, want) in [
+        (0, Patience::None),
+        (1 << 32, Patience::None),
+        (5, Patience::For(Duration::from_millis(5))),
+        (
+            0x7fff_ffff,
+            Patience::For(Duration::from_millis(0x7fff_ffff)),
+        ),
+        (0x8000_0000, Patience::Forever),
+        (u64::MAX, Patience::Forever),
+    ] {
+        assert_eq!(Patience::from_any_arg(raw), want, "{raw:#x} ms");
+    }
+    assert_eq!(Patience::from(Duration::ZERO), Patience::None);
+    let short = Duration::from_nanos(1);
+    assert_eq!(Patience::from(short), Patience::For(short));
+}

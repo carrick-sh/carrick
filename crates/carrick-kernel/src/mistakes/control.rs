@@ -18,4 +18,6 @@ carrick_wire::mistakes! {
     SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "which nobody offers"];
     /// A launch fails, and the control thread waits until the host has opened its streams.
     WaitsForTheOpens => ["carrick-ladder a_failed_launch_holds_up_nobody" says "the first launch is stuck"];
+    /// The kernel has room for a command of 64 KiB, and a program with a C library doesn't fit in.
+    OnlyShortCommands => ["carrick-ladder on_carrick::a_program_as_long_as_a_request" says "TooBig"];
 }

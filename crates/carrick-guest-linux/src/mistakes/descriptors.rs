@@ -39,4 +39,10 @@ carrick_wire::mistakes! {
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];
+    /// `close_range` goes on behind its last number.
+    RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
+        says "on exec"];
+    /// `close_range` closes at once what should only close on exec.
+    CloseRangeAlwaysCloses => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
+        says "on exec"];
 }

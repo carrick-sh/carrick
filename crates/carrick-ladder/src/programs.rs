@@ -4,7 +4,7 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::toy::MAX_CODE;
+use crate::{early, toy::MAX_CODE};
 use carrick_wire::wrong;
 use std::{
     fs, io,
@@ -56,12 +56,16 @@ impl TargetArch {
 pub enum ProgramKind {
     /// Static ELF64 Linux executable.
     Linux,
-    /// The same, with Rust's standard library and musl. For each CPU, all of them are in one archive, because they
-    /// are large and nearly alike.
-    Std,
+    /// The same, with Rust's standard library and musl. For each CPU, all of them that came together are in one archive,
+    /// because they are large and nearly alike.
+    Std(Archive),
     /// Flat position-independent machine code for the toy personality (`<= 256` bytes).
     Toy,
 }
+
+/// The first part of its file's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Archive(pub &'static str);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -165,10 +169,14 @@ pub const ASKS: Spec = Spec {
 
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
+/// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
+pub const REFUSES: Spec = linux("refuses");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux and says how long that took: for `against-docker`.
 pub const TIMES: Spec = linux("times");
+/// Ends with 0. It is `/bin/true` for the programs that are only recorded.
+pub const NOTHING: Spec = linux("nothing");
 
 /// Slice 2, children: the programs of our own.
 pub const CHILDREN: &[Spec] = &[
@@ -245,15 +253,18 @@ pub const STD: &[Spec] = &[
 const ARM64_ONLY: [&str; 4] = ["ctrel0", "mailboxregs", "nativex18", "syscallregpreserve"];
 
 const fn with_std(name: &'static str) -> Spec {
+    in_archive(name, Archive("std"))
+}
+pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
     Spec {
         name,
-        kind: ProgramKind::Std,
+        kind: ProgramKind::Std(archive),
     }
 }
 
-/// Every committed program.
+/// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    let others = [&ASKS, &START, &SURROUNDINGS, &TIMES];
+    let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
     let linux = LINUX.iter().chain(CHILDREN).chain(STD);
     linux.chain(TOY).chain(others)
 }
@@ -291,7 +302,7 @@ impl Case {
 }
 /// The committed program with this name.
 pub fn named(name: &str) -> &'static Spec {
-    let found = all().find(|spec| spec.name == name);
+    let found = all().chain(early::all()).find(|spec| spec.name == name);
     found.unwrap_or_else(|| panic!("no program is called {name}"))
 }
 
@@ -420,7 +431,7 @@ pub fn programs_dir() -> PathBuf {
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
-        ProgramKind::Std => std_dir().join(format!("src/bin/{}.rs", spec.name)),
+        ProgramKind::Std(_) => std_dir().join(format!("src/bin/{}.rs", spec.name)),
     }
 }
 /// The package of the programs with the standard library.
@@ -432,7 +443,7 @@ fn std_dir() -> PathBuf {
 pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
     let file = match spec.kind {
         ProgramKind::Linux => format!("{}.{}", spec.name, arch.name()),
-        ProgramKind::Std => format!("std.{}.tar.xz", arch.name()),
+        ProgramKind::Std(Archive(archive)) => format!("{archive}.{}.tar.xz", arch.name()),
         ProgramKind::Toy => format!("{}.{}.bin", spec.name, arch.name()),
     };
     programs_dir().join(file)
@@ -442,7 +453,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
     let path = committed_path(spec, arch);
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy => fs::read(path),
-        ProgramKind::Std => {
+        ProgramKind::Std(_) => {
             let mut tar = Command::new("tar");
             tar.args(["--extract", "--to-stdout", "--file"]);
             let ran = tar.arg(path).arg(spec.name).output()?;
@@ -461,7 +472,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// leak into panic location strings. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
-/// The first program with the standard library builds all of them, and the others find theirs.
+/// The first program of an archive builds all of them, and the others find theirs.
 pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, BuildError> {
     let copied = || {
         let file_name = format!("{}.rs", spec.name);
@@ -469,7 +480,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
     };
     match spec.kind {
         ProgramKind::Linux => compile(spec, arch, work_dir, &copied()?, "0x400000", false),
-        ProgramKind::Std => {
+        ProgramKind::Std(_) => {
             let target = work_dir.join("std");
             let rustc = rustc_program();
             let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
@@ -483,7 +494,8 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
                 .args(["build", "--locked", "--release", "--target", arch.musl()])
                 .arg("--target-dir")
                 .arg(&target);
-            for one in STD.iter().filter(|one| one.is_for(arch)) {
+            let same = |one: &&Spec| one.kind == spec.kind && one.is_for(arch);
+            for one in all().chain(early::all()).filter(same) {
                 cargo.args(["--bin", one.name]);
             }
             let ran = cargo.output()?;
