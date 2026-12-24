@@ -180,16 +180,19 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours would start with the umask of whoever runs the tests, and with the signals that they
-        // ignore: `nohup` ignores SIGHUP, and an exec keeps that.
-        // SAFETY: umask(2) and signal(2) are safe after a fork.
+        // What a program starts with. Ours starts with the umask of whoever runs the tests, and with the signals that they ignore or
+        // hold back: `nohup` ignores SIGHUP.
+        // SAFETY: umask(2), signal(2) and sigprocmask(2) are safe after a fork, and the set is whole before it's used.
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o022);
                 for signal in 1..=libc::SIGRTMAX() {
-                    // It refuses SIGKILL, SIGSTOP and those that belong to libc, and nobody can ignore the first two.
-                    let _: libc::sighandler_t = libc::signal(signal, libc::SIG_DFL);
+                    // It refuses those that nobody can ignore, and those of the C library.
+                    libc::signal(signal, libc::SIG_DFL);
                 }
+                let mut nothing = std::mem::zeroed();
+                libc::sigemptyset(&mut nothing);
+                libc::sigprocmask(libc::SIG_SETMASK, &nothing, std::ptr::null_mut());
                 Ok(())
             })
         };
@@ -244,7 +247,7 @@ fn everywhere(cases: impl IntoIterator<Item = Case>) {
 mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
-    use carrick_bare::{build_kernel, build_kernel_as};
+    use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
     use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
@@ -258,7 +261,7 @@ mod carrick {
         build_kernel_as("release", ships, ships)
     });
     /// Far longer than any test takes.
-    const LIMIT: Duration = Duration::from_secs(30);
+    const LIMIT: HangLimit = HangLimit::secs(30);
     const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks in
@@ -288,7 +291,7 @@ mod carrick {
         };
         machine
             .memory(64 << 20)
-            .start(LIMIT / 2)
+            .start(LIMIT.time() / 2)
             .expect("a machine")
     }
     pub fn machine() -> Machine {
@@ -346,7 +349,7 @@ mod carrick {
             for case in &cases {
                 let kernel = System::from_kernel_file(BOTH.clone());
                 let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-                let machine = machine.start(LIMIT / 2).expect("a machine");
+                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
                 runs(&machine, case);
                 stop(machine);
             }
@@ -756,6 +759,37 @@ fn a_mask_is_remembered() {
     mask(&mut all, 0, 0, old, 8, 0);
     all.finds(old, &[0b110]);
     everywhere([all.case()]);
+}
+
+/// Whoever holds SIGCHLD back finds it waiting after its child's end, also if by default nobody would hear of it. If the program
+/// ignores the signal, nobody sends it at all. With that or with `SA_NOCLDWAIT` the child leaves nothing behind: wait(2).
+#[test]
+fn an_ignored_sigchld_isnt_kept() {
+    const NOCLDWAIT: u64 = 2;
+    const HANDLER: u64 = 0x1111;
+    const IGNORED: u64 = 1;
+    let its_bit = 1 << (Signal::SIGCHLD.get() - 1);
+    let rows = [
+        ([0, 0], 0, its_bit),
+        ([HANDLER, 0], 0, its_bit),
+        ([IGNORED, 0], ECHILD, 0),
+        ([0, NOCLDWAIT], ECHILD, its_bit),
+        ([HANDLER, NOCLDWAIT], ECHILD, its_bit),
+        ([IGNORED, NOCLDWAIT], ECHILD, 0),
+    ];
+    let ends = |([handler, flags], status, waits): ([u64; 2], i64, u64)| {
+        let (new, old) = (*TAKES, *GIVES);
+        let mut all = Steps::default();
+        all.put(new, &[its_bit, handler, flags, 0, 0]);
+        all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+        let number = Signal::SIGCHLD.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new + 8, 0, 8], 0);
+        all.child(Steps::default(), status);
+        all.call(host::SYS_RT_SIGPENDING, [old, 8], 0);
+        all.finds(old, &[waits]);
+        all.case()
+    };
+    everywhere(rows.map(ends))
 }
 
 /// sigaltstack(2). The three words are where the stack is, its flags, and how long it is.

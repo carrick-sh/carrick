@@ -7,7 +7,7 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
-    family::{Its, Leaves, Program, add, launch, leaves_with, member, put_off},
+    family::{Its, Leaves, Program, add, launch, leaves_with, put_off, who_is},
     linux_family::{Got, Stays},
     machine::{
         beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
@@ -255,7 +255,7 @@ fn an_exec_beside_the_parents_end<const ONE: bool>() {
         });
         let mut parent = all_but_leave::<ONE>();
         let child = parent.split_off(1);
-        let its_child = member(its.member(), pid(3));
+        let its_child = who_is(its.member(), pid(3));
         let rest: Vec<_> = (parent.into_iter()).map(leaves_beside::<ONE>).collect();
         its_child.begins_again(&mut cx.at);
         join_all::<ONE>();
