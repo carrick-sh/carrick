@@ -4,20 +4,19 @@
 //! Some of them still ask for something that nobody has written. Those can't do what they do on Linux, so nobody compares them.
 //! Once somebody writes what they lack, they are compared too. `UNFINISHED` in `src/programs.rs` names them.
 //!
-//! On our own arm64 CPU a few take too long, and `TOO_SLOW` in `src/soft_arm64.rs` names those. `TAKES_LONGER` names the one that
-//! only needs more time there.
+//! On our own arm64 CPU a few take too long, and `TOO_SLOW` in `src/soft_arm64.rs` names those.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Machine, Running, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
     programs::{Case, Form, TargetArch, slice_2, unfinished},
     run::{digest, launch_case},
-    soft_arm64::{takes_longer_here, too_slow_here},
+    soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
 use std::{
@@ -35,11 +34,9 @@ use std::{
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Longer than any of them takes.
-const HANGS: Duration = Duration::from_secs(20);
-/// The same for those on `TAKES_LONGER`.
-const HANGS_THERE: Duration = Duration::from_secs(60);
+const HANGS: HangLimit = HangLimit::secs(20);
 /// Longer than if every one of them hung.
-const LIMIT: Duration = Duration::from_secs(3_600);
+const LIMIT: HangLimit = HangLimit::secs(3_600);
 /// How often somebody looks whether a program has asked for what isn't there.
 const LOOKS: Duration = Duration::from_millis(20);
 
@@ -89,17 +86,12 @@ fn does(case: &Case) -> Result<Did, String> {
     // In `init` and `kills` a child computes for ever, and there are no time slices yet. So on one CPU process 1 would never get a
     // turn again. `thousand` needs 84 MiB.
     let machine = Machine::builder(kernel).cpus(2).memory(128 << 20);
-    let machine = machine.start(HANGS).map_err(says)?;
+    let machine = machine.start(HANGS.time()).map_err(says)?;
     let running = machine.run(launch_case(case)).map_err(says)?;
-    let limit = if takes_longer_here(case) {
-        HANGS_THERE
-    } else {
-        HANGS
-    };
     let hangs = thread::scope(|all| {
         let (over, ended) = channel();
         let (machine, program) = (&machine, &running);
-        let watcher = all.spawn(move || watches(machine, program, &ended, limit));
+        let watcher = all.spawn(move || watches(machine, program, &ended));
         let end = running.wait();
         drop(over);
         watcher.join().expect("it only looks")?;
@@ -122,20 +114,21 @@ fn says(why: impl Debug) -> String {
 }
 /// Until it has `ended`. A program that asks for what isn't there may wait for ever, and nobody needs its answer, so this kills it.
 /// If any other one doesn't end, that's an error, with what the CPUs did.
-fn watches(
-    machine: &Machine,
-    program: &Running,
-    ended: &Receiver<()>,
-    limit: Duration,
-) -> Result<(), String> {
-    let since = Instant::now();
+fn watches(machine: &Machine, program: &Running, ended: &Receiver<()>) -> Result<(), String> {
+    let (limit, since) = (HANGS.time(), Instant::now());
+    // Whoever is only slow has had a turn just now.
+    let (mut turns, mut last) = (0, since);
     let mut killed = false;
     while ended.recv_timeout(LOOKS) == Err(RecvTimeoutError::Timeout) {
         if since.elapsed() > limit {
+            let (ago, cpus) = (last.elapsed(), machine.give_up());
             return Err(format!(
-                "it hasn't ended after {limit:?}\n{}",
-                machine.give_up()
+                "it hasn't ended after {limit:?}. Its threads have had {turns} turns, the last one {ago:.1?} ago\n{cpus}"
             ));
+        }
+        let now = machine.count_so_far(Count::Switch);
+        if now != turns {
+            (turns, last) = (now, Instant::now());
         }
         if !killed && machine.count_so_far(Count::UnknownCall) > 0 {
             program.kill().map_err(says)?;

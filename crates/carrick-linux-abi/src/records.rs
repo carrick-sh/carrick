@@ -270,6 +270,12 @@ record! {
     /// Which device: makedev(3).
     pub struct Device(pub u64);
 }
+impl Device {
+    /// What a file has that is no device.
+    pub const NONE: Device = Device(0);
+    /// 1:3 in null(4).
+    pub const NULL: Device = Device(0x103);
+}
 record! {
     /// Which file on its device.
     pub struct Inode(pub u64);
