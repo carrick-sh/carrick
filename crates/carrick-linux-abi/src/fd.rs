@@ -1,7 +1,7 @@
 //! Linux file descriptors, checked once at the syscall door, and how a file is open.
 use crate::{Answer, Cpu, FromAnyArg, FromArg, X86_64, call::only_here::OnlyHere};
 use carrick_arch::PAGE;
-use carrick_wire::{check, low_half, record, wrong};
+use carrick_wire::{InARow, check, low_half, record, wrong};
 use core::marker::PhantomData;
 
 /// A non-negative Linux file descriptor.
@@ -32,6 +32,11 @@ impl Fd {
     /// Bare: the descriptor's number.
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+impl InARow for Fd {
+    fn after(self) -> Option<Fd> {
+        Fd::new(u64::from(self.0).saturating_add(1))
     }
 }
 impl OnlyHere for Fd {}

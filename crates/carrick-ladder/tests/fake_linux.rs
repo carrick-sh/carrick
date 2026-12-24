@@ -1360,6 +1360,35 @@ fn a_pipe_that_fails_leaves_no_number() {
         does(all, begins, "nobody has a number")
     })
 }
+/// As many files are open as a program may have at first. It looks for a free number from different places on, and forks. The
+/// kernel counts its steps in each hold of its one lock, and stops if there are too many. Every other CPU would wait meanwhile.
+#[test]
+fn a_full_table_holds_nobody_up() {
+    const LAST: u32 = 1023;
+    const FROM: u64 = 0;
+    let fd = |n: u32| Fd::new(n.into()).expect("a descriptor");
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    let above = |all: &mut Family, from: u32, answer: Answer| {
+        all.asks([FCNTL, with_a_third(0, from), FROM], answer)
+    };
+    all.0.push(Step::Call([DUP, 0, 0]));
+    let none = Answer::from(Errno::EMFILE).register();
+    all.0.push(Step::Until { back: 1, n: none });
+    all.asks([CLOSE, 4, 0], ().into());
+    above(&mut all, 5, Errno::EMFILE.into());
+    above(&mut all, 2, fd(4).into());
+    all.asks([CLOSE, LAST.into(), 0], ().into());
+    above(&mut all, 5, fd(LAST).into());
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_full_table_holds_nobody_up", || {
+        does(all, begins, "nobody waits for long")
+    })
+}
 /// A write into an empty pipe fails, because its buffer goes on where nothing is mapped. Then nothing is in the pipe, `poll` says
 /// so, and a read says so too. Linux 7.0 answers the same. After such a write, `poll` on Linux 6.12 finds that the pipe can be
 /// read, and the read then finds nothing (docs/linux.md). So this question is in no program that has a record.
