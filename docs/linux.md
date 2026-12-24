@@ -173,6 +173,27 @@ the table above.
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
+### The layers of an image
+
+**Images aren't there yet.** When they are, carrick puts their layers together as the OCI
+image specification says. Docker has two stores for images, the older overlay2 and the
+newer one of containerd, and in a few odd layers they differ from it and from each other.
+A test asks whichever is there. A *mark* is the empty file `.wh.NAME`, with which a layer
+removes `NAME`, and `.wh..wh..opq` is a mark for all that the older layers have in a folder.
+
+| A layer | Docker with overlay2 | Docker with containerd | carrick |
+|---|---|---|---|
+| **brings a file, and then a mark for the same name** | Refuses the image | Takes it | The new file is there. A mark is only about older layers, wherever it stands |
+| **brings a folder, and then a mark for the same name** | Refuses the image | Refuses the image | The new folder is there, for the same reason |
+| **removes a folder, and brings one of that name** | What the older layers had in it is there again | Only what this layer brings is in it | As containerd |
+| **brings files in new folders, and then `.wh..wh..opq` beside them** | All of them are there | A folder that had the name of an older one is gone, with the new file in it | As overlay2 |
+| **brings a file, and doesn't name the older folder that it's in** | Makes the folder anew, with the rights 755. So a private one is open to everybody | The folder keeps its rights | As containerd |
+| **has a hard link to a file of an older layer** | Refuses the image. The specification allows that too | One more name for that file | As containerd |
+| **removes a file, and has a hard link to it** | The new name is missing, and nobody hears of it | Refuses the image | Refuses the image: there is no such file |
+| **has a name with `..` in it** | Follows the dots, and drops them at the image's root | The same | Refuses the image. The specification doesn't say what such a name means |
+| **brings a file under a name that is a file in an older layer** | A folder takes that file's place | Refuses the image | As overlay2 |
+| **brings or removes something under a name that is a link in an older layer** | A folder takes the link's place. What the link led to can't be reached by that name any more | Follows the link, inside the image | As overlay2. The specification doesn't say it |
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.

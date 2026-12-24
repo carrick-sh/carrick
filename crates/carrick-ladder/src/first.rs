@@ -6,7 +6,7 @@
 //! - **A folder of `PATH` has to begin with a slash.** If the program is found through another one, Docker refuses it.
 //! - **With a slash, the path begins at the working folder.** If that isn't there, Docker makes it, also if nobody may write there.
 //! - **What can't be started is one of two things.** If nobody finds it, or may run it, there is no container: 127 and 126, as in a shell.
-//!   If it's only wrong inside, such as a text or a script without its interpreter, there was one, and it has ended with 1.
+//!   If it's only wrong inside, such as a text or a script without its interpreter, there was one, and it has ended.
 
 use crate::{
     programs::{INTERPRETS, TargetArch},
@@ -22,10 +22,12 @@ pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 pub enum Docker {
     /// It has started, and `AT_EXECFN` is this.
     Starts(&'static str),
-    /// `docker run` ends with this.
+    /// There is no container, and `docker run` ends with this.
     Ends(u8),
+    /// There was a container, and it has ended at once: with 1 in Docker 26, and with 255 in newer ones.
+    Fails,
 }
-use Docker::{Ends, Starts};
+use Docker::{Ends, Fails, Starts};
 #[derive(Clone, Copy, Debug)]
 pub struct First {
     pub command: &'static str,
@@ -56,9 +58,9 @@ pub const ASKED: &[First] = &[
     // It's in the working folder, and in no folder of `PATH`.
     first("interprets", Ends(127)),
     first("", Ends(127)),
-    first("text", Ends(1)),
-    first("empty", Ends(1)),
-    first("bad_script", Ends(1)),
+    first("text", Fails),
+    first("empty", Fails),
+    first("bad_script", Fails),
     // With a slash.
     first("bin/both", Starts("bin/both")),
     first("./interprets", Starts("./interprets")),

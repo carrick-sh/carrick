@@ -21,8 +21,9 @@ fn docker_starts_what_the_list_says() {
             let run = run.expect("Docker answers");
             let said = run.stdout.unwrap_or_default();
             let mut want = vec![format!("argument {}", first.command)];
-            let code = match first.docker {
-                Docker::Ends(code) => code,
+            let codes: &[u8] = match first.docker {
+                Docker::Ends(code) => &[code],
+                Docker::Fails => &[1, 255],
                 Docker::Starts(path) => {
                     if path == "/bin/script" {
                         // It's the interpreter that hears something, and it hears the path.
@@ -35,14 +36,14 @@ fn docker_starts_what_the_list_says() {
                         want.push(format!("environment PATH={PATH}"));
                     }
                     want.push(format!("started as {path}"));
-                    7
+                    &[7]
                 }
             };
-            let status = RecordStatus::Exited(code);
+            let ended = matches!(run.status, RecordStatus::Exited(code) if codes.contains(&code));
             let mut lines = said.lines();
             // In this order, and with others between them.
             let heard = want.iter().all(|want| lines.any(|line| line == want));
-            if run.status != status || heard != matches!(first.docker, Docker::Starts(_)) {
+            if !ended || heard != matches!(first.docker, Docker::Starts(_)) {
                 let mut wrong = wrong.lock().expect("nobody panics with it");
                 let said = (run.status, said, run.stderr);
                 wrong.push(format!("{first:?}: {said:?}"))

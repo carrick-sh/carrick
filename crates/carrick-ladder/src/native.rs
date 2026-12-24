@@ -4,6 +4,7 @@ use crate::{
     early::{self, Early, Image},
     folder::Folder,
     images::{self, Official},
+    layers::Store,
     programs::{self, Case, KEEPS_INPUT, ProgramKind, REFUSES, START, Spec, TargetArch},
     refused, yardstick,
 };
@@ -933,6 +934,20 @@ impl Drop for Linux {
 
 /// How long Docker itself may take for one command.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
+/// Where this machine's Docker keeps its images. Its version doesn't say it: either store can be switched on.
+pub fn store() -> io::Result<Store> {
+    let about = "{{.ServerVersion}} {{.Driver}} {{.DriverStatus}}";
+    let about = docker(Command::new("docker").args(["info", "--format", about]))?;
+    eprintln!("Docker {about}");
+    if about.contains("io.containerd.snapshotter") {
+        Ok(Store::Containerd)
+    } else if about.contains(" overlay2 ") {
+        Ok(Store::Overlay2)
+    } else {
+        let why = format!("nobody has asked a Docker with this store: {about}");
+        Err(io::Error::other(why))
+    }
+}
 /// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was. An error has its
 /// reason in it.
 fn docker(command: &mut Command) -> io::Result<String> {
