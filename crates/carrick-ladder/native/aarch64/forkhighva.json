@@ -1,7 +1,7 @@
 {
   "program": "forkhighva",
   "arch": "aarch64",
-  "program_sha256": "beefe08046a32ad199caf43b58637c5caa863cf2afbff5e7df74fa6dd7bc8624",
+  "program_sha256": "4ebd9a15711e09677b0faa03c040d35cdb0204436d488beea19dc5d78eeeb41a",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

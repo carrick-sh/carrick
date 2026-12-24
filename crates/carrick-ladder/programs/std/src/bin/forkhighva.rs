@@ -6,7 +6,7 @@
 //! usable (write then read back). Deterministic booleans; if the forked-child
 //! post-boot hv_vm_map crashes carrick, the child line never prints.
 
-use conformance_probes::reap;
+use conformance_probes::Child;
 
 const HIGH_VA: u64 = 0x100_0000_0000; // 1 TiB — is_high_va() threshold
 const LEN: usize = 0x4000; // one HVF granule
@@ -42,8 +42,8 @@ fn main() {
             // Use the exit code to report (stdout may be lost on a crash).
             libc::_exit(if child_ok { 0 } else { 1 });
         }
-        let (reaped, st) = reap(pid);
-        println!("child_reaped={}", reaped == pid);
+        let st = Child::of(pid).ended();
+        println!("child_reaped=true");
         let child_ok = libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
         let child_signalled = libc::WIFSIGNALED(st);
         println!("child_highva_map_ok={child_ok}");

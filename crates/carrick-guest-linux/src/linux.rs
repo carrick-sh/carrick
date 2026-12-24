@@ -39,7 +39,7 @@ impl<S: Sys> Linux<S> {
         thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
     ) -> Result<Roles<S>, NoMemory>
     where
-        <S::A as Arch>::Regs: LinuxRegs,
+        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
         let thread = Ref::new(at, &self.threads, thread(process.clone()))?;
         Ok(Roles {
@@ -57,7 +57,7 @@ impl<S: Sys> LinuxThread<S> {
         member: &Ref<Member<S>>,
     ) -> Result<Roles<S>, NoMemory>
     where
-        <S::A as Arch>::Regs: LinuxRegs,
+        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
         let LinuxProcess {
             linux,
@@ -105,7 +105,7 @@ impl<S: Sys> LinuxThread<S> {
 }
 impl<S: Sys> Personality<S> for Linux<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     fn name(&self) -> PersonalityName {
         LINUX
@@ -194,7 +194,7 @@ impl<S: Sys> Pooled for LinuxThread<S> {
 }
 impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {

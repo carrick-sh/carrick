@@ -7,6 +7,13 @@ carrick_wire::mistakes! {
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
+    /// A program that can go anywhere is put where its file says, and that is where null pointers point.
+    NobodyMovesIt => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
+    /// A program that can go anywhere runs without the alignment that it asked for.
+    NobodyAsksForTheAlignment => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
+        says "the rules say Err(OutOfReach"];
+    /// `AT_PHDR` says where a program's headers would be if it hadn't been moved.
+    HeadersStayBehind => ["carrick-linux-abi a_moved_program_hears_where_it_is" says "its headers"];
     /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
     /// the place where its number goes, and the other way round.
     ArmsArgumentsAsOnX86 => [
@@ -38,6 +45,10 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// `arch_prctl` takes the thread pointer for the other one.
+    FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
+    /// `getrandom` gives random bytes of a kind that it doesn't know.
+    GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.
     OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
     /// A stack for signals that is disabled and in use at the same time.

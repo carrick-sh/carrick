@@ -17,7 +17,7 @@ use carrick_wire::{Count, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     // As on a Linux that was built without it: unimplemented(2). It's no gap in carrick, so nobody counts it.
     if cx.regs().feature().is_some_and(|its| is_off(me, its)) {

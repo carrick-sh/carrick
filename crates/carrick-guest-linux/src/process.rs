@@ -77,7 +77,7 @@ pub(crate) fn clone<S: Sys>(
     args: CloneArgs,
 ) -> Result<Tid, Early>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     if !args.flags.read().is_a_fork() {
         return Err(Early::Unwritten);
@@ -89,7 +89,7 @@ where
 /// fork(2)
 pub(crate) fn fork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
     new_process(cx, me, regs)
@@ -101,7 +101,7 @@ fn new_process<S: Sys>(
     mut regs: <S::A as Arch>::Regs,
 ) -> Result<Pid, Early>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
     let member = &me.process.family.member;

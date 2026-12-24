@@ -1,0 +1,42 @@
+{
+  "program": "mapfixedfork",
+  "arch": "x86_64",
+  "program_sha256": "d5387f36f2f9fc5d7a9c8d2f8c852df3c1d467f45201af5348743e8cfe983c72",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 204,
+  "stdout_sha256": "6abe0afb4cc00a1ad45d6d1544eb014fb72b8bfaf5d4bd822793ff75bd3733c9",
+  "stdout": "setup_ok=true\nchild_ended_well=true\nfixed_ok=true\nfixed_failed=false\nfixed_errno=0\nchild_inherited_private=true\nparent_isolated_from_child=true\nchild_isolated_from_parent=true\nparent_keeps_own_write=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      7,
+      9,
+      10,
+      13,
+      22,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      3,
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

@@ -171,7 +171,7 @@ fn send<S: Sys>(
 /// The first `n` bytes, or as many as there are, and the rest.
 ///
 /// Bare: a count of bytes.
-fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
+pub(crate) fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
     let parts = all.split_at(n.min(all.len()));
     must(parts, "a range is as long as it says")
 }

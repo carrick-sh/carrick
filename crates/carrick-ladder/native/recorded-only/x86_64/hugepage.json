@@ -1,0 +1,38 @@
+{
+  "program": "hugepage",
+  "arch": "x86_64",
+  "program_sha256": "099742a381b21d6d1782f41e9ef15c1d24caab2ef842f704da2a8321319711ee",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 46,
+  "stdout_sha256": "d18ac3d905ea8cf1e3e90a07003e3ee79b9d70a0862ea1de1cdde5247b77387b",
+  "stdout": "madv_hugepage_ok=true\nmadv_nohugepage_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      28,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

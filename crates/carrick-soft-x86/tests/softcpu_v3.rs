@@ -1724,3 +1724,42 @@ fn a_vex_step_publishes_exactly_the_registers_it_writes() {
         }
     }
 }
+
+/// How much of the host's memory this process has, in MiB.
+fn resident() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS")).unwrap();
+    let kib: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kib / 1024
+}
+
+/// Each form of an AVX instruction (which registers, which constant) needs code of its own on the host. A program can make
+/// a million forms out of `VSHUFPS` alone. What it no longer runs must not keep any memory.
+#[test]
+fn many_forms_of_an_instruction_keep_no_memory() {
+    let (mut cpu, mut mem) = fixture();
+    let before = resident();
+    let mut forms = 0..20_000_u32;
+    while !forms.is_empty() {
+        let mut code: Vec<u8> = Vec::new();
+        for form in forms.by_ref().take(16) {
+            let [constant, second, first, _] = (form | form << 3 & 0x7_0000).to_le_bytes();
+            // VEX.128.0F.WIG C6 /r ib, with XMM0 to XMM7.
+            code.extend([
+                0xc5,
+                0xf8 ^ (first & 7) << 3,
+                0xc6,
+                0xc0 | (second & 63),
+                constant,
+            ]);
+        }
+        code.extend([0xeb, 0]);
+        mem.write(0, &code);
+        cpu.context_mut().rip = 0x4000;
+        let end = cpu.step_block(&mut mem).unwrap();
+        assert!(matches!(end, SoftCpuExit::Continue { .. }), "{end:?}");
+    }
+    assert_eq!(cpu.code_residency().blocks, 1);
+    let more = resident() - before.min(resident());
+    assert!(more < 32, "one block, and {more} MiB more than before");
+}
