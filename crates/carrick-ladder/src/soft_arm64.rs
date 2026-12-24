@@ -15,10 +15,11 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 10] = [
+pub const RUN: [TestFile; 11] = [
     ladder("linux"),
     ladder("copies"),
     ladder("kernel"),
+    ladder("kernel_family"),
     ladder("kernel_idle_check"),
     ladder("kernel_threads"),
     ladder("line"),
@@ -40,7 +41,7 @@ pub const LIBRARIES: [&str; 1] = ["carrick"];
 /// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
 /// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
 /// shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 7] = [
+pub const NOT_YET: [(TestFile, &str); 6] = [
     (
         ladder("children"),
         "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
@@ -48,10 +49,6 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
     (
         ladder("code"),
         "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
-    ),
-    (
-        ladder("kernel_family"),
-        "`a_container_ends_as_a_process_forks` waits until a fork has committed 16 times between two portions of its container's end. The end takes 0.2 ms, and a fork takes longer to get that far, so they hardly ever meet",
     ),
     (
         ladder("kernel_programs"),
