@@ -5,12 +5,15 @@ use crate::{
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
-use carrick_elf::Machine as Cpu;
+use carrick_elf::{
+    Address, FileHeader, FileKind, FileOffset, Ident, Machine as Cpu, Segment, SegmentFlags,
+    SegmentKind,
+};
 use carrick_linux::{
     About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
 use carrick_linux_abi::{First, HEAD, Parsed, Payload, Program, Status};
-use carrick_wire::wrong;
+use carrick_wire::{Writer, wrong};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString},
@@ -42,14 +45,60 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
 }
-/// One of our programs for this machine's CPU, as the kernel reads it. All of their headers are in the first page.
-pub fn parsed(file: &[u8]) -> Program<'_> {
-    let machine = match host() {
+fn cpu() -> Cpu {
+    match host() {
         TargetArch::X86_64 => Cpu::X86_64,
         TargetArch::Aarch64 => Cpu::AARCH64,
+    }
+}
+/// A program that wants to be loaded by the one at this path, as others want `ld.so`. Its own code never runs, and it's where
+/// none of the ladder's programs is.
+pub fn loaded_by(path: &CStr) -> Vec<u8> {
+    const AT: Address = Address(0x7000_0000);
+    let path = path.to_bytes_with_nul();
+    let its = |kind, offset: usize, len: usize| Segment {
+        kind,
+        flags: SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0),
+        offset: FileOffset(offset as u64),
+        address: AT,
+        physical: AT,
+        file_len: len as u64,
+        memory_len: len as u64,
+        align: HEAD as u64,
     };
+    let segments = [
+        its(SegmentKind::LOAD, 0, HEAD),
+        its(SegmentKind::INTERPRETER, HEAD, path.len()),
+    ];
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine: cpu(),
+        version: 1,
+        entry: AT,
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: segments.len() as u16,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
+    };
+    let mut file = vec![0; HEAD];
+    let mut to = Writer::new(&mut file);
+    to.put(&header).expect("room for a header");
+    for segment in &segments {
+        to.put(segment).expect("room for two")
+    }
+    file.extend(path);
+    file
+}
+/// One of our programs for this machine's CPU, as the kernel reads it. All of their headers are in the first page.
+pub fn parsed(file: &[u8]) -> Program<'_> {
     let head = file.get(..HEAD).unwrap_or(file);
-    match Program::parse(head, file.len() as u64, machine) {
+    match Program::parse(head, file.len() as u64, cpu()) {
         Ok(Parsed::Program(program)) => program,
         Ok(Parsed::More(_)) => panic!("its headers are further back"),
         Err(why) => panic!("it's no program: {why:?}"),
@@ -63,7 +112,7 @@ pub struct InRoot {
     pub runs: bool,
     pub bytes: Vec<u8>,
 }
-fn runs(name: &str, bytes: Vec<u8>) -> InRoot {
+pub fn runs(name: &str, bytes: Vec<u8>) -> InRoot {
     InRoot {
         name: name.into(),
         runs: true,

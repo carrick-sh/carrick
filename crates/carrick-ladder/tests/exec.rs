@@ -5,13 +5,14 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Machine, System};
+use carrick::{Counts, LaunchSpec, Machine, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{RunDigest, compare_run, record_of},
-    programs::{self, Case, TargetArch},
-    run::{launch_case, status},
+    programs::{self, Case, TargetArch, committed_bytes},
+    run::{image_of, launch_case, loaded_by, runs, status},
 };
+use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
 use std::{
     hint::spin_loop,
@@ -59,9 +60,35 @@ fn case(name: &str) -> &'static Case {
     let case = programs::slice_2(host()).find(|case| case.name == name);
     case.expect("it is on the list")
 }
+/// A program that becomes itself, and which way it goes there: from its own file, or from one that wants to be loaded by it. Then
+/// each `execve` reads two files, as with `ld.so`.
+#[derive(Clone, Copy, Debug)]
+enum Often {
+    Itself,
+    AsAnInterpreter,
+}
+impl Often {
+    fn launch(self, case: &Case) -> LaunchSpec {
+        static LOADS: LazyLock<Image> = LazyLock::new(|| {
+            let itself = committed_bytes(programs::named("often"), host()).expect("its file");
+            image_of(vec![
+                runs("often", loaded_by(c"/itself")),
+                runs("itself", itself),
+            ])
+        });
+        let mut launch = launch_case(case);
+        if let Often::AsAnInterpreter = self {
+            launch.image = LaunchSpec::from(Container::new(LOADS.clone())).image
+        }
+        launch
+    }
+}
 /// It does what it does on Linux.
 fn as_on_linux(machine: &Machine, case: &Case) {
-    let running = machine.run(launch_case(case)).expect("a launch");
+    launched_as_on_linux(machine, case, launch_case(case))
+}
+fn launched_as_on_linux(machine: &Machine, case: &Case, launch: LaunchSpec) {
+    let running = machine.run(launch).expect("a launch");
     let output = running.wait_with_output().expect("it runs");
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let linux = record_of(case, host()).expect("its record");
@@ -145,30 +172,32 @@ const SMALL: u64 = 20 << 20;
 #[test]
 fn nothing_is_left_of_two_thousand_old_programs() {
     alone(|| {
-        let after = |case: &Case| {
-            let machine = with_memory(2, SMALL);
-            as_on_linux(&machine, case);
-            left(&stop(machine))
-        };
-        assert_eq!(after(case("often")), [0; 3], "frames, pieces and stacks");
+        for way in [Often::Itself, Often::AsAnInterpreter] {
+            let (machine, case) = (with_memory(2, SMALL), case("often"));
+            launched_as_on_linux(&machine, case, way.launch(case));
+            let left = left(&stop(machine));
+            assert_eq!(left, [0; 3], "frames, pieces and stacks: {way:?}");
+        }
     })
 }
 /// It would become itself for hours, and is killed somewhere in the middle, later each time. Nothing stays of the old program,
-/// and nothing of the one that isn't finished yet.
+/// and nothing of the one that isn't finished yet, nor of its interpreter.
 ///
-/// Nobody holds it at a place, but nearly every kill comes in an `execve`: with `AKilledExecKeepsItsNewSpace` planted, about
-/// 376 of the 400 leave 15 frames each. All of them together have room here, so the test always comes to its last line.
+/// Nobody holds it at a place, but there are enough kills. With `AKilledExecKeepsItsNewSpace` planted, which counts only those that
+/// come when the new program is complete, 440 frames were left after the 800. All of them together have room here, so the test
+/// always comes to its last line.
 #[test]
 fn a_kill_ends_an_exec_anywhere() {
     const ROUNDS: u32 = 400;
     alone(|| {
         let machine = machine(2);
-        for n in 0..ROUNDS {
+        let ways = [Often::Itself, Often::AsAnInterpreter];
+        for (n, way) in (0..ROUNDS).flat_map(|n| ways.map(|way| (n, way))) {
             let endless = Case {
                 args: &["1000000000"],
                 ..*case("often")
             };
-            let running = machine.run(launch_case(&endless)).expect("a launch");
+            let running = machine.run(way.launch(&endless)).expect("a launch");
             running.loaded().expect("it starts");
             // All of the 2,000 in the test above take less than a second together.
             let until = Instant::now() + Duration::from_micros(1) * n;
@@ -177,7 +206,7 @@ fn a_kill_ends_an_exec_anywhere() {
             }
             running.kill().expect("a kill");
             let output = running.wait_with_output().expect("it ends");
-            assert_eq!(output.end.how, How::Killed, "after {n} µs");
+            assert_eq!(output.end.how, How::Killed, "{way:?}, after {n} µs");
         }
         assert_eq!(left(&stop(machine)), [0; 3], "frames, pieces and stacks");
     })

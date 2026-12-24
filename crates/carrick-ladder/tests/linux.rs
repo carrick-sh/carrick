@@ -1740,7 +1740,7 @@ mod on_carrick {
     use carrick_elf::*;
     use carrick_ladder::{
         programs::{LINUX as PROGRAMS, TOY, WRITTEN},
-        run::{self as runs_from, InRoot, image_of},
+        run::{self as runs_from, image_of, loaded_by},
     };
     use carrick_linux::{Feature, Features};
     #[cfg(target_arch = "aarch64")]
@@ -2246,41 +2246,16 @@ mod on_carrick {
     /// goes anywhere. `carrick-linux-abi/tests/stack.rs` asks real Linux what each of them is told.
     #[test]
     fn a_file_of_an_image_runs_another_one() {
-        const AT: u64 = 0x7000_0000;
-        // Its own code never runs, and it is where neither of the two others is.
-        let wants = |path: &[u8]| {
-            let header = FileHeader {
-                entry: Address(AT),
-                ..file_header(2)
-            };
-            let mut file = vec![0; PAGE];
-            let mut to = Writer::new(&mut file);
-            to.put(&header).expect("room");
-            to.put(&segment_at(AT)).expect("room");
-            let segment = Segment {
-                kind: SegmentKind::INTERPRETER,
-                offset: FileOffset(PAGE as u64),
-                file_len: path.len() as u64,
-                ..segment_at(AT)
-            };
-            to.put(&segment).expect("room");
-            file.extend(path);
-            file
-        };
         let files = [
             ("real", FILE.to_vec()),
             ("anywhere", goes_anywhere()),
             ("bin/script", b"#! /real args\n".to_vec()),
-            ("bin/wants_real", wants(b"/real\0")),
-            ("bin/wants_another", wants(b"/anywhere\0")),
+            ("bin/wants_real", loaded_by(c"/real")),
+            ("bin/wants_another", loaded_by(c"/anywhere")),
         ];
         let image = image_of(
             files
-                .map(|(name, bytes)| InRoot {
-                    name: name.into(),
-                    runs: true,
-                    bytes,
-                })
+                .map(|(name, bytes)| runs_from::runs(name, bytes))
                 .into(),
         );
         alone(move || {

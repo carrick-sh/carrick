@@ -320,7 +320,7 @@ pub struct LaunchSpec {
     /// Its descriptor 2.
     pub stderr: Stdio,
     /// The files that it starts with: a packed image, as `carrick-linux` makes them. Programs of the same file share it, and
-    /// none of them can change it. No Linux program finds it yet: that comes with the calls that open files.
+    /// none of them can change it. A Linux program is itself one of its files.
     ///
     /// The machine maps the file, and keeps it mapped until it stops, also after the last program of the image, and if the launch
     /// fails. All images of a machine have 16 GiB together.
