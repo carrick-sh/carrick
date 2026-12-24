@@ -516,7 +516,8 @@ impl<S: Sys> Files<S> {
     /// stretch took more than 130 ms.
     const IN_ONE_STRETCH: usize = 128;
     /// For each number that isn't free, from `first` up, in a hold of its own. After one stretch it says where the next one
-    /// begins, and until then its caller has to [`breathe`](carrick_kernel::Cx::breathe).
+    /// begins, and until then its caller has to [`breathe`](carrick_kernel::Cx::breathe), or to
+    /// [`pause`](carrick_kernel::LastOut::pauses) if it's the last thread of its process.
     fn walk<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -568,12 +569,13 @@ impl<S: Sys> Files<S> {
             ControlFlow::Continue(())
         })
     }
-    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
-    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
-        let all = self
-            .table
-            .with(at, |table, _| mem::replace(table, Table::new()));
-        drop(all)
+    /// For a process's last thread: its files go before its parent hears of its end, from this number up. It needs no memory.
+    /// Says where the next stretch begins.
+    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>, first: Fd) -> Option<Fd> {
+        self.walk(at, first, |table, fd| {
+            drop(table.take_out(fd));
+            ControlFlow::Continue(())
+        })
     }
 }
 /// Why nothing has changed.

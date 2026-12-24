@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Fd, Features, File, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, Doing, End, PersonalityName, StartError, must, stop, wrong};
@@ -302,14 +302,23 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             Status::try_from(end).ok(),
             "no Linux process ends like that",
         );
-        let (member, mut at) = (&self.family.member, last.at());
-        let somebody_hears = member.parent(&mut at).is_some();
+        let member = &self.family.member;
+        let somebody_hears = member.parent(&mut last.at()).is_some();
         if wrong!(StatusBeforeTheFiles) {
-            member.leaves(&mut at, how)
+            member.leaves(&mut last.at(), how)
         }
-        if !wrong!(AnEndLeavesFilesOpen) {
-            self.files.open.close_all(&mut at)
+        // It may have half a million, so others have a turn in between.
+        let mut left = (!wrong!(AnEndLeavesFilesOpen)).then_some(Fd::STDIN);
+        while let Some(first) = left {
+            left = self.files.open.close_all(&mut last.at(), first);
+            if left.is_some() && !wrong!(AnEndNeverPauses) {
+                last.pauses()
+            }
+            if wrong!(AnEndStopsAtItsFirstPause) {
+                break;
+            }
         }
+        let mut at = last.at();
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {

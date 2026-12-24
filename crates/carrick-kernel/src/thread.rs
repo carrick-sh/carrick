@@ -26,7 +26,7 @@ pub struct ThreadId(pub u64);
 pub struct Thread<S: Sys> {
     id: ThreadId,
     word: Word<S>,
-    kernel: &'static Kernel<S>,
+    pub(crate) kernel: &'static Kernel<S>,
     /// Only a thread that has one can make a [`Cx`].
     pub(crate) program: Option<Program<S>>,
     begin: Locked<NotYet<S>, ObjectL, S>,
@@ -240,6 +240,21 @@ pub struct Cx<'a, S: Sys> {
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
+impl<S: Sys> Kernel<S> {
+    /// The running thread is in the middle of something long. It does what others want of this CPU, looks at the clock, and
+    /// then others have a turn.
+    pub(crate) fn pauses(&self, at: &mut At<'_, Top>) {
+        if wrong!(LongLoopMissesTheAlarm) {
+            drain_here::<S>(&mut at.lend())
+        } else if !wrong!(LongLoopKeepsErrands) {
+            let (cpu, mut at) = ThisCpu::<S>::here(at);
+            cpu.catch_up(&mut at);
+        }
+        if !wrong!(LongLoopKeepsItsCpu) {
+            (self.sched.give_way)(at)
+        }
+    }
+}
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
         self.thread.kernel
@@ -281,15 +296,10 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at)
     }
-    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
-    /// also not for anybody who has a turn that others wait for.
+    /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
+    /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        if !wrong!(LongLoopKeepsErrands) {
-            drain_here::<S>(&mut self.at.lend())
-        }
-        if !wrong!(LongLoopKeepsItsCpu) {
-            self.give_way()
-        }
+        self.kernel().pauses(&mut self.at);
         if wrong!(LongLoopIsDeaf) {
             return Ok(());
         }
@@ -448,7 +458,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
         space.leave(thread, &mut at);
-        program.process.last_out(at, thread.id());
+        program.process.last_out(at, thread);
     }
 }
 

@@ -11,8 +11,9 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_file, linux_files, only_one_is_at, stop, with_a_fourth, with_a_third,
+        EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE, boot_with,
+        code, kill, launch, launch_as, linux_file, linux_files, only_one_is_at, stop,
+        with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -325,6 +326,18 @@ impl Family {
         self.0.push(Step::Load(at));
         let back = self.here().0 - WRONG.0;
         self.0.push(Step::Until { back, n: word })
+    }
+    /// Its input gets all these numbers too. They have to be free, and the first ones that are.
+    fn fills(&mut self, first: u32, last: u32) {
+        let next = self.here();
+        self.duplicates(0, first);
+        self.back(next, last)
+    }
+    /// Another number for this one, from `from` up.
+    fn duplicates(&mut self, fd: u32, from: u32) {
+        const F_DUPFD: u64 = 0;
+        self.0
+            .push(Step::Call([FCNTL, with_a_third(fd, from), F_DUPFD]))
     }
     /// A pipe, whose two numbers go there and have to be these.
     fn pipes(&mut self, at: u64, flags: u64, [out, into]: [u32; 2]) {
@@ -733,16 +746,30 @@ fn a_call_about_a_relative_is_unwritten() {
 /// rounds. There is no pipe here yet, so no program can ask both.
 #[test]
 fn a_childs_output_closes_beside_its_parent() {
+    closes_beside_its_parent("a_childs_output_closes_beside_its_parent", 1)
+}
+/// The same for a child with so many descriptors that its end closes them in several stretches. The output has the last number.
+#[test]
+fn the_last_of_many_closes_beside_the_parent() {
+    closes_beside_its_parent("the_last_of_many_closes_beside_the_parent", 304)
+}
+fn closes_beside_its_parent(name: &str, output: u32) {
     let mut all = Family::new();
     let child = all.here();
     all.comes_to(FIRST);
     all.ends();
     let begins = all.here();
+    if output != 1 {
+        all.fills(3, output - 1);
+        all.duplicates(1, output);
+        all.back(WRONG, output);
+        all.asks([CLOSE, 1, 0], ().into());
+    }
     all.forks(child, 2);
-    all.asks([CLOSE, 1, 0], ().into());
+    all.asks([CLOSE, output.into(), 0], ().into());
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_childs_output_closes_beside_its_parent", || {
+    alone(name, || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
         launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
@@ -767,6 +794,70 @@ fn a_childs_output_closes_beside_its_parent() {
         host.let_go_waker(childs);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. Its last one is a pipe's, and
+/// its parent waits for that. The end closes them in several stretches, and it looks at the clock after each. So the sleeper is
+/// ready first. If the end looked only once all are closed, the parent would be.
+#[test]
+fn an_end_with_many_files_looks_at_the_clock() {
+    const LAST: u32 = 302;
+    const ENDS: u64 = SECOND + 8;
+    let [reads, writes] = [LAST + 1, LAST + 2];
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.comes_to(ENDS);
+    all.ends();
+    let begins = all.here();
+    all.fills(3, LAST);
+    all.pipes(OWN + 16, 0, [reads, writes]);
+    all.forks(child, 2);
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [reads, 100], OWN + 32, bytes(0));
+    all.comes_to(SECOND);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("an_end_with_many_files_looks_at_the_clock", || {
+        let mut host = boot_with(1, RAM, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(at, Linux::default())?;
+                kinds.add(at, Sleeper::default())
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        host.stop_the_clock();
+        launch_as(
+            &mut host,
+            SLEEPER,
+            1,
+            [0; 3],
+            &code(&[Step::Load(HERE), LEAVE]),
+        );
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 2, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        // On its way from one place to the other it hears the host's last answer. After that nothing interrupts it, and it
+        // comes to its end without a look at the clock.
+        host.hold(ENDS);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, ENDS);
+        assert_eq!(slow.news, [(2, News::Loaded)], "the sleeper sleeps");
+        host.time_passes(HOUR);
+        host.hold(HERE);
+        host.hold(SECOND);
+        host.let_go(ENDS);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, HERE);
+        host.let_go(HERE);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        for job in [(1, EXITED), (2, EXITED)] {
+            assert!(slow.news.contains(&job), "it didn't end well: {job:?}")
+        }
         stop(host)
     })
 }

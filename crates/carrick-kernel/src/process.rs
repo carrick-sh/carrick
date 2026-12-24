@@ -151,9 +151,10 @@ impl<S: Sys> Process<S> {
         })?;
         (!self.container.has(at, thread)).then_some(thread)
     }
-    /// The last thread has let go of its space, and touches nothing of the process after this. `number` is what
-    /// the container knows it by.
-    pub(crate) fn last_out(&self, mut at: At<'_, Top>, number: ThreadId) {
+    /// The last thread has let go of its space, and touches nothing of the process after this. The container knows it by
+    /// that thread's number.
+    pub(crate) fn last_out(&self, mut at: At<'_, Top>, thread: &Thread<S>) {
+        let number = thread.id();
         // Before the container ends, because that would end this process too, if nobody had.
         let end = self.members.with(&mut at, |members, _| members.ending());
         // And this before anybody hears of the end, so that nobody can start anything beside it any more.
@@ -171,7 +172,12 @@ impl<S: Sys> Process<S> {
         if !wrong!(ThreadsErrandsWait) {
             drain_quietly::<S>(&mut at.lend())
         }
-        let mut last = LastOut { at, process: self };
+        let kernel = thread.kernel;
+        let mut last = LastOut {
+            at,
+            process: self,
+            kernel,
+        };
         self.role.ending(&mut last, end);
         let LastOut { mut at, .. } = last;
         if !wrong!(ClosedBesideErrands) {
@@ -527,10 +533,20 @@ impl<S: Sys> Loan<S> {
 pub struct LastOut<'a, S: Sys> {
     at: At<'a, Top>,
     process: &'a Process<S>,
+    kernel: &'static Kernel<S>,
 }
 impl<S: Sys> LastOut<'_, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
+    }
+    /// For long loops, as [`Cx::breathe`](crate::Cx::breathe) is. But no kill ends the loop: the process is over already, and
+    /// what is left of it has to go.
+    ///
+    /// The thread is [prompt](Thread::is_prompt), so of all that are ready it's the first again. If it went behind the others, the
+    /// end of a process would wait for whatever program computes, and that may be for ever. That can change once a program's
+    /// turn has an end (slice 4). Until then, other CPUs take whoever a pause has made ready.
+    pub fn pauses(&mut self) {
+        self.kernel.pauses(&mut self.at)
     }
 }
