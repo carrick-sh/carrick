@@ -510,7 +510,7 @@ impl<S: Sys> Files<S> {
 
 **The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. How long the lock is held with so many, and what may shorten that, is in #4652.
 
-*It has* `read`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
+*It has* `read`, `readv`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
 
 **A `writev` is one write,** as on Linux: up to 4,096 bytes lie side by side in the pipe, whoever else writes. So a `Transfer` can have several pieces. A write that mustn't wait (`O_NONBLOCK`) asks `Stream::write_at_once`, and answers EAGAIN if there is no room, or how much went in before. For another writer that copies just then it waits, as Linux does.
 
@@ -604,9 +604,10 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 **For slice 5: a stop must end the wait in the line,** as a signal does, and the program lines up again when it goes on. Otherwise a stopped program would be the first in line, and hold up those behind it. On Linux it holds up nobody. That is the rest of #4662.
 
-- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
-- `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. They come with the calls. Until then every pipe has 16 pages.
+- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread: another one could see the number, close it, and get it for a file of its own. So #4653, a number that is reserved first, has to come before `clone` makes threads.
+- `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. Not written yet, so they count as an unwritten case, and every pipe has 16 pages. `pages` asks for them.
 - `O_DIRECT` is an unwritten case.
+- **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
 
 *Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
 
@@ -621,7 +622,18 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 *Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request. That has no test yet (#4725), and it's only exact on one CPU. A turn wakes the other side before it's given back, so on several CPUs the woken one may find the turn taken and sleep once more.
 
-`the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does. A whole program that forks with a pipe comes with F4.
+`the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does.
+
+*Tests of the calls,* with whole programs on the fake CPU (`fake_linux.rs` in the ladder):
+
+- `a_child_reads_what_its_parent_writes`: a parent writes, its child reads and ends, and the parent finds the end.
+- `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
+- `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Without SIGPIPE, until 2.7.
+- `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
+- `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
+- `a_pipe_that_fails_leaves_no_number`.
+
+*Planted:* `ABadPlaceKeepsTheNumbers` and `PipeForgetsItsFlags`. On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2 and the pipe's size.
 
 *Done when* they pass, and the count holds a million times.
 

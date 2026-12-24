@@ -16,9 +16,6 @@ carrick_wire::mistakes! {
     /// Each piece of `writev`'s is a write of its own, so others' bytes may come in between.
     EachPieceIsAWrite => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
         says "with a full stream"];
-    /// Nobody asks whether a write may wait.
-    NonblockingWaits => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
-        says "with a full stream"];
     /// A program can write to what it has opened only for reading.
     AnyFileIsWritten => ["carrick-guest-linux calls::the_first_mistake_counts" says "Linux's order"];
 }

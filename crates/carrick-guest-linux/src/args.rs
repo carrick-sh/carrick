@@ -161,9 +161,9 @@ impl Argument<2> for GetrandomBuffer {
         at.buffer_of_getrandom(len)
     }
 }
-/// Where `writev`'s list is: [`Arg::pieces`].
-pub enum WritevPieces {}
-impl Argument<2> for WritevPieces {
+/// Where the list of `readv` and `writev` is: [`Arg::pieces`].
+pub enum PieceList {}
+impl Argument<2> for PieceList {
     type Read = Result<UserRange, Errno>;
     fn read([at, count]: [Arg; 2]) -> Self::Read {
         at.pieces(count)
@@ -356,9 +356,9 @@ fn as_far_as_it_goes<S: Sys, T: Record>(
     let done = done.map_err(|why| not_copied(cx, why));
     Ok(Copied { all, done })
 }
-/// The list of writev(2). The first piece that is wrong counts: if its length is negative, that is EINVAL, also if a later
+/// The list of readv(2) or writev(2). The first piece that is wrong counts: if its length is negative, that is EINVAL, also if a later
 /// piece isn't there. Linux 7.0 (x86-64) said so of 5112 lists that begin or end in a hole.
-pub(crate) fn list_of_writev<S: Sys>(
+pub(crate) fn list_of_pieces<S: Sys>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
 ) -> Result<Array<Iovec, S>, Early> {
@@ -499,7 +499,7 @@ impl Arg {
     pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {
         (self.0 != 0).then(|| self.place())
     }
-    /// Where the list of writev(2) is: so many [`Iovec`]s, one behind the other. [`pieces_of_writev`] is for what's in it.
+    /// Where the list of readv(2) or writev(2) is: so many [`Iovec`]s, one behind the other. [`pieces_of`] is for what's in it.
     /// More than 1024 are EINVAL, wherever they are. And if there are none, nobody looks at the address.
     pub fn pieces(self, count: Arg) -> Result<UserRange, Errno> {
         let count = count.read::<Many>(Errno::EINVAL)?;
@@ -547,7 +547,7 @@ impl Arg {
         self.any()
     }
 }
-/// The bytes that writev(2) writes, piece by piece, and no more than [`ByteCount::MAX`] of them.
+/// The bytes that readv(2) reads or writev(2) writes, piece by piece, and no more than [`ByteCount::MAX`] of them.
 ///
 /// **Never put the list on the stack.** It's up to 16 KiB, as much as a whole kernel stack. Copy it into a
 /// `carrick_mem::Array`, which takes its memory from the heap. And don't pass it in parts: Linux looks at all of it
@@ -556,7 +556,7 @@ impl Arg {
 /// 1. A negative length anywhere is EINVAL, whatever is wrong with an address.
 /// 2. Then each piece has to be in the user half with all of its length, or it's EFAULT. That goes for those behind the
 ///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
-pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
+pub fn pieces_of(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
     let len_of = |piece: &Iovec| left_in_memory(piece.len).0;
     if all.iter().any(|piece| is_negative(piece.len)) && !wrong!(ANegativePieceIsAFault) {
         return Err(Errno::EINVAL);
@@ -730,7 +730,7 @@ mod must_not_compile {
     /// }
     /// ```
     /// A [`Word`] can be read as often as one likes, so there is no way from it to a place. What a record points at is
-    /// for this file to say, as [`pieces_of_writev`](crate::pieces_of_writev) does.
+    /// for this file to say, as [`pieces_of`](crate::pieces_of) does.
     /// ```compile_fail,E0308
     /// use carrick_guest_linux::Arg;
     /// fn f(at: carrick_linux_abi::Word) { let _ = (Arg::from(at), Arg::from(at)); }

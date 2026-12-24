@@ -770,7 +770,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 `/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
 
-Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
+Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
 **The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first.
 

@@ -2,11 +2,14 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, Place, PlaceOrNull, PollList, ReadOrWriteBuffer,
-    args::{list, tell_what_poll_found},
+    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, Place, PlaceOrNull, PollList,
+    ReadOrWriteBuffer,
+    args::{list, list_of_pieces, tell_what_poll_found},
     arguments,
     descriptors::{Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
+    pieces_of,
+    write::split,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Stream};
@@ -15,9 +18,10 @@ use carrick_linux_abi::{
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
     ReadyCount, Rlimit, SignalSet, TimeSpec, Umask,
 };
-use carrick_mem::{Array, NoMemory, Pool, Ref, Sys};
+use carrick_mem::{Array, NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Top};
 use carrick_wire::wrong;
+use core::iter;
 
 /// How many descriptors a process may have: `RLIMIT_NOFILE`. 2.4 gives each process limits of its own, with `prlimit64`.
 /// These are the ones that the records in `carrick-ladder/native` were taken with.
@@ -76,18 +80,58 @@ pub(crate) fn read<S: Sys>(
     me: &LinuxThread<S>,
     args: ReadArgs,
 ) -> Result<ByteCount, Early> {
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    if !file.access().reads() {
-        return Err(Errno::EBADF.into());
+    let file = to_read(cx, me, args.fd.read()?)?;
+    let (all, _) = split(args.to.read()?, ByteCount::MAX);
+    take(cx, &file, all.len(), iter::once(all))
+}
+arguments! {
+    pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
+}
+/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order.
+pub(crate) fn readv<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ReadvArgs,
+) -> Result<ByteCount, Early> {
+    let file = to_read(cx, me, args.fd.read()?)?;
+    let at = args.list.read()?;
+    let all = list_of_pieces(cx, at)?;
+    let len = pieces_of(&all)?.map(UserRange::len).sum();
+    take(cx, &file, len, pieces_of(&all)?)
+}
+/// EBADF if it isn't open for reading.
+fn to_read<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    fd: Fd,
+) -> Result<Ref<OpenFile<S>>, Errno> {
+    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    if file.access().reads() {
+        Ok(file)
+    } else {
+        Err(Errno::EBADF)
     }
-    args.to.read()?;
+}
+/// What there is now, into one buffer behind the other, and at most `len` bytes. If there's nothing, it waits.
+///
+/// Bare: a count of bytes.
+fn take<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    file: &OpenFile<S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange>,
+) -> Result<ByteCount, Early> {
+    let until = file.waits(&mut cx.at);
     match file.what() {
         // Its end, before the first byte. So it never looks at the buffer's bytes.
         What::Null => Ok(ByteCount::capped(0)),
-        // Slice 3: standard input.
-        What::Stream(_) => Err(Early::Unwritten),
-        // 2.5: `pipe2` and this come together. `access` has said already that nobody reads a writing end.
-        What::Reading(_) | What::Writing(_) => Err(Early::Unwritten),
+        What::Reading(end) => {
+            let mut to = Transfer::of_pieces(&cx.space, buffers, len);
+            let got = end.read(&mut cx.at, &cx.me, &mut to, until);
+            got.map(ByteCount::capped).map_err(|why| why.early(cx))
+        }
+        // Slice 3: standard input. A writing end is never open for reading.
+        What::Stream(_) | What::Writing(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -198,7 +242,7 @@ fn dup_over<S: Sys>(
     Ok(open.dup_over(&mut cx.at, old, new, OPEN_FILES.soft, closes)?)
 }
 /// The free numbers from there up.
-fn from(from: Fd) -> Numbers {
+pub(crate) fn from(from: Fd) -> Numbers {
     let below = OPEN_FILES.soft;
     Numbers { from, below }
 }

@@ -21,9 +21,9 @@ const LIMIT: Duration = Duration::from_secs(120);
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
-fn machine(cpus: u32) -> Machine {
+fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
+    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
     machine.start(LIMIT / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
@@ -40,7 +40,10 @@ fn case(name: &str) -> &'static Case {
 }
 /// A machine's whole life with this one program in it, which does what it does on Linux.
 fn as_on_linux(cpus: u32, case: &Case) -> Counts {
-    let machine = machine(cpus);
+    as_on_linux_with(cpus, 64 << 20, case)
+}
+fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
+    let machine = machine(cpus, memory);
     let running = machine
         .run(launch(case.spec(), case.args))
         .expect("a launch");
@@ -147,6 +150,20 @@ fn programs_that_only_need_children() {
         for name in ["forks", "kills-fault", "subshell", "inherits"] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
+            }
+        }
+    })
+}
+/// The first ones that talk to their children. In `pingpong` a byte goes to a child and back 120,000 times, and the child ends when
+/// its parent closes the pipe. In `thousand` as many children sleep in a `read` at once, until their parent lets them go.
+#[test]
+fn programs_that_talk_through_pipes() {
+    alone(|| {
+        for name in ["pingpong", "thousand"] {
+            for cpus in [1, 2] {
+                let counts = as_on_linux_with(cpus, 512 << 20, case(name));
+                let unknown = counts.kernel[Count::UnknownCall as usize];
+                assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
             }
         }
     })

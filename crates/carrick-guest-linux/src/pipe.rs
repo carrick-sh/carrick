@@ -21,12 +21,17 @@
 //! `model.rs` tries this in every order. `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
     CpuOf, LinuxRegs, Place, arguments,
+    descriptors::{FileFlags, OpenFile, What},
+    files,
     linux::{Early, LinuxThread},
+    write,
 };
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, StreamEnd};
-use carrick_linux_abi::{Cpu, Errno, FdWord, PipeFlags, PollEvent, PollEvents};
-use carrick_mem::{AccessError, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer};
+use carrick_linux_abi::{
+    Access, CloseOnExec, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PollEvent, PollEvents,
+};
+use carrick_mem::{AccessError, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, PositionL,
     SizeL, State, Top, Until,
@@ -285,7 +290,7 @@ impl<S: Sys> Ring<S> {
         &mut self,
         at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
-        to: &mut Transfer<'_, S>,
+        to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
     ) -> Result<(), PipeEnd> {
         while to.left() > 0
@@ -311,7 +316,7 @@ impl<S: Sys> Ring<S> {
         &mut self,
         at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
-        from: &mut Transfer<'_, S>,
+        from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
     ) -> Result<(), PipeEnd> {
         // What is no whole page goes first, if it can go into the last one.
@@ -368,6 +373,15 @@ impl From<NoMemory> for PipeEnd {
         Errno::ENOMEM.into()
     }
 }
+impl PipeEnd {
+    /// What the call answers. If the program has no memory for its own buffer, this ends it.
+    pub(crate) fn early<S: Sys>(self, cx: &mut Cx<'_, S>) -> Early {
+        match self {
+            PipeEnd::Refused(why) => why.into(),
+            PipeEnd::Ended(why) => write::early(cx, why),
+        }
+    }
+}
 /// Whoever asks for the rest hears why there wasn't more. But a program that has to end hears no count, or it would go on.
 ///
 /// Bare: a count of bytes.
@@ -397,7 +411,7 @@ impl<S: Sys> Reading<S> {
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        to: &mut Transfer<'_, S>,
+        to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         until: Option<Until>,
     ) -> Result<usize, PipeEnd> {
         let (pipe, mut done) = (&*self.0, 0);
@@ -448,7 +462,7 @@ impl<S: Sys> Writing<S> {
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        from: &mut Transfer<'_, S>,
+        from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         until: Option<Until>,
     ) -> Result<usize, PipeEnd> {
         let (pipe, mut done) = (&*self.0, 0);
@@ -487,34 +501,80 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    pub(crate) unwritten struct PipeArgs {
+    pub(crate) struct PipeArgs {
         to: Place<[FdWord; 2]>,
     }
 }
-/// pipe(2)
+/// pipe(2). The same as `pipe2` without a flag.
 pub(crate) fn pipe<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: PipeArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PipeArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    new_pipe(
+        cx,
+        me,
+        args.to.read(),
+        CloseOnExec(false),
+        FileFlags::default(),
+    )
 }
 arguments! {
-    pub(crate) unwritten struct Pipe2Args<C: Cpu> {
+    pub(crate) struct Pipe2Args<C: Cpu> {
         to: Place<[FdWord; 2]>,
         flags: PipeFlags<C> | EINVAL,
     }
 }
 /// pipe2(2). Linux's order: the flags (EINVAL), whether two descriptors are free (EMFILE), then the place (EFAULT).
 pub(crate) fn pipe2<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: Pipe2Args<CpuOf<S>>,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Pipe2Args<CpuOf<S>>,
 ) -> Result<(), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    Err(Early::Unwritten)
+    let flags = args.flags.read()?.flags();
+    // A pipe of packets.
+    if flags.has(OpenFlag::DIRECT) {
+        return Err(Early::Unwritten);
+    }
+    let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
+    let both = FileFlags {
+        nonblocking: flags.has(OpenFlag::NONBLOCK) && !wrong!(PipeForgetsItsFlags),
+        ..FileFlags::default()
+    };
+    new_pipe(cx, me, args.to.read(), closes, both)
+}
+/// Both descriptors or none. If the second one can't be, the first is closed again. Another thread could see it meanwhile,
+/// close it and get the number for a file of its own, so this has to change before a process has two of them (#4653).
+fn new_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: Place<[FdWord; 2]>,
+    closes: CloseOnExec,
+    both: FileFlags,
+) -> Result<(), Early> {
+    let (linux, open) = (me.process.linux, &me.process.files.open);
+    let (reading, writing) = linux.pipes.open(&mut cx.at)?;
+    let mut end = |what, access| {
+        let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
+        file.change_flags(&mut cx.at, |flags| *flags = both);
+        Ok::<_, Early>(open.open(&mut cx.at, file, files::from(Fd::STDIN), closes)?)
+    };
+    let first = end(What::Reading(reading), Access::Read)?;
+    let second = end(What::Writing(writing), Access::Write);
+    let done = second.and_then(|second| {
+        let put = to.put(cx, [first, second].map(FdWord::from));
+        if put.is_err() && !wrong!(ABadPlaceKeepsTheNumbers) {
+            open.close(&mut cx.at, second)?
+        }
+        Ok(put?)
+    });
+    if done.is_err() && !wrong!(ABadPlaceKeepsTheNumbers) {
+        open.close(&mut cx.at, first)?
+    }
+    done
 }
 
 #[cfg(test)]

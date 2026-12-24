@@ -16,7 +16,7 @@ use carrick_ladder::{
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Answer, CloseOnExec, Errno, Fd, Features, LINUX};
+use carrick_linux_abi::{Answer, ByteCount, CloseOnExec, Errno, Fd, Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, News, PersonalityName, StartError};
@@ -122,14 +122,19 @@ fn program(steps: &[Step], begins: u64) -> Vec<u8> {
     ];
     linux_program(Features::default(), &parts, AT + begins * Step::LEN)
 }
+const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
+const READV: u64 = 19;
+const WRITEV: u64 = 20;
+const DUP: u64 = 32;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
 const FCNTL: u64 = 72;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
 const DUP3: u64 = 292;
+const PIPE2: u64 = 293;
 const SIGCHLD: u64 = 17;
 const SIGKILL: u64 = 9;
 
@@ -263,6 +268,28 @@ impl Family {
         let back = self.here().0 - WRONG.0;
         let n = u64::MAX << 32;
         self.0.push(Step::Until { back, n })
+    }
+    /// This word has to be there.
+    fn finds(&mut self, at: u64, word: u64) {
+        self.0.push(Step::Load(at));
+        let back = self.here().0 - WRONG.0;
+        self.0.push(Step::Until { back, n: word })
+    }
+    /// A pipe, whose two numbers go there and have to be these.
+    fn pipes(&mut self, at: u64, flags: u64, [out, into]: [u32; 2]) {
+        self.asks([PIPE2, at, flags], ().into());
+        self.finds(at, with_a_third(out, into))
+    }
+    /// Puts a list for `readv` or `writev` there: where each piece is, and how long.
+    fn lists(&mut self, at: u64, pieces: &[(u64, u64)]) {
+        for (n, &(piece, len)) in (0..).zip(pieces) {
+            self.0.push(Step::Store(at + 16 * n, piece));
+            self.0.push(Step::Store(at + 16 * n + 8, len));
+        }
+    }
+    /// It moves so many bytes between the pipe and this place.
+    fn moves(&mut self, call: u64, [fd, len]: [u32; 2], at: u64, answer: Answer) {
+        self.asks([call, with_a_third(fd, len), at], answer)
     }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
@@ -454,6 +481,208 @@ fn a_childs_output_closes_beside_its_parent() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
+    })
+}
+fn bytes(n: usize) -> Answer {
+    ByteCount::capped(n).into()
+}
+const THERE_AND_BACK: [[u32; 2]; 2] = [[3, 4], [5, 6]];
+/// Two pipes, and a child that has all four ends as well. Each of the two closes what it doesn't need. The parent writes, the
+/// child reads and ends, and the parent finds the end of the other pipe: pipe(7), and what a shell does all day.
+///
+/// The child sleeps before there is a byte, and the parent sleeps until the child has gone.
+#[test]
+fn a_child_reads_what_its_parent_writes() {
+    const WORD: u64 = 0x1234_5678_9abc_def0;
+    const LEN: u32 = 8;
+    let [there, back] = THERE_AND_BACK;
+    let (place, buffer) = (OWN + 16, OWN + 24);
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, there[1].into(), 0], ().into());
+    all.asks([CLOSE, back[0].into(), 0], ().into());
+    all.moves(READ, [there[0], LEN], place, bytes(8));
+    all.finds(place, WORD);
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, there);
+    all.pipes(OWN + 8, 0, back);
+    all.forks(child, 2);
+    all.asks([CLOSE, there[0].into(), 0], ().into());
+    all.asks([CLOSE, back[1].into(), 0], ().into());
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(place, WORD));
+    all.moves(WRITE, [there[1], LEN], place, bytes(8));
+    all.moves(READ, [back[0], LEN], buffer, bytes(0));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_child_reads_what_its_parent_writes", || {
+        in_this_order(all, begins, &[SECOND, FIRST])
+    })
+}
+/// The end comes when nobody has a writing end any more, and a fork makes one more owner. The parent has closed its own, and
+/// reads what its child has left. Then it sleeps, because another child has that end too, and does nothing with it.
+#[test]
+fn the_last_of_two_children_ends_a_pipe() {
+    let mut all = Family::new();
+    let writes = all.here();
+    all.0.push(Step::Store(OWN, 7));
+    all.moves(WRITE, [4, 8], OWN, bytes(8));
+    all.ends();
+    let only_has_it = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(only_has_it, 2);
+    all.forks(writes, 3);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.waits_for_a_good_one(3);
+    all.moves(READ, [3, 100], OWN + 16, bytes(8));
+    all.finds(OWN + 16, 7);
+    all.moves(READ, [3, 100], OWN + 16, bytes(0));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("the_last_of_two_children_ends_a_pipe", || {
+        in_this_order(all, begins, &[FIRST])
+    })
+}
+/// One page more than a pipe holds: the same page again and again.
+const TOO_MANY: usize = 17;
+const FULL: usize = 16 * PAGE;
+const PAGES: u64 = OWN + 0x100;
+/// A child has filled the pipe and sleeps, and then its only reader closes it. The child hears how much went in, and only its
+/// next write is refused: write(2). SIGPIPE will come with both, in 2.7.
+#[test]
+fn a_writer_hears_how_much_went_in() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 3, 0], ().into());
+    all.lists(PAGES, &[(OWN, PAGE as u64); TOO_MANY]);
+    all.moves(WRITEV, [4, TOO_MANY as u32], PAGES, bytes(FULL));
+    all.moves(WRITE, [4, 1], OWN, Errno::EPIPE.into());
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.comes_to(FIRST);
+    all.asks([CLOSE, 3, 0], ().into());
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_writer_hears_how_much_went_in", || {
+        in_this_order(all, begins, &[FIRST])
+    })
+}
+/// One child sleeps in an empty pipe and one in a full pipe, and their parent sleeps in a wait. Everybody has all four ends, so
+/// nothing in the container can ever wake one of them. The host's kill does.
+#[test]
+fn a_kill_finds_who_sleeps_at_a_pipe() {
+    let mut all = Family::new();
+    let reads = all.here();
+    all.0.push(Step::Call([READ, with_a_third(3, 1), OWN]));
+    all.ends();
+    let writes = all.here();
+    all.lists(PAGES, &[(OWN, PAGE as u64); TOO_MANY]);
+    all.0.push(Step::Call([
+        WRITEV,
+        with_a_third(6, TOO_MANY as u32),
+        PAGES,
+    ]));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.pipes(OWN, 0, [5, 6]);
+    all.forks(reads, 2);
+    all.forks(writes, 3);
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    all.ends();
+    alone("a_kill_finds_who_sleeps_at_a_pipe", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded)], "all three sleep");
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// Nobody takes any order into account here: one process does all of it, and has to end well.
+fn does(family: Family, begins: Begin, what: &str) {
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{what}");
+    stop(host)
+}
+/// `pages` in `programs` has real Linux's answers: the flags come first, then the numbers, and then the place. Whatever is
+/// wrong, no number is taken in the end.
+#[test]
+fn a_pipe_that_fails_leaves_no_number() {
+    const NOWHERE: u64 = 8;
+    const HALF: u64 = OWN + PAGE as u64 - 4;
+    const LAST: u32 = 1023;
+    let fd = |n: u32| Fd::new(n.into()).expect("a descriptor");
+    let mut all = Family::new();
+    let begins = all.here();
+    all.asks([PIPE2, NOWHERE, 1], Errno::EINVAL.into());
+    all.asks([PIPE2, NOWHERE, 0], Errno::EFAULT.into());
+    all.asks([PIPE2, HALF, 0], Errno::EFAULT.into());
+    all.asks([DUP, 0, 0], fd(3).into());
+    // All of them, and then one is free.
+    all.0.push(Step::Call([DUP, 0, 0]));
+    let none = Answer::from(Errno::EMFILE).register();
+    all.0.push(Step::Until { back: 1, n: none });
+    all.asks([CLOSE, LAST.into(), 0], ().into());
+    all.asks([PIPE2, OWN, 0], Errno::EMFILE.into());
+    all.asks([PIPE2, NOWHERE, 0], Errno::EMFILE.into());
+    all.asks([DUP, 0, 0], fd(LAST).into());
+    all.ends();
+    alone("a_pipe_that_fails_leaves_no_number", || {
+        does(all, begins, "nobody has a number")
+    })
+}
+/// `writev` writes one piece behind the other, and `readv` fills one buffer after the other. The ends never wait, because
+/// `pipe2` has said so for both, and each can only do one thing.
+#[test]
+fn one_read_fills_many_buffers() {
+    const NONBLOCK: u32 = 0o4000;
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const LIST: u64 = OWN + 0x100;
+    const TO: u64 = OWN + 0x200;
+    const GET_MARK: u64 = 1;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, (NONBLOCK | CLOSES_ON_EXEC).into(), [3, 4]);
+    for end in [3, 4] {
+        all.asks([FCNTL, end, GET_MARK], CloseOnExec(true).into())
+    }
+    all.moves(READ, [3, 8], TO, Errno::EAGAIN.into());
+    all.0.push(Step::Store(OWN + 16, 0x1111_1111_2222_2222));
+    all.0.push(Step::Store(OWN + 32, 0x3333_3333_4444_4444));
+    all.lists(LIST, &[(OWN + 16, 8), (0, 0), (OWN + 32, 8)]);
+    all.moves(WRITEV, [4, 3], LIST, bytes(16));
+    // The last one has more room than there are bytes.
+    all.lists(LIST, &[(TO, 4), (TO + 8, 8), (TO + 24, 100)]);
+    all.moves(READV, [3, 3], LIST, bytes(16));
+    all.finds(TO, 0x2222_2222);
+    all.finds(TO + 8, 0x4444_4444_1111_1111);
+    all.finds(TO + 24, 0x3333_3333);
+    all.moves(READV, [3, 3], LIST, Errno::EAGAIN.into());
+    all.moves(READV, [4, 3], LIST, Errno::EBADF.into());
+    all.moves(WRITEV, [3, 3], LIST, Errno::EBADF.into());
+    all.moves(READV, [3, 1025], LIST, Errno::EINVAL.into());
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READV, [3, 3], LIST, bytes(0));
+    all.ends();
+    alone("one_read_fills_many_buffers", || {
+        does(
+            all,
+            begins,
+            "how one process with both ends of a pipe ended",
+        )
     })
 }
 /// There is nothing at the place for the status, or only its first half is there. The wait answers EFAULT, and the child has been

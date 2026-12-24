@@ -45,4 +45,7 @@ carrick_wire::mistakes! {
     /// `close_range` closes at once what should only close on exec.
     CloseRangeAlwaysCloses => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
         says "on exec"];
+    /// Nobody asks whether a write may wait.
+    NonblockingWaits => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
+        says "with a full stream"];
 }

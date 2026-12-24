@@ -1,7 +1,7 @@
 //! What a program passes in its registers, and what we make of it. The numbers and the answers are those of
 //! `edges` and `limits` in the ladder, which run on real Linux on both CPUs.
 use carrick_arch::{UserRegs, UserVa};
-use carrick_guest_linux::{Arg, Argument, Dup3Fds, LinuxRegs, pieces_of_writev};
+use carrick_guest_linux::{Arg, Argument, Dup3Fds, LinuxRegs, pieces_of};
 use carrick_linux_abi::{
     Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Feature, FromArg, Iovec, Limit, OpenFlag,
     OpenFlags, Pid, PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64,
@@ -104,7 +104,7 @@ const SLICE: [&str; 3] = [
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list rseq prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
      rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
-    "fork pipe tkill get_robust_list close_range",
+    "fork pipe tkill get_robust_list close_range readv",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];
@@ -125,7 +125,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (42, 37));
+    assert_eq!((slice.len(), on_arm.len()), (43, 38));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();
@@ -378,7 +378,7 @@ fn writev_looks_at_all_its_pieces_first() {
             len: Word::from(len),
         };
         let all: Vec<_> = pieces.iter().map(of).collect();
-        let got = pieces_of_writev(&all).map(|parts| parts.collect::<Vec<_>>());
+        let got = pieces_of(&all).map(|parts| parts.collect::<Vec<_>>());
         let range = |&(from, len): &(u64, u64)| range_of(from, len as usize).unwrap();
         let want = want.map(|parts| parts.iter().map(range).collect::<Vec<_>>());
         assert_eq!(got, want, "{what}: {pieces:x?}");
