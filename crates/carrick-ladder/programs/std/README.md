@@ -1,6 +1,6 @@
 # Slice 2's programs from the old carrick
 
-The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slice-3s). Their comments still speak of the old carrick, because each was written for a mistake that it had.
+The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `docs/design/linux-tests.md` gives 36 of them to slice 2, and these are those, from `old` at 0dca8939e7. Some of a later slice are here too, and they are [only recorded](#only-recorded-slices-3-and-5). Their comments still speak of the old carrick, because each was written for a mistake that it had.
 
 `src/bin/` has one program in each file, and `src/lib.rs` has what several need. What real Linux says to each is in `../../native`.
 
@@ -15,7 +15,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 `execpermitchurn` calls `execve` only if it finds `EXECPERMITCHURN_MODE=execve` in its environment. So it has two cases, with that and without.
 
-## Only recorded: slice 3's
+## Only recorded: slices 3 and 5
 
 **Nobody has run these on carrick, and most of them can't run there yet.** We only have what real Linux says to each, in `../../native/recorded-only`, so that the slice finds its yardstick ready. `../../src/early.rs` has the list. When the slice begins, its programs move from there to the list of what must pass, and their records move too.
 
@@ -32,6 +32,14 @@ Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.a
 - **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`, `closedstdio` wants EBADF from `isatty`, and `selfhostnameresolve` wants 127.0.1.1.** They took every number that is no error, every error, and every address.
 - **`accessx` and `prctldumpable` have Linux's answers in their comments.** Their code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
+
+Slice 5 has 118. 40 are left out, to be written anew from the manual pages, and `../../src/early.rs` names them. The second part, 21 programs, is in `../std-slice5b.x86_64.tar.xz` and `../std-slice5b.aarch64.tar.xz`: waits for files, `epoll` above all, and the clocks. What we changed:
+
+- **No wait has a limit, and none may take "at most" some time.** How long a wait lasts beyond what was asked depends on what else the computer does. A wait may still not be too short. This is in most of them, above all in `epollzonetimeout` and `pollevent`.
+- **The signal comes again and again** where it has to end a wait: `blockingpipewrite` and `epollzoneeintr`. A single one may come before the wait begins.
+- **In `epollstopcont` a child waits, and not the program itself.** Nobody inside a container can stop its process 1. The program sees the stop and the going on with `waitpid`, and does both until the wait ends. Linux ends `epoll_wait` with EINTR then, although no handler ran. A `read` from a pipe goes on.
+- **`epollstopcont` and `pollevent` print what a call answered,** where they said only that it was fine.
+- **`ringclockchild` makes the calls itself.** The C library may read the clocks without the kernel.
 
 ## What a record is worth
 
