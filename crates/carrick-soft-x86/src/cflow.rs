@@ -1,7 +1,8 @@
 //! Control-flow resolution (`jmp`, `jcc`, `loop*`, `call`, `ret`) over [`SoftMmuMemory`].
 
-use iced_x86::{Code, ConditionCode, Instruction, OpKind, Register};
+use iced_x86::{Code, ConditionCode, Instruction, OpKind};
 
+use crate::address::Linear;
 use crate::context::{SoftCpuContext, X86Exception, reg};
 use crate::decode::{CflowKind, gpr_index};
 use crate::mmu::{
@@ -41,52 +42,13 @@ pub const fn eval_cc(cc: ConditionCode, rflags: u64) -> bool {
     }
 }
 
-/// Compute the effective 64-bit guest virtual address of `insn`'s memory operand.
-#[must_use]
-pub fn compute_effective_va(insn: &Instruction, ctx: &SoftCpuContext) -> u64 {
-    let mut addr = if insn.is_ip_rel_memory_operand() {
-        insn.ip_rel_memory_address()
-    } else {
-        let (base_reg, index_reg) = (insn.memory_base(), insn.memory_index());
-        let base_val = read_addr_reg(base_reg, ctx);
-        let index_val =
-            read_addr_reg(index_reg, ctx).wrapping_mul(u64::from(insn.memory_index_scale()));
-        let raw = base_val
-            .wrapping_add(index_val)
-            .wrapping_add(insn.memory_displacement64());
-        if base_reg.size() == 4 || index_reg.size() == 4 {
-            raw & 0xffff_ffff
-        } else {
-            raw
-        }
-    };
-    match insn.segment_prefix() {
-        Register::FS => addr = addr.wrapping_add(ctx.fs_base()),
-        Register::GS => addr = addr.wrapping_add(ctx.gs_base()),
-        _ => {}
-    }
-    addr
-}
-
-fn read_addr_reg(r: Register, ctx: &SoftCpuContext) -> u64 {
-    gpr_index(r).map_or(0, |idx| {
-        if r.size() == 4 {
-            ctx.gpr[idx] & 0xffff_ffff
-        } else {
-            ctx.gpr[idx]
-        }
-    })
-}
-
 fn read_u64_checked<M: SoftMmuMemory>(
-    va: u64,
+    at: Linear,
     insn_va: u64,
     ctx: &mut SoftCpuContext,
     mem: &mut M,
 ) -> Result<u64, X86Exception> {
-    if !is_canonical_va(va) || !is_canonical_va(va.wrapping_add(7)) {
-        return Err(X86Exception::general_protection(insn_va, 0));
-    }
+    let va = at.checked(8, insn_va)?;
     let mut buf = [0u8; 8];
     read_guest_bytes(ctx, mem, va, &mut buf, SoftAccessKind::Read)
         .map_err(|fault| fault.exception(insn_va))?;
@@ -95,15 +57,13 @@ fn read_u64_checked<M: SoftMmuMemory>(
 }
 
 fn write_u64_checked<M: SoftMmuMemory>(
-    va: u64,
+    at: Linear,
     val: u64,
     insn_va: u64,
     ctx: &mut SoftCpuContext,
     mem: &mut M,
 ) -> Result<(), X86Exception> {
-    if !is_canonical_va(va) || !is_canonical_va(va.wrapping_add(7)) {
-        return Err(X86Exception::general_protection(insn_va, 0));
-    }
+    let va = at.checked(8, insn_va)?;
     crate::mmu::check_guest_alignment(ctx, mem, va, 8, 8, SoftAccessKind::Write, insn_va)?;
     write_guest_bytes(ctx, mem, va, &val.to_le_bytes()).map_err(|fault| fault.exception(insn_va))
 }
@@ -118,7 +78,7 @@ fn read_indirect_target<M: SoftMmuMemory>(
         OpKind::Register => gpr_index(insn.op0_register())
             .map(|idx| ctx.gpr[idx])
             .ok_or_else(|| X86Exception::invalid_opcode(insn_va)),
-        OpKind::Memory => read_u64_checked(compute_effective_va(insn, ctx), insn_va, ctx, mem),
+        OpKind::Memory => read_u64_checked(Linear::of(insn, ctx), insn_va, ctx, mem),
         _ => Err(X86Exception::invalid_opcode(insn_va)),
     }
 }
@@ -168,14 +128,14 @@ pub fn resolve_cflow<M: SoftMmuMemory>(
                 return Err(X86Exception::general_protection(insn_va, 0));
             }
             let new_rsp = ctx.gpr[reg::RSP].wrapping_sub(8);
-            write_u64_checked(new_rsp, return_va, insn_va, ctx, mem)?;
+            write_u64_checked(Linear::stack(new_rsp), return_va, insn_va, ctx, mem)?;
             ctx.gpr[reg::RSP] = new_rsp;
             ctx.rip = dest;
             Ok(dest)
         }
         CflowKind::Return { pop_bytes } => {
             let old_rsp = ctx.gpr[reg::RSP];
-            let target = read_u64_checked(old_rsp, insn_va, ctx, mem)?;
+            let target = read_u64_checked(Linear::stack(old_rsp), insn_va, ctx, mem)?;
             if !is_canonical_va(target) {
                 return Err(X86Exception::general_protection(insn_va, 0));
             }

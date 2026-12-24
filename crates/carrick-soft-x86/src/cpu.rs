@@ -18,10 +18,11 @@ use std::mem::offset_of;
 use std::sync::atomic::{Ordering::SeqCst, fence};
 
 use crate::GuestCpuidView;
+use crate::address::Linear;
 #[cfg(test)]
 use crate::block::PlannedBlock;
 use crate::block::{BlockExit, BlockFetchFault, KeptPlan, plan_block_from_memory};
-use crate::cflow::{compute_effective_va, resolve_cflow};
+use crate::cflow::resolve_cflow;
 use crate::context::{
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_RESTART, EXIT_REASON_SENSITIVE,
     EXIT_REASON_SYSCALL, GUEST_MXCSR_MASK, GatewayTrampolines, HostCode, SoftCpuContext,
@@ -30,9 +31,7 @@ use crate::context::{
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{Lacking, SensitiveOp};
 use crate::emit::{ChainEmit, EmitError, emit_block_chained};
-use crate::mmu::{
-    SoftAccessKind, SoftMmuMemory, is_canonical_va, read_guest_bytes, write_guest_bytes,
-};
+use crate::mmu::{SoftAccessKind, SoftMmuMemory, read_guest_bytes, write_guest_bytes};
 use crate::msr::EFER_SCE;
 use crate::privileged::{PrivilegedOutcome, emulate_sensitive_op};
 
@@ -1626,10 +1625,10 @@ impl Engine<'_> {
                         if (self.ctx.cr0 & (1 << 3)) != 0 {
                             return self.raise(X86Exception::device_not_available(va));
                         }
-                        let ea = compute_effective_va(raw, self.ctx);
-                        if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(3)) {
-                            return self.raise(X86Exception::general_protection(va, 0));
-                        }
+                        let ea = match Linear::of(raw, self.ctx).checked(4, va) {
+                            Ok(ea) => ea,
+                            Err(exc) => return self.raise(exc),
+                        };
                         if let Err(exc) = crate::mmu::check_guest_alignment(
                             self.ctx,
                             mem,
@@ -1745,13 +1744,11 @@ fn emulate_xstate<M: SoftMmuMemory>(
     }
     let save = !matches!(op, SensitiveOp::Fxrstor | SensitiveOp::Xrstor);
     let compact = op == SensitiveOp::Xsavec;
-    let ea = compute_effective_va(insn, ctx);
-    if ea & (if ext { 63 } else { 15 }) != 0
-        || !is_canonical_va(ea)
-        || !is_canonical_va(ea.wrapping_add(if ext { 575 } else { 511 }))
-    {
+    let at = Linear::of(insn, ctx);
+    if at.number() & (if ext { 63 } else { 15 }) != 0 {
         return Err(X86Exception::general_protection(ip, 0));
     }
+    let ea = at.checked(if ext { 576 } else { 512 }, ip)?;
     let request = if ext {
         ((ctx.gpr[reg::RAX] as u32 as u64) | ((ctx.gpr[reg::RDX] as u32 as u64) << 32))
             & ctx.xcr0
@@ -1859,15 +1856,10 @@ fn emulate_xstate<M: SoftMmuMemory>(
                 area[start..end].copy_from_slice(&legacy.0[start..end]);
             }
             // Validate every touched page before publishing any component.
-            if !is_canonical_va(ea.wrapping_add((end - 1) as u64)) {
-                return Err(X86Exception::general_protection(ip, 0));
-            }
+            at.plus(start as u64).checked(end - start, ip)?;
             let mut off = start;
             while off < end {
                 let va = ea.wrapping_add(off as u64);
-                if !is_canonical_va(va) {
-                    return Err(X86Exception::general_protection(ip, 0));
-                }
                 crate::mmu::translate_va(ctx, mem, va, SoftAccessKind::Write)
                     .map_err(|pf| X86Exception::page_fault(ip, pf.error_code, pf.cr2))?;
                 off += (4096 - (va as usize & 4095)).min(end - off);
@@ -1879,10 +1871,7 @@ fn emulate_xstate<M: SoftMmuMemory>(
         }
     } else {
         for &(start, end) in &ranges {
-            let va = ea.wrapping_add(start as u64);
-            if !is_canonical_va(va) || !is_canonical_va(ea.wrapping_add((end - 1) as u64)) {
-                return Err(X86Exception::general_protection(ip, 0));
-            }
+            let va = at.plus(start as u64).checked(end - start, ip)?;
             read_guest_bytes(ctx, mem, va, &mut area[start..end], SoftAccessKind::Read)
                 .map_err(fault)?;
         }
@@ -2004,10 +1993,7 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
         (94, true) | (14, false) => 14,
         _ => return Err(X86Exception::invalid_opcode(ip)),
     };
-    let ea = compute_effective_va(insn, ctx);
-    if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add((size - 1) as u64)) {
-        return Err(X86Exception::general_protection(ip, 0));
-    }
+    let ea = Linear::of(insn, ctx).checked(size, ip)?;
     let save = matches!(op, SensitiveOp::Fnsave | SensitiveOp::Fnstenv);
     crate::mmu::check_guest_alignment(
         ctx,

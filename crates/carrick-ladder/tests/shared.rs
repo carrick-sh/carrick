@@ -82,6 +82,10 @@ fn parent_and_child_write_at_once() {
     passes("parent_and_child_write_at_once", 5_000);
 }
 #[test]
+fn whoever_writes_first_copies() {
+    passes("whoever_writes_first_copies", 2_000);
+}
+#[test]
 fn a_fork_beside_a_copy() {
     passes("a_fork_beside_a_copy", 5_000);
 }
