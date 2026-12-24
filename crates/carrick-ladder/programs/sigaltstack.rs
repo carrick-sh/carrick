@@ -465,6 +465,7 @@ fn main(start: Start) {
             addresses();
         }
         b"handler" => {
+            no_core_dumps();
             in_a_handler();
             at_an_odd_address();
             without_a_stack();

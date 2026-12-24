@@ -347,6 +347,7 @@ fn files(path: &CStr) {
 }
 
 fn main(start: Start) {
+    no_core_dumps();
     match start.part {
         b"" => {
             each_right();

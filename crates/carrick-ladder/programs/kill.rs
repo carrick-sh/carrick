@@ -353,7 +353,10 @@ fn main(start: Start) {
     match start.part {
         b"" => who_and_what(),
         b"groups" => groups(),
-        b"default" => default(),
+        b"default" => {
+            no_core_dumps();
+            default()
+        }
         b"stopped" => stopped(),
         _ => no_such_part(),
     }

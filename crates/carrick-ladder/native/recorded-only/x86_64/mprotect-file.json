@@ -1,7 +1,7 @@
 {
   "program": "mprotect",
   "arch": "x86_64",
-  "program_sha256": "3746421fa0ed5e6730c05e6cc85bb1557269daa9470345475e7985adf53f3fbb",
+  "program_sha256": "c75266a393c268c0205c3b329ea82e0fbc7308eff3ef5ea6cc712fe55eee9b35",
   "args": [
     "file"
   ],
@@ -29,6 +29,7 @@
       11,
       56,
       61,
+      157,
       257
     ],
     "unnoticed": []

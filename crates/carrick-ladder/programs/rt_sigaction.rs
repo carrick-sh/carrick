@@ -807,10 +807,14 @@ fn main(start: Start) {
         }
         b"children" => children(),
         b"fault" => {
+            no_core_dumps();
             block_only(NONE_AT_ALL);
             fault();
         }
-        b"traps" => traps(start.path),
+        b"traps" => {
+            no_core_dumps();
+            traps(start.path)
+        }
         b"exec" => before_exec(start.path),
         b"after" => after_exec(),
         _ => no_such_part(),
