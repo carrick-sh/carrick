@@ -49,6 +49,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_mapping_takes_anothers_place" => a_mapping_takes_anothers_place(cx),
         "more_than_64_pages_go_in_turns" => more_than_64_pages_go_in_turns(cx),
         "ids_are_reused_safely" => ids_are_reused_safely(cx),
+        "touches_in_time" => touches_in_time(cx),
         _ => return false,
     }
     true
@@ -1565,4 +1566,40 @@ fn a_range_splits_inside_itself() {
         assert_eq!(all.split_at(n), Some(parts));
     }
     assert_eq!((all.split_at(9), all.split_at(usize::MAX)), (None, None));
+}
+
+/// How long one touch of a new page takes, while every CPU touches others: first all of them in one mapping, each in its own
+/// 2 MiB, and then each in a mapping of its own. It adds up, over all CPUs, the shortest of all rounds.
+fn touches_in_time(cx: &mut Cx) {
+    const PAGES: usize = 512;
+    let mine = |cx: &Cx, first: u64, apart: u64| va(first + u64::from(cx.cpu.0) * apart);
+    let mut least = [u64::MAX; 2];
+    for _ in 0..cx.rounds() {
+        let space = Active::shared(cx);
+        let own = mine(cx, 1 << 40, 1 << 30);
+        map(cx, &space, Some(own), PAGES, WRITE).expect("room");
+        let one = va(1 << 30);
+        if cx.cpu.0 == 0 {
+            let pages = PAGES * cx.cpus as usize;
+            map(cx, &space, Some(one), pages, WRITE).expect("room");
+        }
+        let part = mine(cx, one.get(), (PAGES * PAGE) as u64);
+        for (start, least) in [part, own].into_iter().zip(&mut least) {
+            cx.meet();
+            let begin = Cpu::now();
+            for page in 0..PAGES {
+                let at = start.get() + (page * PAGE) as u64;
+                put(cx, &space, at, &mut [1]).expect("it may be written")
+            }
+            *least = (*least).min((Cpu::now().0 - begin.0) / PAGES as u64)
+        }
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+    for (out, least) in cx.shared.out[4..].iter().zip(least) {
+        out.fetch_add(least, Relaxed);
+    }
 }
