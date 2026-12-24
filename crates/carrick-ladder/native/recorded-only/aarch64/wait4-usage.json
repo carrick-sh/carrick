@@ -1,0 +1,35 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "f10bd47b6022896d9377314d95a6abcb14047c6996c1a1b770a8a4bcb0f11f1b",
+  "args": [
+    "usage"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1060,
+  "stdout_sha256": "a16457c84cd76b639c8e95f35b44ca02c67696106360e0a2a2bb8df1c8ac8817",
+  "stdout": "WNOHANG, a child that lives 0\n  the place for the usage is as before 1\n  no place for an answer 0\na child that ends 1\n  its status 256\n  microseconds, below a million, as a program 1\n  and in the kernel 1\n  it has had faults, but no 2^40 1\n  ru_ixrss 0\n  ru_idrss 0\n  ru_isrss 0\n  ru_nswap 0\n  ru_msgsnd 0\n  ru_msgrcv 0\n  ru_nsignals 0\n  numbers that nobody has written 0\n  the memory behind it has changed 0\nno child -10\n  the place for the usage is as before 1\nthe usage and no status 1\n  it is there 1\na place for the usage where nothing is -14\n  the status 768\n  and then once more for this child -10\n    the status 1515870810\n  that is the place for the status -14\n    the usage is there 0\na place in the kernel's memory -14\n  the status 768\n  and then once more for this child -10\n    the status 1515870810\n  that is the place for the status -14\n    the usage is there 0\na place where one may only read -14\n  the status 768\n  and then once more for this child -10\n    the status 1515870810\n  that is the place for the status -14\n    the usage is there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

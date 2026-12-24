@@ -1,0 +1,30 @@
+{
+  "program": "rt_sigsuspend",
+  "arch": "aarch64",
+  "program_sha256": "556f98c800d204e1102df664e62937c3691af1f4ce66b0bc8c23f13602d761ec",
+  "args": [
+    "pause"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 34,
+  "stdout_sha256": "ec1186b457a9b83803626fa4744277ec8e42676e1d23b4397a6d32894a5cf793",
+  "stdout": "this CPU's Linux has no such call\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64
+    ],
+    "unnoticed": []
+  }
+}

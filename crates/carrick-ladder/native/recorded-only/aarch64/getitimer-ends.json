@@ -1,0 +1,44 @@
+{
+  "program": "getitimer",
+  "arch": "aarch64",
+  "program_sha256": "ca6b11b7b08e0239bf48b39e47787b3f2ff57b74b2aa76d4d249fa49334942ec",
+  "args": [
+    "ends"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1060,
+  "stdout_sha256": "eeed3264f55edc977aa2ec7937ed4ecb71a1c1c6193dce65a941873ba0a00bb9",
+  "stdout": "ITIMER_REAL, 2 milliseconds, once\n  a long time after that, this is left 0\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  once more, and nobody asks before it comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n    so much time has passed 1\nand then every 2 milliseconds\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  every so many microseconds 2000\n  what is left of it 0\nITIMER_VIRTUAL, 2 milliseconds that this program works\n  comes 26\n    errno 0\n    code 128\n    the rest is 0 1\n  what is left 0\nITIMER_PROF\n  comes 27\n    errno 0\n    code 128\n    the rest is 0 1\n  what is left 0\nanother thread works, and this one sleeps\n  ITIMER_VIRTUAL 26\n    errno 0\n    code 128\n    the rest is 0 1\n  ITIMER_PROF 27\n    errno 0\n    code 128\n    the rest is 0 1\n100 seconds of work, and this program sleeps for 50 milliseconds\n  ITIMER_REAL 1\n  ITIMER_VIRTUAL 0\n  ITIMER_PROF 0\na child has no handler, and sleeps\n  it ends with 14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      59,
+      63,
+      64,
+      98,
+      101,
+      102,
+      103,
+      113,
+      134,
+      135,
+      136,
+      137,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

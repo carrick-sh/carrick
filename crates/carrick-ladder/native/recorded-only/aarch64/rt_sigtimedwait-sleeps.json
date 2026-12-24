@@ -1,0 +1,48 @@
+{
+  "program": "rt_sigtimedwait",
+  "arch": "aarch64",
+  "program_sha256": "a72c7eda664d8d84594eea54365cc66b1c04c9f6b3cabff3af5896c62e8e8525",
+  "args": [
+    "sleeps"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1039,
+  "stdout_sha256": "aa277f1a28a6d01c2bb452575f126f1f493549b21924012cc585a997c29ce7fd",
+  "stdout": "20 milliseconds, and nothing comes -11\n  so much time has passed 1\na child sends a signal with 5, and ends with 6\n  a long time 40\n    signal 40\n      errno 0\n      code -1\n      from whom it should be 1\n      from the right user 1\n      with 5\n  for ever, for SIGCHLD 17\n    signal 17\n      errno 0\n      code 1\n      from whom it should be 1\n      from the right user 1\n      status 6\n  its end 1536\nSIGUSR2 comes again and again, and has a handler. SIGUSR1 doesn't come\n  \nfor ever -4\n  \na long time -4\n  with SA_RESTART \nfor ever -4\n  with SA_RESTART \na long time -4\nSIGUSR1 comes again and again. It isn't blocked, and has a handler\n  this call gets it 10\na second thread waits for SIGUSR1, and both block it\n  kill to the process 0\n    the second thread gets 10\n  tkill to the first thread 0\n    only the first one can take it\n      it's there 10\n  tkill to the second 0\n    the second thread gets 10\ntwo threads wait for SIGUSR1, and it comes twice, one after the other\n  one of them gets 10\n  the other one gets 10\n  waiting are 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      59,
+      63,
+      64,
+      98,
+      101,
+      113,
+      129,
+      130,
+      134,
+      135,
+      136,
+      137,
+      138,
+      172,
+      174,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
