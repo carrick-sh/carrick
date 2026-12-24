@@ -713,7 +713,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 |---|---|---|
 | **User copies:** repair and retry, or copy while the page is held | **The CPU's copy once, then held.** Held only would put every copy in the machine in one queue, behind the one lock. PR #4383 already works this way: 0 of 60 runs lost, against 7 of 60 | Slice 0 measures 1, 4 and 8 threads at 1 byte and 64 KiB. If held only is within 20% in every case, the first try goes |
 | **x86 interrupt controller** | **x2APIC.** #4400's guest uses it. The soft engine has to learn it | Nothing I expect |
-| **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The engine still needs `CASP` | Nothing I expect |
+| **LSE atomics for arm64 programs** | **Required and advertised on every arm64 backend.** #4398 runs them correctly on two kinds of arm64 machine, at 1.3 and 1.6 times native. The soft CPU has had all of them since #4711 brought `CASP` | Nothing I expect |
 | **When a host edit shows** | **At every `read`, `stat` and `open`** (the owner's decision, 4.10) | An owner decision |
 
 **Also settled:** a kernel file lists its personalities. Nobody ran the embedder's commands, so there's a control thread. Nothing recorded who maps a page, so each `MemObject` lists its mappings. A socket had no slot left for `Close`, so streams have three. A `write` locks a file's position, then its size, so those have ranks 8 and 12, with names at 10. Stdout and stderr could swap order, so when both lead to one place they are one stream. The clock was refreshed on exits that rarely happen, so a host thread does it.

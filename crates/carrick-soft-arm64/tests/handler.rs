@@ -177,8 +177,8 @@ fn mrs_reads_into_rt_and_advances() {
 /// gets one, because the ID registers don't promise it any of these.
 #[test]
 fn a_kernel_stops_at_an_instruction_that_we_dont_have() {
-    // caspal x0, x1, x2, x3, [x4]; dc cisw, x0; and what no CPU has.
-    for word in [0x4860_fc82, 0xd508_7e40, 0xffff_ffff] {
+    // ptrue p0.b; dc cisw, x0; and what no CPU has.
+    for word in [0x2518_e3e0, 0xd508_7e40, 0xffff_ffff] {
         let mut r = Rig::el1();
         assert_eq!(r.run(word), Outcome::Event(Event::Unsupported), "{word:#x}");
         assert_eq!(r.pc(), PC);
@@ -943,6 +943,8 @@ fn exclusive_ordered_and_lse_accesses_fault_with_alignment_check_disabled() {
         (0xc823_0820, 0x10008, true),  // stxp w3, x0, x2, [x1]
         (0xc8df_fc20, 0x10001, false), // ldar x0, [x1]
         (0xc89f_fc20, 0x10001, true),  // stlr x0, [x1]
+        (0xf822_0020, 0x10001, false), // ldadd x2, x0, [x1]
+        (0x4822_7c24, 0x10008, false), // casp x2, x3, x4, x5, [x1]
     ] {
         let mut r = Rig::el0();
         r.set(0, 42);
@@ -961,12 +963,6 @@ fn exclusive_ordered_and_lse_accesses_fault_with_alignment_check_disabled() {
         assert!(r.memory.bytes.is_empty());
         assert!(!r.monitor.is_open());
     }
-    // LSE is withheld at EL0. The EL1 carrier LDADD still checks alignment.
-    let mut rig = Rig::el1();
-    rig.set(1, 0x10001);
-    assert_eq!(rig.run(0xf822_0020), Outcome::Fault);
-    assert_eq!(rig.cpu.el1.esr, Syndrome(0x9600_0021));
-    assert_eq!(rig.cpu.el1.far, VirtualAddress(0x10001));
 }
 
 #[test]
@@ -1248,6 +1244,60 @@ fn el0_physical_counter_obeys_cntkctl_and_uses_the_virtual_clock() {
     assert_eq!(rig.run(0xd53b_e025), Outcome::Fault);
     assert_eq!(rig.pc(), VBAR + 0x400);
     assert_eq!(rig.cpu.el1.esr, Syndrome(0x6232_f8a1));
+}
+
+/// `CASP` stores its two registers only if both that it finds are the ones that it expects. Either way it says what it found.
+#[test]
+fn a_pair_is_stored_only_if_both_halves_are_as_expected() {
+    const AT: u64 = 0x10000;
+    const FOUND: [u64; 2] = [0x8000_0001_0000_0002, 0x8000_0003_0000_0004];
+    const NEW: [u64; 2] = [0x9000_0005_0000_0006, 0x9000_0007_0000_0008];
+    // What it expects, and whether it stores.
+    let cases = [
+        (FOUND, true),
+        ([FOUND[0], 0], false),
+        ([0, FOUND[1]], false),
+    ];
+    let with = |expected: [u64; 2], word| {
+        let mut r = Rig::el0();
+        for (n, value) in [expected[0], expected[1], NEW[0], NEW[1], AT]
+            .into_iter()
+            .enumerate()
+        {
+            r.set(n as u8, value);
+        }
+        r.memory.put(AT, FOUND[0]);
+        r.memory.put(AT + 8, FOUND[1]);
+        assert_eq!(r.run(word), Outcome::Continue, "{word:#x}");
+        (
+            [0, 1].map(|n| r.get(n)),
+            [AT, AT + 8].map(|at| r.memory.get(at)),
+        )
+    };
+    for (expected, stores) in cases {
+        let left = if stores { NEW } else { FOUND };
+        let (says, holds) = with(expected, 0x4860_fc82); // caspal x0, x1, x2, x3, [x4]
+        assert_eq!(says, FOUND, "it says what it found");
+        assert_eq!(holds, left, "it stored a pair that it may not, or none");
+    }
+    // Of words it takes the lower halves of its registers, and clears the upper ones.
+    let (says, holds) = with([2, 0x7777_7777_8000_0001], 0x0820_7c82); // casp w0, w1, w2, w3, [x4]
+    assert_eq!(says, [2, 0x8000_0001]);
+    assert_eq!(holds, [0x0000_0008_0000_0006, FOUND[1]]);
+}
+
+/// The second of a pair may be the zero register: `casp x30, xzr, x2, x3, [x4]`.
+#[test]
+fn half_of_a_pair_may_be_zero() {
+    let mut r = Rig::el0();
+    for (n, value) in [(2, 7), (3, 8), (4, 0x10000), (30, 5)] {
+        r.set(n, value);
+    }
+    r.memory.put(0x10000, 5);
+    r.memory.put(0x10008, 0);
+    assert_eq!(r.run(0x483e_7c82), Outcome::Continue);
+    let memory = [0x10000, 0x10008].map(|at| r.memory.get(at));
+    assert_eq!((r.get(30), memory), (5, [7, 8]));
 }
 
 #[test]

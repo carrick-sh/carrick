@@ -277,7 +277,7 @@ macro_rules! natively {
     };
 }
 natively! {
-    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair casp_casp casp_pair long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
     rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
@@ -296,6 +296,8 @@ rows! {
     cas_ldxr: [add_cas add_ldxr], MANY, N, Sum, "an add was lost";
     lock: [add_locked add_locked], MANY, N, Sum, "two had the lock";
     pair: [add_pair add_pair], MANY, N, Sum, "half of a pair was old";
+    casp_casp: [add_casp add_casp], MANY, N, Sum, "half of a pair was old";
+    casp_pair: [add_casp add_pair], MANY, N, Sum, "half of a pair was old";
     /// The engine can't copy this window, so it stops the other CPU.
     long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
     long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
@@ -609,6 +611,7 @@ fn faults_are_those_of_a_real_cpu() {
         odd_acquire: SIGBUS
         odd_release: SIGBUS
         odd_exclusive: SIGBUS
+        odd_pair: SIGBUS
         odd_jump: SIGBUS
         nothing_there: SIGSEGV
         breakpoint: SIGTRAP
