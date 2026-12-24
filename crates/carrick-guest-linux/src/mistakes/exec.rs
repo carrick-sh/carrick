@@ -1,0 +1,14 @@
+//! What can go wrong in `exec.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// Whoever asks for a file that isn't there hears of its bad list first.
+    ListsBeforeTheFile => ["carrick-ladder what_an_exec_refuses" says "no file, and a bad list: -14"];
+    /// The arguments are looked at before the environment, so of two bad strings the wrong one is found.
+    ArgumentsBeforeTheRest => ["carrick-ladder what_an_exec_refuses"
+        says "a bad argument, and an environment that is too long: -14"];
+    /// The null pointers at the end of both lists count too, so there may be 16 bytes less.
+    NullsCount => ["carrick-ladder what_an_exec_refuses" says "as many bytes as there may be: -7"];
+    /// A program without an argument gets an empty one, and it doesn't count.
+    AnEmptyOneIsFree => ["carrick-ladder what_an_exec_refuses" says "one more without any argument: -8"];
+    /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
+    OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
+}

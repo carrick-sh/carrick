@@ -39,7 +39,7 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, File, Payload, Told};
 use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
 use carrick_sync::{At, Current, Top};
-use carrick_wire::{StartError, must, stop};
+use carrick_wire::{StartError, must, stop, wrong};
 use core::ffi::CStr;
 
 /// The files that came with the launch, which the first program and all its children can run. Slice 3 has a container's
@@ -94,11 +94,14 @@ where
         return Err(Errno::ENOENT.into());
     }
     let files = me.process.exec.files().ok_or(Errno::ENOENT)?;
-    let file = look_up(&files, path)?;
     let lists = Lists {
         args: args.args.read(),
         env: args.env.read(),
     };
+    if wrong!(ListsBeforeTheFile) {
+        lists.measure(cx, path)?;
+    }
+    let file = look_up(&files, path)?;
     let told = lists.measure(cx, path)?;
     let (space, start) = new_program(cx, &file, &lists, told)?;
 
@@ -106,7 +109,9 @@ where
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
     *cx.regs() = UserRegs::start(start.pc, start.sp);
-    cx.extra(|extra| *extra = Default::default());
+    if !wrong!(OldVectorsStay) {
+        cx.extra(|extra| *extra = Default::default())
+    }
     cx.reopen(sole);
     old.release(&mut cx.at);
     Ok(())
@@ -204,15 +209,21 @@ impl Lists {
         let args = count(cx, &self.args)?;
         let env = count(cx, &self.env)?;
         // A program without any argument gets an empty one, and that counts like the others.
-        let strings = args.max(1).saturating_add(env);
+        let mut strings = args.max(1).saturating_add(env);
+        if wrong!(NullsCount) {
+            strings = strings.saturating_add(2)
+        }
         let mut all = Total(path.to_bytes_with_nul().len());
         all.add(strings.saturating_mul(size_of::<u64>()))?;
         let Total(before) = all;
         // Of two mistakes Linux finds the one that comes later.
+        if wrong!(ArgumentsBeforeTheRest) {
+            Total(before).add_strings(cx, &self.args, args)?
+        }
         all.add_strings(cx, &self.env, env)?;
         all.add_strings(cx, &self.args, args)?;
         let bytes = all.0.saturating_sub(before);
-        if args == 0 {
+        if args == 0 && !wrong!(AnEmptyOneIsFree) {
             all.add(1)?
         }
         Ok(Told { args, env, bytes })

@@ -79,3 +79,15 @@ fn what_an_exec_refuses() {
         stop(machine)
     })
 }
+/// It becomes itself four times. Each time it finds the strings that it was given, and nothing in its registers and among its
+/// descriptors that it shouldn't have. The last time it gets as much as a program can.
+#[test]
+fn what_a_new_program_finds() {
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            as_on_linux(&machine, case("fresh"));
+            stop(machine)
+        }
+    })
+}

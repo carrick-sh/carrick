@@ -177,6 +177,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("second_program"),
     linux("becomes"),
     linux("execs"),
+    linux("fresh"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -349,6 +350,10 @@ const SLICE_2: &[Case] = &[
     Case {
         brings: &["no_program", "not_executable"],
         ..Case::plain("execs")
+    },
+    Case {
+        brings: &["fresh"],
+        ..Case::plain("fresh")
     },
     Case::plain("kills"),
     Case {
