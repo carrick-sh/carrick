@@ -2,6 +2,8 @@
 
 For builders. You don't need the debates behind this. **D4.3** means section 4.3 of `DESIGN.md`, which has the signatures I don't repeat. `machine.md`, `core.md` and `host.md` have more detail; where they differ from `DESIGN.md`, it wins.
 
+The pieces of slice 2 are in `SLICE2.md`, and those of slice 3 in `SLICE3.md`. The rules below hold for them too.
+
 **What we're building.** A library that runs a small VM. Inside it, carrick's own kernel runs Linux programs. Slice 0 is the bare machine: both CPU types boot, take interrupts, switch, fault and flush, with no kernel. Slice 1 runs a static `hello` beside a toy program of another kind.
 
 ## Rules for every piece
