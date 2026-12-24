@@ -247,29 +247,27 @@ impl<A: Arch> RawLock for KernelLock<A> {
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let desk = Desk::<A>::here();
-        if cfg!(debug_assertions) {
-            desk.checker.lets_go_on(desk)
-        }
         let lock: &SpinLock<Real<A>> = desk.cpu.ground.lock;
-        let has_noted = Cell::new(!cfg!(debug_assertions));
+        if !cfg!(debug_assertions) {
+            // SAFETY: the caller's.
+            return unsafe { lock.hold_with(|_| spin_loop(), f) };
+        }
+        desk.checker.lets_go_on(desk);
+        let has_noted = Cell::new(false);
         let relax = |_| {
             if !has_noted.get() {
                 has_noted.set(desk.checker.notes_who_has_it(desk))
             }
             spin_loop()
         };
+        let f = || {
+            desk.checker.takes_it(desk);
+            let r = f();
+            desk.checker.lets_go_of_it();
+            r
+        };
         // SAFETY: the caller's.
-        unsafe {
-            lock.hold_with(relax, || {
-                if !cfg!(debug_assertions) {
-                    return f();
-                }
-                desk.checker.takes_it(desk);
-                let r = f();
-                desk.checker.lets_go_of_it();
-                r
-            })
-        }
+        unsafe { lock.hold_with(relax, f) }
     }
 }
 
