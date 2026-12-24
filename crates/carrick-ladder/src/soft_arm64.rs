@@ -51,7 +51,7 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
     ),
     (
         ladder("kernel_family"),
-        "`a_container_ends_as_a_process_forks` goes on until a kill has met a fork in the 10 µs of its commit, 16 times. Its rounds go on, but on a slow CPU they hardly ever meet",
+        "`a_container_ends_as_a_process_forks` has to kill a fork in its commit 16 times. It kills within 0.2 ms, and a fork takes longer than that to get there, so they hardly ever meet",
     ),
     (
         ladder("kernel_programs"),
