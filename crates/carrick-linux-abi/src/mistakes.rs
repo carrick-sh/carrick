@@ -100,11 +100,11 @@ carrick_wire::mistakes! {
     ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
     /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
     AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
-    /// A program can hold SIGKILL back, or have it handled.
+    /// A program can hold SIGKILL back, or have it handled. The programs of the manual pages notice it too, but `kill` is the
+    /// first of them and never ends then. That says nothing about the reason, and takes a minute.
     AnySignalCanBeHeldBack => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
-        "carrick-ladder an_action_is_remembered" says "carrick's answers to",
-        "carrick-ladder programs_from_the_manuals" says "rt_sigaction: not as on Linux"];
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
     /// `SIG_BLOCK` forgets which signals were held back before.
     ABlockForgetsTheOthers => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
