@@ -15,6 +15,8 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::wake_one"
             says "I3: the result doesn't match the winner",
         "carrick-ladder a_storm_on_more_cpus_than_the_host_has"
+            says "I3: the result doesn't match the winner",
+        "carrick-ladder every_wait_may_take_a_while"
             says "I3: the result doesn't match the winner"];
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => ["carrick-sync model::threads::many::timeout"

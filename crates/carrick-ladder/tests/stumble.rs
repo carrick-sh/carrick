@@ -57,7 +57,7 @@ use std::{
 
 /// It checks its own laws whenever every CPU is idle.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
-/// Far longer than any test takes.
+/// Far longer than any test takes in a pull request.
 const LIMIT: Duration = Duration::from_secs(240);
 /// Far longer than a kernel needs to clean up after a program.
 const CLEANS_UP: Duration = Duration::from_secs(10);
@@ -563,6 +563,10 @@ fn named(doing: Doing) -> String {
     }
 }
 
+/// So many times as much as in a pull request: at night there is time for more.
+fn times() -> u32 {
+    env::var("CARRICK_STUMBLES").map_or(1, |n| n.parse().expect("a number"))
+}
 /// How much a program may do in one test, in calls and faults. That doesn't depend on how fast a machine is, so a slow one
 /// tries the same places.
 struct Budget(u64);
@@ -571,11 +575,9 @@ impl Budget {
     const ALL: u64 = 6_000_000;
     /// A launch, and the `hello` behind it.
     const RUN: u64 = 500;
-    /// Of so many programs, each has the same. `CARRICK_STUMBLES` is how many times as much that is: at night there is time
-    /// for more.
+    /// Of so many programs, each has the same.
     fn of_one_in(programs: usize) -> Budget {
-        let times = env::var("CARRICK_STUMBLES").map_or(1, |n| n.parse().expect("a number"));
-        Budget(Self::ALL * times / programs as u64)
+        Budget(Self::ALL * u64::from(times()) / programs as u64)
     }
     fn has_room_for(&self, runs: u64, work: u64) -> bool {
         self.0 >= runs * (work + Self::RUN)
@@ -780,7 +782,7 @@ fn stumbles(
 }
 /// Each program stumbles on one CPU and on two.
 fn everywhere(what: Stumble) {
-    carrick_bare::alone(LIMIT, move || {
+    carrick_bare::alone(LIMIT * times(), move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
         let mut programs = Program::all(|name| !NOT_YET.contains(&name));
@@ -864,9 +866,10 @@ fn every_wait_may_take_a_while() {
 #[test]
 fn whoever_runs_stumbles_too() {
     carrick_bare::alone(LIMIT, || {
-        let programs = Program::all(|name| NOT_YET.contains(&name));
+        let programs = Program::all(|name| NOT_YET.contains(&name) || ON_TWO.contains(&name));
         let runs = side_by_side(&programs, |_, program| {
-            let machine = machine(2);
+            let cpus = if ON_TWO.contains(&program.name) { 1 } else { 2 };
+            let machine = machine(cpus);
             let running = program.runs_in(&machine).ok()?;
             machine.shutdown(CLEANS_UP).ok()?;
             let output = running.wait_with_output().ok()?;
@@ -876,7 +879,7 @@ fn whoever_runs_stumbles_too() {
         let runs: Vec<_> = runs.into_iter().flatten().collect();
         assert!(
             runs.is_empty(),
-            "they run, so take them out of `NOT_YET`: {runs:?}"
+            "they run, so take them out of `NOT_YET` or `ON_TWO`: {runs:?}"
         )
     })
 }
