@@ -20,13 +20,15 @@ use std::{
         mpsc::{RecvTimeoutError, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(120);
+/// Far longer than one program takes.
+const HANGS: Duration = Duration::from_secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
@@ -54,20 +56,28 @@ fn as_on_linux(cpus: u32, case: &Case) -> Counts {
 }
 fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
     let machine = machine(cpus, memory);
-    does_as_on_linux(&machine, case, || ());
+    does_as_on_linux(&machine, case, &[], || ());
     stop(machine)
 }
-/// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second.
-fn does_as_on_linux(machine: &Machine, case: &Case, mut meanwhile: impl FnMut()) {
+/// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
+/// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
+fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwhile: impl FnMut()) {
     let running = machine
         .run(launch(case.spec(), case.args))
         .expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
+    let since = Instant::now();
     let output = loop {
         match ended.recv_timeout(Duration::from_micros(200)) {
             Ok(output) => break output.expect("it runs"),
-            Err(RecvTimeoutError::Timeout) => meanwhile(),
+            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS => meanwhile(),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut latest = Meetings::default();
+                latest.look(machine);
+                let (last, cpus) = (latest.last_words(places), machine.give_up());
+                panic!("{} hasn't ended after {HANGS:?}\n{last}{cpus}", case.name)
+            }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
         }
     };
@@ -248,7 +258,7 @@ fn places(machine: &Machine, program: &str) -> Vec<Place> {
         })
         .collect()
 }
-/// These have to meet, and so often. Only the first process waits, so two waits never do.
+/// These have to meet, and so often. Only the first process waits, so two waits never can.
 const HAVE_TO_MEET: [[&str; 2]; 5] = [
     ["exit", "exit"],
     ["exit", "fork"],
@@ -257,24 +267,47 @@ const HAVE_TO_MEET: [[&str; 2]; 5] = [
     ["fork", "wait"],
 ];
 const SO_OFTEN: u64 = 1_000;
+/// Far more storms than that takes.
+const MOST_STORMS: u32 = 200;
 /// 2,000 children, and half of them leave one of their own to process 1. Each says something, and every end is heard, as on Linux.
 ///
-/// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts how often they do, and
-/// begins again until each of these pairs has met so often.
+/// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts the calls of which one
+/// had what the other one wanted at that moment, and begins again until each of these pairs has met so often.
 #[test]
 fn storm() {
+    let cpus = thread::available_parallelism().expect("the host says so");
+    assert!(
+        cpus.get() > 1,
+        "this host has one CPU for us, and on that no two calls can meet"
+    );
     alone(|| {
         let case = case("storm-exit-orphan");
-        as_on_linux_with(1, 128 << 20, case);
-        let machine = machine(4, 128 << 20);
-        let places = places(&machine, "storm");
+        let begin = |cpus| {
+            let machine = machine(cpus, 128 << 20);
+            let places = places(&machine, "storm");
+            (machine, places)
+        };
+        let (single, its) = begin(1);
+        does_as_on_linux(&single, case, &its, || ());
+        has_all_its_calls(&stop(single));
+        let (machine, places) = begin(4);
         let mut met = Met::default();
-        while HAVE_TO_MEET.iter().any(|pair| met.times(*pair) < SO_OFTEN) {
-            let mut meetings = Meetings::default();
-            does_as_on_linux(&machine, case, || meetings.look(&machine));
+        let short = |met: &Met| HAVE_TO_MEET.iter().any(|pair| met.times(*pair) < SO_OFTEN);
+        for storm in 1.. {
+            let mut meetings = Meetings::from_now_on(&machine);
+            does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
             met.add(meetings.met(&places));
-            eprintln!("calls that met so far: {met:?}")
+            let lost = meetings.lost();
+            eprintln!("after {storm} storms: {met:?}. {lost} notes of the last one are lost");
+            if !short(&met) {
+                break;
+            }
+            assert!(
+                storm < MOST_STORMS,
+                "too few have met after {storm} storms: {met:?}"
+            )
         }
+        assert_eq!(met.times(["wait", "wait"]), 0, "only one process waits");
         has_all_its_calls(&stop(machine))
     })
 }

@@ -112,6 +112,8 @@ pub struct Noted {
     pub thread: u32,
     /// What it is about. Whoever enters or leaves a program notes where the program is.
     pub about: u64,
+    /// The second part of that, if there is one.
+    pub and: u64,
 }
 /// The latest notes of each CPU, the oldest first. Good at any time. A CPU that goes on writes over its oldest ones, so those that it
 /// may have reached meanwhile are left out.
@@ -136,6 +138,7 @@ fn latest(ring: &TraceRing) -> Vec<Noted> {
             event: Event::of(entry.event.load(Relaxed))?,
             thread: entry.thread.load(Relaxed),
             about: entry.a.load(Relaxed),
+            and: entry.b.load(Relaxed),
         })
     };
     let mut notes: Vec<_> = (next.saturating_sub(all)..next).filter_map(note).collect();

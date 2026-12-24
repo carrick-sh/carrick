@@ -19,6 +19,9 @@ pub enum Event {
     RequestSent,
     ReplySeen,
     Fatal,
+    /// It has to wait for the kernel's one spinlock, because another CPU has it at this moment. `a` is that CPU, and `b` says how
+    /// many events that one had written when it took the lock. Only in a checked build, and only if both do something for a thread.
+    WaitsForLock,
 }
 impl Event {
     /// `None` if nothing was written yet, or by somebody else.
@@ -35,6 +38,7 @@ impl Event {
             RequestSent,
             ReplySeen,
             Fatal,
+            WaitsForLock,
         ];
         all.into_iter().find(|event| *event as u32 == number)
     }

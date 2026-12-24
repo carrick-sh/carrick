@@ -1,9 +1,9 @@
 {
   "program": "storm",
   "arch": "x86_64",
-  "program_sha256": "6870c31a0a820d2329b6f6cbf8cd17f33f93fdfd33d53841ec474ff4b2c39c61",
+  "program_sha256": "a0c819905f6ffca3ba1705a76cf97d81741d0c038e39c1b6019cf221d0df898c",
   "brings": {
-    "storm": "6870c31a0a820d2329b6f6cbf8cd17f33f93fdfd33d53841ec474ff4b2c39c61"
+    "storm": "a0c819905f6ffca3ba1705a76cf97d81741d0c038e39c1b6019cf221d0df898c"
   },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {

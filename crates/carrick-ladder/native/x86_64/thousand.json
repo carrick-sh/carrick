@@ -1,15 +1,15 @@
 {
   "program": "thousand",
   "arch": "x86_64",
-  "program_sha256": "315046319bdee8bd16315e39bd4706536380fea4602f661e567f1065a18c4d20",
+  "program_sha256": "8c2142edee36a449573f62b907ada319ae9c0e5315dbe9be8670f5afd9c142bf",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 92,
-  "stdout_sha256": "bc278c1174406d31a4ded5ff18b438ee1efc2f5912ff23faa08d48befe8bd056",
-  "stdout": "children that live at once: 1000\nchildren that ended with 7: 1000\nthe last wait answers -10\n",
+  "stdout_bytes": 105,
+  "stdout_sha256": "602856378ea164caa17ccd9362f0c014f612540e75966a281ed9dfca4045467a",
+  "stdout": "children that live at once: 1000\nchildren that ended with their own code: 1000\nthe last wait answers -10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""
