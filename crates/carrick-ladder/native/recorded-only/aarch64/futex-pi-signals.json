@@ -1,0 +1,40 @@
+{
+  "program": "futex",
+  "arch": "aarch64",
+  "program_sha256": "53ba276e18dadbe71fa78477d81e9e8f7291282234b16ea0cd7e8d15ce12bd2e",
+  "args": [
+    "pi-signals"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 245,
+  "stdout_sha256": "9a441d9a514220c8ea94a3918559a7b0a5d0f8720909e4c26d10cbb7a7660137",
+  "stdout": "locks, and a handler hears signals\n    FUTEX_LOCK_PI 0\n      FUTEX_UNLOCK_PI 0\n    FUTEX_WAIT_REQUEUE_PI 0\n      it has the lock 1\n  with SA_RESTART\n    FUTEX_LOCK_PI 0\n      FUTEX_UNLOCK_PI 0\n    FUTEX_WAIT_REQUEUE_PI 0\n      it has the lock 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      98,
+      101,
+      124,
+      129,
+      134,
+      135,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
