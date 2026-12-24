@@ -223,6 +223,7 @@ fn native_linux_agrees_with_the_record() {
                 let later = format!("{path}: only in the next run, once those above are committed");
                 return missing.lock().expect("nobody panics with it").push(later);
             }
+            native::say_now(&format!("a new record of {} begins", case.name));
             let refused = linux
                 .refuse_each(case, arch, &observed)
                 .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
@@ -233,7 +234,7 @@ fn native_linux_agrees_with_the_record() {
             });
             let json = json.expect("serialize record");
             // One line, because other tests write to the same log.
-            eprintln!("MISSING RECORD {path} {json}");
+            native::say_now(&format!("MISSING RECORD {path} {json}"));
             missing.lock().expect("nobody panics with it").push(path);
         };
         let check = |case: &Case| {

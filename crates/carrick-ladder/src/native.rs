@@ -442,6 +442,13 @@ impl NewRecords {
     }
 }
 
+/// A line of the log that is there at once. What a test prints comes when all of them have ended, and never if the job is
+/// ended before. Nobody should have to make a record twice for that.
+pub fn say_now(line: &str) {
+    // Without a log there is nobody to tell.
+    _ = io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
 /// Which `refuses` a record rests on now. If it was another one, Linux has to be asked again.
 pub fn refuses_sha256(arch: TargetArch) -> io::Result<String> {
     Ok(sha256_hex(&programs::committed_bytes(&REFUSES, arch)?))
@@ -695,9 +702,18 @@ impl Drop for Linux {
     }
 }
 
-/// What it says, without the newline.
+/// How long Docker itself may take for one command.
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
+/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was.
 fn docker(command: &mut Command) -> io::Result<String> {
-    let ran = command.stderr(Stdio::inherit()).output()?;
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || _ = tx.send(child.wait_with_output()));
+    let ran = rx.recv_timeout(DOCKER_TIMEOUT);
+    let ran = ran.map_err(|_| io::Error::other(format!("{command:?} doesn't end")))??;
     if !ran.status.success() {
         return Err(io::Error::other(format!("{command:?}: {}", ran.status)));
     }

@@ -285,6 +285,7 @@ fn the_records_are_what_linux_says() {
                     let later = "only in the next run, once those above are committed";
                     return say(format!("{}: {later}", case.name));
                 }
+                native::say_now(&format!("a new record of {} begins", case.name));
                 let record = linux.run_often(case).and_then(|run| {
                     let record = NativeRecord {
                         taken: Some(now.clone()),
@@ -297,7 +298,8 @@ fn the_records_are_what_linux_says() {
                     Ok(record) => {
                         let json = serde_json::to_string(&record).expect("a record");
                         // One line, because other tests write to the same log.
-                        eprintln!("EARLY RECORD {} {} {json}", arch.name(), case.name);
+                        let on = arch.name();
+                        native::say_now(&format!("EARLY RECORD {on} {} {json}", case.name));
                         say(format!("{}: its new record is above", case.name))
                     }
                     Err(why) => say(format!("{}: {why:?}", case.name)),
