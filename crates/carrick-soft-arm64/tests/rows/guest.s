@@ -72,6 +72,23 @@ add_long:
         met_if_changed x9, x10
         again   1b
 
+// Its window names each of X0 to X28, so none is left for the engine.
+        .globl  add_full
+add_full:
+1:      ldxr    x9, [x0]
+        add     x10, x9, #1
+        madd    x12, x1, x2, x3
+        madd    x13, x4, x5, x6
+        madd    x14, x7, x8, x16
+        madd    x15, x17, x18, x19
+        madd    x22, x20, x21, x25
+        madd    x23, x26, x27, x28
+        mov     x24, x9
+        stxr    w11, x10, [x0]
+        cbnz    w11, 1b
+        met_if_changed x9, x10
+        again   1b
+
         .globl  add_lse
 add_lse:
         mov     x13, #1

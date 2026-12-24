@@ -106,11 +106,13 @@ impl Row {
         let host = thread::available_parallelism().unwrap().get();
         let busy = if loaded { 2 * host } else { 0 };
         // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
-        let part = match (loaded, self.cpus.len()) {
+        let slower = match (loaded, self.cpus.len()) {
             (false, _) => 1,
             (true, 1 | 2) => 8,
             (true, _) => 40,
         };
+        // A real CPU keeps a word that others want for a long time. In `lock` the two met only 7 times in 400,000 rounds.
+        let rarer = if on == On::Host { 10 } else { 1 };
         let races = host >= self.cpus.len().max(2);
         if !races {
             let way = match on {
@@ -129,7 +131,7 @@ impl Row {
             assert!(!ci, "{name} can't race on {host} CPUs, and in CI it must");
         }
         let (rounds, want) = match races {
-            true => (self.rounds / part, (self.met / part).max(1)),
+            true => (self.rounds / slower, (self.met / slower / rarer).max(1)),
             false => (100, 0),
         };
         let quit = AtomicBool::new(false);
@@ -269,7 +271,8 @@ macro_rules! natively {
     };
 }
 natively! {
-    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long long_lse store_vs_ldxr store_vs_long stack held
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
+    long_lse store_vs_ldxr store_vs_long stack held
     rewrite rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
 
@@ -290,6 +293,9 @@ rows! {
     /// The engine can't copy this window, so it stops the other CPU.
     long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
     long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
+    /// The engine has no register for the address in this one, so it takes the same way.
+    full_ldxr: [add_full add_ldxr], N, N / 10, Sum, "an add was lost";
+    full_full: [add_full add_full], N, N / 10, Sum, "an add was lost";
     long_lse: [add_long add_lse], N, N / 10, Sum, "an add was lost";
     store_vs_ldxr: [add_until store_check], MANY, N, Answers, "a store was lost";
     store_vs_long: [add_until_long store_check], MANY, N / 10, Answers, "a store was lost";

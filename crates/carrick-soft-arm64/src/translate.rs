@@ -420,10 +420,6 @@ pub(crate) fn is_store_exclusive(i: &GuestInstruction) -> bool {
     )
 }
 
-/// The window from `head` (a load-exclusive) to its store-exclusive, when all
-/// of it can run on the host unchanged but for the base register: only
-/// register instructions and conditional branches that leave the window lie
-/// between the two, and the base register survives.
 /// A register that no instruction of a window names. It holds the host's address while the window runs. Without one, the
 /// window takes the slow way.
 fn free_register(window: &[GuestInstruction]) -> Option<u32> {
@@ -435,6 +431,10 @@ fn free_register(window: &[GuestInstruction]) -> Option<u32> {
     (0..29).rev().find(|r| named & (1 << r) == 0)
 }
 
+/// The window from `head` (a load-exclusive) to its store-exclusive, when all
+/// of it can run on the host unchanged but for the base register: only
+/// register instructions and conditional branches that leave the window lie
+/// between the two, and the base register survives.
 fn exclusive_window(
     head: GuestInstruction,
     mut next: impl FnMut(ProgramCounter) -> Option<GuestInstruction>,
