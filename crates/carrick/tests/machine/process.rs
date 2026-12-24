@@ -474,8 +474,13 @@ fn a_late_reader_gets_all_of_it() {
         let all = all.ask(20, send(2, MUCH)).ring();
         // Its program is over, so that nobody waits for that. The next command is to stop.
         let all = all.ended(1).ask(10, next_command()).ring().wait(1);
-        let all = all.call(send(3, 5), 5, None);
-        let all = all.wait(1).expect(20, MUCH.into(), None);
+        // Whoever reads this reads the rest too. So both answers can be there when we look, and here they always are.
+        let all = all
+            .ask(9, send(3, 5))
+            .ring()
+            .step(Step::LATE, 2, &[])
+            .wait(1);
+        let all = all.expect(9, 5, None).wait(1).expect(20, MUCH.into(), None);
         let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
         wait_for_the_other();
         let machine = one_cpu();
@@ -494,8 +499,13 @@ fn a_kill_loses_nothing_that_goes_to_our_own_output() {
         let all = script().put(0, b"stops").loaded(1).open(2, 1).open(3, 2);
         let all = all.ask(20, send(2, MUCH)).ring().killed();
         let all = all.ask(10, next_command()).ring();
-        let all = all.call(send(3, 5), 5, None);
-        let all = all.wait(1).expect(20, MUCH.into(), None);
+        // Whoever reads this reads the rest too. So both answers can be there when we look, and here they always are.
+        let all = all
+            .ask(9, send(3, 5))
+            .ring()
+            .step(Step::LATE, 2, &[])
+            .wait(1);
+        let all = all.expect(9, 5, None).wait(1).expect(20, MUCH.into(), None);
         let all = all.ended_and_stopped();
         wait_for_the_other();
         let machine = one_cpu();
