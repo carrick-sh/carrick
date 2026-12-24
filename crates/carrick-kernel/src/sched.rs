@@ -709,7 +709,11 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     {
         count::<Real<A>>(Count::Wake);
         trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
-        A::wake(cpu)
+        A::wake(cpu);
+        if wrong!(EachWakeTwice) {
+            count::<Real<A>>(Count::Wake);
+            A::wake(cpu)
+        }
     }
 }
 
