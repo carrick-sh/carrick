@@ -1,14 +1,13 @@
-//! One PE's GICv3 CPU interface and the private interrupts (SGIs and PPIs)
-//! of its redistributor. Arm IHI 0069H: 1.2 (interrupt types), 4.1
+//! One PE's GICv3 CPU interface, with every interrupt that has come to it. Arm IHI 0069H: 1.2 (interrupt types), 4.1
 //! (interrupt life cycle: inactive, pending, active, active and pending),
 //! 4.8 (priority, running priority and the priority mask), 12.2
 //! (`ICC_IAR1_EL1`, `ICC_EOIR1_EL1`, `ICC_SGI1R_EL1`). Group 1 only, with
 //! `ICC_CTLR_EL1.EOImode` 0 (an EOI drops priority and deactivates) and
 //! binary point 0 (preemption compares whole priorities). No EL2 or EL3.
 //!
-//! The provider programs what a redistributor and CPU-interface bring-up
-//! would (enable, priority, priority mask, group enable); the guest owns
-//! acknowledge, end of interrupt and SGI generation. A level-sensitive line
+//! What the guest writes to the distributor and the redistributors comes
+//! here from `interrupts`; the guest owns the priority mask, the group
+//! enable, acknowledge, end of interrupt and SGI generation. A level-sensitive line
 //! (the virtual timer's PPI) is pending while its input is asserted and is
 //! not latched; an SGI is edge-triggered and latched until acknowledged.
 
@@ -18,22 +17,24 @@ pub const SPURIOUS_INTID: u32 = 1023;
 /// The PPI the EL1 virtual timer drives (Arm BSA/SBSA: INTID 27).
 pub const VIRTUAL_TIMER_INTID: u32 = 27;
 
-/// SGIs and PPIs: the interrupts private to one PE.
-const PRIVATE_INTIDS: u32 = 32;
+/// SGIs and PPIs: so many interrupts are private to one PE, and come first.
+pub const PRIVATE: usize = 32;
+/// The private ones, and those that the distributor sends to one PE or another.
+pub const INTERRUPTS: usize = 128;
 
 /// The idle running priority: no interrupt is active.
 const IDLE_PRIORITY: u8 = 0xff;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GicCpuInterface {
-    /// `GICR_ISENABLER0`.
-    enabled: u32,
-    /// The pending latch of edge-triggered interrupts (`GICR_ISPENDR0`).
-    pending: u32,
-    /// `GICR_ISACTIVER0`.
-    active: u32,
-    /// `GICR_IPRIORITYR<n>`: lower values are higher priority.
-    priority: [u8; PRIVATE_INTIDS as usize],
+    /// One bit for each interrupt: it is enabled, and its group is on.
+    enabled: u128,
+    /// The latch of edge-triggered interrupts that have come to this PE.
+    pending: u128,
+    /// Acknowledged, and not yet ended.
+    active: u128,
+    /// Lower values are higher priority.
+    priority: [u8; INTERRUPTS],
     /// `ICC_PMR_EL1`: an interrupt is signalled only at a higher priority.
     priority_mask: u8,
     /// `ICC_IGRPEN1_EL1.Enable`.
@@ -48,15 +49,15 @@ impl Default for GicCpuInterface {
             enabled: 0,
             pending: 0,
             active: 0,
-            priority: [0; PRIVATE_INTIDS as usize],
+            priority: [0; INTERRUPTS],
             priority_mask: 0,
             group1: false,
         }
     }
 }
 
-const fn private_bit(intid: u32) -> Option<u32> {
-    if intid < PRIVATE_INTIDS {
+const fn bit_of(intid: u32) -> Option<u128> {
+    if (intid as usize) < INTERRUPTS {
         Some(1 << intid)
     } else {
         None
@@ -67,10 +68,24 @@ impl GicCpuInterface {
     /// Redistributor bring-up of one private interrupt: its priority and
     /// enable (`GICR_IPRIORITYR<n>`, `GICR_ISENABLER0`).
     pub fn enable(&mut self, intid: u32, priority: u8) {
-        if let Some(bit) = private_bit(intid) {
+        if let Some(bit) = bit_of(intid) {
             self.priority[intid as usize] = priority;
             self.enabled |= bit;
         }
+    }
+
+    /// What the distributor and this PE's redistributor say of every interrupt.
+    pub fn set_up(&mut self, enabled: u128, priority: [u8; INTERRUPTS]) {
+        self.enabled = enabled;
+        self.priority = priority;
+    }
+
+    pub fn priority_mask(&self) -> u8 {
+        self.priority_mask
+    }
+
+    pub fn group1(&self) -> bool {
+        self.group1
     }
 
     /// CPU-interface bring-up: `ICC_PMR_EL1` and `ICC_IGRPEN1_EL1`.
@@ -79,10 +94,10 @@ impl GicCpuInterface {
         self.group1 = group1;
     }
 
-    /// `GICR_ISPENDR0` (`true`) or `GICR_ICPENDR0` (`false`) for one
-    /// edge-triggered private interrupt.
+    /// An edge-triggered interrupt has come to this PE (`true`), or is taken
+    /// back (`false`).
     pub fn set_pending(&mut self, intid: u32, pending: bool) {
-        if let Some(bit) = private_bit(intid) {
+        if let Some(bit) = bit_of(intid) {
             if pending {
                 self.pending |= bit;
             } else {
@@ -94,7 +109,7 @@ impl GicCpuInterface {
     /// Whether `intid`'s pending latch is set.
     #[must_use]
     pub const fn is_latched(&self, intid: u32) -> bool {
-        match private_bit(intid) {
+        match bit_of(intid) {
             Some(bit) => self.pending & bit != 0,
             None => false,
         }
@@ -103,7 +118,7 @@ impl GicCpuInterface {
     /// Whether `intid` is active (acknowledged and not yet ended).
     #[must_use]
     pub const fn is_active(&self, intid: u32) -> bool {
-        match private_bit(intid) {
+        match bit_of(intid) {
             Some(bit) => self.active & bit != 0,
             None => false,
         }
@@ -130,7 +145,7 @@ impl GicCpuInterface {
             return None;
         }
         let threshold = self.priority_mask.min(self.running_priority());
-        let mut candidates = (self.pending | lines) & self.enabled & !self.active;
+        let mut candidates = (self.pending | u128::from(lines)) & self.enabled & !self.active;
         let mut best: Option<(u8, u32)> = None;
         while candidates != 0 {
             let intid = candidates.trailing_zeros();
@@ -166,7 +181,7 @@ impl GicCpuInterface {
     /// 12.2.9 `ICC_EOIR1_EL1` write with EOImode 0: priority drop and
     /// deactivation of `intid`. A special or unacknowledged INTID is ignored.
     pub fn end_of_interrupt(&mut self, intid: u32) {
-        if let Some(bit) = private_bit(intid) {
+        if let Some(bit) = bit_of(intid) {
             self.active &= !bit;
         }
     }

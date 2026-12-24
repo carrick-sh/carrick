@@ -73,6 +73,7 @@ dependencies = [
  "carrick-hvf",
  "carrick-kvm",
  "carrick-machine",
+ "carrick-soft-arm64",
  "carrick-wire",
  "libc",
 ]
@@ -95,6 +96,7 @@ dependencies = [
  "carrick-hvf",
  "carrick-kvm",
  "carrick-machine",
+ "carrick-soft-arm64",
  "carrick-wire",
  "libc",
 ]
@@ -301,6 +303,7 @@ dependencies = [
 name = "carrick-soft-arm64"
 version = "0.0.0"
 dependencies = [
+ "carrick-elf",
  "carrick-machine",
  "carrick-soft",
  "carrick-wire",
