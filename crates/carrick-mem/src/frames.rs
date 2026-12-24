@@ -11,7 +11,7 @@ use crate::{
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, Racy, StartError, check, index, laid_out, low_byte, must, order, wrong,
+    Atomics, Count, Gpa, Racy, StartError, check, index, low_byte, must, order, wrong,
 };
 use core::{
     alloc::Layout,
@@ -662,64 +662,4 @@ impl<S: Sys> Drop for Counted<S> {
 pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
     Image(Frame),
-}
-/// An `Option<PageRef>` in 8 bytes, because a copy of a list copies them all.
-#[repr(transparent)]
-pub(crate) struct PageSlot<S: Sys> {
-    /// 0, or twice the frame's number, plus 1 for an image's. Frame 0 is never free memory.
-    word: u64,
-    from: PhantomData<fn() -> S>,
-}
-impl<S: Sys> PageSlot<S> {
-    pub(crate) const fn empty() -> PageSlot<S> {
-        PageSlot {
-            word: 0,
-            from: PhantomData,
-        }
-    }
-    pub(crate) fn new(page: PageRef<S>) -> PageSlot<S> {
-        const { laid_out(size_of::<PageSlot<S>>() == 8) };
-        let word = match page {
-            PageRef::Ram(page) => page.into_frame().0 << 1,
-            PageRef::Image(frame) => frame.0 << 1 | 1,
-        };
-        check(word != 0, "frame 0 isn't free memory");
-        PageSlot {
-            word,
-            from: PhantomData,
-        }
-    }
-    pub(crate) fn frame(&self) -> Option<Frame> {
-        (self.word != 0).then_some(Frame(self.word >> 1))
-    }
-    /// Its frame of RAM, which is counted.
-    fn counted(&self) -> Option<Frame> {
-        self.frame().filter(|_| self.word & 1 == 0)
-    }
-    /// Would a write there reach anybody else? An image's page is everybody's.
-    pub(crate) fn is_shared(&self) -> bool {
-        let shared = |frame| S::memory().frames.is_shared(frame);
-        self.word != 0 && self.counted().is_none_or(shared)
-    }
-    /// The same page for one more list. From now on nobody may write there. So every CPU has already forgotten that it could
-    /// (PAGE): it did when this list was shared.
-    pub(crate) fn share(&self) -> PageSlot<S> {
-        if let Some(frame) = self.counted()
-            && !wrong!(ACopiedListCountsNothing)
-        {
-            S::memory().frames.share(frame)
-        }
-        PageSlot {
-            word: self.word,
-            from: PhantomData,
-        }
-    }
-}
-impl<S: Sys> Drop for PageSlot<S> {
-    fn drop(&mut self) {
-        if let Some(frame) = self.counted() {
-            // SAFETY: `new` got it from `into_frame`, and the slot goes with it.
-            drop(unsafe { Counted::<S>::from_frame(frame) })
-        }
-    }
 }

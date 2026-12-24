@@ -5,8 +5,7 @@
 )]
 use crate::{
     Array, Counted, NoMemory, PageRef, Space, Sys,
-    frames::PageSlot,
-    list::Turn,
+    list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
@@ -336,6 +335,11 @@ pub struct Shootdown<'s, S: Sys> {
     pages: [PageSlot<S>; ROOM],
     /// Bare: a count of frames.
     used: usize,
+    /// All pages of a block, for which the same goes.
+    list: Option<List<S>>,
+    /// Every CPU has flushed since. But this may be the last one that has the list, and then up to 512 pages go. So it's kept
+    /// until nobody waits for that: [`flushed`](Shootdown::flushed).
+    flushed: Option<List<S>>,
 }
 impl<'s, S: Sys> Shootdown<'s, S> {
     pub(crate) fn new(space: &'s Space<S>) -> Shootdown<'s, S> {
@@ -344,11 +348,25 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             range: None,
             pages: [const { PageSlot::empty() }; ROOM],
             used: 0,
+            list: None,
+            flushed: None,
         }
     }
-    /// Whether there is room for so many page tables.
+    /// Whether there is room for so many page tables, and for the list of a block.
     pub(crate) fn takes(&self, Missing(n): Missing) -> bool {
-        n <= ROOM - self.used
+        n <= ROOM - self.used && self.list.is_none()
+    }
+    /// Keeps the list of a block that is gone, with all pages that are still in it, until every CPU has flushed.
+    pub(crate) fn keep(&mut self, list: List<S>) {
+        if list.is_empty() || wrong!(AListGoesBeforeTheFlush) {
+            return;
+        }
+        check(self.list.is_none(), "there is room for this list");
+        self.list = Some(list)
+    }
+    /// The list that no CPU uses any more, for whoever has let go of the locks.
+    pub(crate) fn flushed(&mut self) -> Option<List<S>> {
+        self.flushed.take()
     }
     /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
     pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {
@@ -390,12 +408,15 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(mem::replace(page, PageSlot::empty()))
         }
+        #[expect(clippy::mem_forget, reason = "that's the mistake")]
+        mem::forget(self.list.take())
     }
     fn flush(&mut self) {
         if let Some(range) = self.range.take() {
             S::count(Count::Flush);
             if wrong!(PagesGoBeforeTheFlush) {
-                self.pages = [const { PageSlot::empty() }; ROOM]
+                self.pages = [const { PageSlot::empty() }; ROOM];
+                self.list = None
             }
             if !wrong!(ProtectDoesntFlush) {
                 S::A::flush(self.space.root(), range).wait()
@@ -404,6 +425,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         let used = mem::take(&mut self.used);
         for page in self.pages.iter_mut().take(used) {
             *page = PageSlot::empty()
+        }
+        if let Some(list) = self.list.take() {
+            self.flushed = Some(list)
         }
     }
 }
