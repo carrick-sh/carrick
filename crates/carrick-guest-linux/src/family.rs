@@ -35,7 +35,7 @@ impl<S: Sys> Families<S> {
             last: Pid::FIRST,
         });
         let family = Ref::new(at, &self.families, Family { known })?;
-        let signals = signal::OfProcess::new(at, true)?;
+        let signals = signal::OfProcess::new(at, signal::Whose::First)?;
         self.member(at, family, Pid::FIRST, signals)
     }
     fn member(

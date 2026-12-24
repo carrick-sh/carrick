@@ -11,6 +11,7 @@
 //! | `svc1:N,A,B,C` | the same with `svc #1`, on arm64 |
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
 //! | `children:N,M,W` | forks twice, and the two end at once, with N and M. Waits for the first, or if W isn't 0 for the second. Then for the other one. Says what each status was, or what else the wait has answered |
+//! | `child:N` | forks. The child does what the next N arguments ask for, and ends with 0. The parent waits for it, says what its status was, and goes on behind them |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
 //! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
 //! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
@@ -109,20 +110,58 @@ fn exit(code: u64) -> ! {
     call([EXIT_GROUP, code, 0, 0, 0, 0, 0]);
     loop {}
 }
+/// The child's number, or 0 in the child.
+fn fork() -> u64 {
+    call([CLONE, SIGCHLD, 0, 0, 0, 0, 0])
+}
+/// Waits for this child, and says what its status was, or what else the wait has answered. Then it is `false`. Whether there is
+/// a core as well is for the machine to say, so that is left out.
+fn hears_of(child: u64) -> bool {
+    const CORE: u32 = 0x80;
+    let mut status = 0u32;
+    let got = call([WAIT4, child, &raw mut status as u64, 0, 0, 0, 0]);
+    let there = got == child;
+    say(if there { (status & !CORE).into() } else { got });
+    there
+}
 fn children([first, second, turned, ..]: Numbers) {
-    let fork = |code| match call([CLONE, SIGCHLD, 0, 0, 0, 0, 0]) {
+    let fork = |code| match fork() {
         0 => exit(code),
         child => child,
     };
     let both = [fork(first), fork(second)];
     let order = if turned == 0 { [0, 1] } else { [1, 0] };
     for which in order {
-        let mut status = 0u32;
-        let got = call([WAIT4, both[which], &raw mut status as u64, 0, 0, 0, 0]);
-        if got != both[which] {
-            return say(got);
+        if !hears_of(both[which]) {
+            return;
         }
-        say(status.into())
+    }
+}
+/// Whose the next arguments are.
+struct Row {
+    /// So many are this process's own. Then it ends.
+    own: u64,
+    /// So many are its child's, and it leaves them out.
+    childs: u64,
+}
+impl Row {
+    fn child(&mut self, n: u64) {
+        match fork() {
+            0 => self.own = n,
+            child => {
+                hears_of(child);
+                self.childs = n
+            }
+        }
+    }
+    fn next_is_own(&mut self) -> bool {
+        if self.own == 0 {
+            exit(0)
+        }
+        self.own -= 1;
+        let own = self.childs == 0;
+        self.childs -= u64::from(!own);
+        own
     }
 }
 /// All of it, or the program ends with 1.
@@ -204,7 +243,15 @@ extern "C" fn main(stack: *const u64) -> ! {
     unsafe {
         let args = stack.add(1);
         let env = strings(args, |_| ());
-        strings(args.add(1), |arg| ask(arg.to_bytes(), args, env));
+        let mut row = Row {
+            own: u64::MAX,
+            childs: 0,
+        };
+        strings(args.add(1), |arg| {
+            if row.next_is_own() {
+                ask(arg.to_bytes(), args, env, &mut row)
+            }
+        });
     }
     exit(0)
 }
@@ -219,7 +266,7 @@ unsafe fn entry(env: *const u64, key: u64) -> u64 {
         *at.add(1)
     }
 }
-unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
+unsafe fn ask(what: &[u8], args: *const u64, env: *const u64, row: &mut Row) {
     let colon = what.iter().position(|&byte| byte == b':');
     let (word, rest) = match colon {
         Some(at) => (&what[..at], &what[at + 1..]),
@@ -234,6 +281,7 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             #[cfg(target_arch = "aarch64")]
             b"svc1" => say(svc1(numbers)),
             b"children" => children(numbers),
+            b"child" => row.child(x),
             b"put" => (x as *mut u64).write_volatile(numbers[1]),
             b"get" => say((x as *const u64).read_volatile()),
             b"args" => _ = strings(args, line),

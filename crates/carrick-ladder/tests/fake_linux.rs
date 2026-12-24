@@ -12,11 +12,13 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_program, only_one_is_at, refused, stop, with_a_third,
+        linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Answer, ByteCount, CloseOnExec, Errno, Fd, Features, LINUX};
+use carrick_linux_abi::{
+    Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, Signal, Umask,
+};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
@@ -133,14 +135,22 @@ fn part(at: u64, may: SegmentFlags, bytes: &[u8]) -> Part<'_> {
 }
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
+const RT_SIGACTION: u64 = 13;
+const RT_SIGPROCMASK: u64 = 14;
+const DUP: u64 = 32;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
 const GETRANDOM: u64 = 318;
 const KILL: u64 = 62;
 const FCNTL: u64 = 72;
+const UMASK: u64 = 95;
+const SIGALTSTACK: u64 = 131;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
+const SET_ROBUST_LIST: u64 = 273;
+const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
+const PRLIMIT64: u64 = 302;
 const SIGCHLD: u64 = 17;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
@@ -270,17 +280,16 @@ impl Family {
     }
     /// It waits for this child, and that has to have ended well.
     fn waits_for_a_good_one(&mut self, number: u32) {
-        self.waits_for_an_end(number, 0)
+        self.waits_for_one_that(number, 0)
     }
-    /// It waits for this child, and gets this status: wait(2). A signal is in its lowest bits.
-    fn waits_for_an_end(&mut self, number: u32, status: u64) {
-        const BEFORE: u64 = u64::MAX << 32;
-        self.0.push(Step::Store(OWN, BEFORE));
+    /// It waits for this child, and hears this status: wait(2). A signal is in its lowest bits.
+    fn waits_for_one_that(&mut self, number: u32, status: u64) {
+        self.0.push(Step::Store(OWN, u64::MAX << 32));
         self.0.push(Step::Call([WAIT4, number.into(), OWN]));
         self.back(WRONG, number);
         self.0.push(Step::Load(OWN));
         let back = self.here().0 - WRONG.0;
-        let n = BEFORE | status;
+        let n = u64::MAX << 32 | status;
         self.0.push(Step::Until { back, n })
     }
     /// It waits, and has nobody to wait for.
@@ -436,6 +445,361 @@ fn a_child_has_its_own_descriptors() {
         stop(host)
     })
 }
+/// A page of its own, for the records that calls take and give, and three places there.
+const TAKES: u32 = (OWN + 0x100) as u32;
+const GIVES: u32 = (OWN + 0x200) as u32;
+/// How long a set of signals is.
+const SET: u32 = 8;
+const NOFILE: u32 = 7;
+const CORE: u32 = 4;
+impl Family {
+    /// A record for the next call.
+    fn puts(&mut self, words: &[u64]) {
+        let each = words.iter().zip((TAKES.into()..).step_by(8));
+        self.0.extend(each.map(|(word, at)| Step::Store(at, *word)))
+    }
+    /// The last call has to have given it this one.
+    fn finds(&mut self, words: &[u64]) {
+        for (&n, at) in words.iter().zip((GIVES.into()..).step_by(8)) {
+            self.0.push(Step::Load(at));
+            let back = self.here().0 - WRONG.0;
+            self.0.push(Step::Until { back, n })
+        }
+    }
+    fn does(&mut self, call: [u64; 3]) {
+        self.asks(call, ().into())
+    }
+}
+/// `prlimit64`, for its own process.
+fn limit(what: u32, new: u32, old: u32) -> [u64; 3] {
+    [PRLIMIT64, with_a_third(0, new), with_a_fourth(what, old)]
+}
+fn action(signal: Signal, new: u32, old: u32) -> [u64; 3] {
+    let (signal, new) = (
+        with_a_third(signal.get().into(), old),
+        with_a_fourth(new, SET),
+    );
+    [RT_SIGACTION, signal, new]
+}
+/// Adds to those that are held back.
+fn hold_back(new: u32, old: u32) -> [u64; 3] {
+    let (how, new) = (with_a_third(0, old), with_a_fourth(new, SET));
+    [RT_SIGPROCMASK, how, new]
+}
+/// Holds these back no longer.
+fn let_through(these: u32) -> [u64; 3] {
+    [RT_SIGPROCMASK, 1, with_a_fourth(these, SET)]
+}
+/// What a program says before `main`, its child has too, but for the robust list: fork(2), umask(2), sigaltstack(2),
+/// getrlimit(2). Each has a copy: whatever the child says then, its parent keeps its own. How many descriptors a process may have
+/// goes by its own limit. `a_child_begins_as_its_parent_is` asks real Linux.
+#[test]
+fn a_child_has_a_copy_of_what_its_parent_said() {
+    const ROBUST: u64 = 0x1234;
+    let own_list = [GET_ROBUST_LIST, with_a_third(0, GIVES + 8), GIVES.into()];
+    let its_action = [0x1111, 0x0400_0000, 0x2222, 1 << 1];
+    let held_back = [1 << 9];
+    let stack = [0x7000_0000, 0, 1 << 16];
+    let (core, files) = ([5, 6], [3, 9]);
+    let usual = Umask::USUAL;
+    let mask = Umask::from_any_arg(0o77);
+    let (none, one) = (Errno::EMFILE.into(), Fd::new(3).expect("a descriptor"));
+    let remembers = |all: &mut Family, robust| {
+        all.does(action(Signal::SIGTERM, 0, GIVES));
+        all.finds(&its_action);
+        all.does(hold_back(0, GIVES));
+        all.finds(&held_back);
+        all.does([SIGALTSTACK, 0, GIVES.into()]);
+        all.finds(&stack);
+        for (what, holds) in [(CORE, core), (NOFILE, files)] {
+            all.does(limit(what, 0, GIVES));
+            all.finds(&holds)
+        }
+        all.does(own_list);
+        all.finds(&[robust, 24]);
+        all.asks([UMASK, 0o77, 0], mask.into());
+        all.asks([DUP, 0, 0], none)
+    };
+    let mut all = Family::new();
+    let child = all.here();
+    remembers(&mut all, 0);
+    // It says something else, each time.
+    all.puts(&[0; 4]);
+    all.does(action(Signal::SIGTERM, TAKES, 0));
+    all.puts(&[1 << 10]);
+    all.does(hold_back(TAKES, 0));
+    all.puts(&[0, 2, 0]);
+    all.does([SIGALTSTACK, TAKES.into(), 0]);
+    all.puts(&[0, 0]);
+    all.does(limit(CORE, TAKES, 0));
+    all.puts(&[4, 4]);
+    all.does(limit(NOFILE, TAKES, 0));
+    all.asks([DUP, 0, 0], one.into());
+    all.asks([DUP, 0, 0], none);
+    all.does([SET_ROBUST_LIST, 0x5678, 24]);
+    all.asks([UMASK, 0, 0], mask.into());
+    all.ends();
+    let begins = all.here();
+    all.puts(&its_action);
+    all.does(action(Signal::SIGTERM, TAKES, 0));
+    all.puts(&held_back);
+    all.does(hold_back(TAKES, 0));
+    all.puts(&stack);
+    all.does([SIGALTSTACK, TAKES.into(), 0]);
+    all.puts(&core);
+    all.does(limit(CORE, TAKES, 0));
+    all.puts(&files);
+    all.does(limit(NOFILE, TAKES, 0));
+    all.does([SET_ROBUST_LIST, ROBUST, 24]);
+    all.asks([UMASK, 0o77, 0], usual.into());
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    remembers(&mut all, ROBUST);
+    all.ends();
+    alone("a_child_has_a_copy_of_what_its_parent_said", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+    })
+}
+/// A program can say what it wants done with each signal, up to the last one, and its child wants the same: fork(2).
+/// `a_child_begins_as_its_parent_is` asks real Linux.
+#[test]
+fn a_child_has_every_action_of_its_parent() {
+    let signals = [1, 31, 32, 64].map(|n| Signal::new(n).expect("a signal"));
+    let its_action = |signal: Signal| [0x1111, 0, 0, 1 << (signal.get() % 8)];
+    let mut all = Family::new();
+    let child = all.here();
+    for signal in signals {
+        all.does(action(signal, 0, GIVES));
+        all.finds(&its_action(signal))
+    }
+    all.ends();
+    let begins = all.here();
+    for signal in signals {
+        all.puts(&its_action(signal));
+        all.does(action(signal, TAKES, 0))
+    }
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_child_has_every_action_of_its_parent", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+    })
+}
+/// A child has each of its parent's limits, getrlimit(2). For four of them nobody has written a change: `prlimit64`.
+/// `a_child_begins_as_its_parent_is` asks real Linux.
+#[test]
+fn a_child_has_every_limit_of_its_parent() {
+    const UNWRITTEN: [u32; 4] = [0, 2, 6, 9];
+    // The two about priorities are 0 already, and nobody can raise them.
+    let new = |what: u32| {
+        [
+            0,
+            if matches!(what, 13 | 14) {
+                0
+            } else {
+                what.into()
+            },
+        ]
+    };
+    let all_of_them = || (0..16).filter(|what| !UNWRITTEN.contains(what));
+    let mut all = Family::new();
+    let child = all.here();
+    for what in all_of_them() {
+        all.does(limit(what, 0, GIVES));
+        all.finds(&new(what))
+    }
+    all.ends();
+    let begins = all.here();
+    for what in all_of_them() {
+        all.puts(&new(what));
+        all.does(limit(what, TAKES, 0))
+    }
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_child_has_every_limit_of_its_parent", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+    })
+}
+/// Runs it as a container of its own, and it has to end well. Returns how many unwritten cases were counted.
+fn gaps_of(all: &Family, begins: Begin) -> u64 {
+    let mut one = OneByOne::new();
+    let gaps = one.gaps_of(all, begins);
+    stop(one.host);
+    gaps
+}
+/// A machine that runs such containers one after the other.
+struct OneByOne {
+    host: Host,
+    slow: Slow,
+    ran: u32,
+}
+impl OneByOne {
+    fn new() -> Self {
+        let (host, slow) = (linux(), Slow::new(PAGE));
+        OneByOne { host, slow, ran: 0 }
+    }
+    fn gaps_of(&mut self, all: &Family, begins: Begin) -> u64 {
+        let counted = |host: &Host| host.counts()[Count::UnknownCall as usize];
+        let before = counted(&self.host);
+        self.ran += 1;
+        let program = program(&all.0, begins.0);
+        launch_as(&mut self.host, LINUX, self.ran, [0; 3], &program);
+        self.slow.serve(&mut self.host, |_, _| ());
+        let ended = Some(&(self.ran, EXITED));
+        assert_eq!(self.slow.news.last(), ended, "how the parent ended");
+        counted(&self.host) - before
+    }
+}
+/// A child has its parent's handler, and makes a mistake. The handler doesn't run before slice 5, so that is counted, and the
+/// parent hears which signal it was. A child that holds the signal back, or has taken the handler back, ends in the same way on
+/// Linux too, so nobody counts those.
+#[test]
+fn a_childs_handler_that_doesnt_run_is_counted() {
+    const NOWHERE: u64 = 8;
+    let segv = Signal::SIGSEGV;
+    let mut all = Family::new();
+    let with_a_handler = all.here();
+    all.0.push(Step::Load(NOWHERE));
+    let holds_it_back = all.here();
+    all.puts(&[1 << (segv.get() - 1)]);
+    all.does(hold_back(TAKES, 0));
+    all.0.push(Step::Load(NOWHERE));
+    let without = all.here();
+    all.puts(&[0; 4]);
+    all.does(action(segv, TAKES, 0));
+    all.0.push(Step::Load(NOWHERE));
+    let begins = all.here();
+    all.puts(&[0x1111, 0, 0, 0]);
+    all.does(action(segv, TAKES, 0));
+    for (child, number) in [(with_a_handler, 2), (holds_it_back, 3), (without, 4)] {
+        all.forks(child, number);
+        all.waits_for_one_that(number, segv.get().into())
+    }
+    all.ends();
+    alone("a_childs_handler_that_doesnt_run_is_counted", || {
+        assert_eq!(gaps_of(&all, begins), 1, "handlers were counted")
+    })
+}
+/// A program with a handler for SIGCHLD hears on Linux of its child's end. That handler doesn't run before slice 5, so it's
+/// counted when it would: not before the program lets the signal through. If it ignores the signal, or has `SA_NOCLDWAIT`, the
+/// child leaves nothing behind, and a wait for it finds nobody: wait(2). `waits_say_what_linux_says` asks real Linux.
+#[test]
+fn what_a_child_sends_is_counted() {
+    const NOCLDSTOP: u64 = 1;
+    const NOCLDWAIT: u64 = 2;
+    const HANDLER: u64 = 0x1111;
+    const IGNORED: u64 = 1;
+    /// Its handler and its flags. Does the child stay until somebody waits for it? And how often doesn't a handler run?
+    struct Row(&'static str, [u64; 2], bool, u64);
+    let rows = [
+        Row("the default", [0, NOCLDSTOP], true, 0),
+        Row("nobody hears it", [IGNORED, 0], false, 0),
+        Row("no child stays", [0, NOCLDWAIT], false, 0),
+        Row("a handler for SIGCHLD", [HANDLER, 0], true, 1),
+        Row("both", [HANDLER, NOCLDWAIT], false, 1),
+    ];
+    alone("what_a_child_sends_is_counted", || {
+        let mut one = OneByOne::new();
+        for Row(name, new, stays, not_run) in rows {
+            let mut gaps = |holds_it_back, lets_it_through| {
+                let mut all = Family::new();
+                let child = all.here();
+                all.ends();
+                let begins = all.here();
+                all.puts(&[new[0], new[1], 0, 0]);
+                all.does(action(Signal::SIGCHLD, TAKES, 0));
+                all.puts(&[1 << (Signal::SIGCHLD.get() - 1)]);
+                if holds_it_back {
+                    all.does(hold_back(TAKES, 0))
+                }
+                all.forks(child, 2);
+                if stays {
+                    all.waits_for_a_good_one(2)
+                }
+                all.waits_for_nobody();
+                if lets_it_through {
+                    all.does(let_through(TAKES))
+                }
+                all.ends();
+                one.gaps_of(&all, begins)
+            };
+            assert_eq!(gaps(false, false), not_run, "{name}");
+            assert_eq!(gaps(true, true), not_run, "{name}, once it's let through");
+            assert_eq!(gaps(true, false), 0, "{name}, and it's held back");
+        }
+        stop(one.host)
+    })
+}
+/// SIGQUIT ends a process, and it may leave a core file: `RLIMIT_CORE`. Linux writes one and says so in the status, core(5), and
+/// we do neither. So that is counted. Nobody counts a process that may not leave one, or a signal that never does.
+#[test]
+fn a_core_that_nobody_writes_is_counted() {
+    const NOWHERE: u64 = 8;
+    const CHILD: u32 = 2;
+    let sends = |signal| (Step::Call([KILL, CHILD.into(), signal]), signal);
+    let segv = Signal::SIGSEGV.get().into();
+    alone("a_core_that_nobody_writes_is_counted", || {
+        let mut one = OneByOne::new();
+        let got = [0, u64::MAX].map(|longest| {
+            let fault = (Step::Load(NOWHERE), segv);
+            [sends(SIGQUIT), sends(SIGTERM), fault].map(|(ends, status)| {
+                let mut all = Family::new();
+                let child = all.here();
+                all.0.push(ends);
+                all.ends();
+                let begins = all.here();
+                all.puts(&[longest, u64::MAX]);
+                all.does(limit(CORE, TAKES, 0));
+                all.forks(child, CHILD);
+                all.waits_for_one_that(CHILD, status);
+                all.ends();
+                one.gaps_of(&all, begins)
+            })
+        });
+        assert_eq!(got, [[0, 0, 0], [1, 0, 1]], "cores were counted");
+        stop(one.host)
+    })
+}
+/// `prlimit64` and `get_robust_list` take the caller's own number for the caller. Its parent and its child, dead or alive, are
+/// somebody else. Asking about those is an unwritten case, and nobody gets anything, the caller least of all.
+#[test]
+fn a_call_about_a_relative_is_unwritten() {
+    let who = |who, new| {
+        [
+            PRLIMIT64,
+            with_a_third(who, new),
+            with_a_fourth(CORE, GIVES),
+        ]
+    };
+    let list = |who| [GET_ROBUST_LIST, with_a_third(who, GIVES + 8), GIVES.into()];
+    let first = [0, u64::MAX];
+    let unwritten: Answer = Errno::ENOSYS.into();
+    let asks_both = |all: &mut Family, own: u32, relative: u32| {
+        all.puts(&[0, 0]);
+        all.0.push(Step::Store(GIVES.into(), 7));
+        all.asks(who(relative, TAKES), unwritten);
+        all.asks(list(relative), unwritten);
+        all.finds(&[7]);
+        all.does(who(own, 0));
+        all.finds(&first);
+        all.does(list(own));
+        all.finds(&[0, 24])
+    };
+    let mut all = Family::new();
+    let child = all.here();
+    asks_both(&mut all, 2, 1);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    asks_both(&mut all, 1, 2);
+    all.waits_for_a_good_one(2);
+    asks_both(&mut all, 1, 2);
+    all.ends();
+    alone("a_call_about_a_relative_is_unwritten", || {
+        assert_eq!(gaps_of(&all, begins), 6, "calls about others were counted")
+    })
+}
 /// A child is the last one that has an output, and it ends while its parent sleeps in a wait. The host hears that the output is
 /// closed, and only then does the parent wake. If it were the other way round, the parent could tell the host something first.
 ///
@@ -532,7 +896,7 @@ fn the_first_deadly_signal_counts() {
         for signal in *signals {
             all.asks([KILL, number.into(), *signal], ().into())
         }
-        all.waits_for_an_end(number, signals[0]);
+        all.waits_for_one_that(number, signals[0]);
         all.waits_for_nobody();
         order.extend([parents, childs])
     }
@@ -559,7 +923,7 @@ fn a_signal_ends_a_wait_for_a_child() {
     all.forks(child, 2);
     all.comes_to(SECOND);
     all.asks([KILL, 2, SIGQUIT], ().into());
-    all.waits_for_an_end(2, SIGQUIT);
+    all.waits_for_one_that(2, SIGQUIT);
     all.comes_to(LATER);
     // The orphan is the first process's now.
     all.waits(ANY, 3);
@@ -583,7 +947,7 @@ fn a_signal_ends_a_long_getrandom() {
     all.forks(child, 2);
     all.comes_to(SECOND);
     all.asks([KILL, 2, SIGQUIT], ().into());
-    all.waits_for_an_end(2, SIGQUIT);
+    all.waits_for_one_that(2, SIGQUIT);
     all.ends();
     alone("a_signal_ends_a_long_getrandom", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
@@ -621,7 +985,7 @@ fn a_broken_pipe_ends_its_writer() {
     all.ends();
     let begins = all.here();
     all.forks(child, 2);
-    all.waits_for_an_end(2, SIGPIPE);
+    all.waits_for_one_that(2, SIGPIPE);
     all.ends();
     alone("a_broken_pipe_ends_its_writer", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
@@ -658,7 +1022,7 @@ fn a_signal_beside_a_fork() {
     all.forks(child, 2);
     all.comes_to(SECOND);
     all.asks([KILL, EVERYBODY, SIGQUIT], ().into());
-    all.waits_for_an_end(2, SIGQUIT);
+    all.waits_for_one_that(2, SIGQUIT);
     all.waits_for_nobody();
     all.ends();
     alone("a_signal_beside_a_fork", || {
@@ -774,9 +1138,10 @@ struct Short {
 }
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-/// So often does a fork of this program need memory: five times for its family, its actions for signals among them, five times for its three descriptors, twice for
-/// what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows with what the program has
-/// touched. Nobody has touched [`OWN`] yet: with that page there would be two more.
+/// So often does a fork of this program need memory: five times for its family, what it wants done with its signals among them,
+/// five times for its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's
+/// half. That part grows with what the program has touched. Nobody has touched [`OWN`] yet: with that page there would be two
+/// more.
 const PLACES: u32 = 36;
 
 impl Pooled for ShortThread {

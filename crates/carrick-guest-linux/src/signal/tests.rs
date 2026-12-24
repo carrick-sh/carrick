@@ -89,7 +89,7 @@ fn random_steps_do_what_linux_says() {
             drain: own_errands,
         };
         Fake::run(setup, |_, at, _| {
-            let first = OfProcess::<Fake>::new(at, true).expect("memory");
+            let first = OfProcess::<Fake>::new(at, Whose::First).expect("memory");
             let stops = Step::read("i20");
             assert_eq!(does(at, &first, &stops), None);
             let (mut steps, mut ends) = (0, 0);

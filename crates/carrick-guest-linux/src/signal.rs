@@ -29,15 +29,21 @@ pub(crate) struct OfProcess<S: Sys> {
 /// Until slice 4 a process has one thread, so what is a thread's is in here once.
 struct Signals<S: Sys> {
     actions: Actions<S>,
-    /// It's process 1 of its container. No signal from in there does anything to that one unless it has a handler for it, not even
-    /// SIGKILL: pid_namespaces(7).
-    is_first: bool,
+    whose: Whose,
     /// What the thread holds back.
     held_back: SignalSet,
     /// What waits for the thread, and nobody else can take it.
     for_thread: SignalSet,
     /// What waits for any thread of the process.
     for_process: SignalSet,
+}
+/// Whose signals they are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// Process 1 of its container. No signal from in there does anything to that one unless it has a handler for it, not even
+    /// SIGKILL: pid_namespaces(7).
+    First,
+    Another,
 }
 impl<S: Sys> Law for Signals<S> {
     /// Nobody waits for it: the thread hears of a signal by an [alert](SIGNAL).
@@ -94,10 +100,10 @@ enum Now {
     Stops,
 }
 impl<S: Sys> Signals<S> {
-    fn new(at: &mut At<'_, Top>, is_first: bool) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
         Ok(Signals {
             actions: Actions::new(at)?,
-            is_first,
+            whose,
             held_back: SignalSet::EMPTY,
             for_thread: SignalSet::EMPTY,
             for_process: SignalSet::EMPTY,
@@ -113,7 +119,7 @@ impl<S: Sys> Signals<S> {
         if handler != SigAction::DEFAULT {
             S::count(Count::UnknownCall)
         }
-        if self.is_first && !wrong!(ProcessOneDies) {
+        if self.whose == Whose::First && !wrong!(ProcessOneDies) {
             return Does::Nothing;
         }
         signal.does()
@@ -152,7 +158,11 @@ impl<S: Sys> Signals<S> {
         self.for_process = self.for_process.without(gone)
     }
     /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
+    /// A handler for it counts as unwritten when it would run, and that is only once nothing holds it back.
     fn child_has_ended(&mut self) {
+        if wrong!(ChildrenEndUnheard) {
+            return;
+        }
         if self.actions.of(Signal::SIGCHLD).handler == SigAction::IGNORE
             && !wrong!(IgnoredSigchldWaits)
         {
@@ -196,6 +206,11 @@ impl<S: Sys> Signals<S> {
             }
         }
     }
+    /// Would the signal start a handler of the program now? One that the thread holds back doesn't.
+    fn has_handler(&mut self, signal: Signal) -> bool {
+        let handler = self.actions.of(signal).handler;
+        !self.held_back.has(signal) && ![SigAction::DEFAULT, SigAction::IGNORE].contains(&handler)
+    }
     /// Whether the thread has any to take.
     fn has_any(&self) -> bool {
         let all = self.for_thread.with(self.for_process);
@@ -222,21 +237,27 @@ impl<S: Sys> Signals<S> {
     }
 }
 impl<S: Sys> OfProcess<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>, is_first: bool) -> Result<Self, NoMemory> {
-        let all = Locked::new(Signals::new(at, is_first)?);
+    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+        let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
     /// For a child, before its fork is committed: fork(2). It wants the same and holds back the same, and nothing waits for it.
     /// Only this process's own threads change any of that, and it has one.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let mut copy = Signals::new(at, false)?;
+        let mut copy = Signals::new(at, Whose::Another)?;
         self.all.with(at, |all, _| {
             for signal in Signal::all() {
-                if !wrong!(AChildIgnoresNothing) {
-                    *copy.actions.of(signal) = *all.actions.of(signal)
+                if wrong!(AChildForgetsTheActions) {
+                    continue;
                 }
+                if signal.get() >= 32 && wrong!(AChildForgetsTheLateActions) {
+                    continue;
+                }
+                *copy.actions.of(signal) = *all.actions.of(signal)
             }
-            copy.held_back = all.held_back;
+            if !wrong!(AChildHoldsNothingBack) {
+                copy.held_back = all.held_back
+            }
             if wrong!(ChildInheritsWhatWaits) {
                 copy.for_process = all.for_process
             }
@@ -298,8 +319,17 @@ impl From<Unwritten> for Early {
 pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
     let next = me.signals().all.with(&mut cx.at, |all, _| all.takes());
     if let Some(signal) = next {
-        cx.end_process(Status::Signalled(signal).into())
+        ends_of(cx, me, signal)
     }
+}
+/// The signal ends the process here and now. Linux also writes what the program had in its memory into a file, if it's such a
+/// signal and `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
+fn ends_of<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
+    let may = me.process.start.may_leave_a_core(&mut cx.at);
+    if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
+        S::count(Count::UnknownCall)
+    }
+    cx.end_process(Status::Signalled(signal).into())
 }
 /// A call can't go on because of a signal. Whoever tells the thread of one does so only if it ends the process.
 pub(crate) fn ends_it<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
@@ -327,17 +357,18 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
     }
     Ok(())
 }
-/// The program has made a mistake, and the CPU says so. Its signal ends the process, whether that ignores it, holds it back or is
-/// process 1 (#4698, fact 19). A handler would run instead if nothing held the signal back, and nobody has written that.
+/// The program has made a mistake, and the CPU says so. The signal ends it: signal(7). It doesn't help to ignore one that comes
+/// from a fault, to hold it back, or to be process 1 (#4698, fact 19). If the program has a handler, Linux runs that, and nobody
+/// has written it before slice 5. So the program ends all the same, and it's counted.
 pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    let has_a_handler = me.signals().all.with(&mut cx.at, |all, _| {
-        let handler = all.actions.of(signal).handler;
-        !all.held_back.has(signal) && handler != SigAction::DEFAULT && handler != SigAction::IGNORE
-    });
-    if has_a_handler {
+    let has_handler = me
+        .signals()
+        .all
+        .with(&mut cx.at, |all, _| all.has_handler(signal));
+    if has_handler && !wrong!(AHandlerIsForgotten) {
         S::count(Count::UnknownCall)
     }
-    cx.end_process(Status::Signalled(signal).into())
+    ends_of(cx, me, signal)
 }
 /// What a write answers when nobody can read what it writes any more: pipe(7). The thread gets SIGPIPE, and if it lives on, EPIPE.
 pub(crate) fn nobody_reads<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
@@ -351,11 +382,12 @@ pub(crate) fn nobody_reads<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> E
     Errno::EPIPE.into()
 }
 
-/// What a thread has said that nobody else ever asks for. A child begins with a copy, and so does a thread that has a stack of its
-/// own, but without the other stack: sigaltstack(2).
+/// What a thread has said that nobody else ever asks for. Slice 4: a new thread begins with a copy too, but without the other
+/// stack, unless it was made as `vfork` does it: sigaltstack(2).
 pub(crate) struct OfThread<S: Sys> {
     said: Locked<Said, SignalsL, S>,
 }
+#[derive(Clone, Copy)]
 struct Said {
     /// Another stack for its handlers.
     stack: SigStack,
@@ -372,10 +404,12 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 impl<S: Sys> OfThread<S> {
-    /// For the only thread of a child: fork(2).
+    /// For the first thread of a child: fork(2), sigaltstack(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
-        let stack = self.said.with(at, |said, _| said.stack);
-        let said = Locked::new(Said { stack });
+        if wrong!(AChildHasNoOtherStack) {
+            return OfThread::default();
+        }
+        let said = Locked::new(self.said.with(at, |said, _| *said));
         OfThread { said }
     }
 }
@@ -475,6 +509,9 @@ arguments! {
 ///
 /// Linux's order: how long the mask is (EINVAL), the new action (EFAULT), the signal (EINVAL). If the place for the old
 /// action is bad, it's EFAULT, and the new one is set all the same.
+///
+/// For SIGCHLD only the default is written. A child that ends sends that signal, and here nobody hears it before 2.7. Whoever
+/// ignores it has no children to wait for once they have ended, and here each stays until 2.6: wait(2).
 pub(crate) fn rt_sigaction<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

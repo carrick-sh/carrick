@@ -36,6 +36,9 @@ impl LinuxRegs for FakeRegs {
     type Extra = FakeExtra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
+    fn can() -> Option<Word> {
+        None
+    }
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
@@ -50,18 +53,15 @@ impl LinuxRegs for FakeRegs {
         self.call[0] = a.register();
         ANSWERS.lock().unwrap().push(a.register().cast_signed())
     }
-    fn can() -> Option<Word> {
-        None
-    }
-    fn sp(&self) -> Word {
-        Word::from(self.sp)
-    }
     fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
         unreachable!("no program here forks")
     }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
     }
 }
 fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {

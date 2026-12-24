@@ -41,8 +41,26 @@ carrick_wire::mistakes! {
     HowIsAlwaysRead => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
     /// A thread takes its other stack away while it's on it.
     TheStackInUseCanChange => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
-    /// A process ignores SIGCHLD and forks. Its child wants the default for each signal.
-    AChildIgnoresNothing => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "what a child has of its parent"];
     /// Somebody writes where nobody reads, and gets EPIPE but no SIGPIPE.
     NobodyHearsOfABrokenPipe => ["carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended"];
+    /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
+    AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
+        says "handlers were counted"];
+    /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
+    ChildrenEndUnheard => ["carrick-ladder what_a_child_sends_is_counted" says "a handler for SIGCHLD"];
+    /// A process may leave a core file and ends of SIGQUIT. There is none, its parent isn't told of one, and nobody hears of that.
+    NoCoreAndNobodyHears => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
+    /// A child begins as if its parent had never said what it wants done with a signal.
+    AChildForgetsTheActions => [
+        "carrick-guest-linux family::tests::ignored_children_leave_nothing" says "what a child has of its parent",
+        "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended"];
+    /// A child knows what its parent wants done with the first signals, and nothing of those that signal(7) calls real-time ones.
+    AChildForgetsTheLateActions => ["carrick-ladder a_child_has_every_action_of_its_parent"
+        says "how the parent ended"];
+    /// A child holds back no signal, whatever its parent does.
+    AChildHoldsNothingBack => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
+        says "how the parent ended"];
+    /// A child has no other stack for its handlers, although its parent has one, and that one is in the child's memory too.
+    AChildHasNoOtherStack => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
+        says "how the parent ended"];
 }

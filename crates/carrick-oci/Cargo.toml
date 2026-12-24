@@ -1,0 +1,30 @@
+[package]
+name = "carrick-oci"
+description = "Pulls container images from a registry, and keeps them on disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["library"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-wire.workspace = true
+# TLS without a C compiler, so that a Mac's code can be linted on Linux.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4"
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# `patience.rs` uses its transport, which may change with each minor version.
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider"] }
+
+[dev-dependencies]
+# A certificate for the tests' own server, new each time.
+graviola = "0.4"
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }

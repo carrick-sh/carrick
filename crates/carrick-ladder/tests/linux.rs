@@ -152,6 +152,7 @@ const ECHILD: i64 = -10;
 const ENOMEM: i64 = -12;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
+const EMFILE: i64 = -24;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -389,6 +390,32 @@ fn a_fault_ends_the_program() {
     everywhere(faults());
 }
 
+/// The program has this for `signal`, holds back those in `mask`, and then makes a mistake.
+fn fault_with(signal: Signal, handler: u64, mask: u64, word: &str, ends: Signal) -> Case {
+    let mut all = Steps::default();
+    all.said_before(signal, handler, mask);
+    let mut case = all.case();
+    case.args.push(word.into());
+    case.status = Status::Signalled(ends);
+    case
+}
+/// Nobody has a handler there.
+const HANDLER: u64 = 0x1111;
+/// What a program has said about its signals doesn't save it, unless it has a handler for this one.
+fn faults_without_a_handler() -> [Case; 3] {
+    let (ours, other) = (Signal::SIGSEGV, Signal::SIGBUS);
+    let held_back = 1 << (ours.get() - 1);
+    [
+        fault_with(ours, 1, 0, "read:0", ours),
+        fault_with(ours, HANDLER, held_back, "read:0", ours),
+        fault_with(other, HANDLER, 0, "read:0", ours),
+    ]
+}
+#[test]
+fn a_fault_cant_be_ignored() {
+    everywhere(faults_without_a_handler());
+}
+
 /// Writes that run into a hole, and some that end before it: how many bytes are there, how many are asked for,
 /// and the answer.
 const HOLES: [(u64, u64, i64); 15] = {
@@ -501,187 +528,6 @@ fn a_write_to_nowhere_looks_at_nothing() {
     ])]);
 }
 
-/// So many bytes are there, and then comes a hole. The program asks for one more, and for many more.
-fn random_holes(there: impl IntoIterator<Item = u64>) -> Vec<(Call, i64)> {
-    let more = |there| [there + 1, 2 * LEN, 1 << 40, u64::MAX].map(|len| (there, len));
-    let all = there.into_iter().flat_map(more);
-    all.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64))
-        .collect()
-}
-/// Holes that aren't behind a multiple of 512 bytes. There Linux has given all of them on x86-64, and up to 9 fewer on
-/// arm64: of 16, all if it was asked for 17, and 8 if for more. We don't count on the 9. The test takes any loss of
-/// less than 16, and refuses a call that gives nothing.
-const ODD: [u64; 9] = {
-    const P: u64 = PAGE as u64;
-    [1, 8, 16, 33, 511, 513, P - 1, P + 1, 5000]
-};
-/// Up to a hole, the program gets the bytes and hears how many. `write` isn't like that.
-#[test]
-fn random_bytes_stop_at_a_hole() {
-    const P: u64 = PAGE as u64;
-    let holes = random_holes([512, 1024, P, 2 * P, LEN]);
-    let others = [
-        (getrandom(*END, 1, 0), EFAULT),
-        (getrandom(0, 1, 0), EFAULT),
-        (getrandom(KERNELS, 1, 0), EFAULT),
-        // Nothing to look at, but the place has to be the program's.
-        (getrandom(*END, 0, 0), 0),
-        (getrandom(0, 0, 0), 0),
-        (getrandom(KERNELS, 0, 0), EFAULT),
-        (getrandom(*END - LEN, LEN, 0), LEN as i64),
-    ];
-    everywhere([Case::into_nothing(&[&holes[..], &others].concat())]);
-}
-/// How many it gives before an odd hole depends on how the CPU copies. It's never more than there are.
-#[test]
-#[cfg(target_os = "linux")]
-fn linux_may_lose_a_few_random_bytes() {
-    let all = random_holes(ODD);
-    let mut asks = natively::command(&Case::into_nothing(&all));
-    let got = asks.output().expect("Linux runs it").stderr;
-    let got = String::from_utf8(got).expect("numbers");
-    let got: Vec<i64> = got.lines().map(|n| n.parse().expect("a number")).collect();
-    assert_eq!(got.len(), all.len());
-    for (answer, (call, there)) in got.iter().zip(&all) {
-        let fine = *answer > 0 && (there - 15..=*there).contains(answer);
-        assert!(fine, "{answer} of {there}, asked for {:#x}", call.at);
-    }
-}
-/// Any flag that Linux has, but not all of them together. The flags come before the place, and only their low half counts.
-#[test]
-fn random_bytes_of_any_kind() {
-    let good = (0..6).chain([1 << 32, 1 << 32 | 1]).map(|flags| (flags, 8));
-    let bad = [6, 7, 8, 0x10, 0x8000_0000, 1 << 32 | 8, u64::MAX].map(|flags| (flags, EINVAL));
-    let all = good.chain(bad).flat_map(|(flags, answer)| {
-        let nowhere = if answer == EINVAL { EINVAL } else { EFAULT };
-        [
-            (getrandom(*END - 8, 8, flags), answer),
-            (getrandom(KERNELS, 8, flags), nowhere),
-        ]
-    });
-    everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
-}
-#[cfg(target_arch = "x86_64")]
-const SET_GS: u64 = 0x1001;
-#[cfg(target_arch = "x86_64")]
-const SET_FS: u64 = 0x1002;
-/// arch_prctl(2), which arm64 hasn't got.
-#[cfg(target_arch = "x86_64")]
-fn arch_prctl(code: u64, at: u64) -> Call {
-    Call {
-        n: 158,
-        fd: code,
-        at,
-        len: 0,
-    }
-}
-/// What a program has set it reads back, and writes it out. And the CPU goes by it, each segment by its own.
-#[test]
-#[cfg(target_arch = "x86_64")]
-fn a_program_sets_its_thread_pointers() {
-    const GET_FS: u64 = 0x1003;
-    const GET_GS: u64 = 0x1004;
-    let here = *END - 8;
-    let ask = arch_prctl;
-    let top = carrick_arch::UserVa::END;
-    let mut calls = Vec::new();
-    let mut said = Vec::new();
-    let mut now = [0u64; 2];
-    let mut look = |calls: &mut Vec<_>, now: &[u64; 2]| {
-        for (get, value) in [(GET_FS, now[0]), (GET_GS, now[1])] {
-            calls.extend([(ask(get, here), 0), (write(1, here, 8), 8)]);
-            said.extend(carrick_wire::bytes_of(&value));
-        }
-    };
-    look(&mut calls, &now);
-    for (which, set) in [(0, SET_FS), (1, SET_GS)] {
-        for to in [0x1234_5678, 1, here, top - 1, 0] {
-            calls.push((ask(set, to), 0));
-            now[which] = to;
-            look(&mut calls, &now);
-        }
-        // Only the low half is the code.
-        calls.push((ask(1 << 32 | set, 0x5000 + set), 0));
-        now[which] = 0x5000 + set;
-        // Nothing of the kernel's, and then it stays as it was.
-        calls.extend([1 << 63, u64::MAX].map(|to| (ask(set, to), EPERM)));
-        look(&mut calls, &now);
-    }
-    for code in [0, 1, 0x1000, 0x1005, 0x1_0000_0000, u64::MAX] {
-        calls.extend([here, KERNELS].map(|at| (ask(code, at), EINVAL)));
-    }
-    for get in [GET_FS, GET_GS] {
-        calls.extend([0, KERNELS, *END, *END - 4].map(|at| (ask(get, at), EFAULT)));
-    }
-    let [fs, gs] = [*END - LEN, *END - LEN + 5];
-    let set = |code, to| format!("call:9e,{code:x},{to:x}");
-    let through = [set(SET_FS, fs), set(SET_GS, gs)];
-    let through = through.into_iter().chain(["fs:8".into(), "gs:8".into()]);
-    everywhere([
-        Case {
-            out: Out::Bytes(said),
-            ..Case::into_nothing(&calls)
-        },
-        Case {
-            out: Out::Bytes([fs, gs].map(|base| write(1, base + 8, 8).bytes(8)).concat()),
-            err: "0\n0\n".to_owned(),
-            ..Case::asks(through)
-        },
-    ]);
-}
-/// Our user half ends a page below 2^47. Linux's ends there too, unless the CPU has five levels of page tables: then it's
-/// much larger, and a thread pointer may be there. A program of ours has nothing to put one there for.
-#[test]
-#[cfg(target_arch = "x86_64")]
-fn no_thread_pointer_is_behind_the_user_half() {
-    let top = carrick_arch::UserVa::END;
-    let all = |answer| {
-        let places = [SET_FS, SET_GS].map(|set| [top, 1 << 47].map(|to| arch_prctl(set, to)));
-        let calls = places.into_iter().flatten().map(|call| (call, answer));
-        Case::into_nothing(&calls.collect::<Vec<_>>())
-    };
-    #[cfg(target_os = "linux")]
-    {
-        let got = natively::command(&all(0)).output().expect("Linux runs it");
-        let got = String::from_utf8(got.stderr).expect("numbers");
-        let either = [EPERM, 0].map(|answer| all(answer).err);
-        assert!(either.contains(&got), "Linux's answers: {got:?}");
-    }
-    carrick::check(vec![all(EPERM)]);
-}
-/// It asks for so many random bytes in front of others, and then writes all of them out.
-const RANDOM: usize = 5000;
-fn random_and_others() -> Case {
-    let (at, len) = (*END - LEN, RANDOM as u64);
-    let all = [
-        (getrandom(at, len, 0), len as i64),
-        (write(1, at, 2 * len), 2 * len as i64),
-    ];
-    Case {
-        out: Out::Any(2 * RANDOM),
-        ..Case::into_nothing(&all)
-    }
-}
-/// Every byte that was asked for has changed, and none behind them.
-fn are_random(who: &str, out: &[u8]) {
-    let before = write(1, *END - LEN, 0).bytes(out.len() as i64);
-    let (random, others) = out.split_at(RANDOM);
-    assert!(others == &before[RANDOM..], "{who} wrote behind the end");
-    // One in 256 is as it was, so about 20.
-    let same = random.iter().zip(&before).filter(|(a, b)| a == b).count();
-    assert!(same < 100, "{who} left {same} bytes as they were");
-    let mut parts: Vec<_> = random.chunks_exact(16).collect();
-    let all = parts.len();
-    parts.sort();
-    parts.dedup();
-    assert_eq!(parts.len(), all, "{who} gave the same 16 bytes twice");
-}
-#[test]
-#[cfg(target_os = "linux")]
-fn linux_fills_a_buffer_with_random_bytes() {
-    let got = natively::command(&random_and_others()).output();
-    are_random("Linux", &got.expect("Linux runs it").stdout);
-}
 /// What one program does, one after the other, and what it hears each time.
 #[derive(Default)]
 struct Steps {
@@ -706,6 +552,21 @@ impl Steps {
             self.words.push(format!("get:{at:x}"));
             self.hears.push(*word as i64);
         }
+    }
+    /// The program has this handler for `signal`, and holds back those in `mask` and no others.
+    fn said_before(&mut self, signal: Signal, handler: u64, mask: u64) {
+        const SETS: u64 = 2;
+        self.put(*TAKES, &[handler, 0, 0, 0, mask]);
+        let number = signal.get().into();
+        self.call(host::SYS_RT_SIGACTION, [number, *TAKES, 0, 8], 0);
+        self.call(host::SYS_RT_SIGPROCMASK, [SETS, *TAKES + 32, 0, 8], 0);
+    }
+    /// Its child does this and ends, and it hears this status. Then it goes on.
+    fn child(&mut self, its: Steps, status: i64) {
+        self.words.push(format!("child:{:x}", its.words.len()));
+        self.words.extend(its.words);
+        self.hears.extend(its.hears);
+        self.hears.push(status)
     }
     fn case(self) -> Case {
         Case {
@@ -849,6 +710,37 @@ fn a_mask_is_remembered() {
     mask(&mut all, 0, 0, old, 8, 0);
     all.finds(old, &[0b110]);
     everywhere([all.case()]);
+}
+
+/// Whoever holds SIGCHLD back finds it waiting after its child's end, also if by default nobody would hear of it. If the program
+/// ignores the signal, nobody sends it at all. With that or with `SA_NOCLDWAIT` the child leaves nothing behind: wait(2).
+#[test]
+fn an_ignored_sigchld_isnt_kept() {
+    const NOCLDWAIT: u64 = 2;
+    const HANDLER: u64 = 0x1111;
+    const IGNORED: u64 = 1;
+    let its_bit = 1 << (Signal::SIGCHLD.get() - 1);
+    let rows = [
+        ([0, 0], 0, its_bit),
+        ([HANDLER, 0], 0, its_bit),
+        ([IGNORED, 0], ECHILD, 0),
+        ([0, NOCLDWAIT], ECHILD, its_bit),
+        ([HANDLER, NOCLDWAIT], ECHILD, its_bit),
+        ([IGNORED, NOCLDWAIT], ECHILD, 0),
+    ];
+    let ends = |([handler, flags], status, waits): ([u64; 2], i64, u64)| {
+        let (new, old) = (*TAKES, *GIVES);
+        let mut all = Steps::default();
+        all.put(new, &[its_bit, handler, flags, 0, 0]);
+        all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+        let number = Signal::SIGCHLD.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new + 8, 0, 8], 0);
+        all.child(Steps::default(), status);
+        all.call(host::SYS_RT_SIGPENDING, [old, 8], 0);
+        all.finds(old, &[waits]);
+        all.case()
+    };
+    everywhere(rows.map(ends))
 }
 
 /// sigaltstack(2). The three words are where the stack is, its flags, and how long it is.
@@ -1060,6 +952,54 @@ fn a_limit_is_remembered() {
     holds(&mut all, CORE, [1, 1]);
     everywhere([all.case()]);
 }
+/// `RLIMIT_NOFILE` in getrlimit(2). The soft limit is one more than the highest number that a program may get, and as many
+/// can be in a list for `poll`. A descriptor that is there already stays.
+#[test]
+fn a_limit_on_descriptors_holds() {
+    const FILES: u64 = 7;
+    const DUP_FROM: u64 = 0;
+    const FLAGS: u64 = 1;
+    let (new, list) = (*TAKES, *GIVES);
+    let no_time = new + 16;
+    let mut all = Steps::default();
+    all.put(no_time, &[0, 0]);
+    // No descriptor in any of them.
+    all.put(list, &[0xffff_ffff; 8]);
+    let limit = |all: &mut Steps, soft| {
+        all.put(new, &[soft, 9]);
+        all.call(host::SYS_PRLIMIT64, [0, FILES, new, 0], 0)
+    };
+    let dup = |all: &mut Steps, answer| all.call(host::SYS_DUP, [0], answer);
+    let over = |all: &mut Steps, to, answer| all.call(host::SYS_DUP3, [0, to, 0], answer);
+    let above =
+        |all: &mut Steps, from, answer| all.call(host::SYS_FCNTL, [0, DUP_FROM, from], answer);
+    let polls =
+        |all: &mut Steps, n, answer| all.call(host::SYS_PPOLL, [list, n, no_time, 0, 8], answer);
+    limit(&mut all, 5);
+    for answer in [3, 4, EMFILE] {
+        dup(&mut all, answer)
+    }
+    over(&mut all, 4, 4);
+    over(&mut all, 5, EBADF);
+    above(&mut all, 4, EMFILE);
+    above(&mut all, 5, EINVAL);
+    polls(&mut all, 5, 0);
+    polls(&mut all, 6, EINVAL);
+    // 3 and 4 are above it now. They stay, and once they are closed nobody gets them again.
+    limit(&mut all, 3);
+    all.call(host::SYS_FCNTL, [4, FLAGS], 0);
+    over(&mut all, 4, EBADF);
+    all.call(host::SYS_CLOSE, [4], 0);
+    dup(&mut all, EMFILE);
+    limit(&mut all, 0);
+    dup(&mut all, EMFILE);
+    polls(&mut all, 0, 0);
+    polls(&mut all, 1, EINVAL);
+    limit(&mut all, 9);
+    dup(&mut all, 4);
+    above(&mut all, 8, 8);
+    everywhere([all.case()]);
+}
 
 /// umask(2). It always answers the one before.
 #[test]
@@ -1077,6 +1017,88 @@ fn a_umask_is_remembered() {
     ] {
         all.call(host::SYS_UMASK, [new], now);
         now = then;
+    }
+    everywhere([all.case()]);
+}
+
+/// Whatever a program has said before a fork, its child has too, but for the robust list: fork(2), umask(2), getrlimit(2),
+/// sigaltstack(2). And each has a copy: what the child says then, its parent never hears.
+///
+/// The child has as many descriptors as its own limit allows. `a_child_has_a_copy_of_what_its_parent_said` has the same on the
+/// fake CPU.
+#[test]
+fn a_child_begins_as_its_parent_is() {
+    const TERM: u64 = 15;
+    let (new, old) = (*TAKES, *GIVES);
+    let its_action = [0x1111, 0x0400_0004, 0x2222, 2];
+    let stack = [new, 0, 1 << 16];
+    let limits = [(4, [5, 6]), (7, [4, 9]), (3, [1 << 20, 2 << 20])];
+    let dup = |all: &mut Steps, answer| all.call(host::SYS_DUP, [0], answer);
+    let holds = |robust| {
+        let mut all = Steps::default();
+        all.call(host::SYS_RT_SIGACTION, [TERM, 0, old, 8], 0);
+        all.finds(old, &its_action);
+        all.call(host::SYS_RT_SIGPROCMASK, [0, 0, old, 8], 0);
+        all.finds(old, &[1 << 9]);
+        all.call(host::SYS_SIGALTSTACK, [0, old], 0);
+        all.finds(old, &stack);
+        for (what, limit) in limits {
+            all.call(host::SYS_PRLIMIT64, [0, what, 0, old], 0);
+            all.finds(old, &limit);
+        }
+        all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
+        all.finds(old, &[robust, 24]);
+        all.call(host::SYS_UMASK, [0o77], 0o77);
+        dup(&mut all, EMFILE);
+        all
+    };
+    let mut all = Steps::default();
+    all.put(new, &its_action);
+    all.call(host::SYS_RT_SIGACTION, [TERM, new, 0, 8], 0);
+    all.put(new, &[1 << 9]);
+    all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+    all.put(new, &stack);
+    all.call(host::SYS_SIGALTSTACK, [new, 0], 0);
+    for (what, limit) in limits {
+        all.put(new, &limit);
+        all.call(host::SYS_PRLIMIT64, [0, what, new, 0], 0);
+    }
+    all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
+    all.call(host::SYS_UMASK, [0o77], 0o22);
+    dup(&mut all, 3);
+
+    let mut child = holds(0);
+    child.put(new, &[0; 4]);
+    child.call(host::SYS_RT_SIGACTION, [TERM, new, 0, 8], 0);
+    child.put(new, &[1 << 9]);
+    child.call(host::SYS_RT_SIGPROCMASK, [1, new, 0, 8], 0);
+    child.put(new, &[0, 2, 0]);
+    child.call(host::SYS_SIGALTSTACK, [new, 0], 0);
+    for (what, _) in limits {
+        child.put(new, &[5, 5]);
+        child.call(host::SYS_PRLIMIT64, [0, what, new, 0], 0);
+    }
+    child.call(host::SYS_SET_ROBUST_LIST, [old, 24], 0);
+    child.call(host::SYS_UMASK, [0], 0o77);
+    dup(&mut child, 4);
+    dup(&mut child, EMFILE);
+    all.child(child, 0);
+
+    let mut after = holds(new);
+    all.words.append(&mut after.words);
+    all.hears.append(&mut after.hears);
+    everywhere([all.case()]);
+}
+/// A child has the handlers of its parent, and what it says about its signals doesn't save it either.
+#[test]
+fn a_childs_fault_ends_only_the_child() {
+    let mut all = Steps::default();
+    let segv = Signal::SIGSEGV;
+    for (handler, held_back) in [(0, 0), (1, 0), (HANDLER, 1 << (segv.get() - 1))] {
+        all.said_before(segv, handler, held_back);
+        let mut child = Steps::default();
+        child.words.push("read:0".to_owned());
+        all.child(child, segv.get().into());
     }
     everywhere([all.case()]);
 }
@@ -1167,6 +1189,187 @@ fn a_program_hears_that_this_is_linux() {
         out: Out::Bytes(texts.map(|(_, text)| text).concat().into_bytes()),
         ..Case::into_nothing(&[&[(ask(at), 0)], &looks[..], &bad].concat())
     }]);
+}
+/// So many bytes are there, and then comes a hole. The program asks for one more, and for many more.
+fn random_holes(there: impl IntoIterator<Item = u64>) -> Vec<(Call, i64)> {
+    let more = |there| [there + 1, 2 * LEN, 1 << 40, u64::MAX].map(|len| (there, len));
+    let all = there.into_iter().flat_map(more);
+    all.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64))
+        .collect()
+}
+/// Holes that aren't behind a multiple of 512 bytes. There Linux has given all of them on x86-64, and up to 9 fewer on
+/// arm64: of 16, all if it was asked for 17, and 8 if for more. We don't count on the 9. The test takes any loss of
+/// less than 16, and refuses a call that gives nothing.
+const ODD: [u64; 9] = {
+    const P: u64 = PAGE as u64;
+    [1, 8, 16, 33, 511, 513, P - 1, P + 1, 5000]
+};
+/// Up to a hole, the program gets the bytes and hears how many. `write` isn't like that.
+#[test]
+fn random_bytes_stop_at_a_hole() {
+    const P: u64 = PAGE as u64;
+    let holes = random_holes([512, 1024, P, 2 * P, LEN]);
+    let others = [
+        (getrandom(*END, 1, 0), EFAULT),
+        (getrandom(0, 1, 0), EFAULT),
+        (getrandom(KERNELS, 1, 0), EFAULT),
+        // Nothing to look at, but the place has to be the program's.
+        (getrandom(*END, 0, 0), 0),
+        (getrandom(0, 0, 0), 0),
+        (getrandom(KERNELS, 0, 0), EFAULT),
+        (getrandom(*END - LEN, LEN, 0), LEN as i64),
+    ];
+    everywhere([Case::into_nothing(&[&holes[..], &others].concat())]);
+}
+/// How many it gives before an odd hole depends on how the CPU copies. It's never more than there are.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_may_lose_a_few_random_bytes() {
+    let all = random_holes(ODD);
+    let mut asks = natively::command(&Case::into_nothing(&all));
+    let got = asks.output().expect("Linux runs it").stderr;
+    let got = String::from_utf8(got).expect("numbers");
+    let got: Vec<i64> = got.lines().map(|n| n.parse().expect("a number")).collect();
+    assert_eq!(got.len(), all.len());
+    for (answer, (call, there)) in got.iter().zip(&all) {
+        let fine = *answer > 0 && (there - 15..=*there).contains(answer);
+        assert!(fine, "{answer} of {there}, asked for {:#x}", call.at);
+    }
+}
+/// Any flag that Linux has, but not all of them together. The flags come before the place, and only their low half counts.
+#[test]
+fn random_bytes_of_any_kind() {
+    let good = (0..6).chain([1 << 32, 1 << 32 | 1]).map(|flags| (flags, 8));
+    let bad = [6, 7, 8, 0x10, 0x8000_0000, 1 << 32 | 8, u64::MAX].map(|flags| (flags, EINVAL));
+    let all = good.chain(bad).flat_map(|(flags, answer)| {
+        let nowhere = if answer == EINVAL { EINVAL } else { EFAULT };
+        [
+            (getrandom(*END - 8, 8, flags), answer),
+            (getrandom(KERNELS, 8, flags), nowhere),
+        ]
+    });
+    everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
+}
+#[cfg(target_arch = "x86_64")]
+const SET_GS: u64 = 0x1001;
+#[cfg(target_arch = "x86_64")]
+const SET_FS: u64 = 0x1002;
+/// arch_prctl(2), which arm64 hasn't got.
+#[cfg(target_arch = "x86_64")]
+fn arch_prctl(code: u64, at: u64) -> Call {
+    Call {
+        n: 158,
+        fd: code,
+        at,
+        len: 0,
+    }
+}
+/// What a program has set it reads back, and writes it out. And the CPU goes by it, each segment by its own.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_program_sets_its_thread_pointers() {
+    const GET_FS: u64 = 0x1003;
+    const GET_GS: u64 = 0x1004;
+    let here = *END - 8;
+    let ask = arch_prctl;
+    let top = carrick_arch::UserVa::END;
+    let mut calls = Vec::new();
+    let mut said = Vec::new();
+    let mut now = [0u64; 2];
+    let mut look = |calls: &mut Vec<_>, now: &[u64; 2]| {
+        for (get, value) in [(GET_FS, now[0]), (GET_GS, now[1])] {
+            calls.extend([(ask(get, here), 0), (write(1, here, 8), 8)]);
+            said.extend(carrick_wire::bytes_of(&value));
+        }
+    };
+    look(&mut calls, &now);
+    for (which, set) in [(0, SET_FS), (1, SET_GS)] {
+        for to in [0x1234_5678, 1, here, top - 1, 0] {
+            calls.push((ask(set, to), 0));
+            now[which] = to;
+            look(&mut calls, &now);
+        }
+        // Only the low half is the code.
+        calls.push((ask(1 << 32 | set, 0x5000 + set), 0));
+        now[which] = 0x5000 + set;
+        // Nothing of the kernel's, and then it stays as it was.
+        calls.extend([1 << 63, u64::MAX].map(|to| (ask(set, to), EPERM)));
+        look(&mut calls, &now);
+    }
+    for code in [0, 1, 0x1000, 0x1005, 0x1_0000_0000, u64::MAX] {
+        calls.extend([here, KERNELS].map(|at| (ask(code, at), EINVAL)));
+    }
+    for get in [GET_FS, GET_GS] {
+        calls.extend([0, KERNELS, *END, *END - 4].map(|at| (ask(get, at), EFAULT)));
+    }
+    let [fs, gs] = [*END - LEN, *END - LEN + 5];
+    let set = |code, to| format!("call:9e,{code:x},{to:x}");
+    let through = [set(SET_FS, fs), set(SET_GS, gs)];
+    let through = through.into_iter().chain(["fs:8".into(), "gs:8".into()]);
+    everywhere([
+        Case {
+            out: Out::Bytes(said),
+            ..Case::into_nothing(&calls)
+        },
+        Case {
+            out: Out::Bytes([fs, gs].map(|base| write(1, base + 8, 8).bytes(8)).concat()),
+            err: "0\n0\n".to_owned(),
+            ..Case::asks(through)
+        },
+    ]);
+}
+/// Our user half ends a page below 2^47. Linux's ends there too, unless the CPU has five levels of page tables: then it's
+/// much larger, and a thread pointer may be there. A program of ours has nothing to put one there for.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn no_thread_pointer_is_behind_the_user_half() {
+    let top = carrick_arch::UserVa::END;
+    let all = |answer| {
+        let places = [SET_FS, SET_GS].map(|set| [top, 1 << 47].map(|to| arch_prctl(set, to)));
+        let calls = places.into_iter().flatten().map(|call| (call, answer));
+        Case::into_nothing(&calls.collect::<Vec<_>>())
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let got = natively::command(&all(0)).output().expect("Linux runs it");
+        let got = String::from_utf8(got.stderr).expect("numbers");
+        let either = [EPERM, 0].map(|answer| all(answer).err);
+        assert!(either.contains(&got), "Linux's answers: {got:?}");
+    }
+    carrick::check(vec![all(EPERM)]);
+}
+/// It asks for so many random bytes in front of others, and then writes all of them out.
+const RANDOM: usize = 5000;
+fn random_and_others() -> Case {
+    let (at, len) = (*END - LEN, RANDOM as u64);
+    let all = [
+        (getrandom(at, len, 0), len as i64),
+        (write(1, at, 2 * len), 2 * len as i64),
+    ];
+    Case {
+        out: Out::Any(2 * RANDOM),
+        ..Case::into_nothing(&all)
+    }
+}
+/// Every byte that was asked for has changed, and none behind them.
+fn are_random(who: &str, out: &[u8]) {
+    let before = write(1, *END - LEN, 0).bytes(out.len() as i64);
+    let (random, others) = out.split_at(RANDOM);
+    assert!(others == &before[RANDOM..], "{who} wrote behind the end");
+    // One in 256 is as it was, so about 20.
+    let same = random.iter().zip(&before).filter(|(a, b)| a == b).count();
+    assert!(same < 100, "{who} left {same} bytes as they were");
+    let mut parts: Vec<_> = random.chunks_exact(16).collect();
+    let all = parts.len();
+    parts.sort();
+    parts.dedup();
+    assert_eq!(parts.len(), all, "{who} gave the same 16 bytes twice");
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_fills_a_buffer_with_random_bytes() {
+    let got = natively::command(&random_and_others()).output();
+    are_random("Linux", &got.expect("Linux runs it").stdout);
 }
 
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
@@ -1305,6 +1508,14 @@ mod on_carrick {
         Named::Exit,
         Named::Getrandom,
         Named::ArchPrctl,
+        Named::RtSigaction,
+        Named::RtSigprocmask,
+        Named::Sigaltstack,
+        Named::SetRobustList,
+        Named::GetRobustList,
+        Named::Prlimit64,
+        Named::Umask,
+        Named::Uname,
         Named::ExitGroup,
         Named::Clone,
         Named::Fork,
@@ -1314,18 +1525,10 @@ mod on_carrick {
         Named::Getppid,
         Named::Gettid,
         Named::SetTidAddress,
-        Named::RtSigaction,
-        Named::RtSigprocmask,
         Named::RtSigpending,
         Named::Kill,
         Named::Tkill,
         Named::Tgkill,
-        Named::Sigaltstack,
-        Named::SetRobustList,
-        Named::GetRobustList,
-        Named::Prlimit64,
-        Named::Umask,
-        Named::Uname,
     ];
 
     fn program(name: &str) -> Vec<u8> {
@@ -1464,17 +1667,6 @@ mod on_carrick {
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
-            // What a call can be asked for, and nobody has written it yet.
-            #[cfg(target_arch = "x86_64")]
-            {
-                let codes = [0x1011, 0x1012, 0x1021, 0x1022, 0x1024, 0x5005];
-                let (n, at, len) = (158, 0, 0);
-                let asked = codes.map(|fd| (Call { n, fd, at, len }, ENOSYS));
-                let machine = machine();
-                runs(&machine, &Case::into_nothing(&asked));
-                let counted = stop(machine).kernel[Count::UnknownCall as usize];
-                assert_eq!(counted, 6, "codes of arch_prctl were counted");
-            }
             // Limits that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
             let mut limits = Steps::default();
             let changes = [0, 2, 6, 9];
@@ -1492,10 +1684,73 @@ mod on_carrick {
                 }
                 limits.finds(*GIVES, &[MINUS, MINUS]);
             }
-            let machine = machine();
-            runs(&machine, &limits.case());
-            let counted = stop(machine).kernel[Count::UnknownCall as usize];
+            let hears = machine();
+            runs(&hears, &limits.case());
+            let counted = stop(hears).kernel[Count::UnknownCall as usize];
             assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
+            // Another process, and the caller keeps what it has.
+            let mut other = Steps::default();
+            let (new, old, who) = (*TAKES, *GIVES, 999);
+            other.put(new, &[5, 5]);
+            other.put(old, &[JUNK; 2]);
+            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ENOSYS);
+            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ENOSYS);
+            other.finds(old, &[JUNK; 2]);
+            other.call(host::SYS_PRLIMIT64, [0, 4, 0, old], 0);
+            other.finds(old, &[0, MINUS]);
+            let hears = machine();
+            runs(&hears, &other.case());
+            let counted = stop(hears).kernel[Count::UnknownCall as usize];
+            assert_eq!(counted, 2, "calls about others were counted");
+            // The first process is number 1, and it may say so.
+            let mut own = Steps::default();
+            own.call(host::SYS_PRLIMIT64, [1, 4, 0, old], 0);
+            own.finds(old, &[0, MINUS]);
+            own.call(host::SYS_GET_ROBUST_LIST, [1, old, old + 8], 0);
+            own.finds(old, &[0, 24]);
+            let hears = machine();
+            runs(&hears, &own.case());
+            let counted = stop(hears).kernel[Count::UnknownCall as usize];
+            assert_eq!(
+                counted, 0,
+                "a call about its own number is one about itself"
+            );
+            // What a call can be asked for, and nobody has written it yet.
+            #[cfg(target_arch = "x86_64")]
+            {
+                let codes = [0x1011, 0x1012, 0x1021, 0x1022, 0x1024, 0x5005];
+                let (n, at, len) = (158, 0, 0);
+                let asked = codes.map(|fd| (Call { n, fd, at, len }, ENOSYS));
+                let machine = machine();
+                runs(&machine, &Case::into_nothing(&asked));
+                let counted = stop(machine).kernel[Count::UnknownCall as usize];
+                assert_eq!(counted, 6, "codes of arch_prctl were counted");
+            }
+        })
+    }
+    /// Slice 5 runs handlers. Until then the program ends as if it had none, and somebody has to hear of that.
+    #[test]
+    fn a_handler_that_doesnt_run_is_counted() {
+        alone(|| {
+            let counted = |cases: &[Case]| {
+                let machine = machine();
+                cases.iter().for_each(|case| runs(&machine, case));
+                stop(machine).kernel[Count::UnknownCall as usize]
+            };
+            let with = [(Signal::SIGSEGV, "read:0"), (Signal::SIGILL, "undefined")]
+                .map(|(signal, word)| fault_with(signal, HANDLER, 0, word, signal));
+            // Its child has the same handler, and the parent goes on.
+            let mut child = Steps::default();
+            child.words.push("read:0".to_owned());
+            let mut parent = Steps::default();
+            parent.said_before(Signal::SIGSEGV, HANDLER, 0);
+            parent.child(child, Signal::SIGSEGV.get().into());
+            let got = [
+                counted(&with),
+                counted(&faults_without_a_handler()),
+                counted(&[parent.case()]),
+            ];
+            assert_eq!(got, [2, 0, 1], "handlers were counted");
         })
     }
     /// What a program has before it has asked for anything, as the records in `native` say of real Linux: see

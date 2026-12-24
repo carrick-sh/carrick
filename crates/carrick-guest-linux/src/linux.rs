@@ -92,15 +92,15 @@ impl<S: Sys> LinuxThread<S> {
             memory: memory.clone(),
             start: start.copy(at),
         };
-        let its_signals = self.signal.copy(at);
+        let (signal, start) = (self.signal.copy(at), self.start.for_a_child(at));
         let thread = |process| LinuxThread {
             process,
             family: self.family.clone(),
             files: self.files.clone(),
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
-            signal: its_signals,
-            start: Default::default(),
+            signal,
+            start,
         };
         let process = Ref::new(at, &linux.processes, process)?;
         linux.roles(at, process, thread)
@@ -207,6 +207,7 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)
     }
+    /// Each of these signals ends the program.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
         signal::by_mistake(cx, self, signal(t))
     }

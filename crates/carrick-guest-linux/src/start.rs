@@ -16,11 +16,10 @@ use carrick_linux_abi::{
     UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
-use carrick_sync::{At, Law, Level, Locked, ObjectL};
+use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{Racy, must, wrong};
 use core::ffi::CStr;
 
-/// A child begins with a copy: fork(2).
 pub(crate) struct OfProcess<S: Sys> {
     limits: Locked<AllLimits, ObjectL, S>,
 }
@@ -29,22 +28,36 @@ impl Law for AllLimits {
     /// Each has a law of its own, and [`Rlimit::may_become`] is that.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
+impl<S: Sys> OfProcess<S> {
+    /// How many descriptors the process may have. One that it has already stays, whatever its number is.
+    pub(crate) fn open_files(&self, at: &mut At<'_, Top>) -> Rlimit {
+        if wrong!(DescriptorsKeepTheFirstLimit) {
+            return first_limit(Resource::OpenFiles);
+        }
+        self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
+    }
+    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, core(5).
+    pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
+        self.limits
+            .with(at, |all, _| all.0.of(Resource::Core).soft != Limit(0))
+    }
+    /// For a child: getrlimit(2).
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
+        if wrong!(AChildHasTheFirstLimits) {
+            return OfProcess::default();
+        }
+        let mut limits = self.limits.with(at, |all, _| all.0);
+        if wrong!(AChildHasOneFirstLimit) {
+            limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
+        }
+        let limits = Locked::new(AllLimits(limits));
+        OfProcess { limits }
+    }
+}
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {
         let limits = Locked::new(AllLimits(Limits::new(first_limit)));
         OfProcess { limits }
-    }
-}
-impl<S: Sys> OfProcess<S> {
-    /// For a child, before its fork is committed.
-    pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> Self {
-        let limits = self.limits.with(at, |all, _| AllLimits(all.0));
-        let limits = Locked::new(limits);
-        OfProcess { limits }
-    }
-    /// How many descriptors it may have: `RLIMIT_NOFILE`.
-    pub(crate) fn open_files<H: Level>(&self, at: &mut At<'_, H>) -> Rlimit {
-        self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
     }
 }
 /// What the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
@@ -85,7 +98,6 @@ fn first_limit(of: Resource) -> Rlimit {
     }
 }
 
-/// A child begins without one.
 pub(crate) struct OfThread<S: Sys> {
     robust: Locked<Robust, ObjectL, S>,
 }
@@ -100,6 +112,18 @@ impl<S: Sys> Default for OfThread<S> {
     fn default() -> Self {
         let robust = Locked::new(Robust(Word::ZERO));
         OfThread { robust }
+    }
+}
+impl<S: Sys> OfThread<S> {
+    /// For the first thread of a child. It has no robust list, whatever its parent has. No man page says so, but real Linux does.
+    pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
+        let mut robust = Robust(Word::ZERO);
+        if wrong!(AChildHasItsParentsRobustList) {
+            robust = Robust(self.robust.with(at, |now, _| now.0))
+        }
+        OfThread {
+            robust: Locked::new(robust),
+        }
     }
 }
 
@@ -148,7 +172,7 @@ arguments! {
 /// set_tid_address(2). It answers who the caller is, and it never fails.
 ///
 /// The word there becomes 0 when the thread ends, but only if somebody else has the same memory. Nobody has that before
-/// slice 4, so nobody keeps the place yet.
+/// slice 4, so nobody keeps the place yet. A child has none, whatever its parent has said (asked on 7.0).
 pub(crate) fn set_tid_address<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -185,15 +209,13 @@ arguments! {
 /// (EFAULT). The length goes first: if that place is bad, there is no `head` either, and if only `head` is, the length is
 /// there.
 ///
-/// Threads have no numbers yet. So whoever names one hears that this isn't written.
+/// Whoever names somebody else hears that this isn't written: see [`is_the_caller`].
 pub(crate) fn get_robust_list<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    if args.who.read()?.is_some() {
-        return Err(Early::Unwritten);
-    }
+    is_the_caller(me, args.who.read()?)?;
     let head = me.start.robust.with(&mut cx.at, |now, _| now.0);
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
@@ -233,16 +255,14 @@ arguments! {
 /// place for the old one is bad, it's EFAULT, and the new one holds all the same.
 ///
 /// A limit that a program sets has to hold. So as long as [`nobody_holds_it`], setting it isn't written. Nor is another
-/// process's, because they have no numbers yet.
+/// process's: see [`is_the_caller`].
 pub(crate) fn prlimit64<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: Prlimit64Args,
 ) -> Result<(), Early> {
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
-    if args.who.read()?.is_some() {
-        return Err(Early::Unwritten);
-    }
+    is_the_caller(me, args.who.read()?)?;
     let what = args.what.read()?;
     let old = me.process.start.limits.with(&mut cx.at, |all, _| {
         let old = all.0.of(what);
@@ -260,6 +280,16 @@ pub(crate) fn prlimit64<S: Sys>(
     }
     Ok(())
 }
+/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all: the
+/// family knows who is called so, but it can't give out the process before 2.7. On Linux it's ESRCH only for nobody, and a child
+/// that has ended is somebody until its parent has waited for it.
+fn is_the_caller<S: Sys>(me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Early> {
+    let own = Tid::first_of(me.process.family.member.pid());
+    match who {
+        Some(other) if other != own && !wrong!(EverybodyIsTheCaller) => Err(Early::Unwritten),
+        _ => Ok(()),
+    }
+}
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.
 fn nobody_holds_it(what: Resource) -> bool {
@@ -268,7 +298,8 @@ fn nobody_holds_it(what: Resource) -> bool {
         Resource::Cpu | Resource::Data | Resource::Processes | Resource::AddressSpace => {
             !wrong!(ALimitThatNobodyHolds)
         }
-        // For the next program, as on Linux. This one has its stack already, and it's 8 MiB long whatever the limit says.
+        // For the next program, as on Linux. This one has its stack already. It's 128 KiB long whatever
+        // the limit says, until its pages come when they are touched.
         Resource::Stack => false,
         // `descriptors` goes by it.
         Resource::OpenFiles => false,

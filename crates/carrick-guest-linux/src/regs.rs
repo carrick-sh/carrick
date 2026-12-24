@@ -31,10 +31,10 @@ pub trait LinuxRegs: UserRegs {
     /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
     /// clone(2).
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
-    /// Where the program's stack is now. It can be any number.
-    fn sp(&self) -> Word;
     /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
+    /// Where the program's stack is now. It can be any number.
+    fn sp(&self) -> Word;
 }
 /// One of a program's segment bases, in its CPU's own state.
 pub struct Base<'a>(&'a mut u64);

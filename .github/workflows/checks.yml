@@ -280,6 +280,11 @@ jobs:
             a_cpu_that_wakes_waits_for_the_one_that_looks
             a_kill_meets_a_programs_own_end
             a_call_wakes_the_kernels_own_thread
+          - >-
+            lib:carrick-guest-linux
+            pipe::tests::small_writes_stay_whole
+            pipe::tests::a_reader_beside_a_copy_into_the_last_page
+            pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -331,6 +336,10 @@ jobs:
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
       - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture
+      # The soft arm64 CPU runs only on such a machine. Its rows want CPUs that run at the same moment, so one at a time.
+      - run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1
+      - run: cargo test --locked -p carrick-soft
+      - run: scripts/mistakes.sh aarch64-linux
 
   # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
   # than 70% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It

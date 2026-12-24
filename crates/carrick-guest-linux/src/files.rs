@@ -60,7 +60,10 @@ impl<S: Sys> OfProcess<S> {
     /// For a child, before its fork is committed: fork(2), umask(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
         let open = self.open.copy_for_a_child(at)?;
-        let mask = self.mask.with(at, |mask, _| mask.0);
+        let mut mask = self.mask.with(at, |now, _| now.0);
+        if wrong!(AChildHasTheUsualMask) {
+            mask = Umask::USUAL
+        }
         let mask = Locked::new(Mask(mask));
         Ok(OfProcess { open, mask })
     }
@@ -90,6 +93,8 @@ pub(crate) fn read<S: Sys>(
         What::Null => Ok(ByteCount::capped(0)),
         // Slice 3: standard input.
         What::Stream(_) => Err(Early::Unwritten),
+        // 2.5: `pipe2` and this come together. `access` has said already that nobody reads a writing end.
+        What::Reading(_) | What::Writing(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -196,8 +201,8 @@ fn dup_over<S: Sys>(
     new: Fd,
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
-    let open = &me.process.files.open;
     let below = me.process.start.open_files(&mut cx.at).soft;
+    let open = &me.process.files.open;
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
@@ -280,7 +285,8 @@ fn set_flags<S: Sys, C: Cpu>(
     let unwritten = match file.what() {
         What::Null if to.has(OpenFlag::DIRECT) => return Err(Errno::EINVAL.into()),
         What::Null => to.has(OpenFlag::NOATIME),
-        What::Stream(_) => {
+        // An output is a pipe to the program.
+        What::Stream(_) | What::Reading(_) | What::Writing(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
