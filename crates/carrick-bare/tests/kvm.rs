@@ -400,12 +400,21 @@ fn x86_a_flush_reaches_every_cpu() {
     passes::<Kvm>(&guest(), opts(), test, 64, 50);
 }
 
-/// The record says which interrupt it was, and what it interrupted.
 #[test]
 fn x86_stacks_arent_global() {
     passes::<Kvm>(&guest(), opts(), "x86_stacks_arent_global", 1, 100);
 }
 
+#[test]
+fn x86_every_cpu_starts_with_a_table() {
+    let kernel = guest();
+    for cpus in [1, 4, 64] {
+        let test = "x86_every_cpu_starts_with_a_table";
+        passes::<Kvm>(&kernel, opts(), test, cpus, 1);
+    }
+}
+
+/// The record says which interrupt it was, and what it interrupted.
 #[test]
 fn x86_unknown_interrupt() {
     let elf = guest();

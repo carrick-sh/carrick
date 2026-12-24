@@ -198,6 +198,8 @@ pub fn symbol_links_vm(nm_output: &str) -> Option<bool> {
             || sym.contains("11carrick_kvm")
             || sym.contains("10kvm_ioctls")
             || sym.contains("11carrick_hvf")
+            // Its machine is in a program that the test builds. It says so with this name of a test.
+            || sym.contains("another_program_has_our_machine")
     }))
 }
 
