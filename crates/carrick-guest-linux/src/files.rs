@@ -55,8 +55,13 @@ impl<S: Sys> OfProcess<S> {
         }
         Ok(OfProcess { open })
     }
+    /// For a child, before its fork is committed.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let open = self.open.copy_for_a_child(at)?;
+        Ok(OfProcess { open })
+    }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {

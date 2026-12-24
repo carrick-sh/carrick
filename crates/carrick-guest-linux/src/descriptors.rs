@@ -379,7 +379,6 @@ impl<S: Sys> Files<S> {
 
     /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. Take it before
     /// the child is committed, because it needs memory. If there is no child after all, drop it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "F4: `clone` calls it"))]
     pub(crate) fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory> {
         let (mut torn, mut from) = (Table::new(), Some(Fd::STDIN));
         let mut rooms = Rooms::new();
