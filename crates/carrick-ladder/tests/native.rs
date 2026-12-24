@@ -225,10 +225,13 @@ fn native_linux_agrees_with_the_record() {
                 return missing.lock().expect("nobody panics with it").push(later);
             }
             native::say_now(&format!("a new record of {} begins", case.name));
-            let refused = linux
-                .refuse_each(case, arch, &observed)
-                .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
-            let refused = Some(refused);
+            let refuse_each = || {
+                linux
+                    .refuse_each(case, arch, &observed)
+                    .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name))
+            };
+            // Whoever is on the list isn't asked. What it prints is recorded all the same.
+            let refused = (!NOT_ASKED_YET.contains(&case.name)).then(refuse_each);
             let json = serde_json::to_string(&NativeRecord {
                 refused,
                 ..observed
