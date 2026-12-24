@@ -8,7 +8,7 @@ use crate::{
     trace::{count, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
-use carrick_mem::{Memory, Ref, Space, Sys};
+use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
@@ -167,6 +167,12 @@ impl<A: Arch> Sys for Real<A> {
     fn count(what: Count) {
         count::<Self>(what)
     }
+    fn step() {
+        if cfg!(debug_assertions) {
+            let steps = &Desk::<A>::here().steps;
+            steps.set(steps.get().saturating_add(1))
+        }
+    }
 }
 // SAFETY: the lock is one real spinlock. A thread's `park` runs once its CPU is off its stack, and
 // `queue` puts it into the run queue, which gives it to one CPU. A CPU's list and clock are in its own
@@ -251,8 +257,19 @@ impl<A: Arch> RawLock for KernelLock<A> {
             desk.checker.lets_go_on(desk)
         }
         let lock: &SpinLock<Real<A>> = desk.cpu.ground.lock;
+        let counted = || {
+            if cfg!(debug_assertions) {
+                desk.steps.set(0)
+            }
+            let done = f();
+            if cfg!(debug_assertions) {
+                let few = desk.steps.get() <= STEPS_IN_ONE_HOLD;
+                check(few, "LOCK: too many steps in one hold")
+            }
+            done
+        };
         // SAFETY: the caller's.
-        unsafe { lock.hold_with(|_| spin_loop(), f) }
+        unsafe { lock.hold_with(|_| spin_loop(), counted) }
     }
 }
 
@@ -780,6 +797,10 @@ pub(crate) struct Desk<A: Arch> {
     own: Cell<SavedSp>,
     /// How the last thread left.
     left: Cell<Option<Left>>,
+    /// Since this CPU took the lock. Only a checked kernel counts them.
+    ///
+    /// Bare: a count of steps.
+    steps: Cell<u32>,
 }
 impl<A: Arch> Desk<A> {
     /// # Safety
@@ -801,6 +822,7 @@ impl<A: Arch> Desk<A> {
             seat: Cell::new(None),
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
+            steps: Cell::new(0),
         };
         // SAFETY: the caller's.
         unsafe {

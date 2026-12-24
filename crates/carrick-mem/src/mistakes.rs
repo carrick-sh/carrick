@@ -29,8 +29,9 @@ carrick_wire::mistakes! {
     ARowHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
         says "the lowest from"];
     /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
-    EachNumberIsLookedAt => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
-        says "too many steps"];
+    EachNumberIsLookedAt => [
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
     /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.

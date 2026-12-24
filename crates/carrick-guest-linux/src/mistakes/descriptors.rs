@@ -47,7 +47,8 @@ carrick_wire::mistakes! {
     /// However many there are, a fork copies all of them in one hold of the lock.
     CopyInOneHold => [
         "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
-        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps"];
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];

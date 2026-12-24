@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{Place, own_errands},
 };
-use carrick_mem::Pool;
+use carrick_mem::{Pool, STEPS_IN_ONE_HOLD};
 use carrick_wire::Count;
 use std::{
     cell::Cell,
@@ -1125,8 +1125,7 @@ fn a_child_gets_both_files_or_none() {
 }
 
 /// All of the kernel's spinlocks are one lock for now, so whoever holds one keeps every CPU waiting. However many files are
-/// open, none of these holds takes longer than this. A step is an entry of a map that somebody looks at, and
-/// `how_long_the_lock_is_held` has the times.
+/// open, none of these holds takes longer than [`STEPS_IN_ONE_HOLD`]. `how_long_the_lock_is_held` has the times.
 #[test]
 fn no_hold_is_long() {
     const MANY: u32 = if cfg!(miri) { 200 } else { 30_000 };
@@ -1195,14 +1194,16 @@ fn no_hold_is_long() {
     })
 }
 fn short<R>(at: &mut At<'_, Top>, what: &str, does: impl FnOnce(&mut At<'_, Top>) -> R) -> R {
-    const MOST: u64 = 6_000;
     let (done, steps) = Fake::longest_hold(|| {
         let done = does(at);
         drain(at);
         done
     });
     println!("{what}: {steps} steps");
-    assert!(steps <= MOST, "too many steps in one hold: {what}, {steps}");
+    assert!(
+        steps <= STEPS_IN_ONE_HOLD.into(),
+        "too many steps in one hold: {what}, {steps}"
+    );
     done
 }
 /// How long the lock of a table is held. It prints numbers, and proves nothing:
