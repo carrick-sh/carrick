@@ -376,8 +376,8 @@ const NOT_YET: [(&str, &str); 10] = [
     ("kill", "`kill`, in 2.7"),
     ("mprotect", "`mprotect`, in 2.2"),
     ("prlimit64-each", "four limits that nobody holds"),
-    ("prlimit64-others", "another process's limits, in 2.7"),
-    ("robust_list-others", "another process's list, in 2.7"),
+    ("prlimit64-others", "the limits of another process"),
+    ("robust_list-others", "the list of another process"),
     (
         "wait4-clones",
         "the options and a child that ends without a signal, in 2.6",
