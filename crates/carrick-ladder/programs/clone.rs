@@ -115,8 +115,7 @@ fn signal_at_the_end() {
         (b"a child that says nothing", 0),
         // Nobody listens, and then nothing happens: signal(7).
         (b"a child that says SIGURG", SIGURG),
-        (b"a child that says 65, which is no signal", LAST_SIGNAL + 1),
-        (b"a child that says 255", 255),
+        // Not 65: Linux 6.12 takes any number, and 7.3 only one of a signal.
         (
             b"a child that says SIGCHLD, and 2^40 is in the flags",
             SIGCHLD | 1 << 40,
@@ -773,7 +772,6 @@ fn signals() {
         (&b"  the child says SIGCHLD"[..], SIGCHLD),
         (b"  SIGUSR1", SIGUSR1),
         (b"  64", LAST_SIGNAL),
-        (b"  65", LAST_SIGNAL + 1),
         (b"  nothing", 0),
     ] {
         title(words);

@@ -266,7 +266,7 @@ fn others_alone() {
         (b"  14 ", 14),
         (b"  100 ", 100),
         (b"  127 ", 127),
-        (b"  FUTEX_WAKE and 512 ", WAKE | 512),
+        // Not 512: Linux 6.12 doesn't know that bit, and 7.3 does.
         (b"  FUTEX_WAKE and 2^31 ", WAKE | 1 << 31),
         // It's an int.
         (b"  FUTEX_WAKE and 2^32 ", WAKE | HIGH),
