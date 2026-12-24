@@ -246,6 +246,24 @@ fn a_free_page_goes_to_the_sleeper() {
     say_what_comes(ends[0], FULL);
     close_both(ends);
 }
+/// The only reader takes a page, and writes a byte before it reads on. Either it has the free page, or its byte goes behind the
+/// sleeper's. So it never sleeps. The sleeper may have to wait until it reads on.
+fn a_short_write_beside_a_short_sleeper() {
+    let ends = pipe();
+    memory().fill(b'-');
+    fill(ends[1], FULL);
+    let short = writer(ends, b'A', 10);
+    let page = &mut memory()[..PIPE_BUF];
+    say(
+        b"beside a sleeper with 10 bytes, a read of a page answers ",
+        read(ends[0], page) as i64,
+    );
+    say(b"  and then a write of 1 ", write(ends[1], b"B"));
+    close(ends[1]);
+    say(b"  bytes in the pipe ", read_all(ends[0], memory()) as i64);
+    say(b"  the sleeper ends with ", end_of(short).into());
+    close(ends[0]);
+}
 fn a_sleeper_is_killed() {
     let ends = pipe();
     memory().fill(b'-');
@@ -344,6 +362,7 @@ fn everybody_hears_the_end() {
 extern "C" fn main(_: *const u64) -> ! {
     a_short_write_goes_past();
     a_free_page_goes_to_the_sleeper();
+    a_short_write_beside_a_short_sleeper();
     a_sleeper_is_killed();
     a_writer_is_killed_in_the_middle();
     two_long_writers();
