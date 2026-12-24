@@ -1,0 +1,44 @@
+//! What can go wrong in `family.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A process without children waits for one, for ever.
+    NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"]
+        only_waits 0;
+    /// A parent waits for a child that still runs, and hears that it has none.
+    LivingIsNobody => ["carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
+    /// A parent waits for one child, and gets the end of another one that ended first.
+    AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
+    /// Several children have ended, and a wait for any of them takes the one that ended first. Linux takes the one that came
+    /// to this parent first.
+    WhoeverEndsFirstIsFirst => [
+        "carrick-guest-linux family::tests::a_row_keeps_its_order" says "whom a wait takes",
+        "carrick-ladder a_wait_takes_whoever_came_first" says "in the order in which they came"];
+    /// Several children have ended, and a wait for any of them takes the one with the lowest number. An orphan with a low
+    /// number may have come last.
+    ARowGoesByTheNumbers => [
+        "carrick-guest-linux family::tests::a_row_keeps_its_order" says "whom a wait takes",
+        "carrick-ladder orphans_come_after_the_others" says "in the order in which they came"];
+    /// A parent ends before its child, and nobody ever waits for that one. Process 1 should.
+    OrphansAreNobodys => ["carrick-ladder programs_that_only_need_children"
+        says "subshell: not as on Linux"];
+    /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
+    /// wait, although their parent hasn't gone yet and stands before them.
+    OrphansComeBeforeTheirParentGoes => [
+        "carrick-ladder a_sleeper_gets_the_parent_before_its_orphans"
+        says "in the order in which they came"];
+    /// A process sees that it has no child left, and leaves in the next hold of the lock. In between it gets an orphan, whose
+    /// number nobody gets back.
+    LeavesAfterItsLastLook => ["carrick-guest-linux family::tests::two_that_leave_at_once"
+        says "whose number is taken"];
+    /// A parent leaves process 1 more children than go in one hold of the lock. Process 1 forks in between, and its new child
+    /// stands in the middle of them.
+    OrphansStandApart => ["carrick-guest-linux family::tests::a_fork_beside_many_orphans"
+        says "whom a wait takes"];
+    /// A parent has waited for its child, and nobody gets the child's number again.
+    NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];
+    /// After the highest number they begin again, and nobody looks whether a number is still taken.
+    TwoHaveOneNumber => ["carrick-guest-linux family::tests::after_the_highest_number"
+        says "the next ones that are free"];
+    /// A fork has got its child's number, and then there is no memory. Nobody else gets that number again.
+    NoMemoryKeepsTheNumber => ["carrick-guest-linux family::tests::no_memory_for_a_child"
+        says "a child that never was has a number"];
+}

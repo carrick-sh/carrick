@@ -10,6 +10,7 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
+    use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::plant::{
         Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
         left_to_nobody, listed, run_built, test_uses_vm, watch,
@@ -30,49 +31,6 @@ fn main() -> ExitCode {
     const NIGHTLY: &str = "+nightly-2026-12-22";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
-    /// Planted VM runs that genuinely wait until their test's timeout and cannot detect the mistake
-    /// sooner without weakening the test, paired with the host CPU cores measured while waiting.
-    /// They wait together once all others have run alone, and so do their tests before that, with nothing planted.
-    /// One that isn't here runs alone. If it takes long, the runner names it at its end.
-    const VM_WAITS: &[(&str, usize)] = &[
-        // Measured on x86_64 KVM: 0.00 cores (blocked / halted).
-        ("carrick_kernel::LooksThenClears", 0),
-        ("carrick_kernel::NobodyRings", 0),
-        ("carrick::ReplyDoesntInterrupt", 0),
-        ("carrick::ReplyWakesTheFirst", 0),
-        ("carrick::StartHasNoEnd", 0),
-        ("carrick::CopiesUnderTheLock", 0),
-        ("carrick::FullPipeStopsEverybody", 0),
-        ("carrick::NobodyHurries", 0),
-        ("carrick::OurOutputIsAPipe", 0),
-        ("carrick::TheDeadWaitForAReader", 0),
-        ("carrick::ReadersFindNoEnd", 0),
-        ("carrick::NobodyReadsAndNobodyKnows", 0),
-        ("carrick::WaitsForWhoeverHasGone", 0),
-        ("carrick::AChildHoldsUpTheEnd", 0),
-        ("carrick::CutWaitsForTheWrite", 0),
-        ("carrick::TheEndWaitsForAHang", 0),
-        ("carrick::GivingUpWaitsForTheKernel", 0),
-        ("carrick::NobodyCatchesTheLastStep", 0),
-        ("carrick::PanicsInSilence", 0),
-        ("carrick_guest_linux::NobodyIsForgotten", 0),
-        // Measured on x86_64 KVM: 1.00 core (one spinning guest or host loop).
-        ("carrick::SlotGivenBackLate", 1),
-        ("carrick::CloseWaitsForAReader", 1),
-        ("carrick::AnAnswerWaitsForAReader", 1),
-        ("carrick::AnOrphanedLine", 1),
-        ("carrick::WaitsForThePipesEnd", 1),
-        ("carrick_kernel::QueueDoesntWake", 1),
-        ("carrick_kernel::NudgeWakesNobody", 1),
-        ("carrick_kernel::OnlyItsFirstCpuIsKnown", 1),
-        ("carrick_kernel::HostErrorForgotten", 1),
-        ("carrick_kernel::FaultEndsNobody", 1),
-        ("carrick_kernel::ProgramHidesTheClock", 1),
-        ("carrick_kernel::RungAlarmStaysSet", 1),
-        // Measured on x86_64 KVM: 2.00 cores (peer flood + host drain).
-        ("carrick::RingNeverEnds", 2),
-    ];
-
     let all = [
         carrick::mistakes::MISTAKES,
         carrick_bare::mistakes::MISTAKES,
@@ -91,16 +49,37 @@ fn main() -> ExitCode {
         carrick_wire::mistakes::MISTAKES,
         loom::mistakes::MISTAKES,
     ]
+    .concat()
     .concat();
 
-    // Only what shows nowhere else, or it would take hours.
-    match env::args().nth(1).as_deref() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let has_a_list =
+        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
+    let have_a_list: BTreeSet<String> = ["crates", "third_party"]
+        .iter()
+        .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
+        .map(|krate| krate.expect("a crate"))
+        .filter(|krate| has_a_list(&krate.path().join("src")))
+        .map(|krate| krate.file_name().into_string().expect("a crate's name"))
+        .collect();
+    let mut wrong = forgotten(&have_a_list, &all);
+    wrong.append(&mut misplaced(LANES, &all));
+
+    let (everything, whole) = (all.clone(), all.len());
+    let asked = env::args().nth(1);
+    let lane = LANES
+        .iter()
+        .find(|lane| asked.as_deref() == Some(lane.name));
+    match asked.as_deref() {
         None => {}
+        Some(_) if lane.is_some() => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") => {
             print!("{}", listed(&all));
-            return ExitCode::SUCCESS;
+            wrong.iter().for_each(|error| eprintln!("{error}"));
+            return ExitCode::from(u8::from(!wrong.is_empty()));
         }
+        // Only what shows nowhere else, or it would take hours.
         Some("miri") => {
             let only = |mistake: &Planted| mistake.only_on == Some("miri");
             let all: Vec<_> = all.into_iter().filter(only).collect();
@@ -118,16 +97,23 @@ fn main() -> ExitCode {
                 };
                 watch(cargo, LIMIT).under_miri()
             };
-            return outcome(all.len(), &check(&all, "miri", &run));
+            return outcome(all.len(), None, &check(&all, "miri", &run));
         }
         Some(other) => {
-            eprintln!("mistakes.sh knows `list`, `miri`, or nothing at all, and not {other:?}");
+            let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
+            let lanes = lanes.join(", ");
+            eprintln!(
+                "mistakes.sh knows `list`, `miri`, a lane ({lanes}), or nothing at all, and not {other:?}"
+            );
             return ExitCode::FAILURE;
         }
     }
+    let all: Vec<_> = all
+        .into_iter()
+        .filter(|mistake| lane.is_none_or(|lane| lane.plants(mistake)))
+        .collect();
 
     let cpu = env::consts::ARCH;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let packages: BTreeSet<&str> = all
         .iter()
@@ -186,11 +172,6 @@ fn main() -> ExitCode {
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
-    let wait_cores = |name: &'static str| {
-        VM_WAITS
-            .iter()
-            .find_map(|&(known, cores)| (known == name).then_some(cores))
-    };
     let run = |test: &str, plant: Option<&str>| -> Ran {
         run_built(&binaries, test, plant, &cargo, &[], LIMIT)
     };
@@ -200,31 +181,15 @@ fn main() -> ExitCode {
             cpu,
             workers,
             is_vm: &is_vm,
-            wait_cores: &wait_cores,
         },
         &run,
     );
     let wall = started.elapsed();
 
-    for &(name, _) in VM_WAITS {
-        if !all.iter().any(|m| m.name == name) {
-            report
-                .errors
-                .push(format!("VM_WAITS lists unknown mistake {name}"));
-        }
-    }
-
-    let have_a_list: BTreeSet<String> = ["crates", "third_party"]
-        .iter()
-        .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
-        .map(|krate| krate.expect("a crate"))
-        .filter(|krate| krate.path().join("src/mistakes.rs").exists())
-        .map(|krate| krate.file_name().into_string().expect("a crate's name"))
-        .collect();
-    report.errors.append(&mut forgotten(&have_a_list, &all));
+    report.errors.append(&mut wrong);
     let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
     let steps = steps.expect("what CI does");
-    report.errors.extend(left_to_nobody(&all, &steps));
+    report.errors.extend(left_to_nobody(&everything, &steps));
 
     let mut slowest = report.took.clone();
     slowest.sort_by(|a, b| b.wall.cmp(&a.wall).then_with(|| a.name.cmp(b.name)));
@@ -310,24 +275,39 @@ fn main() -> ExitCode {
 
     for (name, took) in &report.slow_alone {
         println!(
-            "\nSLOW      {name} took {took:.1?} alone. If it only waits, VM_WAITS is the place for it."
+            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`."
         );
     }
     for (name, took) in &report.hardly_waited {
         println!(
-            "\nQUICK     {name} is in VM_WAITS, and ended after {took:.1?}, not {WAITS:?} or more."
+            "\nQUICK     {name} says `only_waits`, and ended after {took:.1?}, not {WAITS:?} or more."
         );
     }
-    outcome(all.len(), &report)
+    outcome(whole, lane.map(|lane| (lane.name, all.len())), &report)
 }
 
-/// What is wrong, and the sum. The last line is the same for every way to run.
+/// What is wrong, and the sum. The last line is the same for every way to run, but for a single lane: whoever looks
+/// for a whole run mustn't take that for one.
 #[cfg(carrick_planted)]
-fn outcome(tried: usize, report: &carrick_ladder::plant::Report) -> ExitCode {
+fn outcome(
+    whole: usize,
+    lane: Option<(&str, usize)>,
+    report: &carrick_ladder::plant::Report,
+) -> ExitCode {
     for error in &report.errors {
         eprintln!("\n{error}");
     }
-    println!("\nOf {tried}: {report}");
+    match lane {
+        None => println!("\nOf {whole}: {report}"),
+        Some((lane, tried)) => println!(
+            "\nNOT A WHOLE RUN, only the lane {lane}: {tried} of {whole} mistakes. {} noticed, {} left out for another \
+             CPU, {} wrong. The other {} belong to other lanes, and a landing tries them.",
+            report.noticed.len(),
+            report.left_out.len(),
+            report.errors.len(),
+            whole - tried,
+        ),
+    }
     if report.errors.is_empty() {
         ExitCode::SUCCESS
     } else {
