@@ -874,7 +874,9 @@ unsafe impl Arch for FakeCpu {
         looks();
         if machine().image_area().contains(&frame.start()) {
             let there = machine().images.rest(frame.start());
-            return NonNull::from(there.expect("nobody has mapped an image there")).cast();
+            let there =
+                there.unwrap_or_else(|| panic!("{frame:?} is outside RAM, and no image is there"));
+            return NonNull::from(there).cast();
         }
         let kept = &machine().kept[machine().number(frame)];
         assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");
