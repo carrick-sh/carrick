@@ -12,6 +12,7 @@ const ALL: Duration = Duration::from_secs(480);
 fn build(package: &str, file: &str) -> Option<String> {
     let start = Instant::now();
     let end = Command::new(env!("CARGO"))
+        .env("CARGO_TERM_COLOR", "never")
         .args([
             "test",
             "--locked",
@@ -35,7 +36,10 @@ fn build(package: &str, file: &str) -> Option<String> {
         println!("TRIAL {file}: no build: {said}");
     }
     println!("TRIAL {file}: built in {:.1?}", start.elapsed());
-    exe.map(|exe| format!("{}/../../{exe}", env!("CARGO_MANIFEST_DIR")))
+    exe.map(|exe| {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        root.join(exe).to_string_lossy().into_owned()
+    })
 }
 
 #[test]

@@ -148,6 +148,8 @@ fn translated_code_stays_within_its_budget() {
     let after = [Short, Checked, Copied, Short, Copied, Checked, Short];
     let after = after.map(|kind| EVERY[kind as usize]);
     for kinds in [&EVERY[..1], &EVERY[1..2], &EVERY[2..], &after] {
+        // Only one machine may use a RAM.
+        let ram = memory();
         trim();
         let had = resident();
         let shared = shared(&ram, 1, CpuBudget::LEAST).unwrap();
