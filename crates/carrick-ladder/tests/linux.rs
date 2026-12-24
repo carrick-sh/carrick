@@ -2268,10 +2268,10 @@ mod on_carrick {
             file
         };
         let files = [
-            ("asks", FILE.to_vec()),
+            ("real", FILE.to_vec()),
             ("anywhere", goes_anywhere()),
-            ("bin/script", b"#! /asks args\n".to_vec()),
-            ("bin/wants_asks", wants(b"/asks\0")),
+            ("bin/script", b"#! /real args\n".to_vec()),
+            ("bin/wants_real", wants(b"/real\0")),
             ("bin/wants_another", wants(b"/anywhere\0")),
         ];
         let image = image_of(
@@ -2290,12 +2290,13 @@ mod on_carrick {
                     c"script",
                     &[c"zero", c"one"][..],
                     // Then it ends, because it doesn't know what a `/bin/script` is.
-                    &b"/asks\nargs\n/bin/script\none\n"[..],
+                    &b"/real\nargs\n/bin/script\none\n"[..],
                 ),
                 (
-                    c"/bin/wants_asks",
-                    &[c"zero", c"args", c"named:1f"],
-                    b"zero\nargs\nnamed:1f\n/bin/wants_asks\n",
+                    c"/bin/wants_real",
+                    // It becomes itself first, and that is an `execve`.
+                    &[c"zero", c"again", c"args", c"named:1f"],
+                    b"again\nargs\nnamed:1f\n/bin/wants_real\n",
                 ),
                 (c"/bin/wants_another", &[c"zero"], HERE_AS_THERE),
             ] {

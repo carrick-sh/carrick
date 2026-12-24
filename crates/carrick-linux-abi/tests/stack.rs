@@ -724,10 +724,8 @@ mod linux {
             rlim_max: 0,
         };
         // SAFETY: it writes only there.
-        assert_eq!(
-            unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) },
-            0
-        );
+        let done = unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) };
+        assert_eq!(done, 0);
         let most = (limit.rlim_cur / 4).clamp(128 << 10, 6 << 20) as usize;
         let program = nameless(&ends(9));
         let line = |rest: &[u8]| [b"#!", path_of(&program).as_bytes(), rest, b"\n"].concat();
