@@ -49,6 +49,13 @@ impl Alerts {
 /// This thread must end. Only a wait or [`Word::alive`] makes one: pass it up to the kernel.
 #[derive(Debug)]
 pub struct Killed(());
+#[cfg(carrick_planted)]
+impl Killed {
+    /// Under a mistake: nobody has killed it.
+    pub fn for_nothing() -> Self {
+        Killed(())
+    }
+}
 /// These alerts were accepted by the wait, and posted. They stay until `take_attention`.
 #[derive(Debug)]
 pub struct Attention(Alerts);
