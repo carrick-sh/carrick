@@ -1,0 +1,43 @@
+{
+  "program": "reparenttoinit",
+  "arch": "aarch64",
+  "program_sha256": "20aed0b74a13eb82c7e59a25a12f354d6ce2abf71586363c86f26b60d7a7765f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "b4d002e1d0f8505b1a14ad0866b6cc6511fd2b2ce1e61ca58d9b1a60fb5012d8",
+  "stdout": "reparent_ppid_was_first_parent=true\nreparent_first_parent_ended_well=true\nreparent_grandchild_ppid_is_1=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      173,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

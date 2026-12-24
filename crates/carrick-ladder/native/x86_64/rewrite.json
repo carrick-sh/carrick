@@ -1,7 +1,7 @@
 {
   "program": "rewrite",
   "arch": "x86_64",
-  "program_sha256": "31d8fdc71d1a0a909707523e7595e733c3ee9bc2420435117522f227579a1d36",
+  "program_sha256": "3f530536715ec99064c5de8437abe6ebf0528b6a1614d17314e7b40c447caecc",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -12,5 +12,18 @@
   "stdout": "child: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
 }

@@ -1,25 +1,12 @@
-//! brk heap-growth conformance: the program break must be growable far past its
-//! initial position, and every page of the grown range must be readable,
-//! zero-filled (including after shrink/regrow), and writable on first touch.
-//! The bhyve/x86 backend eagerly
-//! GPA-backed only the first 4 MiB of the 128 MiB heap window (`M2_HEAP_CAP`)
-//! and left the tail with neither a window nor a demand-commit reservation, so
-//! the first guest store past `LINUX_HEAP_BASE + 4 MiB` took a #PF that
-//! `demand_commit` classified as a genuine fault → SIGSEGV. Every non-trivial
-//! glibc-malloc workload (any cpython extension import) grows brk past 4 MiB,
-//! so this killed the whole cpython lane on bhyve.
+//! The heap can grow far: brk(2). Each new page can be read and written at once, and holds zeros, also where the heap
+//! has shrunk before and grows again.
 //!
-//! This probe grows the break by 32 MiB, touches a byte every 64 KiB ascending
-//! (verifying zero-fill), writes + verifies a pattern, shrinks back to the
-//! initial break, then regrows and verifies Linux's zero-fill guarantee before
-//! writing again. Stale bytes here corrupt glibc `calloc`: glibc may treat
-//! regrown `MORECORE` space as kernel-zeroed without clearing it itself.
+//! The old carrick had memory only for the first 4 MiB on one of its hosts, and a program that went further died there.
+//! This grows the heap by 32 MiB and looks at a byte every 64 KiB. Then it writes a pattern, reads it back, shrinks the
+//! heap to where it began, and grows it again.
 //!
-//! Raw `SYS_brk` is used directly: musl's `sbrk()` is a stub that fails with
-//! ENOMEM for any nonzero increment, and the glibc build's malloc owns the
-//! break — so drive the syscall ourselves and emit with heap-free `write(2)`
-//! (static strings only) so no allocator traffic interleaves with our brk
-//! manipulation.
+//! It makes the call itself, because musl's `sbrk` refuses every growth. It prints with `write` from fixed strings, so
+//! that nothing else moves the end of the heap meanwhile.
 
 use std::os::raw::c_void;
 

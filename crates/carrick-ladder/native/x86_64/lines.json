@@ -11,5 +11,12 @@
   "stdout_sha256": "133bea28801a9626b3dad0eaf920501cafa253452ea7acdc4b1c588543ffb036",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1
+    ],
+    "unnoticed": []
+  }
 }

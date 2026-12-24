@@ -1,0 +1,40 @@
+{
+  "program": "manythreads",
+  "arch": "aarch64",
+  "program_sha256": "306cc14412a651970ee0d262282d71c2feddc0cc71cfc52cf2f455591e17ffbe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 54,
+  "stdout_sha256": "25adb2cb986e07b9ae8cd87c2892d1b53344eb2fcaa62c21ed9dcc362efbeb47",
+  "stdout": "spawned_all=true\njoined_all=true\nall_threads_ran=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}
