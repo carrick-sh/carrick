@@ -161,6 +161,21 @@ fn concurrent_map_stack_loses_no_table() {
     );
 }
 
+/// Only to measure: how often a CPU sees a stack that has gone, if stacks are global. It always fails.
+#[test]
+fn what_a_global_stack_shows() {
+    let kernel = guest();
+    let mut said = String::new();
+    for cpus in [1, 1, 1, 2, 2, 2, 4, 4, 4, 20, 20, 20] {
+        let end = run::<Kvm>(&kernel, opts(), "a_stack_takes_anothers_place", cpus, 1000);
+        let [rounds, first, others, ..] = end.out;
+        said += &format!(
+            "{cpus} CPUs, {rounds} rounds of 4 pages: the first sees {first} old ones, the others {others}\n"
+        )
+    }
+    panic!("MEASURED:\n{said}")
+}
+
 #[test]
 fn a_stack_takes_anothers_place() {
     let kernel = guest();

@@ -293,6 +293,10 @@ pub fn a_stack_takes_anothers_place(cx: &mut Cx) {
     // Nobody else has this one.
     let place = A::STACKS - 1;
     let rounds = cx.rounds();
+    let shared = cx.shared;
+    let me = cx.cpu;
+    // Only to measure: it counts the old pages that it still sees, and goes on. `out` has those of the first CPU, and those of
+    // all others.
     let look = |round: u32| {
         for page in 0..KernelStack::PAGES {
             #[expect(
@@ -306,8 +310,9 @@ pub fn a_stack_takes_anothers_place(cx: &mut Cx) {
                     .cast::<u32>()
                     .read_volatile()
             };
-            let why = "it still sees the stack that was there before";
-            assert_eq!(got, round, "page {page}: {why}");
+            if got != round {
+                shared.out[if me == FIRST { 1 } else { 2 }].fetch_add(1, Relaxed);
+            }
         }
     };
     if cx.cpu != FIRST {
@@ -333,6 +338,8 @@ pub fn a_stack_takes_anothers_place(cx: &mut Cx) {
         let new = table.take().unwrap_or_else(new_frame);
         // SAFETY: the place is free, and every CPU has flushed since it had a stack. The frames are ours.
         table = unsafe { A::map_stack(place, pages, new).1 };
+        #[cfg(target_arch = "x86_64")]
+        stack_is_global(place);
         look(round);
         STACK_SEEN.store(0, Release);
         STACK_ROUND.store(round, Release);

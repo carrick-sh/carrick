@@ -193,6 +193,27 @@ pub fn frame_behind(at: usize) -> Frame {
     next(table, 0)
 }
 
+/// Only to measure: from now on this stack's pages are global, as with the mistake `StacksAreGlobal`.
+#[cfg(target_arch = "x86_64")]
+pub fn stack_is_global(place: usize) {
+    unsafe extern "C" {
+        static kernel_root: [AtomicU64; PAGE / 8];
+    }
+    let lowest = A::stack_at(place).as_ptr() as usize;
+    for at in (0..KernelStack::PAGES).map(|page| lowest + page * PAGE) {
+        let index = |level: u32| at >> (12 + 9 * level) & (PAGE / 8 - 1);
+        // SAFETY: it lives for ever, and all its uses are atomic.
+        let mut table = unsafe { &kernel_root };
+        for level in [3, 2, 1] {
+            let Entry::Table(next) = Pte::decode(table[index(level)].load(Acquire)) else {
+                panic!("no table above a stack")
+            };
+            table = entries(next)
+        }
+        table[index(0)].fetch_or(1 << 8, SeqCst);
+    }
+}
+
 const CODE: Rights = Rights {
     write: false,
     execute: true,
