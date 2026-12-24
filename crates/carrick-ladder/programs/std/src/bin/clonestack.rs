@@ -1,9 +1,7 @@
-//! Fork-like `clone(2)` with an explicit CHILD STACK (LTP clone01/06/07): the
-//! kernel starts the child at the same PC with SP = the caller-supplied stack,
-//! and libc's `__clone` stub pops the child function off that NEW stack. carrick
-//! ran the child on the PARENT's stack (the clone stack arg was only honored on
-//! the vfork path), so the stub's child leg dereferenced parent frames and
-//! crashed — the LTP parent then saw ECHILD/garbage exits.
+//! `clone` without `CLONE_VM`, but with a stack of its own for the child: clone(2).
+//!
+//! The child is a process like one from `fork`, only it begins on the stack that its parent gave it. The old carrick let
+//! it run on the parent's stack, and it crashed.
 
 extern "C" fn child_main(_arg: *mut libc::c_void) -> i32 {
     42

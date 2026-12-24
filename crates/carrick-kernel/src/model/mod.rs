@@ -70,6 +70,7 @@ mod execs;
 mod exits;
 mod family;
 mod forks;
+mod heap;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
 mod linux_family;
 mod machine;
