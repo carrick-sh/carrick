@@ -1,0 +1,16 @@
+{
+  "program": "mailboxregs",
+  "arch": "aarch64",
+  "program_sha256": "bb0b364c35ac32c520b0ec86ab934cc05da315108ee30f34fb015d102a7fce66",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 76,
+  "stdout_sha256": "b4283c5094ae32a725e2109bf6ef77eb1e37eed7f2bdab93b3657646e9a868c1",
+  "stdout": "mailboxregs return_positive=true mismatch_mask=0x00000000 sp_preserved=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

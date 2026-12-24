@@ -16,6 +16,18 @@ crate::mistakes! {
     /// The kernel copies the seed, and leaves it where the loader put it.
     SeedStays => ["carrick-ladder on_carrick::no_old_key_is_left"
         says "the seed is still at"];
+    /// Nothing is ever refused where it could be, so whoever tries every place tries none.
+    StumblesNowhere => [
+        "carrick-ladder memory_may_run_out_anywhere" says "has no place where memory may run out",
+        "carrick-ladder every_wait_may_take_a_while" says "has no place where a wait may take a while"];
+    /// The kernel never finds the places of a program again. So whoever tries them one after another tries only a launch's.
+    OnlyLaunchesStumble => [
+        "carrick-ladder memory_may_run_out_anywhere" says "it got there, and nothing has happened",
+        "carrick-ladder every_wait_may_take_a_while" says "it got there, and nothing has happened"];
+    /// A thread has another name in each launch. So whoever tries the places of an earlier one never gets there.
+    NamesOfTheFirstLaunch => [
+        "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
+        "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.
@@ -65,4 +77,30 @@ crate::mistakes! {
         "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
     /// The kernel claims to have written more than its ring holds, or less than the host has taken.
     MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
+
+    // A packed image.
+    /// A number that is too large leads behind the end of its table.
+    AnyRowIsThere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "there is no"];
+    /// A file, a name or a link can lie outside its part of the image, or behind the image's end.
+    APlaceMayBeOutside => ["carrick-wire what_isnt_in_the_file_isnt_found" says "isn't inside"];
+    /// A program that maps the file would see what lies in front of it.
+    AFileBeginsAnywhere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "in the middle of a page"];
+    /// Somebody makes a head whose sums come out right only because they wrap around.
+    SumsWrapAround => ["carrick-wire no_part_lies_over_another" says "lie over each other"];
+    /// A folder can be in itself, or in one that is in it. Whoever goes up from it never arrives.
+    AnyFolderIsAbove => [
+        "carrick-wire a_folder_is_in_one_before_it" says "is in folder",
+        "carrick-linux whatever_is_damaged_has_an_answer" says "never gets to the root"];
+    /// Whoever goes up arrives at a folder that nobody can name.
+    AFolderNeedsNoName => ["carrick-wire a_folder_is_in_one_before_it" says "is called"];
+    /// Every path begins at something that has no names in it.
+    AnythingIsTheRoot => ["carrick-wire the_root_is_a_folder" says "is the root"];
+    /// Whoever reads where a link leads asks for as much memory as all of the text has.
+    ATextHasAnyLength => ["carrick-wire what_isnt_in_the_file_isnt_found" says "too long, or empty"];
+    /// A program gets a name that is a path, and it may lead out of the folder.
+    ANameMayHaveASlash => [
+        "carrick-wire a_name_is_one_step" says "HasSlash",
+        "carrick-linux whatever_is_damaged_has_an_answer" says "a slash in a name"];
+    /// The head says how much text there is, and nobody asks whether that's right.
+    AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
 }

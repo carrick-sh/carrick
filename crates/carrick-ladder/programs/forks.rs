@@ -1,9 +1,10 @@
 #![no_std]
 #![no_main]
 
-//! A child is forked, ends, and is collected, again and again. It is long enough to be timed: more than a second in Docker.
+//! A child is forked, ends, and is collected, as often as its argument says. `against-docker` times it, with more of them than
+//! a test takes.
 
-use core::{arch::asm, panic::PanicInfo};
+use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -111,10 +112,24 @@ fn end_of(child: u64) -> u32 {
     status
 }
 
-const ROUNDS: i64 = 15_000;
+/// How often it does that: its one argument. With any other arguments it ends with 2.
+fn rounds(stack: *const u64) -> i64 {
+    // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
+    let (count, second) = unsafe { (*stack, *stack.add(2)) };
+    if count != 2 {
+        exit(2)
+    }
+    // SAFETY: there are two, and each is a string.
+    let digits = unsafe { CStr::from_ptr(second as *const _) }.to_str();
+    match digits.map(str::parse) {
+        Ok(Ok(rounds)) => rounds,
+        _ => exit(2),
+    }
+}
 
-extern "C" fn main(_: *const u64) -> ! {
-    for _ in 0..ROUNDS {
+extern "C" fn main(stack: *const u64) -> ! {
+    let rounds = rounds(stack);
+    for _ in 0..rounds {
         let child = fork();
         if child == 0 {
             exit(7)
@@ -123,6 +138,6 @@ extern "C" fn main(_: *const u64) -> ! {
             exit(1)
         }
     }
-    say(b"children that came and went: ", ROUNDS);
+    say(b"children that came and went: ", rounds);
     exit(0)
 }

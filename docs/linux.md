@@ -99,13 +99,19 @@ These work:
 | `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. There are no files yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
-| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
-| `clone` | both | Only what `fork` does, also with another stack for the child. ENOSYS unless the flags are exactly SIGCHLD. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
+| `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
-| `wait4` | both | For one child, or for any. ENOSYS with an option, for a group, or if the usage is wanted |
+| `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
+| `waitid` | both | The same |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
+| `setpgid` | both | All of it but for one error: once a child has done an `execve`, its parent can't move it any more on Linux (EACCES), and here it still can |
+| `getpgid` | both | All of it |
+| `getpgrp` | x86-64 | All of it |
+| `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |
+| `getsid` | both | All of it |
 | `sched_yield` | both | All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside |
 | `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
 | `exit` | both | All of it. A process has only one thread |
@@ -114,7 +120,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `tkill`, `waitid`
+- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `tkill`
 
 ## Features that you can switch off
 
@@ -152,6 +158,29 @@ the table above.
 | `cgroups` | Groups of processes with limits, and their files |  |  |
 | `rseq` | Short pieces of code that begin again if another thread gets the CPU |  | `rseq` |
 
+## Files that carrick puts into each image
+
+`carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
+will map. **No program can start from one yet.** Docker mounts some files over each image, and carrick
+has no mounts yet. So it puts these into the packed file, in place of what the image has there:
+
+| Where | What is there | Under Docker |
+|---|---|---|
+| `/dev/null` | The null device. Nothing else is in `/dev`, unless the image has it | More devices, such as `/dev/zero` and `/dev/tty` |
+| `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
+| `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
+| `/etc/resolv.conf` | Nothing | The host's name servers |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there | File systems of their own at `/dev`, `/proc` and `/sys` |
+
+An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
+is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
+image meant to have there, and nobody says so.
+
+If you pack a folder of the host with `Image::pack`, everything in it belongs to root, and files lose the
+bits that run them as their owner or its group. Pipes, sockets and devices in the folder are an error.
+
+A packed image may have 16 GiB, and all images of a machine together have no more than that.
+
 ## Different on purpose
 
 | Where | What a program notices | Why |
@@ -185,6 +214,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |
+| **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
 | **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above. Another limit changes only how many arguments `execve` takes |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |

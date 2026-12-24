@@ -180,11 +180,16 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours starts with the umask of whoever runs the tests.
-        // SAFETY: umask(2) is safe after a fork.
+        // What a program starts with. Ours would start with the umask of whoever runs the tests, and with the signals that they
+        // ignore: `nohup` ignores SIGHUP, and an exec keeps that.
+        // SAFETY: umask(2) and signal(2) are safe after a fork.
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o022);
+                for signal in 1..=libc::SIGRTMAX() {
+                    // It refuses SIGKILL, SIGSTOP and those that belong to libc, and nobody can ignore the first two.
+                    let _: libc::sighandler_t = libc::signal(signal, libc::SIG_DFL);
+                }
                 Ok(())
             })
         };
@@ -239,7 +244,7 @@ fn everywhere(cases: impl IntoIterator<Item = Case>) {
 mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
-    use carrick_bare::{build_kernel, build_kernel_as};
+    use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
     use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
@@ -253,7 +258,7 @@ mod carrick {
         build_kernel_as("release", ships, ships)
     });
     /// Far longer than any test takes.
-    const LIMIT: Duration = Duration::from_secs(30);
+    const LIMIT: HangLimit = HangLimit::secs(30);
     const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks in
@@ -283,7 +288,7 @@ mod carrick {
         };
         machine
             .memory(64 << 20)
-            .start(LIMIT / 2)
+            .start(LIMIT.time() / 2)
             .expect("a machine")
     }
     pub fn machine() -> Machine {
@@ -341,7 +346,7 @@ mod carrick {
             for case in &cases {
                 let kernel = System::from_kernel_file(BOTH.clone());
                 let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-                let machine = machine.start(LIMIT / 2).expect("a machine");
+                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
                 runs(&machine, case);
                 stop(machine);
             }
@@ -675,6 +680,23 @@ fn an_action_is_remembered() {
     act(&mut all, 10, 0, old, 8, 0);
     all.finds(old, &one);
     everywhere([all.case()]);
+}
+
+/// Whoever runs the tests may ignore a signal, as `nohup` does with SIGHUP. No program on real Linux hears of that, or it would
+/// answer something else than the record.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_ignores_no_signal_at_first() {
+    let mut all = Steps::default();
+    let asked = [libc::SIGHUP, libc::SIGUSR1, libc::SIGRTMAX()];
+    for signal in asked {
+        // SAFETY: nobody sends these to the tests, and each other test's program gets the default back too.
+        let before = unsafe { libc::signal(signal, libc::SIG_IGN) };
+        assert_ne!(before, libc::SIG_ERR, "{signal} can be ignored");
+        all.call(host::SYS_RT_SIGACTION, [signal as u64, 0, *GIVES, 8], 0);
+        all.finds(*GIVES, &[0; 4]);
+    }
+    natively::check(&all.case())
 }
 
 /// sigprocmask(2).

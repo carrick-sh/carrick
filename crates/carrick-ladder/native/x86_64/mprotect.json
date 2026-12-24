@@ -1,8 +1,8 @@
 {
   "program": "mprotect",
   "arch": "x86_64",
-  "program_sha256": "c75266a393c268c0205c3b329ea82e0fbc7308eff3ef5ea6cc712fe55eee9b35",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "8686ff4fab0b2c03ed10af8e96c635f2dcbeb51437aae4064e7d04c7177ab347",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
@@ -21,9 +21,10 @@
       10,
       11,
       56,
-      61,
-      157
+      61
     ],
-    "unnoticed": []
+    "unnoticed": [
+      157
+    ]
   }
 }

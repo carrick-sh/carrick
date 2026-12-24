@@ -17,7 +17,7 @@ macro_rules! numbers { ($($number:ty)*) => {$(
     // SAFETY: a number has no gaps, and any bytes are one.
     unsafe impl Record for $number {}
 )*} }
-numbers!(u8 u16 u32 u64);
+numbers!(u8 u16 u32 u64 i64);
 // SAFETY: neighbours in an array have no gap between them.
 unsafe impl<T: Record, const N: usize> Record for [T; N] {}
 
