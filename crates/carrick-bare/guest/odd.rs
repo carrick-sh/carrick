@@ -16,7 +16,7 @@ pub fn ends_in_the_kernel(cx: &mut Cx) {
         write: true,
         execute: false,
     };
-    space.map(DATA, new_frame(), data);
+    space.map(DATA, carrick_bare::odd_memory(new_frame()), data);
     for n in 0..ODD_COUNT {
         let mut slot = [0; ODD_SLOT];
         odd_code(n, &mut slot);

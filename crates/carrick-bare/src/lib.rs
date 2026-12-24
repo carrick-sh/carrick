@@ -1,7 +1,8 @@
 //! What the host and the bare guest agree on, and the host's side of a test.
 #![cfg_attr(target_os = "none", no_std)]
 #![deny(clippy::todo)]
-use carrick_wire::{Atomics, BootRecord, Gpa, MAX_CPUS};
+use carrick_arch::{Frame, PAGE};
+use carrick_wire::{Atomics, BootRecord, Gpa, MAX_CPUS, wrong};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 #[cfg(not(target_os = "none"))]
@@ -12,7 +13,7 @@ pub mod switch_cost;
 #[cfg(not(target_os = "none"))]
 pub use host::*;
 pub use meeting::{AtLeast, Comes, Meeting, Stays};
-#[cfg(all(carrick_planted, not(target_os = "none")))]
+#[cfg(carrick_planted)]
 pub mod mistakes;
 
 /// A test's own page, [just below](Shared::at) the free part of RAM. The host asks for one test from the
@@ -50,6 +51,18 @@ impl Shared {
         const PAGE: u64 = 4096;
         const { assert!(size_of::<Shared>() as u64 <= PAGE) };
         Gpa(record.free_base - PAGE)
+    }
+}
+
+/// The memory that `every_instruction_ends_in_the_kernel` gives to its program. It is RAM, so nothing that the program does
+/// with it is for the host.
+pub fn odd_memory(ram: Frame) -> Frame {
+    /// Below all RAM, and no device is there either.
+    const NOTHING: Frame = Frame(0x4000_0000 / PAGE as u64);
+    if wrong!(AnInstructionLeaves) {
+        NOTHING
+    } else {
+        ram
     }
 }
 
