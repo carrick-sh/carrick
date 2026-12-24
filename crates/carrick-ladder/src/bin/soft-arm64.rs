@@ -14,7 +14,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let parts = match env::args().nth(1).map(|part| part.parse()) {
-        None => 1..=1,
+        None => 2..=2,
         Some(Ok(part)) if (1..=RUN.len()).contains(&part) => part..=part,
         Some(_) => {
             eprintln!("which part, from 1 to {}?", RUN.len());
