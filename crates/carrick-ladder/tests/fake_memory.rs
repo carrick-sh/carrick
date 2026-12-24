@@ -13,7 +13,7 @@ use carrick_arch::{Access, Arch, KernelStack, PAGE, Pages, Trap, VaRange};
 use carrick_bare::{Meeting, Shared};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look, frame_at},
     one_each::{OwnSeat, own_errands},
 };
 use carrick_mem::{
@@ -1113,34 +1113,48 @@ fn a_first_touch_without_memory_changes_nothing() {
         })
     })
 }
-/// A program ran code in a page that has gone since. Its frame is another page now, which nobody has written to, and may
-/// be run from the start. Whoever runs that finds zeros.
+/// Programs ran code in frames that are free again. One of them is now a page that nobody has written to, and that may be run
+/// from the start. Whoever runs that finds zeros.
+///
+/// Which frame a page gets is up to the kernel, and may change with it. So no other frame is free here.
 #[test]
 fn a_new_page_runs_no_old_code() {
+    // More than the first touch needs: a page, a block of slots, three page tables, and what the heap may want.
+    const FREE: usize = 16;
     alone("a_new_page_runs_no_old_code", || {
         once(SMALL, |cx| {
             let at = pages(0, 1).start;
             let space = Active::own(cx);
-            for n in 1..=20 {
-                map(cx, &space, Some(at), 1, WRITE).expect("room");
-                let mut code = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
-                space_tests::put(cx, &space, at.get(), &mut code).expect("it may be written");
-                protect(cx, &space, pages(0, 1), Some(RUN)).expect("it's mapped");
-                let (trap, regs) = space_tests::run(at);
-                assert_eq!((trap, regs.call[0]), (Trap::Syscall { imm: 0 }, n));
-                unmap(cx, &space, pages(0, 1)).expect("it's mapped");
-                cx.drain();
-
-                map(cx, &space, Some(at), 1, RUN).expect("room");
-                space
-                    .resolve(&mut cx.at, &cx.me, at, Access::Execute)
-                    .expect("it may be run");
-                let (trap, regs) = space_tests::run(at);
-                let old = matches!(trap, Trap::Syscall { .. }) && regs.call[0] != 0;
-                assert!(!old, "it runs what was in the frame before: {trap:?}");
-                unmap(cx, &space, pages(0, 1)).expect("it's mapped");
-                cx.drain()
+            map(cx, &space, Some(at), 1, RUN).expect("room");
+            let mut others: Vec<_> =
+                iter::from_fn(|| memory().frames.take(&mut cx.at).ok()).collect();
+            let ran = others.split_off(others.len() - FREE);
+            for frame in &ran {
+                let code = Step::Call([1, 0, 0]).words();
+                frame
+                    .bytes()
+                    .part(0, 24)
+                    .expect("in a page")
+                    .copy_from(bytes_of(&code));
+                FakeCpu::publish_code(frame.frame())
             }
+            let old: Vec<_> = ran.iter().map(Counted::frame).collect();
+            drop(ran);
+            cx.drain();
+
+            space
+                .resolve(&mut cx.at, &cx.me, at, Access::Execute)
+                .expect("it may be run");
+            let new = frame_at(at).expect("it's there");
+            assert!(
+                old.contains(&new),
+                "nobody ran code in {new:?}, so this test shows nothing"
+            );
+            let (trap, regs) = space_tests::run(at);
+            let is_old = matches!(trap, Trap::Syscall { .. }) && regs.call[0] != 0;
+            assert!(!is_old, "it runs what was in the frame before: {trap:?}");
+            drop(others);
+            cx.drain()
         })
     })
 }
