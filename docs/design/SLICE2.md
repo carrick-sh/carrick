@@ -791,6 +791,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 |---|---|
 | `storm`, `thousand` | the demonstration, and 1,000 live processes on both machines |
 | `nothing_is_left_after_two_thousand_children` | CLEAN, for each kind of end: exit, kill, orphan, exec |
+| `kernel_memory_comes_back` | A program takes all the memory, and the host kills it. As many frames are free as before, but for a fixed small number, and a program that needs nearly all of them runs |
 | `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | the counts below, on one CPU and on two |
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |

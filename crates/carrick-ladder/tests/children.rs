@@ -11,6 +11,7 @@ use carrick_ladder::{
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, MANUALS, TargetArch},
     run::{launch, status},
+    toy::InUse,
 };
 use carrick_wire::{Count, Cursor, How, Out};
 use std::{
@@ -420,13 +421,16 @@ fn programs_from_the_manuals() {
 
 /// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
 fn in_use(machine: &Machine) -> Out {
+    count(machine).out
+}
+fn count(machine: &Machine) -> InUse {
     let toy = machine.run(launch(programs::named("toy_counts"), &[]));
     let output = toy.expect("a launch").wait_with_output().expect("it runs");
     assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
     let mut said = Cursor::new(&output.stdout.bytes);
-    let out = said.take().expect("three numbers");
+    let count = said.take().expect("four numbers");
     assert!(said.is_empty());
-    out
+    count
 }
 /// A program whose children have come and gone. It has said so, and now it writes to its other output, which nobody reads. So it
 /// lives, and has nothing left to do.
@@ -495,6 +499,66 @@ fn nothing_is_left_after_two_thousand_children() {
             }
             parents.into_iter().for_each(Parent::ends);
             stop(machine);
+        }
+    })
+}
+/// Kernel memory comes back after a program has ended. One program after the other takes all that its machine has, once with
+/// children alone and once with as many pipes as it may have too, and the host kills it. Each time as many frames are free again
+/// as before, but for the few that the kernel keeps for whoever comes next. Then there is room for a program that
+/// needs nearly all of the memory.
+#[test]
+fn kernel_memory_comes_back() {
+    /// `touches` has 100 MiB of its own, and the kernel has 16 for itself from the start.
+    const MEMORY: u64 = 128 << 20;
+    // The heap keeps 4 pages of each of its 7 sizes, and a stack has 4 frames.
+    const HEAP: u64 = 7 * 4;
+    const STACKS: u64 = 15 * 4;
+    // A page table is for 64 stacks. Beside its stack, a child has at least four frames, so there are never more than
+    // 4,096 at once.
+    const TABLES: u64 = 64;
+    // The host may not have answered yet that the last output is closed. It has up to 16 pages, and a few pieces of the heap.
+    const OUTPUT: u64 = 24;
+    // The second program finds what the first one left. The first may have left none of the heap's pages, and 8 stacks. The
+    // second has fewer children, because each has its pipes too, so it needs no new page table.
+    const MORE: u64 = HEAP + 7 * 4 + OUTPUT;
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus, MEMORY);
+            let before = count(&machine);
+            let mut first = None;
+            for pipes in ["0", "1000"] {
+                let launch = LaunchSpec {
+                    stdout: Stdio::Piped,
+                    ..launch(programs::named("takes"), &[pipes])
+                };
+                let mut running = machine.run(launch).expect("a launch");
+                let mut said = [0; 6];
+                let mut out = running.take_stdout().expect("a pipe");
+                out.read_exact(&mut said).expect("it says so");
+                assert_eq!(&said, b"taken\n");
+                running.kill().expect("it is still there");
+                assert_eq!(running.wait().expect("it ends").how, How::Killed);
+                let after = count(&machine);
+                let missing = before.free.saturating_sub(after.free);
+                eprintln!("{pipes} pipes on {cpus} CPUs: {before:?}, then {after:?}");
+                assert_eq!(after.out.stacks, before.out.stacks, "stacks are out");
+                assert!(
+                    missing <= HEAP + STACKS + TABLES + OUTPUT,
+                    "{missing} frames didn't come back after {pipes} pipes on {cpus} CPUs"
+                );
+                let more = missing.saturating_sub(*first.get_or_insert(missing));
+                assert!(
+                    more <= MORE,
+                    "the second program on {cpus} CPUs cost {more} frames more than the first"
+                );
+            }
+            let large = machine.run(launch(programs::named("touches"), &[]));
+            let large = large.expect("a launch").wait_with_output();
+            let end = large.expect("it runs").end;
+            assert_eq!((end.how, end.code), (How::Exited, 0), "the large one");
+            // Or the programs before it took little.
+            let stacks = stop(machine).kernel[Count::StackOut as usize];
+            assert!(stacks > 500, "only {stacks} stacks were ever out");
         }
     })
 }

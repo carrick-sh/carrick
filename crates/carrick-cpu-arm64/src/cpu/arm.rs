@@ -239,12 +239,14 @@ pub(super) fn idle() {
 pub(super) fn start_flush(id: u64, first: u64, pages: usize) {
     /// From here on it's quicker to drop the whole space than to name its pages.
     const MANY: usize = 512;
+    /// `TLBI` takes only so many bits of a page's number. Those above say something else.
+    const PAGE_NUMBER: u64 = (1 << 44) - 1;
     // SAFETY: only drops cached translations.
     unsafe {
         asm!("dsb ishst");
         if pages < MANY {
             for page in 0..pages as u64 {
-                asm!("tlbi vae1is, {}", in(reg) id << 48 | ((first >> 12) + page));
+                asm!("tlbi vae1is, {}", in(reg) id << 48 | ((first >> 12) + page) & PAGE_NUMBER);
             }
         } else {
             asm!("tlbi aside1is, {}", in(reg) id << 48);

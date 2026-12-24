@@ -213,6 +213,8 @@ pub const ASKS: Spec = Spec {
     kind: ProgramKind::Linux,
 };
 
+/// Takes all the memory of its machine. Real Linux has more of that than anybody wants to lose, so there is no record.
+pub const TAKES: Spec = linux("takes");
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
@@ -336,7 +338,15 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 
 /// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
+    let others = [
+        &ASKS,
+        &TAKES,
+        &START,
+        &REFUSES,
+        &SURROUNDINGS,
+        &TIMES,
+        &NOTHING,
+    ];
     let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
     linux.chain(TOY).chain(others)
 }

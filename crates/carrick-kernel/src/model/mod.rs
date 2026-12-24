@@ -43,6 +43,7 @@ macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
 mod execs;
 mod family;
 mod forks;
+mod heap;
 mod machine;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(
