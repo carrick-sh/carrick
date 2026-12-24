@@ -240,6 +240,7 @@ impl From<BadKernel> for LoadError {
     }
 }
 /// Why a file is no kernel for this machine.
+#[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadKernel {
     /// We can't read it. If it's for another machine, that is `Machine`.

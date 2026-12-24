@@ -29,7 +29,9 @@ pub struct Entry {
 /// Bare: `x86_64` and `aarch64` are the call's numbers on each CPU.
 #[derive(Clone, Copy, Debug)]
 pub struct Numbered {
+    /// As its man page has it.
     pub name: &'static str,
+    /// Every one of them is there on x86-64.
     pub x86_64: u32,
     /// `None` if only x86-64 has it.
     pub aarch64: Option<u32>,
@@ -38,7 +40,9 @@ pub struct Numbered {
 /// here once for each call that takes it. Whoever writes the call asks [`Features::has`] before it takes one of these.
 #[derive(Clone, Copy, Debug)]
 pub struct Flag {
+    /// Which call takes it.
     pub call: &'static str,
+    /// As the call's man page has it.
     pub name: &'static str,
     /// What the call says to it if the feature is off. `None` if no man page tells, so somebody has to ask a real Linux.
     pub refusal: Option<Errno>,

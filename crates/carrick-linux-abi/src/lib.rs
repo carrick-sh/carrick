@@ -23,6 +23,10 @@
 mod call;
 mod errno;
 mod fd;
+#[deny(
+    missing_docs,
+    reason = "an embedder sees these through `carrick-linux`"
+)]
 mod features;
 #[cfg(carrick_planted)]
 pub mod mistakes;
