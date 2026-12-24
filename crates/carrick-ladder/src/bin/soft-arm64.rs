@@ -1,6 +1,6 @@
 //! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
 //! `soft_arm64.rs` says which. GitHub's Arm machines call it, each with the number of its part. Without one it runs all.
-use carrick_ladder::soft_arm64::{LIBRARIES, RUN, TestFile};
+use carrick_ladder::soft_arm64::{Part, RUN, TestFile, chosen};
 use std::{
     env,
     io::{BufRead, BufReader},
@@ -13,21 +13,19 @@ fn main() -> ExitCode {
         eprintln!("this runs only on arm64 Linux, or the tests would have another CPU");
         return ExitCode::FAILURE;
     }
-    let parts = match env::args().nth(1).map(|part| part.parse()) {
-        None => 1..=RUN.len(),
-        Some(Ok(part)) if (1..=RUN.len()).contains(&part) => part..=part,
-        Some(_) => {
-            eprintln!("which part, from 1 to {}?", RUN.len());
-            return ExitCode::FAILURE;
-        }
+    let part = env::args().nth(1);
+    let Some(parts) = chosen(part.as_deref()) else {
+        eprintln!("which part, from 1 to {}?", RUN.len());
+        return ExitCode::FAILURE;
     };
     let mut good = true;
     let mut lines = Vec::new();
-    let files = RUN[parts.start() - 1..*parts.end()].concat().into_iter();
-    let files = files.map(|TestFile { package, name }| (package, ["--test", name].to_vec(), name));
-    let libraries = LIBRARIES.map(|package| (package, ["--lib"].to_vec(), "itself"));
-    let libraries = libraries.into_iter().filter(|_| parts.contains(&1));
-    for (package, which, name) in files.chain(libraries) {
+    let each = parts.iter().flat_map(|Part { files, libraries }| {
+        let files = files.iter();
+        let files = files.map(|&TestFile { package, name }| (package, vec!["--test", name], name));
+        files.chain((libraries.iter()).map(|&package| (package, vec!["--lib"], "itself")))
+    });
+    for (package, which, name) in each {
         let start = Instant::now();
         let end = passes(package, &which);
         let said = match &end {

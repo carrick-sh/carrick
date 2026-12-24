@@ -100,8 +100,9 @@ impl GuestRam {
     /// of the slot table and the rings, because no code is ever there.
     ///
     /// - Call it before anybody writes, or it misses something.
-    /// - Once the listener is back, a guest that does what its architecture asks for new code runs the new bytes. x86-64
-    ///   asks for nothing. So there no CPU finds an old translation any more, and each that was running one has left it.
+    /// - Once the listener is back, a guest that does what its architecture asks for new code runs the new bytes. On
+    ///   x86-64 nobody announces new code. So there no CPU finds an old translation any more, and each that was running
+    ///   one has left it.
     ///   arm64 asks for `IC IVAU`, `DSB` and `ISB`, and until then a CPU may go on with old instructions, as a real one
     ///   may. Our kernel does that for each page before a program may run it. So the listener has to know which pages have
     ///   code, and for x86-64 what each CPU does. [`write`](GuestRam::write) returns then, and whoever waits for the

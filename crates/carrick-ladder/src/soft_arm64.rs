@@ -14,37 +14,62 @@ const fn ladder(name: &'static str) -> TestFile {
     }
 }
 
-/// Every test in them passes there. All of them take 20 minutes, so GitHub gives each part a machine of its own.
-pub const RUN: [&[TestFile]; 4] = [
-    &[
-        ladder("copies"),
-        ladder("kernel"),
-        ladder("kernel_family"),
-        ladder("kernel_idle_check"),
-        ladder("ladder"),
-        ladder("load"),
-        ladder("memory"),
-        TestFile {
-            package: "carrick",
-            name: "machine",
-        },
-        TestFile {
-            package: "carrick-bare",
-            name: "arm64",
-        },
-    ],
-    &[ladder("linux"), ladder("shared")],
-    &[
-        ladder("code"),
-        ladder("kernel_threads"),
-        ladder("line"),
-        ladder("space"),
-    ],
-    &[ladder("children"), ladder("kernel_programs")],
+/// What one of GitHub's machines runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub files: &'static [TestFile],
+    /// Packages whose unit tests start a machine too.
+    pub libraries: &'static [&'static str],
+}
+/// Every test in them passes there. All of them take 20 minutes, so each part has a machine of its own.
+pub const RUN: [Part; 4] = [
+    Part {
+        files: &[
+            ladder("copies"),
+            ladder("kernel"),
+            ladder("kernel_family"),
+            ladder("kernel_idle_check"),
+            ladder("ladder"),
+            ladder("load"),
+            ladder("memory"),
+            TestFile {
+                package: "carrick",
+                name: "machine",
+            },
+            TestFile {
+                package: "carrick-bare",
+                name: "arm64",
+            },
+        ],
+        libraries: &["carrick"],
+    },
+    Part {
+        files: &[ladder("linux"), ladder("shared")],
+        libraries: &[],
+    },
+    Part {
+        files: &[
+            ladder("code"),
+            ladder("kernel_threads"),
+            ladder("line"),
+            ladder("space"),
+        ],
+        libraries: &[],
+    },
+    Part {
+        files: &[ladder("children"), ladder("kernel_programs")],
+        libraries: &[],
+    },
 ];
-
-/// The packages whose unit tests start a machine too. They all pass there, in the first part.
-pub const LIBRARIES: [&str; 1] = ["carrick"];
+/// The part with that number, from 1 on, or all of them if nobody asks for one. None if there is no such part.
+pub fn chosen(number: Option<&str>) -> Option<&'static [Part]> {
+    const ALL: &[Part] = &RUN;
+    let Some(number) = number else {
+        return Some(ALL);
+    };
+    let before: usize = number.parse::<usize>().ok()?.checked_sub(1)?;
+    ALL.get(before..)?.get(..1)
+}
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on
 /// the one above.

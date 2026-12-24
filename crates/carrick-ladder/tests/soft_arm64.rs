@@ -1,12 +1,17 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
-use carrick_ladder::soft_arm64::{NO_MACHINE, RUN, TestFile};
+use carrick_ladder::soft_arm64::{NO_MACHINE, RUN, TestFile, chosen};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
 const PACKAGES: [&str; 3] = ["carrick", "carrick-bare", "carrick-ladder"];
 
-/// Each file of tests, and its text with that of its modules.
+/// Each file that the program `soft-arm64` runs if it's asked for this part.
+fn runs(part: Option<&str>) -> Vec<TestFile> {
+    let parts = chosen(part).expect("a part");
+    parts.iter().flat_map(|part| part.files).copied().collect()
+}
+/// Each file of tests, and its text with that of its modules, also of those that it shares with others.
 fn files() -> Vec<(TestFile, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut all = Vec::new();
@@ -20,6 +25,18 @@ fn files() -> Vec<(TestFile, String)> {
                 for module in fs::read_dir(path.with_extension("")).into_iter().flatten() {
                     text += &fs::read_to_string(module.expect("a file").path()).expect("text")
                 }
+                let shared = text
+                    .split("\nmod ")
+                    .skip(1)
+                    .filter_map(|it| it.split_once(';'));
+                let shared: Vec<_> = shared
+                    .filter_map(|(module, _)| {
+                        fs::read_to_string(path.with_file_name(module).join("mod.rs")).ok()
+                    })
+                    .collect();
+                // This one names the CPU for all the others, so it has a line for ours.
+                let ours = "#[cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))]\nuse carrick_soft_arm64::Soft as Machine;";
+                text += &shared.concat().replace(ours, "");
                 all.push((TestFile { package, name }, text));
             }
         }
@@ -29,7 +46,7 @@ fn files() -> Vec<(TestFile, String)> {
 
 #[test]
 fn each_file_is_on_one_list() {
-    let listed = [&RUN.concat()[..], &NO_MACHINE].concat();
+    let listed = [&runs(None)[..], &NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
     let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
@@ -40,6 +57,28 @@ fn each_file_is_on_one_list() {
     );
     let gone: Vec<_> = once.difference(&there).collect();
     assert!(gone.is_empty(), "listed, and not there: {gone:?}");
+}
+
+/// All parts together are all there is, and nothing is in two of them. A number that no part has is an error.
+#[test]
+fn the_parts_run_everything_once() {
+    let numbers = (1..=RUN.len()).map(|n| n.to_string());
+    let parts: Vec<_> = numbers
+        .flat_map(|n| chosen(Some(&n)).expect("a part"))
+        .collect();
+    assert_eq!(parts.len(), RUN.len(), "one number, one part");
+    let mut files: Vec<_> = parts.iter().flat_map(|part| part.files).collect();
+    let all = runs(None);
+    files.sort();
+    files.dedup();
+    assert_eq!(files.len(), all.len(), "one is there twice, or missing");
+    assert!(all.iter().all(|file| files.contains(&file)));
+    let libraries: Vec<_> = parts.iter().flat_map(|part| part.libraries).collect();
+    assert_eq!(libraries, [&"carrick"], "its unit tests start machines");
+    let too_many = (RUN.len() + 1).to_string();
+    for none in ["0", &too_many, "", "one"] {
+        assert!(chosen(Some(none)).is_none(), "there is no part {none:?}")
+    }
 }
 
 /// Or a part would never run, and the job would be green.
@@ -90,7 +129,9 @@ fn parts(text: &str) -> Vec<&str> {
     });
     parts.map(str::trim).filter(|it| !it.is_empty()).collect()
 }
-/// Does the condition of a `cfg` hold there? What isn't about the target counts as no.
+/// They say how something is built, and not for which machine.
+const BUILDS: [&str; 3] = ["carrick_planted", "miri", "test"];
+/// Does the condition of a `cfg` hold there? These builds have none of [`BUILDS`].
 fn holds(what: &str, on: Target) -> bool {
     let within = |name: &str| {
         Some(inside(
@@ -112,7 +153,11 @@ fn holds(what: &str, on: Target) -> bool {
     {
         Some(("target_os", value)) => value.trim_matches('"') == on.os,
         Some(("target_arch", value)) => value.trim_matches('"') == on.arch,
-        _ => what == "unix",
+        _ if BUILDS.contains(&what) => false,
+        _ => {
+            assert_eq!(what, "unix", "where does this hold? Add it to `holds`");
+            true
+        }
     }
 }
 /// The conditions that leave something out on our CPU which both others have, or the other way round: in how many ways one can
@@ -131,17 +176,16 @@ fn only_ours_differs(text: &str) -> Vec<&str> {
 /// A test that starts a machine on every CPU but this one would be green here without having done so. Three in `linux.rs` were.
 #[test]
 fn no_test_leaves_it_out() {
-    for (file, text) in files() {
+    let runs = runs(None);
+    for (file, text) in files().into_iter().filter(|(file, _)| runs.contains(file)) {
         // One test there asks which hypervisor a program links, and this CPU needs none.
         let known = usize::from(file.name == "kernel");
         let found = only_ours_differs(&text);
-        if RUN.concat().contains(&file) {
-            assert_eq!(
-                found.len(),
-                known,
-                "{file:?} doesn't run all of it: {found:?}"
-            );
-        }
+        assert_eq!(
+            found.len(),
+            known,
+            "{file:?} doesn't run all of it: {found:?}"
+        );
     }
 }
 
@@ -166,4 +210,11 @@ fn every_way_to_say_it_is_found() {
     ] {
         assert!(only_ours_differs(text).is_empty(), "{text}");
     }
+}
+
+/// Or it would count as false on a Mac too, and nobody would hear that the test is missing here.
+#[test]
+#[should_panic(expected = "where does this hold?")]
+fn a_key_that_it_doesnt_know_stops_it() {
+    only_ours_differs(r#"#[cfg(any(target_arch = "x86_64", target_vendor = "apple"))]"#);
 }

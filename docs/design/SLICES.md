@@ -1009,7 +1009,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 | Row | Planted |
 |---|---|
 | `a_kill_ends_a_program`, wherever it is: it waits for the token, it computes and never calls, it waits while it loads, or it hasn't begun | `KillTellsNobody`, `NudgeWakesNobody` |
-| `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: if it slept elsewhere, the round begins again. In every second round the kill waits until that CPU has noted `EnterUser`, so the program computes for certain | `OnlyItsFirstCpuIsKnown` |
+| `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: somebody keeps the other CPU until it sleeps. In every second round the kill waits until that CPU has noted `EnterUser`, so the program computes for certain | `OnlyItsFirstCpuIsKnown` |
 | `a_call_ends_its_own_program`: a call has an object wait for a time, and that one ends the program, on the way back or while it computes. Its own CPU does that, so nobody sends an interrupt | `LooksBeforeItDrains` |
 | `killed_programs_leave_the_token`. Three programs pass a token on two CPUs, and die at a moment that is another one each time. Two more then pass it on. They call all the time, so they need no interrupt | – |
 | `the_first_to_end_a_process_wins`: a kill, a second one with another reason, and the program's own exit with 7. The program makes calls at the other CPU by then, or the kill would always be the first | `TheSecondEndWins` |
