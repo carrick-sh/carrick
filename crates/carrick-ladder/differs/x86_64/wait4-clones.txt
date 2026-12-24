@@ -1,0 +1,56 @@
+# A child that would end with another signal than SIGCHLD can't be made: `clone` answers ENOSYS. So the program stops there.
+-it ends: Exited(0)
++it ends: Exited(1)
+ a child that ends with SIGCHLD
+   it lives, WNOHANG 0
+     any child 0
+   and __WCLONE -10
+     any child -10
+   and __WALL 0
+     any child 0
+   and both 0
+     any child 0
+   it ends, and a wait for the other kind -10
+     the status 1515870810
+   for its own kind 1
+     the status 256
+   once more, for all kinds -10
+     the status 1515870810
+   another one, for all kinds 1
+     the status 512
+ a child that ends with SIGUSR1
+-  it lives, WNOHANG -10
+-    any child -10
+-  and __WCLONE 0
+-    any child 0
+-  and __WALL 0
+-    any child 0
+-  and both 0
+-    any child 0
+-  it ends, and a wait for the other kind -10
+-    the status 1515870810
+-  for its own kind 1
+-    the status 256
+-  once more, for all kinds -10
+-    the status 1515870810
+-  another one, for all kinds 1
+-    the status 512
+-a child that ends without a signal
+-  it lives, WNOHANG -10
+-    any child -10
+-  and __WCLONE 0
+-    any child 0
+-  and __WALL 0
+-    any child 0
+-  and both 0
+-    any child 0
+-  it ends, and a wait for the other kind -10
+-    the status 1515870810
+-  for its own kind 1
+-    the status 256
+-  once more, for all kinds -10
+-    the status 1515870810
+-  another one, for all kinds 1
+-    the status 512
++this program can't go on. It has come to line 37
++  a call that it needs has answered -38

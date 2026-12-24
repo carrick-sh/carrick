@@ -7,9 +7,10 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
+    differs,
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, ProgramKind, TargetArch},
+    programs::{self, Case, MANUALS, ProgramKind, TargetArch},
     run::{launch, launch_case, status},
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -557,6 +558,24 @@ fn storm() {
         }
         assert_eq!(met.times(["wait", "wait"]), 0, "only one process waits");
         has_all_its_calls(&stop(machine))
+    })
+}
+
+/// Each asks one call, or a family of them, what its manual page promises. Those that lack something have a file in `differs`, and
+/// `tests/forms.rs` looks that they do what it says. So here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
+#[test]
+fn programs_from_the_manuals() {
+    alone(|| {
+        let differs = differs::all(host()).expect("the folder of files");
+        let ours = |case: &&Case| {
+            let lacks = differs.iter().any(|name| name == case.name);
+            MANUALS.iter().any(|spec| spec.name == case.program) && !lacks
+        };
+        for case in programs::slice_2(host()).filter(ours) {
+            for cpus in [1, 2] {
+                has_all_its_calls(&as_on_linux_with(cpus, 128 << 20, case))
+            }
+        }
     })
 }
 

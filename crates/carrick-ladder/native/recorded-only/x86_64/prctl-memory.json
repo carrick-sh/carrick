@@ -1,0 +1,34 @@
+{
+  "program": "prctl",
+  "arch": "x86_64",
+  "program_sha256": "3e646b06485dfdfbc37ce585678b851767f53f88f630f5e2234e7f9187508d63",
+  "args": [
+    "memory"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 978,
+  "stdout_sha256": "c86a8d3ef8d2f6e1a5291010cdfaa3a5223a7afa3d70899b3cd1f0819cdbccd5",
+  "stdout": "memory that is writable, or code, but not both\n  at the start 0\n  0 0\n    now 0\n  PR_MDWE_NO_INHERIT alone -22\n    now 0\n  4 -22\n    now 0\n  the largest number -22\n    now 0\n  PR_MDWE_REFUSE_EXEC_GAIN 0\n    now 1\n  the same again 0\n    now 1\n  0, once it is set -1\n    now 1\n  one bit more -1\n    now 1\n  a page to read and write 0\n  a page to read and run 0\n  a page for all three -13\n  a page of its own becomes code -13\n  or only readable 0\n  a child of this one 1\n  another child, both bits 0\n    now 3\n    its child 0\n  their parent 0\n    a page for all three 0\nno huge pages\n  0 0\n    now 0\n  1 0\n    now 1\n  0 again 0\n    now 0\n  5 0\n    now 1\n  a child 1\nwhen it hears of broken memory\n  cleared 0\n    now 2\n  early 0\n    now 1\n  late 0\n    now 0\n  as the machine has it 0\n    now 2\n  early again 0\n    now 1\n  3 -22\n    now 1\n  no such operation -22\n    now 1\n  cleared, with a policy -22\n    now 1\n  late, with something in the last argument -22\n    now 1\n  a child 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      10,
+      56,
+      61,
+      157
+    ],
+    "unnoticed": []
+  }
+}

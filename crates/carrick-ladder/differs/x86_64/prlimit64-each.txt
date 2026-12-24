@@ -1,0 +1,110 @@
+# Nobody counts CPU time, data, address space or processes yet. So a limit on them can't be changed: ENOSYS (-38).
+ it ends: Exited(0)
+ limit 0
+   read 0
+-  its soft one down to half of the hard one 0
+-  that is what it is now 1
++  its soft one down to half of the hard one -38
++  that is what it is now 0
+   the soft one above -22
+-  it is as before 1
++  it is as before 0
+ limit 1
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 2
+   read 0
+-  its soft one down to half of the hard one 0
+-  that is what it is now 1
++  its soft one down to half of the hard one -38
++  that is what it is now 0
+   the soft one above -22
+-  it is as before 1
++  it is as before 0
+ limit 3
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 4
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 5
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 6
+   read 0
+-  its soft one down to half of the hard one 0
+-  that is what it is now 1
++  its soft one down to half of the hard one -38
++  that is what it is now 0
+   the soft one above -22
+-  it is as before 1
++  it is as before 0
+ limit 7
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 8
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 9
+   read 0
+-  its soft one down to half of the hard one 0
+-  that is what it is now 1
++  its soft one down to half of the hard one -38
++  that is what it is now 0
+   the soft one above -22
+-  it is as before 1
++  it is as before 0
+ limit 10
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 11
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 12
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 13
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 14
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1
+ limit 15
+   read 0
+   its soft one down to half of the hard one 0
+   that is what it is now 1
+   the soft one above -22
+   it is as before 1

@@ -17,11 +17,10 @@ const fn ladder(name: &'static str) -> TestFile {
 /// Every test in them passes there.
 pub const RUN: [TestFile; 13] = [
     ladder("linux"),
-    ladder("copies"),
     ladder("exec"),
-    ladder("forms"),
-    ladder("kernel"),
     ladder("kernel_exec"),
+    ladder("copies"),
+    ladder("kernel"),
     ladder("kernel_idle_check"),
     ladder("kernel_threads"),
     ladder("line"),
@@ -35,6 +34,8 @@ pub const RUN: [TestFile; 13] = [
         package: "carrick-bare",
         name: "arm64",
     },
+    // Trial: it's the longest, so it's the last one.
+    ladder("forms"),
 ];
 
 /// The packages whose unit tests start a machine too. They all pass there.

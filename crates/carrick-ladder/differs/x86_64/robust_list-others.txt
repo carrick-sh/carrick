@@ -1,0 +1,33 @@
+# About another process this answers ENOSYS (-38), and touches nothing.
+ it ends: Exited(0)
+-a new child, about its parent 0
+-  it is the parent's list 1
+-  its length 24
++a new child, about its parent -38
++  it is the parent's list 0
++  its length 1515870810
+ it sets one 0
+-the parent, about its child 0
+-  it is the child's list 1
+-  its length 24
++the parent, about its child -38
++  it is the child's list 0
++  its length 1515870810
+   about itself 0
+   its own list is as before 1
+   about its child, which is gone -3
+     the list 1515870810
+     its length 1515870810
+ a thread that isn't there -3
+     the list 1515870810
+     its length 1515870810
+ the largest number for a thread -3
+     the list 1515870810
+     its length 1515870810
+ a negative number -3
+     the list 1515870810
+     its length 1515870810
+ the lowest number -3
+     the list 1515870810
+     its length 1515870810
+   and no place to write to -3

@@ -1,0 +1,38 @@
+# About another process this answers ENOSYS (-38), and touches nothing.
+ it ends: Exited(0)
+-a child asks for its parent's 0
+-    soft 300
+-    hard 400
+-the parent asks for the child's 0
+-    soft 300
+-    hard 400
+-  and sets it 0
++a child asks for its parent's -38
++    soft 1515870810
++    hard 1515870811
++the parent asks for the child's -38
++    soft 1515870810
++    hard 1515870811
++  and sets it -38
+   the old one was
++    soft 1515870810
++    hard 1515870811
++the parent has set the child's 0
+     soft 300
+     hard 400
+-the parent has set the child's 0
+-    soft 20
+-    hard 30
+ the parent's own is as before 0
+     soft 200
+     hard 400
+ nobody has this number
+   the child, which is gone -3
+   more than there can be -3
+   the largest number -3
+   a negative one -3
+   and no such limit -3
+   and a new limit from nowhere -14
+   and all of that -14
+   the place for the old one is as before 1
+   no place for the old one -3

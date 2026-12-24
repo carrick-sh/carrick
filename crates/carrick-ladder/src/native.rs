@@ -454,6 +454,11 @@ fn runnable() -> impl Iterator<Item = &'static Spec> {
         ProgramKind::Toy | ProgramKind::Front => false,
     })
 }
+
+fn plain_files(root: &Path) -> io::Result<()> {
+    let mut plain = programs::PLAIN.iter();
+    plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
+}
 /// The program, at this path of the root folder.
 fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
     write(root, path, true, &programs::committed_bytes(spec, arch)?)
@@ -468,11 +473,6 @@ fn write(root: &Path, path: &str, runs: bool, bytes: &[u8]) -> io::Result<()> {
     fs::write(&path, bytes)?;
     let mode = if runs { 0o755 } else { 0o644 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-fn plain_files(root: &Path) -> io::Result<()> {
-    let mut plain = programs::PLAIN.iter();
-    plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
 }
 
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
