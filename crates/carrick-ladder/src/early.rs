@@ -94,13 +94,11 @@ const SLICE_3: Early = Early {
     cases: &[
         Case::plain("accessx"),
         Case::plain("advice"),
-        // `DONTFORK` and `WIPEONFORK`. Carrick has them once a program asks.
         Case {
             name: "advice-children",
             args: &["children"],
             ..Case::plain("advice")
         },
-        // It needs `mlock`, which is a later slice's.
         Case {
             name: "advice-rare",
             args: &["rare"],
@@ -151,7 +149,13 @@ const SLICE_3: Early = Early {
         Case::plain("sysinfo"),
     ],
     not_ready: &[],
-    later: &[],
+    later: &[
+        (
+            "advice-children",
+            "asks for `DONTFORK` and `WIPEONFORK`, which carrick gets once a program needs them",
+        ),
+        ("advice-rare", "calls `mlock`, and no slice has that yet"),
+    ],
 };
 
 const fn four(name: &'static str) -> Spec {
