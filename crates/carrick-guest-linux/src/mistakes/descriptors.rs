@@ -54,6 +54,14 @@ carrick_wire::mistakes! {
     CopyInOneHold => [
         "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",
         "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps"];
+    /// A fork copies in pieces, but three times as many files at once.
+    CopyInLongPieces => ["carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps in one hold: a fork,"];
+    /// A fork finds late that there is no memory, and lets go of all that it has copied while it holds the lock.
+    AFailedCopyGoesUnderTheLock => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
+        says "too many steps in one hold: a fork without enough memory"];
+    /// A fork looks for numbers that are only reserved while it holds the lock.
+    ReservedNumbersGoUnderTheLock => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
+        says "too many steps in one hold: a fork beside a reserved number"];
     /// A new program has the old one's input and outputs, and nothing else. Nobody could give it a pipe.
     OnlyThreeSurviveAnExec => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",

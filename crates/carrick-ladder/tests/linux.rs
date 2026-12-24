@@ -180,11 +180,16 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours starts with the umask of whoever runs the tests.
-        // SAFETY: umask(2) is safe after a fork.
+        // What a program starts with. Ours would start with the umask of whoever runs the tests, and with the signals that they
+        // ignore: `nohup` ignores SIGHUP, and an exec keeps that.
+        // SAFETY: umask(2) and signal(2) are safe after a fork.
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o022);
+                for signal in 1..=libc::SIGRTMAX() {
+                    // It refuses SIGKILL, SIGSTOP and those that belong to libc, and nobody can ignore the first two.
+                    let _: libc::sighandler_t = libc::signal(signal, libc::SIG_DFL);
+                }
                 Ok(())
             })
         };
@@ -675,6 +680,23 @@ fn an_action_is_remembered() {
     act(&mut all, 10, 0, old, 8, 0);
     all.finds(old, &one);
     everywhere([all.case()]);
+}
+
+/// Whoever runs the tests may ignore a signal, as `nohup` does with SIGHUP. No program on real Linux hears of that, or it would
+/// answer something else than the record.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_ignores_no_signal_at_first() {
+    let mut all = Steps::default();
+    let asked = [libc::SIGHUP, libc::SIGUSR1, libc::SIGRTMAX()];
+    for signal in asked {
+        // SAFETY: nobody sends these to the tests, and each other test's program gets the default back too.
+        let before = unsafe { libc::signal(signal, libc::SIG_IGN) };
+        assert_ne!(before, libc::SIG_ERR, "{signal} can be ignored");
+        all.call(host::SYS_RT_SIGACTION, [signal as u64, 0, *GIVES, 8], 0);
+        all.finds(*GIVES, &[0; 4]);
+    }
+    natively::check(&all.case())
 }
 
 /// sigprocmask(2).

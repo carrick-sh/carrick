@@ -1174,6 +1174,33 @@ fn no_hold_is_long() {
             let child = short(at, "a fork", |at| {
                 files.copy_for_a_child(at).expect("memory")
             });
+            // A copy that isn't whole goes too, after most of the work.
+            with_rooms(at, MANY as usize * 5 / 6, |at| {
+                short(at, "a fork without enough memory", |at| {
+                    assert!(files.copy_for_a_child(at).is_err())
+                })
+            });
+            let numbers = Numbers {
+                from: fd(MANY + 1),
+                below,
+            };
+            let undone = files.open_new(
+                at,
+                |at| at,
+                numbers,
+                |at, [new]| {
+                    let child = short(at, "a fork beside a reserved number", |at| {
+                        files.copy_for_a_child(at).expect("memory")
+                    });
+                    assert_eq!(
+                        child.reserve(at, numbers),
+                        Ok(new),
+                        "it's free in the child"
+                    );
+                    Err::<[Descriptor<Fake>; 1], _>(Errno::EIO)
+                },
+            );
+            assert_eq!(undone, Err(Errno::EIO));
             short(at, "an exec", |at| child.close_for_exec(at));
             assert!(child.get(at, fd(MANY / 2)).is_err() && files.get(at, fd(MANY / 2)).is_ok());
             short(at, "close_range", |at| {
@@ -1193,7 +1220,7 @@ fn no_hold_is_long() {
     })
 }
 fn short<R>(at: &mut At<'_, Top>, what: &str, does: impl FnOnce(&mut At<'_, Top>) -> R) -> R {
-    const MOST: u64 = 20_000;
+    const MOST: u64 = 10_000;
     let (done, steps) = Fake::longest_hold(|| {
         let done = does(at);
         drain(at);
