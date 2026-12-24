@@ -103,8 +103,8 @@ impl Folder {
     fn new() -> Folder {
         let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let ours = ours.canonicalize().expect("our folder");
-        // A name may have a space.
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("somebody else");
+        // A name may have a space, quotes, and an accent that follows its letter, as old disks of a Mac write it.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("somebody else's \"cafe\u{301}\"");
         for made in ["theirs/src", "nobodys/src", ".cargo"] {
             fs::create_dir_all(dir.join(made)).expect("a folder");
         }
@@ -341,6 +341,22 @@ fn the_kernel_needs_no_internet() {
     assert!(
         done.status.success(),
         "it needs more than what is here: {said}"
+    );
+}
+
+/// The Finder of a Mac has been in the folder of our crates. Cargo itself passes over such a file.
+#[test]
+fn what_isnt_a_crate_is_left_alone() {
+    let theirs = theirs();
+    let file = theirs.dir.join("ours/crates/.DS_Store");
+    fs::write(&file, b"\0\0\0\x01Bud1").expect("a stray file");
+    let done = script(&theirs).output();
+    fs::remove_file(&file).expect("as it was");
+    let done = done.expect("run the build script");
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "a stray file stops the build: {said}"
     );
 }
 
