@@ -25,11 +25,20 @@ carrick_wire::mistakes! {
         says "the kernel opens the stream"];
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
+    /// Some numbers count as taken, although one between them is free. So nobody gets that one.
+    ARowHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+        says "the lowest from"];
+    /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
+    EachNumberIsLookedAt => [
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
+    /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
+    TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
     CutLosesAPiece => [
-        "carrick-ladder as_many_frames_after_2n_rounds"
+        "carrick-ladder a_heap_that_doesnt_add_up_is_named"
             says "PAGE: a piece of the heap got lost",
         "carrick-ladder two_threads_pass_a_token"
             says "PAGE: a piece of the heap got lost"];
@@ -41,6 +50,12 @@ carrick_wire::mistakes! {
     /// The last count on a frame goes, and nobody gives the frame back.
     TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: a frame got lost"];
+    /// A page of the heap comes back whole, and stays cut into its old size.
+    AnEmptyPageStays => ["carrick-ladder the_heap_gives_its_pages_back"
+        says "PAGE: the heap keeps a page that nobody needs"];
+    /// The heap sees that a page is whole, lets go of the lock, and gives the page back later.
+    AnEmptyPageGoesLater => ["carrick-kernel model::heap::a_page_empties_beside_a_take"
+        says "PAGE: somebody wrote to memory after it was given back"];
     /// A frame is marked as free, but nobody can find it.
     AFreeFrameIsOnNoList => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: the table and the lists of free frames don't agree"];
@@ -57,6 +72,14 @@ carrick_wire::mistakes! {
     ASpareStackIsFilledAgain => ["carrick-ladder a_deep_stack_is_named" says "the next one hides it"];
     /// A thread is gone, and nobody can find its stack.
     AStackThatCameBackIsLost => ["carrick-ladder a_deep_stack_is_named" says "STACK: a stack got lost"];
+    /// Every stack that comes back stays, however many there are.
+    EverySpareStackStays => ["carrick-ladder stacks_go_back_to_the_frames" says "STACK: more stacks stay than should"];
+    /// The frames of a stack go back while a CPU may still reach them.
+    StacksGoBeforeTheFlush => ["carrick-ladder stacks_go_back_to_the_frames" says "is still a stack's"];
+    /// Another stack may have a place while a CPU may still reach the one that was there.
+    PlacesGoBeforeTheFlush => ["carrick-ladder stacks_go_while_others_come" says "there is a stack at place"];
+    /// A stack goes, and with it what it says about how deep it was used.
+    ADeepStackIsForgotten => ["carrick-ladder a_deep_stack_is_named_when_it_has_gone" says "nobody noticed"];
     /// Nobody looks how deep a thread went on its stack.
     NobodyMeasuresStacks => [
         "carrick-ladder a_deep_stack_is_named" says "nobody noticed",
@@ -111,6 +134,9 @@ carrick_wire::mistakes! {
     LastHolderCopies => [
         "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
         "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one"];
+    /// Nobody asks whether a piece of the heap may be taken. So no test ever tries what happens without one.
+    APieceComesUnasked => ["carrick-ladder whatever_is_taken_has_a_place"
+        says "something was taken, and nobody had asked"];
     /// Every repair takes a frame before anybody has looked whether it needs one, and most give it back.
     AFrameJustInCase => ["carrick-ladder rows::whoever_writes_first_copies"
         says "ParentFirst: frames, unused ones, copies"];
