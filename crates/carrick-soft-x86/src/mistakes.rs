@@ -33,7 +33,10 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 a_panic_in_an_instruction_of_our_own" says "the process ended with its CPU"] only_on "x86_64";
     /// Whoever stores into a page of code says so, and others wait for the end. If the store panics, nobody says that it's over.
     PanicLeavesTheMark => ["carrick-soft-x86 a_panic_in_a_store_into_code"
-        says "another CPU doesn't get on"] only_on "x86_64";
+        says "another CPU doesn't get on"] only_on "x86_64" only_waits 0;
+    /// `MOVSXD` to 16 bits reads four bytes. Only two of them have been checked.
+    MovsxdReadsFour => ["carrick-soft-x86 movsxd_to_16_bits_reads_two_bytes"
+        says "it doesn't read two bytes"] only_on "x86_64";
     /// An x87 store that raises a page fault has already emptied the registers.
     PopsBeforeItFaults => ["carrick-soft-x86 an_x87_number_goes_nowhere_or_all_the_way"
         says "are not as on"] only_on "x86_64";

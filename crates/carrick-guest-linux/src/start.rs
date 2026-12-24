@@ -34,7 +34,11 @@ impl<S: Sys> OfProcess<S> {
         if wrong!(DescriptorsKeepTheFirstLimit) {
             return first_limit(Resource::OpenFiles);
         }
-        self.limit(at, Resource::OpenFiles)
+        let mut limit = self.limit(at, Resource::OpenFiles);
+        if wrong!(NobodyOpensMoreThanAtFirst) {
+            limit.soft = limit.soft.min(first_limit(Resource::OpenFiles).soft)
+        }
+        limit
     }
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
         self.limits.with(at, |all, _| all.0.of(of))

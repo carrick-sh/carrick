@@ -746,6 +746,12 @@ fn emit_rewritten_mem_op(
         Code::Mov_moffs16_AX => rewritten.set_code(Code::Mov_rm16_r16),
         Code::Mov_moffs32_EAX => rewritten.set_code(Code::Mov_rm32_r32),
         Code::Mov_moffs64_RAX => rewritten.set_code(Code::Mov_rm64_r64),
+        // It takes two bytes, and so many are checked. AMD's CPUs read four all the same.
+        Code::Movsxd_r16_rm16 if wrong!(MovsxdReadsFour) => {
+            rewritten.set_code(Code::Mov_r32_rm32);
+            rewritten.set_op0_register(rewritten.op0_register().full_register32());
+        }
+        Code::Movsxd_r16_rm16 => rewritten.set_code(Code::Mov_r16_rm16),
         _ => {}
     }
 
