@@ -364,8 +364,37 @@ unsafe impl Arch for Arm64 {
         }
         arm::finish_flush(); // so that every CPU's next look finds them
         let lowest = lowest(place);
-        // SAFETY: mapped above with nothing below it, never unmapped, and `place` is unique.
+        // SAFETY: mapped above with nothing below it, and `place` is the caller's.
         (unsafe { KernelStack::new(lowest) }, spare)
+    }
+    unsafe fn unmap_stack(place: usize) -> [Frame; KernelStack::PAGES] {
+        let place = place + MAX_CPUS;
+        // SAFETY: the assembler made it, and all its uses are atomic.
+        let entry = unsafe { &stacks_2[place / PLACES] };
+        let Entry::Table(table) = Pte::decode(entry.load(Acquire)) else {
+            stop("there is no stack in this place")
+        };
+        // SAFETY: a table is one frame of entries, and all its uses are atomic.
+        let entries = unsafe { &*window(table.start()).as_ptr().cast::<[AtomicU64; 512]>() };
+        let first = place % PLACES * (SLOT / PAGE) + (SLOT - STACK) / PAGE;
+        core::array::from_fn(|page| {
+            let old = entries[first + page].swap(0, Relaxed);
+            check(old & pte::VALID != 0, "there is no stack in this place");
+            Frame((old & pte::ADDRESS) / PAGE as u64)
+        })
+    }
+    fn flush_stacks(places: &[usize]) -> Flushing {
+        if !wrong!(StacksAreNotFlushed) {
+            for place in places {
+                // The kernel's entries are for every id.
+                arm::start_flush(
+                    ID,
+                    Self::stack_at(*place).addr().get() as u64,
+                    KernelStack::PAGES,
+                )
+            }
+        }
+        Flushing(())
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {

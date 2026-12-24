@@ -30,6 +30,7 @@ macro_rules! note {
 
 mod family;
 mod forks;
+mod heap;
 mod machine;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[expect(

@@ -47,18 +47,28 @@ pub unsafe trait Arch: Sized + 'static {
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
     /// How many kernel stacks there is room to map.
     const STACKS: usize;
-    /// Maps a kernel stack, with nothing below it, so that running over its end faults. It stays
-    /// mapped for as long as the machine runs, so no CPU ever flushes a kernel address. `table` is
-    /// for one more page table, and comes back if none was needed.
+    /// Maps a kernel stack, with nothing below it, so that running over its end faults. `table` is
+    /// for one more page table, and comes back if none was needed. Otherwise it stays for as long as the
+    /// machine runs.
     ///
     /// # Safety
-    /// `place` is below `STACKS`, and was never used before. `table` is zeroed. Nobody else uses
-    /// any of these frames, ever again.
+    /// `place` is below `STACKS` and has no stack. If it had one, every CPU has flushed since. `table` is zeroed.
+    /// Nobody else uses these frames, `pages` until they are [unmapped](Arch::unmap_stack) and flushed, and `table`
+    /// ever again.
     unsafe fn map_stack(
         place: usize,
         pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>);
+    /// Takes the stack at `place` out of the kernel's page table. A CPU may still reach its pages, until a flush that
+    /// began afterwards is over.
+    ///
+    /// # Safety
+    /// There is one, and nobody uses it any more.
+    unsafe fn unmap_stack(place: usize) -> [Frame; KernelStack::PAGES];
+    /// Starts to drop every CPU's cached translations of the stacks that were in these places. A CPU that is idle, or
+    /// has no program, is on a stack of the kernel's too. So this one leaves nobody out.
+    fn flush_stacks(places: &[usize]) -> Self::Flush;
 
     /// The lowest byte of the stack that `map_stack` mapped at `place`. Only a sum, so it may be
     /// asked for a stack that another thread is using.

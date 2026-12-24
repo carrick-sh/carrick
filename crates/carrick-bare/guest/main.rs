@@ -63,6 +63,10 @@ const TESTS: &[Test] = &[
         "concurrent_map_stack_loses_no_table",
         boot_guard::concurrent_map_stack,
     ),
+    (
+        "a_stack_takes_anothers_place",
+        smp::a_stack_takes_anothers_place,
+    ),
     ("wake_reaches_the_target", smp::wake_reaches_target),
     ("idle_never_misses_a_wake", smp::idle_never_misses_wake),
     ("flush_never_late", smp::flush_never_late),

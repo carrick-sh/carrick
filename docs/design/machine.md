@@ -360,7 +360,7 @@ An interrupt handler does three things: acknowledge, set a bit in `pending`, ret
 - Both architectures use four levels of 512 entries over 4 KiB pages, so one neutral walker serves both. The `Pte` trait only encodes and decodes one entry: absent (with spare bits for the kernel), table, or leaf.
 - **One rule replaces an architecture difference:** *a live leaf's frame never changes in place.* It goes through absent: clear, flush, wait, set. arm64 requires this. On x86 a copy-on-write break needs the same flush anyway. A thread that faults in the gap finds the address space's lock held, waits, and retries.
 - The kernel sets "accessed" when it maps, and learns "dirty" from a write fault. HVF can't do either in hardware, so nobody relies on it.
-- **Kernel mappings are fixed after boot:** the image, and a *direct window* where every byte of RAM appears at `DIRECT_BASE + gpa`. Kernel stacks live in a third area with guard pages; slots are added and reused, never unmapped. So there is no such thing as a kernel TLB flush.
+- **Kernel mappings are fixed after boot:** the image, and a *direct window* where every byte of RAM appears at `DIRECT_BASE + gpa`. Kernel stacks live in a third area with guard pages, and only they come and go. So a flush of kernel addresses is for them alone (`DESIGN.md` 3, STACK).
 
 **Caches.** `publish_code` is the only cache maintenance in the kernel. On arm64 it makes new bytes visible to instruction fetch; on x86 it's empty. Host writes need nothing extra, because both sides use ordinary cached memory. arm64 programs that generate code may do their own maintenance, as on Linux.
 

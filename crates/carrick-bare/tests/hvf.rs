@@ -182,6 +182,13 @@ fn concurrent_map_stack_loses_no_table() {
 }
 
 #[test]
+fn a_stack_takes_anothers_place() {
+    for cpus in [2, 4] {
+        run("a_stack_takes_anothers_place", cpus, 500);
+    }
+}
+
+#[test]
 fn wake_reaches_the_target() {
     for cpus in [2, 4] {
         run("wake_reaches_the_target", cpus, 500);

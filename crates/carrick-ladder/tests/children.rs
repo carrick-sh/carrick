@@ -315,8 +315,9 @@ fn kernel_memory_comes_back() {
     // The heap keeps 4 pages of each of its 7 sizes, and a stack has 4 frames.
     const HEAP: u64 = 7 * 4;
     const STACKS: u64 = 15 * 4;
-    // A page table is for 64 stacks, and there were never more than 1,024 at once.
-    const TABLES: u64 = 16;
+    // A page table is for 64 stacks. Beside its stack, a child has at least four frames, so there are never more than
+    // 4,096 at once.
+    const TABLES: u64 = 64;
     // The host may not have answered yet that the last output is closed. It has up to 16 pages, and a few pieces of the heap.
     const OUTPUT: u64 = 24;
     alone(|| {

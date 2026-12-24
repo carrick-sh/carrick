@@ -74,6 +74,8 @@ std::thread_local! {
     static KEPT: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
     static HOME: Cell<*const ()> = const { Cell::new(null()) };
     /// Each new thread's stack, by its seat.
+    /// The frames of each stack that is mapped, by its place.
+    static PAGES_OF: RefCell<[Option<[Frame; KernelStack::PAGES]>; STACKS]> = const { RefCell::new([None; STACKS]) };
     static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
     /// Threads that have started, the oldest first. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<NonNull<()>>> = const { RefCell::new(VecDeque::new()) };
@@ -115,6 +117,7 @@ pub fn first_program<S: Sys>() -> &'static OnceCell<Program<S>> {
 /// A machine for this order. Whoever calls this is its first CPU.
 pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
     STACK_OF.take();
+    PAGES_OF.set([None; STACKS]);
     STARTED.take();
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
@@ -339,14 +342,27 @@ unsafe impl Arch for Cpu {
     const STACKS: usize = STACKS;
     unsafe fn map_stack(
         place: usize,
-        _: [Frame; KernelStack::PAGES],
+        pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
+        let before = PAGES_OF.with_borrow_mut(|all| all[place].replace(pages));
+        assert!(
+            before.is_none(),
+            "there is a stack at place {place} already"
+        );
         // SAFETY: nobody has had the place in this order.
         (
             unsafe { KernelStack::new(Self::stack_at(place)) },
             Some(table),
         )
+    }
+    unsafe fn unmap_stack(place: usize) -> [Frame; KernelStack::PAGES] {
+        let pages = PAGES_OF.with_borrow_mut(|all| all[place].take());
+        pages.expect("there is a stack")
+    }
+    /// No CPU here remembers anything.
+    fn flush_stacks(_: &[usize]) -> Nobody {
+        Nobody
     }
     fn stack_at(place: usize) -> NonNull<u8> {
         assert!(place < STACKS, "there is no place {place} for a stack");

@@ -117,6 +117,10 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "a_stack_takes_anothers_place",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
         name: "wake_reaches_the_target",
         rule: TestRule::Done(CountRule::FirstCpu),
     },

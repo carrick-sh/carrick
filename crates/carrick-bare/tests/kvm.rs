@@ -149,6 +149,20 @@ fn concurrent_map_stack_loses_no_table() {
 }
 
 #[test]
+fn a_stack_takes_anothers_place() {
+    let kernel = guest();
+    for (cpus, rounds) in [(2, 1000), (4, 1000), (20, 100)] {
+        passes::<Kvm>(
+            &kernel,
+            opts(),
+            "a_stack_takes_anothers_place",
+            cpus,
+            rounds,
+        );
+    }
+}
+
+#[test]
 fn wake_reaches_the_target() {
     let kernel = guest();
     for cpus in [2, 4] {
