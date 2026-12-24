@@ -2,7 +2,7 @@
 //! missing there, and nobody would hear of it.
 use carrick_ladder::{
     programs::{TargetArch, slice_2},
-    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, TestFile, chosen, slow_ones},
+    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, TestFile, chosen, too_slow},
 };
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -102,7 +102,7 @@ fn no_machine_means_none() {
 #[test]
 fn whoever_is_too_slow_is_a_case() {
     let cases: BTreeSet<_> = slice_2(TargetArch::Aarch64).map(|case| case.name).collect();
-    let gone: Vec<_> = slow_ones().filter(|name| !cases.contains(name)).collect();
+    let gone: Vec<_> = too_slow().filter(|name| !cases.contains(name)).collect();
     assert!(gone.is_empty(), "no case has these names: {gone:?}");
 }
 
@@ -130,7 +130,11 @@ fn the_parts_run_everything_once() {
     assert_eq!(files.len(), all.len(), "one is there twice, or missing");
     assert!(all.iter().all(|file| files.contains(&file)));
     let libraries: Vec<_> = parts.iter().flat_map(|part| part.libraries).collect();
-    assert_eq!(libraries, [&"carrick"], "its unit tests start machines");
+    assert_eq!(
+        libraries,
+        [&"carrick", &"carrick-bare"],
+        "one starts machines, and the other says how long they may hang"
+    );
     let too_many = (RUN.len() + 1).to_string();
     for none in ["0", &too_many, "", "one"] {
         assert!(chosen(Some(none)).is_none(), "there is no part {none:?}")

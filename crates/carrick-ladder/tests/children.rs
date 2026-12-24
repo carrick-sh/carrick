@@ -5,7 +5,7 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
@@ -29,9 +29,9 @@ use std::{
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: HangLimit = HangLimit::secs(120);
 /// Far longer than one program takes.
-const HANGS: Duration = Duration::from_secs(60);
+const HANGS: HangLimit = HangLimit::secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
@@ -39,7 +39,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
@@ -101,12 +101,13 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
     let output = loop {
         match ended.recv_timeout(Duration::from_micros(200)) {
             Ok(output) => break output.expect("it runs"),
-            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS => meanwhile(),
+            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS.time() => meanwhile(),
             Err(RecvTimeoutError::Timeout) => {
                 let mut latest = Meetings::default();
                 latest.look(machine);
-                let (last, cpus) = (latest.last_words(places), machine.give_up());
-                panic!("{} hasn't ended after {HANGS:?}\n{last}{cpus}", case.name)
+                let (last, limit) = (latest.last_words(places), HANGS.time());
+                let (name, cpus) = (case.name, machine.give_up());
+                panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
         }
