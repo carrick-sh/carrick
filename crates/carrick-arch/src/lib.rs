@@ -12,6 +12,10 @@ use core::{
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
 
 pub const PAGE: usize = 4096;
+const _: () = carrick_wire::check(
+    PAGE as u64 == carrick_wire::image::PAGE,
+    "a file in an image begins at a page",
+);
 
 /// A number of pages. A number of bytes is a plain integer, and every other size has a type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

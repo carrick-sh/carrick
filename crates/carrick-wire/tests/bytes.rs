@@ -39,7 +39,7 @@ const UNTOUCHED: [u8; LONGEST + 24] = [0xee; _];
 /// Calls a generic function for each record there is.
 macro_rules! for_each_record {
     ($f:ident) => {
-        for_each_record!($f: u8 u16 u32 u64 [u8; 0] [u8; 7] [u64; 3] [[u16; 2]; 3] Mixed Packed
+        for_each_record!($f: u8 u16 u32 u64 i64 [u8; 0] [u8; 7] [u64; 3] [[u16; 2]; 3] Mixed Packed
             BootRecord Command ElfNote JobId KernelNote Offer PersonalityName RegisterValue)
     };
     ($f:ident: $($record:ty)*) => { $( $f::<$record>(); )* };

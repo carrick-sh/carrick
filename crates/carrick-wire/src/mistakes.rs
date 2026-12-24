@@ -65,4 +65,14 @@ crate::mistakes! {
         "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
     /// The kernel claims to have written more than its ring holds, or less than the host has taken.
     MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
+
+    // A packed image.
+    /// A number that is too large leads behind the end of its table.
+    AnyRowIsThere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "there is no"];
+    /// A file, a name or a link can lie outside its part of the image, or behind the image's end.
+    APlaceMayBeOutside => ["carrick-wire what_isnt_in_the_file_isnt_found" says "isn't inside"];
+    /// A program that maps the file would see what lies in front of it.
+    AFileBeginsAnywhere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "in the middle of a page"];
+    /// The head says how much text there is, and nobody asks whether that's right.
+    AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
 }
