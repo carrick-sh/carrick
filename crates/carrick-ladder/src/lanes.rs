@@ -22,8 +22,10 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::args",
             "carrick_guest_linux::door",
             "carrick_guest_linux::exec",
+            "carrick_guest_linux::family",
             "carrick_guest_linux::linux",
             "carrick_guest_linux::load",
+            "carrick_guest_linux::process",
             "carrick_guest_linux::regs",
             "carrick_guest_linux::start",
             "carrick_kernel",
@@ -39,14 +41,16 @@ pub const LANES: &[Lane] = &[
     },
     Lane {
         name: "soft",
-        owns: &["carrick_soft", "carrick_soft_x86"],
+        owns: &["carrick_soft", "carrick_soft_arm64", "carrick_soft_x86"],
     },
     Lane {
         name: "files",
         owns: &[
             "carrick_linux",
+            "carrick_oci",
             "carrick_guest_linux::descriptors",
             "carrick_guest_linux::files",
+            "carrick_guest_linux::pipe",
             "carrick_guest_linux::write",
         ],
     },

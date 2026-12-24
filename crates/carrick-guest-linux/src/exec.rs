@@ -49,6 +49,13 @@ pub(crate) struct OfProcess<S: Sys> {
     /// `None` if no file has a path. Nobody could find one then, so they go as soon as the first program has started.
     launch: Option<Ref<Bytes<S>>>,
 }
+/// For a child: the same files.
+impl<S: Sys> Clone for OfProcess<S> {
+    fn clone(&self) -> OfProcess<S> {
+        let launch = self.launch.clone();
+        OfProcess { launch }
+    }
+}
 impl<S: Sys> OfProcess<S> {
     pub(crate) fn new(payload: &Payload<'_>, launch: &Ref<Bytes<S>>) -> OfProcess<S> {
         let found = payload.files().any(|file| !file.path.is_empty());

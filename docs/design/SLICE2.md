@@ -107,12 +107,14 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 |---|---|---|
 | `first_child`, `first_program` | section 2 | new |
 | `exitfork`, `subshell` | a parent that ignores SIGCHLD forks while its children exit; a child exits while its own child forks | #4386, rewritten from C. The original retries with `usleep`, which is slice 4's call. Ours retries with `sched_yield` |
+| `inherits` | process 1 sleeps until any child has ended, and then one ends that has up to 20 children itself, 1,000 times | #4694, for F4 |
 | `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times | #4394, rewritten from C |
 | `untouched` | the private cases of `fork_untouched_anon.c`: pages that nobody had touched before the fork | row 5. Its other cases need `MAP_SHARED` or a file |
 | `pipes` | a full pipe with a blocked writer; whole small writes from four writers; the end of the data; a reader that has gone | new, because no program on the list ever fills a pipe |
 | `kills` | a deadly signal to a child that computes, reads, waits, has ended, or has blocked it. The same to process 1 | new |
 | `init` | process 1 ends while its children run | new |
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
+| `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
 | `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
@@ -141,6 +143,8 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
 | Process 1 ends | The run ends with its code, and its children go too | `init` |
 | Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
+| Several children have ended. Which one does `wait4(-1)` take? | The one that came to this parent first, even if it ended last. An orphan comes to process 1 when its parent ends, whatever its number is, and orphans keep the order that they had | None. A program without pipes can't know that two have ended before it waits. #4694 has the programs that asked, and I asked again on 6.12, x86-64 |
+| A parent ends, and process 1 sleeps in `wait4(-1)` | Process 1 hears of that one first. By then it can wait for each of its children | `inherits` |
 | A writer blocked in a full pipe, as the last reader goes | It hears how much it has written, not EPIPE. SIGPIPE comes all the same | `pipes` |
 
 ### F0 The shared signatures (C)
@@ -221,7 +225,7 @@ impl<S: Sys> Cx<'_, S> {
 | A signal to the whole group, just before the commit | `commit` demands the look. What the types can't see: an empty look in a personality that has signals, an answer that was read before the hold or is thrown away, a look at another family, and a commit without the family's lock. A review looks for each |
 | Whose `Sole` it is | F5. `commit_space` and `reopen` compare its number with their own thread's, with `check` |
 | A process that was ended before it had a thread | nobody can do that yet. The kernel's list has a child before its commit, but only the idle check walks it. A check in `Process::gets` stops whoever ends one from there first, such as slice 5 when memory runs out |
-| `give_way` or `breathe` with a turn that others wait for, such as 2.5's `copying_in` | whoever takes the turn. The others would wait for a program that computes |
+| `give_way` or `breathe` with a turn that others wait for, such as a pipe's (2.5) | whoever takes the turn. The others would wait for a program that computes |
 | `AccessError::NoMemory`: which space had none | whoever began the copy. A page of the running program ends it. A page of a space that `execve` is still making only fails the call |
 | A shared page that a CPU may still write through an old entry | F2, in `Space::duplicate`: the flush comes before the child gets the page |
 | A page that is given back before every CPU has flushed | F2: `Slots::replace` changes a slot and hands the old page to the `Shootdown`, and there's no other way to change one |
@@ -310,14 +314,14 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `a_copy_goes_on_where_it_was`: registers, vector state, thread pointer and stack | `ChildSeesOldVectors` |
 | `a_parent_killed_before_the_commit_has_no_child`, at every step of a fork | `CommitsBesideAKill` |
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
-| `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves | `JoinsWhileEnding`, `EndsOnePortion` |
-| `a_container_ends_with_its_first_process`, and is empty once the others have left | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst` |
+| `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves. It goes on until a kill has come in the middle of a commit 8 times in each way | `JoinsWhileEnding`, `EndsOnePortion`, `TellsNoReason` |
+| `a_container_ends_with_its_first_process`, and is empty once the others have left. A copy counts as loaded | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst`, `CopyNeverLoads`, `ChildNeverStarts` |
 | `a_container_ends_for_one_reason`, on the fake CPU: two end it at once, and one overtakes the other between two portions | `EachEndHasItsReason` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
 | `a_long_loop_breathes`: it's killed by a thread that needs its CPU | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopIsDeaf` |
 | `a_personality_changes_a_thread_pointer` | `ExtraIsOnlyLookedAt` |
-| `an_abandoned_child_leaves_nothing`, also after a sleep with it in hand | `UnusedStackIsLost`, `UncommittedIsLost` |
+| `an_abandoned_child_leaves_nothing`, also after a sleep with it in hand, and if its family refuses it | `UnusedStackIsLost`, `UncommittedIsLost`, `RefusalIsIgnored` |
 | `a_fork_without_memory_leaves_nothing`, at each place where it can fail | `LaunchLosesItsStack` |
 
 *It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told. Nobody joins a container that has ended.
@@ -326,33 +330,55 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 ### F4 The first child (C)
 
-*Files:* `carrick-guest-linux/src/family.rs`, `carrick-ladder/tests/ladder.rs`.
+*Files:* `carrick-guest-linux/src/family.rs`, which knows nothing of registers, files or a program's memory, so that the model `families` can run that very file. `process.rs` beside it has the calls. `carrick-ladder/tests/{children,fake_linux,linux}.rs`.
 
-*It has* `clone(SIGCHLD)`, with a stack of its own or without, and `fork`, `wait4` for one child or any, `exit`, `getpid`, `getppid`, `gettid`, `set_tid_address`. *Later, in 2.6:* orphans, groups, `waitid`, every option.
+*It has* `clone(SIGCHLD)`, with a stack of its own or without, and `fork`, `wait4` for one child or any, `exit`, `getpid`, `getppid`, `gettid`, `set_tid_address`. *Later, in 2.6:* groups, `waitid`, every option.
 
 ```rust
 /// One PID namespace: who is known by which number. Everything that ties processes together changes under this lock.
 pub(crate) struct Family<S: Sys> { known: Locked<Known<S>, FamilyL, S> }
-struct Known<S: Sys> { people: Map<Pid, Person<S>, S>, last: Pid }
-/// `kill` needs the process and a signal the thread. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
-struct Person<S: Sys> { process: Ref<Process<S>>, thread: Ref<Thread<S>>, linux: Ref<LinuxProcess<S>>, parent: Pid }
+struct Known<S: Sys> { people: Map<Pid, Person<S>, S>, last: Pid }      // only `is_free` says whether a number may be given out
+enum Person<S: Sys> { Comes, Lives { member: Ref<Member<S>>, parent: Option<Pid> }, Left }   // `Comes`: the number is taken, and the fork can still fail
+/// A process, as its family knows it. `LinuxProcess` has one, and the family has it from its first moment to its last.
+pub(crate) struct Member<S: Sys> { family: Ref<Family<S>>, pid: Pid, children: Gate<Children<S>, ObjectL, S>, .. }
 /// A process's own children, in a gate of its own.
-struct Children<S: Sys> { all: Map<Pid, Child, S> }        // `Gate<Children<S>, ObjectL, S>`
-struct Child { group: Group, now: Life }                   // its own copy of the group: `ready` may look at nothing else
+struct Children<S: Sys> { all: Map<Pid, Child, S>, row: Map<Stand, Pid, S>, came: Turn, leaving: u32 }
+struct Child { turn: Turn, life: Life }                    // 2.6: its own copy of the group too, because `ready` may look at nothing else
 enum Life { Lives, Over(WaitStatus) }
-struct Want { who: Who, take: Take }                       // `Who::{Any, One(Pid), In(Group)}`, `Take::{Reap, OnlyLook}`
+struct Turn(u64);                                          // how many had come to this parent before it
+enum Stand { Over(Turn), Lives(Turn) }                     // in this order, so a wait for anybody takes the first of the row
+struct Place<S: Sys> { .. }                                // room in both maps. It goes with a child to another parent
+struct Leaving<'a, S: Sys> { .. }                          // a process that leaves, in as many holds as its children need
+enum Who { Any, One(Pid) }                                 // 2.6: `In(Group)`, and to look without taking
 enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD, and is granted as soon as no child could ever match
 ```
 
-- **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
+- **All memory is taken before the commit:** the child's two places with its parent, by number and in the row, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
 - **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
-- **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
-- **A child has its own copy of its parent's descriptors,** as they were at one moment, with the same open files behind them and with the same close-on-exec marks: fork(2). `Files::copy_for_a_child` (2.3) does that, and nobody calls it yet. `Cx::fork` knows nothing of descriptors, and takes the child's roles as they are. So whoever makes the child's `LinuxProcess` puts the copy there, never `OfProcess::first`. *Until then* `fork` and `clone` answer ENOSYS, and `nobody_forks_yet` (2.3) fails as soon as one of them doesn't. *Test:* a child closes a descriptor and its parent still has it, and `F_GETFD` says the same in both. *Planted:* `AChildStartsWithThree`, whose table is a new program's.
-- **The first process makes itself known,** in `load`, because `admit` has neither the process nor the thread yet.
-- **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
-- **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
+- **The first process is known from `admit` on,** as soon as its object is there. `load` can't do it, because it can't reach its process's role. A launch can still fail after that, and then the family forgets the process as its object goes.
+- **2.7 needs more of a `Person`:** the process for a kill, and the thread for a signal. Neither is in there yet. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
+- **A number is taken before the fork,** so that nothing can fail after it. If the fork fails, the number is free again.
+- **A wait takes the child that came to this parent first,** and not the one that ended first (#4694). `row` has them in that order, with those that have ended before the others. So nobody looks at every child under the kernel's lock.
+- **Orphans go to process 1 already,** to the end of its row and in the order that they had, at most 16 in one hold, and without memory. `subshell` shows it, 1,000 times.
+- **On Linux a process and its orphans leave in one step.** Here that can take several holds, and nobody may see the difference. So process 1 keeps a turn for each of them when it gets the first, and until their parent has left, every wait of process 1 goes on, whatever has ended (`leaving`). If such parents followed each other without a pause, process 1 would wait for as long as that lasts (#4722). The process leaves in the hold in which it finds no child any more. With one more hold in between, somebody else could still leave it an orphan, whose number would never come back.
+- **Four steps need the lock more than once,** and this is why nothing goes wrong in between:
 
-*Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *On the fake CPU:* `a_childs_output_closes_beside_its_parent`: the host hears of it at once, though the container goes on (the same mistake as in 2.3, `NobodyRingsForWhoLeaves`), and `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory. F2 ends the program then, and no test shows that yet. *Planted:* `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
+  | The step | What others may do meanwhile | Why it's right |
+  |---|---|---|
+  | A wait takes a child. Its number is free in the next hold | Look for that number, or kill the parent | The number is `Left`, so nobody finds a process by it, and nobody new gets it. A kill can't take back what a gate has granted, so the parent frees the number before it ends |
+  | A fork fails, or a kill refuses its commit. The number is free in the next hold | The same | The number is `Comes`: nobody has ever found a process by it, and no parent has it as a child |
+  | An exit looks whether it has a parent, closes its files, and leaves in a later hold | The parent may end | Then nobody hears of this end, and only the bell for the host was too much. Nobody who has no parent gets one later |
+  | A process with more than 16 children leaves | Fork, end, wait, and leave process 1 orphans of their own. Process 1 may end | It is there until its last hold, and until then process 1's waits go on. If process 1 goes, the other children belong to nobody. `two_that_leave_at_once` has every order |
+
+- **`clone` looks only at the lower half of its flags,** as Linux does (asked on 6.12 and 7.0).
+- **Only memory limits how many children a container has.** One container can take all of it from the others. `RLIMIT_NPROC` comes with slice 4, and a container's own limit with slice 9 or later (`DESIGN.md`, section 11).
+- **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
+- **A child has its own copy of its parent's descriptors,** as they were at one moment, with the same open files behind them and with the same close-on-exec marks: fork(2). `files::OfProcess::copy` makes it, with all else that the child's `LinuxProcess` has and before the commit. `Cx::fork` knows nothing of descriptors, and takes the child's roles as they are.
+- **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. If a parent hears of it, the host hears first that an output is closed, with a bell of its own. Otherwise the parent, on another CPU, could tell the host something before that. On Linux nobody can see such a thing: whoever reads both pipes finds the end of the child's no later than what its parent writes next.
+- **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
+- **A group will keep its leader's number taken,** also after somebody has waited for that one (#4694, fact 9). Slice 5 adds that in `Known::is_free`, the only place that asks.
+
+*Tests, with real programs:* `the_first_child`, a hundred machines one after another, with exact counts of calls, copied pages and frames, and on one CPU of faults, flushes and trips to the host. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`, also on real Linux. `a_process_knows_who_it_is`, `a_parent_hears_the_low_byte`. `programs_that_only_need_children`: `forks`, `kills-fault`, `subshell` and `inherits`. *On the fake CPU, where the test says who ends when:* `a_wait_takes_whoever_came_first`, `orphans_come_after_the_others`, `a_sleeper_gets_the_parent_before_its_orphans`. `a_child_has_its_own_descriptors`: it closes one and its parent still has it, and `F_GETFD` says the same in both. `a_childs_output_closes_beside_its_parent`: the host hears of it before the parent wakes, though the container goes on. *On `family.rs` alone:* `a_row_keeps_its_order`, `two_that_leave_at_once` in every order of their holds, `a_fork_beside_many_orphans`, `no_memory_for_a_child`, `after_the_highest_number`. *On the fake CPU too:* `a_child_has_its_parents_features`, `a_fork_without_memory_is_refused` at each of the 35 places where one program's fork needs memory, `a_kill_beside_a_fork` just before the commit, `a_status_without_a_place`, `a_crowd_that_forks_is_killed` 300 times at varying moments, and `no_memory_for_a_childs_write`. A child's page tables are still empty, so its `write` can run out of memory even at a page that has its bytes, and then the child is killed. *Planted:* `StatusBeforeTheFiles`, `ClosesAfterTheStatus`, `AChildStartsWithThree`, whose table is a new program's, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`, `LivingIsNobody`, `AnyChildWillDo`, `NobodyHasAParent`, `OrphansAreNobodys`, `AChildGetsEverything`, `NoMemoryIsABadPlace`, `NoMemoryKeepsTheNumber`, `FailedForkKeepsTheNumber`, `KilledForkKeepsTheNumber`, `ABadPlaceIsForgotten`, `UpperHalfOfTheFlags`, `TwoHaveOneNumber`, `WhoeverEndsFirstIsFirst`, `ARowGoesByTheNumbers`, `OrphansComeBeforeTheirParentGoes`, `LeavesAfterItsLastLook`, `OrphansStandApart`.
 
 *Yardstick:* `first_child`, in all the forms that DOOR asks for and that this slice has: as the first process, and in a forked child.
 
@@ -522,26 +548,87 @@ impl<S: Sys> Files<S> {
 
 *Files:* `carrick-guest-linux/src/pipe.rs`.
 
-```rust
-/// 64 KiB in single frames, which come when they are needed.
-struct Flow<S: Sys> { frames: [Option<Counted<S>>; 16], read: u64, written: u64, readers_gone: bool, writers_gone: bool,
-                      copying_in: bool, copying_out: bool, room: Pages }
-enum Want { Bytes, Room { at_once: usize } }               // all of a write up to 4,096 bytes at once (pipe(7), PIPE_BUF)
-pub(crate) struct ReadEnd<S: Sys>(Ref<Pipe<S>>);           // `Pooled::last` tells the other side, as `Stream` does
-pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
-```
+**The first plan had one ring of 64 KiB, and a writer had its turn before it waited for room.** Linux does otherwise, and a program can see that. So #4662's question went to real Linux first.
 
-- **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none. It is the pattern of T6's `Outgoing` *(code)*, in both directions.
-- **Nobody holds a spinlock while bytes move.** `copying_in` and `copying_out` keep others out, and every way out clears them.
-- **A writer has its turn before it waits for room,** as in a stream (`Stream::turn`, #4623). A gate lets anyone go who finds what they want. So short writes could go past one of 4,096 bytes for ever. *One thing differs, seen on Linux 7.0:* a write of 5 bytes goes past one of 4,096 that sleeps, if the pipe's last page has room for them. With a turn it waits until somebody reads.
-- **A write of up to 4,096 bytes goes in whole or not at all,** also if it runs into a hole: EFAULT, and nothing is in the pipe *(seen on Linux 7.0, also if the pipe wasn't empty)*. With `O_NONBLOCK` it is EAGAIN if there isn't room for all of it, or if somebody else has the turn: `Gate::try_now`, and never a turn without room.
-- **A pipe that nobody reads** answers EPIPE. The signal that goes with it comes with 2.7.
-- **`pipe2` needs two numbers before it can fail or succeed:** with one free, it says EMFILE and that one stays free, and with a bad address both are free again. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
-- `O_NONBLOCK`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7).
+**What pipe(7) promises** (man-pages 6.9.1): "POSIX.1 says that writes of less than `PIPE_BUF` bytes must be atomic: the output data is written to the pipe as a contiguous sequence. Writes of more than `PIPE_BUF` bytes may be nonatomic: the kernel may interleave the data with data written by other processes." And with `O_NONBLOCK` off, a short write "may block if there is not room for *n* bytes to be written immediately". It doesn't say what room is, nor who goes first.
 
-*Tests:* `small_writes_stay_whole`, `a_large_write_waits_for_its_reader`, `the_end_comes_after_the_bytes`, `the_last_writer_goes_as_the_reader_falls_asleep`, `a_reader_killed_in_the_middle`, `a_copy_that_faults_loses_nothing`, `an_empty_pipe_keeps_no_frames`. *Planted:* `BytesGoBeforeTheCopy`, `SmallWritesSplit`, `HangUpTellsNobody`, `KilledReaderKeepsItsPlace`, `EndBeforeTheBytes`.
+**What Linux does.** Two programs of the ladder ask it: `pages` is one process that never waits, and `sleepers` has writers that do. Linux 7.0.0 says the same on x86-64 and arm64, and so does 7.0.14 on x86-64, 200 times of 200. What is "by hand only" depends on who is faster, so no record can have it. That was 7.0.14.
 
-*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`. *Exact:* a byte there and back is 2 wakes and no request.
+| Question | Answer | Program |
+|---|---|---|
+| How much fits? | 16 pages, and not 65,536 bytes. 16 writes of 3,000 fill it. After a read of 4,095 there is still no room for one byte | `pages` |
+| When does `poll` call it writable? | When a whole page is free. A last page with room for some more isn't enough | `pages` |
+| May a short write pass a long one that sleeps? | Yes, if it fits into the last page. If not, it sleeps too. So a program whose only reader writes first goes on in the first case, and sleeps for ever in the second | `sleepers` |
+| What do others see of a writer that sleeps in the middle? | The pages that it has written. A new writer may come in between, a page at a time | `sleepers` |
+| And if it's killed there? | What it has written stays, and the next writer goes on | `sleepers` |
+| How do long writers mix? | In whole pages | `sleepers` |
+| Where does a write of 5,000 split? | 904 bytes go into the last page if they fit there, and then come whole pages. If they don't fit, the pages count from the buffer's start | `pages` |
+| What does a copy leave behind that runs into a hole? | Each piece of a page goes in whole or not at all, and comes out so. With 4,999 good bytes of 5,000 that is 4,096, or 904 behind 10 others, and with 903 it is EFAULT and nothing | `pages` |
+| A sleeper has 10 bytes. The only reader takes a page, and writes a byte before it reads on | Its byte always goes in. If it was faster than the sleeper, that one sleeps on until somebody reads, although its bytes would fit behind the new one | `sleepers`, and the second half by hand |
+| Who goes first among sleepers? | Whoever has slept longest | by hand only |
+| A page comes free. Does the sleeper get it, or somebody who comes before that one is awake? | Whoever is first. The reader itself, writing at once, got it 300 times of 300. Later it was 23 of 25, and in the other 2 the reader slept for ever, behind the sleeper's 4,096 bytes | by hand only |
+| Two sleep with 10 bytes each, and one page comes free | Only the first is woken. The other sleeps on, although it fits (25 of 25) | by hand only |
+| The first in line doesn't fit, and a shorter one behind it does | The shorter one sleeps on too (23 of 23) | by hand only |
+| Two writes of 32,768 at once into an empty pipe | They never mix (20,000 rounds, by the review of #4697) | by hand only |
+| And a stopped writer? | It holds up nobody, neither before nor in the middle of its write | by hand only |
+
+**So a pipe is 16 pages and one turn:**
+
+- **One program at a time has the turn, reader or writer.** In it, it looks, copies, and looks again until it's done or finds nothing more. It never sleeps for the other side meanwhile. So everybody waits for the turn, with `O_NONBLOCK` too, and nobody ever sees half a copy.
+- **A short write goes into the last page if it fits there,** whoever sleeps. All else needs a free page.
+- **Whoever finds nothing gives the turn back, and sleeps in a line:** one for readers, one for writers. Only the first in line is woken, and it's given nothing. It takes a turn and looks, as everybody does, and somebody may have been faster. Then it sleeps again, and is still the first. (On Linux it usually isn't: see below.)
+- **Whoever comes to the front looks before it sleeps.** So nobody passes a wake on, and none can get lost: not if the one that was woken is killed before it looks, nor if it leaves the line in any other way.
+- **What a sleeper and `poll` see** is whether there are bytes and whether a page is free, as the last turn left it. That is one short lock hold for each side at the end of a turn, and each wakes one at most.
+- **A copy that breaks off** leaves in the pipe what counts, as on Linux. Then its turn ends like any other, so the other side hears of it. The same goes for a kill and for no memory. No memory for a page of the pipe is ENOMEM, or a count if something has gone in already. No memory for a page of the program's own buffer ends the program, as beside a stream, and no count hides that.
+- **Bytes leave the pipe only after they have been copied out.** So no fault and no kill loses any.
+- **A pipe that nobody reads** answers EPIPE before anybody looks at the bytes. The signal that goes with it comes with 2.7. That one also has to come when the answer is a count: a writer in the middle hears how much it has written.
+
+**What a page can be, and what each one does with it:**
+
+| The page is | Short write | Long write | Read |
+|---|---|---|---|
+| free | takes it, if its bytes don't fit into the last one | takes it, and the next | |
+| in the pipe, the last, with room | goes in if it fits | its odd bytes go in if they fit | takes the bytes, and the empty page is free |
+| in the pipe, and full | passes it by | passes it by | the same |
+
+There is no "given to a sleeper", no "being filled" and no "growing". Whoever has the turn is the only one who could see those. **We had them at first,** with a free page given to whoever had slept longest, and copies outside of any turn. The review of #4697 found that a short write then sleeps for ever, or hears EAGAIN, beside a page that is about to have room for it, and a reader hears EAGAIN at the end of the data. Two turns, one for each side, were wrong too: a page that is read empty while somebody copies behind its bytes isn't free, so the pipe holds less than Linux's.
+
+**`pipe/model.rs` tries this in every order,** with a pipe of 2 pages, about a thousand starts, a hole in a buffer, and a kill at any step. Whatever programs can come to must be possible on Linux too, where a turn is one step. It finds all three mistakes in the two older shapes. Linux's sleepers go by the pipe itself in it, and not by our signal, or it couldn't see a signal that is missing.
+
+**Where this differs from Linux:**
+
+- **Whoever comes to the front looks,** so of two short sleepers both go, where Linux leaves the second one asleep. And a sleeper that was woken for a page goes behind the bytes of whoever was faster, if it fits there. On Linux it sleeps on. So some programs go on here that would sleep there.
+- **A sleeper that was woken and finds its page gone stays the first in line.** On Linux it usually goes to the back. With a long writer asleep, then a short one, then a newcomer that was faster, and then one more free page, the short one got that page in 1,272 of 1,278 rounds *(by the review of #4697, by hand)*. Here the long one always gets it, and the short one sleeps on. No program can count on Linux's order, because of the other 6.
+- **While the first in line doesn't fit, shorter ones behind it sleep too.** Linux does the same. But whoever comes new looks first, and goes past them all if it fits. So many short writes can starve a long one, here as there.
+- **Each pipe holds up to 16 frames,** and only the number of descriptors limits that. Linux also has a limit for each user: `pipe-user-pages-soft` in pipe(7). We need something like it before we run programs that nobody trusts.
+- **When the last reader goes, its pages stay until the last writer goes too.** No program can see that.
+
+**A copy that takes long keeps everybody at this pipe waiting,** with `O_NONBLOCK` too, as on Linux.
+
+- **Today it can't take long.** The worst is a page fault for each page that it touches. That needs a frame and a page table. It may wait while another thread of the same program forks or changes its mappings, which no other program and no host can hold up. At most 16 pages are written in one turn, and a reader takes no more than 16.
+- **A kill ends the wait for the turn at once.** So whatever a copy does, everybody who waits for it can be ended.
+- **Slice 9 has to change this,** when a page may come from a folder on the host, and the host may hang. Then a call must have its program's pages before it takes the turn. If one has gone again by the time of the copy, it gives the turn back, brings the page in, and looks again.
+
+**For slice 5: a stop must end the wait in the line,** as a signal does, and the program lines up again when it goes on. Otherwise a stopped program would be the first in line, and hold up those behind it. On Linux it holds up nobody. That is the rest of #4662.
+
+- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
+- `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. They come with the calls. Until then every pipe has 16 pages.
+- `O_DIRECT` is an unwritten case.
+
+*Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
+
+- *Beside a sleeper:* `a_short_write_goes_past_a_sleeper`, `a_newcomer_may_be_faster_than_a_sleeper`, `whoever_comes_to_the_front_looks`, `a_killed_sleeper_lets_the_next_one_go`, `a_sleeper_killed_as_it_wakes_lets_the_next_one_go`, and `the_only_reader_…` in four ways.
+- *In the middle of a turn:* `two_short_writes_share_the_last_page`, `a_reader_beside_a_copy_into_the_last_page`, `two_readers_at_the_end`, `a_reader_killed_in_the_middle`, `a_kill_ends_the_wait_for_the_turn`, `a_fault_in_the_middle_wakes_the_reader`.
+- *The last end closes:* `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_reader_goes_as_the_writers_fall_asleep`, `the_last_writer_ends_in_a_child`.
+- *Nothing arranged:* `many_short_writes_all_fit`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`, `long_writes_that_fit_dont_mix`.
+
+*Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `TheNextOneDoesntLook`, `AFaultTellsNobody`, `HalfAWriteShows`, `BytesGoBeforeTheCopy`, `ACountHidesTheEnd`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+
+Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_copy_into_the_last_page` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
+
+*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request. That has no test yet (#4725), and it's only exact on one CPU. A turn wakes the other side before it's given back, so on several CPUs the woken one may find the turn taken and sleep once more.
+
+`the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does. A whole program that forks with a pipe comes with F4.
 
 *Done when* they pass, and the count holds a million times.
 
@@ -549,13 +636,31 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 
 *Files:* `carrick-guest-linux/src/family.rs`.
 
-- **Orphans go to process 1** (pid_namespaces(7)). Under `FamilyL`, the dying parent moves each child's entry into process 1's gate, with `Map::take`, so nothing is allocated. If the child has ended already, that grants process 1's wait.
-- **A parent that ignores SIGCHLD** has children that leave nothing behind, and its wait ends with ECHILD when the last one has gone (wait(2)).
+- **Orphans go to process 1** (pid_namespaces(7)). F4 has that. What is new: an orphan becomes an ordinary child, whatever signal its first parent asked for, so `Child` says whether a plain wait sees it. If process 1 ignores SIGCHLD and the orphan has ended already, it goes there and then, in `Leaving`.
+- **A parent that ignores SIGCHLD** has children that leave nothing behind. What counts is its setting when the child ends, in `Known::loses`, and not at the fork or at the wait. It counts only for a child that ends with SIGCHLD. A wait for one such child is ECHILD when that one ends, and a wait for anybody when the last one has gone.
+- **`WNOHANG` waits for a parent that is just leaving** (`leaving`, F4). "Not yet" would be wrong, because on Linux there is no such moment.
 - **Groups:** everybody is in process 1's, because `setpgid` is slice 5's. But `wait4(0)`, `wait4(-group)` and `kill(-group)` already look at it.
 - **`waitid`,** `WNOHANG`, `WNOWAIT`, `WEXITED`, and refusals as in wait(2). `WUNTRACED` and `WCONTINUED` are accepted, and nothing ever stops in this slice.
 - **When process 1 ends,** the container ends (F3). On Linux a fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)). Here nobody lives to see that: whoever tries to fork in a container that ends is killed by that, if the end hasn't reached them yet.
 
-*Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
+*Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. `IgnoredChildStays` has two cases: the child ends, and process 1 inherits one that has ended. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
+
+**Who has each fact of #4694.** Real Linux was asked all of them. Each becomes a test in the piece that this table names.
+
+| Facts | What about | Who has it |
+|---|---|---|
+| 1, 2 | The order in which a wait takes children, and orphans | F4: `a_wait_takes_whoever_came_first`, `orphans_come_after_the_others`, `a_row_keeps_its_order` |
+| 4 | When a parent's status can be taken, its children are process 1's | F4: `inherits`, `subshell`, `a_sleeper_gets_the_parent_before_its_orphans` |
+| 10 | When a number is free again, and that 300 follows the highest | F4: `after_the_highest_number`, and `NumberStaysTaken` is planted |
+| 19 | An exit code keeps its low 8 bits | F4: `a_parent_hears_the_low_byte`. For `waitid`: 2.6 |
+| 20 | The files are closed, then the status comes | F4, with 2.3's descriptors: `StatusBeforeTheFiles` is planted |
+| 21 | When process 1's end is told, all others have gone | F3: `a_container_ends_with_its_first_process` |
+| 3, 5–8 | An orphan is an ordinary child. When and for whom an ignored SIGCHLD counts | 2.6 |
+| 11, 24 | A wait for a group that nobody is in, and `__WCLONE` | 2.6 |
+| 16–18 | What `waitid` says and writes | 2.6 |
+| 12–15 | SIGCHLD itself: that it stays, that two are one, when it isn't kept, and that it disturbs no wait | 2.7 |
+| 22, 23 | What a fork's child has of its parent's settings. For the blocked signals and what waits: `ChildInheritsWhatWaits` | 2.4, and 2.7 for signals |
+| 9 | A group keeps its leader's number | Slice 5, in `Known::is_free` |
 
 *Yardstick:* `waitpgid`, and our `exitfork`, `subshell` and `init`. *Done when* `exitfork` and `subshell` pass a thousand times on each machine, with 2 and with 4 CPUs.
 
@@ -690,7 +795,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **11** | A child killed before its first instruction | It ends as any other, and gives everything back | Real: F3 |
 | **12** | Exit beside `wait4` | The status arrives once, whichever comes first | The gate's own models cover the wait. Real: F4 |
 | **13** | A child that ends before its parent's `fork` has returned | The parent can wait for it | Real: F4 |
-| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. Real: `exitfork`, `subshell` |
+| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. In every order of the holds: `two_that_leave_at_once`. Real: `exitfork`, `subshell`, `inherits` |
 | **15** | A kill beside a wait that takes the child's number | The signal goes to the old process or to nobody, never to a new one with its number | Real: 2.7. `kill` turns the number into a `Ref` once, under `FamilyL` |
 | **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1. Real: F5 |
 | **17** | Exec beside a CPU that still has the old space | The old pages stay until that CPU has let go | Fake, Real: F5 |
@@ -701,8 +806,9 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **22** | A fork in the middle of a touch: another CPU has a frame for the page, and holds nothing | The touch looks again. If somebody else brought the page meanwhile and the child has it too, a write copies it into the frame that is there. If the page isn't needed any more, the frame goes back | Fake, Real: 2.1, `a_fork_in_the_middle_of_a_touch` |
 | **23** | A touch while a fork is about to flush | It waits. The fork holds the list from its first look at the pages until the child has them all. A new page in between would be in no block of the child's | Fake, Real: 2.1, `a_touch_waits_for_a_fork` |
 | **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
+| **25** | Process 1 ends as another parent leaves it an orphan | The orphan goes to process 1 while that one can still give it on, or it belongs to nobody. Its number comes back either way | In every order of the holds: `two_that_leave_at_once`. Planted: `LeavesAfterItsLastLook`, which leaves in a hold of its own after the last look. Fake: `a_crowd_that_forks_is_killed` meets it only now and then |
 
-**One new model, `families`,** covers 9, 10, 14, 16 and 20. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
+**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
 
 ### 5.1 Which locks are held together
 
@@ -717,12 +823,13 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `ObjectL` | a fork | the child's place in its parent's gate |
 | `FamilyL` | `MembersL` | a kill of one, by number | `Process::end` |
 | `FamilyL` | `SignalsL` | a signal, to one or to a group | note it, then `post`, which takes no lock |
-| `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller may hold `FamilyL` and `SignalsL` |
+| `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller holds nothing: see F3 |
+| `ContainerL` | `MembersL` | a fork, in `commit`, if its container is ending | `Process::end` for the parent, which hears why |
 | `MembersL` | `CpuL` | every kill | `hurry`: whoever was killed gets the next CPU |
 | `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
 | `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
 
-All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. So are the four of a container's end that somebody asks for under `FamilyL`.
+All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`.
 
 **Five orders that would be wrong, and what is done instead:**
 

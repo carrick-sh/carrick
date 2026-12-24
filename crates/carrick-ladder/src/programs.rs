@@ -191,6 +191,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("init"),
     linux("exitfork"),
     linux("subshell"),
+    linux("inherits"),
     linux("rewrite"),
     linux("untouched"),
     linux("pipes"),
@@ -203,6 +204,8 @@ pub const CHILDREN: &[Spec] = &[
     linux("clones"),
     linux("null"),
     linux("descriptors"),
+    linux("pages"),
+    linux("sleepers"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -391,6 +394,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("init"),
     Case::plain("exitfork"),
     Case::plain("subshell"),
+    Case::plain("inherits"),
     Case::plain("rewrite"),
     Case::plain("untouched"),
     Case::plain("pipes"),
@@ -405,6 +409,8 @@ const SLICE_2: &[Case] = &[
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
+    Case::plain("pages"),
+    Case::plain("sleepers"),
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

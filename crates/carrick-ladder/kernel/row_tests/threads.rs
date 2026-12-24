@@ -90,9 +90,12 @@ impl Row<'_, '_, '_> {
                 }
             }
         }
-        // Its payload, both roles, the container, the space's frame and the space, the process, its place in the
-        // container, and the thread.
-        assert_eq!(places, 0b1_1111_1111, "a launch has failed at these places");
+        // Its payload, and what all who have that share; both roles, the container, the space's frame and the space, the
+        // process, its place in the container, and the thread.
+        assert_eq!(
+            places, 0b11_1111_1111,
+            "a launch has failed at these places"
+        );
         all.give_back(self.at);
         round_done()
     }
@@ -104,7 +107,7 @@ impl Row<'_, '_, '_> {
         let does = Does::End(StartError::BadProgram).words();
         let payload = Bytes::new(self.at, bytes_of(&does));
         let Ok(payload) = payload.and_then(|payload| payload.share(self.at)) else {
-            return Some(0);
+            return Some(got() - before);
         };
         let what = Launch {
             personality: ROW,

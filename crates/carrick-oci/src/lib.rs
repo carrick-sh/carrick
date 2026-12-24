@@ -1,0 +1,116 @@
+//! Pulls container images from a registry, and keeps them on disk.
+//!
+//! ```no_run
+//! # use carrick_oci::{Limits, Platform, Store};
+//! # use std::{ops::ControlFlow, path::Path};
+//! let store = Store::open(Path::new("images"))?;
+//! let name = "debian:12".parse()?;
+//! let image = store.pull(&name, Platform::Arm64, &Limits::default(), &mut |_| ControlFlow::Continue(()))?;
+//! for layer in image.layers() {
+//!     let _file = layer.open()?;
+//! }
+//! # Ok::<_, carrick_oci::Error>(())
+//! ```
+//!
+//! It only gets an image and keeps it. It doesn't unpack layers and knows nothing of a machine. Each call blocks
+//! until it's done, and none needs an async runtime. Whoever doesn't pull images doesn't need this crate, and none
+//! of carrick's libraries depends on it.
+//!
+//! From `crates/carrick-image` and `crates/carrick-spec` of the old carrick, at 0dca8939e7.
+#![deny(clippy::todo)]
+#![forbid(unsafe_code)]
+
+mod digest;
+mod error;
+mod lock;
+mod manifest;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+mod partial;
+mod patience;
+mod platform;
+mod reference;
+mod registry;
+mod settings;
+mod store;
+
+pub use {
+    digest::Digest,
+    error::Error,
+    manifest::Packed,
+    platform::Platform,
+    reference::Reference,
+    settings::Settings,
+    store::{Freed, Image, Layer, Listed, Listing, Name, Store},
+};
+
+use std::{ops::ControlFlow, path::Path, time::Duration};
+
+/// How much of what a registry sends we take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The most bytes that an image may have, as it is in the registry. Unpacked it's larger.
+    pub image: u64,
+    /// How long a registry may say nothing at all. After that the pull is over. All that isn't a layer, such as a
+    /// manifest, has to be here whole by then.
+    pub silence: Duration,
+}
+
+impl Limits {
+    /// The most bytes of a manifest, and of an image's settings. The specification asks registries to take manifests
+    /// of up to this size.
+    pub(crate) const DOCUMENT: u64 = 4 << 20;
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            image: 64 << 30,
+            silence: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What has just happened. Whoever hears of it can stop the work with [`ControlFlow::Break`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Step<'a> {
+    /// There is a file for this, and nothing in it yet.
+    Begins { what: What<'a>, size: u64 },
+    /// So many of its bytes are there. It may come more than once with the same number.
+    Has {
+        what: What<'a>,
+        bytes: u64,
+        size: u64,
+    },
+    /// All of it is there, on the disk, and it is what it should be. Nobody can find it yet.
+    Checked(What<'a>),
+    /// It has its name. With the image's own name, the pull is done.
+    Kept(What<'a>),
+    /// The store had this blob already.
+    Known(&'a Digest),
+    /// Others are at work in the store, and this goes on once they are done. If one of them is this very thread, with
+    /// another [`Store`] for the same folder, that never happens. So whoever can't be sure stops here.
+    Waits,
+    /// No image needs this file, and it's about to go.
+    Deletes(&'a Path),
+}
+
+/// What a step is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What<'a> {
+    /// A manifest, the settings or a layer.
+    Blob(&'a Digest),
+    /// The image's name.
+    Name(&'a Name),
+}
+
+/// Whoever wants to know how far it is.
+pub type Watch<'a> = &'a mut dyn FnMut(Step<'_>) -> ControlFlow<()>;
+
+fn go_on(watch: Watch<'_>, step: Step<'_>) -> Result<(), Error> {
+    match watch(step) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(Error::Stopped),
+    }
+}

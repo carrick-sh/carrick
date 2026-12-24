@@ -54,6 +54,11 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+    fence,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub use sys::MappingCalls;
 
@@ -427,6 +432,11 @@ impl CodeArena {
         })
     }
 
+    /// Room for a `T` that several may hold, under the same condition.
+    pub fn room_to_hold<T>(&self, most: HostBytes) -> Result<RoomToHold<T>, ArenaError> {
+        self.room(most).map(RoomToHold)
+    }
+
     fn slot(&self, kind: For, bytes: usize, most: HostBytes) -> Result<ArenaCode, ArenaError> {
         if bytes == 0 || bytes > MAX_BLOCK_BYTES {
             return Err(ArenaError::Size);
@@ -593,6 +603,83 @@ impl<T: ?Sized> Drop for Placed<T> {
 unsafe impl<T: ?Sized + Send> Send for Placed<T> {}
 // SAFETY: as above.
 unsafe impl<T: ?Sized + Sync> Sync for Placed<T> {}
+
+struct Counted<T> {
+    holders: AtomicUsize,
+    value: T,
+    slot: ArenaCode,
+}
+
+/// Room for a `T` that several may hold.
+pub struct RoomToHold<T>(Room<Counted<T>>);
+
+impl<T> RoomToHold<T> {
+    pub fn put(self, value: T) -> Held<T> {
+        let Room(slot, _) = self.0;
+        let place = slot.start.cast::<Counted<T>>();
+        let counted = Counted {
+            holders: AtomicUsize::new(1),
+            value,
+            slot,
+        };
+        // SAFETY: the slot is new, so nobody else has it. `CodeArena::room` has made it large enough, and it starts at a
+        // quantum, which is enough for it.
+        unsafe { place.write(counted) };
+        Held(place)
+    }
+}
+
+/// Something in an arena that isn't code, and that several may hold, as an `Arc` lets them. The last one gives it back.
+pub struct Held<T>(NonNull<Counted<T>>);
+
+impl<T> Held<T> {
+    /// Bytes of the arena that it takes, however many hold it.
+    pub fn slot_bytes(this: &Held<T>) -> usize {
+        this.counted().slot.len
+    }
+    /// Whether both are the same thing, and not only equal.
+    pub fn is(this: &Held<T>, other: &Held<T>) -> bool {
+        this.0 == other.0
+    }
+    fn counted(&self) -> &Counted<T> {
+        // SAFETY: it's there until the last holder drops, and `self` is one.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<T> Clone for Held<T> {
+    fn clone(&self) -> Held<T> {
+        // Whoever has one may make another one, so nothing has to be ordered.
+        self.counted().holders.fetch_add(1, Relaxed);
+        Held(self.0)
+    }
+}
+
+impl<T> Deref for Held<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.counted().value
+    }
+}
+
+impl<T> Drop for Held<T> {
+    fn drop(&mut self) {
+        // `Release` and then `Acquire`: what the others did with it comes before its end.
+        if self.counted().holders.fetch_sub(1, Release) != 1 {
+            return;
+        }
+        fence(Acquire);
+        // SAFETY: this was the last holder, so nobody will look there again. The slot goes back after the value has gone.
+        let Counted { value, slot, .. } = unsafe { self.0.read() };
+        drop(value);
+        drop(slot);
+    }
+}
+
+// SAFETY: as for an `Arc`: whoever holds it can look at the value, and the last one drops it.
+unsafe impl<T: Send + Sync> Send for Held<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send + Sync> Sync for Held<T> {}
 
 /// The host leaf: anonymous shared memory that can be mapped executable and
 /// written through its descriptor.
@@ -1045,6 +1132,38 @@ mod tests {
         drop(value);
         assert_eq!(Arc::strong_count(&owner), 1);
         assert_eq!(arena.census().live_blocks, 1);
+    }
+
+    /// Several may hold one thing. It ends with the last of them, and so does its slot.
+    #[test]
+    fn the_last_holder_gives_it_back() {
+        let arena = CodeArena::new();
+        let owner = Arc::new(5);
+        let hold = |n| {
+            let room = arena.room_to_hold(HostBytes::UNBOUNDED).unwrap();
+            room.put((Arc::clone(&owner), n))
+        };
+        let (first, other) = (hold(1), hold(2));
+        let second = first.clone();
+        assert!(Held::is(&first, &second) && !Held::is(&first, &other));
+        let place = std::ptr::from_ref::<(Arc<i32>, i32)>(&first);
+        // Several threads let go of it at the same moment.
+        for _ in 0..1_000 {
+            let mine: Vec<_> = (0..3).map(|_| first.clone()).collect();
+            std::thread::scope(|s| {
+                for one in mine {
+                    s.spawn(move || assert_eq!(*Held::deref(&one).0, 5));
+                }
+            });
+        }
+        drop(first);
+        assert_eq!((second.1, Arc::strong_count(&owner)), (1, 3));
+        drop(second);
+        assert_eq!(Arc::strong_count(&owner), 2);
+        // Its slot is free again.
+        let next = hold(3);
+        assert_eq!(std::ptr::from_ref::<(Arc<i32>, i32)>(&next), place);
+        assert_eq!((next.1, other.1), (3, 2));
     }
 
     /// Refusals leave the arena as it was: a bad size, a host that refuses a

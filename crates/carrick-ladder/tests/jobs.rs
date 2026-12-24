@@ -10,8 +10,8 @@ use carrick_ladder::{
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole, boot,
-        boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
+        CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole,
+        boot, boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
         only_one_is_at, page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
@@ -27,10 +27,6 @@ use std::{
     mem::take,
 };
 
-const KILLED: News = News::Ended(End {
-    how: How::Killed,
-    code: 0,
-});
 const NEVER_RAN: News = News::NotStarted(StartError::Killed);
 /// A program without code, whose load is stuck.
 const STUCK: &[u8] = &[];

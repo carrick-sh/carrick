@@ -293,6 +293,12 @@ Fix on the way in:
 
 It pulls in `oci-client` and 215 other crates. Keep it in its own crate, used by the CLI, so an embedder never compiles it.
 
+**Done in #4693,** as `carrick-oci`. All of the above is mended, and each has a planted mistake. Three things differ from this plan:
+
+- `oci-client` and its async runtime stay behind. A pull needs four kinds of HTTP request, and a small blocking client does them. That is 42 crates from outside on Linux and 46 on a Mac.
+- The folders are new, so it doesn't read a store of the old carrick, and leaves its blobs alone.
+- There is no login yet. #4693 says how one would come.
+
 **Unpacking** lives in `carrick-vfs/src/rootfs.rs`: 1,736 lines tied to the old file backends, and it loses file times (#2143). Take its rules and test cases for whiteouts, and write it new against the host file interface.
 
 ### 2.6 Debugging tools

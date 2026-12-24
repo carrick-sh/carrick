@@ -1,7 +1,7 @@
 //! Linux, as a personality of the kernel.
 //!
 //! [`arguments!`] says what a call's arguments are, and [`LinuxRegs`] says where each CPU keeps them.
-//! `door` sends each call to the file of its family: `family`, `exec`, `files`, `pipe`, `memory`, `signal` or `start`.
+//! `door` sends each call to the file of its family: `process`, `exec`, `files`, `pipe`, `memory`, `signal` or `start`.
 //! [`place`] gets a program into its space, and [`Linux`] is what the kernel knows of all this.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -21,7 +21,12 @@ mod load;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the calls that use it come next: #4674")
+)]
 mod pipe;
+mod process;
 mod regs;
 mod signal;
 mod start;

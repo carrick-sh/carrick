@@ -431,14 +431,23 @@ fn what_no_step_of_ci_tries_is_reported() {
         ..planted("a::B", &[])
     }];
     let there = "steps:\n      - run: scripts/mistakes.sh\n      - run: scripts/mistakes.sh miri\n";
-    assert_eq!(left_to_nobody(&miri, there), None);
+    assert!(left_to_nobody(&miri, there).is_empty());
     let gone = there.replace(
         "- run: scripts/mistakes.sh miri",
         "# - run: scripts/mistakes.sh miri",
     );
-    let error = left_to_nobody(&miri, &gone).expect("nobody runs it");
+    let error = left_to_nobody(&miri, &gone).concat();
     assert!(error.contains("no step"), "{error}");
-    assert_eq!(left_to_nobody(&[planted("a::B", &[])], &gone), None);
+    assert!(left_to_nobody(&[planted("a::B", &[])], &gone).is_empty());
+
+    let arm = [Planted {
+        only_on: Some("aarch64-linux"),
+        ..planted("a::B", &[])
+    }];
+    let error = left_to_nobody(&arm, there).concat();
+    assert!(error.contains("mistakes.sh aarch64-linux"), "{error}");
+    let there = format!("{there}      - run: scripts/mistakes.sh aarch64-linux\n");
+    assert!(left_to_nobody(&arm, &there).is_empty());
 }
 
 /// Whoever moves the lists compares this before and after. So nothing may be missing from it.
