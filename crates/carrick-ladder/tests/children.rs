@@ -13,7 +13,7 @@ use carrick_ladder::{
     run::{launch, status},
     toy::InUse,
 };
-use carrick_wire::{Count, Cursor, How, Out};
+use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
     array,
     io::{PipeReader, Read},
@@ -272,6 +272,124 @@ fn programs_that_only_need_children() {
         }
     })
 }
+/// `orphans`: two parents end at the same moment, each with eighty children, and process 1 hears of all of them, 60 times.
+///
+/// A parent leaves process 1 at most 16 children in one hold of the family's lock, so it needs five or more. **The two meet if the
+/// other one comes in between,** and `TwoLeaveAtOnce` is noticed only then. In 60 runs with 60 rounds each it was noticed 60 times on 2
+/// CPUs, 60 times on 3, and 59 times on 4 (KVM, x86-64). So all three are here.
+#[test]
+fn two_parents_end_at_the_same_moment() {
+    alone(|| {
+        for cpus in 1..=4 {
+            as_on_linux(cpus, case("orphans"));
+        }
+    })
+}
+/// Process 1 ends, and everybody else has to go: children that fork without a pause, one that computes, one that sleeps in a `read`,
+/// and one that waits for a child of its own. The run ends with process 1's code.
+///
+/// Whoever computes in `init` keeps its CPU for ever, because there are no time slices before slice 4. So that one needs two.
+#[test]
+fn a_run_ends_with_its_first_process() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            as_on_linux(cpus, case("orphans-crowd"));
+        }
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("init"));
+        }
+    })
+}
+/// Process groups and sessions, with every error of `setpgid` and `setsid`: 88 lines, each with an answer.
+#[test]
+fn groups_and_sessions_as_on_linux() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            as_on_linux(cpus, case("groups"));
+        }
+    })
+}
+/// A wait for a group sleeps on when the last child in there goes, and it looks again only when somebody ends that it means.
+///
+/// Only on one CPU. There whoever tells the children what to do runs only once process 1 sleeps in its wait. On real Linux it asks
+/// `/proc` whether it does, and carrick has none yet. `what_a_sleeper_hears` in `family.rs` has far more cases.
+///
+/// Not here yet is `regroup-ignored`, where process 1 ignores SIGCHLD: 2.7 brings that. Nor is a wait that only a signal ends after
+/// the last child has gone, which says ECHILD on Linux and not EINTR.
+#[test]
+fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
+    alone(|| {
+        as_on_linux(1, case("regroup"));
+    })
+}
+/// `clone` with nothing that the child sends when it ends, or with a number that no signal has. A plain wait doesn't see such a child.
+///
+/// That is three parts of `clones`, of three lines each. All others need more of `clone` than there is yet.
+#[test]
+fn a_child_that_sends_nothing_is_as_on_linux() {
+    let part = |said: &str, first: &str| -> String {
+        let lines = said.lines().skip_while(|line| !line.starts_with(first));
+        lines.take(3).flat_map(|line| [line, "\n"]).collect()
+    };
+    alone(move || {
+        let case = case("clones");
+        let linux = record_of(case, host()).expect("its record");
+        let linux = linux.stdout.expect("it's short");
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let here = output.expect("it runs").stdout.bytes;
+            for with in ["nobody", "it with 65", "it with 255"] {
+                let first = format!("a child that tells {with} ");
+                let want = part(&linux, &first);
+                assert_eq!(want.lines().count(), 3, "{first}");
+                let here = part(&String::from_utf8_lossy(&here), &first);
+                assert_eq!(here, want, "what carrick says, on {cpus} CPUs")
+            }
+            stop(machine);
+        }
+    })
+}
+/// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
+/// Two of them aren't as on Linux yet: slice 4 brings how much CPU time a child has used. Until then such a wait is refused, and
+/// nothing happens to the child. Whoever writes that takes this out, and `as_on_linux` does it.
+#[test]
+fn waits_say_what_linux_says() {
+    let not_yet = [
+        (
+            "waitid, nowhere for its use -14\n  it's still there -10\n",
+            "waitid, nowhere for its use -38\n  it's still there 1\n",
+        ),
+        (
+            "wait4, nowhere for its use -14\n  status 768\n  it's still there -10\n",
+            "wait4, nowhere for its use -38\n  status 0\n  it's still there 1\n",
+        ),
+    ];
+    alone(move || {
+        let case = case("waits");
+        let linux = record_of(case, host()).expect("its record");
+        let mut want = linux.stdout.expect("it's short");
+        for (linux, here) in not_yet {
+            assert_eq!(want.matches(linux).count(), 1, "what Linux says: {linux}");
+            want = want.replace(linux, here);
+        }
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let here = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(here, want, "what the waits say, on {cpus} CPUs");
+            let end = End {
+                how: How::Exited,
+                code: 0,
+            };
+            assert_eq!(output.end, end, "how it ends");
+            stop(machine);
+        }
+    })
+}
 /// The first one that talks to its child: a byte goes there and back 120,000 times, and the child ends when its parent closes the
 /// pipe. On KVM (x86-64) it needs 20 MiB, with one CPU or two.
 #[test]
@@ -371,21 +489,20 @@ fn storm() {
 
 /// Cases that ask for something that carrick doesn't have yet, and what that is. It answers ENOSYS there, and `docs/linux.md` says
 /// so. The change that brings it takes the case from here.
-const NOT_YET: [(&str, &str); 8] = [
+const NOT_YET: [(&str, &str); 7] = [
     ("prlimit64-each", "four limits that nobody holds"),
     ("prlimit64-others", "another process's limits, in 2.7"),
     ("robust_list-others", "another process's list, in 2.7"),
+    ("wait4-clones", "a child that ends with another signal"),
+    ("wait4-ignored", "a parent that ignores SIGCHLD, in 2.7"),
     (
-        "wait4-clones",
-        "the options, in 2.6, and a child that ends with another signal",
+        "wait4-options",
+        "how much CPU time a child has used, in slice 4. One line asks for it, at a place where nothing is",
     ),
-    ("wait4-groups", "process groups and the options, in 2.6"),
     (
-        "wait4-ignored",
-        "`waitid`, and a parent that ignores SIGCHLD",
+        "wait4-usage",
+        "how much CPU time a child has used, in slice 4",
     ),
-    ("wait4-options", "the options, in 2.6"),
-    ("wait4-usage", "the usage and the options, in 2.6"),
 ];
 /// Each asks one call, or a family of them, what its manual page promises. Every case is run, so none has only a record.
 /// `getrandom` has a buffer of 32 MiB.

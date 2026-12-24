@@ -189,6 +189,11 @@ pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
 pub fn join_all<const ONE: bool>() {
     home::<Loom<ONE>>().others.take().into_iter().for_each(join)
 }
+/// Waits only for the one that began last.
+pub fn join_the_last<const ONE: bool>() {
+    let last = home::<Loom<ONE>>().others.borrow_mut().pop();
+    join(last.expect("somebody is beside"))
+}
 /// The scenario has come so far.
 pub fn reach<const ONE: bool>(step: u32) {
     let home = home::<Loom<ONE>>();

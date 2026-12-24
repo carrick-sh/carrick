@@ -18,4 +18,12 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "getppid: not as on Linux"];
     /// A program lets others go first, and none of them does.
     AYieldKeepsTheCpu => ["carrick-ladder a_yield_costs_exactly_this" says "100 rounds of yield on 1 CPUs"];
+    /// `clone` makes a child that sends nothing when it ends. Its parent's plain wait gets it all the same.
+    EveryCloneIsAFork => [
+        "carrick-ladder a_child_that_sends_nothing_is_as_on_linux" says "what carrick says",
+        "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
+    /// `setpgid` for somebody who is no child of the caller says EPERM, as if the group were wrong. Linux says ESRCH.
+    AStrangerIsForbidden => ["carrick-ladder groups_and_sessions_as_on_linux" says "groups: not as on Linux"];
+    /// `waitid` finds no child, and leaves the place for its news as it was. Linux writes zeros there.
+    NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
 }
