@@ -42,6 +42,7 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 /// other if they had to be recorded again first. So for as long, a name may be here instead. It goes as soon as its records
 /// have the answers, and the whole list goes when slice 2 closes: <https://github.com/carrick-sh/carrick/issues/4823>.
 pub const NOT_ASKED_YET: &[&str] = &[
+    "another",
     "becomes",
     "execs",
     "fresh",
