@@ -10,6 +10,7 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
+    use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::plant::{
         Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
@@ -26,7 +27,7 @@ fn main() -> ExitCode {
     };
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
-    const LIMIT: Duration = Duration::from_secs(300);
+    const LIMIT: HangLimit = HangLimit::secs(300);
     /// The compiler that has Miri. `checks.yml` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
     /// The soft arm64 CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
@@ -99,7 +100,7 @@ fn main() -> ExitCode {
                     Some(name) => cargo.env("CARRICK_PLANTED", name),
                     None => cargo.env_remove("CARRICK_PLANTED"),
                 };
-                watch(cargo, LIMIT).under_miri()
+                watch(cargo, LIMIT.time()).under_miri()
             };
             return outcome(all.len(), None, &check(&all, "miri", &run));
         }
@@ -160,7 +161,7 @@ fn main() -> ExitCode {
     let sign: Option<Signer<'_>> = None;
 
     // A package has had this long to build and run a test since there is a runner. All of them build in one go.
-    let build_limit = LIMIT * packages.len() as u32;
+    let build_limit = LIMIT.time() * packages.len() as u32;
     let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
     let (binaries, prep) = match built {
         Ok(built) => built,
@@ -183,7 +184,7 @@ fn main() -> ExitCode {
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
     let run = |test: &str, plant: Option<&str>| -> Ran {
-        run_built(&binaries, test, plant, &cargo, &[], LIMIT)
+        run_built(&binaries, test, plant, &cargo, &[], LIMIT.time())
     };
     let mut report = check_scheduled(
         &all,
