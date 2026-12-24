@@ -1,7 +1,8 @@
 //! Getting a thread off a host CPU that doesn't let its guest in.
 //!
 //! `sched_yield` doesn't do that: the thread waits for its turn on the same CPU. Only a mask without that CPU moves it.
-//! The mask is the embedder's, so it is borrowed for a moment. The thread never runs anywhere that the embedder ruled out.
+//! The mask is the embedder's, so it is borrowed for a moment, and only made smaller. An embedder that wants another one sets
+//! it before the CPU runs: [`leave`] says why.
 use carrick_wire::wrong;
 use std::{fmt, io};
 
@@ -29,7 +30,12 @@ impl fmt::Display for Stays {
 /// Moves the calling thread off `refusing`, and if it can choose, to none of `refused` either. Says where it went.
 ///
 /// Afterwards the thread may run wherever it could before, also on `refusing`: that one may be well again, and nobody
-/// would undo a smaller mask while the guest runs. If somebody else changes the mask meanwhile, theirs stays.
+/// would undo a smaller mask while the guest runs. That goes for every way out of here.
+///
+/// **If somebody else changes the mask meanwhile, theirs may be lost.** It stays if it's there when we look whether the
+/// mask is still ours. But Linux can't compare a mask and set it in one step. So one that comes between a look of ours and
+/// our change after it is overwritten: with the smaller mask at first, or with the old one at the end. Nobody hears of
+/// that, and the old mask is what the thread has then.
 pub fn leave(refusing: HostCpu, refused: &[HostCpu]) -> Result<HostCpu, Stays> {
     leave_while(refusing, refused, || ())
 }
@@ -49,15 +55,21 @@ fn leave_while(
     if !wrong!(OnlyYields) {
         others.set().map_err(Stays::Host)?;
     }
+    // The thread has the smaller mask now, so nothing may return before the old one is back.
     // SAFETY: only asks.
-    let here = unsafe { libc::sched_getcpu() };
-    let here = u32::try_from(here).map_err(|_| Stays::Host(io::Error::last_os_error()))?;
+    let here = u32::try_from(unsafe { libc::sched_getcpu() });
+    let here = here.map_err(|_| Stays::Host(io::Error::last_os_error()));
     away();
-    let ours = wrong!(PutsBackAnyway) || Mask::now().map_err(Stays::Host)? == others;
-    if ours && !wrong!(KeepsTheSmallMask) {
+    let now = Mask::now();
+    if wrong!(AsksAndGivesUp) && now.is_err() {
+        return here.map(HostCpu);
+    }
+    // If nobody tells whose mask it is, it's most likely ours.
+    let theirs = now.is_ok_and(|now| now != others) && !wrong!(PutsBackAnyway);
+    if !theirs && !wrong!(KeepsTheSmallMask) {
         from.set().map_err(Stays::Host)?;
     }
-    Ok(HostCpu(here))
+    here.map(HostCpu)
 }
 
 /// 8,192 CPUs. A host with more refuses to tell, and then the thread stays where it is.
@@ -183,6 +195,58 @@ mod tests {
             if own.len() > 2 {
                 let after = Mask::now().unwrap();
                 assert_eq!(after.cpus(), theirs.cpus(), "somebody else's mask is gone");
+            }
+        });
+    }
+    /// From now on the host doesn't tell the calling thread its mask. Linux keeps such a filter until the thread ends.
+    fn nobody_may_ask() {
+        let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+        let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        let done = libc::BPF_RET | libc::BPF_K;
+        let step = |code: u32, k: u32, jt, jf| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let refusal = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let mut steps = [
+            step(load, 0, 0, 0), // the number of the call
+            step(equal, libc::SYS_sched_getaffinity as u32, 0, 1),
+            step(done, refusal, 0, 0),
+            step(done, libc::SECCOMP_RET_ALLOW, 0, 0),
+        ];
+        let filter = libc::sock_fprog {
+            len: steps.len() as u16,
+            filter: steps.as_mut_ptr(),
+        };
+        // SAFETY: both only change what this thread may do from now on, and `filter` has as many steps as it says.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let mode = libc::SECCOMP_MODE_FILTER;
+            let set = libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const filter);
+            assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        }
+    }
+    /// Where Linux says that the calling thread may run. It's another way to ask, and nobody refuses it.
+    fn allowed() -> String {
+        let all = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        let line = all.lines().find(|l| l.starts_with("Cpus_allowed_list:"));
+        line.unwrap().to_owned()
+    }
+    #[test]
+    fn the_old_mask_comes_back_if_nobody_may_ask_for_it() {
+        on_a_thread(|own| {
+            let before = allowed();
+            let left = leave_while(own[0], &[], nobody_may_ask);
+            assert_eq!(
+                allowed(),
+                before,
+                "the thread keeps the small mask: {left:?}"
+            );
+            if own.len() > 1 {
+                assert!(Mask::now().is_err(), "somebody may ask");
+                assert_ne!(left.unwrap(), own[0]);
             }
         });
     }
