@@ -34,8 +34,22 @@ pub struct Entry {
 }
 /// When everything in it was written: 2001-02-03 04:05:06 UTC.
 pub const WRITTEN: u64 = 981_173_106;
-/// Every program that asks about this image, and the one that its scripts want.
-pub const PROGRAMS: &[&str] = &[];
+/// Every program that asks about this image, `interprets`, which its scripts want, and `nothing`, which `starts` starts.
+pub const PROGRAMS: &[&str] = &[
+    "escape",
+    "first_file",
+    "interprets",
+    "lists",
+    "mapfile",
+    "nothing",
+    "paths",
+    "reads_input",
+    "readfile",
+    "readonly",
+    "scripts",
+    "starts",
+    "whatfiles",
+];
 
 fn entry(path: impl Into<Vec<u8>>, mode: u32, what: What) -> Entry {
     Entry {
@@ -360,7 +374,7 @@ fn starts_wrongly(arch: TargetArch) -> Vec<Entry> {
     add("empty", wants("/first_lines/empty"));
     add("long_but_no_program", wants("/wants/zeros"));
     // The interpreter wants one itself, and nobody looks.
-    add("twice", wants("/wants/not_there"));
+    add("twice", wants("/wants/movable"));
     let no_zero = INTERPRETER.as_bytes().to_vec();
     add(
         "no_zero",
