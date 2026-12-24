@@ -562,9 +562,9 @@ mod imp {
         }
     }
 
-    /// A thread's stack isn't global, so a CPU forgets it whenever it loads a table. `a_stack_takes_anothers_place` sees a CPU
-    /// that doesn't forget, but only where nothing else makes it forget: a host may do that too. This reads the entries, so it
-    /// is exact on every machine.
+    /// A thread's stack isn't global, so a CPU forgets it whenever it loads a table. `a_stack_takes_anothers_place` may see a
+    /// CPU that doesn't forget, but only where nothing else makes it forget: a host may do that too. This reads the entries,
+    /// so it is exact on every machine.
     pub fn stacks_arent_global(cx: &mut Cx) {
         /// Of a page's entry (Intel SDM Vol. 3, "Global Pages").
         const GLOBAL: u64 = 1 << 8;
@@ -583,6 +583,18 @@ mod imp {
             cx.record_done(round + 1);
         }
         cx.shared.out[0].store(u64::from(cx.rounds()), Relaxed);
+    }
+
+    /// A CPU that hasn't said which table it has is left out when a stack goes away. `a_stack_takes_anothers_place` may see
+    /// what comes of that, as above. This asks each CPU before it has ever had a program's space, so it is exact.
+    pub fn every_cpu_starts_with_a_table(cx: &mut Cx) {
+        assert!(
+            programs::has_a_table(),
+            "a flush of the stacks would leave this CPU out"
+        );
+        for _ in 0..cx.rounds() {
+            cx.bump_done();
+        }
     }
 
     static REACH_READY: AtomicU32 = AtomicU32::new(0);
@@ -676,6 +688,12 @@ pub fn flush_reaches_every_cpu(cx: &mut Cx) {
 pub fn stacks_arent_global(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::stacks_arent_global(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn every_cpu_starts_with_a_table(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::every_cpu_starts_with_a_table(cx);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
 }
