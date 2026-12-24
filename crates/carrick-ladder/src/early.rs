@@ -193,6 +193,7 @@ const SLICE_4: Early = Early {
         four("vforkvmshare"),
         four("waitidcputime"),
         linux("getrusage"),
+        linux("nanosleep"),
         linux("rt_sigprocmask"),
         linux("sched_getaffinity"),
         linux("wait4"),
@@ -249,6 +250,7 @@ const SLICE_4: Early = Early {
             args: &["times"],
             ..Case::plain("getrusage")
         },
+        Case::plain("nanosleep"),
         Case {
             name: "rt_sigprocmask-threads",
             args: &["threads"],
@@ -293,6 +295,7 @@ const SLICE_5: Early = Early {
         linux("epoll"),
         linux("getitimer"),
         linux("kill"),
+        linux("nanosleep"),
         linux("rt_sigaction"),
         linux("rt_sigprocmask"),
         linux("rt_sigqueueinfo"),
@@ -351,6 +354,11 @@ const SLICE_5: Early = Early {
             name: "kill-stopped",
             args: &["stopped"],
             ..Case::plain("kill")
+        },
+        Case {
+            name: "nanosleep-signals",
+            args: &["signals"],
+            ..Case::plain("nanosleep")
         },
         Case {
             name: "rt_sigaction-children",

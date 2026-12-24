@@ -1,0 +1,29 @@
+{
+  "program": "nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "d562548a36b0ed77ee029af218fcfbc7d94cb5df8200c21e642aea44dde323a6",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 836,
+  "stdout_sha256": "dc79cf0213f6f52ebeacd935a0cdd54afdd2f1a8871e6edc241b8d7abc5ab917",
+  "stdout": "2 milliseconds 0\n  so much has passed 1\n  it says what is left 0\n  nobody wants to know what is left 0\n  what is left goes nowhere 0\nno time at all 0\ntimes that there aren't\n  -1 second -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  the smallest number of seconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  -1 nanosecond -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  10^9 nanoseconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  the largest number of nanoseconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\n  -1 second, and 10^9 nanoseconds -22\n    it says what is left 0\n    and what is left goes nowhere -22\nwrong addresses for the time\n  where nothing is -14\n  no address -14\n  in the kernel's memory -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      35,
+      228
+    ],
+    "unnoticed": []
+  }
+}
