@@ -160,6 +160,11 @@
     "slice": "2",
     "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
   },
+  "execfatalstatus": {
+    "slice": "3",
+    "lowers": "Slice 4 brings rseq, and nothing here needs it.",
+    "note": "It starts a program with glibc, which asks for rseq once and goes on without it."
+  },
   "fanotifyondir": {
     "slice": "later",
     "category": "linux",
