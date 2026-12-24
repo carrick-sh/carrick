@@ -18,21 +18,21 @@
 use crate::AtomicRmwOp;
 use crate::handler::{
     AtomicOrdering, AtomicWidth, CodeGeneration, ExclusiveRefusal, ExclusiveShape, ExclusiveValue,
-    GuestMemory, MemoryFault, RunMemory, apply_atomic_rmw,
+    Flush, GuestMemory, MemoryFault, Recorded, RunMemory, apply_atomic_rmw,
 };
 use crate::interrupts::Interrupts;
 use crate::state::VirtualAddress;
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use carrick_machine::{CpuCount, GuestRam, Images};
 use carrick_soft::budget::{CpuBudget, TranslationBudget};
 use carrick_soft::everyone::{Alone, Everyone};
-use carrick_soft::{Checked, FrameGpa, InlineRamPage, LeafAccess, PAGE_SIZE_4K};
+use carrick_soft::{Checked, FrameGpa, GuestVa, InlineRamPage, LeafAccess, PAGE_SIZE_4K};
 use carrick_wire::{Gpa, wrong};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::ptr::NonNull;
 use core::sync::atomic::{
     AtomicU8, AtomicU16, AtomicU32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
     fence,
 };
 
@@ -107,11 +107,74 @@ pub struct Shared {
     images: Images,
     pub interrupts: Interrupts,
     everyone: Everyone,
-    /// How many `TLBI` there were, from 1.
-    flushes: AtomicU64,
+    flushes: Flushes,
     versions: Arc<Versions>,
     cpus: NonZeroUsize,
     budget: CpuBudget,
+}
+
+/// How many flushes there were, and which the last ones were. A CPU that comes in drops what they name. Whoever adds one
+/// is alone, so nobody reads meanwhile.
+struct Flushes {
+    /// From 1.
+    count: AtomicU64,
+    last: [[AtomicU64; 2]; KEPT_FLUSHES],
+}
+/// A CPU that has missed more drops everything.
+const KEPT_FLUSHES: usize = 64;
+impl Default for Flushes {
+    fn default() -> Self {
+        Flushes {
+            count: AtomicU64::new(1),
+            last: [const { [const { AtomicU64::new(0) }; 2] }; KEPT_FLUSHES],
+        }
+    }
+}
+impl Flushes {
+    const ALL: u64 = 0;
+    const SPACE: u64 = 1;
+    const PAGE: u64 = 2;
+    const PAGE_EVERYWHERE: u64 = 3;
+    fn add(&self, flush: Flush) {
+        let (what, va) = match flush {
+            Flush::All => (Self::ALL, 0),
+            Flush::Space(asid) => (Self::SPACE | u64::from(asid) << 8, 0),
+            Flush::Page { va, asid: None } => (Self::PAGE_EVERYWHERE, va.raw()),
+            Flush::Page {
+                va,
+                asid: Some(asid),
+            } => (Self::PAGE | u64::from(asid) << 8, va.raw()),
+        };
+        let count = self.count.load(Relaxed);
+        let place = &self.last[count as usize % KEPT_FLUSHES];
+        place[0].store(what, Relaxed);
+        place[1].store(va, Relaxed);
+        self.count.store(count + 1, Release);
+    }
+    fn since(&self, seen: u64) -> Option<Vec<Flush>> {
+        let now = self.count.load(Acquire);
+        let missed = now.checked_sub(seen)?;
+        if missed > KEPT_FLUSHES as u64 && !wrong!(OldFlushesAreForgotten) {
+            return None;
+        }
+        let first = seen.max(now.saturating_sub(KEPT_FLUSHES as u64));
+        let flush = |count: u64| {
+            let [what, va] = self.last[count as usize % KEPT_FLUSHES]
+                .each_ref()
+                .map(|word| word.load(Relaxed));
+            let (va, asid) = (GuestVa::new(va), (what >> 8) as u16);
+            match what & 0xff {
+                Self::SPACE => Flush::Space(asid),
+                Self::PAGE => Flush::Page {
+                    va,
+                    asid: Some(asid),
+                },
+                Self::PAGE_EVERYWHERE => Flush::Page { va, asid: None },
+                _ => Flush::All,
+            }
+        };
+        Some((first..now).map(flush).collect())
+    }
 }
 
 impl Shared {
@@ -142,7 +205,7 @@ impl Shared {
             images,
             interrupts,
             everyone: Everyone::default(),
-            flushes: AtomicU64::new(1),
+            flushes: Flushes::default(),
             versions,
         })
     }
@@ -193,8 +256,8 @@ impl Shared {
 pub struct Memory<'m> {
     shared: &'m Shared,
     cpu: usize,
-    /// It has run a `TLBI` that the others haven't heard of.
-    owes_flush: bool,
+    /// It has run this `TLBI`, and the others haven't heard of it.
+    owes_flush: Option<Flush>,
     alone: Option<Alone>,
     /// What the last load-exclusive saw.
     saw: Option<ExclusiveValue>,
@@ -209,7 +272,7 @@ impl<'m> Memory<'m> {
         Memory {
             shared,
             cpu,
-            owes_flush: false,
+            owes_flush: None,
             alone: None,
             saw: None,
         }
@@ -224,14 +287,14 @@ impl<'m> Memory<'m> {
     }
     /// Tells the other CPUs what this one has changed. The CPU is out.
     pub fn pay(&mut self) {
-        if !core::mem::take(&mut self.owes_flush) || wrong!(FlushTellsNobody) {
+        let Some(flush) = self.owes_flush.take().filter(|_| !wrong!(FlushTellsNobody)) else {
             return;
-        }
+        };
         let was_alone = self.alone.is_some();
         if !wrong!(FlushWaitsForNobody) {
             self.stop_others();
         }
-        self.shared.flushes.fetch_add(1, AcqRel);
+        self.shared.flushes.add(flush);
         if !was_alone {
             self.let_others_go();
         }
@@ -477,10 +540,14 @@ impl GuestMemory for Memory<'_> {
         Some(&self.shared.versions.epoch)
     }
     fn tlb_generation(&self) -> u64 {
-        self.shared.flushes.load(Acquire)
+        self.shared.flushes.count.load(Acquire)
     }
-    fn record_tlbi(&mut self) {
-        self.owes_flush = true;
+    fn record_tlbi(&mut self, flush: Flush) -> Recorded {
+        self.owes_flush = Some(flush);
+        Recorded::WhenOut
+    }
+    fn flushes_since(&self, seen: u64) -> Option<Vec<Flush>> {
+        self.shared.flushes.since(seen)
     }
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
         let versions = &self.shared.versions;
@@ -535,6 +602,6 @@ impl<'m> RunMemory<'m> for Memory<'m> {
         })
     }
     fn must_go_out(&self) -> bool {
-        self.owes_flush || self.shared.everyone.somebody_else_is_alone(self.cpu)
+        self.owes_flush.is_some() || self.shared.everyone.somebody_else_is_alone(self.cpu)
     }
 }

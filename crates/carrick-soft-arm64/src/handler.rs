@@ -26,6 +26,7 @@ use crate::{
     PstateField, RegisterBranch, StructureLayout, StructureMemory, StructureWriteback,
     SystemDirection, SystemRegister, TlbiOperation, Width,
 };
+use alloc::vec::Vec;
 use carrick_soft::{FrameGpa, GuestVa, InlineRamPage, LeafAccess, Stage1Leaf};
 use carrick_wire::Gpa;
 /// A guest access guest memory cannot serve (an unbacked physical address,
@@ -217,6 +218,26 @@ pub enum ExclusiveValue {
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
 /// physical: with SCTLR_EL1.M clear they equal the virtual address, with M
 /// set they are the stage-1 output.
+/// What a `TLBI` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    /// The page of `va`, in one address space or in all of them. In both cases also if it is global.
+    Page {
+        va: GuestVa,
+        asid: Option<u16>,
+    },
+    /// All pages of an address space that aren't global.
+    Space(u16),
+    All,
+}
+/// When the others can see a flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    Now,
+    /// As soon as this CPU has left its run. It has to do that before it runs another block.
+    WhenOut,
+}
+
 pub trait GuestMemory {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
@@ -367,7 +388,13 @@ pub trait GuestMemory {
 
     /// Record a guest `TLBI` against a shared memory owner so peer vCPUs
     /// observe the bumped [`Self::tlb_generation`].
-    fn record_tlbi(&mut self) {}
+    fn record_tlbi(&mut self, _flush: Flush) -> Recorded {
+        Recorded::Now
+    }
+    /// Every flush since the generation was `seen`, the oldest first. `None` if nobody knows them all any more.
+    fn flushes_since(&self, _seen: u64) -> Option<Vec<Flush>> {
+        None
+    }
 
     /// A generation is supplied only for a fully readable code frame whose
     /// memory owner tracks all guest and host writes and backing changes.

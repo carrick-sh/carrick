@@ -7,7 +7,8 @@ use crate::AtomicRmwOp;
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
     self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveRefusal,
-    ExclusiveShape, ExclusiveValue, GuestMemory, MemoryFault, Outcome, RunMemory, TlbiNotice,
+    ExclusiveShape, ExclusiveValue, Flush, GuestMemory, MemoryFault, Outcome, Recorded, RunMemory,
+    TlbiNotice,
 };
 use crate::memory::MachineId;
 use crate::mmu::{
@@ -702,7 +703,40 @@ fn unlink_executor_slots<X: ExecuteBlock>(
     removed
 }
 
+/// What a `TLBI` names goes: links to blocks, and translations. What is lent to translated code is up to the caller.
+fn drop_translations<X: ExecuteBlock>(
+    flush: Flush,
+    tlb: &mut A64Tlb,
+    executor: &mut X,
+    chain_state: &mut A64ChainState,
+    chaining: bool,
+    work: &mut RunWork,
+) {
+    let links = match flush {
+        Flush::Page { va, asid } => {
+            let _ = tlb.evict_va(va, VaMatch::Low56, |r| {
+                asid.is_none_or(|asid| r.asid() == asid)
+            });
+            // Of every regime that has run code there, because a page of the kernel is in all of them.
+            chain_state.invalidate_va(va, |_| true)
+        }
+        Flush::Space(asid) => {
+            let _ = tlb.evict_non_global_where(|r| r.asid() == asid);
+            chain_state.invalidate_where(|r| r.asid() == asid)
+        }
+        Flush::All => {
+            tlb.invalidate();
+            chain_state.invalidate_all()
+        }
+    };
+    if chaining && unlink_executor_slots(executor, links) {
+        work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+    }
+}
+
+/// Tells the others what this CPU has dropped itself.
 fn record_broadcast_tlbi<X: ExecuteBlock>(
+    flush: Flush,
     memory: &mut MeasuredMemory<'_, '_, '_>,
     executor: &mut X,
     chain_state: &mut A64ChainState,
@@ -712,7 +746,11 @@ fn record_broadcast_tlbi<X: ExecuteBlock>(
     work: &mut RunWork,
 ) {
     let prev_tlb_gen = memory.inner.tlb_generation();
-    memory.inner.record_tlbi();
+    let recorded = memory.inner.record_tlbi(flush);
+    if recorded == Recorded::WhenOut {
+        // The count goes up later. When this CPU comes in again, it finds its own flush among the others'.
+        return;
+    }
     let new_tlb_gen = memory.inner.tlb_generation();
     let sole_bump = prev_tlb_gen != 0 && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
     if sole_bump {
@@ -720,68 +758,41 @@ fn record_broadcast_tlbi<X: ExecuteBlock>(
         *tlb_epoch = persist_domain.map(|d| (d, new_tlb_gen));
     } else {
         // Concurrent sibling TLBI or exhaustion: fail closed.
-        memory.tlb.invalidate();
+        drop_translations(
+            Flush::All,
+            memory.tlb,
+            executor,
+            chain_state,
+            chaining,
+            work,
+        );
         memory.flush_inline();
-        let mask = chain_state.invalidate_all();
-        if chaining && unlink_executor_slots(executor, mask) {
-            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
-        }
         *tlb_epoch = persist_domain.and_then(|d| (new_tlb_gen != 0).then_some((d, new_tlb_gen)));
     }
 }
 
-enum TlbiScope {
-    /// Single VA + ASID (`VAE1*`, `VALE1*`).
-    VaAsid {
-        va: GuestVa,
-        asid: u16,
-        broadcast: bool,
-    },
-    /// Single VA across all ASIDs (`VAAE1*`, `VAALE1*`).
-    VaAllAsid { va: GuestVa, broadcast: bool },
-    /// All non-global entries matching ASID (`ASIDE1*`).
-    Asid { asid: u16, broadcast: bool },
-    /// Global / whole-TLB invalidation (`VMALLE1*`, `ALLE1*`, etc.).
-    Global,
-}
-
-fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> TlbiScope {
+/// What a `TLBI` names, and whether it is for every CPU.
+fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> (Flush, bool) {
     use crate::TlbiOperation as Op;
+    let va = || mmu::decode_tlbi_va(notice.operand);
+    let asid = || mmu::decode_tlbi_asid(notice.operand, tcr);
+    let page = |asid| Flush::Page { va: va(), asid };
     match notice.operation {
-        Op::Vae1 | Op::Vale1 => TlbiScope::VaAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: false,
-        },
-        Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => TlbiScope::VaAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: true,
-        },
-        Op::Vaae1 | Op::Vaale1 => TlbiScope::VaAllAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            broadcast: false,
-        },
-        Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => TlbiScope::VaAllAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            broadcast: true,
-        },
-        Op::Aside1 => TlbiScope::Asid {
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: false,
-        },
-        Op::Aside1is | Op::Aside1os => TlbiScope::Asid {
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: true,
-        },
-        _ => TlbiScope::Global,
+        Op::Vae1 | Op::Vale1 => (page(Some(asid())), false),
+        Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => (page(Some(asid())), true),
+        Op::Vaae1 | Op::Vaale1 => (page(None), false),
+        Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => (page(None), true),
+        Op::Aside1 => (Flush::Space(asid()), false),
+        Op::Aside1is | Op::Aside1os => (Flush::Space(asid()), true),
+        _ => (Flush::All, true),
     }
 }
 
+type A64Tlb = PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>;
 struct DispatchState<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Held<ResidentBlock<C>>>,
-    tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
+    tlb: A64Tlb,
     tlb_epoch: Option<(MachineId, u64)>,
     /// Shared multi-regime chain-lifecycle state machine (`carrick-soft`)
     /// governing persistent `TargetTable` links across ASIDs, quanta, and
@@ -1318,11 +1329,27 @@ pub fn run<'ram, X: ExecuteBlock>(
     if can_persist {
         let expected_epoch = persist_domain.map(|d| (d, entry_tlb_gen));
         if state.tlb_epoch != expected_epoch {
-            state.tlb.invalidate();
-            for bank in inline_banks.iter_mut().flatten() {
-                bank.flush();
+            // Nothing is lent to translated code yet, so there is nothing to take back.
+            let seen = state
+                .tlb_epoch
+                .filter(|&(domain, _)| Some(domain) == persist_domain)
+                .map(|(_, seen)| seen);
+            let missed = seen.and_then(|seen| memory.flushes_since(seen));
+            for flush in missed.unwrap_or_else(|| alloc::vec![Flush::All]) {
+                drop_translations(
+                    flush,
+                    &mut state.tlb,
+                    executor,
+                    &mut state.chain_state,
+                    chaining,
+                    &mut work,
+                );
             }
-            inline_pool.reset();
+            if let Some(seen) = seen {
+                for count in seen..entry_tlb_gen {
+                    let _ = (state.chain_state).advance_tlb_generation_checked(count, count + 1);
+                }
+            }
             state.tlb_epoch = expected_epoch;
         }
     } else {
@@ -1775,97 +1802,31 @@ pub fn run<'ram, X: ExecuteBlock>(
                             }
                             Event::Tlbi(notice) => {
                                 work.tlb_invalidations += 1;
-                                match classify_tlbi(notice, cpu.el1.tcr.0) {
-                                    TlbiScope::VaAsid {
-                                        va,
-                                        asid,
-                                        broadcast,
-                                    } => {
-                                        let _ = memory
-                                            .tlb
-                                            .evict_va(va, VaMatch::Low56, |r| r.asid() == asid);
-                                        memory.evict_inline_va(va);
-                                        if chaining {
-                                            // Invalidate EVERY pooled regime whose executable
-                                            // tracker covers `va` (covering both ASID-local and
-                                            // global `nG=0` code pages; 0 drops on data pages).
-                                            let mask = chain_state.invalidate_va(va, |_| true);
-                                            if unlink_executor_slots(executor, mask) {
-                                                work.chain
-                                                    .record_link_drop(Some(LinkDropCause::Tlb));
-                                            }
-                                        }
-                                        if broadcast {
-                                            record_broadcast_tlbi(
-                                                memory,
-                                                executor,
-                                                chain_state,
-                                                tlb_epoch,
-                                                persist_domain,
-                                                chaining,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
-                                    TlbiScope::VaAllAsid { va, broadcast } => {
-                                        let _ = memory.tlb.evict_va(va, VaMatch::Low56, |_| true);
-                                        memory.evict_inline_va(va);
-                                        if chaining {
-                                            let mask = chain_state.invalidate_va(va, |_| true);
-                                            if unlink_executor_slots(executor, mask) {
-                                                work.chain
-                                                    .record_link_drop(Some(LinkDropCause::Tlb));
-                                            }
-                                        }
-                                        if broadcast {
-                                            record_broadcast_tlbi(
-                                                memory,
-                                                executor,
-                                                chain_state,
-                                                tlb_epoch,
-                                                persist_domain,
-                                                chaining,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
-                                    TlbiScope::Asid { asid, broadcast } => {
-                                        let _ =
-                                            memory.tlb.evict_non_global_where(|r| r.asid() == asid);
-                                        memory.flush_inline_asid(asid);
-                                        if chaining {
-                                            let mask =
-                                                chain_state.invalidate_where(|r| r.asid() == asid);
-                                            if unlink_executor_slots(executor, mask) {
-                                                work.chain
-                                                    .record_link_drop(Some(LinkDropCause::Tlb));
-                                            }
-                                        }
-                                        if broadcast {
-                                            record_broadcast_tlbi(
-                                                memory,
-                                                executor,
-                                                chain_state,
-                                                tlb_epoch,
-                                                persist_domain,
-                                                chaining,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
-                                    TlbiScope::Global => {
-                                        memory.inner.record_tlbi();
-                                        let new_tlb_gen = memory.inner.tlb_generation();
-                                        let _ = chain_state.invalidate_all();
-                                        if chaining && executor.unlink(None) {
-                                            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
-                                        }
-                                        memory.tlb.invalidate();
-                                        memory.flush_inline();
-                                        *tlb_epoch = persist_domain.and_then(|d| {
-                                            (new_tlb_gen != 0).then_some((d, new_tlb_gen))
-                                        });
-                                    }
+                                let (flush, everywhere) = classify_tlbi(notice, cpu.el1.tcr.0);
+                                drop_translations(
+                                    flush,
+                                    memory.tlb,
+                                    executor,
+                                    chain_state,
+                                    chaining,
+                                    &mut work,
+                                );
+                                match flush {
+                                    Flush::Page { va, .. } => memory.evict_inline_va(va),
+                                    Flush::Space(asid) => memory.flush_inline_asid(asid),
+                                    Flush::All => memory.flush_inline(),
+                                }
+                                if everywhere {
+                                    record_broadcast_tlbi(
+                                        flush,
+                                        memory,
+                                        executor,
+                                        chain_state,
+                                        tlb_epoch,
+                                        persist_domain,
+                                        chaining,
+                                        &mut work,
+                                    );
                                 }
                             }
                             _ => {}
@@ -4033,8 +3994,9 @@ mod tests {
         fn tlb_generation(&self) -> u64 {
             self.tlb_generation
         }
-        fn record_tlbi(&mut self) {
+        fn record_tlbi(&mut self, _: Flush) -> Recorded {
             self.tlb_generation += self.tlbi_step;
+            Recorded::Now
         }
         fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
             Some(CodeGeneration(

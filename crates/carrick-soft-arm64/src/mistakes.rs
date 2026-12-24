@@ -16,6 +16,8 @@ carrick_wire::mistakes! {
     WindowsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an exclusive wrote to it"] only_on "aarch64-linux";
     /// `TLBI` is only for the CPU that runs it.
     FlushTellsNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
+    /// A CPU that has missed more flushes than anybody remembers takes the last ones for all of them.
+    OldFlushesAreForgotten => ["carrick-soft-arm64 a_cpu_that_was_away_hears_of_each_flush" says "it read a page that was gone"] only_on "aarch64-linux";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.

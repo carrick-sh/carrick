@@ -250,6 +250,35 @@ impl Machine {
         let start = self.start(0, entry, 0);
         Cpu::new(self.shared(1), CpuId(0), start).unwrap()
     }
+    /// A CPU has the window's old page, and is away while another one changes that and flushes `others` more pages. Does the
+    /// first one see the new page then?
+    pub fn sees_the_new_page(&self, others: u64) -> bool {
+        let shared = self.shared(2);
+        let cpu = |id: usize, entry| {
+            let start = self.start(id, entry, 0);
+            Cpu::new(shared.clone(), CpuId(id as u32), start).unwrap()
+        };
+        self.put(entry_of(WINDOW), leaf(FRAMES[0]));
+        self.put(FRAMES[0], 1);
+        self.put(FRAMES[1], 2);
+        let (mut one, mut other) = (cpu(0, at!(look)), cpu(1, at!(flush_often)));
+        (other.state).write_operand(register(0), RegisterValue(others));
+        let mut look = || {
+            assert!(matches!(one.run(PART).1, Stop::Event { .. }));
+            one.state.read_operand(register(9)).0
+        };
+        assert_eq!(look(), 1);
+        assert!(matches!(other.run(PART).1, Stop::Event { .. }));
+        look() == 2
+    }
+    /// How often a CPU walks the tables while it flushes another page so many times.
+    pub fn walks_beside_flushes(&self, flushes: u64) -> u64 {
+        self.put(entry_of(WINDOW), leaf(FRAMES[0]));
+        let mut cpu = self.cpu(at!(flush_beside));
+        (cpu.state).write_operand(register(0), RegisterValue(flushes));
+        assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
+        cpu.work.stage1_walks
+    }
     /// What so many CPUs share.
     fn shared(&self, cpus: usize) -> Arc<Shared> {
         let no_images = Images::after(0, 1 << 40).unwrap();
