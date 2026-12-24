@@ -35,13 +35,13 @@ use std::{sync::Mutex, vec, vec::Vec};
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// A step has room for two numbers, and a call has up to six arguments. So each number is two of them. The upper half of the
-/// call's own number, where Linux doesn't look, has what is left:
+/// call's own number, where Linux doesn't look, has what is left, and what that is goes by the call:
 ///
-/// | Its first two bits | The others |
+/// | | |
 /// |---|---|
-/// | none | what the first two arguments have above their lower half: see [`far`] |
-/// | [`FIFTH`] | the fifth argument. In all other calls it's how long a set of signals is, which only `ppoll` looks at |
-/// | [`WHOLE`] | nothing. The second number is one argument |
+/// | `statx` | the fifth argument. In all other calls it's how long a set of signals is, which only `ppoll` looks at |
+/// | `lseek` | [`WHOLE`] if the second number is one argument |
+/// | the others | what the first two arguments have above their lower half: see [`far`] |
 ///
 /// Only `mmap` has six: see [`maps`].
 impl LinuxRegs for FakeRegs {
@@ -55,15 +55,14 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
-        let all = n & !(FIFTH | WHOLE);
-        let above = |shift: u32| (all >> shift & 0x7fff) << 32;
-        let mut args = if n & WHOLE != 0 {
-            [half(one), two, one >> 32, 0, 0, 0]
-        } else if n & FIFTH != 0 {
-            [half(one), one >> 32, half(two), two >> 32, all >> 32, 0]
-        } else {
-            let (first, second) = (above(32) | half(one), above(47) | one >> 32);
-            [first, second, half(two), two >> 32, 8, 0]
+        let above = |shift: u32| (n >> shift & 0x7fff) << 32;
+        let mut args = match low_half(n) {
+            SYS_STATX => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
+            SYS_LSEEK if n >> 32 == WHOLE => [half(one), two, one >> 32, 0, 0, 0],
+            _ => {
+                let (first, second) = (above(32) | half(one), above(47) | one >> 32);
+                [first, second, half(two), two >> 32, 8, 0]
+            }
         };
         if low_half(n) == SYS_MMAP {
             let pages = i64::from((two >> 16) as i16);
@@ -95,17 +94,16 @@ impl LinuxRegs for FakeRegs {
         Word::from(self.sp)
     }
 }
-const FIFTH: u64 = 1 << 63;
-const WHOLE: u64 = 1 << 62;
+const WHOLE: u64 = 1;
 /// lseek(2) from the start, also to where 32 bits don't lead.
 pub(crate) fn seek_far(fd: u32, to: u64) -> Step {
-    Step::Call([u64::from(SYS_LSEEK) | WHOLE, fd.into(), to])
+    Step::Call([u64::from(SYS_LSEEK) | WHOLE << 32, fd.into(), to])
 }
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
-    let fifth = if N > 4 { FIFTH | arg(4) << 32 } else { 0 };
-    Step::Call([u64::from(n) | fifth, two(0), two(2)])
+    assert!(N < 5 || n == SYS_STATX, "only `statx` has a fifth here");
+    Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
 }
 /// `mmap` of a file, from this page of it on. Linux doesn't look at the upper bits of the rights, so they have the last two.
 pub(crate) fn maps(at: u32, len: u32, rights: u32, flags: u32, fd: u32, from: i16) -> Step {
