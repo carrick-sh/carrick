@@ -19,6 +19,9 @@ carrick_wire::mistakes! {
     /// A child gets the three descriptors of a new program, and not those of its parent.
     AChildStartsWithThree => ["carrick-ladder a_child_has_its_own_descriptors"
         says "how the parent ended"];
+    /// A child has its parent's descriptors, but what is open is its own. So its parent never sees a flag that the child sets.
+    AChildOpensItsOwn => ["carrick-ladder a_child_has_its_own_descriptors"
+        says "how the parent ended"];
     /// A process has ended, and its parent hears of that before its files are closed.
     StatusBeforeTheFiles => ["carrick-ladder a_childs_output_closes_beside_its_parent"
         says "is still open for the host"];

@@ -78,17 +78,21 @@ impl<S: Sys> LinuxThread<S> {
         } else {
             *features
         };
+        let files = if wrong!(AChildStartsWithThree) {
+            files::OfProcess::first(at, &linux.files, &[None, None, None])?
+        } else {
+            files.copy(at)?
+        };
+        if wrong!(AChildOpensItsOwn) {
+            files.opens_its_own_input(at, &linux.files)?
+        }
         let process = LinuxProcess {
             linux,
             features,
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files: if wrong!(AChildStartsWithThree) {
-                files::OfProcess::first(at, &linux.files, &[None, None, None])?
-            } else {
-                files.copy(at)?
-            },
+            files,
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.copy(at)?,

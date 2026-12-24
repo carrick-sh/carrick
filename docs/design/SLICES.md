@@ -1641,11 +1641,11 @@ struct Alone<'m> { everyone: &'m Everyone }                     impl Everyone { 
 
 ### 1.7b A machine like the others (needs 1.3e)
 
-*Also touches:* `carrick-machine/src/ram.rs`, for one hook:
+*Also touches:* `carrick-machine/src/ram.rs`, for what both soft engines need of it:
 
 ```rust
-pub trait CodeWatch: Send + Sync { fn wrote(&self, at: Gpa, len: u64); }   // the bytes are in place already
-impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // once, from `Backend::create`. Weak, because the engine has the memory
+impl GuestRam { pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static); }  // once, from `Backend::create`. It must not own the memory
+impl Images { pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]>; }                      // no hypervisor looks into them for a soft CPU
 ```
 
 - **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private.
@@ -1727,7 +1727,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | Files that 1.4 needed and didn't list | Listed |
 | Nothing exposed the counts for 1.6b | `shutdown_counted` |
 | 1.7: outside crates and four missing sources | 1.7a's table and rows. Only what an engine needs comes along |
-| 1.7: `wrote` tells nobody, and no `Backend` | 1.7b: `GuestRam::tell`. 1.7a runs on the harness alone |
+| 1.7: `wrote` tells nobody, and no `Backend` | 1.7b: `GuestRam::listen`. 1.7a runs on the harness alone |
 | 1.7: the kick, bug 2's test, bug 6 half fixed | Settled in 1.7a. `store` covers vectors, x87 and frames, with three new rows |
 | 1.7: sabotages that vanish, the watchdog, the rows | Planted mistakes, a watchdog that kicks, all 29 rows by name |
 | 1.7: hundreds of lint findings | One list of `expect`s for each crate, and 1.7c |
