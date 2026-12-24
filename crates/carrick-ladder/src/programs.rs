@@ -413,7 +413,16 @@ const SLICE_2: &[Case] = &[
     Case::plain("untouched"),
     Case::plain("pipes"),
     Case::plain("thousand"),
-    Case::plain("storm"),
+    Case {
+        brings: Some("storm"),
+        ..Case::plain("storm")
+    },
+    // Without what still needs `kill` or `execve`.
+    Case {
+        name: "storm-exit-orphan",
+        args: &["exit", "orphan"],
+        ..Case::plain("storm")
+    },
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),

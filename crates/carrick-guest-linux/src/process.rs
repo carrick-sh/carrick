@@ -158,6 +158,11 @@ pub(crate) fn wait4<S: Sys>(
                     put?
                 }
             }
+            let child = if wrong!(EveryWaitSays1) {
+                Pid::FIRST
+            } else {
+                child
+            };
             Ok(Some(child))
         }
         Ok(Got::Nobody) => Err(Errno::ECHILD.into()),

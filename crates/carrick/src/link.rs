@@ -12,8 +12,8 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Roster,
-    Seat, Stop, counts, crashes, run_cpu,
+    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Noted,
+    Roster, Seat, Stop, counts, crashes, run_cpu, trace,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -132,6 +132,11 @@ impl Link {
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
+    }
+    /// What each CPU has noted last.
+    pub fn trace(&self) -> Vec<Vec<Noted>> {
+        let wire = self.wire.get();
+        wire.map_or(Vec::new(), |wire| trace(&wire.ram, &wire.record))
     }
     /// All of the guest's RAM, as it is now.
     pub fn memory(&self) -> Option<Vec<u8>> {

@@ -751,6 +751,25 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
+**The storm has to be one.** A storm that is too small for two CPUs to do anything at the same moment shows nothing, and passes. So the test counts its meetings. Two calls meet if one of them has the kernel's lock at the moment when the other one wants it. The kernel has one lock under all its spinlocks, so then both have begun, neither is over, and two CPUs of the host really run. That two calls overlap in time isn't enough: on a host with one CPU they do that too, and there the test refuses to run.
+
+Whoever takes the lock in a checked build says which CPU it is and how many notes that one has made. A CPU that finds the lock taken notes both in its trace ring. Which calls those were follows from the other notes of the two, without looking at a clock: each CPU notes when a program leaves for the kernel, from where, and when it goes on. `storm` makes each kind of call from one place, and `storm places` says which. What a CPU does between two threads belongs to no call. The kernel that ships has none of this.
+
+On four CPUs, one storm begins after the other until two exits, two forks, a fork and an exit, a wait and an exit, and a wait and a fork have each met a thousand times. Two waits may never meet, because only process 1 waits. If a program doesn't end, the test says in which call each thread was last, and what the CPUs did.
+
+`storm` has 2,000 children in four kinds: one ends, one leaves an orphan to process 1, one is killed, and one becomes another program. Process 1 knows them by the numbers that `fork` gave it, and each has to end with its own code. After every 32 it waits until nobody is left, so that an end that nobody heard can't be made good by the next one. The first two kinds run now (`storm-exit-orphan`), and the others join with `kill` and `execve`.
+
+| Row of section 5 | In the storm |
+|---|---|
+| 12, 14 | counted, and each status has to reach the right parent |
+| 13 | it happens, but looks like any other fork and exit |
+| 5, 18, 21 | they happen, and nobody counts them |
+| 9, 11, 15, 16, 17, 19, 20 | not before `kill` and `execve` join. Then those have to meet too |
+| 10, 25 | never: process 1 is the last to end |
+| the others | they need two CPUs in one process, or have tests that arrange them |
+
+*Planted:* `TwoSwapTheirEnds`, `EveryWaitSays1`, `AnEndIsntSeen`, `OrphansComeBeforeTheirParentGoes`, `TheLastOneStillHasTheLock`, and for the counting itself `ANewChildForks`, `SleepersAreStillAtIt`, `WhoeverHasTheLockIsInACall` and `AStormBeginsWithTheLastOne`.
+
 **How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. So far a child can only exit. Each other kind of end joins with its piece.
 
 `COUNT` doesn't see what the host still has to do. A stream whose `Close` it hasn't answered is still out. So no program with a pipe or a file may end just before a count. Here the parents live until the last one, and the toy's own output stays in the machine's own process, where the answer comes before the CPU sleeps. The kernel that ships has no `COUNT` and nothing that it needs, and a test looks at that file. Whether ends and forks really met is for `storm` to say, not for this test.
@@ -843,7 +862,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **11** | A child killed before its first instruction | It ends as any other, and gives everything back | Real: F3 |
 | **12** | Exit beside `wait4` | The status arrives once, whichever comes first | The gate's own models cover the wait. Real: F4 |
 | **13** | A child that ends before its parent's `fork` has returned | The parent can wait for it | Real: F4 |
-| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | Two exits, in every order of the holds: `two_that_leave_at_once`. **Missing:** an exit beside a fork or a wait of a relative meets only by chance. Fake: `a_crowd_that_forks_is_killed`. Real: `exitfork`, `subshell`, `inherits`. A model of three processes under `FamilyL` would have every order (below) |
+| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | Two exits, in every order of the holds: `two_that_leave_at_once`. **Missing:** an exit beside a fork or a wait of a relative meets only by chance, and `storm` counts how often. Fake: `a_crowd_that_forks_is_killed`. Real: `exitfork`, `subshell`, `inherits`, `storm`. A model of three processes under `FamilyL` would have every order (below) |
 | **15** | A kill beside a wait that takes the child's number | The signal goes to the old process or to nobody, never to a new one with its number | Real: 2.7. `kill` turns the number into a `Ref` once, under `FamilyL` |
 | **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1. Real: F5 |
 | **17** | Exec beside a CPU that still has the old space | The old pages stay until that CPU has let go | Fake, Real: F5 |
