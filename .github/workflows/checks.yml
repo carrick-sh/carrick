@@ -337,6 +337,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
+      # The same tree has to give the same bytes as on x86-64. No machine needed.
+      - run: cargo test --locked -p carrick-wire -p carrick-linux -- --nocapture
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
       - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture
       # The soft arm64 CPU runs only on such a machine. Its rows want CPUs that run at the same moment, so one at a time.
