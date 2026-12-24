@@ -2,7 +2,9 @@
 
 use crate::{
     early::{self, Early},
+    folder::Folder,
     programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+    refused,
 };
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -60,7 +62,7 @@ pub struct NativeRecord {
     pub stderr_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
-    /// Only for a program of a slice that hasn't begun: which of its calls it needs for this answer.
+    /// Which of its calls the program needs for this answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refused>,
 }
@@ -69,9 +71,11 @@ pub struct NativeRecord {
 /// that answers ENOSYS to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
+    /// Of the program that did it: `programs/refuses.rs`.
+    pub by_sha256: String,
     /// Without it the program said something else than its record, as it should.
     pub noticed: Vec<u32>,
-    /// Without it the program said the very same. Which may be here is in [`early::NEEDNT_BE_NOTICED`].
+    /// Without it the program said the very same. Which may be here is in [`refused::EXCEPTIONS`].
     pub unnoticed: Vec<u32>,
 }
 
@@ -149,6 +153,12 @@ pub enum RecordError {
         call: u32,
         why: io::Error,
     },
+    /// It makes calls for so long that nobody heard the last ones.
+    TooManyCalls,
+    /// It ended in another way while `refuses` listened, so maybe it didn't make all its calls.
+    EndedOtherwise(RecordStatus),
+    /// It printed something, and these are all calls that anybody heard.
+    LostCalls(Vec<u32>),
 }
 
 impl From<io::Error> for RecordError {
@@ -419,6 +429,35 @@ const REFUSED_TIMEOUT: Duration = Duration::from_secs(30);
 /// A number that no call has. A program that is refused only this one has to say what its record says.
 const NO_CALL: u32 = 99_999;
 
+/// New records take long, and a job on GitHub that takes too long is ended before it has said a word. So a test begins
+/// no new one after this time, and the next run goes on where it stopped.
+const NEW_RECORDS: Duration = Duration::from_secs(300);
+pub struct NewRecords {
+    since: Instant,
+}
+impl NewRecords {
+    pub fn begin() -> NewRecords {
+        NewRecords {
+            since: Instant::now(),
+        }
+    }
+    pub fn time_is_up(&self) -> bool {
+        self.since.elapsed() > NEW_RECORDS
+    }
+}
+
+/// A line of the log that is there at once. What a test prints comes when all of them have ended, and never if the job is
+/// ended before. Nobody should have to make a record twice for that.
+pub fn say_now(line: &str) {
+    // Without a log there is nobody to tell.
+    _ = io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Which `refuses` a record rests on now. If it was another one, Linux has to be asked again.
+pub fn refuses_sha256(arch: TargetArch) -> io::Result<String> {
+    Ok(sha256_hex(&programs::committed_bytes(&REFUSES, arch)?))
+}
+
 /// What `docker create` gets for every container, and then these.
 fn options(more: &[String]) -> Vec<String> {
     let mut all = [
@@ -506,11 +545,7 @@ impl Linux {
         more: Vec<String>,
         files: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<Linux> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Relaxed);
-        let root = format!("carrick-ladder-root-{}-{number}", process::id());
-        let root = std::env::temp_dir().join(root);
-        fs::create_dir(&root)?;
+        let root = Folder::new("root")?;
         for spec in ours.filter(|spec| spec.is_for(arch)) {
             put(&root, spec.name, spec, arch)?
         }
@@ -518,7 +553,7 @@ impl Linux {
         let mut tar = Command::new("tar")
             .args(["--create", "--owner=0", "--group=0", "--mode=755"])
             .arg("--directory")
-            .args([&root, Path::new(".")])
+            .args([&*root, Path::new(".")])
             .stdout(Stdio::piped())
             .spawn()?;
         let archive = tar
@@ -527,7 +562,6 @@ impl Linux {
             .ok_or_else(|| io::Error::other("tar has no output"))?;
         let image = docker(Command::new("docker").args(["import", "-"]).stdin(archive))?;
         let tar = tar.wait()?;
-        fs::remove_dir_all(root)?;
         if !tar.success() {
             return Err(io::Error::other(format!("tar: {tar}")));
         }
@@ -590,20 +624,25 @@ impl Linux {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
-        let calls = self.run_by(&[REFUSES.name, "calls"], case, REFUSED_TIMEOUT)?;
-        let calls = calls.stdout.unwrap_or_default();
+        let heard = self.run_by(&[REFUSES.name, "calls"], case, RUN_TIMEOUT)?;
+        let calls = heard.stdout.unwrap_or_default();
+        let calls = match calls.strip_suffix("late\n") {
+            None if heard.status == record.status => &calls,
+            None => return Err(RecordError::EndedOtherwise(heard.status)),
+            Some(calls) if refused::MILLIONS.contains(&case.name) => calls,
+            Some(_) => return Err(RecordError::TooManyCalls),
+        };
         let mut refused = Refused {
+            by_sha256: refuses_sha256(arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
-        for call in calls.lines() {
-            let call = call.parse().map_err(io::Error::other)?;
-            if early::NEVER_RETURN
-                .iter()
-                .any(|never| never.on(arch) == Some(call))
-            {
-                continue;
-            }
+        let calls: Result<Vec<u32>, _> = calls.lines().map(str::parse).collect();
+        let calls = calls.map_err(io::Error::other)?;
+        if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
+            return Err(RecordError::LostCalls(calls));
+        }
+        for call in calls {
             let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
             let list = match compare_run(record, &record.kernel, &run) {
                 Ok(()) => &mut refused.unnoticed,
@@ -666,9 +705,21 @@ impl Drop for Linux {
     }
 }
 
-/// What it says, without the newline.
+/// How long Docker itself may take for one command.
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
+/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was.
 fn docker(command: &mut Command) -> io::Result<String> {
-    let ran = command.stderr(Stdio::inherit()).output()?;
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || _ = tx.send(child.wait_with_output()));
+    let ran = rx.recv_timeout(DOCKER_TIMEOUT);
+    let ran = ran.map_err(|_| {
+        let busy = how_busy();
+        io::Error::other(format!("{command:?} doesn't end: {busy}"))
+    })??;
     if !ran.status.success() {
         return Err(io::Error::other(format!("{command:?}: {}", ran.status)));
     }
@@ -688,6 +739,26 @@ fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
         RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
         RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
     }
+}
+
+/// What the machine says about itself, in one line. If something doesn't end, this tells whether the program is slow or everything.
+fn how_busy() -> String {
+    let files = [
+        "/proc/loadavg",
+        "/proc/pressure/cpu",
+        "/proc/pressure/io",
+        "/proc/pressure/memory",
+        "/proc/meminfo",
+    ];
+    let said = files.map(|file| match std::fs::read_to_string(file) {
+        // Of the last one, how much memory there is and how much of it is free.
+        Ok(text) => format!(
+            "{file} {}",
+            text.lines().take(3).collect::<Vec<_>>().join(", ")
+        ),
+        Err(why) => format!("{file} {why}"),
+    });
+    said.join("; ")
 }
 
 /// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
@@ -750,9 +821,10 @@ fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "after {} ms there is no {} yet: {command:?}",
+                        "after {} ms there is no {} yet: {command:?}: {}",
                         most.as_millis(),
-                        waiting.join(", ")
+                        waiting.join(", "),
+                        how_busy()
                     ),
                 ));
             }
@@ -844,4 +916,21 @@ fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<Str
         None
     };
     Ok((sink.total, hex, text))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_doesnt_end_says_how_busy_the_machine_is() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let why = watch(command, Duration::from_millis(10)).expect_err("it sleeps for longer");
+        assert_eq!(why.kind(), io::ErrorKind::TimedOut);
+        let why = why.to_string();
+        assert!(why.contains("there is no exit"), "{why}");
+        assert!(why.contains("/proc/loadavg "), "{why}");
+        assert!(why.contains("MemAvailable"), "{why}")
+    }
 }

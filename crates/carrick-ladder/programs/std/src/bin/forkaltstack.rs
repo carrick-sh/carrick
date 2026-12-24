@@ -5,7 +5,7 @@
 //! MATCH; this probe isolates the alternate-stack half, which no probe covers —
 //! altstacktid.rs tests per-thread altstack and never forks.)
 
-use conformance_probes::{Child, report};
+use conformance_probes::{Child, must, report};
 use core::mem::MaybeUninit;
 
 fn main() {
@@ -31,7 +31,7 @@ fn main() {
             libc::_exit(0);
         }
         let child = Child::of(pid);
-        libc::close(fds[1]);
+        must(libc::close(fds[1]));
         let mut b = [0u8; 1];
         libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, 1);
         let status = child.ended();

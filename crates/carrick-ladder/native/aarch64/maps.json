@@ -12,5 +12,17 @@
   "stdout": "nothing wrong 0\na missing descriptor -9\na missing descriptor, neither private nor shared -9\na missing descriptor, an offset inside a page -22\na missing descriptor, fixed at 0 -9\na missing descriptor, fixed outside -9\na missing descriptor, fixed inside a page -9\na missing descriptor, length 0 -9\na missing descriptor, too long -9\nneither private nor shared -22\nneither private nor shared, an offset inside a page -22\nneither private nor shared, fixed at 0 -1\nneither private nor shared, fixed outside -12\nneither private nor shared, fixed inside a page -22\nneither private nor shared, length 0 -22\nneither private nor shared, too long -12\nan offset inside a page -22\nan offset inside a page, fixed at 0 -22\nan offset inside a page, fixed outside -22\nan offset inside a page, fixed inside a page -22\nan offset inside a page, length 0 -22\nan offset inside a page, too long -22\nfixed at 0 -1\nfixed at 0, fixed inside a page -22\nfixed at 0, length 0 -22\nfixed at 0, too long -12\nfixed outside -12\nfixed outside, fixed inside a page -12\nfixed outside, length 0 -22\nfixed outside, too long -12\nfixed inside a page -22\nfixed inside a page, length 0 -22\nfixed inside a page, too long -12\nlength 0 -22\ntoo long -12\na hint inside a page is that far inside: 0\nanonymous, with a missing descriptor 0\nan unknown right 0\nan unknown flag 0\nmunmap, length 0 -22\nmunmap, inside a page -22\nmunmap, too long -22\nmunmap, outside -22\nmunmap, a page and a byte 0\n  the second page -14\n  the third page 0\nmunmap, nothing there 0\nmunmap, partly there 0\n  the fourth page -14\nmprotect, length 0 0\nmprotect, inside a page -22\nmprotect, an unknown right -22\nmprotect, a hole -12\nmprotect, too long -12\nmprotect, length 0, inside a page -22\nmprotect, length 0, an unknown right 0\nmprotect, length 0, a hole 0\nmprotect, a hole, inside a page -22\nmprotect, a hole, an unknown right -22\nmprotect, too long, an unknown right -22\n  the first page 0\nmprotect, over the hole -12\n  the page before it -14\n  the page behind it 0\nmarked, uname -14\nmarked, mmap -12\nmarked, mprotect 0\n  the page -14\nmarked, munmap 0\n  the page -14\nbrk starts inside a page by 0\nbrk below its start 0\nbrk outside 0\nbrk by a byte 1\n  its page 0\nbrk back to its start 0\n  its page -14\na mapping at 32768\nbrk over it 0\nbrk up to it 0\nbrk up to a page before it 28672\nbrk a byte further 28672\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      160,
+      214,
+      215,
+      222,
+      226
+    ],
+    "unnoticed": []
+  }
 }
