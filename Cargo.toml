@@ -86,6 +86,11 @@ panic = "unwind"
 incremental = false
 codegen-units = 16
 rpath = false
+# That script says all of it for each crate too, and so for this one's own build script. Cargo makes a hash of how that is
+# built, and it is in the names of the kernel's symbols. With these two, the kernel is the same file here as there.
+[profile.release.package.carrick-kernel-linux]
+opt-level = 3
+codegen-units = 16
 
 # The ladder's own kernel: as fast as the product, and it stops when something that must be spent is dropped.
 [profile.checked]

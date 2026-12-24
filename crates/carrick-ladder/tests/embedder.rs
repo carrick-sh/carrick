@@ -15,7 +15,6 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
@@ -57,7 +56,7 @@ opt-level = 3
 const CONFIG: &str = r#"
 [build]
 build-dir = "their builds"
-rustc-wrapper = "./wrapper"
+rustc-wrapper = "OURS/crates/carrick-ladder/tests/embedder/wrapper"
 incremental = true
 [profile.release]
 opt-level = 1
@@ -79,7 +78,6 @@ rustflags = ["-C", "overflow-checks=off"]
 [patch.crates-io]
 nobodys = { path = "nobodys" }
 "#;
-const WRAPPER: &str = "#!/bin/sh\nexec \"$@\" -C overflow-checks=off\n";
 const KERNEL: &str = if cfg!(target_arch = "x86_64") {
     "x86_64-unknown-none"
 } else {
@@ -130,10 +128,8 @@ impl Folder {
         let nobodys = b"[package]\nname = \"nobodys\"\nversion = \"1.0.0\"\n";
         write(&dir.join("nobodys/Cargo.toml"), nobodys);
         write(&dir.join("nobodys/src/lib.rs"), b"");
-        write(&dir.join("wrapper"), WRAPPER.as_bytes());
-        let runs = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(dir.join("wrapper"), runs).expect("a program");
         let config = CONFIG.replace("KERNEL", KERNEL);
+        let config = config.replace("OURS", ours.to_str().expect("UTF-8"));
         write(&dir.join(".cargo/config.toml"), config.as_bytes());
         // Whatever an earlier mistake has left there.
         let _ = fs::remove_dir_all(dir.join("their builds").join(KERNEL));
