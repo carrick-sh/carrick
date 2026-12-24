@@ -240,6 +240,11 @@ pub trait ExecuteBlock {
         self.unlink(None)
     }
 
+    /// The same, but the links between blocks of EL1 stay.
+    fn unlink_programs(&mut self, slot: usize) -> bool {
+        self.unlink_slot(slot)
+    }
+
     /// The dispatcher admits links only after checking the current execute
     /// translation and code generation. All admitted links share the currently
     /// selected regime slot.
@@ -466,9 +471,9 @@ fn fetch_address_with_leaf(
     cpu: &CpuState,
     memory: &mut MeasuredMemory<'_, '_, '_>,
     pc: ProgramCounter,
-) -> Result<(Gpa, u8), Stage1Error> {
+) -> Result<(Gpa, u8, bool), Stage1Error> {
     if !mmu::enabled(cpu) {
-        return Ok((Gpa(pc.0), 12));
+        return Ok((Gpa(pc.0), 12, true));
     }
     memory.translate_stage1_with_leaf(
         cpu,
@@ -709,6 +714,7 @@ fn drop_translations<X: ExecuteBlock>(
     tlb: &mut A64Tlb,
     executor: &mut X,
     chain_state: &mut A64ChainState,
+    own_code: &mut [bool; A64_REGIME_SLOTS],
     chaining: bool,
     work: &mut RunWork,
 ) {
@@ -722,7 +728,19 @@ fn drop_translations<X: ExecuteBlock>(
         }
         Flush::Space(asid) => {
             let _ = tlb.evict_non_global_where(|r| r.asid() == asid);
-            chain_state.invalidate_where(|r| r.asid() == asid)
+            // A kernel's code is global, so this flush isn't for its links. It flushes a space each time that it goes to one.
+            let mut kept = [None; A64_REGIME_SLOTS];
+            for (slot, kept) in kept.iter_mut().enumerate() {
+                let regime = chain_state.slot_regime(slot).filter(|r| r.asid() == asid);
+                if regime.is_none() || core::mem::take(&mut own_code[slot]) {
+                    continue;
+                }
+                *kept = regime;
+                if chaining && executor.unlink_programs(slot) {
+                    work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+                }
+            }
+            chain_state.invalidate_where(|r| r.asid() == asid && !kept.contains(&Some(*r)))
         }
         Flush::All => {
             tlb.invalidate();
@@ -740,6 +758,7 @@ fn record_broadcast_tlbi<X: ExecuteBlock>(
     memory: &mut MeasuredMemory<'_, '_, '_>,
     executor: &mut X,
     chain_state: &mut A64ChainState,
+    own_code: &mut [bool; A64_REGIME_SLOTS],
     tlb_epoch: &mut Option<(MachineId, u64)>,
     persist_domain: Option<MachineId>,
     chaining: bool,
@@ -763,6 +782,7 @@ fn record_broadcast_tlbi<X: ExecuteBlock>(
             memory.tlb,
             executor,
             chain_state,
+            own_code,
             chaining,
             work,
         );
@@ -798,6 +818,8 @@ struct DispatchState<C> {
     /// governing persistent `TargetTable` links across ASIDs, quanta, and
     /// narrow `TLBI` maintenance (#4036, #4038).
     chain_state: A64ChainState,
+    /// For each of its slots, whether EL1 has run code there that isn't global.
+    own_code: [bool; A64_REGIME_SLOTS],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -860,6 +882,7 @@ impl<C> DispatchCache<C> {
                 tlb: PhysicalTlb::default(),
                 tlb_epoch: None,
                 chain_state: RegimeChainState::new(VaMatch::Low56, budget.pages(A64_REGIME_SLOTS)),
+                own_code: [false; A64_REGIME_SLOTS],
             },
             inline_banks: core::array::from_fn(|_| {
                 [InlineBankStorage::new(), InlineBankStorage::new()]
@@ -1047,14 +1070,14 @@ impl MeasuredMemory<'_, '_, '_> {
         va: GuestVa,
         access: LeafAccess,
         class: AccessClass,
-    ) -> Result<(Gpa, Stage1MemoryType, u8), Stage1Error> {
+    ) -> Result<(Gpa, Stage1MemoryType, u8, bool), Stage1Error> {
         let mode = PermissionMode::for_access(cpu, access, class);
-        let (pa, mem_type, leaf_shift) = if self.retain_stage1 {
-            if let Some((pa, mem_type, shift)) =
+        let (pa, mem_type, leaf_shift, global) = if self.retain_stage1 {
+            if let Some(found) =
                 self.tlb
                     .probe_with_leaf(Stage1Registers::for_cpu(cpu), va, access, mode)
             {
-                (pa, mem_type, shift)
+                found
             } else {
                 let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
                 let pa = Gpa(leaf.output().raw());
@@ -1063,7 +1086,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 let _ =
                     self.tlb
                         .fill_with_leaf(va, access, mode, pa, mem_type, shift, leaf.global());
-                (pa, mem_type, shift)
+                (pa, mem_type, shift, leaf.global())
             }
         } else {
             let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
@@ -1071,6 +1094,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 Gpa(leaf.output().raw()),
                 Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
                 mmu::leaf_shift(leaf.level()),
+                leaf.global(),
             )
         };
         // Normal-only invariant: Device pages (`MAIR` `attr & 0xf0 == 0`) NEVER
@@ -1098,7 +1122,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 LeafAccess::Execute => {}
             }
         }
-        Ok((pa, mem_type, leaf_shift))
+        Ok((pa, mem_type, leaf_shift, global))
     }
 
     fn translate_stage1_with_leaf(
@@ -1107,9 +1131,9 @@ impl MeasuredMemory<'_, '_, '_> {
         va: GuestVa,
         access: LeafAccess,
         class: AccessClass,
-    ) -> Result<(Gpa, u8), Stage1Error> {
+    ) -> Result<(Gpa, u8, bool), Stage1Error> {
         self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
-            .map(|(pa, _, shift)| (pa, shift))
+            .map(|(pa, _, shift, global)| (pa, shift, global))
     }
 }
 
@@ -1204,7 +1228,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         class: AccessClass,
     ) -> Result<(Gpa, Stage1MemoryType), Stage1Error> {
         self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
-            .map(|(pa, mem_type, _)| (pa, mem_type))
+            .map(|(pa, mem_type, _, _)| (pa, mem_type))
     }
 
     fn record_stage1_walk(&mut self) {
@@ -1303,6 +1327,7 @@ pub fn run<'ram, X: ExecuteBlock>(
                     &mut state.tlb,
                     executor,
                     &mut state.chain_state,
+                    &mut state.own_code,
                     chaining,
                     &mut work,
                 );
@@ -1341,6 +1366,7 @@ pub fn run<'ram, X: ExecuteBlock>(
     let memory = &mut measured;
     let cache = &mut state.blocks;
     let chain_state = &mut state.chain_state;
+    let own_code = &mut state.own_code;
     let tlb_epoch = &mut state.tlb_epoch;
 
     let stop = loop {
@@ -1381,7 +1407,7 @@ pub fn run<'ram, X: ExecuteBlock>(
         // D5.8: an instruction abort on the block's first word is taken at
         // that PC; later words that fault end the block before them, and
         // fault as the first word of the next block.
-        let (pa, fetch_leaf_shift) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
+        let (pa, fetch_leaf_shift, global) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
             Ok(found) => found,
             Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
                 Some(exception) => {
@@ -1549,9 +1575,11 @@ pub fn run<'ram, X: ExecuteBlock>(
             && chain_state
                 .record_exec_page(handle, GuestVa::new(cpu.pc.0), fetch_leaf_shift)
                 .is_ok()
-            && executor.link_block(resident)
         {
-            work.chain.record_link_written();
+            own_code[handle.slot_index()] |= key.el1 && !global && !wrong!(SpacesOwnNoCode);
+            if executor.link_block(resident) {
+                work.chain.record_link_written();
+            }
         }
         work.dispatches += 1;
         // Every successor inherits these loans. The memory owner refuses
@@ -1745,6 +1773,7 @@ pub fn run<'ram, X: ExecuteBlock>(
                                     memory.tlb,
                                     executor,
                                     chain_state,
+                                    own_code,
                                     chaining,
                                     &mut work,
                                 );
@@ -1759,6 +1788,7 @@ pub fn run<'ram, X: ExecuteBlock>(
                                         memory,
                                         executor,
                                         chain_state,
+                                        own_code,
                                         tlb_epoch,
                                         persist_domain,
                                         chaining,

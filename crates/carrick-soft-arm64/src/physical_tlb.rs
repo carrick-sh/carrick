@@ -180,7 +180,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         va: GuestVa,
         access: LeafAccess,
         mode: Mode,
-    ) -> Option<(Gpa, Attr, u8)> {
+    ) -> Option<(Gpa, Attr, u8, bool)> {
         let bank_idx = self.select_bank(regime);
         let entries = self.banks[bank_idx].entries.as_deref()?;
         let entry = entries[Self::index(va, access)]?;
@@ -190,6 +190,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
                 Gpa(entry.physical_page.0 | (va.raw() & PAGE_OFFSET_MASK_4K)),
                 entry.attr,
                 entry.leaf_shift,
+                entry.global,
             ))
         } else {
             None
@@ -206,7 +207,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         mode: Mode,
     ) -> Option<(Gpa, Attr)> {
         self.probe_with_leaf(regime, va, access, mode)
-            .map(|(gpa, attr, _)| (gpa, attr))
+            .map(|(gpa, attr, _, _)| (gpa, attr))
     }
 
     #[cfg(test)]
@@ -219,7 +220,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         mode: Mode,
     ) -> Option<Gpa> {
         self.probe_with_leaf(regime, va, access, mode)
-            .map(|(gpa, _, _)| gpa)
+            .map(|(gpa, _, _, _)| gpa)
     }
 
     /// Fill the active regime installed by the preceding probe with full leaf
@@ -393,7 +394,12 @@ mod tests {
 
         // All 4 regimes hit simultaneously with strict isolation.
         for asid in [1u16, 2, 3, 4, 2, 1, 4, 3] {
-            let expected = (Gpa(u64::from(asid) * 0x10_0000 + 0x234), asid as u8, 12);
+            let expected = (
+                Gpa(u64::from(asid) * 0x10_0000 + 0x234),
+                asid as u8,
+                12,
+                false,
+            );
             assert_eq!(
                 tlb.probe_with_leaf(asid, shared_va, LeafAccess::Read, 1),
                 Some(expected)
@@ -554,7 +560,7 @@ mod tests {
         ));
         assert_eq!(
             tlb.probe_with_leaf(1, va, LeafAccess::Read, 0),
-            Some((Gpa(0x2000), (), 12))
+            Some((Gpa(0x2000), (), 12, false))
         );
     }
 

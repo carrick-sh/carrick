@@ -755,6 +755,37 @@ flush_often:
         sub     x0, x0, #1
         b       1b
 2:      hvc     #2
+// Calls the code at x3, gives that page its other frame, flushes the space, and calls again. X11 and X12 are the answers.
+// Neither page is global.
+        .globl  call_own
+call_own:
+        orr     x5, x5, #0x800
+        orr     x6, x6, #0x800
+        str     x5, [x4]
+        dsb     ishst
+        isb
+        blr     x3
+        mov     x11, x15
+        str     x6, [x4]
+        dsb     ishst
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        blr     x3
+        mov     x12, x15
+        hvc     #2
+// X0 turns of eight blocks, with a flush of the space in each. The code is global.
+        .globl  flush_space
+flush_space:
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        .rept   8
+        b       . + 4
+        .endr
+        sub     x0, x0, #1
+        cbnz    x0, flush_space
+        hvc     #2
 // X0 turns: a flush of one page, and a look at another one.
         .globl  flush_beside
 flush_beside:

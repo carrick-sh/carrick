@@ -271,6 +271,22 @@ impl Machine {
         assert!(matches!(other.run(PART).1, Stop::Event { .. }));
         look() == 2
     }
+    /// What two calls of the window's code answer, with a new page and a flush of its space between them.
+    pub fn calls_its_own(&self) -> [u64; 2] {
+        for (number, frame) in (1..).zip(FRAMES) {
+            // movz w15, #number; ret
+            self.put(frame, 0xd65f_03c0 << 32 | 0x5280_000f | number << 5);
+        }
+        let (cpu, _) = self.alone(at!(call_own));
+        [11, 12].map(|number| cpu.read_operand(register(number)).0)
+    }
+    /// How often a CPU leaves translated code while it flushes a space so many times.
+    pub fn leaves_beside_flushes(&self, flushes: u64) -> u64 {
+        let mut cpu = self.cpu(at!(flush_space));
+        (cpu.state).write_operand(register(0), RegisterValue(flushes));
+        assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
+        cpu.work.dispatches
+    }
     /// How often a CPU walks the tables while it flushes another page so many times.
     pub fn walks_beside_flushes(&self, flushes: u64) -> u64 {
         self.put(entry_of(WINDOW), leaf(FRAMES[0]));
