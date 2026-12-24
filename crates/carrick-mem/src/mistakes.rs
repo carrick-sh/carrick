@@ -79,6 +79,9 @@ carrick_wire::mistakes! {
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it",
         "carrick-ladder rows::a_touch_comes_between_two_pieces"
             says "a hole where one mapping takes the place of another"];
+    /// A mapping goes to a place that is long enough, and there is a higher one.
+    AnyGapWillDo => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "what the space says of its highest gap"];
     /// Somebody is killed while it changes a long range, and goes on to the last page.
     AChangeIsDeaf => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
     /// Whoever changes a long range keeps the list from its first page to its last.

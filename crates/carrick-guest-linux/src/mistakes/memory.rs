@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     ANullPointerIsAPlace => ["carrick-ladder every_listed_program_ran" says "maps: "];
     /// `mprotect` reaches behind the last page that a program can have, and says that all is well.
     TheEndIsNoHole => ["carrick-guest-linux calls::a_right_reaches_to_the_last_page" says "at a program's last page"];
+    /// A program says where it would like a mapping, and gets the highest place all the same.
+    AHintIsNoMatter => ["carrick-ladder every_listed_program_ran" says "mappings: "];
     /// Whoever wants a place only if it's free gets it anyway, and what was there is gone.
     IfFreeGoesOver => ["carrick-ladder every_listed_program_ran" says "orders: "];
     /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
