@@ -985,9 +985,11 @@ impl<A: Arch> Desk<A> {
         kernel: &'static Kernel<Real<A>>,
         waiting: isize,
     ) {
-        let Some(checks) = &kernel.sched.checks else {
+        // Known when the kernel is built. So the one that ships has nothing of what comes now.
+        if !cfg!(debug_assertions) {
             return;
-        };
+        }
+        let checks = must(kernel.sched.checks.as_ref(), "only a checked build looks");
         let all = self.queue.with(at, |queue, _| queue.all);
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
         if let Err(Finding(what)) = audit(&mut idle, checks, each(all)) {
