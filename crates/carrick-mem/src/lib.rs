@@ -47,6 +47,4 @@ pub trait Sys: Platform {
 /// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. For now all of the kernel's are one lock, so
 /// every other CPU may be waiting meanwhile. On a machine of today it's about 15 us. The most that we know of is 4,885: a
 /// fork copies 64 of 524,288 descriptors.
-///
-/// Bare: a count of steps.
 pub const STEPS_IN_ONE_HOLD: u32 = 6_000;
