@@ -14,7 +14,9 @@ use carrick_bare::{Meeting, Shared, Stays};
 use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look, frame_at, put_page_among_tables},
+    fake_cpu::{
+        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, frame_at, page_among_tables,
+    },
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
@@ -1447,7 +1449,7 @@ fn stops_at_a_page(name: &str, comes_by: impl Fn(&mut Cx, Active, VaRange) + Syn
 fn a_change_of_rights_stops_at_a_page_among_tables() {
     let name = "a_change_of_rights_stops_at_a_page_among_tables";
     stops_at_a_page(name, |cx, space, page| {
-        put_page_among_tables(page.start);
+        page_among_tables(page.start)();
         protect(cx, &space, page, Some(READ)).expect("it's there");
         mem::forget(space)
     })
@@ -1465,7 +1467,7 @@ fn a_forks_own_check_stops_at_a_page_among_tables() {
         let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
         drop(child);
         cx.drain();
-        let comes = move || put_page_among_tables(page.start);
+        let comes = page_among_tables(page.start);
         let (child, _) = at_look(looks - DOWN, comes, || shared_tests::fork(cx, &space));
         mem::forget((child, space))
     })
@@ -1473,9 +1475,19 @@ fn a_forks_own_check_stops_at_a_page_among_tables() {
 #[test]
 fn a_touch_stops_at_a_page_among_tables() {
     stops_at_a_page("a_touch_stops_at_a_page_among_tables", |cx, space, page| {
-        put_page_among_tables(page.start);
+        page_among_tables(page.start)();
         touch(cx, &space, page);
         mem::forget(space)
+    })
+}
+/// The page comes when the space has given up its root. The fake CPU looks at all tables until then, and would stop by itself.
+#[test]
+fn the_end_of_a_space_stops_at_a_page_among_tables() {
+    let name = "the_end_of_a_space_stops_at_a_page_among_tables";
+    stops_at_a_page(name, |cx, space, page| {
+        at_a_roots_end(page_among_tables(page.start));
+        drop(space);
+        cx.drain()
     })
 }
 /// What a fork has to do for each 2 MiB that its program has. The fake CPU counts each look at a frame. So this is exact on any
