@@ -181,6 +181,9 @@ fn computes(long: u64) {
 struct Moment {
     /// So long process 1 computes on average.
     about: u64,
+    /// So long the other side computes before it does anything. A child that only ends could otherwise be faster than
+    /// any `kill`, also than one that comes at once.
+    lead: u64,
     random: u64,
     /// So often the signal came first, and so often the child.
     signals: u64,
@@ -190,6 +193,7 @@ impl Moment {
     const fn new() -> Moment {
         Moment {
             about: 1000,
+            lead: 0,
             random: 88_172_645_463_325_252,
             signals: 0,
             childs: 0,
@@ -211,6 +215,9 @@ impl Moment {
             self.about += self.about / 8 + 1
         } else {
             self.childs += 1;
+            if self.about < 8 {
+                self.lead += self.lead / 4 + 64
+            }
             self.about -= self.about / 8
         }
     }
@@ -230,11 +237,12 @@ fn said(words: &[u8], signal: u64) {
 }
 
 /// The child does this and ends. The signal ends it before that, or finds that it has ended.
-fn beside(words: &[u8], signal: u64, mut does: impl FnMut()) -> u64 {
+fn beside(words: &[u8], signal: u64, mut does: impl FnMut()) -> Moment {
     let mut moment = Moment::new();
     for _ in 0..ROUNDS {
         let child = fork();
         if child == 0 {
+            computes(moment.lead);
             does();
             exit(WELL.into())
         }
@@ -250,7 +258,7 @@ fn beside(words: &[u8], signal: u64, mut does: impl FnMut()) -> u64 {
         its_children_end_well()
     }
     moment.ends(words, signal);
-    moment.about
+    moment
 }
 /// Those that a child has left are process 1's. No signal has come to them.
 fn its_children_end_well() {
@@ -265,12 +273,13 @@ fn its_children_end_well() {
 }
 /// The child makes a call of each kind, once, and then it computes for ever. So if one of the calls swallows the signal, or lets it
 /// wait for the next call, nobody ever hears of it, and this program doesn't end.
-fn never_lost(signal: u64, about: u64) {
-    let mut moment = Moment::new();
-    moment.about = about;
+///
+/// The moments are those of a child that only waits.
+fn never_lost(signal: u64, mut moment: Moment) {
     for _ in 0..ROUNDS {
         let child = fork();
         if child == 0 {
+            computes(moment.lead);
             let its = a_child_that_ends();
             if wait(its) != Some(End::Code(CHILDS)) {
                 exit(98)
@@ -300,7 +309,7 @@ fn everybody(signal: u64) {
     for _ in 0..ROUNDS {
         let first = fork();
         if first == 0 {
-            grows(LONGEST)
+            grows(LONGEST, moment.lead)
         }
         moment.passes();
         kill(EVERYBODY, signal);
@@ -315,12 +324,13 @@ fn everybody(signal: u64) {
     }
     moment.ends(b"everybody, signal ", signal)
 }
-/// So many processes, each the child of the one before.
-fn grows(longest: u64) -> ! {
+/// So many processes, each the child of the one before. Each computes for so long before it forks.
+fn grows(longest: u64, lead: u64) -> ! {
     const PID: u64 = 1;
     const WEXITED_WNOWAIT: u64 = 4 | 0x0100_0000;
     let first = must(call(GETPID, []));
     for _ in 1..longest {
+        computes(lead);
         let next = fork();
         if next != 0 {
             // It only looks, or process 1 couldn't count that one any more.
@@ -337,7 +347,7 @@ fn each_other(signal: u64) {
     let mut moment = Moment::new();
     for _ in 0..ROUNDS {
         let long = moment.next();
-        let [first, _] = [long, 0].map(|long| {
+        let [first, _] = [long, moment.lead].map(|long| {
             let it = fork();
             if it == 0 {
                 computes(long);
@@ -374,7 +384,7 @@ extern "C" fn main(_: *const u64) -> ! {
                 holds_back(signal, yes)
             }
         });
-        let about = beside(b"beside a wait, signal ", signal, || {
+        let moment = beside(b"beside a wait, signal ", signal, || {
             let child = a_child_that_ends();
             if wait(child) != Some(End::Code(CHILDS)) {
                 exit(98)
@@ -386,7 +396,7 @@ extern "C" fn main(_: *const u64) -> ! {
             }
             its_children_end_well()
         });
-        never_lost(signal, about);
+        never_lost(signal, moment);
         everybody(signal);
         each_other(signal)
     }
