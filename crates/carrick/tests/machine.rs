@@ -7,7 +7,7 @@
 ))]
 use carrick::*;
 use carrick_bare::{
-    build_kernel,
+    HangLimit, build_kernel,
     peer::{COMMAND_LEN, PERSONALITY, Step, data},
 };
 use carrick_wire::{
@@ -30,7 +30,7 @@ const RAM: u64 = 64 << 20;
 const RAM_END: u64 = carrick_machine::RAM_BASE.0 + RAM;
 /// Far longer than any test takes, on a slow and busy host too. A planted mistake may make a test wait for ever, so
 /// there it's shorter.
-const LIMIT: Duration = Duration::from_secs(if cfg!(carrick_planted) { 20 } else { 60 });
+const LIMIT: HangLimit = HangLimit::secs(if cfg!(carrick_planted) { 20 } else { 60 });
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
@@ -38,7 +38,9 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
-    builder(KERNEL.clone()).start(LIMIT / 2).expect("a machine")
+    builder(KERNEL.clone())
+        .start(LIMIT.time() / 2)
+        .expect("a machine")
 }
 fn builder(kernel: Vec<u8>) -> Builder {
     Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
@@ -472,7 +474,7 @@ fn a_kernel_that_never_stops_sending() {
 fn what_a_machine_starts_with() {
     alone(|| {
         let seed_of = |builder: Builder| {
-            let machine = builder.start(LIMIT / 2).unwrap();
+            let machine = builder.start(LIMIT.time() / 2).unwrap();
             let send = send_all(2, span(0, 32));
             let all = script().step(Step::SEED, 0, &[]).loaded(1).open(2, 1);
             let all = all.call(send, 32, None).close(2).ended(1);
@@ -487,7 +489,8 @@ fn what_a_machine_starts_with() {
         assert_ne!(one, [0; 32]);
 
         // Without a builder, there are two CPUs. A third one's step would stop the kernel.
-        let machine = Machine::new(System::from_kernel_file(KERNEL.clone()), LIMIT / 2).unwrap();
+        let machine =
+            Machine::new(System::from_kernel_file(KERNEL.clone()), LIMIT.time() / 2).unwrap();
         let program = machine.run(script().on(1).loaded(1).on(0).ended(1).end());
         assert_eq!(program.unwrap().wait().unwrap(), DONE);
         let program = machine.run(script().on(2).end()).unwrap();
@@ -613,7 +616,7 @@ fn a_cpu_that_cant_be_made_is_an_error() {
         for cpus in [1, 4] {
             let why = builder(kernel.clone())
                 .cpus(cpus)
-                .start(LIMIT / 2)
+                .start(LIMIT.time() / 2)
                 .err()
                 .unwrap();
             let words = why.to_string();
@@ -637,10 +640,14 @@ fn a_cpu_without_a_thread_is_an_error() {
     let none = (1u64 << 50).to_string();
     if std::env::var(NO_THREADS).is_ok_and(|len| len == none) {
         // SAFETY: after so many seconds it ends this process, if nothing else has.
-        unsafe { libc::alarm(LIMIT.as_secs() as u32) };
+        unsafe { libc::alarm(LIMIT.time().as_secs() as u32) };
         let mut kernel = Vec::new();
         stdin().read_to_end(&mut kernel).unwrap();
-        let why = builder(kernel).cpus(4).start(LIMIT / 2).err().unwrap();
+        let why = builder(kernel)
+            .cpus(4)
+            .start(LIMIT.time() / 2)
+            .err()
+            .unwrap();
         assert!(matches!(why, Error::Host(_)), "{why}");
         let words = why.to_string();
         assert!(words.contains("CPU 0 couldn't be made"), "{words}");
@@ -664,8 +671,9 @@ fn a_cpu_without_a_thread_is_an_error() {
 #[test]
 fn what_no_machine_can_be() {
     alone(|| {
-        let start =
-            |change: fn(Builder) -> Builder| change(builder(KERNEL.clone())).start(LIMIT / 2);
+        let start = |change: fn(Builder) -> Builder| {
+            change(builder(KERNEL.clone())).start(LIMIT.time() / 2)
+        };
         for (what, start) in [
             ("no CPU", start(|b| b.cpus(0))),
             ("too many CPUs", start(|b| b.cpus(65))),
@@ -694,7 +702,9 @@ fn what_no_machine_can_be() {
             words,
             format!("this machine needs at least {least} bytes of memory")
         );
-        let text = builder(b"not a kernel".to_vec()).start(LIMIT / 2).err();
+        let text = builder(b"not a kernel".to_vec())
+            .start(LIMIT.time() / 2)
+            .err();
         assert!(matches!(text, Some(Error::BadKernel(_))), "{text:?}");
     });
 }
@@ -709,7 +719,7 @@ fn nothing_is_left(what: &str) {
 }
 #[cfg(target_os = "macos")]
 fn nothing_is_left(what: &str) {
-    drop(builder(KERNEL.clone()).start(LIMIT / 2).expect(what));
+    drop(builder(KERNEL.clone()).start(LIMIT.time() / 2).expect(what));
 }
 
 /// Each CPU's thread has the machine open for as long as it runs.
@@ -717,7 +727,10 @@ fn nothing_is_left(what: &str) {
 fn shutdown_joins_every_thread() {
     alone(|| {
         for round in 0..30 {
-            let first = builder(KERNEL.clone()).cpus(4).start(LIMIT / 2).unwrap();
+            let first = builder(KERNEL.clone())
+                .cpus(4)
+                .start(LIMIT.time() / 2)
+                .unwrap();
             let program = first.run(good().end()).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
             let clone = first.clone();
@@ -764,7 +777,7 @@ fn a_program_may_go_on_for_a_while() {
         let second = machine();
         let program = second.run(good().end()).unwrap();
         program.wait().unwrap();
-        second.shutdown(LIMIT * 100).unwrap();
+        second.shutdown(LIMIT.time() * 100).unwrap();
     });
 }
 
