@@ -29,15 +29,24 @@ pub struct Early {
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
 pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
-/// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
-/// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
-/// is no mistake.
+/// The cases to which Linux says something else on arm64 than on x86-64.
+///
+/// - Six ask for calls that only x86-64 has.
+/// - `mprotect_exec` says where an instruction is, and those of the two CPUs aren't equally long.
+/// - In `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division
+///   by 0 is no mistake.
+/// - In `sigframe` a handler without `SA_RESTORER` ends the program on x86-64. On arm64 the kernel has a place that it can return to. And
+///   if `rt_sigreturn` finds nothing, SIGSEGV has another code.
 pub const CPUS_DIFFER: &[&str] = &[
     "epoll-old",
+    "eventfd2-old",
     "getitimer-alarm",
+    "mprotect_exec",
+    "poll-old-waits",
     "rt_sigaction-traps",
     "rt_sigsuspend-pause",
     "select-old",
+    "sigframe",
 ];
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
