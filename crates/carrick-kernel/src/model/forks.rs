@@ -1,10 +1,10 @@
-//! A fork beside whatever ends its parent (`SLICE2.md` 5, meetings 9 and 10).
+//! A fork beside whatever ends its parent, and beside a signal to a group (`SLICE2.md` 5, meetings 9, 10 and 20).
 //!
 //! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
-    family::{Its, add, end_all, knows_of_its_end, launch, leaves, runs_where},
-    linux_family::Member,
+    family::{Its, add, end_all, knows_of_its_end, launch, leaves, quit_all, runs_where, who_is},
+    linux_family::{Got, Member, NotNow},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
         start, wait_for,
@@ -12,6 +12,7 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill, Process};
+use carrick_linux_abi::{FromArg, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::Ref;
 use carrick_sync::{At, Top};
 use loom::sync::atomic::{
@@ -28,6 +29,8 @@ scenarios! {
     the_end_and_a_kill = a_fork_beside::<EndsAndKills, false, ONE>, Some(3);
     the_first_one_leaves = the_first_one_leaves::<0, false, ONE>, Some(3);
     the_first_one_leaves_beside_a_kill = the_first_one_leaves::<0, true, ONE>, Some(2);
+    a_signal_to_a_group = a_signal_to_a_group::<ONE>, Some(3);
+    a_signal_is_taken = a_signal_is_taken::<ONE>, Some(3);
     a_large_container_ends = the_first_one_leaves::<FULL, false, ONE>, Some(3);
 }
 
@@ -186,6 +189,76 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
     everybody_has_left(first, true)
 }
 
+/// Process 1 sends its group a signal while its child 2 forks 3. No signal from in here does anything to process 1 itself. It ends
+/// nobody as it's sent: 2 counts as alive until its own thread has taken it, so [`commit`](Its::commit) looks for it. Otherwise 3
+/// would never hear of it.
+fn a_signal_to_a_group<const ONE: bool>() {
+    const ALL_IS_READY: u32 = 1;
+    const IT_IS_SENT: u32 = 2;
+    CHILDREN.take();
+    start::<ONE>(add);
+    let first = launch(kernel::<ONE>(), |cx, its| {
+        its.forks(cx, |cx, its| {
+            let child = its.fork(cx, makes_a_step::<ONE>);
+            reach::<ONE>(ALL_IS_READY);
+            match its.commit(&mut cx.at, child) {
+                Ok(_) => CHILDREN.set([1, 0]),
+                Err(NotNow::Signal) => {}
+                Err(NotNow::Killed(_)) => unreachable!("nobody ends anybody as it's sent"),
+            }
+            wait_for::<ONE>(IT_IS_SENT)
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        wait_for::<ONE>(ALL_IS_READY);
+        quit_all(its.member(), &mut cx.at);
+        reach::<ONE>(IT_IS_SENT);
+        join_all::<ONE>();
+        beside::<ONE>(run_all::<ONE>);
+        join_all::<ONE>();
+        let [there, _] = CHILDREN.get();
+        for number in 2..=2 + there {
+            let pid = Pid::new(number).expect("a number");
+            let got = its.waits(cx, Whom::One(pid), WaitOptions::from_arg(0).expect("none"));
+            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT));
+            assert_eq!(got, of_it, "how each of the group has ended")
+        }
+        leaves(cx, its)
+    });
+    run_the_first::<ONE>();
+    everybody_has_left(first, true)
+}
+
+/// Process 1 sends its child a signal that the child's thread takes itself. Then it does what a second thread of the child does as it
+/// begins a fork (slice 4): it looks whether a signal waits. If none does, the process has ended, and no such fork gets to its end.
+/// So nobody finds that a signal is gone, and nothing has come of it yet.
+fn a_signal_is_taken<const ONE: bool>() {
+    const IT_IS_SENT: u32 = 1;
+    start::<ONE>(add);
+    let first = launch(kernel::<ONE>(), |cx, its| {
+        let child = its.forks(cx, |_, _| wait_for::<ONE>(IT_IS_SENT));
+        let (member, thread) = (
+            who_is(its.member(), child),
+            runs_where(its.member(), child).thread,
+        );
+        beside::<ONE>(run_the_last::<ONE>);
+        quit_all(its.member(), &mut cx.at);
+        reach::<ONE>(IT_IS_SENT);
+        let forks = member.signals.copy(&mut cx.at).expect("there is memory");
+        let goes_on = thread.word().alive().is_ok();
+        assert!(
+            forks.is_none() || !goes_on,
+            "a signal was taken, and its process goes on"
+        );
+        join_all::<ONE>();
+        drop((forks, member, thread));
+        leaves(cx, its)
+    });
+    run_the_first::<ONE>();
+    run_all::<ONE>();
+    assert!(is_empty(&first), "somebody is still in the container");
+    drop(first);
+    nothing_is_left::<ONE>()
+}
 /// As a job asks, which waits for that.
 fn is_empty<const ONE: bool>(first: &Parent<ONE>) -> bool {
     let census = &first.container().census;

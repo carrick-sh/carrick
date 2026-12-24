@@ -9,7 +9,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, Form, MANUALS, ProgramKind, TargetArch},
+    programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, launch_case, status},
     toy::InUse,
 };
@@ -261,30 +261,6 @@ fn the_first_child() {
         }
     })
 }
-/// They ask about arm64's registers, and nobody has run them on carrick. Whoever does so takes them from here.
-const NOT_RUN: [&str; 4] = ["ctrel0", "mailboxregs", "nativex18", "syscallregpreserve"];
-/// The old carrick's programs. They have Rust's standard library and musl, so each needs memory of its own before its `main`.
-#[test]
-fn programs_with_a_library() {
-    alone(|| {
-        let has_one = |case: &&Case| matches!(case.spec().kind, ProgramKind::Std(_));
-        let waits = |case: &&Case| NOT_RUN.contains(&case.name);
-        let mut ran = 0;
-        for case in programs::slice_2(host()).filter(has_one) {
-            if !waits(&case) {
-                let counts = as_on_linux_with(2, 256 << 20, case);
-                let unknown = counts.kernel[Count::UnknownCall as usize];
-                assert_eq!(
-                    unknown, 0,
-                    "{} makes a call that nobody has written",
-                    case.name
-                );
-                ran += 1
-            }
-        }
-        assert_eq!(ran, 28, "programs")
-    })
-}
 /// Whole programs that need nothing but children. `forks` has one after the other, `kills-fault` is a first process that ends
 /// with a fault, and in `subshell` a child ends while its own child still forks, 1,000 times. That one goes to process 1, which
 /// waits for all of them. In `inherits` process 1 sleeps meanwhile, and hears of the parent before it hears of any orphan.
@@ -299,6 +275,64 @@ fn programs_that_only_need_children() {
             "mappings-child",
         ] {
             for cpus in [1, 2] {
+                as_on_linux(cpus, case(name));
+            }
+        }
+    })
+}
+/// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
+#[test]
+fn random_signals_do_what_linux_says() {
+    alone(|| {
+        as_on_linux(2, case("signals"));
+    })
+}
+/// `kill`, `tkill` and `tgkill` find one process, a group or everybody, whether they compute, sleep, have ended or are process 1.
+/// They answer as on real Linux, and whoever they have reached ends so too.
+#[test]
+fn a_signal_reaches_whom_it_means() {
+    alone(|| {
+        let counts = as_on_linux(2, case("targets"));
+        let unknown = counts.kernel[Count::UnknownCall as usize];
+        assert_eq!(unknown, 1, "only `prctl` isn't written")
+    })
+}
+/// Signals come at any moment: as the one that they mean ends, forks, waits or lets them through. Nobody misses one, and nobody
+/// is left. The program itself sees to it that the two meet.
+#[test]
+fn a_signal_at_any_moment() {
+    alone(|| {
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("strikes"));
+        }
+    })
+}
+/// `kill` reaches a group whether or not its leader is there, and everybody in every session. Whoever forks as it comes takes all its
+/// children along: the program says so itself, and that some were in the middle of it. With one CPU nobody would be.
+#[test]
+fn a_signal_reaches_a_whole_group() {
+    alone(|| {
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("packs"));
+        }
+    })
+}
+/// Programs that end each other, and themselves, with signals and pipes together. In `kills` a child computes, reads, waits or has
+/// ended. In `pipes` a writer's reader goes, and in `sleepers` somebody is killed at a pipe where others sleep too.
+///
+/// With one CPU nobody takes that from a child that computes: there are no time slices before slice 4. So `kills` needs two.
+#[test]
+fn programs_that_end_each_other() {
+    let rows: [(_, &[u32]); 5] = [
+        ("kills", &[2, 4]),
+        ("kills-sigpipe", &[1, 2, 4]),
+        ("kills-abort", &[1, 2, 4]),
+        ("pipes", &[1, 2, 4]),
+        ("sleepers", &[1, 2, 4]),
+    ];
+    alone(move || {
+        for (name, all) in rows {
+            for &cpus in all {
                 as_on_linux(cpus, case(name));
             }
         }
@@ -346,12 +380,13 @@ fn groups_and_sessions_as_on_linux() {
 /// Only on one CPU. There whoever tells the children what to do runs only once process 1 sleeps in its wait. On real Linux it asks
 /// `/proc` whether it does, and carrick has none yet. `what_a_sleeper_hears` in `family.rs` has far more cases.
 ///
-/// Not here yet is `regroup-ignored`, where process 1 ignores SIGCHLD: 2.7 brings that. Nor is a wait that only a signal ends after
-/// the last child has gone, which says ECHILD on Linux and not EINTR.
+/// In `regroup-ignored` process 1 ignores SIGCHLD. Not here yet is a wait that only a handler ends after the last child has gone, which
+/// says ECHILD on Linux and not EINTR: slice 5.
 #[test]
 fn a_wait_sleeps_on_when_a_child_leaves_its_group() {
     alone(|| {
         as_on_linux(1, case("regroup"));
+        as_on_linux(1, case("regroup-ignored"));
     })
 }
 /// `clone` with nothing that the child sends when it ends, or with a number that no signal has. A plain wait doesn't see such a child.

@@ -60,8 +60,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire, elf |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
-| `carrick-linux` | host side: Linux container builder, and the packer of images | carrick, linux-abi, wire |
-| `carrick-oci` | image pull and store *(#4693)*, unpack, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde` and `sha2` |
+| `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
+| `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |

@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
             says "it has a child",
+        "carrick-ladder a_signal_at_any_moment"
+            says "strikes: not as on Linux",
         "carrick-kernel model::forks::many::a_kill_of_the_parent"
             says "a process forks after its end",
         "carrick-kernel model::forks::one::a_kill_of_the_parent"
