@@ -94,14 +94,14 @@ These work:
 | `umask` | both | It remembers the mask. There are no files yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
-| `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends, unless it has become another program by then. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
 | `waitid` | both | The same |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
-| `setpgid` | both | All of it. No program can do an `execve` yet, after which its parent couldn't move it |
+| `setpgid` | both | All of it |
 | `getpgid` | both | All of it |
 | `getpgrp` | x86-64 | All of it |
 | `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |

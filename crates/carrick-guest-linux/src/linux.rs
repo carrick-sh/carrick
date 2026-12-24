@@ -131,7 +131,7 @@ impl<S: Sys> LinuxThread<S> {
             linux: _,
             features: _,
             exec: _,
-            family: _,
+            family: process::OfProcess { member },
             files,
             pipe: _,
             memory: _,
@@ -140,6 +140,7 @@ impl<S: Sys> LinuxThread<S> {
             start: _,
         } = &**process;
         files.open.close_for_exec(at);
+        member.begins_again(at);
         signal.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)

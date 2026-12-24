@@ -566,6 +566,32 @@ fn an_orphan_is_an_ordinary_child() {
         })
     })
 }
+/// Its parent asked for no signal, so only a wait with `__WCLONE` sees it. Once it is another program it's the other way round:
+/// execve(2).
+#[test]
+fn another_program_is_an_ordinary_child() {
+    alone("family::tests::another_program_is_an_ordinary_child", || {
+        first_process(|at, first| {
+            let child = has_a_child_that_sends(at, first, None);
+            let clones = || wants(Whom::Everybody, 1 << 31);
+            let hear = |at: &mut At<'_, Top>| {
+                [anybody(), clones()].map(|wants| asks(at, first, &wants).map(hears))
+            };
+            assert_eq!(hear(at), [Some(Hears::Nobody), None], "of a clone child");
+            child.begins_again(at);
+            assert_eq!(
+                hear(at),
+                [None, Some(Hears::Nobody)],
+                "of another program"
+            );
+            child.leaves(&mut at.lend(), end_of(child.pid));
+            let got = asks(at, first, &clones()).map(hears);
+            assert_eq!(got, Some(Hears::Nobody), "of one that has ended");
+            gets_all(at, first, &[child.pid]);
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}
 
 /// Somebody in a plain list, which has the rules of setpgid(2), setsid(2) and wait(2), and those for orphans, as real Linux has them
 /// (6.12, x86-64). It is so short that anybody can compare the two.
@@ -579,6 +605,8 @@ struct One {
     over: bool,
     /// It sends SIGCHLD when it ends.
     ordinary: bool,
+    /// It has become another program.
+    another: bool,
     /// It ignores SIGCHLD, and whoever it forks does so too.
     ignores: bool,
 }
@@ -600,6 +628,7 @@ impl Plainly {
             session: 1,
             over: false,
             ordinary: true,
+            another: false,
             ignores: false,
         };
         Plainly([first].to_vec())
@@ -613,7 +642,13 @@ impl Plainly {
         let its = *its.ok_or(Stays::NotMine)?;
         let there = |one: &One| (one.group, one.session) == (group, session);
         let good = group == who || self.0.iter().any(there);
-        if its.session != session || its.session == who || !good {
+        if its.session != session {
+            return Err(Stays::NotAllowed);
+        }
+        if its.another && who != me {
+            return Err(Stays::IsAnother);
+        }
+        if its.session == who || !good {
             return Err(Stays::NotAllowed);
         }
         let its = self.0.iter_mut().find(|one| one.pid == who);
@@ -740,6 +775,7 @@ impl<'a> World<'a> {
             pid,
             parent,
             ordinary: at_its_end == CHLD,
+            another: false,
             ..its
         });
         pid
@@ -772,6 +808,13 @@ impl<'a> World<'a> {
         let before = self.plain.0.clone();
         let want = self.plain.setsid(me);
         assert_eq!(says, want, "what setsid says to {me}, with {before:?}")
+    }
+    fn execve(&mut self, at: &mut At<'_, Top>, me: u32) {
+        self.get(me).begins_again(at);
+        let mine = self.plain.0.iter_mut().find(|one| one.pid == me);
+        let mine = mine.expect("whoever asks");
+        (mine.ordinary, mine.another) = (true, true);
+        self.wakes(at, &[])
     }
     /// All of an end, without anything in between.
     fn ends(&mut self, at: &mut At<'_, Top>, who: u32) {
@@ -899,7 +942,8 @@ fn hears(got: Got) -> Hears {
         Got::Nobody => Hears::Nobody,
     }
 }
-/// Processes fork, end, wait for each other, and move themselves and others to any group and to sessions of their own. After each step
+/// Processes fork, become other programs, end, wait for each other, and move themselves and others to any group and to sessions of
+/// their own. After each step
 /// everybody is where a plain list has them, and so is every number that nobody else may have.
 #[test]
 fn groups_and_sessions() {
@@ -929,7 +973,7 @@ fn a_step(at: &mut At<'_, Top>, all: &mut World, mixed: &mut Mixed) {
     // Somebody or nobody. Low numbers are given out again and again.
     let mut any = || 1 + mixed.below(9);
     let (who, group) = (any(), any());
-    match mixed.below(8) {
+    match mixed.below(9) {
         0 | 1 if all.plain.0.len() < 7 => {
             let known = &all.first.family.known;
             known.with(at, |known, _| known.last = Pid::FIRST);
@@ -945,6 +989,7 @@ fn a_step(at: &mut At<'_, Top>, all: &mut World, mixed: &mut Mixed) {
             all.waits(at, Wants { whom, how });
         }
         4 => all.setsid(at, me),
+        5 => all.execve(at, me),
         _ => all.setpgid(at, me, who, group),
     }
 }
@@ -976,8 +1021,8 @@ fn what_a_sleeper_hears() {
     })
 }
 /// Up to three parents end at one moment, and then perhaps process 1 as well. Some have more children than go in one hold of the lock.
-/// Whatever happens between two holds happens before all of that end or after it: another child ends or goes to another group, and
-/// process 1 forks, waits, sleeps in a wait, or begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just
+/// Whatever happens between two holds happens before all of that end or after it: another child ends, goes to another group or becomes another
+/// program, and process 1 forks, waits, sleeps in a wait, or begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just
 /// leaving it others (#4722).
 #[test]
 fn leaving_is_one_step() {
@@ -1034,6 +1079,7 @@ fn leaving_is_one_step() {
                         let whom = Whom::Group(Group::made_by(pid(another)));
                         all.sleeps(at, Wants { whom, how })
                     }
+                    (8, Some(one), _) => all.execve(at, one),
                     _ => {
                         if all.takes_a_hold(at, &leaving[which]) {
                             leaving.swap_remove(which);

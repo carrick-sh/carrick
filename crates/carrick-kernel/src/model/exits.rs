@@ -1,14 +1,14 @@
-//! An exit beside a fork, an exit or a wait of a relative (`SLICE2.md` 5, meetings 14 and 25).
+//! An exit beside a fork, an exec, an exit or a wait of a relative (`SLICE2.md` 5, meetings 14 and 25).
 //!
 //! A whole exit takes locks dozens of times, mostly to give memory back, and two of them have far too many orders. So the scenarios
 //! first let their processes run to the end, one after the other, and put only one part of it off: `Member::leaves`, in which the
 //! family hears of it. Then each does that part on a CPU of its own, beside process 1, and nothing else is in the way.
 //!
-//! Even so there are too many. Each scenario tries all orders with up to one or two forced switches. With three, and a lock for each
-//! gate, all but [`two_parents`] were tried once, by hand.
+//! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
+//! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
-    family::{Its, Leaves, Program, add, launch, leaves_with, put_off},
-    linux_family::Got,
+    family::{Its, Leaves, Program, add, launch, leaves_with, member, put_off},
+    linux_family::{Got, Stays},
     machine::{
         beside, join_all, join_the_last, kernel, nothing_is_left, reach, run_all, run_the_first,
         run_the_last, start, wait_for,
@@ -16,7 +16,9 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::Cx;
-use carrick_linux_abi::{ExitCode, FromArg, Pid, Status, WaitOptions, WaitidOptions, Whom};
+use carrick_linux_abi::{
+    ExitCode, FromArg, Pid, Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
+};
 use std::any::Any;
 
 scenarios! {
@@ -25,6 +27,7 @@ scenarios! {
     a_wait_beside_two_parents = two_parents::<ONE>, Some(2), Some(1);
     a_fork_beside_orphans = a_fork_beside_orphans::<ONE>, Some(2), Some(2);
     what_one_has_seen_is_so_for_all = what_one_has_seen::<ONE>, Some(2), Some(2);
+    an_exec_beside_the_parents_end = an_exec_beside_the_parents_end::<ONE>, None, None;
     process_1_ends_beside_a_parent = process_1_ends_beside_a_parent::<ONE>, Some(2), Some(2);
 }
 
@@ -236,6 +239,35 @@ fn what_one_has_seen<const ONE: bool>() {
             [2, 4],
             "whom process 1 hears of"
         );
+        everybody_was_heard_of(cx, its);
+        leaves_with(cx, 0)
+    })
+}
+/// 2 ends while its child 3 becomes another program. Whoever of the two is 3's parent then knows that, and process 1 is in the end. So
+/// it can't move 3 to another group.
+///
+/// To its family, whoever hasn't left yet is still there. So 3 has ended here, and does that all the same.
+fn an_exec_beside_the_parents_end<const ONE: bool>() {
+    runs::<ONE>(|cx, its| {
+        its.forks(cx, |cx, its| {
+            its.forks(cx, |cx, _| leaves_with(cx, 3));
+            leaves_with(cx, 2)
+        });
+        let mut parent = all_but_leave::<ONE>();
+        let child = parent.split_off(1);
+        let its_child = member(its.member(), pid(3));
+        let rest: Vec<_> = (parent.into_iter()).map(leaves_beside::<ONE>).collect();
+        its_child.begins_again(&mut cx.at);
+        join_all::<ONE>();
+        let to = ToGroup {
+            who: Some(Tid::first_of(pid(3))),
+            group: None,
+        };
+        let said = its.member().moves(&mut cx.at, to);
+        assert_eq!(said, Err(Stays::IsAnother), "what process 1 hears of 3");
+        drop((rest, its_child));
+        child.into_iter().map(leaves).for_each(drop);
+        assert_eq!([(); 2].map(|()| hears(cx, its)), [2, 3], "whom it hears of");
         everybody_was_heard_of(cx, its);
         leaves_with(cx, 0)
     })
