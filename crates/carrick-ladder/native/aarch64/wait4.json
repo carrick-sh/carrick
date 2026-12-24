@@ -1,0 +1,16 @@
+{
+  "program": "wait4",
+  "arch": "aarch64",
+  "program_sha256": "c7057ad7b55ff4d4aeb6f29e5ade8b2abee0d548b8babe888ab79d5ce41fdab0",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1992,
+  "stdout_sha256": "dcb4d5d9d61584693110d2f75a9f51c9a117ba66dd676784486a1a63f4707676",
+  "stdout": "a child ends with a number, and its parent hears of it\n  0 1\n    the status 0\n  1 1\n    the status 256\n  127 1\n    the status 32512\n  128 1\n    the status 32768\n  255 1\n    the status 65280\n  256 1\n    the status 0\n  257 1\n    the status 256\n  2^31 - 1 1\n    the status 65280\n  -1 1\n    the status 65280\n  2^32 + 3 1\n    the status 768\na child reads where nothing is 1\n    the status, without its bit 128 11\ntwo children, and only the second one ends\n  a wait for any tells the second 1\n    the status 512\n  once more for the second -10\n    the status 1515870810\n  the first ends too, and a wait for any 1\n    the status 256\n  once more for any -10\n    the status 1515870810\ntwo children, and both end\n  a wait for the second 1\n    the status 1024\n  a wait for the first 1\n    the status 768\na child by the low half of its number 1\n    the status 1280\na wait without a place for the status 1\n  once more -10\n    the status 1515870810\na child waits, and has a child of its own\n  for its parent -10\n    the status 1515870810\n  for its parent's other child -10\n    the status 1515870810\na process waits, and has two children\n  for its child's child -10\n    the status 1515870810\n  for itself -10\n    the status 1515870810\n  for a number that nobody can have -10\n    the status 1515870810\n  for the largest number -10\n    the status 1515870810\n  the child's child has ended for its parent 1\n    the status 2048\n  for its child 1\n    the status 2304\n  for its other child 1\n    the status 1792\na place for the status where nothing is\n  a wait for a child that ends -14\n  and then once more for it -10\n    the status 1515870810\n  a wait without a child -10\na place in the kernel's memory\n  a wait for a child that ends -14\n  and then once more for it -10\n    the status 1515870810\n  a wait without a child -10\na place where one may only read\n  a wait for a child that ends -14\n  and then once more for it -10\n    the status 1515870810\n  a wait without a child -10\nchanged where one may only read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

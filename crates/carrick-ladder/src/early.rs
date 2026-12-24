@@ -8,7 +8,7 @@
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
-use crate::programs::{Archive, Case, Spec, TargetArch, in_archive};
+use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
 use carrick_wire::wrong;
 
 /// What we have for one slice.
@@ -114,6 +114,7 @@ impl Early {
     }
 }
 
+/// One of the old carrick's. The others of slice 3 are written from the manual pages, as those in `programs::MANUALS` are.
 const fn three(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice3"))
 }
@@ -133,12 +134,15 @@ const SLICE_3: Early = Early {
         three("mmaptrimprotect"),
         three("mmapv8align"),
         three("mremapgrow"),
+        linux("newfstatat"),
         three("openempty"),
+        linux("prctl"),
         three("recursionguard"),
         three("rlimitasdata"),
         three("rlimitnofile"),
         three("rosharedbus"),
         three("selfhostnameresolve"),
+        linux("sysinfo"),
     ],
     cases: &[
         Case::plain("accessx"),
@@ -160,12 +164,30 @@ const SLICE_3: Early = Early {
         Case::plain("mmaptrimprotect"),
         Case::plain("mmapv8align"),
         Case::plain("mremapgrow"),
+        Case::plain("newfstatat"),
         Case::plain("openempty"),
+        Case::plain("prctl"),
+        Case {
+            name: "prctl-capabilities",
+            args: &["capabilities"],
+            ..Case::plain("prctl")
+        },
+        Case {
+            name: "prctl-family",
+            args: &["family"],
+            ..Case::plain("prctl")
+        },
+        Case {
+            name: "prctl-memory",
+            args: &["memory"],
+            ..Case::plain("prctl")
+        },
         Case::plain("recursionguard"),
         Case::plain("rlimitasdata"),
         Case::plain("rlimitnofile"),
         Case::plain("rosharedbus"),
         Case::plain("selfhostnameresolve"),
+        Case::plain("sysinfo"),
     ],
     not_ready: &[],
 };

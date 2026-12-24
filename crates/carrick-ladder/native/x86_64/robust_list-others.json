@@ -1,7 +1,7 @@
 {
   "program": "robust_list",
   "arch": "x86_64",
-  "program_sha256": "1ad1f48e675d449e0ead5348a72be67d7d2f1ed6cc71eeb0290c298dd00b8e60",
+  "program_sha256": "1457750be4ed39f5ce0b24cec2c8cd9038e3ff82112324de0af088b2ccf5b298",
   "args": [
     "others"
   ],
