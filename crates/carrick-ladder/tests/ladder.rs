@@ -10,13 +10,15 @@ use carrick_bare::build_kernel;
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
-    programs::{self, LINUX, Spec},
+    programs::{self, CHILDREN, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
 };
 use carrick_linux::{Feature, Features};
+use carrick_linux_abi::{Call, FileCommand, FromArg, aarch64, x86_64};
 use carrick_wire::{Count, How};
 use std::{
     env,
+    ops::Range,
     sync::{
         LazyLock,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -69,6 +71,9 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
+/// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
+const SLICE_2: [&str; 2] = ["null", "descriptors"];
+
 #[test]
 fn every_listed_program_ran() {
     all_run(Features::default())
@@ -84,7 +89,8 @@ fn all_run(features: Features) {
     alone(move || {
         let mut wrong = Vec::new();
         let mut ran = 0;
-        for spec in LINUX {
+        let early = CHILDREN.iter().filter(|spec| SLICE_2.contains(&spec.name));
+        for spec in LINUX.iter().chain(early) {
             if NOT_HERE.iter().any(|(name, _)| *name == spec.name) {
                 continue;
             }
@@ -105,10 +111,14 @@ fn all_run(features: Features) {
             };
             eprintln!("{}: {counts:?}", spec.name);
             leaves_only_for_that(&counts, 2);
+            if SLICE_2.contains(&spec.name) {
+                assert_eq!(count(&counts, Count::UnknownCall), 0, "{}", spec.name)
+            }
             ran += 1;
         }
         assert!(wrong.is_empty(), "not as on Linux: {wrong:#?}");
-        assert_eq!(ran + NOT_HERE.len(), LINUX.len(), "programs of the list");
+        let all = LINUX.len() + SLICE_2.len();
+        assert_eq!(ran + NOT_HERE.len(), all, "programs of the list");
         NOT_HERE.iter().for_each(|(name, _)| _ = listed(name));
     })
 }
@@ -400,7 +410,7 @@ fn nothing_a_program_passes_stops_the_kernel() {
         let mut chance = Chance(seed);
         let machine = machine(2);
         for _ in 0..100 {
-            let calls: Vec<String> = (0..100).map(|_| chance.call()).collect();
+            let calls: Vec<String> = (0..100).map(|_| chance.call(Cpu::OURS)).collect();
             let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
             let output = ends_well(start(&machine, "asks", &calls));
             assert_eq!(output.end.code, 0, "{calls:?}");
@@ -429,26 +439,150 @@ impl Chance {
         let any = self.next();
         self.one([near, near.wrapping_add(off), near.wrapping_sub(off), any])
     }
-    /// Any call but the one that ends the program, and `write` more often than all others.
-    fn call(&mut self) -> String {
-        const WRITE: u64 = if cfg!(target_arch = "x86_64") { 1 } else { 64 };
-        const EXIT_GROUP: u64 = if cfg!(target_arch = "x86_64") {
-            231
-        } else {
-            94
+    /// Any call but those that end the program or [silence](silences) it, and `write` more often than all others.
+    fn call(&mut self, cpu: Cpu) -> String {
+        loop {
+            let (call, args) = self.any_call(cpu);
+            if !silences(cpu.name(call), args) {
+                let [first, second, third] = args;
+                return format!("call:{call:x},{first:x},{second:x},{third:x}");
+            }
+        }
+    }
+    fn any_call(&mut self, cpu: Cpu) -> (u64, [u64; 3]) {
+        let write = match cpu {
+            OnX86 => 1,
+            OnArm => 64,
         };
         let (high, small, any) = (self.next() << 32, self.next() % 500, self.next());
-        let call = self.one([WRITE, WRITE, WRITE, WRITE | high, small, any]);
-        if call as u32 as u64 == EXIT_GROUP {
-            return self.call();
-        }
+        let call = self.one([write, write, write, write | high, small, any]);
         let (odd, small) = (self.number(), self.next() % 4);
         let fd = self.one([1, 2, small, 1 | high, odd]);
-        format!(
-            "call:{call:x},{fd:x},{:x},{:x}",
-            self.number(),
-            self.number()
-        )
+        (call, [fd, self.number(), self.number()])
+    }
+}
+/// Whose numbers the calls have.
+#[derive(Clone, Copy, Debug)]
+enum Cpu {
+    OnX86,
+    OnArm,
+}
+use Cpu::{OnArm, OnX86};
+impl Cpu {
+    const OURS: Cpu = if cfg!(target_arch = "x86_64") {
+        OnX86
+    } else {
+        OnArm
+    };
+    fn name(self, call: u64) -> Call {
+        let (name, _) = match self {
+            OnX86 => x86_64::call(call, [(); 6]),
+            OnArm => aarch64::call(call, [(); 6]),
+        };
+        name
+    }
+}
+/// `asks` writes each answer to its standard error, and if it can't, it ends with 1, on Linux too. So it doesn't get the
+/// calls that take descriptor 2 away, put something else there, or have it no longer wait for room. It still makes the
+/// same calls for other descriptors.
+///
+/// Nor does it get those that would write into its own image or stack. It needs both, and may crash without them. With
+/// other addresses it makes these calls too.
+///
+/// Whoever writes one of the calls at the end looks whether it does any of that.
+fn silences(call: Call, args: [u64; 3]) -> bool {
+    const ERROR: u32 = 2;
+    // The longest list for `poll` that isn't refused has 8 KiB, and may begin before the image.
+    const IMAGE: Range<u64> = 0x40_0000 - 0x2000..0x44_0000;
+    const STACK: Range<u64> = (1 << 47) - (1 << 40)..1 << 47;
+    let [first, second, _] = args;
+    let (first, second) = (first as u32, second as u32);
+    match call {
+        Call::ExitGroup => true,
+        Call::Close => first == ERROR,
+        Call::Dup2 | Call::Dup3 => second == ERROR,
+        Call::CloseRange => (first..=second).contains(&ERROR),
+        // Another descriptor may be a duplicate of 2, and then both have the same flags.
+        Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
+        Call::Fstat | Call::Poll | Call::Ppoll => {
+            let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
+            args.iter().any(needed)
+        }
+        // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
+        Call::Read | Call::Write | Call::Writev | Call::Dup => false,
+        // Nobody has written these.
+        Call::Clone
+        | Call::Fork
+        | Call::Wait4
+        | Call::Waitid
+        | Call::Exit
+        | Call::Getpid
+        | Call::Getppid
+        | Call::Gettid
+        | Call::SchedYield
+        | Call::Umask
+        | Call::Pipe
+        | Call::Pipe2
+        | Call::Brk
+        | Call::Mmap
+        | Call::Munmap
+        | Call::Mprotect
+        | Call::Kill
+        | Call::Tkill
+        | Call::RtSigaction
+        | Call::RtSigprocmask
+        | Call::Sigaltstack
+        | Call::ArchPrctl
+        | Call::SetTidAddress
+        | Call::SetRobustList
+        | Call::GetRobustList
+        | Call::Rseq
+        | Call::Prlimit64
+        | Call::Getrandom
+        | Call::Uname
+        | Call::Unknown(_) => false,
+    }
+}
+/// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before
+/// they are left out, and the same calls for other descriptors stay.
+#[test]
+fn no_random_call_silences_its_program() {
+    const MET: u64 = 1798069317185645538;
+    const KINDS: [&[Call]; 5] = [
+        &[Call::Close],
+        &[Call::CloseRange],
+        &[Call::Dup, Call::Dup2, Call::Dup3],
+        &[Call::Fcntl],
+        &[Call::Fstat, Call::Poll, Call::Ppoll],
+    ];
+    for cpu in [OnX86, OnArm] {
+        let (mut left_out, mut others) = (0, [0; 5]);
+        for seed in (0..500).chain([MET]) {
+            let mut chance = Chance(seed);
+            let mut met = false;
+            for _ in 0..10_000 {
+                let (call, args) = loop {
+                    let (call, args) = chance.any_call(cpu);
+                    if !silences(cpu.name(call), args) {
+                        break (call, args);
+                    }
+                    met |= matches!(cpu.name(call), Call::Close | Call::CloseRange);
+                };
+                let [first, second, _] = args.map(|arg| arg as u32);
+                let name = cpu.name(call);
+                let took = name == Call::Close && first == 2
+                    || name == Call::CloseRange && first <= 2 && 2 <= second;
+                assert!(!took, "{name:?} of {args:x?} takes 2 away");
+                for (n, kind) in others.iter_mut().zip(KINDS) {
+                    *n += u32::from(kind.contains(&name))
+                }
+            }
+            assert!(met || seed != MET, "this seed has such a call");
+            left_out += u32::from(met);
+        }
+        assert!(left_out > 250, "only {left_out} seeds had such a call");
+        assert!(others.iter().all(|n| *n > 500), "{others:?}");
+        eprintln!("{cpu:?}: left out of {left_out} runs of 501, and {others:?} others stay");
     }
 }
 

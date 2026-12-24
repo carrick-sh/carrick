@@ -1,6 +1,7 @@
 //! What a row needs around the engine: memory with the guest in it, a thread for each CPU, and somebody who watches them.
 use crate::{BLOB, at};
-use carrick_machine::{CpuId, GuestRam, Images};
+use carrick_machine::{CpuCount, CpuId, GuestRam, Images};
+use carrick_soft::budget::TranslationBudget;
 use carrick_soft_arm64::{
     Gpr, Immediate16, OperandRegister,
     cpu::Cpu,
@@ -199,9 +200,12 @@ impl Machine {
         cpu
     }
 
+    /// What so many CPUs share.
     fn shared(&self, cpus: usize) -> Arc<Shared> {
         let no_images = Images::after(0, 1 << 40).unwrap();
-        Arc::new(Shared::new(self.ram.clone(), no_images, cpus as u32))
+        let cpus = CpuCount::new(cpus as u32).unwrap();
+        let budget = TranslationBudget::DEFAULT;
+        Arc::new(Shared::new(self.ram.clone(), no_images, cpus, budget).unwrap())
     }
 
     /// Until every CPU is through, or one doesn't get on. Then it says why.
@@ -295,9 +299,11 @@ fn run_cpu(cpu: &mut Cpu, place: &[AtomicU64; 2]) -> Result<Said, String> {
             | Stop::SgiSent
             | Stop::GoOut
             | Stop::Fetch(_)
+            | Stop::Tables(_)
             | Stop::Event { .. }
             | Stop::Translate(_)
             | Stop::Execute(_)
+            | Stop::NoRoom(_)
             | Stop::BadExit(_)) => {
                 let el1 = &cpu.state.el1;
                 return Err(format!(

@@ -1,11 +1,13 @@
 //! One CPU of a machine. Each runs on a thread of the host, and all of them at the same moment.
-use crate::dispatch::{AARCH64_RESIDENCY, DispatchCache, RunWork, Stop, run};
+use crate::dispatch::{DispatchCache, ExecuteBlock, RunWork, Stop, run};
 use crate::handler::{Event, ExclusiveMonitor};
 use crate::host::{HostBlockRunner, HostCode, HostError};
 use crate::memory::{Memory, Shared};
 use crate::state::CpuState;
 use crate::translate::BlockLimits;
 use carrick_machine::CpuId;
+use carrick_soft::block_cache::ResidencyCensus;
+use carrick_soft::budget::HostBytes;
 use carrick_wire::wrong;
 use std::sync::{Arc, Mutex};
 
@@ -29,16 +31,28 @@ pub struct Cpu {
 impl Cpu {
     /// `id` is another one for each CPU of the machine.
     pub fn new(shared: Arc<Shared>, id: CpuId, state: CpuState) -> Result<Cpu, HostError> {
+        let budget = shared.budget();
         Ok(Cpu {
             state,
             shared,
             id,
             monitor: ExclusiveMonitor::default(),
-            runner: HostBlockRunner::new()?,
-            cache: DispatchCache::new(AARCH64_RESIDENCY),
+            runner: HostBlockRunner::new(budget)?,
+            cache: DispatchCache::new(budget),
             work: RunWork::default(),
             window: None,
         })
+    }
+
+    /// All of the host's memory that this CPU takes for translated code now. It stays within its share of the machine's budget.
+    pub fn translation_bytes(&self) -> HostBytes {
+        self.cache
+            .translation_bytes()
+            .plus(self.runner.table_bytes())
+    }
+    /// How many blocks it has, and how many had to go.
+    pub fn code_residency(&self) -> ResidencyCensus {
+        self.cache.census()
     }
 
     /// Runs until the caller has something to do: it was kicked, the guest called it, or the CPU can't go on. `blocks`

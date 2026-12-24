@@ -18,7 +18,7 @@ use carrick_machine::{
     HostFacts, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, RegisterFile, Sealed, Seat,
     Seated, Stop, VmConfig, most_ram,
 };
-use carrick_soft::LeafAccess;
+use carrick_soft::{LeafAccess, budget::TranslationBudget};
 use carrick_wire::{REACH, arm64};
 use core::{arch::asm, num::NonZeroU64};
 use std::io;
@@ -73,9 +73,11 @@ impl Backend for Soft {
                 platform
             },
         };
+        let shared = Shared::new(ram, images, cfg.cpus, TranslationBudget::DEFAULT);
+        let shared = shared.ok_or(CreateError::Lacks("memory for the code of so many CPUs"))?;
         let cpus = cfg.cpus.get();
         let soft = Soft {
-            shared: Arc::new(Shared::new(ram, images, cpus)),
+            shared: Arc::new(shared),
             bell,
             kicks: (0..cpus).map(|_| Kick::new()).collect(),
             exits: AtomicU64::new(0),
@@ -262,6 +264,11 @@ impl SoftCpu {
                     }
                 }
             }
+            Left::Tables(refused)
+            | Left::Event {
+                event: Event::Translation(refused),
+                ..
+            } => format!("the soft CPU can't use the kernel's page tables: {refused:?}"),
             Left::Fetch(at) => format!("the guest ran {:#x}, where there is nothing", at.0),
             Left::Event {
                 event: Event::Unsupported,

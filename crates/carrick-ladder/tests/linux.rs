@@ -575,7 +575,21 @@ mod on_carrick {
     };
 
     /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 2] = [Named::Write, Named::ExitGroup];
+    const WRITTEN: [Named; 13] = [
+        Named::Write,
+        Named::Writev,
+        Named::Read,
+        Named::Close,
+        Named::CloseRange,
+        Named::Fstat,
+        Named::Dup,
+        Named::Dup2,
+        Named::Dup3,
+        Named::Fcntl,
+        Named::Poll,
+        Named::Ppoll,
+        Named::ExitGroup,
+    ];
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -703,7 +717,9 @@ mod on_carrick {
                 len: 0,
             });
             let all: Vec<_> = asked.map(|call| (call, ENOSYS)).collect();
-            assert_eq!(all.len(), CALLS.len() - WRITTEN.len());
+            let there = |call| CALLS.iter().any(|(_, one)| *one == call);
+            let written = WRITTEN.iter().filter(|call| there(**call)).count();
+            assert_eq!(all.len(), CALLS.len() - written);
             for (which, kernel) in [("as it ships", &SHIPS), ("with a toy", &BOTH)] {
                 let machine = start(kernel, None);
                 runs(&machine, &Case::into_nothing(&all));

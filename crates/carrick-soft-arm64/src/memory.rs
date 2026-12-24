@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `TLBI` for every CPU | it stops the others before its next instruction. They come back without any old translation |
 //! | `IC` | the page gets a new version. Whoever runs an `ISB` after it finds that its blocks are old |
+//! | The host writes to a page with code | the page gets a new version. A CPU finds it when it next leaves its blocks |
 //! | a load-exclusive that can't be copied | it stops the others until the store-exclusive, or for a while |
 //!
 //! Beside RAM, a guest's physical addresses lead to the images, which nobody writes, and to the interrupt controller.
@@ -22,15 +23,17 @@ use crate::handler::{
 use crate::interrupts::Interrupts;
 use crate::state::VirtualAddress;
 use alloc::{boxed::Box, sync::Arc};
-use carrick_machine::{GuestRam, Images};
+use carrick_machine::{CpuCount, GuestRam, Images};
+use carrick_soft::budget::{CpuBudget, TranslationBudget};
 use carrick_soft::everyone::{Alone, Everyone};
 use carrick_soft::{Checked, FrameGpa, InlineRamPage, LeafAccess, PAGE_SIZE_4K};
 use carrick_wire::{Gpa, wrong};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::ptr::NonNull;
 use core::sync::atomic::{
     AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+    fence,
 };
 
 /// Whose memory a translation is of. No two machines in a process ever have the same.
@@ -49,19 +52,51 @@ impl MachineId {
 /// comes back.
 struct Versions {
     all: AtomicU64,
+    /// 0 for a page that nobody has made a block from.
     pages: Box<[AtomicU64]>,
+    /// Where the first page is.
+    base: u64,
     /// Goes up with any version.
     epoch: AtomicU64,
 }
 impl Versions {
+    /// The number of a page in RAM.
+    fn page(&self, at: u64) -> Option<usize> {
+        let page = at.checked_sub(self.base)? / PAGE_SIZE_4K;
+        usize::try_from(page)
+            .ok()
+            .filter(|&page| page < self.pages.len())
+    }
+    /// For whoever makes a block from the page, or has one.
     fn of(&self, page: usize) -> Option<u64> {
+        let own = self.pages.get(page)?;
         // `Acquire`: whoever sees a version sees the code that it is for.
-        let own = self.pages.get(page)?.load(Acquire);
+        let own = match own.compare_exchange(0, 1, SeqCst, Acquire) {
+            Ok(_) => 1,
+            Err(own) => own,
+        };
+        // Beside the fence in `host_wrote`: either the host finds this version, or we see the host's code.
+        fence(SeqCst);
         own.checked_add(self.all.load(Acquire))
     }
     fn next(&self, count: &AtomicU64) {
         count.fetch_add(1, AcqRel);
         self.epoch.fetch_add(1, AcqRel);
+    }
+    /// The host has written there. Most of what it writes is data, so only a page with code gets a new version.
+    fn host_wrote(&self, at: Gpa, len: u64) {
+        fence(SeqCst);
+        let Some(last) = len.checked_sub(1).and_then(|len| at.0.checked_add(len)) else {
+            return;
+        };
+        let (Some(first), Some(last)) = (self.page(at.0), self.page(last)) else {
+            return;
+        };
+        for page in &self.pages[first..=last] {
+            if page.load(SeqCst) != 0 && !wrong!(HostWritesTellNobody) {
+                self.next(page);
+            }
+        }
     }
 }
 
@@ -74,32 +109,46 @@ pub struct Shared {
     everyone: Everyone,
     /// How many `TLBI` there were, from 1.
     flushes: AtomicU64,
-    versions: Versions,
+    versions: Arc<Versions>,
+    cpus: NonZeroUsize,
+    budget: CpuBudget,
 }
 
 impl Shared {
-    pub fn new(ram: Arc<GuestRam>, images: Images, cpus: u32) -> Shared {
+    /// For a machine with so many CPUs, which share `budget` evenly. `None` if one of them couldn't run with its share.
+    pub fn new(
+        ram: Arc<GuestRam>,
+        images: Images,
+        cpus: CpuCount,
+        budget: TranslationBudget,
+    ) -> Option<Shared> {
+        let interrupts = Interrupts::new(cpus.get());
+        let cpus = NonZeroUsize::new(cpus.get() as usize)?;
         let pages = ram.len() / PAGE_SIZE_4K;
-        Shared {
+        let budget = budget.share(cpus)?;
+        let versions = Arc::new(Versions {
+            all: AtomicU64::new(1),
+            pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+            base: ram.base().0,
+            epoch: AtomicU64::new(1),
+        });
+        let changed = versions.clone();
+        ram.listen(move |at, len| changed.host_wrote(at, len));
+        Some(Shared {
+            budget,
+            cpus,
             id: MachineId::new(),
             ram,
             images,
-            interrupts: Interrupts::new(cpus),
+            interrupts,
             everyone: Everyone::default(),
             flushes: AtomicU64::new(1),
-            versions: Versions {
-                all: AtomicU64::new(1),
-                pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
-                epoch: AtomicU64::new(1),
-            },
-        }
+            versions,
+        })
     }
-    /// The number of a page in RAM.
-    fn page(&self, at: u64) -> Option<usize> {
-        let page = at.checked_sub(self.ram.base().0)? / PAGE_SIZE_4K;
-        usize::try_from(page)
-            .ok()
-            .filter(|&page| page < self.versions.pages.len())
+    /// What each CPU may take for translated code.
+    pub fn budget(&self) -> CpuBudget {
+        self.budget
     }
     pub fn ram(&self) -> &Arc<GuestRam> {
         &self.ram
@@ -147,23 +196,21 @@ pub struct Memory<'m> {
     /// It has run a `TLBI` that the others haven't heard of.
     owes_flush: bool,
     alone: Option<Alone>,
-    /// What the last load-exclusive saw. Only a planted mistake looks at it.
-    #[cfg(carrick_planted)]
+    /// What the last load-exclusive saw.
     saw: Option<ExclusiveValue>,
 }
 
 impl<'m> Memory<'m> {
     pub fn new(shared: &'m Shared, cpu: usize) -> Memory<'m> {
         assert!(
-            cpu < carrick_soft::everyone::MOST_CPUS,
-            "no machine has a CPU {cpu}"
+            cpu < shared.cpus.get().min(carrick_soft::everyone::MOST_CPUS),
+            "this machine has no CPU {cpu}"
         );
         Memory {
             shared,
             cpu,
             owes_flush: false,
             alone: None,
-            #[cfg(carrick_planted)]
             saw: None,
         }
     }
@@ -376,10 +423,7 @@ impl GuestMemory for Memory<'_> {
                 ExclusiveValue::PairU128(half(0, AtomicWidth::U64)?, half(8, AtomicWidth::U64)?)
             }
         };
-        #[cfg(carrick_planted)]
-        {
-            self.saw = Some(value);
-        }
+        self.saw = Some(value);
         Ok(value)
     }
     fn exclusive_store(
@@ -389,28 +433,26 @@ impl GuestMemory for Memory<'_> {
         value: ExclusiveValue,
         order: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        #[cfg(carrick_planted)]
-        if wrong!(ExclusivesCompareValues)
-            && let (
-                ExclusiveShape::Scalar(width),
-                Some(ExclusiveValue::Scalar(saw)),
-                ExclusiveValue::Scalar(new),
-            ) = (shape, self.saw, value)
-        {
-            return Ok(
-                self.atomic_compare_exchange_value(at, width, saw, new, order, order)? == saw,
-            );
-        }
         // The others run again, so somebody may have stored there. The guest has to try once more.
-        if self.alone.is_none() && !wrong!(WindowStopsNobody) {
+        if !self.may_hold_a_window() {
             return Ok(false);
         }
         let mut half = |skip: u64, width, value| {
             self.atomic_store(VirtualAddress(at.0.wrapping_add(skip)), width, value, order)
         };
         match (shape, value) {
-            (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(value)) => {
+            (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(value))
+                if wrong!(WindowStopsNobody) =>
+            {
                 half(0, width, value)?
+            }
+            (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(value)) => {
+                // The host's threads run on, and may have stored there. They never store a pair.
+                let Some(ExclusiveValue::Scalar(saw)) = self.saw else {
+                    return Ok(false);
+                };
+                let found = self.atomic_compare_exchange_value(at, width, saw, value, order, order);
+                return Ok(found? == saw);
             }
             (ExclusiveShape::PairU64, ExclusiveValue::PairU64(low, high)) => {
                 half(0, AtomicWidth::U32, low.into())?;
@@ -439,7 +481,7 @@ impl GuestMemory for Memory<'_> {
     }
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
         let versions = &self.shared.versions;
-        match self.shared.page(frame.raw()) {
+        match versions.page(frame.raw()) {
             Some(page) => versions.of(page).map(CodeGeneration),
             // An image has no page that ever changes.
             None => {
@@ -450,7 +492,7 @@ impl GuestMemory for Memory<'_> {
     }
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
         let versions = &self.shared.versions;
-        match self.shared.page(frame.raw()) {
+        match versions.page(frame.raw()) {
             Some(_) if wrong!(CodeChangeTellsNobody) => {}
             Some(page) => versions.next(&versions.pages[page]),
             // Outside RAM there is no code, and so nothing old. But the CPU counts each `IC` as one step.

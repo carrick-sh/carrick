@@ -6,7 +6,7 @@ use std::{
     io,
     os::fd::AsRawFd,
     ptr::{NonNull, null_mut},
-    sync::RwLock,
+    sync::{OnceLock, RwLock},
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
@@ -35,7 +35,9 @@ pub struct GuestRam {
     host: NonNull<u8>,
     base: Gpa,
     len: usize,
+    listener: OnceLock<Listener>,
 }
+type Listener = Box<dyn Fn(Gpa, u64) + Send + Sync>;
 // SAFETY: a plain mapping, which it owns. All access goes through `Racy`.
 unsafe impl Send for GuestRam {}
 // SAFETY: as above.
@@ -58,7 +60,12 @@ impl GuestRam {
         }
         let len = usize::try_from(len).map_err(|e| CreateError::Host(io::Error::other(e)))?;
         let host = reserve(len).map_err(CreateError::Host)?;
-        let ram = GuestRam { host, base, len };
+        let ram = GuestRam {
+            host,
+            base,
+            len,
+            listener: OnceLock::new(),
+        };
         keep_from_children(&ram).map_err(CreateError::Host)?;
         Ok(ram)
     }
@@ -88,7 +95,13 @@ impl GuestRam {
         // its bytes.
         Ok(unsafe { Racy::new(self.host.add(skip), len) })
     }
-    /// Call it after every write. The soft engine (1.7) learns what changed.
+    /// `listener` hears of every write of the host from now on. A soft CPU keeps translations of the guest's code, so
+    /// it has to know. Only one can listen.
+    pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static) {
+        let first = self.listener.set(Box::new(listener)).is_ok();
+        assert!(first, "somebody listens to this RAM already");
+    }
+    /// Call it after every write, for [`GuestRam::listen`].
     pub fn wrote(&self, at: Gpa, len: u64) {
         debug_assert!(
             self.bytes(at, len).is_ok(),
@@ -96,7 +109,9 @@ impl GuestRam {
             self.base,
             self.len
         );
-        let _ = (at, len);
+        if let Some(listener) = self.listener.get() {
+            listener(at, len);
+        }
     }
 }
 impl Drop for GuestRam {

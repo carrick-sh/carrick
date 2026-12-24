@@ -19,6 +19,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use carrick_wire::wrong;
+use frame::LinkBits;
 
 /// How a copy-through word reaches the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,10 +421,6 @@ pub(crate) fn is_store_exclusive(i: &GuestInstruction) -> bool {
     )
 }
 
-/// The window from `head` (a load-exclusive) to its store-exclusive, when all
-/// of it can run on the host unchanged but for the base register: only
-/// register instructions and conditional branches that leave the window lie
-/// between the two, and the base register survives.
 /// A register that no instruction of a window names. It holds the host's address while the window runs. Without one, the
 /// window takes the slow way.
 fn free_register(window: &[GuestInstruction]) -> Option<u32> {
@@ -435,6 +432,10 @@ fn free_register(window: &[GuestInstruction]) -> Option<u32> {
     (0..29).rev().find(|r| named & (1 << r) == 0)
 }
 
+/// The window from `head` (a load-exclusive) to its store-exclusive, when all
+/// of it can run on the host unchanged but for the base register: only
+/// register instructions and conditional branches that leave the window lie
+/// between the two, and the base register survives.
 fn exclusive_window(
     head: GuestInstruction,
     mut next: impl FnMut(ProgramCounter) -> Option<GuestInstruction>,
@@ -648,15 +649,33 @@ pub mod frame {
     pub const HOST_FPSR: u32 = 0x198;
     pub const SLOTS: usize = 52;
 
-    pub const CHAIN_INDEX_BITS: u32 = 16;
-    pub const CHAIN_SLOTS: usize = 1 << CHAIN_INDEX_BITS;
+    /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
+    /// changes it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LinkBits(u32);
+    impl LinkBits {
+        pub const MOST: LinkBits = LinkBits(16);
+        /// About a place for each block that fits into `budget`.
+        pub const fn within(budget: carrick_soft::budget::CpuBudget) -> LinkBits {
+            let bits = budget.residency().blocks.get().ilog2();
+            if bits < LinkBits::MOST.0 {
+                LinkBits(bits)
+            } else {
+                LinkBits::MOST
+            }
+        }
+        pub const fn get(self) -> u32 {
+            self.0
+        }
+        /// The place for a block that starts at `pc`.
+        pub const fn place(self, pc: u64) -> usize {
+            (((pc ^ (pc >> CHAIN_PAGE_XOR_SHIFT)) >> 2) as usize) & ((1 << self.0) - 1)
+        }
+    }
     // Fold upper virtual page bits (bits 18..34) into bits 2..18 so hot blocks
     // across Go and CPython's code space do not alias equal 256 KiB offsets.
     pub const CHAIN_PAGE_XOR_SHIFT: u32 = 16;
 
-    pub const fn chain_slot(pc: u64) -> usize {
-        (((pc ^ (pc >> CHAIN_PAGE_XOR_SHIFT)) >> 2) as usize) & (CHAIN_SLOTS - 1)
-    }
     pub const LINK_PC: u32 = 0;
     pub const LINK_ENTRY: u32 = 8;
     pub const LINK_SHIFT: u32 = 4;
@@ -1173,7 +1192,8 @@ struct Emitter {
     /// Positions of the `b common` words to patch.
     sites: Vec<usize>,
     chain_sites: Vec<usize>,
-    chaining: bool,
+    /// How many places its table has, if the block is one of a chain.
+    links: Option<LinkBits>,
 }
 
 impl Emitter {
@@ -1188,7 +1208,7 @@ impl Emitter {
     }
 
     fn continuation(&mut self, pc: ProgramCounter) -> usize {
-        if !self.chaining {
+        if self.links.is_none() {
             return self.exit(BlockExit::Continue(pc));
         }
         let index = self.chain_site(BlockExit::Continue(pc));
@@ -1232,7 +1252,7 @@ impl Emitter {
     /// X0 is the guest target PC; guest X0/X1 are already spilled. All
     /// checks preserve NZCV. A hit branches over the target's host prologue.
     /// A miss, pending event, or exhausted quantum takes the normal epilogue.
-    fn chain_tail(&mut self, instructions: u32) {
+    fn chain_tail(&mut self, instructions: u32, links: LinkBits) {
         use encode::{
             add_imm, add_shift, and, br, cbz, eor, eor_lsr, ldar_b, ldr, str, sub_imm, ubfx,
         };
@@ -1246,7 +1266,7 @@ impl Emitter {
         words.extend([
             0, // CBZ X2, stop
             eor_lsr(1, 0, 0, frame::CHAIN_PAGE_XOR_SHIFT),
-            ubfx(1, 1, 2, frame::CHAIN_INDEX_BITS),
+            ubfx(1, 1, 2, links.get()),
             add_shift(2, 2, 1, frame::LINK_SHIFT),
             ldr(1, 2, frame::LINK_PC),
             eor(1, 1, 0),
@@ -1270,7 +1290,7 @@ impl Emitter {
         words[no_control] = cbz(2, false, commit - no_control);
         words.extend([
             eor_lsr(0, 0, 0, frame::CHAIN_PAGE_XOR_SHIFT),
-            ubfx(0, 0, 2, frame::CHAIN_INDEX_BITS),
+            ubfx(0, 0, 2, links.get()),
             str(0, SP, frame::CHAIN_LAST),
             ldr(2, SP, frame::CHAIN_REMAINING),
             sub_imm(2, 2, 1),
@@ -1691,12 +1711,12 @@ impl Emitter {
 
 /// Translate a guest block into host words. Pure and deterministic.
 pub fn emit_block(guest: &GuestBlock) -> Result<TranslatedBlock, TranslateError> {
-    emit_block_for_run(guest, false)
+    emit_block_for_run(guest, None)
 }
 
 pub(crate) fn emit_block_for_run(
     guest: &GuestBlock,
-    chaining: bool,
+    links: Option<LinkBits>,
 ) -> Result<TranslatedBlock, TranslateError> {
     if guest.instructions.is_empty() {
         return Err(TranslateError::Empty);
@@ -1712,7 +1732,7 @@ pub(crate) fn emit_block_for_run(
         exits: Vec::new(),
         sites: Vec::new(),
         chain_sites: Vec::new(),
-        chaining,
+        links,
     };
     let body = e.words.len();
     let mut terminator = None;
@@ -1763,7 +1783,7 @@ pub(crate) fn emit_block_for_run(
                         .extend(materialize(rd, base.wrapping_add(a.offset.bytes() as u64)));
                 }
             }
-            InstructionClass::Branch(BranchKind::Indirect(_)) if chaining => {
+            InstructionClass::Branch(BranchKind::Indirect(_)) if links.is_some() => {
                 terminator = Some(Terminator::Jump(e.indirect(i)?));
             }
             InstructionClass::Exit(_) | InstructionClass::Branch(BranchKind::Indirect(_)) => {
@@ -1793,19 +1813,21 @@ pub(crate) fn emit_block_for_run(
         Some(t) => t,
         None => Terminator::Fallthrough(e.continuation(guest.next_pc())),
     };
-    if !e.chain_sites.is_empty() {
+    if let Some(links) = links
+        && !e.chain_sites.is_empty()
+    {
         let chain = e.words.len();
         for site in core::mem::take(&mut e.chain_sites) {
             e.words[site] = encode::b(4 * (chain as i64 - site as i64));
         }
-        e.chain_tail(guest.instructions.len() as u32);
+        e.chain_tail(guest.instructions.len() as u32, links);
     }
     let common = e.words.len();
     e.words.extend(common_exit_for(simd));
     for site in core::mem::take(&mut e.sites) {
         e.words[site] = encode::b(4 * (common as i64 - site as i64));
     }
-    let linked_entry = chaining.then(|| {
+    let linked_entry = links.map(|_| {
         let entry = e.words.len();
         e.words.extend([
             encode::ldp(0, 1, SP, 0),
@@ -1910,7 +1932,7 @@ mod inline_pair_tests {
             |pc| (pc.0 == 0x1000).then_some(0xa9bf_7bfd),
         );
         assert_eq!(block.instructions().len(), 1);
-        let translated = emit_block_for_run(&block, false).unwrap();
+        let translated = emit_block_for_run(&block, None).unwrap();
         let words = translated.words();
         let pair = words
             .iter()
@@ -1949,7 +1971,7 @@ mod inline_pair_tests {
             policy,
             |pc| (pc.0 == 0x1000).then_some(word),
         );
-        emit_block_for_run(&block, false).unwrap().words().to_vec()
+        emit_block_for_run(&block, None).unwrap().words().to_vec()
     }
 
     fn emitted(word: u32) -> Vec<u32> {
@@ -2195,7 +2217,7 @@ mod inline_pair_tests {
                 POLICY_UNALIGNED_DZE,
                 |pc| (pc.0 == 0x1000).then_some(word),
             );
-            emit_block_for_run(&b, false).expect("emit inline memory block")
+            emit_block_for_run(&b, None).expect("emit inline memory block")
         };
 
         let assert_tbnz_bit0_targets_slow = |block: &TranslatedBlock, label: &str| {
@@ -2284,8 +2306,8 @@ mod inline_pair_tests {
     /// Go and CPython working sets do not thrash with >60% table misses.
     #[test]
     fn chain_table_holds_at_least_4096_slots_for_language_runtimes() {
-        let bits = core::hint::black_box(frame::CHAIN_INDEX_BITS);
-        let slots = core::hint::black_box(frame::CHAIN_SLOTS);
+        let bits = core::hint::black_box(LinkBits::MOST.get());
+        let slots = 1_usize << bits;
         assert!(
             bits >= 12 && slots >= 4096,
             "chain target table must have at least 4096 slots (got {bits} bits / {slots} slots)",
@@ -2294,7 +2316,7 @@ mod inline_pair_tests {
         let mut seen = std::collections::BTreeSet::new();
         for i in 0..256u64 {
             let pc = 0x6000_174000 + i * 16;
-            seen.insert(frame::chain_slot(pc));
+            seen.insert(LinkBits::MOST.place(pc));
         }
         assert_eq!(
             seen.len(),
@@ -2304,14 +2326,14 @@ mod inline_pair_tests {
     }
 
     /// #4078 Factor #1: soft-a64's direct-mapped chain `TargetTable` must hold
-    /// 65,536 slots (`CHAIN_INDEX_BITS == 16`, matching `AARCH64_RESIDENCY`)
+    /// 65,536 slots (`LinkBits::MOST == 16`, matching the blocks of `CpuBudget::DEFAULT`)
     /// with 16-bit page folding (`CHAIN_PAGE_XOR_SHIFT == 16`) so CPython and
     /// Go's ~80k-block working sets stop thrashing 4K direct-mapped slots, and
     /// emitted `chain_tail` code must encode those exact shift/width constants.
     #[test]
     fn chain_table_holds_65536_slots_and_folds_16bit_pages() {
-        let bits = core::hint::black_box(frame::CHAIN_INDEX_BITS);
-        let slots = core::hint::black_box(frame::CHAIN_SLOTS);
+        let bits = core::hint::black_box(LinkBits::MOST.get());
+        let slots = 1_usize << bits;
         let xor_shift = core::hint::black_box(frame::CHAIN_PAGE_XOR_SHIFT);
         assert!(
             bits >= 16 && slots >= 65_536,
@@ -2325,7 +2347,7 @@ mod inline_pair_tests {
         // 100% collision-free in 65,536 slots (4,096 slots cap at <= 4,096).
         let mut seq_seen = std::collections::BTreeSet::new();
         for i in 0..8192u64 {
-            seq_seen.insert(frame::chain_slot(0x0002_0000 + i * 4));
+            seq_seen.insert(LinkBits::MOST.place(0x0002_0000 + i * 4));
         }
         assert_eq!(
             seq_seen.len(),
@@ -2337,7 +2359,7 @@ mod inline_pair_tests {
         // must fold into 256 distinct slots via `pc >> CHAIN_PAGE_XOR_SHIFT`.
         let mut page_seen = std::collections::BTreeSet::new();
         for page in 0..256u64 {
-            page_seen.insert(frame::chain_slot(0x0010_0100 + (page << 18)));
+            page_seen.insert(LinkBits::MOST.place(0x0010_0100 + (page << 18)));
         }
         assert_eq!(
             page_seen.len(),
@@ -2353,7 +2375,7 @@ mod inline_pair_tests {
             InlineAccessPolicy::DISABLED,
             |pc| (pc.0 == 0x1_0000).then_some(0x1400_0001u32), // b .+4
         );
-        let block = emit_block_for_run(&guest, true).expect("emit chained block");
+        let block = emit_block_for_run(&guest, Some(LinkBits::MOST)).expect("emit chained block");
         let words = block.words();
         assert!(
             words.contains(&encode::eor_lsr(1, 0, 0, 16)),
@@ -2520,7 +2542,7 @@ mod inline_pair_tests {
         );
         assert_eq!(inline_block.instructions().len(), 2);
         assert!(inline_block.terminator().is_none());
-        let translated = emit_block_for_run(&inline_block, false).expect("emit inline DC ZVA");
+        let translated = emit_block_for_run(&inline_block, None).expect("emit inline DC ZVA");
         assert!(translated.has_inline_memory());
         let words = translated.words();
         assert!(words.contains(&encode::ubfx(10, 3, 0, DC_ZVA_BYTES.trailing_zeros())));
@@ -2570,7 +2592,7 @@ mod inline_pair_tests {
                 |pc| words.get((pc.0 - start.0) as usize / 4).copied(),
             );
             assert_eq!(block.window_at(start), copied, "{count} instructions");
-            let made = emit_block_for_run(&block, false).expect("a block, either way");
+            let made = emit_block_for_run(&block, None).expect("a block, either way");
             assert!(matches!(made.exits()[0], BlockExit::Handler(i) if i.pc() == start));
             let whole = if copied { words.len() } else { 1 };
             assert_eq!(block.instructions().len(), whole);

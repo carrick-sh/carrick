@@ -3,25 +3,26 @@
 //! A block is a function with the C calling convention. It gets a frame at the top of a small stack of its own, and
 //! leaves the guest's registers there. The guest can use every register of the host, `SP` included, because the frame
 //! holds the host's.
-use crate::dispatch::{BlockMemory, ChainBudget, ChainExit, ExecuteBlock, ResidentBlock};
+use crate::dispatch::{
+    BlockMemory, ChainBudget, ChainExit, ExecuteBlock, KeptBlock, ResidentBlock,
+};
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter};
+use crate::translate::frame::LinkBits;
 use crate::translate::{BlockExit, BlockFrame, TranslatedBlock, frame};
 use carrick_soft::FrameGpa;
-use carrick_soft::arena::{ArenaCode, ArenaError, CodeArena};
+use carrick_soft::arena::{ArenaCode, ArenaError, CodeArena, Held};
 use carrick_soft::block_cache::{
     CodeBytes, CodeFootprint, TargetRecord, TargetTable, TargetTableBrand,
 };
-use std::sync::Arc;
+use carrick_soft::budget::{CpuBudget, HostBytes};
+use carrick_wire::wrong;
+use core::num::NonZeroU64;
 
 /// Why a block could not be launched on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostError {
     /// The host has no atomic instructions of its own (FEAT_LSE), and the guest's run as they are.
     NoAtomics,
-    /// The executable code buffer could not be mapped.
-    Allocate,
-    /// The block's words could not be published executable.
-    Publish,
 }
 
 /// Bytes of the region host SP points into while a block runs; a host signal
@@ -58,10 +59,9 @@ unsafe impl TargetTableBrand for TargetBrand {
     type Seal = TargetSeal;
 }
 
-type Targets = TargetTable<TargetBrand, Arc<ResidentBlock<HostCode>>, { frame::CHAIN_INDEX_BITS }>;
+type Targets = TargetTable<TargetBrand, Held<ResidentBlock<HostCode>>, { LinkBits::MOST.get() }>;
 
 const _: () = {
-    assert!(Targets::SLOTS == frame::CHAIN_SLOTS);
     assert!(core::mem::size_of::<TargetRecord>() == 16);
     assert!(core::mem::align_of::<TargetRecord>() == 8);
     assert!((1usize << frame::LINK_SHIFT) == 16);
@@ -69,15 +69,17 @@ const _: () = {
     assert!(frame::LINK_ENTRY == 8);
 };
 
+/// So many regimes have links at the same time.
+const REGIMES: usize = 4;
+
 /// Runs translated blocks natively on a Linux arm64 host.
 pub struct HostBlockRunner {
-    /// Executable memory for this runner's blocks. A block's [`HostCode`] keeps
-    /// its slot, and the arena, alive on its own.
-    arena: CodeArena,
+    /// How large each of the tables in `links` is.
+    bits: LinkBits,
     /// Lazily allocated `[regime_slot][el1][simd]` target table banks: up to 4
     /// pooled translation regimes (ASIDs, #4038) × EL0/EL1 (`SVC`/`ERET` drops
     /// zero links) × scalar/SIMD. Each regime slot is allocated only when used.
-    links: [Option<Box<[[Targets; 2]; 2]>>; 4],
+    links: [Option<Box<[[Targets; 2]; 2]>>; REGIMES],
     active_slot: usize,
     /// The engine frame region: the frame is its last element, so everything
     /// below it is headroom for host signal frames.
@@ -85,16 +87,27 @@ pub struct HostBlockRunner {
 }
 
 impl HostBlockRunner {
-    pub fn new() -> Result<Self, HostError> {
+    /// Its tables fit into this budget, and leave most of it for the blocks.
+    pub fn new(budget: CpuBudget) -> Result<Self, HostError> {
         if !std::arch::is_aarch64_feature_detected!("lse") {
             return Err(HostError::NoAtomics);
         }
         let frames = FRAME_REGION_BYTES / core::mem::size_of::<BlockFrame>();
         Ok(Self {
-            arena: CodeArena::new(),
-            links: [const { None }; 4],
+            bits: LinkBits::within(budget),
+            links: [const { None }; REGIMES],
             active_slot: 0,
             region: vec![BlockFrame::default(); frames].into_boxed_slice(),
+        })
+    }
+
+    /// The tables of the active regime, for EL0 and EL1, and for blocks without and with SIMD.
+    fn active_links(&mut self) -> &mut [[Targets; 2]; 2] {
+        let bits = self.bits.get();
+        self.links[self.active_slot].get_or_insert_with(|| {
+            Box::new(core::array::from_fn(|_| {
+                core::array::from_fn(|_| Targets::with_bits(&SEAL, bits))
+            }))
         })
     }
 }
@@ -119,6 +132,14 @@ impl ExecuteBlock for HostBlockRunner {
         true
     }
 
+    fn links(&self) -> LinkBits {
+        self.bits
+    }
+
+    fn table_bytes(&self) -> HostBytes {
+        Targets::bytes(self.bits.get()).times(REGIMES * 2 * 2)
+    }
+
     fn select_chain_slot(&mut self, slot: usize) {
         if slot < self.links.len() {
             self.active_slot = slot;
@@ -138,27 +159,42 @@ impl ExecuteBlock for HostBlockRunner {
         removed
     }
 
-    fn link_block(&mut self, resident: &Arc<ResidentBlock<HostCode>>) -> bool {
+    fn link_block(&mut self, resident: &Held<ResidentBlock<HostCode>>) -> bool {
         let (_, code) = resident.prepared();
         if let Some((pc, entry)) = code.linked
-            && let Some(entry) = core::num::NonZeroU64::new(entry as u64)
+            && let Some(entry) = NonZeroU64::new(entry as u64)
         {
-            let slot_banks = self.links[self.active_slot].get_or_insert_with(|| {
-                Box::new(core::array::from_fn(|_| {
-                    core::array::from_fn(|_| Targets::new(&SEAL))
-                }))
-            });
-            let bank = &mut slot_banks[usize::from(resident.is_el1())][usize::from(code.simd)];
-            let index = frame::chain_slot(pc.0);
+            let index = self.bits.place(pc.0);
+            let el1 = usize::from(resident.is_el1());
+            let bank = &mut self.active_links()[el1][usize::from(code.simd)];
             if bank
                 .owner_at(&SEAL, index)
-                .is_some_and(|owner| Arc::ptr_eq(owner, resident))
+                .is_some_and(|owner| Held::is(owner, resident))
             {
                 return false;
             }
-            bank.link(&SEAL, index, pc.0, entry, Arc::clone(resident))
+            bank.link(&SEAL, index, pc.0, entry, Held::clone(resident))
         } else {
             false
+        }
+    }
+
+    fn forget(&mut self, gone: &Held<ResidentBlock<HostCode>>) {
+        let (_, code) = gone.prepared();
+        let Some((pc, entry)) = code.linked else {
+            return;
+        };
+        let Some(entry) = NonZeroU64::new(entry as u64) else {
+            return;
+        };
+        if wrong!(LinksKeepBlocks) {
+            return;
+        }
+        // It has one place in each table, and only blocks of its own kind are in the same ones.
+        let index = self.bits.place(pc.0);
+        for regime in self.links.iter_mut().flatten() {
+            let bank = &mut regime[usize::from(gone.is_el1())][usize::from(code.simd)];
+            bank.unlink_if(&SEAL, index, pc.0, entry);
         }
     }
 
@@ -178,7 +214,12 @@ impl ExecuteBlock for HostBlockRunner {
         removed
     }
 
-    fn prepare(&mut self, block: &TranslatedBlock) -> Result<HostCode, HostError> {
+    fn prepare(
+        &mut self,
+        block: &TranslatedBlock,
+        arena: &CodeArena,
+        most: HostBytes,
+    ) -> Result<HostCode, ArenaError> {
         let words = block.words();
         // SAFETY: the initialized u32 slice contains contiguous little-endian
         // instructions. The byte slice borrows exactly the same storage.
@@ -186,10 +227,7 @@ impl ExecuteBlock for HostBlockRunner {
             unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) };
         // One `pwrite` into a shared region and the cache maintenance for
         // these bytes: no mapping is created or re-protected per block.
-        let mapping = self.arena.publish(bytes).map_err(|refused| match refused {
-            ArenaError::Publish => HostError::Publish,
-            ArenaError::Size | ArenaError::Allocate => HostError::Allocate,
-        })?;
+        let mapping = arena.publish_within(bytes, most)?;
         let entry = mapping.entry() as usize;
         Ok(HostCode {
             mapping,
@@ -203,7 +241,7 @@ impl ExecuteBlock for HostBlockRunner {
 
     fn execute(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &HostCode,
         cpu: &mut CpuState,
     ) -> Result<usize, HostError> {
@@ -212,7 +250,7 @@ impl ExecuteBlock for HostBlockRunner {
 
     fn execute_with_memory(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &HostCode,
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
@@ -222,7 +260,7 @@ impl ExecuteBlock for HostBlockRunner {
 
     fn execute_chain(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &HostCode,
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
@@ -235,7 +273,7 @@ impl ExecuteBlock for HostBlockRunner {
 impl HostBlockRunner {
     fn launch(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &HostCode,
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
@@ -243,12 +281,11 @@ impl HostBlockRunner {
     ) -> ChainExit<HostCode> {
         let top = self.region.len() - 1;
         let el1 = cpu.pstate.el == ExceptionLevel::El1;
-        let slot_banks = self.links[self.active_slot].get_or_insert_with(|| {
-            Box::new(core::array::from_fn(|_| {
-                core::array::from_fn(|_| Targets::new(&SEAL))
-            }))
-        });
-        let bank = &slot_banks[usize::from(el1)][usize::from(code.simd)];
+        self.active_links();
+        let Some(banks) = &self.links[self.active_slot] else {
+            unreachable!("they are there now")
+        };
+        let bank = &banks[usize::from(el1)][usize::from(code.simd)];
         self.region[top].load_from_for(cpu, code.simd);
         let slots = &mut self.region[top].slots;
         let mut remaining = 0;
@@ -304,10 +341,10 @@ impl HostBlockRunner {
             let target = slots[frame::CHAIN_TARGET as usize / 8];
             let final_block = last.as_ref().map_or(block, |last| last.prepared().0);
             let table_miss = matches!(
-                final_block.exits().get(index as usize),
+                final_block.exit(index as usize),
                 Some(BlockExit::Continue(_) | BlockExit::Indirect)
             ) && !bank
-                .record_at(&SEAL, frame::chain_slot(target))
+                .record_at(&SEAL, self.bits.place(target))
                 .is_some_and(|record| record.tag() == target && record.entry() != 0);
             slots[frame::CHAIN_TABLE as usize / 8] = 0;
             slots[frame::CHAIN_PENDING as usize / 8] = 0;

@@ -10,6 +10,8 @@ use crate::state::{
     CpuState, ExceptionLevel, InterruptMasks, ProgramCounter, Pstate, StackSelect,
     SystemAccessException, VirtualAddress,
 };
+use core::sync::atomic::{Ordering::Acquire, fence};
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Syndrome(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +162,9 @@ pub fn syndrome(exception: Exception, origin: ExceptionLevel) -> Syndrome {
 /// switching to EL1h. SVC saves next PC; abort/BRK/IRQ save restart PC.
 /// HVC is Carrick's typed provider boundary, preserving saved EL1 syndrome.
 pub fn take_exception(cpu: &mut CpuState, exception: Exception) -> ExceptionOutcome {
+    // As for `ISB`, in `handler`: whatever the guest has loaded, such as a flag that says "the code is new", comes before
+    // the dispatcher's load of `code_epoch`. It pairs with the `IC` that raised that count before the flag was stored.
+    fence(Acquire);
     let exception =
         if matches!(exception, Exception::Hvc(_)) && cpu.pstate.el == ExceptionLevel::El0 {
             Exception::Unknown
@@ -227,6 +232,8 @@ pub fn eret(cpu: &mut CpuState) -> Result<(), ReturnError> {
     if cpu.pstate.el == ExceptionLevel::El0 {
         return Err(ReturnError::UndefinedAtEl0);
     }
+    // The same pair as in `take_exception`: the guest's loads come before the dispatcher's load of `code_epoch`.
+    fence(Acquire);
     if let Some(pstate) = Pstate::restore(cpu.el1.spsr) {
         cpu.pstate = pstate;
     } else {

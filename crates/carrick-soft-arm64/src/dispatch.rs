@@ -15,17 +15,20 @@ use crate::mmu::{
 };
 use crate::physical_tlb::PhysicalTlb;
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
+use crate::translate::frame::LinkBits;
 use crate::translate::{
     BlockExit, BlockLimits, CODE_PAGE_BYTES, ExitReason, GuestInstruction, InlineAccessPolicy,
     InstructionClass, Terminator, TranslateError, TranslatedBlock, emit_block_for_run,
     is_load_exclusive, is_store_exclusive, split_block_for_run,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
+use carrick_soft::arena::{ArenaError, CodeArena, Held, Placed};
 use carrick_soft::block_cache::{
-    BlockCache, BlockCacheL1Stats, CHAIN_QUANTUM, CodeBytes, CodeFootprint, DEFAULT_REGIME_SLOTS,
-    RegimeChainGeneration, RegimeChainState, RegimeChainTransition, ResidencyBudget,
-    ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
+    BlockCache, BlockCacheL1Stats, CHAIN_QUANTUM, CodeFootprint, DEFAULT_REGIME_SLOTS, Kept,
+    RegimeChainGeneration, RegimeChainState, RegimeChainTransition, ResidencyCensus, SlotMask,
+    block_cache_l1_hash,
 };
+use carrick_soft::budget::{CpuBudget, HostBytes};
 use carrick_soft::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_soft::{
     FrameGpa, GuestVa, InlineReadLease, InlineReadTlbStorage, InlineWriteLease,
@@ -33,7 +36,6 @@ use carrick_soft::{
 };
 use carrick_wire::{Gpa, wrong};
 use core::fmt;
-use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Sealed, permission-checked direct-mapped inline TLB views, borrowed for one
@@ -143,7 +145,7 @@ pub struct ChainBudget<'a> {
 /// retired their entire blocks and spent one step apiece.
 pub struct ChainExit<C> {
     pub exit: usize,
-    pub last: Option<Arc<ResidentBlock<C>>>,
+    pub last: Option<Held<ResidentBlock<C>>>,
     pub preceding_blocks: u64,
     pub preceding_instructions: u64,
     pub indirect_target: ProgramCounter,
@@ -170,7 +172,7 @@ impl<C> ChainExit<C> {
 /// The implementation owns executable memory; this crate never executes it.
 pub trait ExecuteBlock {
     type Error;
-    /// Its footprint is charged to the owner's [`ResidencyBudget`].
+    /// Whatever it takes lies in the CPU's arena, where it counts.
     type Code: CodeFootprint;
 
     /// Whether the dispatcher may keep prepared blocks resident.
@@ -191,7 +193,7 @@ pub trait ExecuteBlock {
 
     fn execute_with_memory(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &Self::Code,
         cpu: &mut CpuState,
         _memory: BlockMemory<'_>,
@@ -201,6 +203,16 @@ pub trait ExecuteBlock {
 
     fn chain_blocks(&self) -> bool {
         false
+    }
+
+    /// How large its tables of links are.
+    fn links(&self) -> LinkBits {
+        LinkBits::MOST
+    }
+
+    /// What those tables take of the host's memory at most. It never changes.
+    fn table_bytes(&self) -> HostBytes {
+        HostBytes::default()
     }
 
     /// Select the active pooled translation-regime slot (`0..4`) for subsequent
@@ -218,9 +230,13 @@ pub trait ExecuteBlock {
     /// translation and code generation. All admitted links share the currently
     /// selected regime slot.
     /// Returns `true` when a new or updated link record was written.
-    fn link_block(&mut self, _resident: &Arc<ResidentBlock<Self::Code>>) -> bool {
+    fn link_block(&mut self, _resident: &Held<ResidentBlock<Self::Code>>) -> bool {
         false
     }
+
+    /// The CPU doesn't keep this block any longer. Whoever has a link to it still holds it, and then its memory isn't free.
+    /// So every such link goes.
+    fn forget(&mut self, _gone: &Held<ResidentBlock<Self::Code>>) {}
 
     /// Revoke links to a frame, or all links at a regime or TLBI boundary.
     /// Returns `true` when at least one occupied link record was removed.
@@ -230,7 +246,7 @@ pub trait ExecuteBlock {
 
     fn execute_chain(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &Self::Code,
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
@@ -240,13 +256,19 @@ pub trait ExecuteBlock {
         Ok(ChainExit::single(exit, cpu.pc))
     }
 
-    fn prepare(&mut self, block: &TranslatedBlock) -> Result<Self::Code, Self::Error>;
+    /// Puts the code into `arena`, if the arena takes no more than `most` then.
+    fn prepare(
+        &mut self,
+        block: &TranslatedBlock,
+        arena: &CodeArena,
+        most: HostBytes,
+    ) -> Result<Self::Code, ArenaError>;
 
     /// Run the code prepared for `block`, update `cpu` on success, and return the
     /// index into the block's exit table.
     fn execute(
         &mut self,
-        block: &TranslatedBlock,
+        block: &KeptBlock,
         code: &Self::Code,
         cpu: &mut CpuState,
     ) -> Result<usize, Self::Error>;
@@ -270,6 +292,8 @@ pub enum Stop<E> {
     Budget,
     /// The first word of a block could not be fetched.
     Fetch(VirtualAddress),
+    /// The engine can't walk the guest's page tables for the next instruction.
+    Tables(Stage1Error),
     /// A handler event the dispatcher does not absorb, at the instruction's PC.
     Event {
         instruction: GuestInstruction,
@@ -278,6 +302,8 @@ pub enum Stop<E> {
     Translate(TranslateError),
     /// The host launch failed, or returned an exit index outside the table.
     Execute(E),
+    /// There is no room for a block, even without any other.
+    NoRoom(ArenaError),
     BadExit(usize),
 }
 
@@ -370,6 +396,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
             Stop::SgiSent => write!(f, "stops to route an SGI to another PE"),
             Stop::Budget => write!(f, "stops at the block budget"),
             Stop::Fetch(a) => write!(f, "fails at: instruction fetch from {:#x}", a.0),
+            Stop::Tables(refused) => write!(f, "fails at: page tables: {refused:?}"),
             Stop::Event {
                 instruction: i,
                 event: Event::MmuEnable { value },
@@ -404,6 +431,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
             ),
             Stop::Translate(e) => write!(f, "fails at: translation {e:?}"),
             Stop::Execute(ref e) => write!(f, "fails at: host launch {e:?}"),
+            Stop::NoRoom(refused) => write!(f, "fails at: room for a block: {refused:?}"),
             Stop::BadExit(i) => write!(f, "fails at: exit index {i} outside the block"),
         }
     }
@@ -457,7 +485,7 @@ fn read_word(memory: &mut impl GuestMemory, pa: Gpa) -> Result<u32, MemoryFault>
     Ok(u32::from_le_bytes(bytes))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct BlockKey {
     pc: u64,
     registers: Stage1Registers,
@@ -480,10 +508,78 @@ struct CodeIdentity {
     generation: CodeGeneration,
 }
 
+/// One of a block's exits.
+#[derive(Clone, Copy)]
+struct KeptExit {
+    exit: BlockExit,
+    /// The instruction that it stops at is the first one of an exclusive window.
+    opens_window: bool,
+}
+
+/// What is left of a block once it has been translated, besides its code.
+pub struct KeptBlock {
+    start: ProgramCounter,
+    instructions: usize,
+    terminator: Terminator,
+    inline_memory: bool,
+    exits: Placed<[KeptExit]>,
+}
+
+impl KeptBlock {
+    fn new(
+        block: &TranslatedBlock,
+        arena: &CodeArena,
+        most: HostBytes,
+    ) -> Result<KeptBlock, ArenaError> {
+        let guest = block.guest();
+        let exits = block.exits().iter().map(|&exit| KeptExit {
+            exit,
+            opens_window: matches!(exit, BlockExit::Handler(i) if guest.window_at(i.pc())),
+        });
+        let exits: Vec<KeptExit> = exits.collect();
+        Ok(KeptBlock {
+            start: guest.start(),
+            instructions: guest.instructions().len(),
+            terminator: block.terminator(),
+            inline_memory: block.has_inline_memory(),
+            exits: arena.place(&exits, most)?,
+        })
+    }
+    pub fn start(&self) -> ProgramCounter {
+        self.start
+    }
+    /// How many it has.
+    pub fn instructions(&self) -> u64 {
+        self.instructions as u64
+    }
+    pub fn exit(&self, index: usize) -> Option<BlockExit> {
+        self.exits.get(index).map(|kept| kept.exit)
+    }
+}
+
+/// Finds room for something in the arena: `take` does so if the arena takes no more than it says then. If there is none
+/// within the budget, other blocks go.
+fn find_room<X: ExecuteBlock, T>(
+    blocks: &mut BlockCache<BlockKey, Held<ResidentBlock<X::Code>>>,
+    executor: &mut X,
+    (arena, most): (&CodeArena, HostBytes),
+    mut take: impl FnMut(&mut X, &CodeArena, HostBytes) -> Result<T, ArenaError>,
+) -> Result<T, ArenaError> {
+    loop {
+        match take(executor, arena, most) {
+            Err(ArenaError::Full) => {
+                let gone = blocks.evict_one().ok_or(ArenaError::Full)?;
+                executor.forget(&gone);
+            }
+            done => return done,
+        }
+    }
+}
+
 pub struct ResidentBlock<C> {
     identity: CodeIdentity,
     el1: bool,
-    prepared: (TranslatedBlock, C),
+    prepared: (KeptBlock, C),
 }
 
 impl<C> ResidentBlock<C> {
@@ -497,7 +593,7 @@ impl<C> ResidentBlock<C> {
         self.el1
     }
 
-    pub fn prepared(&self) -> (&TranslatedBlock, &C) {
+    pub fn prepared(&self) -> (&KeptBlock, &C) {
         (&self.prepared.0, &self.prepared.1)
     }
 }
@@ -509,17 +605,6 @@ struct CacheContext {
     chaining: bool,
     inline_memory: bool,
 }
-
-/// The AArch64 soft CPU's resident code budget (#2717, #4078). Sized to
-/// 65,536 blocks (matching `X86_RESIDENCY` from #3863) and 128 MiB of code so
-/// CPython's ~78k-block working set stays resident instead of thrashing
-/// millions of block re-decodes and JIT publications. On the arm64 host each
-/// block owns one slot of its runner's shared code arena (#3710) and the byte
-/// budget counts that slot, the block's code rounded up to a cache line.
-pub const AARCH64_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
-    ResidentBlocks::new(NonZeroUsize::new(64 * 1024).unwrap()),
-    CodeBytes::new(128 << 20),
-);
 
 type InlineRegimeKey = (Stage1Registers, PermissionMode, PermissionMode);
 
@@ -681,7 +766,7 @@ fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> TlbiScope {
 
 struct DispatchState<C> {
     context: Option<CacheContext>,
-    blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
+    blocks: BlockCache<BlockKey, Held<ResidentBlock<C>>>,
     tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
     tlb_epoch: Option<(MachineId, u64)>,
     /// Shared multi-regime chain-lifecycle state machine (`carrick-soft`)
@@ -721,6 +806,11 @@ impl InlineBankPoolState {
 /// or TLB-generation change invalidates immediately, and `0` fails closed.
 pub struct DispatchCache<C> {
     state: DispatchState<C>,
+    /// Where the blocks are, with all that belongs to them.
+    arena: CodeArena,
+    budget: CpuBudget,
+    /// What the tables for translated code take of the host's memory, without the executor's. They never grow.
+    tables: HostBytes,
     /// Pooled `[regime_slot][el1]` direct-mapped inline RAM banks so up to 4
     /// active ASIDs × EL0/EL1 (`SVC`/`ERET`) keep their hot pages resident.
     inline_banks: [[InlineBankStorage; 2]; A64_REGIME_SLOTS],
@@ -728,24 +818,36 @@ pub struct DispatchCache<C> {
 
 impl<C> Default for DispatchCache<C> {
     fn default() -> Self {
-        Self::new(AARCH64_RESIDENCY)
+        Self::new(CpuBudget::DEFAULT)
     }
 }
 
 impl<C> DispatchCache<C> {
-    pub fn new(budget: ResidencyBudget) -> Self {
+    pub fn new(budget: CpuBudget) -> Self {
+        let blocks = BlockCache::new(budget.residency());
         Self {
+            tables: blocks.bytes().plus(budget.for_pages(A64_REGIME_SLOTS)),
+            budget,
+            arena: CodeArena::new(),
             state: DispatchState {
                 context: None,
-                blocks: BlockCache::new(budget),
+                blocks,
                 tlb: PhysicalTlb::default(),
                 tlb_epoch: None,
-                chain_state: RegimeChainState::new(VaMatch::Low56),
+                chain_state: RegimeChainState::new(VaMatch::Low56, budget.pages(A64_REGIME_SLOTS)),
             },
             inline_banks: core::array::from_fn(|_| {
                 [InlineBankStorage::new(), InlineBankStorage::new()]
             }),
         }
+    }
+
+    /// All of the host's memory that translated code takes now, without the executor's tables. With them it stays within the
+    /// budget. Two things aren't in it: what the CPU has anyway, such as its TLB, and what it needs for a moment while it
+    /// translates one block.
+    #[must_use]
+    pub fn translation_bytes(&self) -> HostBytes {
+        self.tables.plus(self.arena.bytes())
     }
 
     /// Resident code now, and its high-water mark.
@@ -1137,6 +1239,11 @@ pub fn run<'ram, X: ExecuteBlock>(
     dispatch_cache: &mut DispatchCache<X::Code>,
 ) -> Report<X::Error> {
     let state = &mut dispatch_cache.state;
+    let taken = dispatch_cache.tables.plus(executor.table_bytes());
+    let room = (
+        &dispatch_cache.arena,
+        dispatch_cache.budget.bytes().less(taken),
+    );
     // Dropping these leases clears every address that this run has borrowed.
     let mut inline_banks = (dispatch_cache.inline_banks)
         .each_mut()
@@ -1280,7 +1387,7 @@ pub fn run<'ram, X: ExecuteBlock>(
                 }
                 None => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
             },
-            Err(_) => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
+            Err(refused) => break Stop::Tables(refused),
         };
         let key = BlockKey::for_cpu(cpu);
         let mut active_handle = None;
@@ -1350,12 +1457,11 @@ pub fn run<'ram, X: ExecuteBlock>(
         {
             (Some(resident), resident.prepared())
         } else {
-            if chaining
-                && !can_persist
-                && let Some(stale) = cached
-                && executor.unlink(Some(stale.identity.frame))
-            {
-                work.chain.record_link_drop(Some(LinkDropCause::Code));
+            if let Some(stale) = cached {
+                if chaining && !can_persist && executor.unlink(Some(stale.identity.frame)) {
+                    work.chain.record_link_drop(Some(LinkDropCause::Code));
+                }
+                executor.forget(stale);
             }
             let Ok(first) = read_word(memory, pa) else {
                 break Stop::Fetch(VirtualAddress(cpu.pc.0));
@@ -1375,15 +1481,23 @@ pub fn run<'ram, X: ExecuteBlock>(
             });
             work.decoded_blocks += 1;
             work.emitted_blocks += 1;
-            let block = match emit_block_for_run(&guest, chaining) {
+            let block = match emit_block_for_run(&guest, chaining.then(|| executor.links())) {
                 Ok(block) => block,
                 Err(error) => break Stop::Translate(error),
             };
-            let executable = match executor.prepare(&block) {
-                Ok(code) => code,
-                Err(error) => break Stop::Execute(error),
+            let kept = find_room(cache, executor, room, |_, arena, most| {
+                KeptBlock::new(&block, arena, most)
+            });
+            let prepared = kept.and_then(|kept| {
+                let code = find_room(cache, executor, room, |executor, arena, most| {
+                    executor.prepare(&block, arena, most)
+                })?;
+                Ok((kept, code))
+            });
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(refused) => break Stop::NoRoom(refused),
             };
-            let prepared = (block, executable);
             // The version from before the fetch: one read now could
             // belong to words that another CPU wrote since (#4397's bug 1).
             if wrong!(LateVersion) {
@@ -1396,17 +1510,26 @@ pub fn run<'ram, X: ExecuteBlock>(
             let tag = if wrong!(LateVersion) { after } else { code };
             let identity = tag.filter(|_| fetched_whole_block);
             if let Some(identity) = identity {
-                let bytes = prepared.1.code_bytes();
-                let resident = cache.insert_hashed(
-                    key,
-                    key_hash,
-                    Arc::new(ResidentBlock {
-                        identity,
-                        el1: key.el1,
-                        prepared,
-                    }),
-                    bytes,
-                );
+                let place = find_room(cache, executor, room, |_, arena, most| {
+                    arena.room_to_hold(most)
+                });
+                let place = match place {
+                    Ok(place) => place,
+                    Err(refused) => break Stop::NoRoom(refused),
+                };
+                while let Some(gone) = cache.evict_for(&key) {
+                    executor.forget(&gone);
+                }
+                let code = prepared.1.code_bytes();
+                let exits = Placed::slot_bytes(&prepared.0.exits);
+                let resident = place.put(ResidentBlock {
+                    identity,
+                    el1: key.el1,
+                    prepared,
+                });
+                let beside = exits + Held::slot_bytes(&resident);
+                let kept = Kept { code, beside };
+                let resident = cache.insert_hashed(key, key_hash, resident, kept);
                 (Some(resident), resident.prepared())
             } else {
                 uncached = prepared;
@@ -1426,13 +1549,13 @@ pub fn run<'ram, X: ExecuteBlock>(
         work.dispatches += 1;
         // Every successor inherits these loans. The memory owner refuses
         // writable loans to all tracked code, including other linked pages.
-        let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
+        let chain_exit = chaining && !matches!(block.terminator, Terminator::Handler(_));
         // The steps this launch was given, and whether the chain quantum
         // (not the run budget) set them.
         let mut launch_steps = 1;
         let mut launch_quantum_bound = false;
         let inline_ram =
-            if block.has_inline_memory() || (chain_exit && inline_memory && mmu::enabled(cpu)) {
+            if block.inline_memory || (chain_exit && inline_memory && mmu::enabled(cpu)) {
                 memory.inline_ram(cpu, resident.is_some(), monitor)
             } else {
                 BlockMemory::default()
@@ -1485,7 +1608,7 @@ pub fn run<'ram, X: ExecuteBlock>(
         }
         let block = result.last.as_ref().map_or(block, |last| last.prepared().0);
         let index = result.exit;
-        let Some(exit) = block.exits().get(index).copied() else {
+        let Some(&KeptExit { exit, opens_window }) = block.exits.get(index) else {
             break Stop::BadExit(index);
         };
         work.executed_blocks += 1;
@@ -1496,7 +1619,7 @@ pub fn run<'ram, X: ExecuteBlock>(
         {
             work.quantum_exits += 1;
         }
-        let instructions = block.guest().instructions().len() as u64;
+        let instructions = block.instructions();
         match exit {
             BlockExit::Continue(pc) => {
                 work.retired_instructions += instructions;
@@ -1508,10 +1631,10 @@ pub fn run<'ram, X: ExecuteBlock>(
             }
             BlockExit::Handler(i) => {
                 // The generated block retires the prefix before the handler.
-                work.retired_instructions += i.pc().0.wrapping_sub(block.guest().start().0) / 4;
+                work.retired_instructions += i.pc().0.wrapping_sub(block.start.0) / 4;
                 if native_atomics
                     && !monitor.whole_window
-                    && block.guest().window_at(i.pc())
+                    && opens_window
                     && let crate::Instruction::AtomicTransfer(t) = i.instruction()
                 {
                     // The load didn't run. Lend its page for writing (the
@@ -1795,6 +1918,9 @@ mod tests {
     use crate::{
         AddSubtract, ArithmeticOperand, Branch, Condition, Instruction, MoveWideOperation,
     };
+    use alloc::sync::Arc;
+    use carrick_soft::block_cache::CodeBytes;
+    use carrick_soft::budget::TranslationBudget;
     use std::collections::BTreeMap;
 
     struct GuestSemantics;
@@ -1814,17 +1940,28 @@ mod tests {
         }
     }
 
+    impl CodeFootprint for TranslatedBlock {
+        fn code_bytes(&self) -> CodeBytes {
+            CodeBytes::new(size_of_val(self.words()))
+        }
+    }
+
     impl ExecuteBlock for GuestSemantics {
         type Error = &'static str;
-        type Code = ();
-        fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
-            Ok(())
+        type Code = TranslatedBlock;
+        fn prepare(
+            &mut self,
+            block: &TranslatedBlock,
+            _: &CodeArena,
+            _: HostBytes,
+        ) -> Result<TranslatedBlock, ArenaError> {
+            Ok(block.clone())
         }
 
         fn execute(
             &mut self,
+            _: &KeptBlock,
             block: &TranslatedBlock,
-            _: &(),
             cpu: &mut CpuState,
         ) -> Result<usize, &'static str> {
             let mut frame = BlockFrame::from_cpu(cpu);
@@ -1894,11 +2031,16 @@ mod tests {
     impl ExecuteBlock for WrongExit {
         type Error = ();
         type Code = ();
-        fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), ()> {
+        fn prepare(
+            &mut self,
+            _: &TranslatedBlock,
+            _: &CodeArena,
+            _: HostBytes,
+        ) -> Result<(), ArenaError> {
             Ok(())
         }
-        fn execute(&mut self, b: &TranslatedBlock, _: &(), _: &mut CpuState) -> Result<usize, ()> {
-            Ok(b.exits().len())
+        fn execute(&mut self, b: &KeptBlock, _: &(), _: &mut CpuState) -> Result<usize, ()> {
+            Ok(b.exits.len())
         }
     }
 
@@ -1953,7 +2095,7 @@ mod tests {
         limits: BlockLimits,
         budget: u64,
     ) -> Report<X::Error> {
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         run(
             cpu,
             monitor,
@@ -2811,14 +2953,14 @@ mod tests {
 
     impl ExecuteBlock for SelfLoopChain {
         type Error = &'static str;
-        type Code = ();
+        type Code = TranslatedBlock;
 
         fn chain_blocks(&self) -> bool {
             true
         }
 
-        fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
-            self.linked.insert(resident.prepared().0.guest().start().0)
+        fn link_block(&mut self, resident: &Held<ResidentBlock<TranslatedBlock>>) -> bool {
+            self.linked.insert(resident.prepared().0.start().0)
         }
 
         fn unlink(&mut self, _frame: Option<FrameGpa>) -> bool {
@@ -2827,14 +2969,19 @@ mod tests {
             had
         }
 
-        fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
-            Ok(())
+        fn prepare(
+            &mut self,
+            block: &TranslatedBlock,
+            _: &CodeArena,
+            _: HostBytes,
+        ) -> Result<TranslatedBlock, ArenaError> {
+            Ok(block.clone())
         }
 
         fn execute(
             &mut self,
-            block: &TranslatedBlock,
-            code: &(),
+            block: &KeptBlock,
+            code: &TranslatedBlock,
             cpu: &mut CpuState,
         ) -> Result<usize, Self::Error> {
             GuestSemantics.execute(block, code, cpu)
@@ -2842,15 +2989,15 @@ mod tests {
 
         fn execute_chain(
             &mut self,
-            block: &TranslatedBlock,
-            code: &(),
+            block: &KeptBlock,
+            code: &TranslatedBlock,
             cpu: &mut CpuState,
             _memory: BlockMemory<'_>,
             budget: ChainBudget<'_>,
-        ) -> Result<ChainExit<()>, Self::Error> {
+        ) -> Result<ChainExit<TranslatedBlock>, Self::Error> {
             self.granted.push(budget.steps);
-            let start = block.guest().start().0;
-            let len = block.guest().instructions().len() as u64;
+            let start = block.start().0;
+            let len = block.instructions();
             let mut out = ChainExit::single(0, cpu.pc);
             let mut ran = 0;
             loop {
@@ -2863,9 +3010,7 @@ mod tests {
                     request(control);
                 }
                 out.exit = exit;
-                let Some(crate::translate::BlockExit::Continue(target)) =
-                    block.exits().get(exit).copied()
-                else {
+                let Some(crate::translate::BlockExit::Continue(target)) = block.exit(exit) else {
                     break;
                 };
                 cpu.pc = target;
@@ -2969,7 +3114,7 @@ mod tests {
                 BlockLimits::default(),
                 BUDGET,
                 &control,
-                &mut DispatchCache::new(AARCH64_RESIDENCY),
+                &mut DispatchCache::new(CpuBudget::DEFAULT),
             );
             assert_eq!(exec.granted, [CHAIN_QUANTUM]);
             assert_eq!(xreg(&cpu, 5), AT, "the chain stopped at the next link");
@@ -3002,14 +3147,14 @@ mod tests {
 
         impl ExecuteBlock for ChainRecording {
             type Error = &'static str;
-            type Code = ();
+            type Code = TranslatedBlock;
 
             fn chain_blocks(&self) -> bool {
                 true
             }
 
-            fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
-                self.linked.insert(resident.prepared().0.guest().start().0)
+            fn link_block(&mut self, resident: &Held<ResidentBlock<TranslatedBlock>>) -> bool {
+                self.linked.insert(resident.prepared().0.start().0)
             }
 
             fn unlink(&mut self, _frame: Option<FrameGpa>) -> bool {
@@ -3018,14 +3163,19 @@ mod tests {
                 had
             }
 
-            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
-                Ok(())
+            fn prepare(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &CodeArena,
+                _: HostBytes,
+            ) -> Result<TranslatedBlock, ArenaError> {
+                Ok(block.clone())
             }
 
             fn execute(
                 &mut self,
-                block: &TranslatedBlock,
-                code: &(),
+                block: &KeptBlock,
+                code: &TranslatedBlock,
                 cpu: &mut CpuState,
             ) -> Result<usize, Self::Error> {
                 GuestSemantics.execute(block, code, cpu)
@@ -3033,17 +3183,15 @@ mod tests {
 
             fn execute_chain(
                 &mut self,
-                block: &TranslatedBlock,
-                code: &(),
+                block: &KeptBlock,
+                code: &TranslatedBlock,
                 cpu: &mut CpuState,
                 _memory: BlockMemory<'_>,
                 budget: ChainBudget<'_>,
-            ) -> Result<ChainExit<()>, Self::Error> {
+            ) -> Result<ChainExit<TranslatedBlock>, Self::Error> {
                 let exit = GuestSemantics.execute(block, code, cpu)?;
                 let mut out = ChainExit::single(exit, cpu.pc);
-                if let Some(crate::translate::BlockExit::Continue(target)) =
-                    block.exits().get(exit).copied()
-                {
+                if let Some(crate::translate::BlockExit::Continue(target)) = block.exit(exit) {
                     if self.linked.contains(&target.0) && budget.steps > 1 {
                         out.preceding_blocks = 1;
                     } else {
@@ -3095,7 +3243,7 @@ mod tests {
         let mut exec = ChainRecording {
             linked: std::collections::BTreeSet::new(),
         };
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         let control = RunControl::default();
         let report = run(
             &mut cpu,
@@ -3141,10 +3289,10 @@ mod tests {
 
     /// Follows links by PC, as translated code does.
     #[derive(Default)]
-    struct Follows(BTreeMap<u64, Arc<ResidentBlock<()>>>);
+    struct Follows(BTreeMap<u64, Held<ResidentBlock<TranslatedBlock>>>);
     impl ExecuteBlock for Follows {
         type Error = &'static str;
-        type Code = ();
+        type Code = TranslatedBlock;
         fn retain_blocks(&self) -> bool {
             true
         }
@@ -3154,10 +3302,13 @@ mod tests {
         fn chain_blocks(&self) -> bool {
             true
         }
-        fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
-            let pc = resident.prepared().0.guest().start().0;
+        fn link_block(&mut self, resident: &Held<ResidentBlock<TranslatedBlock>>) -> bool {
+            let pc = resident.prepared().0.start().0;
             let before = self.0.insert(pc, resident.clone());
-            before.is_none_or(|before| !Arc::ptr_eq(&before, resident))
+            before.is_none_or(|before| !Held::is(&before, resident))
+        }
+        fn forget(&mut self, gone: &Held<ResidentBlock<TranslatedBlock>>) {
+            self.0.retain(|_, block| !Held::is(block, gone));
         }
         fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
             let before = self.0.len();
@@ -3165,29 +3316,34 @@ mod tests {
                 .retain(|_, block| frame.is_some_and(|frame| block.frame() != frame));
             self.0.len() != before
         }
-        fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
-            Ok(())
+        fn prepare(
+            &mut self,
+            block: &TranslatedBlock,
+            _: &CodeArena,
+            _: HostBytes,
+        ) -> Result<TranslatedBlock, ArenaError> {
+            Ok(block.clone())
         }
         fn execute(
             &mut self,
-            block: &TranslatedBlock,
-            code: &(),
+            block: &KeptBlock,
+            code: &TranslatedBlock,
             cpu: &mut CpuState,
         ) -> Result<usize, Self::Error> {
             GuestSemantics.execute(block, code, cpu)
         }
         fn execute_chain(
             &mut self,
-            block: &TranslatedBlock,
-            code: &(),
+            block: &KeptBlock,
+            code: &TranslatedBlock,
             cpu: &mut CpuState,
             _: BlockMemory<'_>,
             budget: ChainBudget<'_>,
-        ) -> Result<ChainExit<()>, Self::Error> {
+        ) -> Result<ChainExit<TranslatedBlock>, Self::Error> {
             let mut end = ChainExit::single(self.execute(block, code, cpu)?, cpu.pc);
             loop {
                 let now = end.last.as_ref().map_or(block, |last| last.prepared().0);
-                let Some(BlockExit::Continue(to)) = now.exits().get(end.exit).copied() else {
+                let Some(BlockExit::Continue(to)) = now.exit(end.exit) else {
                     return Ok(end);
                 };
                 let Some(next) = self.0.get(&to.0).cloned() else {
@@ -3198,8 +3354,8 @@ mod tests {
                     return Ok(end);
                 }
                 end.preceding_blocks += 1;
-                end.preceding_instructions += now.guest().instructions().len() as u64;
-                end.exit = GuestSemantics.execute(next.prepared().0, &(), cpu)?;
+                end.preceding_instructions += now.instructions();
+                end.exit = self.execute(next.prepared().0, next.prepared().1, cpu)?;
                 end.last = Some(next);
             }
         }
@@ -3244,7 +3400,34 @@ mod tests {
     fn shared(base: u64) -> Shared {
         let ram = carrick_machine::GuestRam::new(Gpa(base), 2 << 20).unwrap();
         let images = carrick_machine::Images::after(base + (2 << 20), 1 << 36).unwrap();
-        Shared::new(Arc::new(ram), images, 2)
+        let two = carrick_machine::CpuCount::new(2).unwrap();
+        Shared::new(Arc::new(ram), images, two, TranslationBudget::DEFAULT).unwrap()
+    }
+
+    /// Nothing stops the host while a CPU has stopped the others. What it stores between the two halves must stay.
+    #[test]
+    fn a_host_write_breaks_an_exclusive_window() {
+        const AT: u64 = 4 << 30;
+        let shared = shared(AT);
+        let shape = ExclusiveShape::Scalar(AtomicWidth::U64);
+        let order = AtomicOrdering::Relaxed;
+        for host_writes in [false, true] {
+            let mut memory = Memory::new(&shared, 0);
+            memory.stop_others();
+            let at = VirtualAddress(AT);
+            let old = memory.exclusive_load(at, shape, order).unwrap();
+            let bytes = shared.ram().bytes(Gpa(AT), 8).unwrap();
+            if host_writes {
+                bytes.write(0, &7_u64).unwrap();
+                shared.ram().wrote(Gpa(AT), 8);
+            }
+            assert_ne!(old, ExclusiveValue::Scalar(7));
+            let new = ExclusiveValue::Scalar(5);
+            let stored = memory.exclusive_store(at, shape, new, order).unwrap();
+            memory.let_others_go();
+            assert_eq!(stored, !host_writes);
+            assert_eq!(bytes.read::<u64>(0).unwrap(), if stored { 5 } else { 7 });
+        }
     }
 
     /// Whoever runs an `IC` takes one step of the count for its own. So each `IC` has to be one, wherever its page is.
@@ -3305,7 +3488,7 @@ mod tests {
                 BlockLimits::default(),
                 100,
                 &RunControl::default(),
-                &mut DispatchCache::new(AARCH64_RESIDENCY),
+                &mut DispatchCache::new(CpuBudget::DEFAULT),
             );
             let called = matches!(
                 report.stop,
@@ -3319,15 +3502,60 @@ mod tests {
         }
     }
 
+    /// A block goes when there is no place for another one, and then nobody has a link to it any more. Otherwise its memory
+    /// would stay, and wouldn't count.
+    #[test]
+    fn no_link_outlives_its_block() {
+        const BASE: u64 = 4 << 30;
+        let shared = shared(BASE);
+        let mut memory = Memory::new(&shared, 0);
+        let budget = CpuBudget::new(CpuBudget::LEAST).unwrap();
+        let places = budget.residency().blocks.get();
+        // Each jumps to the next one, and the last to the first.
+        let blocks = places + 100;
+        for number in 0..blocks {
+            let next = (number + 1) % blocks;
+            let offset = (next as u32).wrapping_sub(number as u32) & 0x3ff_ffff;
+            let at = VirtualAddress(BASE + 4 * number as u64);
+            let jump = 0x1400_0000 | offset;
+            memory.write(at, &jump.to_le_bytes()).unwrap();
+        }
+        let (mut links, mut cache) = (Follows::default(), DispatchCache::new(budget));
+        let mut cpu = el1();
+        cpu.pc = ProgramCounter(BASE);
+        for turn in 0..3 {
+            // In two parts, so that links are in use at the first block that has to go.
+            for part in [places, 100] {
+                let report = run(
+                    &mut cpu,
+                    &mut ExclusiveMonitor::default(),
+                    &mut memory,
+                    &mut links,
+                    BlockLimits::default(),
+                    part as u64,
+                    &RunControl::default(),
+                    &mut cache,
+                );
+                assert_eq!((report.stop, report.blocks), (Stop::Budget, part as u64));
+                let kept = cache.census().blocks;
+                assert!(kept <= places && links.0.len() <= kept, "{kept} blocks");
+            }
+            assert_eq!(cpu.pc.0, BASE, "turn {turn} went another way");
+        }
+        assert_eq!(cache.census().blocks, places);
+        assert!(cache.census().evictions >= 100);
+        assert_eq!(links.0.len(), places, "there are no links to speak of");
+    }
+
     /// #4078: soft-a64's resident code cache must hold at least 64K blocks
     /// (matching X86_RESIDENCY from #3863) so CPython's ~78k block working set
     /// does not thrash re-decoding millions of blocks.
     #[test]
     fn aarch64_residency_holds_64k_blocks_matching_x86() {
         assert!(
-            AARCH64_RESIDENCY.blocks.get() >= 64 * 1024,
-            "AARCH64_RESIDENCY must hold at least 64K blocks (got {})",
-            AARCH64_RESIDENCY.blocks.get()
+            CpuBudget::DEFAULT.residency().blocks.get() >= 64 * 1024,
+            "the default budget must hold at least 64K blocks (got {:?})",
+            CpuBudget::DEFAULT.residency()
         );
     }
 
@@ -3380,7 +3608,7 @@ mod tests {
             crate::state::RegisterValue(1),
         );
         let mut monitor = ExclusiveMonitor::default();
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         let control = RunControl::default();
         // Warm pass (1 iteration).
         let warm = run(
@@ -3782,7 +4010,7 @@ mod tests {
 
     impl ExecuteBlock for SlotChainExecutor {
         type Error = <GuestSemantics as ExecuteBlock>::Error;
-        type Code = ();
+        type Code = TranslatedBlock;
         fn retain_blocks(&self) -> bool {
             true
         }
@@ -3800,8 +4028,8 @@ mod tests {
             self.slots[slot].clear();
             before != 0
         }
-        fn link_block(&mut self, resident: &Arc<ResidentBlock<Self::Code>>) -> bool {
-            let pc = resident.prepared().0.guest().start().0;
+        fn link_block(&mut self, resident: &Held<ResidentBlock<TranslatedBlock>>) -> bool {
+            let pc = resident.prepared().0.start().0;
             let frame = resident.frame();
             self.slots[self.active_slot].insert(pc, frame).is_none()
         }
@@ -3817,28 +4045,33 @@ mod tests {
             }
             removed
         }
-        fn prepare(&mut self, block: &TranslatedBlock) -> Result<Self::Code, Self::Error> {
-            GuestSemantics.prepare(block)
+        fn prepare(
+            &mut self,
+            block: &TranslatedBlock,
+            arena: &CodeArena,
+            most: HostBytes,
+        ) -> Result<TranslatedBlock, ArenaError> {
+            GuestSemantics.prepare(block, arena, most)
         }
         fn execute(
             &mut self,
-            block: &TranslatedBlock,
-            code: &Self::Code,
+            block: &KeptBlock,
+            code: &TranslatedBlock,
             cpu: &mut CpuState,
         ) -> Result<usize, Self::Error> {
             GuestSemantics.execute(block, code, cpu)
         }
         fn execute_chain(
             &mut self,
-            block: &TranslatedBlock,
-            code: &Self::Code,
+            block: &KeptBlock,
+            code: &TranslatedBlock,
             cpu: &mut CpuState,
             memory: BlockMemory<'_>,
             budget: ChainBudget<'_>,
         ) -> Result<ChainExit<Self::Code>, Self::Error> {
             let exit = GuestSemantics.execute_with_memory(block, code, cpu, memory)?;
             let mut out = ChainExit::single(exit, cpu.pc);
-            if let Some(BlockExit::Continue(target)) = block.exits().get(exit).copied() {
+            if let Some(BlockExit::Continue(target)) = block.exit(exit) {
                 if self.slots[self.active_slot].contains_key(&target.0) && budget.steps > 1 {
                     out.preceding_blocks = 1;
                 } else {
@@ -3933,7 +4166,7 @@ mod tests {
 
         let mut monitor = ExclusiveMonitor::default();
         let mut exec = SlotChainExecutor::new();
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         let control = RunControl::default();
         let report = run(
             &mut cpu,
@@ -4134,7 +4367,7 @@ mod tests {
 
         let mut monitor = ExclusiveMonitor::default();
         let mut exec = SlotChainExecutor::new();
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         let control = RunControl::default();
         let report = run(
             &mut cpu,
@@ -4413,7 +4646,7 @@ mod tests {
         cpu.el1.sctlr = Sctlr(1);
         let mut monitor = ExclusiveMonitor::default();
         let mut exec = SlotChainExecutor::new();
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         let control = RunControl::default();
 
         let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
@@ -4430,7 +4663,7 @@ mod tests {
                         monitor: &mut ExclusiveMonitor,
                         mem: &mut Stage1PersistentMem,
                         exec: &mut SlotChainExecutor,
-                        cache: &mut DispatchCache<()>| {
+                        cache: &mut DispatchCache<TranslatedBlock>| {
             let r = run(
                 cpu,
                 monitor,
@@ -4848,7 +5081,7 @@ mod tests {
                         monitor: &mut ExclusiveMonitor,
                         mem: &mut Stage1PersistentMem,
                         exec: &mut SlotChainExecutor,
-                        cache: &mut DispatchCache<()>| {
+                        cache: &mut DispatchCache<TranslatedBlock>| {
             let r = run(
                 cpu,
                 monitor,
@@ -4877,12 +5110,12 @@ mod tests {
         let mut cpu1 = make_cpu();
         let mut mon1 = ExclusiveMonitor::default();
         let mut exec1 = SlotChainExecutor::new();
-        let mut cache1 = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache1 = DispatchCache::new(CpuBudget::DEFAULT);
 
         let mut cpu2 = make_cpu();
         let mut mon2 = ExclusiveMonitor::default();
         let mut exec2 = SlotChainExecutor::new();
-        let mut cache2 = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache2 = DispatchCache::new(CpuBudget::DEFAULT);
 
         for (idx, &(name, _, _, all_asid, asid_wide, broadcast)) in ops.iter().enumerate() {
             // Reset roots to OLD and clear both vCPUs cleanly before each variant.
@@ -5157,7 +5390,7 @@ mod tests {
         cpu.el1.sctlr = Sctlr(1);
         let mut monitor = ExclusiveMonitor::default();
         let mut exec = SlotChainExecutor::new();
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut cache = DispatchCache::new(CpuBudget::DEFAULT);
         let control = RunControl::default();
 
         let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
@@ -5174,7 +5407,7 @@ mod tests {
                         monitor: &mut ExclusiveMonitor,
                         mem: &mut Stage1PersistentMem,
                         exec: &mut SlotChainExecutor,
-                        cache: &mut DispatchCache<()>| {
+                        cache: &mut DispatchCache<TranslatedBlock>| {
             let r = run(
                 cpu,
                 monitor,
