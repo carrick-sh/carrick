@@ -123,6 +123,13 @@ where
             if !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
+            if wrong!(RefusedForkEndsItsCaller) {
+                cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
+            }
+            if wrong!(RefusedForkHasAChild) {
+                // There is memory again.
+                return fork(cx, me).and(Err(Errno::ENOMEM.into()));
+            }
             return Err(failed.map_or_else(Early::from, |failed| {
                 failed.map_or_else(Early::from, |_| stop("that is the other arm"))
             }));
@@ -175,6 +182,9 @@ pub(crate) fn wait4<S: Sys>(
     }
 }
 fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result<Got, Early> {
+    if wrong!(WaitTakesMemory) {
+        carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
+    }
     let got = me.process.family.member.waits(&mut cx.at, &cx.me, wants);
     got.map_err(|why| match why {
         Ended::Killed(why) => why.into(),
