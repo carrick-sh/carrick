@@ -839,7 +839,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Counts, on every change.** A test does an operation many times and compares the counters of 4.1 with exact numbers. That needs no quiet machine and finds the cause, not only the symptom. A number changes only in the pull request that means to change it, which says why.
 
-**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The median ratio may be 2.0 at most, for each program by itself. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
+**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The median ratio may be 2.0 at most, for each program by itself. If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
 
 | Slice | Exact counts | Timed |
 |---|---|---|

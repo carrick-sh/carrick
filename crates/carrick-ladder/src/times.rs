@@ -1,13 +1,60 @@
 //! What `against-docker` makes of its times: D7's rule for closing a slice.
-use crate::native::RecordStatus;
-use std::{fmt, os::unix::process::ExitStatusExt, process::ExitStatus, time::Duration};
+use crate::{
+    cpus::{Taken, TwoCpus, counted},
+    native::RecordStatus,
+    programs::{NOT_TIMED_YET, Rounds, TIMED, Timed},
+};
+use carrick_wire::wrong;
+use std::{
+    array, fmt,
+    fs::{File, TryLockError},
+    io,
+    os::unix::process::ExitStatusExt,
+    path::Path,
+    process::{Command, ExitStatus},
+    time::Duration,
+};
+
+/// What somebody wants to have timed.
+pub enum Asked {
+    /// Nobody has named any, so it's all that a slice needs to close.
+    All,
+    These(Vec<Timed>),
+}
+impl Asked {
+    pub fn new(named: Vec<Timed>) -> Asked {
+        if named.is_empty() {
+            Asked::All
+        } else {
+            Asked::These(named)
+        }
+    }
+    pub fn programs(&self) -> Vec<Timed> {
+        match self {
+            Asked::All => TIMED.to_vec(),
+            Asked::These(these) => these.clone(),
+        }
+    }
+    /// What is asked for, and can't be timed yet: its name, and why not. With any of these a slice stays open.
+    pub fn missing(&self) -> Vec<(&'static str, &'static str)> {
+        match self {
+            Asked::All if !wrong!(NobodyMissesAProgram) => not_timed_yet().collect(),
+            Asked::All | Asked::These(_) => Vec::new(),
+        }
+    }
+}
+/// The programs of [`NOT_TIMED_YET`].
+pub fn not_timed_yet() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let finished = wrong!(AFinishedOneIsntTimed).then_some(("hello", "it says nothing"));
+    NOT_TIMED_YET.iter().copied().chain(finished)
+}
 
 /// How often each program runs on each side.
 pub const TURNS: usize = 10;
 /// A program that ends sooner in Docker says more about how it starts than about what it does.
 const LEAST: Duration = Duration::from_secs(1);
 /// So many times Docker's time may carrick take.
-const MOST: f64 = 2.0;
+const MOST: u32 = 2;
 
 /// One run of a program, from its start until all of its output was read and it had ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +65,16 @@ pub struct Run {
     pub status: RecordStatus,
     /// To its standard output.
     pub bytes: u64,
+    /// What it could have had of its two CPUs meanwhile, and didn't get. Nobody knows that for carrick on a Mac.
+    pub taken: Option<Taken>,
 }
 impl Run {
-    /// From what `programs/times.rs` says.
-    pub fn read(words: &str) -> Option<Run> {
-        let mut words = words.strip_suffix('\n')?.split(' ');
+    /// From what `programs/times.rs` says, on these two CPUs.
+    pub fn read(words: &str, two: &TwoCpus) -> Option<Run> {
+        let (words, looks) = words.split_once('\n')?;
+        // Both looks begin with the line for all CPUs together.
+        let (before, after) = looks.split_at(looks.rfind("cpu  ")?);
+        let mut words = words.split(' ');
         let took = Duration::from_nanos(words.next()?.parse().ok()?);
         let cpu = Duration::from_nanos(words.next()?.parse().ok()?);
         let status = ExitStatus::from_raw(words.next()?.parse().ok()?);
@@ -37,9 +89,118 @@ impl Run {
             cpu,
             status,
             bytes,
+            taken: Some(two.taken(&counted(before)?, &counted(after)?, cpu)?),
         };
         words.next().is_none().then_some(run)
     }
+}
+
+/// A run in Docker, as `times` says it. Its own type, so that nobody takes one side for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InDocker(pub Run);
+/// A run on carrick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnCarrick {
+    pub run: Run,
+    /// How often the host didn't let a CPU of the machine run, and it was tried again: `carrick::Machine::entry_refusals`.
+    pub refused: u64,
+}
+/// One run on each side, one right after the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub docker: InDocker,
+    pub carrick: OnCarrick,
+}
+impl fmt::Display for Turn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let OnCarrick { run, refused } = self.carrick;
+        write!(f, "Docker {}, carrick {}", Took(self.docker.0), Took(run))?;
+        if refused > 0 {
+            write!(f, ". The host refused to run a CPU {refused} times")?
+        }
+        Ok(())
+    }
+}
+struct Took(Run);
+impl fmt::Display for Took {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.3?}", self.0.took)?;
+        let Some(Taken { others, stolen }) = self.0.taken else {
+            return Ok(());
+        };
+        write!(f, " (others had {others:.2?}, stolen {stolen:.2?})")
+    }
+}
+/// All turns. Whoever goes second has a warmer CPU, so each side does that as often as the other.
+pub fn by_turns(
+    mut in_docker: impl FnMut() -> InDocker,
+    mut on_carrick: impl FnMut() -> OnCarrick,
+    mut say: impl FnMut(&Turn),
+) -> [Turn; TURNS] {
+    array::from_fn(|turn| {
+        // The fields are filled in the order in which they stand here.
+        let turn = if turn.is_multiple_of(2) {
+            Turn {
+                docker: in_docker(),
+                carrick: on_carrick(),
+            }
+        } else {
+            Turn {
+                carrick: on_carrick(),
+                docker: in_docker(),
+            }
+        };
+        say(&turn);
+        turn
+    })
+}
+
+/// What a program writes in Docker, in a run of its own before the turns. Docker's Linux says what is right.
+pub struct Right(Vec<u8>);
+impl Right {
+    pub fn new(output: Vec<u8>) -> Right {
+        Right(output)
+    }
+    /// Has it done the same here? A program that has done less may have written just as many bytes, and may have ended with 0.
+    pub fn is(&self, status: RecordStatus, output: &[u8]) -> Result<(), String> {
+        ends_well(status)?;
+        let same = if wrong!(TheLengthIsEnough) {
+            output.len() == self.0.len()
+        } else {
+            output == self.0
+        };
+        if same {
+            return Ok(());
+        }
+        let lines = |all: &[u8]| -> Vec<String> {
+            let lines = all.split_inclusive(|&byte| byte == b'\n');
+            lines
+                .map(|line| String::from_utf8_lossy(line).into_owned())
+                .collect()
+        };
+        let (here, right) = (lines(output), lines(&self.0));
+        let at = here.iter().zip(&right).take_while(|(a, b)| a == b).count();
+        let line = |all: &[String]| all.get(at).cloned().unwrap_or("nothing more".into());
+        Err(format!(
+            "line {} is {:?}, and in Docker it is {:?}",
+            at + 1,
+            line(&here),
+            line(&right)
+        ))
+    }
+    /// The same in Docker, whose Linux isn't in doubt. `times` has only counted the bytes there.
+    pub fn is_as_long(&self, InDocker(run): &InDocker) -> Result<(), String> {
+        ends_well(run.status)?;
+        let right = self.0.len() as u64;
+        let why = || format!("it writes {} bytes, and wrote {right} before", run.bytes);
+        (run.bytes == right).then_some(()).ok_or_else(why)
+    }
+}
+fn ends_well(status: RecordStatus) -> Result<(), String> {
+    let why = || format!("it ends with {status:?}");
+    (status == RecordStatus::Exited(0))
+        .then_some(())
+        .ok_or_else(why)
 }
 
 /// All the runs of one program on one side, the fastest first.
@@ -53,72 +214,637 @@ impl Times {
         let half = TURNS / 2;
         (self.0[half - 1] + self.0[half]) / 2
     }
+    fn fastest(&self) -> Duration {
+        let [fastest, ..] = self.0;
+        fastest
+    }
+    fn slowest(&self) -> Duration {
+        let [.., slowest] = self.0;
+        slowest
+    }
 }
 /// With the spread, because a median alone doesn't say how much it is worth.
 impl fmt::Display for Times {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [fastest, .., slowest] = self.0;
-        let median = self.median();
+        let (median, fastest, slowest) = (self.median(), self.fastest(), self.slowest());
         write!(f, "{median:.3?}, from {fastest:.3?} to {slowest:.3?}")
     }
 }
 
-/// How many times Docker's time carrick took, and why that can't close a slice.
-pub fn judge(carrick: &Times, docker: &Times) -> (f64, Result<(), String>) {
-    let ratio = carrick.median().as_secs_f64() / docker.median().as_secs_f64();
-    let verdict = if docker.median() < LEAST {
-        Err(format!("it takes less than {LEAST:?} in Docker"))
-    } else if ratio > MOST {
-        Err(format!("it takes more than {MOST} times as long"))
+/// With so many it takes a little longer than [`LEAST`] in Docker, if the time goes with the rounds. It has a fifth to spare,
+/// and is rounded up to a number that is easy to read.
+fn enough(rounds: Rounds, docker: &Times) -> Rounds {
+    let more = 1.2 * LEAST.as_secs_f64() / docker.median().as_secs_f64();
+    let want = (f64::from(rounds.0) * more).ceil() as u32;
+    let step = 10u32.pow(want.max(1).ilog10().saturating_sub(1));
+    Rounds(want.div_ceil(step).saturating_mul(step))
+}
+/// What the tool ends with. If there are several programs, the last of these that one of them got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answer {
+    Good,
+    /// Nobody knows. That is no word against carrick, and none for it.
+    NoMeasure,
+    TooSlow,
+}
+impl Answer {
+    /// For all of them together.
+    pub fn of_all(answers: &[Answer]) -> Answer {
+        let all = answers.iter().copied();
+        let all = if wrong!(OneGoodOneIsEnough) {
+            all.min()
+        } else {
+            all.max()
+        };
+        // Whoever has timed nothing has no measure.
+        all.unwrap_or(Answer::NoMeasure)
+    }
+    /// A panic ends with 101, and is none of these.
+    pub fn code(self) -> u8 {
+        match self {
+            Answer::Good => 0,
+            Answer::TooSlow => 1,
+            Answer::NoMeasure => 2,
+        }
+    }
+}
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Answer::Good => "GOOD",
+            Answer::NoMeasure => "NO MEASURE",
+            Answer::TooSlow => "TOO SLOW",
+        })
+    }
+}
+
+/// How long one side took, and how long its CPUs were busy.
+struct Side {
+    took: Times,
+    cpu: Times,
+    taken: Option<Times>,
+    /// No turn would have been faster than this if nobody had taken time from it.
+    least: Duration,
+}
+impl Side {
+    fn new(runs: [Run; TURNS]) -> Side {
+        let taken = runs.map(|run| run.taken.map(|taken| taken.all()));
+        let known = taken.iter().all(Option::is_some);
+        let alone = |run: Run| {
+            let taken = run.taken.filter(|_| !wrong!(NobodyMissesWhatWasTaken));
+            run.took.saturating_sub(taken.unwrap_or_default().all())
+        };
+        Side {
+            took: Times::new(runs.map(|run| run.took)),
+            cpu: Times::new(runs.map(|run| run.cpu)),
+            taken: known.then(|| Times::new(taken.map(Option::unwrap_or_default))),
+            least: Times::new(runs.map(alone)).fastest(),
+        }
+    }
+}
+/// What became of one program.
+pub struct Judged {
+    docker: Side,
+    carrick: Side,
+    pub answer: Answer,
+    /// For people.
+    why: String,
+}
+/// D7 wants the median ratio to be 2 at most. But if the turns differ much, a median may say something else the next time. So the
+/// turns themselves have to settle it:
+///
+/// - **Good:** even carrick's slowest turn took at most twice as long as Docker's fastest would have alone. Then so do the medians.
+/// - **Too slow:** even carrick's fastest would have taken more than twice as long alone as Docker's slowest took. Then so do the
+///   medians.
+/// - **No measure:** anything else. The next run may say one or the other.
+///
+/// *Alone* is the time that a turn took without all that others took from it. If something runs beside all turns, it may slow
+/// one side more than the other, and all turns agree on a wrong answer: Linux shares the CPUs out among groups, and Docker's
+/// containers are in one of their own. A turn can't have waited longer for a CPU than others had one. So whoever gains by that has to do
+/// without all of it.
+///
+/// So the noise may be as large as it likes if carrick is far from the limit, and has to be small if it is near. A limit for the
+/// noise alone refuses the first, and believes a wrong median in the second.
+pub fn judge(turns: &[Turn; TURNS], rounds: Option<Rounds>) -> Judged {
+    let docker = Side::new(turns.map(|turn| turn.docker.0));
+    let carrick = Side::new(turns.map(|turn| turn.carrick.run));
+    let (docker, carrick) = if wrong!(TheSidesAreSwapped) {
+        (carrick, docker)
     } else {
-        Ok(())
+        (docker, carrick)
     };
-    (ratio, verdict)
+    let (answer, why) = compare(&docker, &carrick, rounds);
+    Judged {
+        docker,
+        carrick,
+        answer,
+        why,
+    }
+}
+fn compare(
+    Side {
+        took: docker,
+        least: docker_alone,
+        ..
+    }: &Side,
+    Side {
+        took: carrick,
+        least: carrick_alone,
+        ..
+    }: &Side,
+    rounds: Option<Rounds>,
+) -> (Answer, String) {
+    if docker.median() < LEAST {
+        let short = format!("it takes less than {LEAST:?} in Docker");
+        let why = match rounds {
+            None => short,
+            Some(asked) => {
+                let Rounds(enough) = enough(asked, docker);
+                format!("{short} with {} rounds. {enough} would do", asked.0)
+            }
+        };
+        return (Answer::NoMeasure, why);
+    }
+    if carrick.fastest().is_zero() {
+        return (Answer::NoMeasure, "no time went by on carrick".into());
+    }
+    if docker_alone.is_zero() {
+        let why = "others had the CPUs for as long as a whole turn in Docker";
+        return (Answer::NoMeasure, why.into());
+    }
+    let times = |carrick: Duration, docker: Duration| carrick.as_secs_f64() / docker.as_secs_f64();
+    let least = times(*carrick_alone, docker.slowest());
+    let most = times(carrick.slowest(), *docker_alone);
+    if wrong!(AnUnevenRunCounts) {
+        let good = carrick.median() <= docker.median() * MOST;
+        let answer = if good { Answer::Good } else { Answer::TooSlow };
+        return (answer, "the medians say so".into());
+    }
+    if carrick.slowest() <= *docker_alone * MOST {
+        let why = format!("no turn took more than {most:.2} times as long as one in Docker alone");
+        (Answer::Good, why)
+    } else if *carrick_alone > docker.slowest() * MOST {
+        let why =
+            format!("each turn alone took at least {least:.2} times as long as one in Docker");
+        (Answer::TooSlow, why)
+    } else {
+        let why = format!(
+            "a turn alone took between {least:.2} and {most:.2} times as long as one in Docker alone, and {MOST} is the limit"
+        );
+        (Answer::NoMeasure, why)
+    }
+}
+impl fmt::Display for Judged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (docker, carrick) = (&self.docker, &self.carrick);
+        let ratio = carrick.took.median().as_secs_f64() / docker.took.median().as_secs_f64();
+        writeln!(f, "  Docker:  {}", docker.took)?;
+        writeln!(f, "  carrick: {}", carrick.took)?;
+        writeln!(f, "  {ratio:.2} times Docker's median")?;
+        writeln!(f, "  CPU time in Docker:  {}", docker.cpu)?;
+        writeln!(f, "  CPU time on carrick: {}", carrick.cpu)?;
+        match (&docker.taken, &carrick.taken) {
+            (Some(docker), Some(carrick)) => {
+                writeln!(f, "  CPU time that Docker didn't get: {docker}")?;
+                writeln!(f, "  CPU time that carrick didn't get: {carrick}")?
+            }
+            // On a Mac. Docker's Linux knows only what happens in its own virtual machine.
+            _ => writeln!(
+                f,
+                "  Nobody has measured what this host took from Docker or from carrick"
+            )?,
+        }
+        write!(f, "  {}: {}", self.answer, self.why)
+    }
+}
+
+/// Nobody else times anything on this machine as long as somebody has this. The system takes it back when the process ends,
+/// however that happens. The file is empty and stays.
+pub struct Alone(#[expect(dead_code, reason = "it is held, and nobody looks at it")] File);
+impl Alone {
+    /// The same for every user of the machine, and for every copy of this tree.
+    pub const PLACE: &str = "/tmp/carrick-against-docker.lock";
+
+    /// It doesn't wait. If somebody else has it, that is an error.
+    pub fn new(place: &Path) -> io::Result<Alone> {
+        // Another user may lock the file too, and needs no right to write to it.
+        let file = match File::open(place) {
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {
+                File::options().create(true).append(true).open(place)?
+            }
+            other => other?,
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Alone(file)),
+            Err(TryLockError::WouldBlock) if wrong!(TwoMayTimeAtOnce) => Ok(Alone(file)),
+            Err(TryLockError::WouldBlock) => Err(io::Error::other(format!(
+                "somebody else is timing on this machine, and has {}",
+                place.display()
+            ))),
+            Err(TryLockError::Error(why)) => Err(why),
+        }
+    }
+}
+
+/// Which carrick this is: the commit of the tree at `root`, and whether anything there isn't as in that commit.
+pub fn commit_of(root: &Path) -> io::Result<String> {
+    let git = |args: &[&str]| -> io::Result<Option<String>> {
+        let ran = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()?;
+        let said = String::from_utf8_lossy(&ran.stdout).trim_end().to_owned();
+        Ok(ran.status.success().then_some(said))
+    };
+    // A tree without a history of its own may lie in somebody else's.
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    let ours = match top {
+        Some(top) => Path::new(&top).canonicalize()? == root.canonicalize()?,
+        None => false,
+    };
+    let commit = git(&["rev-parse", "--verify", "HEAD"])?.filter(|_| ours);
+    let Some(commit) = commit else {
+        return Ok("of an unknown commit, because this tree has no history".into());
+    };
+    let changes = git(&["status", "--porcelain"])?;
+    let changes = changes.ok_or_else(|| io::Error::other("git doesn't say what has changed"))?;
+    Ok(if changes.is_empty() || wrong!(NobodySaysWhatChanged) {
+        format!("at {commit}, unchanged")
+    } else {
+        format!("at {commit}, WITH CHANGES:\n{changes}")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{alone::alone, folder::Folder};
 
     fn times(millis: [u64; TURNS]) -> Times {
         Times::new(millis.map(Duration::from_millis))
     }
+    fn side(millis: [u64; TURNS]) -> Side {
+        Side::new(millis.map(run))
+    }
+    fn on_carrick(run: Run) -> OnCarrick {
+        OnCarrick { run, refused: 0 }
+    }
+    fn run(millis: u64) -> Run {
+        Run {
+            took: Duration::from_millis(millis),
+            cpu: Duration::from_millis(2 * millis),
+            status: RecordStatus::Exited(0),
+            bytes: 7,
+            taken: Some(Taken::default()),
+        }
+    }
+    /// Others had so much of that.
+    fn disturbed(took: u64, others: u64) -> Run {
+        let others = Duration::from_millis(others);
+        let stolen = Duration::ZERO;
+        Run {
+            taken: Some(Taken { others, stolen }),
+            ..run(took)
+        }
+    }
     #[test]
-    fn the_median_is_what_counts() {
-        // One that took very long says nothing about the program, and neither does one that was lucky.
-        let docker = times([1300, 1100, 9000, 1200, 1000, 1400, 1500, 1600, 1700, 10]);
-        assert_eq!(docker.median(), Duration::from_millis(1350));
-        assert_eq!(docker.to_string(), "1.350s, from 10.000ms to 9.000s");
-        let verdict = |median| judge(&times([median; TURNS]), &docker);
-        assert_eq!(verdict(2700), (2.0, Ok(())));
-        assert_eq!(verdict(1350), (1.0, Ok(())));
-        let (ratio, verdict) = verdict(2701);
-        assert!(ratio > 2.0);
-        assert_eq!(verdict, Err("it takes more than 2 times as long".into()));
+    fn a_median_with_its_spread() {
+        let docker = times([1300, 1360, 1490, 1200, 1000, 1400, 1450, 1460, 1470, 1010]);
+        assert_eq!(docker.median(), Duration::from_millis(1380));
+        assert_eq!(docker.to_string(), "1.380s, from 1.000s to 1.490s");
+    }
+    fn answer(docker: [u64; TURNS], carrick: [u64; TURNS]) -> Answer {
+        compare(&side(docker), &side(carrick), None).0
+    }
+    /// With turns that are all alike it is D7's rule.
+    #[test]
+    fn at_most_twice_as_long_is_good() {
+        let than_a_second = |carrick| answer([1000; TURNS], [carrick; TURNS]);
+        assert_eq!(than_a_second(500), Answer::Good);
+        assert_eq!(than_a_second(2000), Answer::Good);
+        assert_eq!(than_a_second(2001), Answer::TooSlow);
+        assert_eq!(than_a_second(0), Answer::NoMeasure);
+    }
+    /// The first two are the second review's of #4761: the medians say 2.00 and 1.95, and carrick took 3.00 and 2.90 times as long as
+    /// Docker once did.
+    #[test]
+    fn an_uneven_run_is_no_measure() {
+        let mut one_fast = [1500; TURNS];
+        one_fast[4] = 1000;
+        assert_eq!(answer(one_fast, [3000; TURNS]), Answer::NoMeasure);
+        let four_fast = [1000, 1490, 1490, 1000, 1490, 1490, 1000, 1490, 1000, 1490];
+        assert_eq!(answer(four_fast, [2900; TURNS]), Answer::NoMeasure);
+        // The same on the other side.
+        let mut one_slow = [1500; TURNS];
+        one_slow[4] = 2001;
+        assert_eq!(answer([1000; TURNS], one_slow), Answer::NoMeasure);
+        // The medians say too slow, and one turn doesn't.
+        let mut one_fast = [2500; TURNS];
+        one_fast[4] = 2000;
+        assert_eq!(answer([1000; TURNS], one_fast), Answer::NoMeasure);
+        let (_, why) = compare(&side([1000; TURNS]), &side(one_fast), None);
+        let range = "a turn alone took between 2.00 and 2.50 times as long as one in Docker alone, and 2 is the limit";
+        assert_eq!(why, range);
+    }
+    /// The review's third: something ran beside it, and carrick is so fast that it doesn't matter.
+    #[test]
+    fn noise_that_decides_nothing_is_no_harm() {
+        let mut one_slow = [1000; TURNS];
+        one_slow[4] = 9000;
+        assert_eq!(answer(one_slow, [500; TURNS]), Answer::Good);
+        assert_eq!(answer(one_slow, [18_001; TURNS]), Answer::TooSlow);
+    }
+    /// Something runs beside all turns, and slows only one side down. The turns agree with each other, and the answer would be wrong.
+    #[test]
+    fn a_steady_load_makes_nobody_good() {
+        let answer = |docker: Run, carrick: Run| {
+            let sides = (Side::new([docker; TURNS]), Side::new([carrick; TURNS]));
+            compare(&sides.0, &sides.1, None).0
+        };
+        let slowed = disturbed(1500, 500);
+        assert_eq!(
+            answer(slowed, run(2900)),
+            Answer::NoMeasure,
+            "Docker lost time"
+        );
+        assert_eq!(answer(slowed, run(2000)), Answer::Good);
+        assert_eq!(answer(slowed, run(3001)), Answer::TooSlow);
+        // carrick lost it.
+        let slowed = disturbed(3000, 1000);
+        assert_eq!(answer(run(1000), slowed), Answer::NoMeasure);
+        assert_eq!(answer(run(1000), disturbed(3000, 999)), Answer::TooSlow);
+        assert_eq!(answer(run(1500), slowed), Answer::Good);
+        // The host of a virtual machine had it, and nobody in there.
+        let stolen = Run {
+            taken: Some(Taken {
+                others: Duration::ZERO,
+                stolen: Duration::from_millis(500),
+            }),
+            ..run(1500)
+        };
+        assert_eq!(
+            answer(stolen, run(2900)),
+            Answer::NoMeasure,
+            "it was stolen"
+        );
+        assert_eq!(answer(stolen, run(2000)), Answer::Good);
+        // More than there was, because there are two CPUs.
+        let all = Side::new([disturbed(1000, 1900); TURNS]);
+        let why = "others had the CPUs for as long as a whole turn in Docker";
+        let (answer, says) = compare(&all, &side([10; TURNS]), None);
+        assert_eq!((answer, says.as_str()), (Answer::NoMeasure, why));
+    }
+    #[test]
+    fn a_turn_says_what_was_taken() {
+        let turn = Turn {
+            docker: InDocker(disturbed(1500, 250)),
+            carrick: on_carrick(Run {
+                taken: None,
+                ..run(2000)
+            }),
+        };
+        let says = "Docker 1.500s (others had 250.00ms, stolen 0.00ns), carrick 2.000s";
+        assert_eq!(turn.to_string(), says);
+        let refused = OnCarrick {
+            refused: 3,
+            ..turn.carrick
+        };
+        let turn = Turn {
+            carrick: refused,
+            ..turn
+        };
+        let more = format!("{says}. The host refused to run a CPU 3 times");
+        assert_eq!(turn.to_string(), more);
+        let says = judge(&[turn; TURNS], None).to_string();
+        assert!(
+            says.contains("Nobody has measured what this host took from Docker or from carrick"),
+            "{says}"
+        );
+    }
+    /// As the tool does it, from the runs to the code that it ends with.
+    #[test]
+    fn each_side_is_who_it_is() {
+        let ends = |docker, carrick| {
+            let mut order = Vec::new();
+            let (docker, carrick) = (|| InDocker(run(docker)), || on_carrick(run(carrick)));
+            let turns = by_turns(docker, carrick, |turn| order.push(turn.to_string()));
+            assert_eq!(order.len(), TURNS);
+            let judged = judge(&turns, None);
+            let code = Answer::of_all(&[judged.answer]).code();
+            (code, judged.to_string())
+        };
+        let (code, says) = ends(1000, 3000);
+        assert_eq!(code, 1, "carrick is slower:\n{says}");
+        assert_eq!(
+            says,
+            "  Docker:  1.000s, from 1.000s to 1.000s
+  carrick: 3.000s, from 3.000s to 3.000s
+  3.00 times Docker's median
+  CPU time in Docker:  2.000s, from 2.000s to 2.000s
+  CPU time on carrick: 6.000s, from 6.000s to 6.000s
+  CPU time that Docker didn't get: 0.000ns, from 0.000ns to 0.000ns
+  CPU time that carrick didn't get: 0.000ns, from 0.000ns to 0.000ns
+  TOO SLOW: each turn alone took at least 3.00 times as long as one in Docker"
+        );
+        let (code, says) = ends(3000, 1000);
+        assert_eq!(code, 0, "carrick is faster:\n{says}");
+        assert!(says.contains("\n  carrick: 1.000s,"), "{says}");
+        assert!(says.ends_with(
+            "\n  GOOD: no turn took more than 0.33 times as long as one in Docker alone"
+        ));
+    }
+    #[test]
+    fn each_goes_first_as_often() {
+        let order = std::cell::RefCell::new(String::new());
+        let (docker, carrick) = (InDocker(run(1000)), on_carrick(run(1000)));
+        let side = |name| order.borrow_mut().push(name);
+        by_turns(
+            || {
+                side('D');
+                docker
+            },
+            || {
+                side('c');
+                carrick
+            },
+            |_| side(' '),
+        );
+        assert_eq!(order.into_inner(), "Dc cD ".repeat(TURNS / 2));
+    }
+    #[test]
+    fn the_worst_answer_is_the_tools() {
+        use Answer::*;
+        let code = |answers: &[Answer]| Answer::of_all(answers).code();
+        assert_eq!(code(&[Good, Good]), 0);
+        assert_eq!(code(&[TooSlow, Good]), 1, "one is too slow");
+        assert_eq!(code(&[Good, NoMeasure]), 2, "nobody knows about one");
+        assert_eq!(code(&[NoMeasure, TooSlow, Good]), 1);
+        assert_eq!(code(&[]), 2);
+    }
+    /// In a process of its own. If another test starts a program just when the lock is given back, that has the open file too,
+    /// until it becomes the program.
+    #[test]
+    fn only_one_times_at_once() {
+        alone("times::tests::only_one_times_at_once", one_after_the_other)
+    }
+    fn one_after_the_other() {
+        let folder = Folder::new("one-times").expect("a folder");
+        let place = folder.join("lock");
+        let first = Alone::new(&place).expect("nobody has it");
+        let second = Alone::new(&place)
+            .map(|_| ())
+            .map_err(|why| why.to_string());
+        let why = second.expect_err("two of them time at once");
+        assert!(why.starts_with("somebody else is timing"), "{why}");
+        drop(first);
+        Alone::new(&place).expect("it's free again");
+    }
+    #[test]
+    fn a_result_names_its_commit() {
+        let folder = Folder::new("commit").expect("a folder");
+        let git = |args: &[&str]| {
+            let who = [
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            let mut git = Command::new("git");
+            let ran = git.arg("-C").arg(&*folder).args(who).args(args).output();
+            let ran = ran.expect("git");
+            assert!(ran.status.success(), "{args:?}: {ran:?}");
+            String::from_utf8(ran.stdout)
+                .expect("text")
+                .trim()
+                .to_owned()
+        };
+        let says = || commit_of(&folder).expect("git");
+        let unknown = "of an unknown commit, because this tree has no history";
+        assert_eq!(says(), unknown);
+        git(&["init", "--quiet"]);
+        assert_eq!(says(), unknown);
+        git(&["commit", "--quiet", "--allow-empty", "--message=one"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        assert_eq!(says(), format!("at {commit}, unchanged"));
+        std::fs::write(folder.join("new"), "").expect("a file");
+        assert_eq!(says(), format!("at {commit}, WITH CHANGES:\n?? new"));
+        // It has no history of its own.
+        let inside = folder.join("inside");
+        std::fs::create_dir(&inside).expect("a folder");
+        assert_eq!(commit_of(&inside).expect("git"), unknown);
+    }
+    /// The two texts of the review of #4761: the second run did 57,755 rounds less, and wrote as many bytes.
+    #[test]
+    fn fewer_rounds_with_as_many_bytes_arent_the_same() {
+        const WHOLE: &str = "times that the byte came back: 300000\nthe child ended with 7\n";
+        const LESS: &str = "times that the byte came back: 242245\nthe child ended with 0\n";
+        assert_eq!(LESS.len(), WHOLE.len());
+        let right = Right::new(WHOLE.into());
+        let well = RecordStatus::Exited(0);
+        assert_eq!(right.is(well, WHOLE.as_bytes()), Ok(()));
+        let why = right.is(well, LESS.as_bytes());
+        let first = r#"line 1 is "times that the byte came back: 242245\n", and in Docker it is "times that the byte came back: 300000\n""#;
+        assert_eq!(why, Err(first.into()));
+        let why = right.is(well, &WHOLE.as_bytes()[..38]);
+        let second = r#"line 2 is "nothing more", and in Docker it is "the child ended with 7\n""#;
+        assert_eq!(why, Err(second.into()));
+        let why = right.is(RecordStatus::Exited(1), WHOLE.as_bytes());
+        assert_eq!(why, Err("it ends with Exited(1)".into()));
+    }
+    #[test]
+    fn docker_does_the_same_each_time() {
+        let right = Right::new(b"seven\n\n".into());
+        let is = |status, bytes| {
+            right.is_as_long(&InDocker(Run {
+                status,
+                bytes,
+                ..run(0)
+            }))
+        };
+        assert_eq!(is(RecordStatus::Exited(0), 7), Ok(()));
+        let less = "it writes 6 bytes, and wrote 7 before";
+        assert_eq!(is(RecordStatus::Exited(0), 6), Err(less.into()));
+        let killed = "it ends with Signalled(9)";
+        assert_eq!(is(RecordStatus::Signalled(9), 7), Err(killed.into()));
     }
     #[test]
     fn a_program_that_ends_at_once_is_no_measure() {
-        let (carrick, docker) = (times([500; TURNS]), times([999; TURNS]));
-        let short = Err("it takes less than 1s in Docker".into());
-        assert_eq!(judge(&carrick, &docker).1, short);
-        assert_eq!(judge(&carrick, &times([1000; TURNS])).1, Ok(()));
+        let says = |docker| compare(&side([docker; TURNS]), &side([500; TURNS]), None);
+        let short = "it takes less than 1s in Docker".into();
+        assert_eq!(says(999), (Answer::NoMeasure, short));
+        assert_eq!(says(1000).0, Answer::Good);
     }
     #[test]
-    fn a_run_says_four_things() {
+    fn a_short_one_says_how_many_rounds_would_do() {
+        let says = |millis, asked| {
+            let docker = side([millis; TURNS]);
+            compare(&docker, &docker, Some(Rounds(asked)))
+        };
+        let short = |what: &str| {
+            let why = format!("it takes less than 1s in Docker with {what} would do");
+            (Answer::NoMeasure, why)
+        };
+        assert_eq!(says(400, 15_000), short("15000 rounds. 45000"));
+        // 54,054.05 of them would take 1.2 seconds.
+        assert_eq!(says(999, 45_000), short("45000 rounds. 55000"));
+        assert_eq!(says(600, 3), short("3 rounds. 6"));
+        assert_eq!(
+            says(1, 4_000_000_000),
+            short("4000000000 rounds. 4294967295")
+        );
+        assert_eq!(says(1000, 45_000).0, Answer::Good);
+    }
+    /// Whoever names one wants to know about that one, and hears no more.
+    #[test]
+    fn only_all_of_them_close_a_slice() {
+        let all = Asked::new(Vec::new());
+        assert_eq!(all.programs(), TIMED);
+        assert_eq!(all.missing(), NOT_TIMED_YET);
+        let one = Asked::new(TIMED[..1].to_vec());
+        assert_eq!(one.programs(), TIMED[..1]);
+        assert!(one.missing().is_empty());
+        let is_timed = |name: &str| TIMED.iter().any(|timed| timed.program == name);
+        assert!(!NOT_TIMED_YET.iter().any(|(name, _)| is_timed(name)));
+    }
+    #[test]
+    fn a_run_says_five_things() {
+        let two = TwoCpus::of_a_virtual_machine();
+        // 6.5 seconds of the two CPUs are gone.
+        let looks = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\ncpu1 0 0 0 0 0 0 0 0 0 0
+cpu  650 0 0 0 0 0 0 7 0 0\ncpu0 500 0 0 0 0 0 0 7 0 0\ncpu1 150 0 0 0 0 0 0 0 0 0\n";
+        let read = |words: &str| Run::read(&format!("{words}{looks}"), &two);
         let run = |status, bytes| {
             Some(Run {
                 took: Duration::from_nanos(5_118_344_875),
                 cpu: Duration::from_nanos(6_000_000_001),
                 status,
                 bytes,
+                taken: Some(Taken {
+                    others: Duration::from_nanos(569_999_999),
+                    stolen: Duration::from_millis(70),
+                }),
             })
         };
-        let read = Run::read("5118344875 6000000001 0 92000000\n");
-        assert_eq!(read, run(RecordStatus::Exited(0), 92_000_000));
-        let read = Run::read("5118344875 6000000001 1792 19\n");
-        assert_eq!(read, run(RecordStatus::Exited(7), 19));
-        let read = Run::read("5118344875 6000000001 11 0\n");
-        assert_eq!(read, run(RecordStatus::Signalled(11), 0));
+        assert_eq!(
+            Run::read("1 1 0 0\n", &two),
+            None,
+            "Linux has counted nothing"
+        );
+        assert_eq!(
+            read("5118344875 6000000001 0 92000000\n"),
+            run(RecordStatus::Exited(0), 92_000_000)
+        );
+        assert_eq!(
+            read("5118344875 6000000001 1792 19\n"),
+            run(RecordStatus::Exited(7), 19)
+        );
+        assert_eq!(
+            read("5118344875 6000000001 11 0\n"),
+            run(RecordStatus::Signalled(11), 0)
+        );
         for wrong in [
             "",
             "\n",
@@ -129,7 +855,7 @@ mod tests {
             "1 x 0 0\n",
             "-1 1 0 0\n",
         ] {
-            assert_eq!(Run::read(wrong), None, "{wrong:?}");
+            assert_eq!(read(wrong), None, "{wrong:?}");
         }
     }
 }

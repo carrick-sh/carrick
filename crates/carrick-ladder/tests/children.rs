@@ -380,7 +380,7 @@ fn waits_say_what_linux_says() {
         }
     })
 }
-/// The first one that talks to its child: a byte goes there and back 120,000 times, and the child ends when its parent closes the
+/// The first one that talks to its child: a byte goes there and back 5,000 times, and the child ends when its parent closes the
 /// pipe. On KVM (x86-64) it needs 20 MiB, with one CPU or two.
 #[test]
 fn programs_that_talk_through_pipes() {

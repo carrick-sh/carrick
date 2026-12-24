@@ -109,7 +109,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `exitfork`, `subshell` | a parent that ignores SIGCHLD forks while its children exit; a child exits while its own child forks | #4386, rewritten from C. The original retries with `usleep`, which is slice 4's call. Ours retries with `sched_yield` |
 | `inherits` | process 1 sleeps until any child has ended, and then one ends that has up to 20 children itself, 1,000 times | #4694, for F4 |
 | `orphans` | two parents with 80 children each end at the same moment, 60 times; process 1 ends while its children fork without a pause | #4694, for 2.6 |
-| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times | #4394, rewritten from C |
+| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times. How often is its argument | #4394, rewritten from C |
 | `untouched` | the private cases of `fork_untouched_anon.c`: pages that nobody had touched before the fork | row 5. Its other cases need `MAP_SHARED` or a file |
 | `pipes` | a full pipe with a blocked writer; whole small writes from four writers; the end of the data; a reader that has gone | new, because no program on the list ever fills a pipe |
 | `kills` | a deadly signal to a child that computes, reads, waits, has ended, or has blocked it. The same to process 1 | new |
@@ -117,7 +117,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
 | `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
 | `again` | a program that goes on after ENOMEM, and after a child of its has been killed for want of memory. It makes sure that a refused call has done nothing | 2.8 |
-| `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
+| `storm`, `forks`, `pingpong` | the demonstration, and two timed programs. How often those two do it is their argument: little in a test, much for `against-docker` | D7 |
 | `in_a_child` | no program by itself, but a few instructions that go in front of one. They fork, the child goes on as the program, and its parent waits for it and says how it ended | 2.10 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
@@ -840,7 +840,7 @@ A case that asks for something unwritten can't do what it does on Linux. So the 
 
 `UNFINISHED` in `src/programs.rs` names those that still lack something, 50 of 81 on x86-64. `no_unwritten_case` wants exactly these, for each form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.** The third form, after an `execve`, joins with F5.
 
-Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices. On our own arm64 CPU three cases take over 20 seconds each, and all others together two minutes. `TOO_SLOW` in `src/soft_arm64.rs` names them with their reasons, and only that CPU leaves them out. `inherits`, with some 11,500 processes one after the other, needs up to 20 seconds there in a child, so it alone has 60, and only there (`TAKES_LONGER`). How long each form took, and its longest case, stands in the log.
+Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices. On our own arm64 CPU `getrandom` takes over 20 seconds, because it fills 32 MiB. `TOO_SLOW` in `src/soft_arm64.rs` names it, and only that CPU leaves it out. `inherits`, with some 11,500 processes one after the other, needs up to 20 seconds there in a child, so it alone has 60, and only there (`TAKES_LONGER`). How long each form took, and its longest case, stands in the log.
 
 *Planted:* `EverybodyIsProcess1`, `ACallGetsLost`, `AFinishedOneStaysListed`, `ANameWithoutACase`, `OnePlaceIsEverywhere`, `OneNeverEnds`, `ASlowOneIsNoCase`.
 
@@ -884,7 +884,41 @@ On four CPUs, one storm begins after the other until two exits, two forks, a for
 - *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte there and back. All the rest is exact there too.
 - *On any number of CPUs* no machine ever wakes a CPU more often than one takes a thread, and none calls the host more often than it has a request. The host counts those calls too, and both must have the same number. How many wakes there are still depends on who is faster, because a CPU that hasn't gone to sleep yet needs none. So the row `a_sleeping_cpu_is_woken_once` waits until a CPU surely sleeps, and wants exactly one wake for one thread, 10,000 times. *Planted:* `EachWakeTwice`, `ABellIsntCounted`, `RingsForNothing`.
 
-**Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
+**Timed against Docker:** `forks` with 45,000 children, `pingpong` with 300,000 bytes, and `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4. A test of the same programs does far less.
+
+`against-docker` has three answers. If there are several programs, the worst one counts, and too slow is worse than no measure:
+
+| Answer | Ends with | When |
+|---|---|---|
+| good | 0 | carrick's slowest turn took at most twice as long as Docker's fastest *alone* |
+| too slow | 1 | carrick's fastest turn *alone* took more than twice as long as Docker's slowest |
+| no measure | 2 | anything else, and the cases below |
+
+*Alone* is a turn's time without all the CPU time that others took from it. Something that runs beside all turns can slow one side more than the other: Linux shares its CPUs out among groups, and Docker's containers have one of their own. Then the turns agree with each other on a wrong answer. So Linux's own counts are read right before and right after each program, inside the container for Docker's side. Whatever the two CPUs did, and wasn't for the program or for carrick, was taken from it, and so was what the host of a virtual machine kept for itself. A turn can't have waited longer than that for a CPU. So there is no limit for the load that somebody would have to guess: carrick is good only if it still is when Docker gets back all that it lost, and too slow only if it still is when carrick does. It doesn't see
+
+- others that make a cache cold or a core slower, and where Linux puts the processes. On real Linux `pingpong` took up to 1.5 times as long as its fastest turn although hardly anything was taken. That favours no side for long, and the turns show it;
+- a host that keeps time for itself and doesn't say so;
+- what a Mac takes from the virtual machine that Docker is in, and from carrick. The first can make a slow carrick good, and the second a good one too slow. So there whoever takes the number notes the load by hand, and the tool says so.
+
+The rule can be too strict, because it also counts what others had on a CPU that the program didn't want. That costs answers and makes none wrong.
+
+*Why the turns and not only the medians:* good and too slow each say the same as the medians would, and every single turn agrees. In between, the next run could say the other thing. If Docker takes 1.0 s once and 1.5 s nine times, and carrick 3.0 s, then the ratio of the medians is 2.00, and that isn't good. A limit for how much the turns may differ isn't needed: far from 2 no noise matters, and near 2 a little is too much.
+
+It's no measure either if
+
+- the program takes less than a second in Docker, because then its start counts for too much. The tool says how many rounds would do. Start it again with that number: `forks=90000`;
+- a program of the slice isn't timed yet, and nobody has named the ones to time;
+- another container runs at the start, or another copy of the tool, which `/tmp/carrick-against-docker.lock` shows;
+- carrick can't start a machine here;
+- on Linux, Docker's kernel isn't the host's, or carrick may not run on the two CPUs.
+
+If carrick doesn't write what the program writes in Docker, byte for byte, or doesn't end with 0, the tool stops with a panic, which is none of the three. `pingpong` with fewer rounds is faster, ends with 0 too, and may write just as many bytes.
+
+*The same two CPUs for both sides.* On Linux that's two cores which share a cache if there are such. Docker gets them with `--cpuset-cpus`, and the tool ties itself to them before it starts a machine, with all of carrick's own threads. So whatever else runs there slows both sides down. `--cpus 2` would only limit Docker's time: Linux then moves each new child to any CPU of the host, and that alone made `forks` up to 1.7 times as slow there. On a Mac nobody can be tied, and macOS moves the CPUs of Docker's machine and of carrick's alike. In each turn the tool looks whether all of carrick's threads are tied. If the host refuses to run one of carrick's CPUs, its thread may have only one of the two for a moment, and the turn says how often that was.
+
+The output begins with the date, carrick's commit, what in the tree has changed since then, and how much memory each side has: carrick's machine 1 GiB, and a container all that Docker's Linux has.
+
+*Planted:* `AnUnevenRunCounts`, `TheSidesAreSwapped`, `OneGoodOneIsEnough`, `TwoMayTimeAtOnce`, `NobodySaysWhatChanged`, `CarrickRunsAnywhere`, `NobodyMissesWhatWasTaken`, `NobodyElseWasBusy`, `StolenTimeIsNobodys`, `ANarrowOneIsntTied`.
 
 ### 3.4 Programs on the list that I doubted
 

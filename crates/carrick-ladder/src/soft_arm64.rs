@@ -49,7 +49,7 @@ pub const LIBRARIES: [&str; 1] = ["carrick"];
 pub const NOT_YET: [(TestFile, &str); 8] = [
     (
         ladder("children"),
-        "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
+        "nobody has tried since its programs became shorter: `forks` had 15,000 children, and `pingpong` sent a byte back and forth 120,000 times",
     ),
     (
         ladder("code"),
@@ -82,13 +82,9 @@ pub const NOT_YET: [(TestFile, &str); 8] = [
     ),
 ];
 
-/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form, and all others
-/// together take 2 minutes. None gave a wrong answer. This list may get shorter, never longer.
-const TOO_SLOW: [(&str, &str); 3] = [
-    ("forks", "it has 15,000 children, one after the other"),
-    ("pingpong", "it sends a byte back and forth 120,000 times"),
-    ("getrandom", "it fills 32 MiB"),
-];
+/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
+/// answer. This list may get shorter, never longer.
+const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
 /// Cases that may take longer in `tests/forms.rs` there, and there only, before they count as hanging. This list may get shorter,
 /// never longer.
 const TAKES_LONGER: [(&str, &str); 1] = [(
