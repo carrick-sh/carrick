@@ -3834,7 +3834,7 @@ fn a_rep_movsq_code_write_inside_a_chained_loop_runs_the_new_block() {
 /// `RSP` just past `B` and runs `ENTER 0, 2`: the push of `RBP` overwrites
 /// `B`'s first eight bytes with an asymmetric new immediate, then the level-1
 /// frame-pointer copy reads through the non-canonical `RBP` and raises
-/// `#GP(0)`. The handler skips `ENTER` and `A` jumps into `B`. The partial
+/// `#SS(0)`. The handler skips `ENTER` and `A` jumps into `B`. The partial
 /// code write must retire `B`'s cached translation and its incoming link even
 /// though the helper returned an exception, or every remaining iteration runs
 /// the stale immediate.
@@ -3886,20 +3886,20 @@ fn a_faulting_enter_that_partly_wrote_a_chained_code_page_runs_the_new_block() {
     stable.extend_from_slice(&((PATCHED_VA - (LOOP_VA + after_jmp)) as u32).to_le_bytes());
     assert_eq!(after_jmp, 9 + 0x1e + 5);
     #[rustfmt::skip]
-    let gp_handler = [
+    let ss_handler = [
         0x48, 0x83, 0xc4, 0x08,       // add rsp, 8 (error code)
         0x48, 0x83, 0x04, 0x24, 0x04, // add qword [rsp], 4 (skip ENTER)
         0x48, 0xcf,                   // iretq
     ];
     let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &SPIN);
-    machine.mem_mut().write_gpa(isr_frame.raw(), &gp_handler);
+    machine.mem_mut().write_gpa(isr_frame.raw(), &ss_handler);
     machine.mem_mut().write_gpa(
-        data_frame.raw() + 0x100 + 13 * 16,
+        data_frame.raw() + 0x100 + 12 * 16,
         &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
     );
     let frame = machine.mem_mut().map_page(LOOP_VA, Perms::KERNEL_RX);
     machine.mem_mut().write_gpa(frame.raw(), &stable);
-    // The #GP frame lands on an ordinary data page below B, so only ENTER's
+    // The #SS frame lands on an ordinary data page below B, so only ENTER's
     // own store touches code.
     machine.mem_mut().map_page(FRAME_VA, Perms::KERNEL_RW);
     let code_rw = Perms {
