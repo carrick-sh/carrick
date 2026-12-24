@@ -1,5 +1,7 @@
 //! What can go wrong in `descriptors.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// Whoever sleeps at a pipe hears that it has been killed, and nothing else. So SIGTERM ends it, and SIGQUIT never does.
+    ASleeperIsDeaf => ["carrick-ladder a_signal_ends_a_pipes_wait" says "in a read, signal 3"];
     /// `fstat` says that a program's output and its errors are the same file.
     EveryOutputIsOneFile => ["carrick-guest-linux descriptors::tests::what_a_file_is"
         says "two outputs"];
@@ -36,9 +38,15 @@ carrick_wire::mistakes! {
     /// The same, but it has got all its memory before it looks at the first one.
     CopyInManyHolds => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
         says "a child has lost a file"];
+    /// A new program has the old one's input and outputs, and nothing else. Nobody could give it a pipe.
+    OnlyThreeSurviveAnExec => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_new_program_has_the_pipe_of_the_old_one" says "carrick's answers to"];
     /// What has close-on-exec stays open.
-    ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
-        says "open after an exec"];
+    ExecClosesNothing => [
+        "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
+        "carrick-ladder a_child_becomes_another_beside_its_parent" says "the new program can't have the output",
+        "carrick-ladder a_pipe_says_that_a_child_is_another_program" says "the new program and its parent"];
     /// `close_range` goes on behind its last number.
     RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
         says "on exec"];

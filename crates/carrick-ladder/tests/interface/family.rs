@@ -355,12 +355,15 @@ fn sys_exec<S: Sys>(cx: &mut Cx<'_, S>, words: UserRange) -> Result<(), Early> {
         execute: false,
     };
     let stack = NewMapping {
-        at: None,
-        pages: Pages(1),
-        rights,
+        rights: Some(rights),
+        mark: Mark::default(),
         what: Mapped::Private(None),
     };
-    let stack = new.map(&mut cx.at, &cx.me, stack)?;
+    let me = &cx.me;
+    let stack = new.change(&mut cx.at, me, |all, at| {
+        let range = all.gap(at, me, Pages(1)).ok_or(MapError::NoMemory)?;
+        all.map(at, me, range, stack).map(|()| range.start)
+    })?;
     let mut copy = [0; 256];
     let copy = copy.get_mut(..words.len()).ok_or(NoMemory)?;
     let copy = Racy::of(copy);

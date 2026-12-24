@@ -1,0 +1,16 @@
+{
+  "program": "strikes",
+  "arch": "x86_64",
+  "program_sha256": "d961e655afbf399f66124021515313073319a1c6565b51e3f49723b154e9f22c",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 2
+  },
+  "stdout_bytes": 25,
+  "stdout_sha256": "bda8a0dabb860d38284adb20afa8217973e1fba185e0b8e2cbb75a1fca7f1a9e",
+  "stdout": "this has to be process 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

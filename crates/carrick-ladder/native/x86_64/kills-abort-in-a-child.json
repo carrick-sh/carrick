@@ -1,0 +1,19 @@
+{
+  "program": "kills",
+  "arch": "x86_64",
+  "program_sha256": "094856f4e745f57a2a30cc1565b65f59c5d9d98760dd43c27d1980ce8bcbeba7",
+  "args": [
+    "abort"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "signalled",
+    "code": 6
+  },
+  "stdout_bytes": 101,
+  "stdout_sha256": "2489b006a2a6743fb8bdfe4a0b0c2f4facee88c2923f5cfc09612e46638e1c86",
+  "stdout": "a child does it to itself, signal 6\n  it was ended by signal 6\nprocess 1 does it to itself, signal 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

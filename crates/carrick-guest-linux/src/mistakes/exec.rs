@@ -1,0 +1,40 @@
+//! What can go wrong in `exec.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// The first program can run the files that came with it, and its children can't.
+    AChildFindsNoFiles => ["carrick-ladder a_child_becomes_another_program"
+        says "child: execve is -2"];
+    /// Whoever asks for a file that isn't there hears of its bad list first.
+    ListsBeforeTheFile => ["carrick-ladder what_an_exec_refuses" says "no file, and a bad list: -14"];
+    /// The arguments are looked at before the environment, so of two bad strings the wrong one is found.
+    ArgumentsBeforeTheRest => ["carrick-ladder what_an_exec_refuses"
+        says "a bad argument, and an environment that is too long: -14"];
+    /// The null pointers at the end of both lists count too, so there may be 16 bytes less.
+    NullsCount => ["carrick-ladder what_an_exec_refuses" says "as many bytes as there may be: -7"];
+    /// A program without an argument gets an empty one, and it doesn't count.
+    AnEmptyOneIsFree => ["carrick-ladder what_an_exec_refuses" says "one more without any argument: -8"];
+    /// There may always be as many bytes of strings as with a stack limit of 8 MiB.
+    AnExecForgetsTheStackLimit => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
+    /// However small the stack limit is, 128 KiB of strings fit onto the new stack.
+    ASmallStackHoldsAll => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
+    /// A program is killed when the next one is all there but for its first step. That one's memory never comes back.
+    AKilledExecKeepsItsNewSpace => ["carrick-ladder a_kill_ends_an_exec_anywhere" says "frames, pieces and stacks"];
+    /// The process is never told that its new program may have more threads.
+    AnExecNeverReopens => ["carrick-ladder a_program_becomes_another_one" says "LEAVE: nobody reopened a process"];
+    /// Descriptors with close-on-exec are closed before the new program is there. Then there is none, and they are gone.
+    ClosesTooEarly => [
+        "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "[5, -12, -9",
+        "carrick-ladder a_pipe_says_that_a_child_is_another_program" says "one CPU should be at"];
+    /// There is no memory for the new program, and the old one ends, as if one of its own pages had none.
+    TheNewOnesNeedEndsTheOld => [
+        "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "how: OutOfMemory",
+        "carrick-guest-linux exec::tests::whose_page_it_is_decides" says "and not with fewer"];
+    /// A page of the old program has no memory while its strings are copied, and it hears ENOMEM, as if the new one had none.
+    TheOldOnesNeedIsRefused => ["carrick-guest-linux exec::tests::an_argument_goes_while_it_is_copied"
+        says "its page is there again, and has no memory"];
+    /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
+    OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
+    /// However many strings there are, all of them are counted before anybody else gets a turn or a kill is heard.
+    CountingIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on"];
+    /// They are measured in one stretch, and only then others get a turn.
+    MeasuringIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "measuring: it goes on and on"];
+}

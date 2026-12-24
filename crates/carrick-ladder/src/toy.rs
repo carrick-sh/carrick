@@ -7,7 +7,8 @@ use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{
-    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
+    Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, MayWaitForever,
+    ObjectL, State, Top, Until,
 };
 use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
 use core::{
@@ -280,25 +281,55 @@ where
         Ok(())
     }
 }
-/// Maps a page with `code` and one for a stack, and has the program begin with the first byte.
+/// New pages, for a personality that keeps nothing with them.
+pub fn map_pages<S: Sys, H: MayWaitForever>(
+    space: &Space<S>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    rights: Rights,
+) -> Result<(), MapError> {
+    let new = NewMapping {
+        rights: Some(rights),
+        mark: Mark::default(),
+        what: Mapped::Private(None),
+    };
+    space.change(at, me, |all, at| all.map(at, me, range, new))
+}
+/// Other rights for all of `range`.
+pub fn allow<S: Sys, H: MayWaitForever>(
+    space: &Space<S>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    rights: Option<Rights>,
+) -> Result<(), MapError> {
+    space.change(at, me, |all, at| {
+        all.protect(at, me, range, |part| {
+            let mark = part.mark;
+            Some(Allowed { rights, mark })
+        })
+    })
+}
+/// Maps a page with `code`, the lowest that a program may have, and one behind it for a stack. The program begins with
+/// the first byte.
 pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
     let space = &cx.space;
-    let mut page = || {
+    let mut page = |n: usize| {
+        let at = UserVa::LOWEST.get() + (n * PAGE) as u64;
         let rights = Rights {
             write: true,
             execute: false,
         };
-        let m = NewMapping {
-            at: None,
+        let start = UserVa::new(at).ok_or(StartError::BadProgram)?;
+        let page = VaRange {
+            start,
             pages: Pages(1),
-            rights,
-            what: Mapped::Private(None),
         };
-        space
-            .map(&mut cx.at, &cx.me, m)
-            .or(Err(StartError::NoMemory))
+        let done = map_pages(space, &mut cx.at, &cx.me, page, rights);
+        done.map(|()| start).map_err(no_map)
     };
-    let (start, stack) = (page()?, page()?);
+    let (start, stack) = (page(0)?, page(1)?);
 
     let mut copy = [0; MAX_CODE];
     let copy = copy.get_mut(..code.len()).ok_or(StartError::BadProgram)?;
@@ -315,21 +346,23 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
         write: false,
         execute: true,
     });
-    space
-        .protect(
-            &mut cx.at,
-            &cx.me,
-            VaRange {
-                start,
-                pages: Pages(1),
-            },
-            run,
-        )
-        .or(Err(StartError::NoMemory))?;
+    let page = VaRange {
+        start,
+        pages: Pages(1),
+    };
+    allow(space, &mut cx.at, &cx.me, page, run).map_err(no_map)?;
 
     let top = UserVa::new(stack.get() + PAGE as u64).ok_or(StartError::BadProgram)?;
     *cx.regs() = UserRegs::start(start, top);
     Ok(())
+}
+
+fn no_map(e: MapError) -> StartError {
+    match e {
+        MapError::NoMemory => StartError::NoMemory,
+        MapError::Refused => StartError::BadProgram,
+        MapError::Killed(_) => StartError::Killed,
+    }
 }
 
 struct ToyThread<S: Sys> {
@@ -449,7 +482,7 @@ impl<S: Sys> ToyThread<S> {
         let code = code.get_mut(..from.left()).ok_or(Refusal::NoStart)?;
         from.get(&mut cx.at, &cx.me, &Racy::of(code))
             .map_err(StreamEnd::from)?;
-        let payload = Bytes::new(&mut cx.at, code)?;
+        let payload = Bytes::new(&mut cx.at, code)?.share(&mut cx.at)?;
         let stdio = self.process.stdio.clone();
         let child = cx
             .kernel()

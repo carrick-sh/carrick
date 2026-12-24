@@ -40,6 +40,10 @@ fn a_child_opens_what_it_never_touched() {
     passes("a_child_opens_what_it_never_touched", 2_000);
 }
 #[test]
+fn a_child_has_the_highest_pages() {
+    passes("a_child_has_the_highest_pages", 1_000);
+}
+#[test]
 fn a_cut_mapping_forks_its_pages_once() {
     passes("a_cut_mapping_forks_its_pages_once", 1_000);
 }
@@ -107,4 +111,8 @@ fn a_fork_in_the_middle_of_a_touch() {
 #[test]
 fn a_touch_waits_for_a_fork() {
     passes("a_touch_waits_for_a_fork", 5_000);
+}
+#[test]
+fn a_touch_comes_between_two_pieces() {
+    passes("a_touch_comes_between_two_pieces", 300);
 }

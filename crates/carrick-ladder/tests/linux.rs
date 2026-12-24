@@ -180,11 +180,19 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
-        // What a program starts with. Ours starts with the umask of whoever runs the tests.
-        // SAFETY: umask(2) is safe after a fork.
+        // What a program starts with. Ours starts with the umask of whoever runs the tests, and with the signals that they ignore or
+        // hold back: `nohup` ignores SIGHUP.
+        // SAFETY: umask(2), signal(2) and sigprocmask(2) are safe after a fork, and the set is whole before it's used.
         unsafe {
             command.pre_exec(|| {
                 libc::umask(0o022);
+                for signal in 1..=libc::SIGRTMAX() {
+                    // It refuses those that nobody can ignore, and those of the C library.
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                let mut nothing = std::mem::zeroed();
+                libc::sigemptyset(&mut nothing);
+                libc::sigprocmask(libc::SIG_SETMASK, &nothing, std::ptr::null_mut());
                 Ok(())
             })
         };
@@ -271,6 +279,7 @@ mod carrick {
             "has_stack",
             "is_started",
             "a thread could run, and nobody has queued it",
+            "lets_go_of_it",
         ] {
             assert!(has(&BOTH, name), "{name:?} has another name now");
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");
@@ -315,10 +324,13 @@ mod carrick {
             },
             stderr: ALL,
             ..Program {
+                // It can become itself.
+                path: c"/asks".into(),
                 file: file.to_vec(),
                 args: text(&case.args),
                 env: text(&case.env),
                 features,
+                ..Program::default()
             }
             .into()
         }
@@ -586,6 +598,10 @@ impl Steps {
         self.hears.extend(its.hears);
         self.hears.push(status)
     }
+    /// It becomes itself, and the new program does the rest.
+    fn again(&mut self) {
+        self.words.push("again".to_owned())
+    }
     fn case(self) -> Case {
         Case {
             err: self.hears.iter().map(|n| format!("{n}\n")).collect(),
@@ -728,6 +744,37 @@ fn a_mask_is_remembered() {
     mask(&mut all, 0, 0, old, 8, 0);
     all.finds(old, &[0b110]);
     everywhere([all.case()]);
+}
+
+/// Whoever holds SIGCHLD back finds it waiting after its child's end, also if by default nobody would hear of it. If the program
+/// ignores the signal, nobody sends it at all. With that or with `SA_NOCLDWAIT` the child leaves nothing behind: wait(2).
+#[test]
+fn an_ignored_sigchld_isnt_kept() {
+    const NOCLDWAIT: u64 = 2;
+    const HANDLER: u64 = 0x1111;
+    const IGNORED: u64 = 1;
+    let its_bit = 1 << (Signal::SIGCHLD.get() - 1);
+    let rows = [
+        ([0, 0], 0, its_bit),
+        ([HANDLER, 0], 0, its_bit),
+        ([IGNORED, 0], ECHILD, 0),
+        ([0, NOCLDWAIT], ECHILD, its_bit),
+        ([HANDLER, NOCLDWAIT], ECHILD, its_bit),
+        ([IGNORED, NOCLDWAIT], ECHILD, 0),
+    ];
+    let ends = |([handler, flags], status, waits): ([u64; 2], i64, u64)| {
+        let (new, old) = (*TAKES, *GIVES);
+        let mut all = Steps::default();
+        all.put(new, &[its_bit, handler, flags, 0, 0]);
+        all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+        let number = Signal::SIGCHLD.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new + 8, 0, 8], 0);
+        all.child(Steps::default(), status);
+        all.call(host::SYS_RT_SIGPENDING, [old, 8], 0);
+        all.finds(old, &[waits]);
+        all.case()
+    };
+    everywhere(rows.map(ends))
 }
 
 /// sigaltstack(2). The three words are where the stack is, its flags, and how long it is.
@@ -1008,6 +1055,34 @@ fn a_umask_is_remembered() {
     everywhere([all.case()]);
 }
 
+/// `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE`
+const CORE: u64 = 3;
+const SET_CORE: u64 = 4;
+/// prctl(2): whether a program leaves a core file, `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`. Only 0 and 1 will do, with all 64 bits.
+/// Of the option only the lower half counts.
+#[test]
+fn a_program_says_whether_it_leaves_a_core() {
+    let mut all = Steps::default();
+    all.call(host::SYS_PRCTL, [CORE, 9, 9, 9, 9], 1);
+    let mut now = 1;
+    for (new, answer) in [
+        (2, EINVAL),
+        (0, 0),
+        (2, EINVAL),
+        (MINUS, EINVAL),
+        (HIGH, EINVAL),
+        (HIGH | 1, EINVAL),
+        (0, 0),
+        (1, 0),
+    ] {
+        all.call(host::SYS_PRCTL, [SET_CORE, new, 9, 9, 9], answer);
+        if answer == 0 {
+            now = new as i64
+        }
+        all.call(host::SYS_PRCTL, [HIGH | CORE], now);
+    }
+    everywhere([all.case()]);
+}
 /// Whatever a program has said before a fork, its child has too, but for the robust list: fork(2), umask(2), getrlimit(2),
 /// sigaltstack(2). And each has a copy: what the child says then, its parent never hears.
 ///
@@ -1036,6 +1111,7 @@ fn a_child_begins_as_its_parent_is() {
         all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
         all.finds(old, &[robust, 24]);
         all.call(host::SYS_UMASK, [0o77], 0o77);
+        all.call(host::SYS_PRCTL, [CORE], 0);
         dup(&mut all, EMFILE);
         all
     };
@@ -1052,6 +1128,7 @@ fn a_child_begins_as_its_parent_is() {
     }
     all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
     all.call(host::SYS_UMASK, [0o77], 0o22);
+    all.call(host::SYS_PRCTL, [SET_CORE, 0], 0);
     dup(&mut all, 3);
 
     let mut child = holds(0);
@@ -1067,6 +1144,7 @@ fn a_child_begins_as_its_parent_is() {
     }
     child.call(host::SYS_SET_ROBUST_LIST, [old, 24], 0);
     child.call(host::SYS_UMASK, [0], 0o77);
+    child.call(host::SYS_PRCTL, [SET_CORE, 1], 0);
     dup(&mut child, 4);
     dup(&mut child, EMFILE);
     all.child(child, 0);
@@ -1074,6 +1152,91 @@ fn a_child_begins_as_its_parent_is() {
     let mut after = holds(new);
     all.words.append(&mut after.words);
     all.hears.append(&mut after.hears);
+    everywhere([all.case()]);
+}
+/// execve(2), sigaltstack(2) and get_robust_list(2): what goes with the old program, and what stays. A handler goes, because it
+/// was in the old one's memory. The man pages don't say that an ignored signal loses its flags and its mask, but Linux does it.
+///
+/// The new program has as many descriptors as its limit allows.
+#[test]
+fn a_new_program_keeps_what_linux_lets_it_keep() {
+    const FLAGS: u64 = 0x5c00_0007;
+    let (new, old) = (*TAKES, *GIVES);
+    let actions = [
+        (Signal::SIGTERM, HANDLER, 0),
+        (Signal::SIGUSR1, 1, 1),
+        (Signal::SIGUSR2, 0, 0),
+    ];
+    let stack = [new, 0, 1 << 16];
+    let limits = [(4, [5, 6]), (7, [4, 9]), (3, [1 << 20, 2 << 20])];
+    let mut all = Steps::default();
+    for (signal, handler, _) in actions {
+        all.put(new, &[handler, FLAGS, 0x2222, 4]);
+        let number = signal.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new, 0, 8], 0);
+    }
+    all.put(new, &[1 << 9]);
+    all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+    all.put(new, &stack);
+    all.call(host::SYS_SIGALTSTACK, [new, 0], 0);
+    for (what, limit) in limits {
+        all.put(new, &limit);
+        all.call(host::SYS_PRLIMIT64, [0, what, new, 0], 0);
+    }
+    all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
+    all.call(host::SYS_UMASK, [0o77], 0o22);
+    all.call(host::SYS_PRCTL, [SET_CORE, 0], 0);
+    all.call(host::SYS_DUP, [0], 3);
+
+    all.again();
+    for (signal, _, handler) in actions {
+        let number = signal.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, 0, old, 8], 0);
+        all.finds(old, &[handler, 0, 0, 0]);
+    }
+    all.call(host::SYS_RT_SIGPROCMASK, [0, 0, old, 8], 0);
+    all.finds(old, &[1 << 9]);
+    all.call(host::SYS_SIGALTSTACK, [0, old], 0);
+    // SS_DISABLE
+    all.finds(old, &[0, 2, 0]);
+    for (what, limit) in limits {
+        all.call(host::SYS_PRLIMIT64, [0, what, 0, old], 0);
+        all.finds(old, &limit);
+    }
+    all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
+    all.finds(old, &[0, 24]);
+    all.call(host::SYS_UMASK, [0], 0o77);
+    all.call(host::SYS_PRCTL, [CORE], 1);
+    all.call(host::SYS_DUP, [0], EMFILE);
+    everywhere([all.case()]);
+}
+/// A new program reads what the old one has written into a pipe: execve(2), pipe(7). The end that is there still has no
+/// close-on-exec, and the other one has. So nobody can write any more, and the reader comes to the end.
+#[test]
+fn a_new_program_has_the_pipe_of_the_old_one() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const SET_MARK: u64 = 2;
+    const GET_MARK: u64 = 1;
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let pipe = |all: &mut Steps, flags, out: u64, into: u64| {
+        all.call(host::SYS_PIPE2, [new, flags], 0);
+        all.finds(new, &[into << 32 | out])
+    };
+    pipe(&mut all, 0, 3, 4);
+    pipe(&mut all, CLOSES_ON_EXEC, 5, 6);
+    all.put(new, &[JUNK]);
+    all.call(host::SYS_WRITE, [4, new, 8], 8);
+    all.call(host::SYS_FCNTL, [4, SET_MARK, 1], 0);
+
+    all.again();
+    all.call(host::SYS_FCNTL, [3, GET_MARK], 0);
+    for closed in [4, 5, 6] {
+        all.call(host::SYS_FCNTL, [closed, GET_MARK], EBADF);
+    }
+    all.call(host::SYS_READ, [3, old, 100], 8);
+    all.finds(old, &[JUNK]);
+    all.call(host::SYS_READ, [3, old, 100], 0);
     everywhere([all.case()]);
 }
 /// A child has the handlers of its parent, and what it says about its signals doesn't save it either.
@@ -1635,20 +1798,23 @@ mod on_carrick {
             runs(&hears, &limits.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
             assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
-            // Another process, and the caller keeps what it has.
+            // Nobody has this number. That comes before a wrong resource and a bad place, and after a bad new limit.
             let mut other = Steps::default();
             let (new, old, who) = (*TAKES, *GIVES, 999);
             other.put(new, &[5, 5]);
             other.put(old, &[JUNK; 2]);
-            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ENOSYS);
-            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ENOSYS);
+            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ESRCH);
+            other.call(host::SYS_PRLIMIT64, [who, 99, new, old], ESRCH);
+            other.call(host::SYS_PRLIMIT64, [who, 4, 8, old], EFAULT);
+            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ESRCH);
+            other.call(host::SYS_GET_ROBUST_LIST, [who, 8, 8], ESRCH);
             other.finds(old, &[JUNK; 2]);
             other.call(host::SYS_PRLIMIT64, [0, 4, 0, old], 0);
             other.finds(old, &[0, MINUS]);
             let hears = machine();
             runs(&hears, &other.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
-            assert_eq!(counted, 2, "calls about others were counted");
+            assert_eq!(counted, 0, "calls about nobody aren't unwritten");
             // The first process is number 1, and it may say so.
             let mut own = Steps::default();
             own.call(host::SYS_PRLIMIT64, [1, 4, 0, old], 0);

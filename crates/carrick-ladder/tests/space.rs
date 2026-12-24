@@ -72,8 +72,28 @@ fn an_unmapped_page_is_gone_everywhere() {
     passes("an_unmapped_page_is_gone_everywhere", 20_000);
 }
 #[test]
+fn the_heap_grows_and_shrinks() {
+    passes("the_heap_grows_and_shrinks", 300);
+}
+#[test]
+fn a_heap_that_meets_a_mapping() {
+    passes("a_heap_that_meets_a_mapping", 100);
+}
+#[test]
 fn a_mapping_is_cut_anywhere() {
     passes("a_mapping_is_cut_anywhere", 300);
+}
+#[test]
+fn alike_neighbours_are_one() {
+    passes("alike_neighbours_are_one", 20);
+}
+#[test]
+fn a_long_change_is_one() {
+    passes("a_long_change_is_one", 100);
+}
+#[test]
+fn what_is_gone_costs_nothing() {
+    passes("what_is_gone_costs_nothing", 20);
 }
 #[test]
 fn every_cpu_cuts_one_space() {
@@ -94,4 +114,23 @@ fn more_than_64_pages_go_in_turns() {
 #[test]
 fn ids_are_reused_safely() {
     passes("ids_are_reused_safely", 20_000);
+}
+/// Nothing passes or fails here but by itself, so only a person runs it, with nothing else on the machine. The kernel's own
+/// checks would be measured too, so they are off:
+///
+/// ```sh
+/// CARGO_PROFILE_CHECKED_DEBUG_ASSERTIONS=false CARGO_TARGET_DIR=target/times \
+///     cargo test -p carrick-ladder --test space touches_in_time -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "it only measures"]
+fn touches_in_time() {
+    println!("Ticks of the CPU's clock for one touch of a new page");
+    println!("CPUs   all in one mapping   each in its own");
+    for cpus in [1, 2, 4, 8] {
+        let end = machine::passes_with(&KERNEL, "touches_in_time", cpus, 50);
+        let [.., one, own, _, _] = end.out;
+        let [one, own] = [one, own].map(|ticks| ticks / u64::from(cpus));
+        println!("{cpus:4} {one:20} {own:17}")
+    }
 }

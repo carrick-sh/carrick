@@ -2,7 +2,10 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
-use crate::pipe::{PipeId, Reading, Writing};
+use crate::{
+    pipe::{PipeId, Reading, Writing},
+    signal,
+};
 use carrick_arch::PAGE;
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
@@ -71,7 +74,12 @@ impl<S: Sys> OpenFile<S> {
     /// How long a read or a write of it may wait. `None` is not at all, for `O_NONBLOCK`.
     pub(crate) fn waits<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {
         let waits = !self.flags(at).nonblocking || wrong!(NonblockingWaits);
-        waits.then(Until::default)
+        waits.then(|| {
+            if wrong!(ASleeperIsDeaf) {
+                return Until::default();
+            }
+            signal::until_a_signal()
+        })
     }
     /// In one hold, so that whoever changes only one of them keeps what another thread sets.
     pub(crate) fn change_flags<H: Level>(
@@ -505,11 +513,12 @@ impl<S: Sys> Files<S> {
     }
     /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory. The
     /// process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
-    #[cfg_attr(not(test), expect(dead_code, reason = "F5: `execve` calls it"))]
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
         self.walk(at, Fd::STDIN, |table, fd| {
             let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
-            if closes && !wrong!(ExecClosesNothing) {
+            if closes && !wrong!(ExecClosesNothing)
+                || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
+            {
                 drop(table.remove(fd))
             }
             ControlFlow::Continue(())

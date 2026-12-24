@@ -1,12 +1,13 @@
-//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
+//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
-    native::{NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, ProgramKind, Spec, TargetArch, committed_bytes},
+    native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
+    programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
-use carrick::{End, Error, LaunchSpec, Machine, Stdio};
-use carrick_linux::{Features, Program};
+use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
+use carrick_linux::{Features, File, Program};
 use carrick_linux_abi::Status;
+use carrick_wire::wrong;
 use std::ffi::CString;
 
 /// More than any program of the list writes, but for the timed ones.
@@ -27,7 +28,47 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Std(_) => linux(features, file, spec.name, args),
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
+        ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
+}
+/// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
+pub fn launch_case(case: &Case) -> LaunchSpec {
+    let mut runs = *case;
+    if wrong!(OneNeverEnds) {
+        match case.name {
+            "first_child" => return launch(named("toy_spins"), &[]),
+            "descriptors" => return launch(named("null"), &[]),
+            _ => {}
+        }
+    }
+    if wrong!(EverybodyIsProcess1) {
+        runs.form = Form::First;
+    }
+    let text = |text: String| CString::new(text).expect("no zeros");
+    let args: Vec<_> = runs.started().into_iter().map(text).collect();
+    let brings = runs.beside_it().map(|name| {
+        let (runs, bytes) = brought(name, host()).expect("its file is committed");
+        let path = text(format!("/{name}"));
+        File { path, runs, bytes }
+    });
+    with_output(LaunchSpec::from(Program {
+        path: args[0].clone(),
+        file: runs.file(host()).expect("its files are committed"),
+        args,
+        env: case.env.iter().map(|&one| text(one.to_owned())).collect(),
+        features: Features::default(),
+        brings: brings.collect(),
+    }))
+}
+/// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
+pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
+    let ended = status(output.end);
+    let ended = match case.form {
+        Form::First => ended,
+        Form::Child | Form::Execed => native::status(ended)?,
+    };
+    let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
+    Ok(RunDigest::of(ended, out, err))
 }
 /// The same for a Linux program that isn't on any list.
 pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
@@ -39,8 +80,8 @@ fn linux(features: Features, file: Vec<u8>, name: &str, args: &[&str]) -> Launch
     with_output(LaunchSpec::from(Program {
         file,
         args: args.collect(),
-        env: Vec::new(),
         features,
+        ..Program::default()
     }))
 }
 fn with_output(launch: LaunchSpec) -> LaunchSpec {

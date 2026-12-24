@@ -9,22 +9,24 @@ mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
 
-use carrick_arch::{Access, Arch, KernelStack, PAGE, Pages, Trap, VaRange};
-use carrick_bare::{Meeting, Shared};
+use carrick_arch::{Access, Arch, KernelStack, PAGE, Trap, VaRange};
+use carrick_bare::{Meeting, Shared, Stays};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look, frame_at},
-    one_each::{OwnSeat, own_errands},
+    one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoFork,
-    NoMemory, Pool, Pooled, Ref, Sys, Vacant,
+    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory, NewMapping,
+    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
-use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, unmap, va};
+use space_tests::{
+    Active, READ, RUN, Space, WRITE, first_in, map, protect, range, reserve, touch, unmap, va,
+};
 use std::{
     array,
     cell::{Cell, RefCell},
@@ -122,7 +124,12 @@ mod rows {
         a_copy_in_pieces_into_another_space: 200;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
+        the_heap_grows_and_shrinks: 40;
+        a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
+        alike_neighbours_are_one: 2;
+        a_long_change_is_one: 5;
+        what_is_gone_costs_nothing: 1;
         every_cpu_cuts_one_space: 180;
         unmap_beside_a_copy: 500;
         a_mapping_takes_anothers_place: 500;
@@ -134,6 +141,7 @@ mod rows {
         the_last_one_keeps_the_page: 100;
         a_right_never_opens_a_shared_page: 100;
         a_child_opens_what_it_never_touched: 40;
+        a_child_has_the_highest_pages: 20;
         a_cut_mapping_forks_its_pages_once: 20;
         a_fork_gives_back_every_frame: 50;
         a_child_writes_from_a_page_it_never_touched: 20;
@@ -149,6 +157,7 @@ mod rows {
         parent_and_child_touch_a_new_page_at_once: 100;
         a_fork_in_the_middle_of_a_touch: 100;
         a_touch_waits_for_a_fork: 100;
+        a_touch_comes_between_two_pieces: 30;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -849,7 +858,7 @@ fn a_protect_that_fails_changes_nothing() {
         })
     })
 }
-/// Two mappings lose what lies side by side in them. Each keeps its other end, so the list doesn't get longer.
+/// Two mappings, which aren't alike, lose what lies side by side in them. Each keeps its other end, so the list doesn't get longer.
 #[test]
 fn two_cut_mappings_need_no_memory() {
     alone("two_cut_mappings_need_no_memory", || {
@@ -857,8 +866,8 @@ fn two_cut_mappings_need_no_memory() {
             let mut hoard = Hoard(Default::default());
             for size in 0..hoard.0.len() {
                 let space = Active::own(cx);
-                for first in [0, 4] {
-                    map(cx, &space, Some(pages(first, 4).start), 4, WRITE).expect("room");
+                for (first, rights) in [(0, WRITE), (4, READ)] {
+                    map(cx, &space, Some(pages(first, 4).start), 4, rights).expect("room");
                 }
                 hoard.leave(&mut cx.at, Some((size, 0)));
                 let (gone, _) = Refuse::From(0).during(|| unmap(cx, &space, pages(2, 4)));
@@ -937,27 +946,243 @@ fn a_fork_without_memory_leaves_the_parent() {
         })
     })
 }
+/// Then a new page is as new as ever: zeros, for one fault, and nobody flushes or copies. And the old ones need no repair.
+/// The next fork has them all.
+#[test]
+fn a_new_page_after_a_fork_without_memory() {
+    /// The same 2 MiB as the page that is there, and others.
+    const NEW: [u64; 2] = [3, 2 * 512];
+    alone("a_new_page_after_a_fork_without_memory", || {
+        once(16 << 20, |cx| {
+            let old = pages(0, 1).start;
+            for new in NEW.map(|page| pages(page, 1).start) {
+                let [frames, pieces] = each_refused(cx, |cx, refuse, now| {
+                    let space = Active::own(cx);
+                    map(cx, &space, Some(old), 3 * 512, WRITE).expect("room");
+                    shared_tests::write(cx, &space, old, 1).expect("it may be written");
+                    now(cx);
+                    let (child, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                    if !no {
+                        assert!(child.is_ok());
+                        return false;
+                    }
+                    assert!(matches!(child, Err(NoFork::NoMemory)));
+                    let done = |what: Count| Fake::counts()[what as usize];
+                    let before = [Count::Flush, Count::PageCopied].map(done);
+                    let was = shared_tests::read(cx, &space, new).expect("it may be read");
+                    assert_eq!(was, (0, 1), "a new page after a fork without memory");
+                    for at in [new, old] {
+                        let faults = shared_tests::write(cx, &space, at, 2);
+                        let faults = faults.expect("it may be written");
+                        assert_eq!(faults, 0, "a fork without memory took a right")
+                    }
+                    let after = [Count::Flush, Count::PageCopied].map(done);
+                    assert_eq!(after, before, "flushes and copies for nobody");
+                    let child = shared_tests::fork(cx, &space);
+                    Active::with(cx, &child, |cx, space| {
+                        for at in [new, old] {
+                            let was = shared_tests::read(cx, space, at).expect("it may be read");
+                            assert_eq!(was, (2, 1), "the next fork")
+                        }
+                    });
+                    true
+                });
+                assert!(
+                    frames >= 2 && pieces > 1,
+                    "{frames} frames, {pieces} pieces"
+                )
+            }
+        })
+    })
+}
+/// A thread touches a page, and has a frame for it. Meanwhile another one of the same program forks, and after that there
+/// is no memory left. If the touch needs any more, it finds none, and then it leaves nothing behind: no page, no frame,
+/// and no change that the parent or the child can see. If that one frame is enough, it goes on.
+#[test]
+fn a_touch_without_memory_beside_a_fork() {
+    static FORK: Meeting =
+        Meeting::new("a fork comes in the middle of a touch, and takes the last memory");
+    /// How the page is when the touch looks for the first time.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Page {
+        /// Nothing in its 2 MiB is there.
+        Alone,
+        /// Its neighbour is.
+        Beside,
+        /// It's there, and another child has it too.
+        Shared,
+    }
+    const ACCESS: [Access; 2] = [Access::Write, Access::Read];
+    // Whether the one that forks writes to the page just before.
+    let new = [Page::Alone, Page::Beside].into_iter().flat_map(|page| {
+        [false, true]
+            .into_iter()
+            .flat_map(move |written| ACCESS.map(|access| (page, written, access)))
+    });
+    let ways: Vec<_> = new.chain([(Page::Shared, false, Access::Write)]).collect();
+    let turns = ways.len() as u32;
+    alone("a_touch_without_memory_beside_a_fork", || {
+        on(2, 16 << 20, 0, |cx| {
+            let mut touches = (cx.cpu.0 == 0).then(|| FORK.stays(turns));
+            let mut forks = (cx.cpu.0 == 1).then(|| FORK.comes(turns));
+            let at = pages(0, 1).start;
+            let [behind, neighbour] = [va(at.get() + 1), pages(1, 1).start];
+            for &(page, written, access) in &ways {
+                let name = format!("{page:?}, written meanwhile: {written}, {access:?}");
+                let space = Active::shared(cx).leave();
+                let first = (cx.cpu.0 == 0).then(|| {
+                    Active::with(cx, &space, |cx, space| {
+                        map(cx, space, Some(at), 2, WRITE).expect("room");
+                        if page == Page::Beside {
+                            shared_tests::write(cx, space, neighbour, 1)
+                                .expect("it may be written");
+                        }
+                        (page == Page::Shared).then(|| {
+                            shared_tests::write(cx, space, behind, 1).expect("it may be written");
+                            shared_tests::fork(cx, space)
+                        })
+                    })
+                });
+                cx.drain();
+                cx.meet();
+                let mut second = None;
+                if let Some(fork) = &mut touches {
+                    let (done, no) = Active::with(cx, &space, |cx, space| {
+                        let has_a_frame = Place::Counts(Count::FrameOut);
+                        OneEach::during(has_a_frame, &mut || fork.stay(), || {
+                            Refuse::From(1).during(|| match access {
+                                Access::Write => shared_tests::write(cx, space, at, 2).map(drop),
+                                Access::Read | Access::Execute => {
+                                    shared_tests::read(cx, space, at).map(drop)
+                                }
+                            })
+                        })
+                    });
+                    assert_eq!(no, page == Page::Alone, "more than a frame: {name}");
+                    match done {
+                        Ok(()) => assert!(!no, "it had no memory: {name}"),
+                        Err(e) => {
+                            assert!(no && matches!(e, AccessError::NoMemory), "{e:?}: {name}")
+                        }
+                    }
+                } else if let Some(touch) = &mut forks {
+                    touch.wait();
+                    Active::with(cx, &space, |cx, space| {
+                        if written {
+                            shared_tests::write(cx, space, behind, 1).expect("it may be written");
+                        }
+                        second = Some(shared_tests::fork(cx, space))
+                    });
+                    touch.come()
+                }
+                cx.drain();
+                cx.meet();
+                let was_there = u8::from(written || page == Page::Shared);
+                let wrote = matches!(access, Access::Write) && page != Page::Alone;
+                let look = |cx: &mut Cx, space: &Ref<Space>, own: u8, who: &str| {
+                    Active::with(cx, space, |cx, space| {
+                        let was = [at, behind].map(|at| {
+                            shared_tests::read(cx, space, at)
+                                .expect("now there is memory")
+                                .0
+                        });
+                        assert_eq!(was, [own, was_there], "what the {who} has: {name}");
+                        shared_tests::write(cx, space, at, 3).expect("now there is memory");
+                    })
+                };
+                for child in [&first.flatten(), &second].into_iter().flatten() {
+                    look(cx, child, 0, "child")
+                }
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    look(cx, &space, if wrote { 2 } else { 0 }, "parent")
+                }
+                drop((space, second));
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, &name)
+                }
+                cx.meet()
+            }
+        })
+    })
+}
+/// One CPU, which kills whoever does something on another one, in the middle of it.
+struct Killer {
+    comes: Meeting,
+    who: AtomicPtr<Word<Fake>>,
+}
+impl Killer {
+    const fn new(name: &'static str) -> Killer {
+        Killer {
+            comes: Meeting::new(name),
+            who: AtomicPtr::new(null_mut()),
+        }
+    }
+    /// All that the killer does.
+    fn kills(&self, cx: &mut Cx, times: u32) {
+        let mut kill = self.comes.comes(times);
+        for _ in 0..times {
+            kill.wait();
+            // SAFETY: a leaked one, stored before the other CPU came there.
+            let who = unsafe { &*self.who.load(Acquire) };
+            who.kill(&mut cx.at);
+            kill.come()
+        }
+    }
+    fn victim(&'static self, times: u32) -> Victim {
+        let stays = Rc::new(RefCell::new(self.comes.stays(times)));
+        Victim {
+            killer: self,
+            stays,
+        }
+    }
+}
+/// The CPU that it happens to.
+struct Victim {
+    killer: &'static Killer,
+    stays: Rc<RefCell<Stays<'static>>>,
+}
+impl Victim {
+    /// Does `f` as a thread that is killed right after `then`, before the kernel's look number `n` at a frame. Says how
+    /// often it looked after that.
+    fn dies<R>(
+        &self,
+        cx: &mut Cx,
+        n: u32,
+        then: impl FnOnce() + 'static,
+        f: impl FnOnce(&mut Cx) -> R,
+    ) -> (R, u32) {
+        let new_thread = |cx: &mut Cx| {
+            let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+            self.killer.who.store(word, Release);
+            // SAFETY: this thread's own. The one before is never used again.
+            cx.me = unsafe { Current::new(word) }
+        };
+        new_thread(cx);
+        let stays = self.stays.clone();
+        let stay = move || {
+            then();
+            stays.borrow_mut().stay()
+        };
+        let (done, all) = at_look(n, stay, || f(cx));
+        new_thread(cx);
+        (done, all - n)
+    }
+}
 /// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
 /// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more.
 #[test]
 fn a_kill_ends_a_fork_within_a_turn() {
-    static KILL: Meeting = Meeting::new("a kill comes in the middle of a fork");
-    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    static KILLER: Killer = Killer::new("a kill comes in the middle of a fork");
     const KILLS: u32 = if cfg!(miri) { 3 } else { 60 };
     /// For each page four page tables, and its place in the set.
     const TURN: u32 = 64 * 5;
     alone("a_kill_ends_a_fork_within_a_turn", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                let mut kill = KILL.comes(KILLS);
-                for _ in 0..KILLS {
-                    kill.wait();
-                    // SAFETY: a leaked one, stored before the other CPU came there.
-                    let who = unsafe { &*WHO.load(Acquire) };
-                    who.kill(&mut cx.at);
-                    kill.come()
-                }
-                return;
+                return KILLER.kills(cx, KILLS);
             }
             // Two long mappings, some that are shorter than a turn, and many without a page.
             let parent = |cx: &mut Cx| {
@@ -967,13 +1192,8 @@ fn a_kill_ends_a_fork_within_a_turn() {
                     map(cx, &space, Some(pages(first, 1).start), len, WRITE).expect("room");
                 }
                 for n in 0..500 {
-                    let reserved = NewMapping {
-                        at: Some(pages(2000 + 2 * n, 1).start),
-                        pages: Pages(1),
-                        rights: READ,
-                        what: Mapped::Reserved,
-                    };
-                    space.map(&mut cx.at, &cx.me, reserved).expect("room");
+                    let at = pages(2000 + 2 * n, 1).start;
+                    reserve(cx, &space, Some(at), 1).expect("room");
                 }
                 space
             };
@@ -982,23 +1202,19 @@ fn a_kill_ends_a_fork_within_a_turn() {
             drop((child, space));
             cx.drain();
 
-            let kill = Rc::new(RefCell::new(KILL.stays(KILLS)));
+            let victim = KILLER.victim(KILLS);
             let pieces = || Fake::counts()[Count::PieceOut as usize];
             let by_then = Rc::new(Cell::new(0));
             let mut most = 0;
             for n in 0..KILLS {
                 let space = parent(cx);
-                let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-                WHO.store(word, Release);
-                // SAFETY: this thread's own. The one before is never used again.
-                cx.me = unsafe { Current::new(word) };
-                let (at, kill, then) = (looks / KILLS * n, kill.clone(), by_then.clone());
-                let stay = move || {
-                    then.set(pieces());
-                    kill.borrow_mut().stay()
-                };
-                let (new, all) = at_look(at, stay, || space.duplicate(&mut cx.at, &cx.me));
-                let more = all - at;
+                let (at, then) = (looks / KILLS * n, by_then.clone());
+                let (new, more) = victim.dies(
+                    cx,
+                    at,
+                    move || then.set(pieces()),
+                    |cx| space.duplicate(&mut cx.at, &cx.me),
+                );
                 assert!(
                     more <= TURN && matches!(new, Err(NoFork::Killed(_))),
                     "a fork went on for {more} looks, after a kill at {at} of {looks}: {:?}",
@@ -1022,6 +1238,109 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 nothing_is_out(cx, &format!("a kill at {at} of {looks}"))
             }
             println!("at most {most} looks of {looks} after a kill")
+        })
+    })
+}
+/// The same for a thread that changes a long range: takes it all away, maps something else over it, or takes away all rights.
+/// It ends within one piece. What was before that is as it wanted, and all the rest is as it was.
+#[test]
+fn a_kill_ends_a_change_within_a_turn() {
+    static KILLER: Killer = Killer::new("a kill comes in the middle of a long change");
+    const KILLS: u32 = if cfg!(miri) { 2 } else { 40 };
+    /// For each page four page tables, and three times its place in the set.
+    const EACH: u32 = 7;
+    #[derive(Clone, Copy, Debug)]
+    enum How {
+        Unmapped,
+        Replaced,
+        Closed,
+    }
+    const ALL: [How; 3] = [How::Unmapped, How::Replaced, How::Closed];
+    const LEN: usize = 1000;
+    alone("a_kill_ends_a_change_within_a_turn", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                return KILLER.kills(cx, KILLS * ALL.len() as u32);
+            }
+            // Two long mappings, a hundred short ones that nobody has touched, and a long one.
+            let shorts = |page: usize| (600..700).contains(&page);
+            let before = |cx: &mut Cx| {
+                let space = Active::own(cx);
+                for (first, len, rights) in [(0, 300, WRITE), (300, 300, READ), (700, 300, WRITE)] {
+                    let at = pages(first, 1).start;
+                    map(cx, &space, Some(at), len, rights).expect("room");
+                    touch(cx, &space, pages(first, len))
+                }
+                for page in (0..100).map(|n| 600 + n) {
+                    let rights = [READ, WRITE][page as usize % 2];
+                    let at = pages(page, 1).start;
+                    map(cx, &space, Some(at), 1, rights).expect("room");
+                }
+                for page in [0, 299, 700, 999] {
+                    shared_tests::write(cx, &space, pages(page, 1).start, 7)
+                        .expect("it may be written");
+                }
+                space
+            };
+            let change = |cx: &mut Cx, space: &Space, how| match how {
+                How::Unmapped => unmap(cx, space, pages(0, LEN)),
+                How::Replaced => map(cx, space, Some(pages(0, 1).start), LEN, RUN).map(drop),
+                How::Closed => protect(cx, space, pages(0, LEN), None),
+            };
+            // What may be done there, if anything is.
+            let is = |cx: &mut Cx, space: &Space, page: usize| {
+                first_in(cx, space, pages(page as u64, 1)).map(|part| part.rights)
+            };
+            let victim = KILLER.victim(KILLS * ALL.len() as u32);
+            for how in ALL {
+                let space = before(cx);
+                let was: Vec<_> = (0..LEN).map(|page| is(cx, &space, page)).collect();
+                let (done, looks) = at_look(u32::MAX, || (), || change(cx, &space, how));
+                assert_eq!(done, Ok(()));
+                drop(space);
+                cx.drain();
+                let new = match how {
+                    How::Unmapped => None,
+                    How::Replaced => Some(Some(RUN)),
+                    How::Closed => Some(None),
+                };
+                // A change of rights has longer pieces.
+                let turn = EACH * if matches!(how, How::Closed) { 512 } else { 64 };
+                let (mut most, mut ends) = (0, Vec::new());
+                for n in 0..KILLS {
+                    let space = before(cx);
+                    let at = looks / KILLS * n;
+                    let (done, more) = victim.dies(cx, at, || (), |cx| change(cx, &space, how));
+                    let killed = matches!(done, Err(MapError::Killed(_)));
+                    assert!(
+                        more <= turn && (killed || (done.is_ok() && looks - at <= turn)),
+                        "a change went on for {more} looks, after a kill at {at} of {looks}: {how:?}, {done:?}"
+                    );
+                    most = most.max(more);
+                    let now: Vec<_> = (0..LEN).map(|page| is(cx, &space, page)).collect();
+                    let end = now.iter().position(|now| *now != new).unwrap_or(LEN);
+                    assert_eq!(killed, end < LEN, "what it says, and where it ended");
+                    assert_eq!(
+                        now[end..],
+                        was[end..],
+                        "what a kill has left as it was: {how:?}"
+                    );
+                    for page in [299, 700, 999].into_iter().filter(|page| *page >= end) {
+                        let here = shared_tests::read(cx, &space, pages(page as u64, 1).start);
+                        assert_eq!(here.expect("it may be read").0, 7)
+                    }
+                    ends.push(end);
+                    drop(space);
+                    cx.drain();
+                    nothing_is_out(cx, &format!("{how:?}, a kill at {at} of {looks}"))
+                }
+                assert!(ends.is_sorted());
+                ends.dedup();
+                println!(
+                    "{how:?}: at most {most} looks of {looks} after a kill, and it ended at {ends:?}"
+                );
+                assert!(cfg!(miri) || ends.iter().any(|end| shorts(*end)))
+            }
         })
     })
 }
@@ -1239,12 +1558,12 @@ fn a_reserved_page_is_nobodys() {
                 execute: true,
             };
             let new = NewMapping {
-                at: Some(va(SOMEWHERE)),
-                pages: Pages(1),
-                rights,
+                rights: Some(rights),
+                mark: Mark::default(),
                 what: Mapped::Reserved,
             };
-            let at = space.map(&mut cx.at, &cx.me, new).expect("room");
+            let at = va(SOMEWHERE);
+            space_tests::map_at(cx, &space, Some(at), 1, new).expect("room");
             let (trap, _) = space_tests::run(at);
             let access = Access::Execute;
             assert_eq!(trap, Trap::PageFault { va: at, access });
@@ -1314,31 +1633,23 @@ fn a_gap_is_found_beside_thousands() {
         once(64 << 20, |cx| {
             let space = Active::own(cx);
             // Every second page is free, and that's too little for two.
-            let mut reserve = |at: Option<u64>, pages| {
-                let new = NewMapping {
-                    at: at.map(|page| va(SOMEWHERE + page * PAGE as u64)),
-                    pages: Pages(pages),
-                    rights: WRITE,
-                    what: Mapped::Reserved,
-                };
+            // So many pages below the end of the user half.
+            let end = carrick_arch::UserVa::END;
+            let place = |below: u64| va(end - below * PAGE as u64);
+            let mut take = |at: Option<u64>, pages| {
                 let start = Instant::now();
-                let at = space.map(&mut cx.at, &cx.me, new).expect("room");
-                (at.get(), start.elapsed())
+                let at = reserve(cx, &space, at.map(place), pages).expect("room");
+                (at, start.elapsed())
             };
-            // Below them all.
-            reserve(None, 512 - 16);
-            for n in 0..MANY {
-                reserve(Some(2 * n), 1);
+            for n in 1..=MANY {
+                take(Some(2 * n), 1);
             }
             let mut middle = |given: bool| {
                 let mut times: Vec<_> = (0..500)
                     .map(|n| {
-                        let behind = 2 * MANY + 2 * n + if given { 2_000 } else { 0 };
-                        let (at, time) = reserve(given.then_some(behind), 2);
-                        assert_eq!(
-                            at,
-                            SOMEWHERE + (behind - 1 + u64::from(given)) * PAGE as u64
-                        );
+                        let below = 2 * MANY + 2 * (n + 1) + if given { 2_000 } else { 0 };
+                        let (at, time) = take(given.then_some(below), 2);
+                        assert_eq!(at, place(below));
                         time
                     })
                     .collect();

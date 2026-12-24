@@ -1,11 +1,17 @@
 //! How a program gets into its space.
-use crate::LinuxRegs;
+use crate::{
+    LinuxRegs,
+    memory::{Kept, Promise, begin_heap},
+};
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program, Word};
-use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
-use carrick_sync::{At, Current, Top};
-use carrick_wire::{Racy, StartError, check, must, stop, wrong};
-use core::iter::once;
+use carrick_kernel::Cx;
+use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told, Word};
+use carrick_mem::{
+    AccessError, Allowed, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange,
+};
+use carrick_sync::{At, Current, Killed, Top};
+use carrick_wire::{Racy, StartError, must, stop, wrong};
+use core::{ffi::CStr, iter::once};
 
 /// Where a program begins. Its other registers are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +23,9 @@ pub struct Start {
 /// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
 /// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
 pub const ROOM: usize = 32 * PAGE;
+/// Nobody gets a place so close below the stack, unless they name it: a program that needs more finds a hole there. Linux
+/// keeps as many pages free.
+const GUARD: Pages = Pages(256);
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -25,30 +34,121 @@ const WRITE: Rights = Rights {
     execute: false,
 };
 
-/// Maps the program's parts and its first stack. `space` is new, and this CPU's user addresses mean it.
-/// `random` is for this program alone, which can read it.
+/// Whoever loads a program: a thread, and its token.
+pub trait Loader<S: Sys> {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R;
+    /// One more piece has been copied, and there may be hundreds of thousands of them. So this is where a kill is heard.
+    fn step(&mut self) -> Result<(), Killed>;
+}
+/// A thread with a long piece of work that nothing in it waits for: many steps, and each moves [`PIECE`] bytes at most.
 ///
-/// If it fails, some of that may be mapped already. It goes with the space.
-///
-/// Bare: `random` means nothing to anybody.
-pub fn place<S: Sys>(
-    space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
-    what: &Payload<'_>,
-    random: [u8; 16],
-) -> Result<Start, StartError>
+/// It breathes after so many of them, and not after each. Whoever breathes gives its CPU away, and a program that computes
+/// may keep that for a while. So an ordinary `execve` doesn't do it more than a few times.
+pub(crate) struct Steps<'a, 'b, S: Sys> {
+    pub(crate) cx: &'a mut Cx<'b, S>,
+    /// Since it last breathed.
+    ///
+    /// Bare: a count of steps.
+    done: usize,
+}
+impl<'a, 'b, S: Sys> Steps<'a, 'b, S> {
+    /// At most 128 KiB of strings or of a program. So whoever is killed copies no more than that.
+    pub(crate) const IN_ONE_STRETCH: usize = 256;
+    pub(crate) fn new(cx: &'a mut Cx<'b, S>) -> Self {
+        Steps { cx, done: 0 }
+    }
+}
+impl<S: Sys> Loader<S> for Steps<'_, '_, S> {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R {
+        what(&mut self.cx.at, &self.cx.me)
+    }
+    fn step(&mut self) -> Result<(), Killed> {
+        self.done = self.done.saturating_add(1);
+        let mut enough = Self::IN_ONE_STRETCH;
+        if wrong!(AStretchIsTooLong) {
+            enough = enough.saturating_mul(64)
+        }
+        if self.done < enough {
+            return Ok(());
+        }
+        self.done = 0;
+        self.cx.breathe()
+    }
+}
+/// Where a new program's strings come from: its arguments, and then its environment.
+pub trait Strings<L> {
+    /// Why no more of them come. What else can fail in [`place`] becomes one too.
+    type Error: From<StartError>;
+    /// The next bytes, one string behind the other, each with its zero. Says how many it has put there. 0 means that no
+    /// more will come.
+    ///
+    /// Bare: a piece of the strings, and a count of bytes.
+    fn next(&mut self, by: &mut L, into: &mut [u8]) -> Result<usize, Self::Error>;
+}
+/// Those that came with a launch: what is left of them.
+pub struct Brought<'a>(pub &'a [u8]);
+impl<L> Strings<L> for Brought<'_> {
+    type Error = StartError;
+    fn next(&mut self, _: &mut L, into: &mut [u8]) -> Result<usize, StartError> {
+        let n = into.len().min(self.0.len());
+        let (now, later) = self.0.split_at_checked(n).unwrap_or((self.0, &[]));
+        must(into.get_mut(..n), "at most all of it").copy_from_slice(now);
+        self.0 = later;
+        Ok(n)
+    }
+}
+
+/// What a program finds on its stack. The random bytes are made here, for it alone.
+pub(crate) fn first_stack<'a, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    told: Told,
+    path: &'a CStr,
+    program: &'a Program<'a>,
+) -> Result<FirstStack<'a>, StartError>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let program = Program::parse(what.program, <S::A as Arch>::Regs::MACHINE);
-    let program = program.map_err(refused)?;
-    for part in program.parts() {
-        put_part(space, at, me, &part)?;
+    let mut random = [0; 16];
+    cx.kernel().random(&mut cx.at, &mut random);
+    if wrong!(HalfOfThemAreZero) {
+        random.iter_mut().skip(8).for_each(|byte| *byte = 0)
     }
-    let sp = put_stack(space, at, me, &program, what, random)?;
+    let platform = <S::A as Arch>::Regs::PLATFORM;
+    let mut can = <S::A as Arch>::Regs::can();
+    if wrong!(TheCpuCanDoNothing) {
+        can = can.and(Some(Word::ZERO));
+    }
+    let stack = FirstStack::new(told, path, program, platform, can, random);
+    stack.ok_or(StartError::NoMemory)
+}
+/// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet.
+///
+/// If it fails, or the program that is loaded has been killed meanwhile, some of that may be mapped already. It goes with
+/// the space.
+pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
+    space: &Space<S>,
+    by: &mut L,
+    stack: &FirstStack<'_>,
+    strings: &mut F,
+) -> Result<Start, F::Error> {
+    let program = stack.program();
+    for part in program.parts() {
+        put_part(space, by, &part)?;
+    }
+    let sp = put_stack(space, by, stack, strings)?;
+    by.with(|at, me| begin_heap(space, at, me, behind(program)))
+        .or(Err(StartError::Killed))?;
     let pc = program.entry;
     Ok(Start { pc, sp })
+}
+/// The program that is in a file, if this CPU can run it.
+///
+/// Bare: a whole file, which nobody has looked at yet.
+pub fn parse<S: Sys>(file: &[u8]) -> Result<Program<'_>, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    Program::parse(file, <S::A as Arch>::Regs::MACHINE).map_err(refused)
 }
 fn refused(why: BadProgram) -> StartError {
     match why {
@@ -64,24 +164,25 @@ fn refused(why: BadProgram) -> StartError {
 }
 fn put_part<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut impl Loader<S>,
     part: &Part<'_>,
 ) -> Result<(), StartError> {
-    // A writable part that could never be there all at once isn't begun, as on Linux. What is smaller may start, and may
-    // find no memory later.
+    // Only we write to a part that the program can't write to, and only what is in its file.
     let writes = part.rights.is_some_and(|rights| rights.write) || wrong!(RefusesWhatIsOnlyRead);
-    let too_big = part.pages.pages.0 > S::memory().frames.all().0;
-    if writes && too_big && !wrong!(StartsWhatNeverFits) {
-        return Err(StartError::NoMemory);
+    let mut promise = Promise::NotYet;
+    if writes {
+        let fits = promise.opens::<S>(part.pages.pages);
+        promise = fits
+            .or(wrong!(StartsWhatNeverFits).then_some(Promise::Given))
+            .ok_or(StartError::NoMemory)?
     }
-    map(space, at, me, part.pages)?;
+    map(space, by, part.pages, promise.into())?;
     #[expect(
         clippy::disallowed_methods,
         reason = "where a part goes comes from the program's file, and from no call"
     )]
     let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
-    put(&mut Transfer::new(space, to), at, me, part.bytes)?;
+    put(&mut Transfer::new(space, to), by, part.bytes)?;
     let mut rights = part.rights;
     if wrong!(EveryPartRuns) {
         rights = rights.map(|r| Rights { execute: true, ..r });
@@ -89,29 +190,16 @@ fn put_part<S: Sys>(
     if wrong!(NoRightsIsForgotten) {
         rights = rights.or(Some(WRITE));
     }
-    (space.protect(at, me, part.pages, rights)).map_err(no_map)
+    allow(space, by, part.pages, rights)
 }
 /// Returns the program's `sp`.
-///
-/// Bare: `random` means nothing to anybody.
-fn put_stack<S: Sys>(
+fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
-    program: &Program<'_>,
-    what: &Payload<'_>,
-    random: [u8; 16],
-) -> Result<UserVa, StartError>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
-    let platform = <S::A as Arch>::Regs::PLATFORM;
-    let mut can = <S::A as Arch>::Regs::can();
-    if wrong!(TheCpuCanDoNothing) {
-        can = can.and(Some(Word::ZERO));
-    }
-    let stack = FirstStack::new(what, program, platform, can, random);
-    let stack = stack.ok_or(StartError::NoMemory)?;
+    by: &mut L,
+    stack: &FirstStack<'_>,
+    strings: &mut F,
+) -> Result<UserVa, F::Error> {
+    let program = stack.program();
     let len = stack.len();
     let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
     let range = pages.and_then(|pages| hole(program, pages));
@@ -119,18 +207,18 @@ where
         must(range, "there is always room for a stack");
     }
     let range = range.ok_or(StartError::NoMemory)?;
-    map(space, at, me, range)?;
-    let sp = range.end().checked_sub(len as u64);
+    let promise = Promise::NotYet.opens::<S>(range.pages);
+    let kept = Kept {
+        promise: promise.ok_or(StartError::NoMemory)?,
+        grows_down: true,
+    };
+    map(space, by, range, kept)?;
+    if !wrong!(NoGuardBelow) {
+        by.with(|at, me| keep_free(space, at, me, range.start))?
+    }
+    let sp = range.end().checked_sub(len as u64).and_then(UserVa::new);
     let sp = sp.ok_or(StartError::NoMemory)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "we have just chosen where the first stack is"
-    )]
-    let to = UserRange::new(sp, len).ok_or(StartError::NoMemory)?;
-    let sp = UserVa::new(sp).ok_or(StartError::NoMemory)?;
-    let mut to = Transfer::new(space, to);
-    stack.write(sp, |piece| put(&mut to, at, me, piece))?;
-    check(to.left() == 0, "a first stack is as long as it says");
+    stack.write(sp, &mut Moves { space, by, strings })?;
     let mut rights = program.stack();
     if wrong!(StackNeverRuns) {
         rights.execute = false;
@@ -138,29 +226,98 @@ where
     if wrong!(StackAlwaysRuns) {
         rights.execute = true;
     }
-    (space.protect(at, me, range, Some(rights))).map_err(no_map)?;
+    allow(space, by, range, Some(rights))?;
     Ok(sp)
+}
+/// From wherever the strings are into the new space.
+struct Moves<'a, S: Sys, L, F> {
+    space: &'a Space<S>,
+    by: &'a mut L,
+    strings: &'a mut F,
+}
+impl<S: Sys, L: Loader<S>, F: Strings<L>> Ends for Moves<'_, S, L, F> {
+    type Error = F::Error;
+    fn next(&mut self, into: &mut [u8]) -> Result<usize, F::Error> {
+        self.strings.next(self.by, into)
+    }
+    /// Each string is a piece of its own, however short it is, and so are a few pointers.
+    fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), F::Error> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "we have just chosen where the first stack is"
+        )]
+        let to = UserRange::new(to.get(), piece.len()).ok_or(StartError::NoMemory)?;
+        put_piece(&mut Transfer::new(self.space, to), self.by, piece)?;
+        if !wrong!(StringsAreOneStretch) {
+            self.by.step().or(Err(StartError::Killed))?
+        }
+        Ok(())
+    }
 }
 /// New pages that can be written.
 fn map<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut impl Loader<S>,
     range: VaRange,
+    kept: Kept,
 ) -> Result<(), StartError> {
     let new = NewMapping {
-        at: Some(range.start),
-        pages: range.pages,
-        rights: WRITE,
+        rights: Some(WRITE),
+        mark: kept.mark(),
         what: Mapped::Private(None),
     };
-    space.map(at, me, new).map(drop).map_err(no_map)
+    let done = by.with(|at, me| space.change(at, me, |all, at| all.map(at, me, range, new)));
+    done.map_err(no_map)
 }
-/// Bare: a part of the file or of the stack, which means something only to the program.
-fn put<S: Sys>(
-    to: &mut Transfer<'_, S>,
+/// What the program may do there from now on.
+fn allow<S: Sys>(
+    space: &Space<S>,
+    by: &mut impl Loader<S>,
+    range: VaRange,
+    rights: Option<Rights>,
+) -> Result<(), StartError> {
+    let done = by.with(|at, me| {
+        space.change(at, me, |all, at| {
+            all.protect(at, me, range, |part| {
+                Some(Allowed {
+                    rights,
+                    mark: part.mark,
+                })
+            })
+        })
+    });
+    done.map_err(no_map)
+}
+/// [`GUARD`], below `end`. The program has nothing there: [`hole`] has looked.
+fn keep_free<S: Sys>(
+    space: &Space<S>,
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
+    end: UserVa,
+) -> Result<(), StartError> {
+    let start = end.get().checked_sub((GUARD.0 * PAGE) as u64);
+    let start = start.and_then(UserVa::new).ok_or(StartError::NoMemory)?;
+    let range = VaRange {
+        start,
+        pages: GUARD,
+    };
+    let done = space.change(at, me, |all, at| {
+        if all.first_in(at, me, range).is_some() {
+            return Err(MapError::Refused);
+        }
+        let new = NewMapping {
+            rights: None,
+            mark: Kept::from(Promise::Waived).mark(),
+            what: Mapped::Reserved,
+        };
+        all.map(at, me, range, new)
+    });
+    done.map_err(no_map)
+}
+/// Bare: a part of the file, which means something only to the program.
+fn put<S: Sys>(
+    to: &mut Transfer<'_, S>,
+    by: &mut impl Loader<S>,
     bytes: &[u8],
 ) -> Result<(), StartError> {
     let mut copy = [0; PIECE];
@@ -171,25 +328,45 @@ fn put<S: Sys>(
             "a piece is longer than it may be",
         );
         copy.copy_from(piece);
-        to.put(at, me, &copy).map_err(|e| match e {
-            AccessError::Killed(_) => StartError::Killed,
-            AccessError::NoMemory => StartError::NoMemory,
-            AccessError::Fault { .. } => stop("a new program's own pages are there"),
-        })?;
+        put_piece(to, by, &copy)?;
+        if !wrong!(AProgramIsOneStretch) {
+            by.step().or(Err(StartError::Killed))?
+        }
     }
     Ok(())
 }
+fn put_piece<S: Sys>(
+    to: &mut Transfer<'_, S>,
+    by: &mut impl Loader<S>,
+    piece: &Racy<'_>,
+) -> Result<(), StartError> {
+    by.with(|at, me| to.put(at, me, piece)).map_err(no_page)
+}
+/// For the new space alone. That it has no memory is the new program's trouble, and never the old one's.
+fn no_page(e: AccessError) -> StartError {
+    match e {
+        AccessError::Killed(_) => StartError::Killed,
+        AccessError::NoMemory => StartError::NoMemory,
+        AccessError::Fault { .. } => stop("a new program's own pages are there"),
+    }
+}
 fn no_map(e: MapError) -> StartError {
     match e {
-        MapError::NoMemory | MapError::NoRoom => StartError::NoMemory,
+        MapError::NoMemory => StartError::NoMemory,
         MapError::Refused => StartError::BadProgram,
+        MapError::Killed(_) => StartError::Killed,
     }
 }
 
-/// The highest place for so many pages where the program has nothing, nor in the page below. There a program
-/// that needs more finds a hole, and not one of its own parts.
+/// Where its heap begins: behind the highest of its parts, as on Linux. If that ends where the user half does, the heap can't
+/// ever grow, wherever it begins.
+fn behind(program: &Program<'_>) -> UserVa {
+    let ends = program.parts().map(|part| part.pages.end());
+    ends.max().and_then(UserVa::new).unwrap_or(UserVa::LOWEST)
+}
+/// The highest place for so many pages where the program has nothing, nor in the [`GUARD`] below.
 fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
-    let apart = if wrong!(NoHoleBelow) { 0 } else { 1 };
+    let apart = if wrong!(NoHoleBelow) { 0 } else { GUARD.0 };
     let all = Pages(pages.0.checked_add(apart)?);
     let len = all.0.checked_mul(PAGE)? as u64;
     let free = |end: u64| {

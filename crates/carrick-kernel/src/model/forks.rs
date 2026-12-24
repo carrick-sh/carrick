@@ -1,9 +1,9 @@
-//! A fork beside whatever ends its parent (`SLICE2.md` 5, meetings 9 and 10).
+//! A fork beside whatever ends its parent, and beside a signal to everybody (`SLICE2.md` 5, meetings 9, 10 and 20).
 //!
 //! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
-    family::{Family, Its, add, launch, leaves},
+    family::{Family, Its, NoChild, Told, add, knows_of_its_end, launch, leaves},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
         start, wait_for,
@@ -19,16 +19,6 @@ use loom::sync::atomic::{
 };
 use std::{cell::Cell, sync::Arc};
 
-/// Runs each with a lock for each gate, and with the one lock that the kernel has.
-macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
-    /// One order of each.
-    struct Holds<const ONE: bool>;
-    impl<const ONE: bool> Holds<ONE> {
-        $(fn $name() { whole($order) })*
-    }
-    mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $limit;)* } }
-    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
-} }
 scenarios! {
     a_kill_of_the_parent = a_fork_beside::<KillsTheParent, false, ONE>, None;
     a_killed_first_one_goes_before_its_child_begins = a_fork_beside::<KillsTheParent, true, ONE>, None;
@@ -38,11 +28,18 @@ scenarios! {
     the_first_one_leaves = the_first_one_leaves::<0, false, ONE>, Some(3);
     the_first_one_leaves_beside_a_kill = the_first_one_leaves::<0, true, ONE>, Some(2);
     a_large_container_ends = the_first_one_leaves::<FULL, false, ONE>, Some(3);
+    a_signal_to_everybody = a_signal_to_everybody::<ONE>, None;
 }
 
 std::thread_local! {
     /// How many children were committed in this order, and how many of them made a step in their program.
     static CHILDREN: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
+    /// How many threads took a signal.
+    static HEARD: Cell<u32> = const { Cell::new(0) };
+}
+/// A thread takes its signal.
+pub(super) fn hears() {
+    HEARD.set(HEARD.get() + 1)
 }
 /// A child's program.
 fn makes_a_step<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
@@ -194,14 +191,41 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
     everybody_has_left(first, true)
 }
 
-/// Somebody has ended this program's process, and it's still in its call.
-fn knows_of_its_end<const ONE: bool>(cx: &Cx<'_, Loom<ONE>>) {
-    let alive = cx.me.word().alive().is_ok();
-    assert!(
-        !alive,
-        "a process was ended, and its thread hasn't heard of it"
-    )
+/// Somebody sends everybody a signal while the first process forks. That ends nobody: a process counts as alive until its own thread
+/// has taken the signal. So nothing but the family's look stops a child that would never hear of it.
+fn a_signal_to_everybody<const ONE: bool>() {
+    CHILDREN.take();
+    HEARD.take();
+    start::<ONE>(add);
+    let parent = launch(kernel::<ONE>(), |cx, its| {
+        let family = its.family;
+        let child = its.fork(cx, makes_a_step::<ONE>);
+        beside::<ONE>(|| family.tells_all(&mut top()));
+        let all = match family.commit(&mut cx.at, child) {
+            Ok(_) => vec![Told(1); 2],
+            Err(NoChild::Signal) => vec![Told(1)],
+            Err(NoChild::Killed) => unreachable!("nobody ends anybody"),
+        };
+        join_all::<ONE>();
+        let told = family.who_was_told(&mut cx.at);
+        assert_eq!(told, all, "how often each of them was told");
+        if all.len() > 1 {
+            CHILDREN.set([1, 0]);
+            beside::<ONE>(run_the_last::<ONE>);
+            join_all::<ONE>()
+        }
+        leaves(cx, its)
+    });
+    run_all::<ONE>();
+    let [there, _] = CHILDREN.get();
+    assert_eq!(
+        HEARD.get(),
+        there,
+        "a child takes the signal before its first step"
+    );
+    everybody_has_left(parent, false)
 }
+
 /// As a job asks, which waits for that.
 fn is_empty<const ONE: bool>(first: &Parent<ONE>) -> bool {
     let census = &first.container().census;

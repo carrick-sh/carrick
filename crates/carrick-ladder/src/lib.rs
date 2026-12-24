@@ -6,15 +6,21 @@
 pub mod alone;
 pub mod barrier;
 #[cfg(not(target_os = "none"))]
+pub mod differs;
+#[cfg(not(target_os = "none"))]
 pub mod early;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+#[cfg(not(target_os = "none"))]
+pub mod forms;
 pub mod hoard;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
+#[cfg(not(target_os = "none"))]
+pub mod meetings;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]
@@ -198,7 +204,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(object: &Gate<Clock, ObjectL, Fake>, pages: &Gate<Clock, PagesL, Fake>, at: &mut At<Top>) {
-    ///     object.with(at, |_, at| pages.with(&mut at.lend::<FrontL>(), |_, _| ()))
+    ///     object.with(at, |_, at| pages.with(&mut at.lend::<Rank<70>>(), |_, _| ()))
     /// }
     /// let _: fn(&_, &_, &mut At<Top>) = f;
     /// ```

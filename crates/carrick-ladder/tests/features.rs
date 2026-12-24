@@ -90,13 +90,18 @@ fn a_call_that_works_is_no_gap() {
                 0
             } else if *call == Call::Clone {
                 SIGCHLD
+            } else if *call == Call::Prctl {
+                // `PR_GET_DUMPABLE`. Most of the other options are gaps.
+                3
             } else if *call == Call::Ppoll {
                 // A bad place for the time, or it would have to wait, and nobody has written that.
                 with_a_third(u32::MAX, 1)
             } else {
                 u32::MAX.into()
             };
-            let steps = [Step::Call([(*n).into(), first, 0]), end];
+            // Nobody has written it for less than a whole set of signals.
+            let second = 8 * u64::from(*call == Call::RtSigpending);
+            let steps = [Step::Call([(*n).into(), first, second]), end];
             let gaps = missing(&mut host, job, Features::default(), &steps);
             assert_eq!(gaps, 0, "nobody has written {call:?}");
         }

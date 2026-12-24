@@ -2,10 +2,12 @@
 mod args;
 mod descriptors;
 mod door;
+mod exec;
 mod family;
 mod files;
 mod linux;
 mod load;
+mod memory;
 mod pipe;
 mod process;
 mod regs;
@@ -16,10 +18,12 @@ carrick_wire::mistakes_of!(
     args,
     descriptors,
     door,
+    exec,
     family,
     files,
     linux,
     load,
+    memory,
     pipe,
     process,
     regs,

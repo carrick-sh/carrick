@@ -1,5 +1,6 @@
-//! The model `families` of `SLICE2.md` section 5: processes that fork, end and are ended. Each scenario in `forks.rs`
-//! takes all orders of what it lets meet, or those with a few forced switches: its line there says which.
+//! The model `families` of `SLICE2.md` section 5: processes that fork, become another program, end and are ended. Each
+//! scenario in `forks.rs` and `execs.rs` takes all orders of what it lets meet, or those with a few forced switches: its
+//! line there says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
 //! `carrick-mem`'s own memory. Only the CPU, the scheduler and the personality are the model's: `machine.rs` and
@@ -12,10 +13,9 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
+//! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to everybody beside a fork | `forks.rs` |
 //! | 14, an exit beside a fork, an exit or a wait of a relative | comes with F4, and so does Linux's own family |
-//! | 16, `exec` beside a kill | comes with F5 |
-//! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
+//! | 16, `exec` beside a kill | `execs.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;
@@ -28,6 +28,18 @@ macro_rules! note {
     };
 }
 
+/// Runs each with a lock for each gate, and with the one lock that the kernel has.
+macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
+    /// One order of each.
+    struct Holds<const ONE: bool>;
+    impl<const ONE: bool> Holds<ONE> {
+        $(fn $name() { whole($order) })*
+    }
+    mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $limit;)* } }
+    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
+} }
+
+mod execs;
 mod family;
 mod forks;
 mod machine;

@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
             says "it has a child",
+        "carrick-ladder a_signal_at_any_moment"
+            says "strikes: not as on Linux",
         "carrick-kernel model::forks::many::a_kill_of_the_parent"
             says "a process forks after its end",
         "carrick-kernel model::forks::one::a_kill_of_the_parent"
@@ -27,10 +29,21 @@ carrick_wire::mistakes! {
     /// A child is there, and its family hears of it only in the next hold of its lock. This is planted in the model's own small
     /// family, `model/family.rs`, which ships nowhere. It moves to Linux's `family.rs` once the model runs that one (#4636).
     FamilyHearsLater => [
+        "carrick-kernel model::forks::many::a_signal_to_everybody"
+            says "how often each of them was told",
+        "carrick-kernel model::forks::one::a_signal_to_everybody"
+            says "how often each of them was told",
         "carrick-kernel model::forks::many::a_kill_of_everybody"
             says "1 children, and so many made a step",
         "carrick-kernel model::forks::one::a_kill_of_everybody"
             says "1 children, and so many made a step"];
+    /// A signal goes to everybody while a process forks, and the fork doesn't look for it. This one is planted in the model's own
+    /// family too. In Linux's it's `GroupMissesTheNewChild`.
+    ForkMissesASignalToAll => [
+        "carrick-kernel model::forks::many::a_signal_to_everybody"
+            says "how often each of them was told",
+        "carrick-kernel model::forks::one::a_signal_to_everybody"
+            says "how often each of them was told"];
     /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
     CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];

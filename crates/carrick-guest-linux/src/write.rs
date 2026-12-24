@@ -9,13 +9,14 @@ use crate::{
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
     pieces_of,
+    signal::{self, ended},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{At, Ended, Until};
-use carrick_wire::{Count, HostError, Racy, check, must, stop, wrong};
+use carrick_sync::{At, Until};
+use carrick_wire::{HostError, Racy, check, must, wrong};
 use core::iter;
 
 /// Linux takes a buffer into an empty pipe in pieces of a page, counted from where the buffer begins, and each
@@ -46,7 +47,7 @@ pub(crate) fn write<S: Sys>(
         (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
     };
     let (all, _) = split(all, ByteCount::MAX);
-    send_all(cx, &file, all.len(), iter::once(all))
+    send_all(cx, me, &file, all.len(), iter::once(all))
 }
 arguments! {
     pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): PieceList }
@@ -65,7 +66,7 @@ pub(crate) fn writev<S: Sys>(
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
         for piece in pieces_of(&all)? {
-            match send_all(cx, &file, piece.len(), iter::once(piece)) {
+            match send_all(cx, me, &file, piece.len(), iter::once(piece)) {
                 Ok(n) => done = done.saturating_add(n.get()),
                 Err(Early::Refused(_)) if done > 0 => break,
                 Err(why) => return Err(why),
@@ -74,7 +75,7 @@ pub(crate) fn writev<S: Sys>(
         return Ok(ByteCount::capped(done));
     }
     let len = pieces_of(&all)?.map(UserRange::len).sum();
-    send_all(cx, &file, len, pieces_of(&all)?)
+    send_all(cx, me, &file, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for writing.
 fn to_write<S: Sys>(
@@ -94,6 +95,7 @@ fn to_write<S: Sys>(
 /// Bare: a count of bytes.
 fn send_all<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &OpenFile<S>,
     len: usize,
     mut buffers: impl Iterator<Item = UserRange> + Clone,
@@ -105,15 +107,17 @@ fn send_all<S: Sys>(
         What::Stream(to) => to,
         What::Writing(end) => {
             let until = |at: &mut At<'_, _>| file.waits(at);
+            let writer = signal::Writer::new(cx, me);
+            let nobody = |at: &mut At<'_, _>| writer.finds_nobody(at);
             let mut done = 0;
             loop {
                 let rest = behind(buffers.clone(), done);
                 let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
-                match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until) {
+                match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until, nobody) {
                     Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
                     Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
-                    Ok(None) => cx.breathe().map_err(|_| Early::Dying)?,
-                    Err(why) => return Err(why.early(cx)),
+                    Ok(None) => signal::breathe(cx, me)?,
+                    Err(why) => return Err(why.early(cx, me)),
                 }
             }
         }
@@ -142,7 +146,7 @@ fn send_all<S: Sys>(
                 continue;
             }
             Ok(None) => Errno::EAGAIN.into(),
-            Err(why) => early(cx, why),
+            Err(why) => early(cx, me, why),
         };
         // Whoever asks for the rest hears of it.
         let forgotten = wrong!(WhatWentInIsForgotten);
@@ -214,18 +218,10 @@ impl From<NotCopied> for Early {
         }
     }
 }
-/// Linux sends SIGPIPE to whoever writes where nobody reads any more. That is piece 2.7, and until then it counts as unwritten.
-pub(crate) fn no_sigpipe<S: Sys>() {
-    if !wrong!(NobodyMissesSigpipe) {
-        S::count(Count::UnknownCall)
-    }
-}
-pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
+/// What a call answers whose read or write has ended before its time.
+pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> Early {
     match why {
-        StreamEnd::Ended(Ended::Killed(_)) => Early::Dying,
-        StreamEnd::Ended(Ended::Attention(_) | Ended::TimedOut) => {
-            stop("a read or a write ends early only with its thread")
-        }
+        StreamEnd::Ended(why) => ended(cx, me, why),
         StreamEnd::Fault => Errno::EFAULT.into(),
         StreamEnd::NoMemory if wrong!(NoMemoryIsABadPlace) => Errno::EFAULT.into(),
         // A page of the program itself has no memory, so it ends.
@@ -234,8 +230,8 @@ pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
             Early::Dying
         }
         StreamEnd::Host(HostError::Closed) => {
-            no_sigpipe::<S>();
-            Errno::EPIPE.into()
+            let writer = signal::Writer::new(cx, me);
+            writer.finds_nobody(&mut cx.at).into()
         }
         StreamEnd::Host(
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,

@@ -1,0 +1,16 @@
+{
+  "program": "strikes",
+  "arch": "x86_64",
+  "program_sha256": "6481ee58f678ca02e5480c28c15c07ae44e21233c639e0c641820d3115d07dc9",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 754,
+  "stdout_sha256": "bc5b1d152adeb9a298c3a05a486d15f0de4f92265fdeb72aedd339582c1bbf7d",
+  "stdout": "beside an exit, signal 3\n  rounds 300\nbeside a mask, signal 3\n  rounds 300\nbeside a wait, signal 3\n  rounds 300\nbeside forks, signal 3\n  rounds 300\nnever lost, signal 3\n  rounds 300\neverybody, signal 3\n  rounds 300\neach other, signal 3\n  rounds 300\nbeside an exit, signal 15\n  rounds 300\nbeside a mask, signal 15\n  rounds 300\nbeside a wait, signal 15\n  rounds 300\nbeside forks, signal 15\n  rounds 300\nnever lost, signal 15\n  rounds 300\neverybody, signal 15\n  rounds 300\neach other, signal 15\n  rounds 300\nbeside an exit, signal 9\n  rounds 300\nbeside a mask, signal 9\n  rounds 300\nbeside a wait, signal 9\n  rounds 300\nbeside forks, signal 9\n  rounds 300\nnever lost, signal 9\n  rounds 300\neverybody, signal 9\n  rounds 300\neach other, signal 9\n  rounds 300\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

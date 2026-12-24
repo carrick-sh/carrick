@@ -6,15 +6,32 @@ carrick_wire::mistakes! {
     /// A program lowers another one's limit, and gets it itself.
     EverybodyIsTheCaller => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "carrick's answers to"];
+    /// A program asks about a number that nobody has, and hears that carrick can't say.
+    NobodyIsSomebody => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
+        says "carrick's answers to"];
+    /// A program says that it leaves no core file, a signal ends it, and carrick admits that it hasn't written one.
+    NoCoreIsCountedToo => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
+    /// A program says that it leaves no core file, and its child may leave one.
+    AChildLeavesACore => ["carrick-ladder a_child_begins_as_its_parent_is" says "carrick's answers to"];
+    /// A program says that it leaves no core file, and the next one in its process has said so too.
+    ANewProgramLeavesNoCore => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep"
+        says "carrick's answers to"];
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
         says "carrick's answers to"];
+    /// A program can lower how many descriptors it may have, but more than 1,024 are never open.
+    NobodyOpensMoreThanAtFirst => ["carrick-ladder every_listed_program_ran" says "manyfiles: OutputMismatch"];
     /// A child gets the limits of a new program, and not those of its parent.
     AChildHasTheFirstLimits => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
+        says "how the parent ended"];
+    /// A child has its parent's limits, but for the one on locked memory, which is a new program's.
+    AChildHasOneFirstLimit => ["carrick-ladder a_child_has_every_limit_of_its_parent"
         says "how the parent ended"];
     /// A child has its parent's robust list, as if it had set one itself.
     AChildHasItsParentsRobustList => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
+    /// A new program has a robust list, where the old one had it.
+    ARobustListStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => [
         "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",

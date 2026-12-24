@@ -12,6 +12,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{
@@ -128,7 +129,7 @@ pub enum RecordError {
         expected: String,
         found: String,
     },
-    /// Its arguments, its environment, or the program that it brings.
+    /// Its arguments, its environment, or what it brings.
     CaseMismatch {
         expected: String,
         found: String,
@@ -192,9 +193,9 @@ type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
     let strings = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect();
     let mut brings = BTreeMap::new();
-    if let Some(other) = case.brings {
-        let bytes = programs::committed_bytes(programs::named(other), arch)?;
-        brings.insert(other.to_owned(), sha256_hex(&bytes));
+    for other in case.brings {
+        let (_, bytes) = programs::brought(other, arch)?;
+        brings.insert((*other).to_owned(), sha256_hex(&bytes));
     }
     Ok((strings(case.args), strings(case.env), brings))
 }
@@ -218,7 +219,7 @@ pub fn early_record_of(
     })
 }
 fn record_at(path: PathBuf, case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
-    let program = programs::committed_bytes(case.spec(), arch)?;
+    let program = case.file(arch)?;
     let record = load_and_verify_program(&path, case.program, arch.name(), &program)?;
     let ours = how(case, arch)?;
     let its = (
@@ -298,7 +299,7 @@ pub fn record_from_run(
     Ok(NativeRecord {
         program: case.program.to_owned(),
         arch: arch.name().to_owned(),
-        program_sha256: sha256_hex(&programs::committed_bytes(case.spec(), arch)?),
+        program_sha256: sha256_hex(&case.file(arch)?),
         args,
         env,
         brings,
@@ -446,9 +447,32 @@ fn early_options() -> Vec<String> {
         format!("--dns={}", early::DNS),
     ]
 }
+/// Those that real Linux can start.
+fn runnable() -> impl Iterator<Item = &'static Spec> {
+    programs::all().filter(|spec| match spec.kind {
+        ProgramKind::Linux | ProgramKind::Std(_) => true,
+        ProgramKind::Toy | ProgramKind::Front => false,
+    })
+}
 /// The program, at this path of the root folder.
 fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
-    fs::write(root.join(path), programs::committed_bytes(spec, arch)?)
+    write(root, path, true, &programs::committed_bytes(spec, arch)?)
+}
+/// Everybody may read it, and run it if it `runs`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it goes into an image, and nobody runs it from here"
+)]
+fn write(root: &Path, path: &str, runs: bool, bytes: &[u8]) -> io::Result<()> {
+    let path = root.join(path);
+    fs::write(&path, bytes)?;
+    let mode = if runs { 0o755 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+fn plain_files(root: &Path) -> io::Result<()> {
+    let mut plain = programs::PLAIN.iter();
+    plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
 }
 
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
@@ -463,8 +487,22 @@ pub struct Linux {
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
-        let ours = programs::all().filter(|spec| spec.kind != ProgramKind::Toy);
-        Linux::with(arch, ours, Vec::new(), |_| Ok(()))
+        Linux::with(arch, runnable(), Vec::new(), plain_files)
+    }
+    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child:
+    /// [`Form::Child`](programs::Form::Child). What such a program brings is as ever.
+    pub fn with_children(arch: TargetArch) -> io::Result<Linux> {
+        Linux::with(arch, runnable(), Vec::new(), |root| {
+            for case in programs::slice_2(arch) {
+                write(
+                    root,
+                    case.program,
+                    true,
+                    &case.as_a(programs::Form::Child).file(arch)?,
+                )?
+            }
+            plain_files(root)
+        })
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
     pub fn early(arch: TargetArch, early: &Early) -> io::Result<Linux> {
@@ -474,7 +512,7 @@ impl Linux {
                 fs::create_dir(root.join(folder))?
             }
             for (path, text) in early::TEXTS {
-                fs::write(root.join(path), text)?
+                write(root, path, true, text.as_ref())?
             }
             for (path, program) in early::PROGRAMS {
                 put(root, path, programs::named(program), arch)?
@@ -516,7 +554,8 @@ impl Linux {
         }
         files(&root)?;
         let mut tar = Command::new("tar")
-            .args(["--create", "--owner=0", "--group=0", "--mode=755"])
+            // Everybody may read, and run what anybody may run. The folder may be entered.
+            .args(["--create", "--owner=0", "--group=0", "--mode=u=rwX,go=rX"])
             .arg("--directory")
             .args([&root, Path::new(".")])
             .stdout(Stdio::piped())
@@ -633,8 +672,7 @@ impl Linux {
             .arg(format!("/{}", first[0]))
             .args(&first[1..])
             .args(case.env)
-            .arg(format!("/{}", case.program))
-            .args(case.args);
+            .args(case.started());
         // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
         // nothing to stop.
         docker(&mut create)?;
@@ -679,14 +717,18 @@ fn docker(command: &mut Command) -> io::Result<String> {
 /// How process 1 ended, from the code that `docker start` ends with. That is 128 and the number of a signal if one
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
 /// itself with 125 or more.
-fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
-    match docker {
-        RecordStatus::Exited(0..125) => Ok(docker),
+///
+/// The front of [`Form::Child`](programs::Form::Child) says in the same way how its child ended.
+pub fn status(said: RecordStatus) -> Result<RecordStatus, String> {
+    match said {
+        RecordStatus::Exited(0..125) => Ok(said),
         RecordStatus::Exited(code @ 129..=192) => {
             Ok(RecordStatus::Signalled(i32::from(code) - 128))
         }
-        RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
-        RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
+        RecordStatus::Exited(code) => Err(format!("whoever waited for it ended with {code}")),
+        RecordStatus::Signalled(signal) => {
+            Err(format!("signal {signal} ended whoever waited for it"))
+        }
     }
 }
 

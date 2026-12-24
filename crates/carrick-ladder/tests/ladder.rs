@@ -70,8 +70,15 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
-/// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
-const SLICE_2: [&str; 2] = ["null", "descriptors"];
+/// Of slice 2, some that need no feature. `tests/forms.rs` has all of that slice, with every feature.
+const SLICE_2: [&str; 6] = [
+    "null",
+    "descriptors",
+    "maps",
+    "mappings",
+    "orders",
+    "manyfiles",
+];
 
 #[test]
 fn every_listed_program_ran() {
@@ -504,26 +511,35 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
+        // All pages of a stretch, on arm64 also if its address is marked.
+        Call::Munmap | Call::Mprotect => {
+            let from = args[0] & !(0xff << 56);
+            let to = from.saturating_add(args[1]);
+            [IMAGE, STACK]
+                .iter()
+                .any(|needed| from < needed.end && needed.start < to)
+        }
+        // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
+        Call::Brk | Call::Mmap => false,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
+        // It came without a path, so it can't become anything.
+        Call::Execve => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
+        Call::SchedYield => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
+        // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
+        Call::Kill | Call::Tkill | Call::Tgkill => false,
+        // The mask and the actions are its own, and it never asks for them.
+        Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
+        Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // Nobody has written these.
         Call::Waitid
-        | Call::SchedYield
         | Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
-        | Call::Kill
-        | Call::Tkill
-        | Call::RtSigaction
-        | Call::RtSigprocmask
-        | Call::Sigaltstack
         | Call::ArchPrctl
+        | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq
@@ -538,16 +554,17 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
 #[test]
 fn no_random_call_silences_its_program() {
     const MET: u64 = 1798069317185645538;
-    const KINDS: [&[Call]; 6] = [
+    const KINDS: [&[Call]; 7] = [
         &[Call::Close],
         &[Call::CloseRange],
         &[Call::Dup, Call::Dup2, Call::Dup3],
         &[Call::Fcntl],
         &[Call::Fstat, Call::Poll, Call::Ppoll],
         &[Call::Clone, Call::Fork, Call::Wait4],
+        &[Call::Munmap, Call::Mprotect],
     ];
     for cpu in [OnX86, OnArm] {
-        let (mut left_out, mut others) = (0, [0; 6]);
+        let (mut left_out, mut others) = (0, [0; 7]);
         for seed in (0..500).chain([MET]) {
             let mut chance = Chance(seed);
             let mut met = false;

@@ -4,10 +4,11 @@
 use crate::{
     Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, Place, PlaceOrNull, PollList,
     ReadOrWriteBuffer,
-    args::{list, list_of_pieces, tell_what_poll_found},
+    args::{list_of_pieces, tell_what_poll_found},
     arguments,
     descriptors::{Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
+    long_list::LongList,
     pieces_of, pipe,
     write::split,
 };
@@ -18,7 +19,7 @@ use carrick_linux_abi::{
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
     ReadyCount, SignalSet, TimeSpec, Umask,
 };
-use carrick_mem::{Array, NoMemory, Pool, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{NoMemory, Pool, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 use core::{iter, mem::replace};
@@ -88,7 +89,7 @@ pub(crate) fn read<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let file = to_read(cx, me, args.fd.read()?)?;
     let (all, _) = split(args.to.read()?, ByteCount::MAX);
-    take(cx, &file, all.len(), iter::once(all))
+    take(cx, me, &file, all.len(), iter::once(all))
 }
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
@@ -103,7 +104,7 @@ pub(crate) fn readv<S: Sys>(
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
-    take(cx, &file, len, pieces_of(&all)?)
+    take(cx, me, &file, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for reading.
 fn to_read<S: Sys>(
@@ -123,6 +124,7 @@ fn to_read<S: Sys>(
 /// Bare: a count of bytes.
 fn take<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &OpenFile<S>,
     len: usize,
     buffers: impl Iterator<Item = UserRange>,
@@ -138,7 +140,7 @@ fn take<S: Sys>(
             };
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
             let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-            got.map(ByteCount::capped).map_err(|why| why.early(cx))
+            got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
         // Slice 3: standard input. A writing end is never open for reading.
         What::Stream(_) | What::Writing(_) => Err(Early::Unwritten),
@@ -294,8 +296,8 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
-        FileCommand::SetPipeSize => pipe::set_size(cx, &file, args.with.read())?.into(),
+        FileCommand::PipeSize => pipe::size(cx, me, &file)?.into(),
+        FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
@@ -409,30 +411,33 @@ fn look<S: Sys>(
     patience: Patience,
 ) -> Result<ReadyCount, Early> {
     let range = asked.within(me.process.start.open_files(&mut cx.at))?;
-    let mut all: Array<PollFd, S> = list(cx, range)?;
+    let mut all = LongList::<PollFd, S>::copy(cx, range)?;
     let mut ready = 0u32;
-    for one in all.iter_mut() {
-        one.revents = PollEvents::NONE;
-        // A program leaves one out with a negative number.
-        if let Some(fd) = one.fd.fd() {
-            one.revents = match me.process.files.open.get(&mut cx.at, fd) {
-                Ok(file) => {
-                    // These come whether or not anybody has asked.
-                    let wanted = one.events.with(PollEvent::ERR).with(PollEvent::HUP);
-                    file.found(&mut cx.at).only(wanted)
+    all.each_page(cx, |cx, page, _| {
+        for one in page.iter_mut() {
+            one.revents = PollEvents::NONE;
+            // A program leaves one out with a negative number.
+            if let Some(fd) = one.fd.fd() {
+                one.revents = match me.process.files.open.get(&mut cx.at, fd) {
+                    Ok(file) => {
+                        // These come whether or not anybody has asked.
+                        let wanted = one.events.with(PollEvent::ERR).with(PollEvent::HUP);
+                        file.found(&mut cx.at).only(wanted)
+                    }
+                    Err(_) => PollEvent::NVAL.into(),
                 }
-                Err(_) => PollEvent::NVAL.into(),
+            }
+            if one.revents != PollEvents::NONE {
+                ready = ready.saturating_add(1)
             }
         }
-        if one.revents != PollEvents::NONE {
-            ready = ready.saturating_add(1)
-        }
-    }
+        Ok(())
+    })?;
     let waits = ready == 0 && patience != Patience::None;
     if waits && !wrong!(PollNeverWaits) {
         return Err(Early::Unwritten);
     }
-    tell_what_poll_found(cx, range, &all)?;
+    all.each_page(cx, |cx, page, part| tell_what_poll_found(cx, part, page))?;
     Ok(ReadyCount(ready))
 }
 arguments! {

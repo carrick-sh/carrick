@@ -15,6 +15,7 @@ pub enum Call {
     Clone,
     /// Only x86-64 has it.
     Fork,
+    Execve,
     Wait4,
     Waitid,
     Exit,
@@ -51,12 +52,15 @@ pub enum Call {
     // Signals.
     Kill,
     Tkill,
+    Tgkill,
     RtSigaction,
     RtSigprocmask,
+    RtSigpending,
     Sigaltstack,
     // What a C library does before `main`.
     /// Only x86-64 has it.
     ArchPrctl,
+    Prctl,
     SetTidAddress,
     SetRobustList,
     GetRobustList,
@@ -112,6 +116,7 @@ pub mod x86_64 {
         SYS_GETPID = 39 => Getpid,
         SYS_CLONE = 56 => Clone,
         SYS_FORK = 57 => Fork,
+        SYS_EXECVE = 59 => Execve,
         SYS_EXIT = 60 => Exit,
         SYS_WAIT4 = 61 => Wait4,
         SYS_KILL = 62 => Kill,
@@ -119,12 +124,15 @@ pub mod x86_64 {
         SYS_FCNTL = 72 => Fcntl,
         SYS_UMASK = 95 => Umask,
         SYS_GETPPID = 110 => Getppid,
+        SYS_RT_SIGPENDING = 127 => RtSigpending,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
+        SYS_PRCTL = 157 => Prctl,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
         SYS_TKILL = 200 => Tkill,
         SYS_SET_TID_ADDRESS = 218 => SetTidAddress,
         SYS_EXIT_GROUP = 231 => ExitGroup,
+        SYS_TGKILL = 234 => Tgkill,
         SYS_WAITID = 247 => Waitid,
         SYS_PPOLL = 271 => Ppoll,
         SYS_SET_ROBUST_LIST = 273 => SetRobustList,
@@ -188,17 +196,21 @@ pub mod aarch64 {
         SYS_SCHED_YIELD = 124 => SchedYield,
         SYS_KILL = 129 => Kill,
         SYS_TKILL = 130 => Tkill,
+        SYS_TGKILL = 131 => Tgkill,
         SYS_SIGALTSTACK = 132 => Sigaltstack,
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
+        SYS_RT_SIGPENDING = 136 => RtSigpending,
         SYS_UNAME = 160 => Uname,
         SYS_UMASK = 166 => Umask,
+        SYS_PRCTL = 167 => Prctl,
         SYS_GETPID = 172 => Getpid,
         SYS_GETPPID = 173 => Getppid,
         SYS_GETTID = 178 => Gettid,
         SYS_BRK = 214 => Brk,
         SYS_MUNMAP = 215 => Munmap,
         SYS_CLONE = 220 => Clone,
+        SYS_EXECVE = 221 => Execve,
         SYS_MMAP = 222 => Mmap,
         SYS_MPROTECT = 226 => Mprotect,
         SYS_WAIT4 = 260 => Wait4,
@@ -254,6 +266,25 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     const O_LARGEFILE: u32;
     /// `MINSIGSTKSZ`, in bytes. A handler's frame is longer on arm64. sigaltstack(2) answers ENOMEM to less.
     const SHORTEST_SIGNAL_STACK: u64;
+    /// The lowest address that a program without privileges may map: `/proc/sys/vm/mmap_min_addr` in proc_sys_vm(5). It's a
+    /// setting, and this is what Ubuntu and Debian have.
+    const LOWEST: UserVa;
+    /// Bits of an address that munmap(2) and mprotect(2) don't look at.
+    const MARK: u64;
+    /// `MAP_32BIT` in mmap(2), or nothing.
+    const MAP_32BIT: u32;
+    /// The sizes of large pages, as powers of two, and first the one that a program gets if it names none: mmap(2) and Linux's
+    /// `hugetlbpage.rst`.
+    const LARGE_PAGES: &'static [u32];
+}
+/// Linux's [`Cpu::LOWEST`].
+///
+/// Bare: an address as Linux says it, and this makes a [`UserVa`] of it.
+const fn lowest(at: u64) -> UserVa {
+    match UserVa::new(at) {
+        Some(at) => at,
+        None => UserVa::LOWEST,
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X86_64 {}
@@ -262,6 +293,10 @@ impl Cpu for X86_64 {
     const O_DIRECT: u32 = 0o40000;
     const O_LARGEFILE: u32 = 0o100000;
     const SHORTEST_SIGNAL_STACK: u64 = 2048;
+    const LOWEST: UserVa = lowest(0x1_0000);
+    const MARK: u64 = 0;
+    const MAP_32BIT: u32 = 0x40;
+    const LARGE_PAGES: &'static [u32] = &[21, 30];
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aarch64 {}
@@ -270,6 +305,10 @@ impl Cpu for Aarch64 {
     const O_DIRECT: u32 = 0o200000;
     const O_LARGEFILE: u32 = 0o400000;
     const SHORTEST_SIGNAL_STACK: u64 = 5120;
+    const LOWEST: UserVa = lowest(0x8000);
+    const MARK: u64 = 0xff << 56;
+    const MAP_32BIT: u32 = 0;
+    const LARGE_PAGES: &'static [u32] = &[21, 16, 25, 30];
 }
 
 pub(crate) mod only_here {

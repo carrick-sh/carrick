@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! `times PROGRAM` says how long a program takes on real Linux, from its start until all it wrote has been read and
+//! `times PROGRAM ARGUMENT...` says how long a program takes on real Linux, from its start until all it wrote has been read and
 //! it has ended. It is the other side of `against-docker`, and runs inside the container: Docker takes its own time
 //! to start one and to carry its output out. It writes four numbers: the nanoseconds, how many of a CPU's time the
 //! program and its reader took meanwhile, the status as `wait` gives it, and how many bytes the program wrote to its
@@ -117,7 +117,7 @@ fn say(mut number: u64, end: u8) {
 extern "C" fn main(stack: *const u64) -> ! {
     // SAFETY: that's how a program's first stack is: how many arguments, and then a pointer to each.
     let (count, program) = unsafe { (*stack, *stack.add(2)) };
-    if count != 2 {
+    if count < 2 {
         exit(2)
     }
     let mut ends = [0u32; 2];
@@ -130,8 +130,11 @@ extern "C" fn main(stack: *const u64) -> ! {
         must(call(DUP3, [write, 1]));
         must(call(CLOSE, [read]));
         must(call(CLOSE, [write]));
-        let (args, env) = ([program, 0], [0u64]);
-        call(EXECVE, [program, args.as_ptr() as u64, env.as_ptr() as u64]);
+        // Its name and its arguments are ours from the second on, with the zero that ends them.
+        // SAFETY: there are two of ours at least.
+        let args = unsafe { stack.add(2) } as u64;
+        let env = [0u64];
+        call(EXECVE, [program, args, env.as_ptr() as u64]);
         exit(127)
     }
     must(call(CLOSE, [write]));

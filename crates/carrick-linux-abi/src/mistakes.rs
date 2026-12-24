@@ -1,8 +1,8 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
     /// A payload may have more in it than it says.
-    LeftOverPasses => ["carrick-linux-abi a_payload_with_something_left_over_is_refused"
-        says "read takes what write never makes"];
+    LeftOverPasses => ["carrick-linux-abi a_file_with_something_left_over_is_refused"
+        says "`read` has looked at each"];
     /// A part of a program is compared only with the one before it. That will do as long as the file has
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
@@ -22,6 +22,10 @@ carrick_wire::mistakes! {
     ];
     /// `clone` for a fork, with something in the upper half of the register, is taken for another kind of `clone`.
     UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
+    /// `waitid` with `WNOHANG` alone asks for nothing at all, and doesn't hear EINVAL.
+    AWaitForNothing => [
+        "carrick-linux-abi how_a_wait_goes" says "0x0 for waitid",
+        "carrick-ladder every_form_of_every_program::as_process_1" says "waits: it differs otherwise now"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
@@ -59,6 +63,22 @@ carrick_wire::mistakes! {
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
+    /// A program maps memory to run code in, and can't run it.
+    MappedCodeCantRun => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mmap takes 0x4"];
+    /// `mprotect` changes something although it doesn't know what it was asked for.
+    MprotectTakesAnyRight => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mprotect takes 0x10"];
+    /// The last bytes of a mapping that aren't a whole page aren't there.
+    AByteMoreIsNoPage => ["carrick-linux-abi a_length_is_in_whole_pages" says "1 bytes"];
+    /// A file is mapped from another place than the program has said.
+    AnyOffsetWillDo => ["carrick-linux-abi an_offset_is_a_whole_page" says "offset 0x1"];
+    /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
+    AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
+    /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
+    NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
+    /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
+    ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
+    /// A program that waives the promise of memory gets the limit all the same.
+    NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.
     NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
     /// Sockets go, and the internet stays without them.

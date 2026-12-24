@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    files,
+    exec, files,
     linux::{Early, LinuxThread},
     memory, pipe, process, signal, start, write,
 };
@@ -54,9 +54,13 @@ fn go<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(ACallGetsLost) && call == Call::Dup3 {
+        return Err(Early::Unwritten);
+    }
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
+        Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
         Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
         Call::Waitid => passed.to(|args| process::waitid(cx, me, args)),
         Call::Exit => passed.to(|args| process::exit(cx, me, args)),
@@ -89,11 +93,14 @@ where
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
+        Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
+        Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 
         Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
+        Call::Prctl => passed.to(|args| start::prctl(cx, me, args)),
         Call::SetTidAddress => passed.to(|args| start::set_tid_address(cx, me, args)),
         Call::SetRobustList => passed.to(|args| start::set_robust_list(cx, me, args)),
         Call::GetRobustList => passed.to(|args| start::get_robust_list(cx, me, args)),

@@ -1,0 +1,16 @@
+{
+  "program": "kills",
+  "arch": "x86_64",
+  "program_sha256": "094856f4e745f57a2a30cc1565b65f59c5d9d98760dd43c27d1980ce8bcbeba7",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 1
+  },
+  "stdout_bytes": 153,
+  "stdout_sha256": "cb17d6040cf995aba7a701ad05e5ba605176eb9d7a2dec2b069bcce9f82ac5d5",
+  "stdout": "a child that computes, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that reads, signal 15\n  it was ended by signal 15\n  kill answers 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

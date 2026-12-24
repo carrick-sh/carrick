@@ -5,15 +5,16 @@ use crate::{
     Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
     args::not_copied,
     arguments,
+    family::process_of,
     linux::{Early, LinuxThread},
-    process,
+    process, signal,
     write::split,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ArchPrctl, ByteCount, Errno, GetrandomFlags, Limit, Limits, Resource, Rlimit, RobustList, Tid,
-    UtsText, Utsname, Word,
+    Answer, ArchPrctl, ByteCount, Errno, GetrandomFlags, LeavesACore, Limit, Limits, ProcessOption,
+    Resource, Rlimit, RobustList, Tid, UtsText, Utsname, Whom, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
@@ -22,6 +23,13 @@ use core::ffi::CStr;
 
 pub(crate) struct OfProcess<S: Sys> {
     limits: Locked<AllLimits, ObjectL, S>,
+    core: Locked<Core, ObjectL, S>,
+}
+/// What the process has said about its core file. At first it leaves one, if the limit for it lets it.
+struct Core(LeavesACore);
+impl Law for Core {
+    /// Either will do.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 struct AllLimits(Limits);
 impl Law for AllLimits {
@@ -34,21 +42,57 @@ impl<S: Sys> OfProcess<S> {
         if wrong!(DescriptorsKeepTheFirstLimit) {
             return first_limit(Resource::OpenFiles);
         }
-        self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
+        let mut limit = self.limit(at, Resource::OpenFiles);
+        if wrong!(NobodyOpensMoreThanAtFirst) {
+            limit.soft = limit.soft.min(first_limit(Resource::OpenFiles).soft)
+        }
+        limit
     }
-    /// For a child: getrlimit(2).
+    pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
+        self.limits.with(at, |all, _| all.0.of(of))
+    }
+    /// How much of its memory the program may lock.
+    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+        self.limit(at, Resource::LockedMemory).soft
+    }
+    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, prctl(2), core(5).
+    pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
+        let says = self.core.with(at, |now, _| now.0);
+        let may = says == LeavesACore::Yes || wrong!(NoCoreIsCountedToo);
+        may && self.limit(at, Resource::Core).soft != Limit(0)
+    }
+    /// For the next program. It may leave a core file again, whatever the old one has said. No man page says so, but real Linux
+    /// does. Its limits stay: getrlimit(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ANewProgramLeavesNoCore) {
+            self.core.with(at, |now, _| now.0 = LeavesACore::Yes)
+        }
+    }
+    /// For a child: getrlimit(2). That it has what its parent has said about a core file is in no man page, but real Linux says so.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasTheFirstLimits) {
             return OfProcess::default();
         }
-        let limits = Locked::new(AllLimits(self.limits.with(at, |all, _| all.0)));
-        OfProcess { limits }
+        let mut limits = self.limits.with(at, |all, _| all.0);
+        if wrong!(AChildHasOneFirstLimit) {
+            limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
+        }
+        let mut core = self.core.with(at, |now, _| now.0);
+        if wrong!(AChildLeavesACore) {
+            core = LeavesACore::Yes
+        }
+        OfProcess {
+            limits: Locked::new(AllLimits(limits)),
+            core: Locked::new(Core(core)),
+        }
     }
 }
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {
-        let limits = Locked::new(AllLimits(Limits::new(first_limit)));
-        OfProcess { limits }
+        OfProcess {
+            limits: Locked::new(AllLimits(Limits::new(first_limit))),
+            core: Locked::new(Core(LeavesACore::Yes)),
+        }
     }
 }
 /// The limits that a program begins with: what the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
@@ -106,6 +150,12 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 impl<S: Sys> OfThread<S> {
+    /// For the next program. The list was in the memory of the old one, so it goes: get_robust_list(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ARobustListStays) {
+            self.robust.with(at, |now, _| now.0 = Word::ZERO)
+        }
+    }
     /// For the first thread of a child. It has no robust list, whatever its parent has. No man page says so, but real Linux does.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
         let mut robust = Robust(Word::ZERO);
@@ -158,6 +208,33 @@ where
     }
 }
 arguments! {
+    pub(crate) struct PrctlArgs {
+        option: ProcessOption,
+        with: Arg,
+    }
+}
+/// prctl(2), but only for `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`. Linux doesn't look at the arguments that these don't need.
+///
+/// There is no core file yet. So this only says whether carrick has to admit that: `ends_of` in `signal.rs`.
+pub(crate) fn prctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PrctlArgs,
+) -> Result<Answer, Early> {
+    let PrctlArgs { option, with } = args;
+    let (option, with) = (option.read(), with.read());
+    let core = &me.process.start.core;
+    Ok(match option {
+        ProcessOption::LeavesACore => core.with(&mut cx.at, |now, _| now.0).into(),
+        ProcessOption::SetLeavesACore => {
+            let new = with.read(Errno::EINVAL)?;
+            core.with(&mut cx.at, |now, _| now.0 = new);
+            ().into()
+        }
+        ProcessOption::Another => return Err(Early::Unwritten),
+    })
+}
+arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }
 }
 /// set_tid_address(2). It answers who the caller is, and it never fails.
@@ -206,7 +283,7 @@ pub(crate) fn get_robust_list<S: Sys>(
     me: &LinuxThread<S>,
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    is_the_caller(me, args.who.read()?)?;
+    is_the_caller(cx, me, args.who.read()?)?;
     let head = me.start.robust.with(&mut cx.at, |now, _| now.0);
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
@@ -253,7 +330,7 @@ pub(crate) fn prlimit64<S: Sys>(
     args: Prlimit64Args,
 ) -> Result<(), Early> {
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
-    is_the_caller(me, args.who.read()?)?;
+    is_the_caller(cx, me, args.who.read()?)?;
     let what = args.what.read()?;
     let old = me.process.start.limits.with(&mut cx.at, |all, _| {
         let old = all.0.of(what);
@@ -271,15 +348,25 @@ pub(crate) fn prlimit64<S: Sys>(
     }
     Ok(())
 }
-/// It may name itself. A call about anybody else isn't written, whether that is its child, its parent or nobody at all: the
-/// family knows who is called so, but it can't give out the process before 2.7. On Linux it's ESRCH only for nobody, and a child
-/// that has ended is somebody until its parent has waited for it.
-fn is_the_caller<S: Sys>(me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Early> {
-    let own = Tid::first_of(me.process.family.member.pid());
-    match who {
-        Some(other) if other != own && !wrong!(EverybodyIsTheCaller) => Err(Early::Unwritten),
-        _ => Ok(()),
+/// It may name itself. If nobody has the number, it's ESRCH. A call about anybody else isn't written, whether that is its child or
+/// its parent. A child that has ended is somebody until its parent has waited for it, as on Linux.
+fn is_the_caller<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+) -> Result<(), Early> {
+    let member = &me.process.family.member;
+    let other = match who {
+        Some(other) if other != Tid::first_of(member.pid()) && !wrong!(EverybodyIsTheCaller) => {
+            other
+        }
+        _ => return Ok(()),
+    };
+    let process = process_of(other).ok_or(Errno::ESRCH)?;
+    if !member.means(&mut cx.at, Whom::One(process), |_, _, _| ()) && !wrong!(NobodyIsSomebody) {
+        return Err(Errno::ESRCH.into());
     }
+    Err(Early::Unwritten)
 }
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.
@@ -323,14 +410,14 @@ const PIECE: usize = 512;
 /// whole or not at all.
 pub(crate) fn getrandom<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: GetrandomArgs,
 ) -> Result<ByteCount, Early> {
     let GetrandomArgs { to, flags } = args;
     flags.read()?;
     let to = to.read()?;
     let mut bytes = [0; PIECE];
-    let done = random_bytes(cx, to, &mut bytes);
+    let done = random_bytes(cx, me, to, &mut bytes);
     // The program's keys may be among the last ones. These writes are volatile, or the compiler would leave them out.
     Racy::of(&mut bytes).copy_from(&[0; PIECE]);
     done
@@ -340,6 +427,7 @@ pub(crate) fn getrandom<S: Sys>(
 /// Bare: random bytes, which mean nothing to us.
 fn random_bytes<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     mut rest: UserRange,
     bytes: &mut [u8; PIECE],
 ) -> Result<ByteCount, Early> {
@@ -365,7 +453,7 @@ fn random_bytes<S: Sys>(
         }
         // It can go on for 2 GiB, and nothing in it waits.
         if !rest.is_empty() && !wrong!(RandomNeverBreathes) {
-            cx.breathe().map_err(|_| Early::Dying)?
+            signal::breathe(cx, me)?
         }
     }
     Ok(ByteCount::capped(done))

@@ -205,7 +205,7 @@ pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub
 
 **Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU, the seed. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
 
-**Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive.
+**Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive. A checked build also notes there when a CPU finds the kernel's lock taken, and by whom: so a test can know that two CPUs were at it together (SLICE2.md, 2.10).
 
 ### 4.2 The backend (`carrick-machine`)
 
@@ -315,7 +315,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `RawLock::hold` | Whoever takes the lock sees what everybody before them did inside it |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
 | `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too. **An Arm CPU without FEAT_ETS2 may have looked already:** it can still refuse the page, until it next enters or leaves the kernel. Nothing in slice 1 notices: the writer has its own `isb`, and a program with one thread reaches another CPU only through the kernel. Slice 2 has the answer |
-| `Arch::flush` | It covers the entries that had changed before the call. A CPU may look at one again at once, so one that changes between `flush` and `wait` may stay the old one there |
+| `Arch::flush` | It covers the entries that had changed before the call, and every table on the way to one of its pages. A CPU may look at one again at once, so one that changes between `flush` and `wait` may stay the old one there |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
@@ -409,18 +409,27 @@ impl<T: Pooled> Pool<T> {
     pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
 }
 
-pub struct Space<S: Sys> { layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
+pub struct Space<S: Sys> { change: Mutex<Notes, ChangeL, S>, layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
 pub struct MemObject<S: Sys> { pages: Gate<PageMap<S>, PagesL, S>, back: Back }  // the size, and who maps it, are in the map
 pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is never written, counted or freed
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
-    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
-    pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
-    pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
+    /// The personality looks and changes, and nobody else changes anything meanwhile. Only a kill ends the wait for it.
+    pub fn change<H: MayWaitForever, R, E: From<Killed>>(&self, at: &mut At<H>, me: &Current<S>, f: impl FnOnce(&mut Mappings<S>, &mut At<ChangeL>) -> Result<R, E>) -> Result<R, E>;
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
+}
+/// What `change` lends. Which rules a call has is the personality's business: whether a place may be replaced, how much it may promise.
+pub struct Mappings<'a, S: Sys> { space: &'a Space<S>, pub notes: &'a mut Notes }  // Notes = Option<[UserVa; 2]>. Linux keeps the heap's ends there
+impl<S: Sys> Mappings<'_, S> {
+    pub fn first_in(&self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange) -> Option<Part>;
+    pub fn find(&self, at: &mut At<ChangeL>, me: &Current<S>, like: impl FnMut(&Part) -> bool) -> Option<Part>;
+    pub fn gap(&self, at: &mut At<ChangeL>, me: &Current<S>, pages: Pages) -> Option<VaRange>;  // the highest
+    pub fn map(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange, new: NewMapping<S>) -> Result<(), MapError>;
+    pub fn unmap(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
+    pub fn protect(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange, says: impl FnMut(&Part) -> Option<Allowed>) -> Result<(), MapError>;
 }
 /// The only way kernel code touches user memory.
 pub struct Transfer<'s, S: Sys> { space: &'s Space<S>, left: UserRange, done: usize }
@@ -451,9 +460,9 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut 
 - **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
 - **Who may write to a page is decided where its entry is written,** and nowhere else: never while anybody else has the page, whatever rights the mapping has. A mapping's rights and a page's owners change at different times, so `map`, `protect`, `duplicate` and a repair all go through `Tables::fill` and `Tables::change`, which ask. (In the old carrick a child's `mprotect` opened its parent's page, #3121.)
 - **A write to a shared page copies it.** With the layout lock held alone: take the memory, copy, take the old entry out, flush, fill in the new page. If it's the last one that has the page, it keeps it, and there is nothing to copy. Whoever looks how many have a page acquires what they released, so the last one also sees all that they did there.
-- **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
+- **Page tables are a cache** of the page maps. An entry never goes from one page straight to another, nor from one table to another. A table goes when no mapping reaches into what it is for, and its frame is free once every CPU has flushed.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
-- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once. The pages that `munmap` takes out are freed at once, and the set itself with its last mapping.
+- **A space has one set of private pages, by address.** `munmap` or `mprotect` in the middle makes two mappings and moves no page, and a fork copies each page once. The pages that `munmap` takes out are freed at once, and so are the blocks of the set that no mapping reaches into any more.
 - **The list of mappings finds a gap on one way down.** Each entry knows where everything below it begins and ends, and its widest gap. `Map` keeps that up to date for any `About`, and is an ordinary map without one.
 - **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else.
 - **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
@@ -525,7 +534,7 @@ pub trait Personality<A: Arch>: Send + Sync {
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
-pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
+pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3] }
 ```
 
 | | Linux | NT, on paper |
@@ -761,8 +770,8 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 | Slice | |
 |---|---|
-| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` |
-| **3** | `execve` `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
+| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` `execve` |
+| **3** | `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
 | **4** | `futex` `rseq` `clone3` `vfork` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
 | **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal` |
 | **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `fchdir` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |
@@ -841,7 +850,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork whose child waits for a byte and ends: 13 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 11 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |

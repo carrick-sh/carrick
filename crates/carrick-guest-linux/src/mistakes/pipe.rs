@@ -18,6 +18,8 @@ carrick_wire::mistakes! {
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
+    /// A long write has breathed and stands in line again, and there it hears no signal.
+    WhoGoesOnIsDeaf => ["carrick-ladder a_signal_after_a_breath" says "how the parent ended"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
     PipeForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
     /// `pipe` marks both ends close-on-exec.
@@ -37,7 +39,8 @@ carrick_wire::mistakes! {
     /// A pipe gets smaller than what is in it, and the last pages are gone.
     ASmallPipeLosesPages => ["carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended"];
     /// Once the last writer has gone, readers don't get what it has written.
-    EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end"];
+    EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
+        "carrick-ladder storm" says "lines of children: 0"];
     /// The last writer goes, and no reader hears of it.
     HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
