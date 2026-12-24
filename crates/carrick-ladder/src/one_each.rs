@@ -53,6 +53,10 @@ struct OneCpu {
     then: UnsafeCell<Option<Then>>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
+    /// Entries of maps that this CPU has looked at.
+    steps: AtomicU64,
+    /// The most of them in one hold of a spinlock.
+    longest_hold: AtomicU64,
 }
 /// This machine. There is one in a guest, and one in a process.
 struct All {
@@ -73,6 +77,8 @@ static ALL: All = All {
             then: UnsafeCell::new(None),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
+            steps: AtomicU64::new(0),
+            longest_hold: AtomicU64::new(0),
         }
     }; MAX_CPUS],
 };
@@ -136,6 +142,13 @@ impl OneEach {
             unsafe { call(what) }
         }
     }
+    /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
+    /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.
+    pub fn longest_hold<R>(body: impl FnOnce() -> R) -> (R, u64) {
+        here().longest_hold.store(0, Relaxed);
+        let done = body();
+        (done, here().longest_hold.load(Relaxed))
+    }
     /// Over all CPUs. Exact once they have finished.
     pub fn counts() -> [u64; Count::ALL] {
         let sum = |what: usize| {
@@ -171,6 +184,9 @@ impl Sys for OneEach {
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
         crate::fake_cpu::may_allocate()
+    }
+    fn step() {
+        here().steps.fetch_add(1, Relaxed);
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
@@ -265,7 +281,13 @@ impl RawLock for OwnLock {
                     OneEach::here_is(Place::Spins);
                     spin_loop()
                 },
-                f,
+                || {
+                    let steps = || here().steps.load(Relaxed);
+                    let before = steps();
+                    let done = f();
+                    here().longest_hold.fetch_max(steps() - before, Relaxed);
+                    done
+                },
             )
         }
     }

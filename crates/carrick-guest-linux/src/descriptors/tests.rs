@@ -14,11 +14,13 @@ use carrick_wire::Count;
 use std::{
     cell::Cell,
     collections::BTreeSet,
+    println,
     sync::{
         LazyLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread::yield_now,
+    time::Instant,
     vec,
     vec::Vec,
 };
@@ -912,5 +914,89 @@ fn a_child_gets_both_files_or_none() {
                 }
             })
         },
+    )
+}
+
+/// How long the lock of a table is held. It prints numbers, and proves nothing:
+/// `cargo test --release -p carrick-guest-linux --lib how_long_the_lock_is_held -- --ignored --nocapture`
+#[test]
+#[ignore = "it only measures"]
+fn how_long_the_lock_is_held() {
+    let setup = Setup {
+        cpus: 1,
+        ram: 512 << 20,
+        drain: own_errands,
+    };
+    Fake::run(setup, |_, at, _| {
+        for many in [1_024, 524_288] {
+            let (files, _all) = with_files(at, 1);
+            let below = Limit(u64::from(many) + 1);
+            let numbers = |from| Numbers {
+                from: fd(from),
+                below,
+            };
+            for n in 1..many {
+                assert_eq!(files.dup(at, fd(0), numbers(0), KEEPS), Ok(fd(n)));
+            }
+            let dup_and_close = |at: &mut At<'_, Top>, from, want| {
+                assert_eq!(files.dup(at, fd(0), numbers(from), KEEPS), Ok(fd(want)));
+                assert_eq!(files.close(at, fd(want)), Ok(()));
+                drain(at)
+            };
+            row(at, many, "count what a copy needs", |at| {
+                let start = Instant::now();
+                let n = files.table.with(at, |table, _| table.each().count());
+                assert_eq!(n, many as usize);
+                start.elapsed()
+            });
+            row(at, many, "copy", |at| {
+                let mut rooms = Rooms::new();
+                rooms.add(at, many as usize).expect("memory");
+                let start = Instant::now();
+                let copy = files.table.with(at, |table, _| table.copy(&mut rooms));
+                let took = start.elapsed();
+                assert!(copy.is_ok());
+                took
+            });
+            row(at, many, "all of a fork's copy", |at| {
+                let start = Instant::now();
+                let copy = files.copy_for_a_child(at);
+                let took = start.elapsed();
+                assert!(copy.is_ok());
+                took
+            });
+            row(at, many, "dup and close at the end", |at| {
+                let start = Instant::now();
+                dup_and_close(at, 0, many);
+                start.elapsed()
+            });
+            assert_eq!(files.close(at, fd(1)), Ok(()));
+            row(at, many, "the same, from 2 on, and 1 is free", |at| {
+                let start = Instant::now();
+                dup_and_close(at, 2, many);
+                start.elapsed()
+            });
+            row(at, many, "dup and close of 1", |at| {
+                let start = Instant::now();
+                dup_and_close(at, 0, 1);
+                start.elapsed()
+            });
+            files.close_all(at);
+            drain(at)
+        }
+    });
+}
+fn row(at: &mut At<'_, Top>, many: u32, what: &str, each: impl Fn(&mut At<'_, Top>) -> Duration) {
+    let once = |at: &mut At<'_, Top>| {
+        let took = each(at);
+        drain(at);
+        took
+    };
+    let (_, steps) = Fake::longest_hold(|| once(at));
+    let mut all = [0; 9].map(|_| once(at));
+    all.sort_unstable();
+    let ([first, .., last], middle) = (all, all[4]);
+    println!(
+        "{many:7} open, {what:35} {middle:9.1?} ({first:.1?} to {last:.1?}), longest hold: {steps} steps"
     )
 }
