@@ -5,12 +5,12 @@ use crate::{
     memory_tests::{free_frames, out},
     space_tests::{Active, Space, get, put},
 };
-use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
+use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
-use carrick_ladder::one_each::Cpu;
+use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_linux_abi::{ByteCount, Call, Fd, Features, FirstStack, Payload, Program};
-use carrick_mem::Transfer;
+use carrick_mem::{Array, Counted, Sys, Transfer};
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
     ffi::CStr,
@@ -354,8 +354,14 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is room");
         let mut regs = Regs::start(start.pc, start.sp);
-        let Trap::PageFault { va, access } = next(&mut regs) else {
-            panic!("it goes on without a stack")
+        // Its own pages come as it gets there.
+        let (va, access) = loop {
+            let Trap::PageFault { va, access } = next(&mut regs) else {
+                panic!("it goes on without a stack")
+            };
+            if space.resolve(&mut cx.at, &cx.me, va, access).is_err() {
+                break (va, access);
+            }
         };
         assert_eq!(access, Access::Write);
         // It may also be too high, and that isn't an overflow of ours.
@@ -381,51 +387,106 @@ fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
         cx.round_done();
     }
 }
+/// A program that can write to more zeros than the machine has memory isn't begun, as on Linux. With fewer it is, because
+/// they are only addresses, and come when they are touched. What the loader writes needs memory at once.
 fn run_out(cx: &mut Cx) {
     const FAR: u64 = 1 << 32;
-    let sized = |pages: usize| Made::new(CODE_AT, PUSHES, &[memory(FAR, (pages * PAGE) as u64)]);
-    let try_with = |cx: &mut Cx, pages: usize| {
-        let (space, start) = start(cx, &[c"p"], &[], sized(pages).file());
+    let zeros = |pages: usize| memory(FAR, (pages * PAGE) as u64);
+    let only_read = |part: Segment| Segment {
+        flags: SegmentFlags::READ,
+        ..part
+    };
+    let load_with = |cx: &mut Cx, space: &Space, part: Segment| {
+        let mut buffer = [0; SMALL];
+        let made = Made::new(CODE_AT, PUSHES, &[part]);
+        let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut buffer)
+            .expect("room");
+        let payload = Payload::read(&buffer[..len]).expect("we wrote it");
+        place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
+    };
+    let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, zeros(pages));
+    let all = (UserVa::END - FAR) as usize / PAGE;
+    let Pages(most) = OneEach::memory().frames.all();
+    // The heap keeps its own pages, so it gets them before anything is counted.
+    let space = Active::own(cx);
+    assert_eq!(load(cx, &space, most), Ok(()));
+    drop(space);
+    let free = free_frames(cx);
+    for pages in [all, all / 2, 1 << 30, 1 << 25, most + 1] {
+        let space = Active::own(cx);
+        let no = Err(StartError::NoMemory);
+        assert_eq!(
+            load(cx, &space, pages),
+            no,
+            "{pages} are more than there is"
+        );
         drop(space);
         cx.drain();
-        start.map(drop)
-    };
-    let all = (UserVa::END - FAR) as usize / PAGE;
-    let far_too_many = [all, all / 2, 1 << 30, 1 << 25, 1 << 20, 1 << 17];
-    // The heap keeps its own pages, so it gets them before anything is counted.
-    let most = free_frames(cx) - 300;
-    assert_eq!(try_with(cx, most), Ok(()));
-    for pages in far_too_many {
-        assert_eq!(try_with(cx, pages), Err(StartError::NoMemory), "{pages}");
-    }
-    let free = free_frames(cx);
-    for pages in far_too_many {
-        assert_eq!(try_with(cx, pages), Err(StartError::NoMemory), "{pages}");
         assert_eq!(free_frames(cx), free, "it kept something");
     }
-    // Its parts take all there is, and leave no room for a stack.
+    for pages in [most, most / 2] {
+        let space = Active::own(cx);
+        assert_eq!(load(cx, &space, pages), Ok(()), "{pages}");
+        for page in [0, pages / 2, pages - 1] {
+            let mut was = [1; 8];
+            get(cx, &space, FAR + (page * PAGE) as u64, &mut was).expect("it's the program's");
+            assert_eq!(was, [0; 8], "page {page} of {pages}")
+        }
+        drop(space);
+        cx.drain();
+        assert_eq!(free_frames(cx), free, "it kept something");
+    }
+    // Nobody can fill what may only be read. So that can be as large as there are addresses, as on Linux.
+    for pages in [most + 1, all / 2] {
+        let space = Active::own(cx);
+        let done = load_with(cx, &space, only_read(zeros(pages)));
+        assert_eq!(done, Ok(()), "{pages} that can only be read");
+        drop(space);
+        cx.drain();
+        assert_eq!(free_frames(cx), free, "it kept something");
+    }
+    // But if its parts have all addresses, there is no room for a stack.
     let lowest = UserVa::LOWEST.get();
     let after = CODE_AT + PAGE as u64;
     let all = [
-        memory(lowest, CODE_AT - lowest),
-        memory(after, UserVa::END - after),
+        only_read(memory(lowest, CODE_AT - lowest)),
+        only_read(memory(after, UserVa::END - after)),
     ];
     let (space, none) = start(cx, &[c"p"], &[], Made::new(CODE_AT, PUSHES, &all).file());
-    assert_eq!(none, Err(StartError::NoMemory));
+    assert_eq!(none, Err(StartError::NoMemory), "no room for a stack");
     drop(space);
     cx.drain();
     assert_eq!(free_frames(cx), free, "it kept something");
-    // `free_frames` leaves out 64 for its own list. From there down, one by one, it runs out for each thing
-    // that `place` needs, the last one first.
+    // One frame more each time, from none on, until that is enough.
+    let mut hoard = Array::<Counted<OneEach>, OneEach>::new();
+    hoard.reserve(&mut cx.at, 1 << 15).expect("room");
     let mut refused = 0;
-    while let Err(e) = try_with(cx, free + 64 - refused) {
+    loop {
+        let before = out(Count::FrameOut, Count::FrameBack) - hoard.len() as u64;
+        let space = Active::own(cx);
+        while let Ok(frame) = OneEach::memory().frames.take(&mut cx.at) {
+            hoard.push(frame).ok().expect("there aren't that many")
+        }
+        (0..refused).for_each(|_| drop(hoard.pop()));
+        cx.drain();
+        let start = load(cx, &space, 1);
+        drop(space);
+        cx.drain();
+        assert_eq!(
+            out(Count::FrameOut, Count::FrameBack) - hoard.len() as u64,
+            before,
+            "it kept something"
+        );
+        let Err(e) = start else { break };
         assert_eq!(e, StartError::NoMemory);
-        assert_eq!(free_frames(cx), free, "it kept something");
-        refused += 1;
+        refused += 1
     }
+    drop(hoard);
+    cx.drain();
+    assert_eq!(free_frames(cx), free, "it kept something");
     cx.shared.out[3].store(refused as u64, Relaxed);
-    // The stack alone has 33.
-    assert!(refused > 33, "only {refused} pages for all the rest");
+    // A page, a block and three tables for the code alone.
+    assert!(refused > 5, "only {refused} frames for all of it");
     let (space, start) = start(cx, &[], &[], HELLO);
     let says: [&[u8]; 2] = [b"hello from carrick\n", b"hello stderr\n"];
     run(cx, &space, start.expect("there is room"), says);
