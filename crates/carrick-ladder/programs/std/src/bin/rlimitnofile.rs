@@ -11,7 +11,7 @@
 //!    reflects 1600 AND opening 1500 fds (well past the old 1024 cap) all
 //!    succeed with no EMFILE.
 
-use conformance_probes::report;
+use conformance_probes::{must, report};
 
 const TARGET_SOFT: u64 = 1600;
 const OPEN_COUNT: usize = 1500;
@@ -53,7 +53,7 @@ fn main() {
             opened += 1;
         }
         for fd in &fds {
-            libc::close(*fd);
+            must(libc::close(*fd));
         }
         eprintln!(
             "set_rc={set_rc} soft_after={} opened={opened}/{OPEN_COUNT} last_errno={last_errno}",
