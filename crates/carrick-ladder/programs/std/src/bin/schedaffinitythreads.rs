@@ -1,5 +1,7 @@
 //! sched_setaffinity and sched_getaffinity mask reflection and inheritance
 //! across the main thread and a spawned pthread.
+//!
+//! It needs two CPUs, or both threads would have the same mask. With one it says so and ends with an error.
 use conformance_probes::report;
 use std::sync::mpsc;
 use std::thread;
@@ -94,9 +96,9 @@ fn main() {
         "initial sched_getaffinity failed: res={init_rc}, errno={init_err}"
     );
     let cpus = get_set_cpus(&init_mask);
-    assert!(!cpus.is_empty(), "initial affinity mask is empty");
-    let main_cpu = cpus[0];
-    let worker_cpu = if cpus.len() > 1 { cpus[1] } else { main_cpu };
+    let &[main_cpu, worker_cpu, ..] = &cpus[..] else {
+        panic!("this needs two CPUs, and has {}", cpus.len())
+    };
 
     let (main_set_res, main_set_err) = setaffinity(0, main_cpu);
     let (main_get_res, main_get_err, main_mask) = getaffinity(0);

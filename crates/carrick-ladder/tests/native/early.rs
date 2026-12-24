@@ -7,7 +7,7 @@ use carrick_ladder::{
         Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
     },
     programs::{TargetArch, slice_2},
-    refused::{NEED_NOTHING, needs_no_notice},
+    refused::{NEED_NOTHING, lost_the_last, needs_no_notice},
 };
 use std::{collections::BTreeSet, fs};
 
@@ -158,7 +158,8 @@ fn a_program_without_its_calls_says_so() {
         let early = early.map(|case| (case, early_record_of(case, arch, &now)));
         for (case, record) in must.chain(early) {
             let (name, on) = (case.name, arch.name());
-            let Some(refused) = record.expect("its record").refused else {
+            let record = record.expect("its record");
+            let Some(refused) = record.refused else {
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
                 continue;
             };
@@ -166,6 +167,12 @@ fn a_program_without_its_calls_says_so() {
             let nothing = refused.noticed.is_empty();
             if nothing != NEED_NOTHING.contains(&name) {
                 wrong.push(format!("{name} on {on} notices {:?}", refused.noticed))
+            }
+            let calls = [&refused.noticed[..], &refused.unnoticed].concat();
+            if record.stdout_bytes > 0 && lost_the_last(&calls, arch) {
+                wrong.push(format!(
+                    "{name} on {on} prints, and nobody heard it: {calls:?}"
+                ))
             }
             for call in refused.unnoticed {
                 if !needs_no_notice(case, call, arch).expect("its source") {
@@ -187,6 +194,19 @@ fn a_program_without_its_calls_says_so() {
             let fine = needs_no_notice(case, call, arch).expect("its source");
             assert!(!fine, "{name} didn't notice a missing call {call}");
         }
+    }
+}
+
+/// `refuses` listens in a process of its own, and that one goes when the program ends. It once let each call go first, and
+/// wrote its number afterwards. So a program that ended at once sometimes took its last call with it.
+#[test]
+fn a_lost_call_is_seen() {
+    // `threadbarrier` prints once, at its very end. These are its calls on each CPU, without the last.
+    for (arch, calls) in [
+        (TargetArch::X86_64, [9, 10, 56, 202]),
+        (TargetArch::Aarch64, [222, 226, 220, 98]),
+    ] {
+        assert!(lost_the_last(&calls, arch), "nobody misses `write`");
     }
 }
 

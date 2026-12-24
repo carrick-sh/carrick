@@ -1,6 +1,8 @@
 //! A sibling TID names that exact thread's CPU mask. Changing it must leave
 //! the caller's mask intact; queries from either thread must agree. In the
 //! sibling, getpid() still names the leader rather than the calling thread.
+//!
+//! It needs two CPUs: with one there is only one mask. Then it says so and ends with an error.
 use conformance_probes::report;
 use std::sync::mpsc;
 use std::thread;
@@ -56,6 +58,8 @@ fn main() {
     let same_mask_set_errno = set(tid, &sibling_before);
     report!(sibling_affinity_ok = tid > 0 && sibling_get_errno == 0 && same_mask_set_errno == 0);
 
+    let cpus: u32 = caller_before.iter().map(|bits| bits.count_ones()).sum();
+    assert!(cpus > 1, "this needs two CPUs, and has {cpus}");
     // Pick from the actual allowed set: Docker's cpuset need not include CPU 0.
     let mut requested = [0; 128];
     if let Some((byte, bit)) = caller_before.iter().enumerate().find_map(|(byte, bits)| {

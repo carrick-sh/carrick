@@ -112,7 +112,6 @@ const SLICE_4: Early = Early {
         four("altstacktid"),
         four("clockgetres"),
         four("clocknanosleepcpu"),
-        four("clone3args"),
         four("clonebasic"),
         four("clonefsumask"),
         four("execpipe"),
@@ -127,7 +126,6 @@ const SLICE_4: Early = Early {
         four("futexprivatewakeexact"),
         four("futexrealtime"),
         four("futexrequeue"),
-        four("futexwakeexact"),
         four("manythreads"),
         four("mtidlesleep"),
         four("pidnsinitreap"),
@@ -150,7 +148,6 @@ const SLICE_4: Early = Early {
         Case::plain("altstacktid"),
         Case::plain("clockgetres"),
         Case::plain("clocknanosleepcpu"),
-        Case::plain("clone3args"),
         Case::plain("clonebasic"),
         Case::plain("clonefsumask"),
         Case::plain("execpipe"),
@@ -165,7 +162,6 @@ const SLICE_4: Early = Early {
         Case::plain("futexprivatewakeexact"),
         Case::plain("futexrealtime"),
         Case::plain("futexrequeue"),
-        Case::plain("futexwakeexact"),
         Case::plain("manythreads"),
         Case::plain("mtidlesleep"),
         Case::plain("pidnsinitreap"),
@@ -184,7 +180,10 @@ const SLICE_4: Early = Early {
         Case::plain("vforkvmshare"),
         Case::plain("waitidcputime"),
     ],
-    not_ready: &[],
+    not_ready: &[
+        ("clone3args", "somebody writes it anew from clone(2)"),
+        ("futexwakeexact", "somebody writes it anew from futex(2)"),
+    ],
 };
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,

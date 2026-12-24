@@ -155,6 +155,8 @@ pub enum RecordError {
     },
     /// It makes calls for so long that nobody heard the last ones.
     TooManyCalls,
+    /// It printed something, and these are all calls that anybody heard.
+    LostCalls(Vec<u32>),
 }
 
 impl From<io::Error> for RecordError {
@@ -632,8 +634,12 @@ impl Linux {
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
-        for call in calls.lines() {
-            let call = call.parse().map_err(io::Error::other)?;
+        let calls: Result<Vec<u32>, _> = calls.lines().map(str::parse).collect();
+        let calls = calls.map_err(io::Error::other)?;
+        if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
+            return Err(RecordError::LostCalls(calls));
+        }
+        for call in calls {
             if refused::NEVER_RETURN
                 .iter()
                 .any(|never| never.on(arch) == Some(call))

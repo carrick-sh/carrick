@@ -5,9 +5,9 @@
 //! have this call: whoever makes it hears ENOSYS, and so do all children. The call is a number. A program that prints
 //! the same as on a whole Linux hasn't looked at what the call answered.
 //!
-//! `refuses calls ...` says which calls the program makes. A second process hears of each one, lets it through, and
-//! writes its number the first time. That is a bit slower, and the program has a child more, so what it prints goes to
-//! `/dev/null`. After 20 seconds nobody listens any more. Then the last line is `late`, and all further calls are refused:
+//! `refuses calls ...` says which calls the program makes. A second process hears of each one, writes its number if it is
+//! new, and then lets it through. That is a bit slower, and the program has a child more, so what it prints goes to
+//! `/dev/null`. After 40 seconds nobody listens any more. Then the last line is `late`, and all further calls are refused:
 //! that ends it. `exit` and `exit_group` always go through unheard.
 //!
 //! Both use a filter of seccomp(2). A process needs no rights for one once it has given up getting new ones.
@@ -74,13 +74,14 @@ const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xc018_2101;
 const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u64 = 1;
 /// Whoever makes a call sleeps until the listener has answered, so the listener can take over its CPU. That is much faster
-/// for a program with many calls. A Linux before 6.6 refuses, and then it is only slower.
+/// for a program with many calls. A Linux before 6.6 refuses, and then it is only slower. The manual page doesn't have these
+/// two. The numbers are from the crates `libc` and `linux-raw-sys`.
 const SECCOMP_IOCTL_NOTIF_SET_FLAGS: u64 = 0x4008_2104;
 const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
 
 /// Where the second process writes.
 const OUTPUT: u64 = 100;
-const SECONDS: u64 = 20;
+const SECONDS: u64 = 40;
 /// More than Linux has calls.
 const CALLS: usize = 1024;
 
@@ -193,11 +194,6 @@ fn listen(listener: u64) -> ! {
             continue;
         }
         let [id, _, asked, ..] = heard;
-        let answer = [id, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE << 32];
-        call(
-            IOCTL,
-            [listener, SECCOMP_IOCTL_NOTIF_SEND, answer.as_ptr() as u64],
-        );
         if !started {
             started = true;
             // The listener is there only now.
@@ -208,9 +204,15 @@ fn listen(listener: u64) -> ! {
             ];
             call(IOCTL, flags);
         } else if let Some(seen @ false) = seen.get_mut(asked as u32 as usize) {
+            // Before the call may go on: after its last one the program ends, and takes this process with it.
             *seen = true;
             say(asked as u32)
         }
+        let answer = [id, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE << 32];
+        call(
+            IOCTL,
+            [listener, SECCOMP_IOCTL_NOTIF_SEND, answer.as_ptr() as u64],
+        );
     }
 }
 /// Writes a number and a newline.

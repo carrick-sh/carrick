@@ -42,6 +42,14 @@ pub const NEED_NOTHING: &[&str] = &["calls", "fault"];
 /// what it does hear is all there is.
 pub const MILLIONS: &[&str] = &["calls", "lines"];
 
+/// `write`. Nothing else prints in our programs, and for many it is the last call that they make.
+const WRITE: Number = both(1, 64);
+/// Whether a call is missing from what `refuses calls` heard of a program that printed something: then it lost the last one.
+pub fn lost_the_last(calls: &[u32], arch: TargetArch) -> bool {
+    let write = WRITE.on(arch).expect("both CPUs have it");
+    !calls.contains(&write) && !wrong!(ALostCallIsFine)
+}
+
 /// Who may miss a call without saying so.
 #[derive(Clone, Copy, Debug)]
 pub enum Whose {
@@ -105,7 +113,6 @@ pub const EXCEPTIONS: &[Exception] = &[
             "exitgroupmainthreads",
             "exitgroupthreads",
             "forkexecpthread",
-            "forkfpreclaim",
             "forkstackstorm",
             "manythreads",
             "mtidlesleep",
@@ -117,6 +124,7 @@ pub const EXCEPTIONS: &[Exception] = &[
             "threadrecycle",
             "threadspawn",
             "tlsswitch",
+            "vforkexecthread",
         ]),
     },
     Exception {
@@ -150,7 +158,6 @@ pub const EXCEPTIONS: &[Exception] = &[
             "futexextra",
             "futexprivatewakeexact",
             "futexrequeue",
-            "futexwakeexact",
             "pipes",
             "sharedanonfutexfork",
             "sleepers",

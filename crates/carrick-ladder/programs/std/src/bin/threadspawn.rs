@@ -36,13 +36,15 @@ fn main() {
     unsafe {
         let mut tids: [libc::pthread_t; N] = std::mem::zeroed();
         for t in tids.iter_mut() {
-            let _ = libc::pthread_create(t, std::ptr::null(), worker, std::ptr::null_mut());
+            let why = libc::pthread_create(t, std::ptr::null(), worker, std::ptr::null_mut());
+            if why != 0 {
+                // Those that are there would wait for it for ever.
+                eprintln!("no thread: errno {why}");
+                libc::_exit(101);
+            }
         }
         for &t in tids.iter() {
-            // pthread_t is a pointer on musl; skip slots whose create failed.
-            if t as usize != 0 {
-                libc::pthread_join(t, std::ptr::null_mut());
-            }
+            libc::pthread_join(t, std::ptr::null_mut());
         }
         let peak = PEAK.load(Ordering::SeqCst);
         let mut buf = *b"spawn peak=NN of NN\n";

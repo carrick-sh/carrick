@@ -29,10 +29,11 @@ static READY: AtomicUsize = AtomicUsize::new(0);
 static SURVIVED: AtomicUsize = AtomicUsize::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
-/// `futex(gate, WAIT, round, no timeout)` with the pattern in the registers. Gives what they hold afterwards.
+/// `futex(gate, WAIT, round, no timeout)` with the pattern in the registers. Gives its answer, and what they hold afterwards.
 #[cfg(target_arch = "x86_64")]
-fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> [u8; 32] {
+fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> (i64, [u8; 32]) {
     let mut after = [0u8; 32];
+    let answer: i64;
     macro_rules! wait {
         ($load:literal, $store:literal) => {
             asm!(
@@ -41,7 +42,7 @@ fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> [u8; 32] {
                 $store,
                 before = in(reg) pattern.as_ptr(),
                 after = in(reg) after.as_mut_ptr(),
-                inout("rax") libc::SYS_futex => _,
+                inout("rax") libc::SYS_futex => answer,
                 in("rdi") gate.as_ptr(),
                 in("rsi") WAIT,
                 in("rdx") round,
@@ -64,11 +65,12 @@ fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> [u8; 32] {
             after[16..].copy_from_slice(&pattern[16..]);
         }
     }
-    after
+    (answer, after)
 }
 #[cfg(target_arch = "aarch64")]
-fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> [u8; 32] {
+fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> (i64, [u8; 32]) {
     let mut after = [0u8; 32];
+    let answer: i64;
     unsafe {
         asm!(
             "ldp q12, q28, [{before}]",
@@ -77,7 +79,7 @@ fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> [u8; 32] {
             before = in(reg) pattern.as_ptr(),
             after = in(reg) after.as_mut_ptr(),
             in("x8") libc::SYS_futex,
-            inout("x0") gate.as_ptr() => _,
+            inout("x0") gate.as_ptr() => answer,
             in("x1") WAIT,
             in("x2") round,
             in("x3") 0,
@@ -86,7 +88,7 @@ fn wait_with(pattern: &[u8; 32], gate: &AtomicU32, round: u32) -> [u8; 32] {
             options(nostack),
         );
     }
-    after
+    (answer, after)
 }
 
 fn work(worker: usize) {
@@ -96,7 +98,13 @@ fn work(worker: usize) {
         READY.fetch_add(1, SeqCst);
         let mut all = true;
         while GATE.load(SeqCst) <= round {
-            all &= wait_with(&pattern, &GATE, round) == pattern;
+            let (answer, after) = wait_with(&pattern, &GATE, round);
+            // It was woken, or the round was over before it could fall asleep. Otherwise it never blocked.
+            if ![0, -i64::from(libc::EAGAIN)].contains(&answer) {
+                eprintln!("futex gave {answer}");
+                unsafe { libc::_exit(101) };
+            }
+            all &= after == pattern;
         }
         if all {
             SURVIVED.fetch_add(1, SeqCst);
@@ -131,7 +139,14 @@ fn main() {
             forks_reaped += 1;
         }
         GATE.store(round + 1, SeqCst);
-        unsafe { libc::syscall(libc::SYS_futex, GATE.as_ptr(), WAKE, i32::MAX) };
+        unsafe {
+            must(libc::syscall(
+                libc::SYS_futex,
+                GATE.as_ptr(),
+                WAKE,
+                i32::MAX,
+            ))
+        };
     }
     for worker in workers {
         worker.join().unwrap();
