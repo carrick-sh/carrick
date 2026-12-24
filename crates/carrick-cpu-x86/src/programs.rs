@@ -2,6 +2,7 @@
 //! like this with the same names, so that the tests name no CPU.
 use crate::{Extra, Regs, X86, regs::USER_FLAGS};
 use carrick_arch::{Arch, CpuId, Frame, PAGE, Pages, SavedSp, Trap, UserFault, UserVa, VaRange};
+use carrick_wire::x86::{DOORBELL_PORT, HALT_PORT};
 use core::{
     arch::{asm, global_asm},
     sync::atomic::{AtomicU64, Ordering::*},
@@ -457,7 +458,8 @@ macro_rules! odd {
     };
 }
 // Those for machines in machines, by Intel and by AMD. Then those that wait, the kernel's own, what a program may have
-// if its CPU has it, and locked accesses across two lines. The assembler doesn't know those that are only bytes:
+// if its CPU has it, the kernel's two calls to the host, and locked accesses: two across two lines, one into a page that
+// isn't there, and one of 16 bytes. The assembler doesn't know those that are only bytes:
 // `VMFUNC`, `VMRUN`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI`, `SKINIT`, `INVLPGA`, `VMGEXIT`, `MONITORX`, `MWAITX`, `RDPRU`,
 // `CLZERO`, `PSMASH`, `PVALIDATE`, `RMPADJUST`, `RMPUPDATE`, `INVLPGB`, `TLBSYNC`, `MCOMMIT`, `INT1`, `UD0` and `UD1`.
 odd! {
@@ -581,8 +583,11 @@ odd! {
     "lock inc dword ptr [rdi + 62]",
     "xchg dword ptr [rdi + 62], eax",
     "lock inc dword ptr [rdi + 4094]",
-    "lock cmpxchg16b [rdi + 56]",
+    "lock cmpxchg16b [rdi + 48]",
+    "out 0x10, al",
+    "out 0x14, eax",
 }
+const _: () = assert!(DOORBELL_PORT == 0x10 && HALT_PORT == 0x14);
 /// One instruction that asks for something of the kernel's or of the host's, or for something that few CPUs have. A call
 /// follows it. Says how long both are.
 pub fn odd_code(n: usize, slot: &mut [u8; ODD_SLOT]) -> usize {
@@ -594,6 +599,10 @@ pub fn odd_code(n: usize, slot: &mut [u8; ODD_SLOT]) -> usize {
     *slot = unsafe { ALL }[n];
     let filler = slot.iter().rev().take_while(|byte| **byte == 0xcc).count();
     ODD_SLOT - filler
+}
+/// Whether an [`odd_code`] has to be a fault. Nobody says so for this list: [`restricted_probes`] has some that do.
+pub fn odd_is_the_kernels(_n: usize) -> bool {
+    false
 }
 
 /// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap (`RFLAGS.TF`).

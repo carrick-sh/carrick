@@ -1,8 +1,9 @@
-//! Whatever a program runs, it goes on after that, or the kernel hears of a fault. It never leaves the machine.
+//! The instructions of `programs::odd_code`, which ask for something of the kernel's or of the host's. After each, the
+//! program goes on, or the kernel hears of a fault. None is for the host.
 use crate::support::*;
 use carrick_arch::*;
 use carrick_bare::ODD_PARTS;
-use programs::{ODD_COUNT, ODD_SLOT, odd_code};
+use programs::{ODD_COUNT, ODD_SLOT, odd_code, odd_is_the_kernels};
 
 const CODE: u64 = 0x4000_0000;
 const DATA: u64 = 0x60_0000;
@@ -47,10 +48,17 @@ pub fn ends_in_the_kernel(cx: &mut Cx) {
                     "{name:#018x} with {value:#x} went to {pc:#x} from {start:#x}: {trap:?}"
                 );
                 assert!(
+                    !odd_is_the_kernels(n) || matches!(trap, Trap::Fault(_)),
+                    "{name:#018x} with {value:#x} is the kernel's, and a program could use it: {trap:?}"
+                );
+                assert!(
                     programs::kernel_is_kept_out(),
                     "{name:#018x} with {value:#x} changed the kernel's flags"
                 );
             }
+        }
+        if carrick_bare::rings_for_a_program() {
+            A::doorbell();
         }
         cx.record_done(round + 1);
     }

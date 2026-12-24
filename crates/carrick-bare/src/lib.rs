@@ -54,7 +54,7 @@ impl Shared {
     }
 }
 
-/// So many rounds of `every_instruction_ends_in_the_kernel` run all of them once. In one round, a slow CPU would have
+/// So many rounds of `every_instruction_ends_in_the_kernel` run all that it has once. In one round, a slow CPU would have
 /// nothing to count for a long time.
 pub const ODD_PARTS: u32 = 64;
 
@@ -68,6 +68,10 @@ pub fn odd_memory(ram: Frame) -> Frame {
     } else {
         ram
     }
+}
+/// The kernel never rings the host's bell because a program wants it.
+pub fn rings_for_a_program() -> bool {
+    wrong!(AProgramRings)
 }
 
 /// How `passes` verifies completed rounds for a test that expects `HaltCode::DONE`.

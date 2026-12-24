@@ -361,13 +361,14 @@ fn a_program_cant_read_the_tables_places() {
     }
 }
 
-/// Those that a hypervisor could want to hear of, and those that few CPUs have.
+/// Not every one that there is, but a list: those that a hypervisor could want to hear of, and some that few CPUs have.
 #[test]
 fn every_instruction_ends_in_the_kernel() {
     let kernel = guest();
     for cpus in [1, 4] {
         let test = "every_instruction_ends_in_the_kernel";
-        passes::<Kvm>(&kernel, opts(), test, cpus, 20 * ODD_PARTS);
+        let end = passes::<Kvm>(&kernel, opts(), test, cpus, 20 * ODD_PARTS);
+        assert_eq!(end.rings, 0, "a program rang the host's bell: {end}");
     }
 }
 

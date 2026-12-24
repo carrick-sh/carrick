@@ -6,6 +6,7 @@ use crate::{
     GUEST_CPU_PROFILE, NamedSystemRegister, OperandRegister, SystemDirection, SystemRegister,
     VectorRegister,
 };
+use carrick_wire::wrong;
 
 macro_rules! domain {
     ($name:ident) => {
@@ -571,6 +572,7 @@ impl CpuState {
             Slot::Daif => self.el1.sctlr.0 & (1 << 9) != 0,
             _ => false,
         };
+        let allowed = allowed || (read && wrong!(ProgramsReadTheKernels));
         if self.pstate.el == ExceptionLevel::El0 && !allowed {
             if !matches!(
                 slot,

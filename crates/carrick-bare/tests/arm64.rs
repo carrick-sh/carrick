@@ -126,11 +126,14 @@ fn a_forged_frame_cannot_raise_privilege() {
     }
 }
 
-/// Every system instruction there can be, all of Apple's own, and all that raise an exception.
+/// Not every one that there is, but whole groups: the system instructions, with all registers that `MRS` and `MSR` can
+/// name; Apple's own; and those that raise an exception. And eight more: `ERET` and its like, `DRPS`, and the loads and
+/// stores of 64 bytes.
 #[test]
 fn every_instruction_ends_in_the_kernel() {
     for cpus in [1, 4] {
-        run("every_instruction_ends_in_the_kernel", cpus, ODD_PARTS);
+        let end = run("every_instruction_ends_in_the_kernel", cpus, ODD_PARTS);
+        assert_eq!(end.rings, 0, "a program rang the host's bell: {end}");
     }
 }
 
