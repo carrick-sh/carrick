@@ -6,7 +6,7 @@
 //! `RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo test -p carrick-ladder --test stumble`.
 //!
 //! **Which places are tried.** Each has a name: which thread comes there, what about, and how far that has come. The programs in
-//! [`EVERYWHERE`] stumble at every one. `forks` has hundreds of thousands, because it does the same thousands of times. It and
+//! [`EVERYWHERE`] stumble at every one. `forks` has tens of thousands, because it does the same a thousand times. It and
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!

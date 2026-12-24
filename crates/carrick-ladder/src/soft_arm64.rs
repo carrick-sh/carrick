@@ -80,13 +80,9 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
     "it isn't built for arm64 Linux. Three of its tests need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
 )];
 
-/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form, and all others
-/// together take 2 minutes. None gave a wrong answer. This list may get shorter, never longer.
-const TOO_SLOW: [(&str, &str); 3] = [
-    ("forks", "it has 15,000 children, one after the other"),
-    ("pingpong", "it sends a byte back and forth 120,000 times"),
-    ("getrandom", "it fills 32 MiB"),
-];
+/// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
+/// answer. This list may get shorter, never longer.
+const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
 /// The names of those that are left out, wherever this runs.
 pub fn too_slow() -> impl Iterator<Item = &'static str> {
     let old = wrong!(ASlowOneIsNoCase).then_some("ppid");

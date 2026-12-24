@@ -46,7 +46,7 @@ const TABLE: &[Row] = &[
     ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], NONE),
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
         "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], &["libc"]),
-    ("carrick-linux", &["carrick", "carrick-linux-abi"], NONE),
+    ("carrick-linux", &["carrick", "carrick-linux-abi", "carrick-wire"], NONE),
     ("carrick-oci", &["carrick-linux", "carrick-wire"], &["rustls", "rustls-graviola", "rustls-native-certs", "serde",
         "serde_json", "sha2", "ureq"]),
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),

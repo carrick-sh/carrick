@@ -12,6 +12,7 @@ use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
+    times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{Call, FileCommand, FromArg, aarch64, x86_64};
@@ -120,6 +121,24 @@ fn all_run(features: Features) {
         let all = LINUX.len() + SLICE_2.len();
         assert_eq!(ran + NOT_HERE.len(), all, "programs of the list");
         NOT_HERE.iter().for_each(|(name, _)| _ = listed(name));
+    })
+}
+/// `against-docker` names each program of the slice that it can't time yet. Once one has all that it asks for, it has to be timed,
+/// or the slice closes without it.
+#[test]
+fn whatever_isnt_timed_yet_lacks_something() {
+    alone(|| {
+        for (name, why) in not_timed_yet() {
+            let machine = with_memory(2, 256 << 20);
+            let running = machine.run(launch(programs::named(name), &["1"]));
+            let output = running.expect("a launch").wait_with_output();
+            output.expect("it runs");
+            let lacks = count(&stop(machine), Count::UnknownCall);
+            assert!(
+                lacks > 0,
+                "{name} lacks nothing, so it's no longer true that {why}. Move it from `NOT_TIMED_YET` to `TIMED`"
+            )
+        }
     })
 }
 /// So that a comparison that sees nothing doesn't pass.
