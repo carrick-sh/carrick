@@ -78,12 +78,15 @@ fn ask(folder: &Path, rule: &Rule) -> Result<Vec<String>, String> {
         .stdin(File::open(&all).unwrap())
         .output();
     said(load.unwrap())?;
-    let id = said(
-        docker(&["create", "--platform", "linux/amd64", &tag])
-            .output()
-            .unwrap(),
-    );
-    let id = id.unwrap();
+    let id = docker(&["create", "--platform", "linux/amd64", &tag]).output();
+    let id = match said(id.unwrap()) {
+        Ok(id) => id,
+        // A Docker with containerd's store may take an image that it can't unpack.
+        Err(why) => {
+            said(docker(&["rmi", &tag]).output().unwrap()).unwrap();
+            return Err(why);
+        }
+    };
     let mut export = docker(&["export", &id])
         .stdout(Stdio::piped())
         .spawn()
@@ -119,7 +122,9 @@ fn new(line: &str) -> String {
 #[test]
 #[ignore = "it needs Docker on this machine"]
 fn docker_still_does_the_same() {
-    let version = docker(&["info", "-f", "{{.ServerVersion}} with {{.Driver}}"]).output();
+    // How it unpacks a layer is the store's and the kernel's doing, and all of that is in here.
+    let about = "{{.ServerVersion}} with {{.Driver}} {{.DriverStatus}}";
+    let version = docker(&["info", "-f", about]).output();
     let mut text = format!(
         "# What Docker {} makes of the layers in `rules.rs`. `docker.rs` says how to make this list.\n",
         said(version.unwrap()).unwrap()

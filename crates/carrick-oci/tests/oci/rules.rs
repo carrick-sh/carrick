@@ -89,16 +89,30 @@ fn two_parts(name: &str, version: &[u8; 2], first: &[u8]) -> Vec<u8> {
     summed(&mut head);
     head
 }
+/// A head of GNU's tar, with this where others have the first part of the name. There it has two times itself, of twelve
+/// bytes each.
+fn of_gnu(name: &str, kind: u8, there: &[u8]) -> Vec<u8> {
+    let mut head = head(name.as_bytes(), kind, 0);
+    put(&mut head, 257, b"ustar  \0");
+    put(&mut head, 345, there);
+    summed(&mut head);
+    head
+}
 /// A name that GNU's tar puts before the head that it's for.
 fn gnu(kind: u8, text: &str) -> Vec<u8> {
     let head = head(b"././@LongLink", kind, text.len() as u64);
     whole(&head, text.as_bytes())
 }
-/// A folder, so many links that lead to each other and then to the folder, and a file behind the last one.
-fn chain(links: usize) -> Vec<One> {
+/// A folder, and so many links that lead to each other and then to the folder.
+fn links(number: usize) -> Vec<One> {
     let mut all = vec![folder("d"), link("l0", "d")];
-    all.extend((1..links).map(|n| link(&format!("l{n}"), &format!("l{}", n - 1))));
-    all.push(file(&format!("l{}/x", links - 1), "x"));
+    all.extend((1..number).map(|n| link(&format!("l{n}"), &format!("l{}", n - 1))));
+    all
+}
+/// The same, and a file behind the last one.
+fn chain(number: usize) -> Vec<One> {
+    let mut all = links(number);
+    all.push(file(&format!("l{}/x", number - 1), "x"));
     all
 }
 
@@ -317,6 +331,210 @@ pub fn rules() -> Vec<Rule> {
             "link-over-its-own-folder",
             AsDocker,
             vec![folder("d"), file("lib/x", "x"), link("lib", "d")],
+        ),
+        // The same, but the link is of a lower layer.
+        over(
+            "mark-behind-a-lower-link",
+            AsDocker,
+            vec![file("lib/.wh.old", "")],
+        ),
+        over(
+            "mark-for-all-behind-a-lower-link",
+            AsDocker,
+            vec![file("lib/.wh..wh..opq", ""), file("lib/n", "n")],
+        ),
+        over(
+            "file-over-a-file-behind-a-lower-link",
+            AsDocker,
+            vec![file("lib/old", "new")],
+        ),
+        over(
+            "folder-behind-a-lower-link",
+            AsDocker,
+            vec![folder("lib/sub"), file("lib/sub/f", "f")],
+        ),
+        rule(
+            "in-a-lower-link-to-a-link",
+            AsDocker,
+            &[
+                vec![
+                    folder("d"),
+                    file("d/old", "old"),
+                    link("l", "d"),
+                    link("m", "l"),
+                ],
+                vec![file("m/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-lower-link-behind-another-one",
+            AsDocker,
+            &[
+                vec![
+                    folder("d"),
+                    folder("e"),
+                    link("d/l", "../e"),
+                    link("m", "d"),
+                ],
+                vec![file("m/l/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-link-of-a-layer-between",
+            AsDocker,
+            &[
+                vec![folder("d"), file("d/old", "old")],
+                vec![link("l", "d")],
+                vec![file("l/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-lower-circle-of-links",
+            AsDocker,
+            &[vec![link("l", "m"), link("m", "l")], vec![file("l/x", "x")]],
+        ),
+        rule(
+            "mark-behind-a-lower-circle-of-links",
+            AsDocker,
+            &[
+                vec![link("l", "m"), link("m", "l")],
+                vec![file("l/.wh.x", "")],
+            ],
+        ),
+        rule(
+            "behind-40-lower-links",
+            AsDocker,
+            &[links(40), vec![file("l39/x", "x")]],
+        ),
+        rule(
+            "behind-41-lower-links",
+            AsDocker,
+            &[links(41), vec![file("l40/x", "x")]],
+        ),
+        rule(
+            "in-a-lower-link-from-the-root",
+            AsDocker,
+            &[
+                vec![folder("d"), folder("e"), link("d/l", "/e")],
+                vec![file("d/l/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-lower-link-far-upwards",
+            AsDocker,
+            &[
+                vec![folder("d"), folder("e"), link("d/l", "../../../e")],
+                vec![file("d/l/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-lower-link-to-above-the-root",
+            AsDocker,
+            &[vec![link("l", "..")], vec![file("l/x", "x")]],
+        ),
+        rule(
+            "in-a-lower-link-to-nothing",
+            AsDocker,
+            &[vec![link("l", "nope")], vec![file("l/x", "x")]],
+        ),
+        rule(
+            "mark-behind-a-lower-link-to-nothing",
+            AsDocker,
+            &[vec![link("l", "nope")], vec![file("l/.wh.x", "")]],
+        ),
+        rule(
+            "in-a-lower-link-to-a-file",
+            AsDocker,
+            &[vec![file("f", "f"), link("l", "f")], vec![file("l/x", "x")]],
+        ),
+        rule(
+            "mark-behind-a-lower-link-to-a-file",
+            AsDocker,
+            &[
+                vec![file("f", "f"), link("l", "f")],
+                vec![file("l/.wh.x", "")],
+            ],
+        ),
+        rule(
+            "in-a-lower-link-through-a-file",
+            AsDocker,
+            &[
+                vec![folder("d"), file("f", "f"), link("l", "f/../d")],
+                vec![file("l/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-lower-link-through-nothing",
+            AsDocker,
+            &[
+                vec![folder("d"), link("l", "nope/../d")],
+                vec![file("l/x", "x")],
+            ],
+        ),
+        rule(
+            "in-a-lower-link-to-a-private-folder",
+            AsDocker,
+            &[vec![private("d"), link("l", "d")], vec![file("l/x", "x")]],
+        ),
+        over(
+            "in-a-lower-link-that-is-named-as-a-folder",
+            AsDocker,
+            vec![folder("lib"), file("lib/new", "new")],
+        ),
+        over(
+            "in-a-lower-link-that-is-later-named-as-a-folder",
+            AsDocker,
+            vec![file("lib/new", "new"), folder("lib")],
+        ),
+        over(
+            "in-a-lower-link-that-is-removed",
+            AsDocker,
+            vec![file(".wh.lib", ""), file("lib/new", "new")],
+        ),
+        over(
+            "in-a-lower-link-that-is-removed-later",
+            AsDocker,
+            vec![file("lib/new", "new"), file(".wh.lib", "")],
+        ),
+        over(
+            "in-a-lower-link-when-all-is-removed",
+            AsDocker,
+            vec![file(".wh..wh..opq", ""), file("lib/new", "new")],
+        ),
+        over(
+            "in-a-lower-link-whose-folder-is-removed",
+            AsDocker,
+            vec![file(".wh.usr", ""), file("lib/new", "new")],
+        ),
+        over(
+            "in-a-lower-link-whose-folder-is-removed-later",
+            AsDocker,
+            vec![file("lib/new", "new"), file(".wh.usr", "")],
+        ),
+        over(
+            "in-its-own-link-to-a-lower-link",
+            AsDocker,
+            vec![link("m", "lib"), file("m/new", "new")],
+        ),
+        over(
+            "hard-link-through-a-lower-link",
+            AsDocker,
+            vec![same("h", "lib/old")],
+        ),
+        over(
+            "hard-link-behind-a-lower-link",
+            AsDocker,
+            vec![file("n", "n"), same("lib/h", "n")],
+        ),
+        over(
+            "hard-link-to-its-own-file-behind-a-lower-link",
+            AsDocker,
+            vec![file("lib/new", "new"), same("h", "lib/new")],
+        ),
+        over(
+            "hard-link-through-its-own-link-to-a-lower-file",
+            AsDocker,
+            vec![link("m", "usr/lib"), same("h", "m/old")],
         ),
         // More names for one file.
         alone(
@@ -545,6 +763,76 @@ pub fn rules() -> Vec<Rule> {
             ]
             .concat(),
         ),
+        raw("name-in-two-parts-in-a-head-of-gnu", AsDocker, {
+            // Go's reader takes it for the first part of the name if it can't be two times, and Docker reads with that.
+            let first = |there: &[u8]| of_gnu("f", b'0', there);
+            [first(b"p/q"), first(long(150).as_bytes())].concat()
+        }),
+        raw("times-in-a-head-of-gnu", AsDocker, {
+            let binary =
+                b"\x80\0\0\0\0\0\0\0\0\0\0\x05\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe";
+            [
+                of_gnu("two", b'0', b"14000000000\x0014000000000\0"),
+                of_gnu("spaces", b'0', b" 14000000000 14000000000"),
+                of_gnu("binary", b'0', binary),
+                of_gnu(
+                    "only-the-second",
+                    b'0',
+                    b"\0\0\0\0\0\0\0\0\0\0\0\x0014000000000\0",
+                ),
+                of_gnu("short", b'0', b"755"),
+            ]
+            .concat()
+        }),
+        raw("half-a-time-in-a-head-of-gnu", AsDocker, {
+            [
+                of_gnu("first", b'0', b"14000000000\0x"),
+                of_gnu("second", b'0', b"\0\0\0\0\0\0\0\0\0\0\0\0x"),
+                of_gnu("nine", b'0', b"9"),
+            ]
+            .concat()
+        }),
+        raw(
+            "no-text-in-a-head-of-gnu",
+            AsDocker,
+            of_gnu("f", b'0', b"caf\xe9"),
+        ),
+        raw("long-name-and-a-first-part-of-gnu", AsDocker, {
+            let name = gnu(b'L', &format!("{}\0", long(150)));
+            [name, of_gnu("short", b'0', b"p/q")].concat()
+        }),
+        raw(
+            "name-in-an-extended-head-and-a-first-part-of-gnu",
+            AsDocker,
+            {
+                let name = line("path", b"n");
+                let name = whole(&head(b"more", b'x', name.len() as u64), &name);
+                [name, of_gnu("short", b'0', b"p/q")].concat()
+            },
+        ),
+        raw("devices-in-a-head-of-gnu", AsDocker, {
+            let device = |name, kind, numbers: [&[u8]; 2]| {
+                let mut head = of_gnu(name, kind, b"");
+                put(&mut head, 329, numbers[0]);
+                put(&mut head, 337, numbers[1]);
+                summed(&mut head);
+                head
+            };
+            [
+                device("c", b'3', [b"0000001\0", b"0000003\0"]),
+                device("b", b'4', [b"0000010\0", b"0000021\0"]),
+                device("large", b'3', [b"0000001\0", b"\x80\0\0\0\0\x0f\xff\xff"]),
+                device("p", b'6', [b"0000001\0", b"0000003\0"]),
+            ]
+            .concat()
+        }),
+        raw("device-from-before-posix", AsDocker, {
+            let mut head = head(b"c", b'3', 0);
+            put(&mut head, 257, &[0; 8]);
+            put(&mut head, 329, b"0000001\x000000003\0");
+            summed(&mut head);
+            head
+        }),
         // It has two times in the last bytes of the prefix, and says so at the end of the head.
         raw("name-in-two-parts-of-star", AsDocker, {
             let mut head = two_parts("f", b"00", long(131).as_bytes());

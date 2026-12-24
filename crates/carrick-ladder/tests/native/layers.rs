@@ -35,6 +35,11 @@ fn docker_says_what_the_list_says() {
 #[cfg(target_os = "linux")]
 fn asked(odd: &Odd, unpacks: Unpacks, arch: TargetArch) -> Result<(), String> {
     let docker = Linux::of_layers(arch, &[entries(BELOW), entries(odd.layer)]);
+    let says = match &docker {
+        Ok(image) => shown(image).unwrap_or_else(|why| format!("no export: {why}")),
+        Err(why) => format!("refused: {why}"),
+    };
+    native::say_now(&format!("LIST {}: {}", odd.name, says.replace('\n', " ")));
     match (docker, odd.docker(unpacks)) {
         (Ok(image), Docker::Shows(want)) => {
             let got = shown(&image).map_err(|why| why.to_string())?;

@@ -981,6 +981,9 @@ pub fn unpacks() -> io::Result<Unpacks> {
         Ok(Unpacks::Alone)
     } else if has("[Native Overlay Diff false]") {
         Ok(Unpacks::Over)
+    } else if about.contains("containerd") {
+        // Only this trial says so. The test prints what is different.
+        Ok(Unpacks::Alone)
     } else {
         let why = format!("nobody has asked a Docker like this one: {about}");
         Err(io::Error::other(why))
