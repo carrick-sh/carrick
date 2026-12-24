@@ -393,6 +393,8 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
     /// If another CPU is alone, this waits. What the CPU owes, it serves before it looks anything up.
     fn enter(&mut self, tlb: &mut SoftTlb) {
         self.domain.everyone().come_in(self.index());
+        // From here on `park` must take it out again, even if it gets no further than this.
+        self.running = true;
         // Clear any advisory exit flag left from before this CPU parked,
         // before `seat.enter` sets `running = 1` and serves `owed`: a kick
         // from a concurrent request only fires after observing `running = 1`,
@@ -407,7 +409,6 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
         if !wrong!(ServesAndTellsNobody) {
             self.domain.everyone().wake();
         }
-        self.running = true;
         self.enters = self.enters.saturating_add(1);
     }
 
@@ -508,22 +509,27 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
 ///
 /// # Safety
 /// For each of them, `tlb` is the exact [`SoftTlb`] that the seat was claimed with.
-impl SoftVcpuSeat {
-    /// Every other CPU leaves translated code, until [`go`](Self::go).
+impl<W: ServedWord> SoftVcpuSeat<W> {
+    /// Every other CPU leaves translated code, until [`go`](Self::go) gets what is in `alone` then. It is there before the CPU
+    /// goes in again, so that somebody can still let the others go if that panics.
     ///
     /// # Safety
     /// See above.
-    pub unsafe fn stop(&mut self, tlb: &mut SoftTlb) -> Alone {
+    pub unsafe fn stop(&mut self, tlb: &mut SoftTlb, alone: &mut Option<Alone>) {
         self.park();
-        let alone = self.domain.everyone().stop(self.index());
+        *alone = Some(self.domain.everyone().stop(self.index()));
         self.enter(tlb);
-        alone
     }
 
     pub fn go(&self, alone: Alone) {
         self.domain.everyone().go(alone);
     }
-
+}
+/// The same.
+///
+/// # Safety
+/// The same.
+impl SoftVcpuSeat {
     /// Waits until the stores to `frame` that somebody is in the middle of are done.
     ///
     /// # Safety

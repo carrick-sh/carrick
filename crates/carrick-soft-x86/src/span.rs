@@ -10,6 +10,7 @@ use crate::{
     mmu::{SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_SIZE},
 };
 use carrick_soft::{AuthenticatedGpa, Checked, Way};
+use carrick_wire::wrong;
 
 /// What is behind an address of the guest.
 #[derive(Clone, Copy, Debug)]
@@ -160,17 +161,23 @@ pub(crate) fn string(
     true
 }
 
-/// Stores into frames that may hold code.
+/// Stores into frames that may hold code. Another CPU may be waiting until that is done. So the CPU keeps the mark, and not
+/// this function, or a panic in `store` would leave it there for good.
 fn changing(
     ctx: &mut SoftCpuContext,
     code: [Option<AuthenticatedGpa>; 2],
     store: impl FnOnce(&mut SoftCpuContext),
 ) {
-    let token = (code.iter().any(Option::is_some)).then(|| ctx.seat.code().change(code));
-    store(ctx);
-    if let Some(token) = token {
-        ctx.seat.changed(token);
+    if code.iter().any(Option::is_some) {
+        let mark = ctx.seat.code().change(code);
+        if wrong!(PanicLeavesTheMark) {
+            store(ctx);
+            return ctx.seat.changed(mark);
+        }
+        ctx.changing = Some(mark);
     }
+    store(ctx);
+    ctx.changed();
 }
 
 /// The CPU has just looked `at` up, and hasn't been out since.

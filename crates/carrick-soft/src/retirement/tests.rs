@@ -7,6 +7,8 @@ use crate::invalidation::ResidencyMember;
 use crate::tlb::{SOFT_TLB_ENTRIES, SoftTlbEntry};
 use crate::walker::{ExtentEditError, ExtentRecord, ExtentTable, Reclaimed, Retirement};
 use alloc::vec::Vec;
+use core::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::mpsc;
 use std::sync::{Arc as StdArc, Mutex};
@@ -620,8 +622,13 @@ struct CountingWord {
     rmws: StdAtomicU64,
 }
 
+std::thread_local! {
+    /// The next time that this thread loads such a word, it panics.
+    static FUSE: Cell<bool> = const { Cell::new(false) };
+}
 impl ServedWord for CountingWord {
     fn load(&self, order: Ordering) -> u64 {
+        assert!(!FUSE.replace(false), "the fuse has blown");
         self.loads.fetch_add(1, Ordering::Relaxed);
         self.value.load(order)
     }
@@ -655,6 +662,37 @@ impl ServedWord for CountingWord {
     fn fence(order: Ordering) {
         core::sync::atomic::fence(order);
     }
+}
+
+/// A CPU has stopped all the others and goes in again. If that panics, somebody still lets them go.
+#[test]
+fn nobody_stays_stopped_after_a_panic() {
+    let domain = SoftDomainHandle::<CountingWord>::new();
+    let mut tlb = SoftTlb::new();
+    // SAFETY: the pair belongs together.
+    let mut seat = unsafe { SoftVcpuSeat::claim_unguarded(&domain, &mut tlb) }.unwrap();
+    let mut other = SoftVcpu::claim(&domain, SoftTlb::new()).unwrap();
+    let mut alone = None;
+    FUSE.set(true);
+    // SAFETY: as above.
+    let stop = AssertUnwindSafe(|| unsafe { seat.stop(&mut tlb, &mut alone) });
+    catch_unwind(stop).unwrap_err();
+    seat.go(alone.expect("nobody can let them go"));
+    seat.park();
+
+    let (tell, news) = mpsc::channel();
+    thread::spawn(move || {
+        // It gets in, and it can stop everybody itself: the first one is out.
+        other.run().block_entry().unwrap();
+        let alone = domain.everyone().stop(other.seat.index());
+        domain.everyone().go(alone);
+        tell.send(())
+    });
+    assert_eq!(
+        news.recv_timeout(WAIT),
+        Ok(()),
+        "another CPU doesn't get on"
+    );
 }
 
 #[derive(Clone, Copy, Debug, Default)]

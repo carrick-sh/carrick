@@ -31,6 +31,9 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 a_panic_while_it_looks_for_memory" says "the process ended with its CPU",
         "carrick-soft-x86 a_panic_while_it_stores_a_copy" says "the process ended with its CPU",
         "carrick-soft-x86 a_panic_in_an_instruction_of_our_own" says "the process ended with its CPU"] only_on "x86_64";
+    /// Whoever stores into a page of code says so, and others wait for the end. If the store panics, nobody says that it's over.
+    PanicLeavesTheMark => ["carrick-soft-x86 a_panic_in_a_store_into_code"
+        says "another CPU doesn't get on"] only_on "x86_64";
     /// An x87 store that raises a page fault has already emptied the registers.
     PopsBeforeItFaults => ["carrick-soft-x86 an_x87_number_goes_nowhere_or_all_the_way"
         says "are not as on"] only_on "x86_64";

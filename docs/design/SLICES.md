@@ -1650,7 +1650,7 @@ impl GuestRam { pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync +
 impl Images { pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]>; }                      // no hypervisor looks into them for a soft CPU
 ```
 
-- **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private.
+- **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private. A CPU that says `Broken` ends the machine: one of its instructions is done by half, and nothing in the engine stops the others.
 - **`GuestRam` and `Images` take over** from `SoftMmuMemory`, `LinearPlacement` and the extents. RAM never moves and never leaves in this design. So nothing retires a frame of the host's, and the row `retire` goes, with `NoWait`.
 - **Each CPU gets its share of one budget for translated code** (#4592): 256 MiB for a CPU and 1 GiB for all of a machine's, unless the embedder says otherwise. `TranslationBudget` has both and the arithmetic, and a CPU keeps within its share already, with everything that it keeps beside the code. `Soft` has to hand the shares out.
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.

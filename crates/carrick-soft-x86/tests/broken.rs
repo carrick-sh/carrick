@@ -26,6 +26,8 @@ const RAM: u64 = 2 << 20;
 const PML4: u64 = 0x1000;
 const CODE: u64 = 0x40_0000;
 const DATA: u64 = 0x40_1000;
+/// The page of the code again. Behind it comes the APIC, a second time too.
+const CODE_AGAIN: u64 = 0x40_2000;
 /// The task priority, a register of the local APIC. Its page is where every x86 has it.
 const PRIORITY: u64 = LAPIC + 0x80;
 const LAPIC: u64 = 0xfee0_0000;
@@ -75,6 +77,8 @@ impl Memory {
         put(0x3000 + (CODE >> 21) * 8, 0x4000 | 3);
         put(0x4000, 0x7000 | 3);
         put(0x4008, 0x8000 | 3);
+        put(0x4010, 0x7000 | 3);
+        put(0x4018, LAPIC | 0x1b);
         put(0x5000 + ((LAPIC >> 21) & 0x1ff) * 8, 0x6000 | 3);
         put(0x6000, LAPIC | 0x1b);
         ram.write(Gpa(0x7000), &[code]).unwrap();
@@ -135,8 +139,12 @@ fn is_out(end: Result<SoftMachineExit, EmitError>) -> bool {
     matches!(end, Ok(SoftMachineExit::IoOut { port: 0xf4, .. }))
 }
 
-/// Runs `insn`, which works with `data`, twice. The second time, one of its helpers panics.
-fn breaks(test: &str, insn: &[u8], data: u64) {
+enum Panics {
+    Memory,
+    Clock,
+}
+/// Runs `insn`, which works with `data`, twice. The second time, one of its helpers panics, because `what` does.
+fn breaks(test: &str, insn: &[u8], data: u64, what: Panics) {
     // If the panic goes on, that's the end of the process. So this one is another process.
     const CHILD: &str = "CARRICK_BREAKS";
     if std::env::var_os(CHILD).is_none() {
@@ -166,10 +174,9 @@ fn breaks(test: &str, insn: &[u8], data: u64) {
     let ctx = cpu.context_mut();
     (ctx.rip, ctx.gpr[reg::RDI]) = (CODE, data);
     ctx.evict_tlb_va(data);
-    let fuse = if data == PRIORITY {
-        &clock.0
-    } else {
-        &memory.0.fuse
+    let fuse = match what {
+        Panics::Memory => &memory.0.fuse,
+        Panics::Clock => &clock.0,
     };
     fuse.0.store(true, SeqCst);
     let broken = Err(EmitError::Broken {
@@ -198,16 +205,26 @@ fn breaks(test: &str, insn: &[u8], data: u64) {
 #[test]
 fn a_panic_while_it_looks_for_memory() {
     let insn = [0xf0, 0xff, 0x03];
-    breaks("a_panic_while_it_looks_for_memory", &insn, DATA + 62);
+    let test = "a_panic_while_it_looks_for_memory";
+    breaks(test, &insn, DATA + 62, Panics::Memory);
 }
 /// `MOV [RBX], EAX` into the APIC. Translated code stores into a copy, and a helper takes it to the APIC, which wants to know
 /// the time.
 #[test]
 fn a_panic_while_it_stores_a_copy() {
-    breaks("a_panic_while_it_stores_a_copy", &[0x89, 0x03], PRIORITY);
+    let test = "a_panic_while_it_stores_a_copy";
+    breaks(test, &[0x89, 0x03], PRIORITY, Panics::Clock);
 }
 /// `STOSD`. The engine does the whole instruction itself.
 #[test]
 fn a_panic_in_an_instruction_of_our_own() {
-    breaks("a_panic_in_an_instruction_of_our_own", &[0xab], DATA);
+    let test = "a_panic_in_an_instruction_of_our_own";
+    breaks(test, &[0xab], DATA, Panics::Memory);
+}
+/// `STOSQ`. Its first half goes into the page of the code. Nobody may translate that page before the store is done. The other
+/// half goes into the APIC, which wants to know the time.
+#[test]
+fn a_panic_in_a_store_into_code() {
+    let (test, insn) = ("a_panic_in_a_store_into_code", [0x48, 0xab]);
+    breaks(test, &insn, CODE_AGAIN + 0xffc, Panics::Clock);
 }

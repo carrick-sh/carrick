@@ -494,8 +494,8 @@ pub struct SoftCpuContext {
     bounce: Pieces,
     active_mem_ptr: Option<NonNull<()>>,
     active_translate_fn: Option<ActiveTranslateFn>,
-    /// Translated code is storing into code at this moment.
-    changing: Option<Changing>,
+    /// This CPU is storing into code at this moment.
+    pub(crate) changing: Option<Changing>,
     /// Translated code is in a locked access that crosses a page or a line.
     alone: Option<Alone>,
     times_alone: u64,
@@ -1425,13 +1425,19 @@ fn place_or_record(
 }
 
 impl SoftCpuContext {
-    /// The instruction that is running in translated code has finished its access.
+    /// The instruction that is running in translated code has finished its access, or never will. Everything that others may
+    /// wait for goes back here, so a helper keeps it in the CPU and never in a variable of its own.
     fn give_back(&mut self) {
-        if let Some(changing) = self.changing.take() {
-            self.seat.changed(changing);
-        }
+        // The others go on first. If the rest panics, they aren't stopped for good.
         if let Some(alone) = self.alone.take() {
             self.seat.go(alone);
+        }
+        self.changed();
+    }
+    /// The store into code is done.
+    pub(crate) fn changed(&mut self) {
+        if let Some(changing) = self.changing.take() {
+            self.seat.changed(changing);
         }
     }
 
@@ -1449,7 +1455,7 @@ impl SoftCpuContext {
     fn stop_everybody(&mut self) {
         self.times_alone += 1;
         // SAFETY: the seat and the translations are this CPU's.
-        self.alone = Some(unsafe { self.seat.stop(&mut self.tlb) });
+        unsafe { self.seat.stop(&mut self.tlb, &mut self.alone) };
         self.been_out();
         self.cut_chain();
     }
@@ -3302,6 +3308,26 @@ mod tests {
                 0x55, 0xaa
             ]
         );
+    }
+    #[test]
+    fn the_others_go_on_even_if_the_mark_cant_go_back() {
+        use crate::mmu::{ExtentRecord, OwnerGeneration};
+        let (page, owner) = (FrameGpa::new(0), OwnerGeneration::FIRST);
+        let [ours, theirs] = [(); 2].map(|()| {
+            let mut extents = test_extents();
+            assert!(extents.install(ExtentRecord::new(page, 4096, owner)));
+            extents
+        });
+        let mut ctx = SoftCpuContext::new(&ours).unwrap();
+        // SAFETY: the pair belongs together, and the CPU parks when it's dropped.
+        unsafe { ctx.seat.block_entry_unguarded(&mut ctx.tlb) }.unwrap();
+        ctx.stop_everybody();
+        // This mark is on another machine's page, so nobody can take it away here.
+        let other = SoftCpuContext::new(&theirs).unwrap();
+        let frame = theirs.authenticate_frame(page, owner);
+        ctx.changing = Some(other.seat.code().change([frame, None]));
+        catch_unwind(AssertUnwindSafe(|| ctx.give_back())).unwrap_err();
+        assert!(ctx.alone.is_none(), "everybody is still stopped");
     }
     #[test]
     #[cfg(target_os = "linux")]
