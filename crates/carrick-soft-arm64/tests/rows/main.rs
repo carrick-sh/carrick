@@ -1,0 +1,346 @@
+//! Two and three soft CPUs at the same time, on the same few bytes. Each row is a small guest in `guest.s` without a
+//! kernel, and asks one question. It follows `carrick-soft-x86/tests/rows`.
+//!
+//! - **A row counts how often its CPUs met,** and goes on until they have done so often enough. If they never ran at the
+//!   same moment, it has shown nothing.
+//! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
+//! - **No two CPUs of a row share one of the host's.**
+//! - **`sb_plain` shows that the CPUs run at the same moment.** Each stores and then loads what the other stores, and it
+//!   must happen that neither sees the other's. In turns, however short, whoever loads last sees it. So if the engine let
+//!   its CPUs take turns, this row would fail.
+//! - **`add_plain` must go wrong too.** It shows that the rows which add would notice a lost add. It says nothing about
+//!   turns: a turn may end between its load and its store.
+//! - **If the host has too few CPUs there is no race.** The row only checks its answers then, and says "NO RACE TRIED". In
+//!   CI, where `CI` is set, such a row fails.
+//! - **A row that hangs is over in seconds,** and says how far each CPU got.
+#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+
+mod machine;
+
+use machine::{BASE, Machine, NODES, SH};
+use std::{
+    hint,
+    io::Write as _,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+std::arch::global_asm!(include_str!("guest.s"), options(raw));
+
+/// Where the guest's code begins, and each label in it.
+const BLOB: u64 = BASE + 0x1_0000;
+
+/// The guest-physical address of a label in `guest.s`.
+macro_rules! at {
+    ($label:ident) => {{
+        unsafe extern "C" {
+            static guest_start: u8;
+            static $label: u8;
+        }
+        let (start, label) = (&raw const guest_start, &raw const $label);
+        $crate::BLOB + (label.addr() - start.addr()) as u64
+    }};
+}
+use at;
+
+/// What a row looks at when its CPUs are through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// What they say themselves.
+    Answers,
+    /// That, and whether each add is in the word.
+    Sum,
+    /// It must have lost an add.
+    LosesAdds,
+    /// It must have gone wrong.
+    GoesWrong,
+    /// Each node must be there once.
+    Nodes,
+    /// Their answers. Only the engine can tell how often they met: a page changed while it made a block from it.
+    CutShort,
+}
+use Check::*;
+
+struct Row {
+    name: &'static str,
+    cpus: Vec<u64>,
+    /// How many rounds one machine runs, and how often its CPUs must meet, in as many machines as it takes.
+    rounds: u64,
+    met: u64,
+    check: Check,
+    /// What it means if it goes wrong.
+    says: &'static str,
+}
+
+/// Rows run one at a time, or they would keep each other's CPUs apart.
+static ONE: Mutex<()> = Mutex::new(());
+fn one() -> impl Drop {
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// How long a row may look for what it must lose.
+const LOSES_WITHIN: Duration = Duration::from_secs(30);
+const COUNT: u64 = 8;
+
+impl Row {
+    fn run(self, loaded: bool) {
+        let _one = one();
+        let host = thread::available_parallelism().unwrap().get();
+        let busy = if loaded { 2 * host } else { 0 };
+        // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
+        let part = match (loaded, self.cpus.len()) {
+            (false, _) => 1,
+            (true, 1 | 2) => 8,
+            (true, _) => 40,
+        };
+        let races = host >= self.cpus.len().max(2);
+        if !races {
+            let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
+            // Past the test harness, which would show it only for a row that fails.
+            writeln!(
+                std::io::stderr(),
+                "NO RACE TRIED: {name} has only {host} CPUs here"
+            )
+            .expect("a green row that has shown nothing must say so");
+            let ci = std::env::var_os("CI").is_some();
+            assert!(!ci, "{name} can't race on {host} CPUs, and in CI it must");
+        }
+        let (rounds, want) = match races {
+            true => (self.rounds / part, (self.met / part).max(1)),
+            false => (100, 0),
+        };
+        let quit = AtomicBool::new(false);
+        let end = thread::scope(|s| {
+            for _ in 0..busy {
+                s.spawn(|| {
+                    while !quit.load(Relaxed) {
+                        hint::spin_loop()
+                    }
+                });
+            }
+            let end = self.go_on(rounds, want, races, LOSES_WITHIN);
+            quit.store(true, Relaxed);
+            end
+        });
+        if let Err(why) = end {
+            panic!("{}: {why}", self.name);
+        }
+    }
+
+    /// Runs machines until they have met `want` times, and a row that must lose has lost.
+    fn go_on(
+        &self,
+        rounds: u64,
+        want: u64,
+        races: bool,
+        loses_within: Duration,
+    ) -> Result<(), String> {
+        let must_lose = races && matches!(self.check, LosesAdds | GoesWrong);
+        let start = Instant::now();
+        let (mut met, mut lost, mut machines) = (0, 0, 0);
+        loop {
+            let (met_now, wrong) = self.once(rounds)?;
+            machines += 1;
+            met += met_now;
+            let took = start.elapsed();
+            let so_far =
+                format!("met {met} times, wrong {wrong}, in {machines} machines and {took:.2?}");
+            match self.check {
+                LosesAdds | GoesWrong => lost += wrong,
+                _ if wrong != 0 => return Err(format!("{}: {so_far}", self.says)),
+                Answers | Sum | Nodes | CutShort => {}
+            }
+            if met >= want && (lost > 0 || !must_lose) {
+                println!("{}: {so_far}, lost {lost}", self.name);
+                return Ok(());
+            }
+            if must_lose && lost == 0 && took > loses_within {
+                return Err(format!(
+                    "it has to go wrong, and never did: {}: {so_far}",
+                    self.says
+                ));
+            }
+            if took > machine::LIMIT {
+                return Err(format!(
+                    "too slow, and nothing was wrong: {so_far}, and not {want}"
+                ));
+            }
+        }
+    }
+
+    /// One machine, from its start to its end: how often its CPUs met, and how much was wrong.
+    fn once(&self, rounds: u64) -> Result<(u64, u64), String> {
+        let machine = Machine::new();
+        let node = |i: u64| NODES + 128 * i;
+        if self.check == Nodes {
+            machine.put(SH, node(0));
+            (1..COUNT).for_each(|i| machine.put(node(i - 1), node(i)));
+        }
+        let said = machine
+            .run(&self.cpus, rounds)
+            .map_err(|why| format!("{}: {why}", self.says))?;
+        let wrong: u64 = said.iter().map(|cpu| cpu.wrong).sum();
+        let met = said.iter().map(|cpu| {
+            if self.check == CutShort {
+                cpu.cut_short
+            } else {
+                cpu.met
+            }
+        });
+        let adds: u64 = said.iter().map(|cpu| cpu.rounds).sum();
+        let lost = match self.check {
+            Sum | LosesAdds => adds.abs_diff(machine.get(SH)),
+            Nodes => {
+                let mut left = [1; COUNT as usize];
+                let mut at = machine.get(SH);
+                for _ in 0..2 * COUNT {
+                    let i = (0..COUNT).find(|&i| node(i) == at);
+                    let Some(i) = i else { break };
+                    left[i as usize] -= 1;
+                    at = machine.get(at);
+                }
+                left.iter().filter(|&&left: &&i32| left != 0).count() as u64
+            }
+            Answers | GoesWrong | CutShort => 0,
+        };
+        Ok((met.sum(), wrong + lost))
+    }
+}
+
+/// `name: labels, rounds, how often they must meet, what to look at, what it says if that is wrong`.
+macro_rules! rows {
+    ($($(#[$about:meta])* $name:ident: [$($label:ident)+], $rounds:expr, $met:expr, $check:expr, $says:literal;)+) => {
+        mod row {
+            use super::*;
+            $($(#[$about])* pub fn $name() -> Row {
+                Row {
+                    name: stringify!($name),
+                    cpus: vec![$(at!($label)),+],
+                    rounds: $rounds,
+                    met: $met,
+                    check: $check,
+                    says: $says,
+                }
+            })+
+        }
+        $(#[test] fn $name() { row::$name().run(false) })+
+        mod loaded {
+            $(#[test] fn $name() { super::row::$name().run(true) })+
+        }
+    };
+}
+
+/// Rounds of the rows whose CPUs wait for each other in each one.
+const N: u64 = 10_000;
+/// Rounds of the others. They meet only now and then.
+const MANY: u64 = 400_000;
+/// So often a page must change while the engine makes a block from it.
+const CUT: u64 = 400;
+rows! {
+    // The guest's exclusives and atomics. Arm ARM B2.9.
+    ldxr_ldxr: [add_ldxr add_ldxr], MANY, N, Sum, "an add was lost";
+    ldxr_lse: [add_ldxr add_lse], MANY, N, Sum, "an add was lost";
+    lse_lse: [add_lse add_lse], MANY, N, Sum, "an add was lost";
+    cas_ldxr: [add_cas add_ldxr], MANY, N, Sum, "an add was lost";
+    lock: [add_locked add_locked], MANY, N, Sum, "two had the lock";
+    pair: [add_pair add_pair], MANY, N, Sum, "half of a pair was old";
+    /// The engine can't copy this window, so it stops the other CPU.
+    long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
+    long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
+    long_lse: [add_long add_lse], N, N / 10, Sum, "an add was lost";
+    store_vs_ldxr: [add_until store_check], MANY, N, Answers, "a store was lost";
+    store_vs_long: [add_until_long store_check], MANY, N / 10, Answers, "a store was lost";
+    stack: [stack stack], N, N / 10, Nodes, "two had the same node";
+    held: [held_0 held_1], N / 4, N / 4, Answers, "it stored after somebody else had";
+
+    // Pages that move. D5.10, "TLB maintenance requirements".
+    unmap: [unmap_0 unmap_1], N, N, Answers, "it read a page that was gone";
+
+    // Code that changes. B2.4.4.
+    rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
+    rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
+    /// The caller stores beside its own code while the other one changes the page that it calls.
+    rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
+    first_run: [rewrite_page call_latest call_latest], N, CUT, CutShort, "it called code that was gone";
+
+    // One store is one store. B2.2.1, "Single-copy atomicity".
+    turns_simd: [turns_simd_0 turns_simd_1], MANY / 4, MANY / 4, Answers, "a second store wiped out the answer";
+    turns_odd: [turns_odd_0 turns_odd_1], MANY / 4, MANY / 4, Answers, "a second store wiped out the answer";
+    tear: [tear_0 tear_1], MANY, N, Answers, "it saw half of a store";
+
+    // Which store is seen first. B2.3.
+    mp_dmb: [mp_dmb_0 mp_dmb_1], MANY, N, Answers, "it saw the second store and not the first";
+    mp_acquire: [mp_acquire_0 mp_acquire_1], MANY, N, Answers, "it saw the second store and not the first";
+    sb_dmb: [sb_dmb_0 sb_dmb_1], 5 * N, 5 * N, Answers, "both missed the other's store";
+    sb_acquire: [sb_acquire_0 sb_acquire_1], 5 * N, 5 * N, Answers, "both missed the other's store";
+
+    // These two must go wrong. The top of this file says why.
+    add_plain: [add_plain add_plain], MANY, N, LosesAdds, "without an atomic no add was lost";
+    sb_plain: [sb_plain_0 sb_plain_1], N / 4, 5 * N, GoesWrong, "without a barrier each saw the other's store";
+}
+
+/// If `sb_plain` can't lose, it must fail and not go on for good. So here it gets the CPUs of `sb_dmb`, and little time.
+#[test]
+fn a_row_that_cant_lose_fails() {
+    let _one = one();
+    let fenced = Row {
+        cpus: row::sb_dmb().cpus,
+        ..row::sb_plain()
+    };
+    let end = fenced.go_on(100, 100, true, Duration::from_millis(300));
+    let why =
+        end.expect_err("a load went before a barrier, or nobody asked whether anything was lost");
+    assert!(why.contains("it has to go wrong, and never did"), "{why}");
+}
+
+/// Between the two halves of an exclusive, its page gets another frame. The store-exclusive must fail. If it gets the same one
+/// again, it may pass, and does now and then.
+#[test]
+fn an_exclusive_is_of_a_frame() {
+    let _one = one();
+    let [other, same] = [at!(recycle_other), at!(recycle_same)].map(|entry| {
+        let said = Machine::new().run(&[entry], N / 10).unwrap();
+        (said[0].wrong, said[0].met)
+    });
+    assert_eq!(other, (0, 0), "it stored into a frame that it hadn't read");
+    assert!(same.1 > 0, "a window that never passes shows nothing");
+}
+
+/// `DC CVAU` translates its address, so it faults where a load would.
+#[test]
+fn a_clean_faults_like_a_load() {
+    let _one = one();
+    let said = Machine::new().run(&[at!(clean)], 1).unwrap();
+    assert_eq!(
+        (said[0].met, said[0].wrong),
+        (0, 1),
+        "faults with a page, and without one"
+    );
+}
+
+/// The wall in front of pages that several share: an atomic stores, so it needs a page that may be written, though it
+/// loads too.
+#[test]
+fn a_page_that_may_only_be_read() {
+    let _one = one();
+    let said = Machine::new().run(&[at!(read_only)], 1000).unwrap();
+    assert_eq!(said[0].met, 0, "an atomic wrote to it");
+    assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
+}
+
+/// A kick that is there already when somebody enters the CPU.
+#[test]
+fn kick_before_entry() {
+    let _one = one();
+    let entered = Machine::new().enter_kicked(at!(add_lse));
+    assert_eq!(entered, (0, false), "it ran a block after a kick");
+}
+
+#[test]
+fn a_kick_ends_a_loop() {
+    let _one = one();
+    assert_eq!(Machine::new().kick_a_loop(at!(spin)), "Kicked");
+}

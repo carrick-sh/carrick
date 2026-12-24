@@ -9,7 +9,7 @@ use core::{
     cell::Cell,
     marker::PhantomData,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 /// Bytes that somebody else may be changing. No method returns a reference to plain bytes, so
@@ -157,6 +157,8 @@ impl<'a> Racy<'a> {
 pub unsafe trait Atomics: Sync {}
 // SAFETY: it is one.
 unsafe impl Atomics for AtomicU8 {}
+// SAFETY: as above.
+unsafe impl Atomics for AtomicU16 {}
 // SAFETY: as above.
 unsafe impl Atomics for AtomicU32 {}
 // SAFETY: as above.
