@@ -48,6 +48,25 @@ fn time(time: &Time) -> u64 {
     &raw const *time as u64
 }
 
+const MONOTONIC: u64 = 1;
+const REALTIME: u64 = 0;
+/// In nanoseconds.
+#[track_caller]
+fn now(clock: u64) -> i64 {
+    const CLOCK_GETTIME: u64 = if cfg!(target_arch = "x86_64") {
+        228
+    } else {
+        113
+    };
+    let mut now = AT_ONCE;
+    must(call(CLOCK_GETTIME, [clock, &raw mut now as u64]));
+    now[0] * 1_000_000_000 + now[1]
+}
+/// The other way round.
+fn moment(at: i64) -> Time {
+    [at / 1_000_000_000, at % 1_000_000_000]
+}
+
 /// What somebody sleeps on.
 #[repr(align(8))]
 struct Word(AtomicU32);
@@ -63,6 +82,13 @@ impl Word {
     }
     fn set(&self, value: u32) {
         self.0.store(value, Ordering::SeqCst)
+    }
+    /// Comes back when somebody has set it to this.
+    #[track_caller]
+    fn is(&self, value: i64) {
+        while self.get() != value {
+            must(call(SCHED_YIELD, []));
+        }
     }
     fn wake(&self, count: u64) -> i64 {
         call(FUTEX, [self.at(), WAKE | PRIVATE, count])
@@ -131,24 +157,14 @@ fn waits_alone() {
     say(b"  another number ", no_bit(4, time(&AT_ONCE)));
     say(b"  -1 second ", no_bit(5, time(&bad)));
     title(b"how long a millisecond is");
-    const CLOCK_GETTIME: u64 = if cfg!(target_arch = "x86_64") {
-        228
-    } else {
-        113
-    };
-    let now = |clock: u64| {
-        let mut now = AT_ONCE;
-        must(call(CLOCK_GETTIME, [clock, &raw mut now as u64]));
-        now[0] * 1_000_000_000 + now[1]
-    };
-    let begin = now(1);
+    let begin = now(MONOTONIC);
     say(
         b"  FUTEX_WAIT, from now on ",
         wait(WAIT, 5, time(&MILLISECOND)),
     );
     say(
         b"    so much has passed ",
-        (now(1) - begin >= 1_000_000).into(),
+        (now(MONOTONIC) - begin >= 1_000_000).into(),
     );
     for (words, clock, realtime) in [
         (
@@ -163,7 +179,7 @@ fn waits_alone() {
         ),
     ] {
         let end = now(clock) + 1_000_000;
-        let until = [end / 1_000_000_000, end % 1_000_000_000];
+        let until = moment(end);
         say(words, wait(WAIT_BITSET | realtime, 5, time(&until)));
         say(b"    it's so late ", (now(clock) >= end).into());
     }
@@ -806,9 +822,7 @@ fn pi() {
         must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
     }
     let owner = Thread::new(owns, 0);
-    while STEP.get() != 1 {
-        must(call(SCHED_YIELD, []));
-    }
+    STEP.is(1);
     say(b"  FUTEX_TRYLOCK_PI ", does(TRYLOCK_PI));
     say(b"  FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
     say(b"  FUTEX_LOCK_PI ", does(LOCK_PI));
@@ -819,10 +833,150 @@ fn pi() {
     owner.join();
     say(b"  FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
     say_lock();
-    title(b"it has an owner that there isn't");
-    LOCK.set(NOBODY as u32);
+    for (words, word) in [
+        (&b"it has an owner that there isn't"[..], NOBODY as u32),
+        (
+            b"its owner has died, and nobody has it: FUTEX_OWNER_DIED",
+            FUTEX_OWNER_DIED,
+        ),
+        (b"nobody has it, and FUTEX_WAITERS is there", FUTEX_WAITERS),
+    ] {
+        title(words);
+        for (words, what) in [
+            (&b"  FUTEX_LOCK_PI "[..], LOCK_PI),
+            (b"  FUTEX_TRYLOCK_PI ", TRYLOCK_PI),
+        ] {
+            LOCK.set(word);
+            let answer = does(what);
+            say(words, answer);
+            let word = LOCK.get() as u32;
+            say(b"    it's this thread's ", (word & TID == me).into());
+            say(
+                b"    FUTEX_OWNER_DIED ",
+                (word & FUTEX_OWNER_DIED != 0).into(),
+            );
+            if answer == 0 {
+                say(b"    FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+            }
+        }
+    }
+    title(b"its owner ends while this thread sleeps");
+    extern "C" fn dies(_: u64) {
+        must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
+        STEP.set(2);
+        // FUTEX_WAITERS comes before Linux knows whom the other thread waits for. FUTEX_WAKE finds it only when it sleeps, and says
+        // that this isn't the way to wake it.
+        while LOCK.wake(1) == 0 {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+    LOCK.set(0);
+    let owner = Thread::new(dies, 0);
+    STEP.is(2);
     say(b"  FUTEX_LOCK_PI ", does(LOCK_PI));
-    say(b"  FUTEX_TRYLOCK_PI ", does(TRYLOCK_PI));
+    say(
+        b"    it's this thread's ",
+        (LOCK.get() as u32 & TID == me).into(),
+    );
+    say(
+        b"    FUTEX_OWNER_DIED ",
+        (LOCK.get() as u32 & FUTEX_OWNER_DIED != 0).into(),
+    );
+    owner.join();
+    say(b"    FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+    title(b"somebody sleeps on it with FUTEX_WAIT");
+    extern "C" fn waits(value: u64) {
+        call(FUTEX, [LOCK.at(), WAIT | PRIVATE, value]);
+    }
+    LOCK.set(0);
+    must(does(LOCK_PI));
+    let thread = Thread::new(waits, me.into());
+    LOCK.has(1, PRIVATE);
+    say(b"  FUTEX_UNLOCK_PI ", does(UNLOCK_PI));
+    say(
+        b"    it's this thread's ",
+        (LOCK.get() as u32 & TID == me).into(),
+    );
+    say(b"  FUTEX_WAKE ", LOCK.wake(1));
+    thread.join();
+    LOCK.set(0);
+}
+/// How long somebody waits for a lock. The time is a moment. For FUTEX_LOCK_PI it's always one of CLOCK_REALTIME.
+fn locks_with_a_time() {
+    static LOCK: Word = Word::new(0);
+    static STEP: Word = Word::new(0);
+    extern "C" fn owns(_: u64) {
+        must(call(FUTEX, [LOCK.at(), LOCK_PI | PRIVATE]));
+        STEP.set(1);
+        STEP.is(2);
+        must(call(FUTEX, [LOCK.at(), UNLOCK_PI | PRIVATE]));
+    }
+    let locks = |does: u64, time: u64| call(FUTEX, [LOCK.at(), does | PRIVATE, 0, time]);
+    let bad = [-1, 0];
+    title(b"the lock is free, and the time is -1 second");
+    for (words, does) in [
+        (&b"  FUTEX_LOCK_PI "[..], LOCK_PI),
+        (b"  FUTEX_LOCK_PI2 ", LOCK_PI2),
+    ] {
+        LOCK.set(0);
+        say(words, locks(does, time(&bad)));
+        say(b"    nobody has it ", (LOCK.get() == 0).into());
+    }
+    LOCK.set(0);
+    let owner = Thread::new(owns, 0);
+    STEP.is(1);
+    for (words, does, clock) in [
+        (
+            &b"another thread has it. FUTEX_LOCK_PI"[..],
+            LOCK_PI,
+            REALTIME,
+        ),
+        (b"FUTEX_LOCK_PI2", LOCK_PI2, MONOTONIC),
+        (
+            b"FUTEX_LOCK_PI2 and FUTEX_CLOCK_REALTIME",
+            LOCK_PI2 | CLOCK_REALTIME,
+            REALTIME,
+        ),
+    ] {
+        title(words);
+        let end = now(clock) + 1_000_000;
+        say(
+            b"  until in a millisecond ",
+            locks(does, time(&moment(end))),
+        );
+        say(b"    it's so late ", (now(clock) >= end).into());
+        say(b"  until long ago ", locks(does, time(&AT_ONCE)));
+        say(b"  -1 second ", locks(does, time(&bad)));
+        say(
+            b"  10^9 nanoseconds ",
+            locks(does, time(&[0, 1_000_000_000])),
+        );
+        say(b"  a time nowhere ", locks(does, NOWHERE));
+        say(
+            b"  FUTEX_WAITERS ",
+            (LOCK.get() as u32 & FUTEX_WAITERS != 0).into(),
+        );
+    }
+    // By CLOCK_REALTIME, that was long ago.
+    let far = moment(now(MONOTONIC) + 1_000_000_000_000);
+    say(
+        b"FUTEX_LOCK_PI, until in 1000 seconds by CLOCK_MONOTONIC ",
+        locks(LOCK_PI, time(&far)),
+    );
+    say(
+        b"FUTEX_LOCK_PI and FUTEX_CLOCK_REALTIME ",
+        locks(LOCK_PI | CLOCK_REALTIME, time(&AT_ONCE)),
+    );
+    say(
+        b"FUTEX_TRYLOCK_PI, and a time nowhere ",
+        locks(TRYLOCK_PI, NOWHERE),
+    );
+    STEP.set(2);
+    owner.join();
+    say(
+        b"its owner gives it back. Nobody has it ",
+        (LOCK.get() == 0).into(),
+    );
 }
 
 /// A thread sleeps on a number, and is moved to a lock from there.
@@ -942,6 +1096,7 @@ fn main(start: Start) {
         b"robust" => robust(),
         b"pi" => {
             pi();
+            locks_with_a_time();
             moves_to_a_lock();
         }
         _ => no_such_part(),
