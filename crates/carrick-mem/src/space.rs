@@ -1192,7 +1192,7 @@ impl<S: Sys> Space<S> {
     /// has changed, so without memory this space stays as it was. A kill can come at any time, and is noticed within
     /// `AT_ONCE` pages. Then some pages have lost the right to write, and get it back at the next write.
     ///
-    /// Many mappings or pages take several [pieces](Space::copies_on). In between it lets go of the list, and calls
+    /// Many mappings or pages take several pieces. In between it lets go of the list, and calls
     /// `gives_way`. The child still sees what was there at one moment, as on Linux: whoever writes meanwhile either still may,
     /// and then the child sees that too, or waits until the fork is over. So it never sees a write without those that came before.
     ///
