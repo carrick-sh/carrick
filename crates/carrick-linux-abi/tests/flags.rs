@@ -364,6 +364,10 @@ fn what_fcntl_is_asked() {
     }
 }
 /// What a pipe makes of a size. Above the most, only the privileged hear a size, so nobody asks for one there.
+///
+/// All pipes of a user share a limit, and near it Linux refuses to make one bigger: pipe(7). So the answer would depend on what else
+/// the user does. This asks Linux only for sizes that are wrong, and for one page, which makes no pipe bigger. What Linux makes of
+/// larger ones is in the records of the ladder's `pages`.
 #[test]
 fn how_much_a_pipe_can_hold() {
     let page = Some(1);
@@ -384,7 +388,7 @@ fn how_much_a_pipe_can_hold() {
         let size = PipeSize::from_arg(raw);
         assert_eq!(size.map(PipeSize::pages), pages, "{raw:#x}");
         #[cfg(target_os = "linux")]
-        {
+        if pages.is_none() || pages == page {
             use std::{io, os::fd::AsRawFd};
             let (_reading, writing) = io::pipe().expect("a pipe");
             let command = libc::F_SETPIPE_SZ;
