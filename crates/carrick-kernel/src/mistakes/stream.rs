@@ -132,4 +132,6 @@ carrick_wire::mistakes! {
         says "requests about it have come before its `Close`"];
     /// Nobody closes an input before the host has brought bytes, which may be never.
     ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
+    /// `poll` finds nothing in an input, and nobody asks the host for some. So it never finds anything.
+    ALookAsksForNothing => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
 }

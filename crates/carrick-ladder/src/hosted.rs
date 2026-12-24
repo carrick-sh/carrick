@@ -505,6 +505,12 @@ impl Slow {
             self.take(host, asked)
         }
     }
+    /// The only one that is out, once the kernel has nothing else to do. Without an answer.
+    pub fn keep_the_recv(&mut self, host: &mut Host) -> Asked {
+        let mut all = self.keep(host, |_, request| matches!(request, Request::Recv { .. }));
+        assert_eq!(all.len(), 1, "how often it asks for bytes");
+        all.remove(0)
+    }
     pub fn take(&mut self, host: &mut Host, asked: Asked) {
         match asked.request {
             Request::Open { stream, .. } => {

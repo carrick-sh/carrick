@@ -364,6 +364,18 @@ impl<S: Sys> Stream<S> {
             FlowGot::ToAsk(_) | FlowGot::Out(_) => stop(ANOTHER),
         }
     }
+    /// What a read would find now. It waits for nothing. If there is nothing, the host hears that somebody wants bytes, as with
+    /// [`read_at_once`](Stream::read_at_once).
+    pub fn look_for_bytes<H: Level>(&self, at: &mut At<'_, H>) -> Found {
+        self.channel.gate.with(at, |flow, _| {
+            let inbox = &mut flow.incoming_mut().inbox;
+            let found = inbox.found();
+            if found == Found::Nothing && !wrong!(ALookAsksForNothing) {
+                inbox.want()
+            }
+            found
+        })
+    }
 }
 /// How much room a write of so many bytes wants before it begins.
 ///

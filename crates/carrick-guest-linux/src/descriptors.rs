@@ -3,7 +3,7 @@
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
 use crate::pipe::{PipeId, Reading, Writing};
-use carrick_kernel::{Look, Stream};
+use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
@@ -24,7 +24,10 @@ pub(crate) struct OpenFile<S: Sys> {
 pub(crate) enum What<S: Sys> {
     /// null(4)
     Null,
-    Stream(Ref<Stream<S>>),
+    /// The program's standard input, from the host.
+    Input(Ref<Stream<S>>),
+    /// Its standard output or its error output, to the host.
+    Output(Ref<Stream<S>>),
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
@@ -43,7 +46,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null | What::Stream(_) => {}
+            What::Null | What::Input(_) | What::Output(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
         }
@@ -87,7 +90,7 @@ impl<S: Sys> OpenFile<S> {
     pub(crate) fn info(&self) -> FileInfo {
         match &self.what {
             What::Null => the_null_device(),
-            What::Stream(stream) => an_output(stream.id()),
+            What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
         }
@@ -99,7 +102,8 @@ impl<S: Sys> OpenFile<S> {
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
-            What::Stream(stream) => found_at(stream.look(at)),
+            What::Input(from) => found_in(from.look_for_bytes(at)),
+            What::Output(to) => found_at(to.look(at)),
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
         }
@@ -117,6 +121,15 @@ fn found_at(Look { room, broken }: Look) -> PollEvents {
     }
     found
 }
+/// Like a pipe's reading end. The end shows once all the bytes before it are read, because the host isn't asked for more until then.
+fn found_in(input: Found) -> PollEvents {
+    match input {
+        Found::Bytes { .. } => PollEvent::IN.with(PollEvent::RDNORM),
+        Found::Nothing => PollEvents::NONE,
+        Found::Over => PollEvents::NONE.with(PollEvent::HUP),
+        Found::Broken(_) => PollEvents::NONE.with(PollEvent::ERR),
+    }
+}
 /// 1:3 in null(4), and everybody may read and write it.
 fn the_null_device() -> FileInfo {
     FileInfo {
@@ -124,12 +137,12 @@ fn the_null_device() -> FileInfo {
         inode: Inode(1),
         mode: Mode(0o020_666),
         is: Device::NULL,
-        ..an_output(StreamId(0))
+        ..a_stream(StreamId(0))
     }
 }
-/// A pipe, as an output is under Docker: pipe(7). It is root's, and only root may use it. There's no clock yet for its
+/// A pipe, as an input or an output is under Docker: pipe(7). It is root's, and only root may use it. There's no clock yet for its
 /// times, so they are all 1970.
-fn an_output(id: StreamId) -> FileInfo {
+fn a_stream(id: StreamId) -> FileInfo {
     let never = Duration::ZERO.into();
     let id = if wrong!(EveryOutputIsOneFile) {
         0
@@ -159,7 +172,7 @@ fn a_pipe(id: PipeId) -> FileInfo {
     const BEHIND_ALL_STREAMS: u64 = 1 << 33;
     FileInfo {
         inode: Inode(id.0.saturating_add(BEHIND_ALL_STREAMS)),
-        ..an_output(StreamId(0))
+        ..a_stream(StreamId(0))
     }
 }
 

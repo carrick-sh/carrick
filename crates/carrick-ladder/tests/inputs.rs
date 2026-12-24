@@ -37,17 +37,11 @@ fn beside(own: &[Step], child: &[Step]) -> Vec<u8> {
 /// Launches those two, and the first one gets its byte.
 fn launch_both(host: &mut Host, slow: &mut Slow, job: u32, program: &[u8]) {
     launch(host, job, [1, 2, 0], program);
-    let recv = the_recv(host, slow);
+    let recv = slow.keep_the_recv(host);
     host.brings(recv, b"1")
 }
 fn is_recv(_: &Slow, request: &Request) -> bool {
     matches!(request, Request::Recv { .. })
-}
-/// The only one that is out, once the kernel has nothing else to do.
-fn the_recv(host: &mut Host, slow: &mut Slow) -> Asked {
-    let mut all = slow.keep(host, is_recv);
-    assert_eq!(all.len(), 1, "how often it asks for bytes");
-    all.remove(0)
 }
 
 /// Two programs read from one input, each as much as it likes, and the host brings as much as it likes. Each byte comes once.
@@ -105,7 +99,7 @@ fn nobody_asks_before_somebody_reads() {
         for open in opens {
             slow.take(&mut host, open)
         }
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         host.brings(recv, b"five!");
         slow.serve(&mut host, |slow, request| {
             assert!(!is_recv(slow, request), "nobody has read since")
@@ -134,7 +128,7 @@ fn a_reader_is_killed_and_the_next_gets_its_bytes() {
         );
         host.hold(WAIT);
         launch_both(&mut host, &mut slow, 1, &program);
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         only_one_is_at(&host, WAIT);
         host.let_go(WAIT);
         slow.serve(&mut host, |_, _| ());
@@ -169,7 +163,7 @@ fn only_one_copies_at_a_time() {
             host.hold(WAIT);
             launch_both(&mut host, &mut slow, job, &program);
             host.hold(HELD);
-            let recv = the_recv(&mut host, &mut slow);
+            let recv = slow.keep_the_recv(&mut host);
             host.brings(recv, b"firstsecond");
             slow.serve(&mut host, |_, _| ());
             assert_eq!(host.held().len(), 2, "one copies, and one is on its way");
@@ -195,7 +189,7 @@ fn a_close_overtakes_a_recv() {
     alone("a_close_overtakes_a_recv", || {
         let (mut host, mut slow) = (boot(2), Slow::new(ROOM));
         launch(&mut host, 1, [1, 0, 0], &code(&[copy(BUFFER, 100), LEAVE]));
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         kill(&mut host, 1);
         let is_close = |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
         let closes = slow.keep(&mut host, is_close);
@@ -253,7 +247,7 @@ fn an_input_that_breaks() {
 
         let mut slow = Slow::new(ROOM);
         launch(&mut host, 1, [1, 2, 0], &program);
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         host.brings_and_says(recv, b"some", Some(HostError::Unanswered));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.closed.concat(), b"some");
@@ -309,9 +303,9 @@ fn a_read_that_mustnt_wait() {
             LEAVE,
         ];
         launch(&mut host, 1, [1, 2, 0], &code(&steps));
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         host.brings(recv, b"it's ");
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         only_one_is_at(&host, HERE);
         host.brings(recv, b"here");
         host.let_go(HERE);
@@ -338,7 +332,7 @@ fn a_read_that_mustnt_wait_beside_one_that_waits() {
             &[copy(BUFFER, 10), LEAVE],
         );
         launch_both(&mut host, &mut slow, 1, &program);
-        let recv = the_recv(&mut host, &mut slow);
+        let recv = slow.keep_the_recv(&mut host);
         only_one_is_at(&host, WAIT);
         host.let_go(WAIT);
         slow.serve(&mut host, |_, _| ());

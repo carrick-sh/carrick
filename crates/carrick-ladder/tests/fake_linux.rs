@@ -12,7 +12,7 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_file, linux_files, only_one_is_at, stop, with_a_fourth, with_a_third,
+        linux_file, linux_files, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -22,7 +22,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, How, News, PersonalityName, StartError};
+use carrick_wire::{Count, End, HostError, How, News, PersonalityName, StartError};
 use std::{
     hint::spin_loop,
     mem,
@@ -272,6 +272,14 @@ struct Family(Vec<Step>);
 #[derive(Clone, Copy)]
 struct Begin(u64);
 const WRONG: Begin = Begin(0);
+/// Where [`Family::polls`] has its question, and a time that is over at once.
+const LIST: u64 = OWN + 0x300;
+const AT_ONCE: u64 = OWN + 0x400;
+/// The flags of poll(2), those for normal data included.
+const IN: u64 = 0x41;
+const OUT: u64 = 0x104;
+const ERR: u64 = 0x8;
+const HUP: u64 = 0x10;
 /// `wait4` for any child, as its first argument.
 const ANY: u32 = u32::MAX;
 impl Family {
@@ -324,6 +332,18 @@ impl Family {
         self.0.push(Step::Load(at));
         let back = self.here().0 - WRONG.0;
         self.0.push(Step::Until { back, n: word })
+    }
+    /// `ppoll` for one descriptor, which doesn't wait. It is asked for this, and has to find that.
+    fn polls(&mut self, fd: u64, asked: u64, found: u64) {
+        let half = |at: u64| u32::try_from(at).expect("half a register");
+        // A `struct pollfd` is one word: the descriptor, what is asked, and what is found.
+        let word = fd | asked << 32;
+        self.0.push(Step::Store(LIST, word));
+        let ready = u32::from(found != 0);
+        let call = [PPOLL, with_a_third(half(LIST), half(AT_ONCE)), 1];
+        self.0.push(Step::Call(call));
+        self.back(WRONG, ready);
+        self.finds_at(LIST, word | found << 48);
     }
     /// A pipe, whose two numbers go there and have to be these.
     fn pipes(&mut self, at: u64, flags: u64, [out, into]: [u32; 2]) {
@@ -1395,35 +1415,85 @@ fn a_full_table_holds_nobody_up() {
 #[test]
 fn a_write_that_fails_leaves_an_empty_pipe() {
     const GOOD: u64 = OWN + PAGE as u64 - 50;
-    const LIST: u64 = OWN + 0x100;
-    const AT_ONCE: u64 = OWN + 0x200;
-    const IN: u64 = 0x41;
-    const OUT: u64 = 0x104;
-    let half = |at: u64| u32::try_from(at).expect("half a register");
     let mut all = Family::new();
     let begins = all.here();
     all.pipes(OWN, NONBLOCK.into(), [3, 4]);
-    // A `struct pollfd` is one word: the descriptor, what is asked, and what is found.
-    let finds = |all: &mut Family, end: u64, asked: u64, found: u64| {
-        let word = end | asked << 32;
-        all.0.push(Step::Store(LIST, word));
-        let ready = u32::from(found != 0);
-        let call = [PPOLL, with_a_third(half(LIST), half(AT_ONCE)), 1];
-        all.0.push(Step::Call(call));
-        all.back(WRONG, ready);
-        all.finds_at(LIST, word | found << 48);
-    };
-    finds(&mut all, 3, IN, 0);
+    all.polls(3, IN, 0);
     all.moves(WRITE, [4, 100], GOOD, Errno::EFAULT.into());
-    finds(&mut all, 3, IN, 0);
-    finds(&mut all, 4, OUT, OUT);
+    all.polls(3, IN, 0);
+    all.polls(4, OUT, OUT);
     all.moves(READ, [3, 8], OWN, Errno::EAGAIN.into());
     // The same question, once there is something.
     all.moves(WRITE, [4, 8], OWN, bytes(8));
-    finds(&mut all, 3, IN, IN);
+    all.polls(3, IN, IN);
     all.ends();
     alone("a_write_that_fails_leaves_an_empty_pipe", || {
         does(all, begins, "how a program with a failed write ended")
+    })
+}
+/// Standard input is what the host brings. `poll` finds bytes once they are there, and in the end that nobody writes any more. A
+/// program that mustn't wait hears EAGAIN. In both cases the host hears that somebody wants bytes.
+#[test]
+fn a_program_reads_its_input() {
+    const TO: u64 = OWN + 0x100;
+    let mut all = Family::new();
+    let begins = all.here();
+    // While a CPU is held, it hears no answer. So the first read waits until the stream is open.
+    all.moves(READ, [0, 100], TO, bytes(1));
+    never_waits(&mut all, 0);
+    all.polls(0, IN, 0);
+    all.comes_to(FIRST);
+    all.polls(0, IN, IN);
+    all.lists(LIST, &[(TO, 4), (TO + 8, 100)]);
+    all.moves(READV, [0, 2], LIST, bytes(8));
+    all.finds_at(TO, 0x3322_1100);
+    all.moves(READ, [0, 0], TO, bytes(0));
+    all.moves(READ, [0, 100], TO, Errno::EAGAIN.into());
+    all.comes_to(SECOND);
+    all.polls(0, IN, HUP);
+    all.moves(READ, [0, 100], TO, bytes(0));
+    all.moves(READ, [0, 100], TO, bytes(0));
+    all.moves(WRITE, [0, 1], TO, Errno::EBADF.into());
+    all.ends();
+    alone("a_program_reads_its_input", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let program = program(&all.0, begins.0);
+        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program);
+        let recv = slow.keep_the_recv(&mut host);
+        host.hold(FIRST);
+        host.hold(SECOND);
+        host.brings(recv, b"1");
+        for (at, some) in [(FIRST, &b"\x00\x11\x22\x33four"[..]), (SECOND, b"")] {
+            let recv = slow.keep_the_recv(&mut host);
+            only_one_is_at(&host, at);
+            host.brings(recv, some);
+            host.let_go(at)
+        }
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)], "how it ended");
+        stop(host)
+    })
+}
+/// The host doesn't open the input that it has offered. That is an error each time, and never the end. It isn't EPIPE either, which
+/// comes with a signal.
+#[test]
+fn an_input_that_the_host_refuses() {
+    let mut all = Family::new();
+    let begins = all.here();
+    for _ in 0..2 {
+        all.moves(READ, [0, 100], OWN, Errno::EIO.into());
+        all.polls(0, IN, ERR)
+    }
+    all.ends();
+    alone("an_input_that_the_host_refuses", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let program = program(&all.0, begins.0);
+        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program);
+        let open = slow.keep_the_open(&mut host);
+        host.answer(open, refused(HostError::Closed));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)], "how it ended");
+        stop(host)
     })
 }
 /// `writev` writes one piece behind the other, and `readv` fills one buffer after the other. The ends never wait, because

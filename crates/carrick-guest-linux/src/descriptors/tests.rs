@@ -154,7 +154,7 @@ fn in_the_middle<R>(
 #[test]
 fn what_a_file_is() {
     let null = the_null_device();
-    let [out, error] = [3, 4].map(|n| an_output(StreamId(n)));
+    let [out, error] = [3, 4].map(|n| a_stream(StreamId(n)));
     let numbers = |file: &FileInfo| {
         let owner = (file.user.0, file.group.0);
         (
@@ -173,11 +173,11 @@ fn what_a_file_is() {
     assert_ne!(which(&out), which(&error), "two outputs");
     assert_eq!(
         which(&out),
-        which(&an_output(StreamId(3))),
+        which(&a_stream(StreamId(3))),
         "the same twice"
     );
     for id in 0..2 {
-        assert_ne!(which(&null), which(&an_output(StreamId(id))));
+        assert_ne!(which(&null), which(&a_stream(StreamId(id))));
     }
 }
 #[test]
