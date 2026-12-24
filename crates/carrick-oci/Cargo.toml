@@ -1,6 +1,6 @@
 [package]
 name = "carrick-oci"
-description = "Pulls container images from a registry, and keeps them on disk"
+description = "Pulls container images from a registry, keeps them on disk, and says which files are in them"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,8 @@ workspace = true
 
 [dependencies]
 carrick-wire.workspace = true
+# Unpacks gzip. It has no unsafe code, and needs only `adler2`, which has none either.
+miniz_oxide = "0.9"
 # TLS without a C compiler, so that a Mac's code can be linted on Linux.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"

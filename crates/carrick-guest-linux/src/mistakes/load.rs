@@ -20,8 +20,21 @@ carrick_wire::mistakes! {
     StackAlwaysRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A program can't run what is on its stack, although its file asks for that.
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
-    /// A stack that grows too long goes on in one of the program's own parts.
-    NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
+    /// A program gets 128 KiB for its stack, as it did when all of that had to be there from the start.
+    StackHas128KiB => ["carrick-ladder a_stack_ends_at_a_hole" says "how far below its end a stack goes"];
+    /// A machine with less memory than a stack can have starts no program.
+    AStackIsPromisedWhole => ["carrick-ladder nothing_is_left_after_two_thousand_programs"
+        says "NotStarted(NoMemory)"];
+    /// A place is large enough for the stack, but one of the program's own parts lies close below it.
+    NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole"
+        says "there is a place for its stack: BadProgram"];
+    /// A stack that grows too long goes on in the first thing that the program has mapped.
+    NoGuardBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "how close a new mapping comes to the stack"];
+    /// A program is loaded, and nobody says where its heap begins.
+    ANewProgramHasNoHeap => ["carrick-ladder a_new_program_has_its_own_heap" says "a program's heap begins when the program is loaded"];
+    /// Nothing can be behind a program that has the last page, so its heap begins at the lowest address and grows there.
+    NoRoomForAHeapIsNoMatter => ["carrick-ladder a_program_at_the_top_has_no_heap"
+        says "it has a heap somewhere else"];
     /// Whoever does a long piece of work gives way at last, but only when it's nearly done.
     AStretchIsTooLong => [
         "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on",

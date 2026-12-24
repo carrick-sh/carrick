@@ -104,7 +104,8 @@ impl Program<'_, '_> {
         let mut from = Transfer::new(self.space, range);
         let mut done = 0;
         loop {
-            let sent = end.write(self.at, self.me, &mut from, &mut done, |_| until);
+            let nobody = |_: &mut At<'_, _>| Errno::EPIPE;
+            let sent = end.write(self.at, self.me, &mut from, &mut done, |_| until, nobody);
             if let Some(sent) = sent.transpose() {
                 return said(sent);
             }

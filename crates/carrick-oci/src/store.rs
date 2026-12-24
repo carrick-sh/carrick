@@ -133,13 +133,16 @@ impl Layer {
     pub fn packed(&self) -> Packed {
         self.packed
     }
-    /// The digest that the tar has once it's unpacked. Nobody has checked it: that is up to whoever unpacks it.
+    /// The digest that the tar has once it's unpacked. [`Image::tree`] checks it.
     pub fn unpacked(&self) -> &Digest {
         &self.unpacked
     }
     /// The file as it came, still packed. Nobody checks its digest again.
     pub fn open(&self) -> Result<File, Error> {
         File::open(&self.file).map_err(disk("open", &self.file))
+    }
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
     }
 }
 

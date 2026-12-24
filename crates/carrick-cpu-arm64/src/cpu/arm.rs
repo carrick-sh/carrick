@@ -231,7 +231,8 @@ pub(super) fn idle() {
     }
 }
 
-/// The hardware tells every CPU, but only [`finish_flush`] knows that they have all done it.
+/// The hardware tells every CPU, but only [`finish_flush`] knows that they have all done it. `vae1is` and `aside1is` also drop
+/// what a CPU remembers of the tables above a page. `vale1is` wouldn't.
 ///
 /// An entry goes from one page to another in the steps that the Arm manual wants (DDI 0487N.a, D8.17.2, R_DDMVT). The
 /// caller has taken the old one out. The barrier here shows that to every CPU's walks before the CPUs forget the old
