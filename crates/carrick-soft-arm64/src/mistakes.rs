@@ -4,14 +4,44 @@ carrick_wire::mistakes! {
     LateVersion => ["carrick-soft-arm64 first_run" says "it called code that was gone"] only_on "aarch64-linux";
     /// `IC IVAU` raises no version.
     CodeChangeTellsNobody => ["carrick-soft-arm64 rewrite" says "it called code that was gone"] only_on "aarch64-linux";
-    /// If another CPU's `IC` comes while this one stores beside its own code, it takes that for its own.
-    OthersCodeCountsAsOwn => ["carrick-soft-arm64 rewrite_beside_store" says "it called code that was gone"] only_on "aarch64-linux";
+    /// The host writes new code, and the CPU runs the old one.
+    HostWritesTellNobody => ["carrick-soft-arm64 adapter::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
+    /// An interrupt reaches its CPU, and doesn't wake it.
+    WakeWakesNobody => ["carrick-soft-arm64 adapter::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
     /// An atomic instruction looks for its page among those that may be read.
     AtomicsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an atomic wrote to it"] only_on "aarch64-linux";
     /// The same for a pair of exclusives.
     WindowsNeedOnlyRead => ["carrick-soft-arm64 a_page_that_may_only_be_read" says "an exclusive wrote to it"] only_on "aarch64-linux";
     /// `TLBI` is only for the CPU that runs it.
     FlushTellsNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
+    /// A CPU that has missed more flushes than anybody remembers takes the last ones for all of them.
+    OldFlushesAreForgotten => ["carrick-soft-arm64 a_cpu_that_was_away_hears_of_each_flush" says "it read a page that was gone"] only_on "aarch64-linux";
+    /// A flush of an address space leaves the links between its own blocks at EL1.
+    SpacesOwnNoCode => ["carrick-soft-arm64 a_space_flush_is_for_its_own_code" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// A flush of one page takes only that page's own entry, though the CPU has others of the same large page.
+    ForgetsLargePages => ["carrick-soft-arm64 physical_tlb::tests::narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages" says "a piece of a large page is still there"] only_on "x86_64";
+    /// The CPU remembers which pages of 2 MiB it has pieces of, and not which of 1 GiB.
+    ForgetsHugePages => ["carrick-soft-arm64 physical_tlb::tests::a_flush_of_one_large_page_remembers_the_other" says "it forgot a large page of 1 << 30"] only_on "x86_64";
+    /// A flush that finds one large page forgets that the CPU has others.
+    OneFlushForgetsTheOthers => ["carrick-soft-arm64 physical_tlb::tests::a_flush_of_one_large_page_remembers_the_other" says "it forgot a large page"] only_on "x86_64";
+    /// A flush of an address space leaves the links between a program's blocks.
+    ProgramsKeepTheirLinks => ["carrick-soft-arm64 a_space_flush_is_for_a_programs_code" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// A flush of an address space leaves the CPU's translations of its pages.
+    SpaceFlushLeavesPages => [
+        "carrick-soft-arm64 a_space_flush_is_for_a_programs_code" says "it called a page that was gone",
+        "carrick-soft-arm64 a_space_flush_is_for_a_programs_data" says "it used a page that was gone"] only_on "aarch64-linux";
+    /// A flush of one page names a space, and that a global page is in all of them is forgotten.
+    PageFlushIsForOneSpace => ["carrick-soft-arm64 a_global_page_goes_from_every_space" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// Code on a large page counts as code on one small page of it.
+    LargeCodeIsSmall => ["carrick-soft-arm64 dispatch::tests::narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage" says "must drop links"] only_on "x86_64";
+    /// A block runs with another `SCTLR` than it was made for.
+    BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
+    /// A CPU that gives up in the middle of its blocks counts as running for ever.
+    PanicStaysInside => ["carrick-soft-arm64 memory::tests::whoever_gives_up_holds_up_nobody" says "it still waits for a CPU that is gone"] only_on "x86_64";
+    /// A CPU that waits for another one keeps its core until the host takes it away.
+    SpinsForEver => ["carrick-soft-arm64 whoever_waits_gives_its_core_away" says "it gave its core away"] only_on "aarch64-linux";
+    /// A flush of an address space leaves the pages that its translated code reads by itself.
+    SpaceFlushLeavesLoans => ["carrick-soft-arm64 a_space_flush_is_for_a_programs_data" says "it used a page that was gone"] only_on "aarch64-linux";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.
@@ -24,12 +54,16 @@ carrick_wire::mistakes! {
     SlowStoreTwice => ["carrick-soft-arm64 turns_simd" says "a second store wiped out the answer"] only_on "aarch64-linux";
     /// The CPUs run one after the other, a block at a time.
     CpusTakeTurns => ["carrick-soft-arm64 sb_plain" says "it has to go wrong, and never did"] only_on "aarch64-linux";
+    /// Translated code runs an `ISB` and doesn't look whether there is new code.
+    IsbSeesNoNewCode => ["carrick-soft-arm64 rewrite_behind_isb" says "it called code that was gone"] only_on "aarch64-linux";
     /// `DMB` does nothing.
     BarrierDropped => ["carrick-soft-arm64 sb_dmb" says "both missed the other's store"] only_on "aarch64-linux";
     /// A block runs with tables of links of another size than its code has.
     BlocksForAnyTable => ["carrick-soft-arm64 dispatch::tests::a_block_runs_only_with_tables_of_its_size" says "a block for other tables ran"] only_on "x86_64";
     /// A translated load or store doesn't look whether the stack pointer is a multiple of 16.
     OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
+    /// A loop in one block looks for itself in the table each time.
+    LoopsLookForThemselves => ["carrick-soft-arm64 translate::inline_pair_tests::a_loop_in_one_block_goes_straight_back" says "it looked for itself"] only_on "x86_64";
     /// The same for an exclusive window, which has a check of its own.
     OddStackWindowIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A block goes, and a link to it still holds its memory.

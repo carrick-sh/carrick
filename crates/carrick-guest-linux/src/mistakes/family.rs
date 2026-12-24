@@ -7,6 +7,10 @@ carrick_wire::mistakes! {
     LivingIsNobody => ["carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
     /// A parent waits for one child, and gets the end of another one that ended first.
     AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
+    /// Two children have ended, and the first wait gets one of them with the other one's end.
+    TwoSwapTheirEnds => ["carrick-ladder storm" says "not how this one ended"];
+    /// A child ends, and its parent doesn't wake. Once another one ends it does, and then it sees both.
+    AnEndIsntSeen => ["carrick-ladder storm" says "somebody waits for what is there"];
     /// Several children have ended, and a wait for any of them takes the one that ended first. Linux takes the one that came
     /// to this parent first.
     WhoeverEndsFirstIsFirst => [
@@ -59,6 +63,14 @@ carrick_wire::mistakes! {
             says "a fork before the parent's end, and a wait gets [2, 3, 4]",
         "carrick-kernel model::exits::one::a_fork_beside_orphans"
             says "a fork before the parent's end, and a wait gets [2, 3, 4]"];
+    /// A child that sends nothing ends while its parent is leaving. It goes back to that one as a child that sends SIGCHLD, and if that is
+    /// ignored there, nobody ever hears of it.
+    WhoGoesBackIsAnother => [
+        "carrick-guest-linux family::tests::a_child_ends_while_its_parent_leaves" says "a wait for just one",
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "whose number is taken"];
+    /// Somebody else has done the last step for a process that ends. Its parent waits for it, and a new process gets its number. The first
+    /// one then takes that one for itself, and out of the family.
+    ANumberIsEnough => ["carrick-guest-linux family::tests::leaving_is_one_step" says "and it hasn't ended"];
     /// While any parent leaves process 1 its children, no wait of that one finds anybody. If one parent ends after the other, it never
     /// gets its own child (#4722).
     WaitsStandStillMeanwhile => [

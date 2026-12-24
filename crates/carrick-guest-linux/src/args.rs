@@ -509,24 +509,16 @@ pub(crate) fn not_copied<S: Sys>(cx: &mut Cx<'_, S>, why: AccessError) -> NotCop
         }
     }
 }
-/// All that is in `range`, one record behind the other. So whoever checks them checks the copy. ENOMEM if there's no room
-/// for it.
-///
-/// An [`Array`] ends at 2 MiB, and needs frames side by side if it's longer than a page.
-pub(crate) fn list<S: Sys, T: Record>(
-    cx: &mut Cx<'_, S>,
-    range: UserRange,
-) -> Result<Array<T, S>, Early> {
-    let Copied { all, done } = as_far_as_it_goes(cx, range)?;
-    done?;
-    Ok(all)
-}
 /// The records of a list before the first one that isn't all there, and why it ends with them.
 struct Copied<T, S: Sys> {
     all: Array<T, S>,
     done: Result<(), NotCopied>,
 }
-/// The same as [`list`], but it has whatever comes before a record that isn't all there.
+/// All that is in `range`, one record behind the other, so that whoever checks them checks the copy. If it isn't all there, it has
+/// whatever comes before. ENOMEM if there's no room for it.
+///
+/// An [`Array`] ends at 2 MiB, and needs frames side by side if it's longer than a page. For what may be longer there is
+/// [`LongList`](crate::long_list::LongList).
 fn as_far_as_it_goes<S: Sys, T: Record>(
     cx: &mut Cx<'_, S>,
     range: UserRange,

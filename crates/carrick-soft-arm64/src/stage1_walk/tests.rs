@@ -616,6 +616,29 @@ fn regime_admission_refuses_what_the_profile_does_not_implement() {
     }
 }
 
+/// A kernel that uses one half of the addresses leaves the other half's size and granule at 0, or at anything.
+#[test]
+fn a_range_that_is_off_may_have_any_size() {
+    let words = Words::new();
+    let (epd0, epd1) = (1 << 7, 1 << 23);
+    let any = |shift: u32| [0, 12, 40, 63].map(|size: u64| size << shift);
+    let lower = any(0).map(|size| (TCR_48 & !0x3f) | size | (0b10 << 14) | epd0);
+    let upper = any(16).map(|size| (TCR_48 & !(0x3f << 16 | 0b11 << 30)) | size | epd1);
+    for (tcrs, va) in [(lower, 0x1000), (upper, 0xffff_ffff_ffff_f000)] {
+        for tcr in tcrs {
+            let mut context = ctx(Aarch64El::El1, Aarch64AccessClass::Ordinary, false, false);
+            context.regime = regime(tcr, 1);
+            let walk = Aarch64Walker.walk(&words, &context, GuestVa::new(va), LeafAccess::Read);
+            let Err(WalkError::Fault(fault)) = walk else {
+                panic!("{tcr:#x}: {walk:?}");
+            };
+            let at = (fault.kind, fault.level);
+            assert_eq!(at, (Aarch64FaultKind::Translation, Aarch64Level::L0));
+        }
+    }
+    assert_eq!(words.loads.get(), 0);
+}
+
 #[test]
 fn fault_status_codes_are_the_esr_fsc_values() {
     let f = |kind, level| {

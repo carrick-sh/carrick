@@ -12,8 +12,8 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Roster,
-    Seat, Stop, counts, crashes, run_cpu,
+    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Noted,
+    Roster, Seat, Stop, counts, crashes, run_cpu, trace,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -132,6 +132,11 @@ impl Link {
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
+    }
+    /// What each CPU has noted last.
+    pub fn trace(&self) -> Vec<Vec<Noted>> {
+        let wire = self.wire.get();
+        wire.map_or(Vec::new(), |wire| trace(&wire.ram, &wire.record))
     }
     /// All of the guest's RAM, as it is now.
     pub fn memory(&self) -> Option<Vec<u8>> {
@@ -453,6 +458,9 @@ pub(crate) struct Batch {
     /// What to take now.
     pub piece: GuestBuf,
     reply: ReplyTo,
+    /// How many copies [`Batch::copy_to`] has made.
+    #[cfg(test)]
+    pub copies: Arc<std::sync::atomic::AtomicU32>,
 }
 impl Batch {
     /// No correct kernel sends anything before there is something.
@@ -466,6 +474,8 @@ impl Batch {
                     looks: 1,
                     piece,
                     reply,
+                    #[cfg(test)]
+                    copies: Arc::default(),
                 });
             }
             Ok(None) => "sends no bytes at all".into(),
@@ -473,6 +483,12 @@ impl Batch {
         };
         let reply = Some(reply);
         Err(Bad { why, reply })
+    }
+    /// The whole piece, and nothing else.
+    pub fn copy_to(&self, to: &mut Vec<u8>) -> io::Result<()> {
+        #[cfg(test)]
+        self.copies.fetch_add(1, Relaxed);
+        self.piece.copy_to(to)
     }
     /// So many of the piece went. Is there more now? No, if it's time to answer: the pipe is full, or half a ring has
     /// gone, and a program that waits for room gets it only with the answer. Or it was the last of [`MOST_LOOKS`].
@@ -827,7 +843,10 @@ mod tests {
         let all = both.concat();
         let news = std::mem::take(&mut *lock(&heard));
         assert_eq!(news.len(), 1, "it is filled, and nobody hears of it");
-        assert!(news == [(at, all.clone())], "it isn't there yet");
+        let (heard_at, bytes) = &news[0];
+        let place = (*heard_at, bytes.len());
+        assert_eq!(place, (at, all.len()), "it tells of another place");
+        assert!(*bytes == all, "it isn't there yet");
 
         // The first part would fit by itself.
         let (first, second) = (vec![3; 5000], vec![4; len as usize - 4999]);

@@ -26,6 +26,9 @@ carrick_wire::mistakes! {
         says "the program's end after 1 rounds"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
+    /// `MOVSXD` to 16 bits reads four bytes. Only two of them have been checked.
+    MovsxdReadsFour => ["carrick-soft-x86 movsxd_to_16_bits_reads_two_bytes"
+        says "it doesn't read two bytes"] only_on "x86_64";
     /// An x87 store that raises a page fault has already emptied the registers.
     PopsBeforeItFaults => ["carrick-soft-x86 an_x87_number_goes_nowhere_or_all_the_way"
         says "are not as on"] only_on "x86_64";

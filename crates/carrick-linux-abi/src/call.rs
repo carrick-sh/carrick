@@ -6,11 +6,34 @@
 use crate::{Errno, Fd, FileInfo, Group, Pid, Session, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
-use core::fmt::{self, Debug};
+use core::fmt::{self, Debug, Formatter};
 
-/// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Call {
+/// Declares [`Call`], and how `{:?}` writes each: from a table. With a derived `Debug` there is a `match` with an arm for each
+/// call, and `clippy::large_stack_frames` adds up what all of them have on the stack.
+macro_rules! calls {
+    ($($(#[$says:meta])* $name:ident,)+) => {
+        /// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Call {
+            $($(#[$says])* $name,)+
+            Unknown(
+                /// Bare: the call's number, which is no call of ours.
+                u32,
+            ),
+        }
+        impl Debug for Call {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                const NAMES: &[(Call, &str)] = &[$((Call::$name, stringify!($name)),)+];
+                match (self, NAMES.iter().find(|(call, _)| call == self)) {
+                    (_, Some((_, name))) => f.write_str(name),
+                    (Call::Unknown(number), None) => write!(f, "Unknown({number})"),
+                    (_, None) => f.write_str("a call without a name"),
+                }
+            }
+        }
+    };
+}
+calls! {
     // Processes and threads.
     Clone,
     /// Only x86-64 has it.
@@ -73,22 +96,6 @@ pub enum Call {
     Prlimit64,
     Getrandom,
     Uname,
-    Unknown(
-        /// Bare: the call's number, which is no call of ours.
-        u32,
-    ),
-}
-
-/// Its name here. The derived one has a string on its stack for each call, and there are too many of them for a kernel's stack.
-impl Debug for Call {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut all = x86_64::NAMES.iter().chain(aarch64::NAMES);
-        match (self, all.find(|(call, _)| call == self)) {
-            (_, Some((_, name))) => f.write_str(name),
-            (Call::Unknown(number), None) => write!(f, "Unknown({number})"),
-            (_, None) => f.write_str("a call without a number"),
-        }
-    }
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.
@@ -97,8 +104,6 @@ macro_rules! numbers {
         $(pub const $name: u32 = $number;)+
         /// Every call that this CPU has a number for.
         pub const CALLS: &[(u32, Call)] = &[$(($name, Call::$call),)+];
-        /// And what we call it.
-        pub(super) const NAMES: &[(Call, &str)] = &[$((Call::$call, stringify!($call)),)+];
         /// Bare: a call's number, and this makes a [`Call`] of it.
         const fn named(number: u32) -> Call {
             match number {

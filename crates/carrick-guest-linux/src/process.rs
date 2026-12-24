@@ -170,6 +170,11 @@ pub(crate) fn wait4<S: Sys>(
                     put?
                 }
             }
+            let child = if wrong!(EveryWaitSays1) {
+                Pid::FIRST
+            } else {
+                child
+            };
             Ok(Some(child))
         }
         Got::NotYet => Ok(None),
@@ -343,7 +348,10 @@ fn belongs<S: Sys>(
 pub(crate) fn setsid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Session, Early> {
     Ok(me.process.family.member.begins_a_session(&mut cx.at)?)
 }
-/// sched_yield(2)
-pub(crate) fn sched_yield<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {
-    Err(Early::Unwritten)
+/// sched_yield(2). It never fails: whoever is alone goes on at once.
+pub(crate) fn sched_yield<S: Sys>(cx: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {
+    if !wrong!(AYieldKeepsTheCpu) {
+        cx.give_way()
+    }
+    Ok(())
 }

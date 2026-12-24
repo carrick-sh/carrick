@@ -27,17 +27,6 @@ macro_rules! note {
     };
 }
 
-/// Runs each with a lock for each gate, and with the one lock that the kernel has.
-macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
-    /// One order of each.
-    struct Holds<const ONE: bool>;
-    impl<const ONE: bool> Holds<ONE> {
-        $(fn $name() { whole($order) })*
-    }
-    mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $limit;)* } }
-    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
-} }
-
 /// What `linux_family` and `signal` take from their own crate.
 mod instead {
     /// As in `carrick_wire`, but its mistakes are in the list of `carrick-guest-linux`.
@@ -60,6 +49,22 @@ mod instead {
     pub(super) use {fewer_in_the_model, tests_beside, wrong};
 }
 use instead::{fewer_in_the_model, tests_beside, wrong};
+
+/// Runs each with a lock for each gate, and with the one lock that the kernel has. One limit is for both, or each has its own.
+macro_rules! scenarios {
+    ($($name:ident = $order:expr, $limit:expr;)*) => {
+        scenarios! { $($name = $order, $limit, $limit;)* }
+    };
+    ($($name:ident = $order:expr, $many:expr, $one:expr;)*) => {
+        /// One order of each.
+        struct Holds<const ONE: bool>;
+        impl<const ONE: bool> Holds<ONE> {
+            $(fn $name() { whole($order) })*
+        }
+        mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $many;)* } }
+        mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $one;)* } }
+    };
+}
 
 mod execs;
 mod exits;

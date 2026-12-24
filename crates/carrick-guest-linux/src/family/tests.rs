@@ -568,6 +568,38 @@ fn ignored_children_leave_nothing() {
         })
     })
 }
+/// Its parent ignores SIGCHLD, and is just leaving. It ends meanwhile, and it's one that sends nothing. Ignoring counts only for those
+/// that send SIGCHLD, so it stays, and process 1 waits for it.
+#[test]
+fn a_child_ends_while_its_parent_leaves() {
+    alone("family::tests::a_child_ends_while_its_parent_leaves", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            wants_with_sigchld(at, &parent, ChildSignal::Ignored);
+            // One more than go in a hold.
+            let silent = |_| has_a_child_that_sends(at, &parent, None);
+            let children: Vec<_> = (0..=AT_ONCE).map(silent).collect();
+            let (first_one, others) = children.split_first().expect("there are some");
+            let known = &first.family.known;
+            let a_hold = |at: &mut At<'_, Top>| {
+                let hold = known.with(at, |known, at| {
+                    known.leaves(at, &parent, end_of(parent.pid))
+                });
+                hold.is_done
+            };
+            assert!(!a_hold(at), "one hold is enough");
+            first_one.leaves(&mut at.lend(), end_of(first_one.pid));
+            while !a_hold(at) {}
+            for one in others {
+                one.leaves(&mut at.lend(), end_of(one.pid))
+            }
+            let mut all = [parent.pid].to_vec();
+            all.extend(children.iter().map(|one| one.pid));
+            gets_all(at, first, &all);
+            assert_eq!(taken(at, first), [])
+        })
+    })
+}
 /// Its first parent asked for no signal, so that one's own plain wait wouldn't have seen it. Process 1's does, whether it ended
 /// before its parent or after it (#4694, fact 3).
 #[test]
@@ -742,6 +774,8 @@ struct World<'a> {
     first_wants: ChildSignal,
     /// Process 1 is on its way out, so nobody asks any more what it hears.
     first_leaves: bool,
+    /// They have ended, and haven't all left yet. Nobody else may go.
+    ended: Vec<Ref<Member<Fake>>>,
 }
 impl<'a> World<'a> {
     fn new(at: &mut At<'_, Top>, first: &'a Ref<Member<Fake>>) -> Self {
@@ -753,6 +787,7 @@ impl<'a> World<'a> {
             sleeps: None,
             first_wants: ChildSignal::Default,
             first_leaves: false,
+            ended: Vec::new(),
         }
     }
     fn get(&self, pid: u32) -> Ref<Member<Fake>> {
@@ -811,21 +846,35 @@ impl<'a> World<'a> {
     }
     /// One hold of the family's lock for `who`, which has ended. It may help somebody else in that. If anybody has left in this hold, all
     /// is done that comes after it. Says whether `who` is done.
-    fn takes_a_hold(&mut self, at: &mut At<'_, Top>, who: &Member<Fake>) -> bool {
+    fn takes_a_hold(&mut self, at: &mut At<'_, Top>, who: &Ref<Member<Fake>>) -> bool {
+        let same = |a: &Ref<Member<Fake>>, b: &Ref<Member<Fake>>| ptr::eq(&raw const **a, &raw const **b);
+        if !self.ended.iter().any(|one| same(one, who)) {
+            self.ended.push(who.clone())
+        }
         let known = &self.first.family.known;
-        let hold = |at: &mut At<'_, Top>| {
-            let hold = known.with(at, |known, at| known.leaves(at, who, end_of(who.pid)));
+        let hold = |at: &mut At<'_, Top>, by: &Ref<Member<Fake>>| {
+            let hold = known.with(at, |known, at| known.leaves(at, by, end_of(by.pid)));
             hold.is_done
         };
-        let mut is_done = hold(at);
+        let mut is_done = hold(at, who);
         let mut has_gone = |one: &Ref<Member<Fake>>| !known.with(at, |known, _| known.knows(one));
         if let Some(gone) = self.living.iter().position(&mut has_gone) {
-            let gone = self.living.remove(gone).pid.get();
+            let gone = self.living.remove(gone);
+            let had_ended = self.ended.iter().any(|one| same(one, &gone));
+            assert!(had_ended, "{:?} goes, and it hasn't ended", gone.pid);
+            let gone = gone.pid.get();
             let rest = |known: &mut Known<Fake>, _: &mut At<'_, _>| {
-                (known.leaving.as_ref()).is_some_and(|leaving| leaving.has_left)
+                let leaving = known.leaving.as_ref().filter(|leaving| leaving.has_left);
+                leaving.map(|leaving| leaving.who.clone())
             };
-            while known.with(at, rest) {
-                is_done = hold(at)
+            while let Some(its) = known.with(at, rest) {
+                // `who` may have lost its last child just now. Then it only goes, and helps nobody.
+                let helps = !who.children.with(at, |all, _| all.is_empty());
+                let by = if helps { who } else { &its };
+                let done = hold(at, by);
+                if same(by, who) {
+                    is_done = done
+                }
             }
             let told = self.plain.leaves(gone);
             let sends = |one: &One| one.ordinary || one.parent != 1;
@@ -1065,6 +1114,11 @@ fn leaving_is_one_step() {
                     (2, Some(one), _) => all.setpgid(at, one, one, one),
                     (3, Some(one), Some(another)) if first_can => all.setpgid(at, 1, one, another),
                     (4, ..) if first_can => {
+                        if mixed.below(4) > 0 {
+                            // So it can get the number of a parent that somebody else has helped to leave.
+                            let known = &first.family.known;
+                            known.with(at, |known, _| known.last = Pid::FIRST)
+                        }
                         all.forks(at, 1, CHLD);
                     }
                     (5, ..) if first_can => all.ignores(at, 1, mixed.below(2) > 0),

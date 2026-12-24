@@ -2472,7 +2472,7 @@ mod linux {
             ),
             (
                 "leave",
-                "It stays behind: a benchmark, a test of the old carrick's inside, or a copy of another program",
+                "It stays behind: a benchmark, a test of the old carrick's inside, a copy of another program, or one that is written anew",
             ),
         ] {
             say(&format!(
