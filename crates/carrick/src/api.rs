@@ -14,6 +14,7 @@ use carrick_machine::{
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
 use std::{
+    borrow::Cow,
     fmt,
     io::{self, PipeReader},
     mem::take,
@@ -25,12 +26,13 @@ use std::{
 /// What runs in the machine: a kernel, and the kinds of program that it knows.
 #[derive(Clone)]
 pub struct System {
-    file: Vec<u8>,
+    file: Cow<'static, [u8]>,
 }
 impl System {
-    /// `bytes` is the whole file. Nobody looks at it before a machine starts, and a bad one is [`Error::BadKernel`] then.
-    pub fn from_kernel_file(bytes: Vec<u8>) -> System {
-        System { file: bytes }
+    /// `bytes` is the whole file, as a `Vec` or as bytes that are part of your program. Nobody looks at it before a machine
+    /// starts, and a bad one is [`Error::BadKernel`] then.
+    pub fn from_kernel_file(bytes: impl Into<Cow<'static, [u8]>>) -> System {
+        System { file: bytes.into() }
     }
 }
 

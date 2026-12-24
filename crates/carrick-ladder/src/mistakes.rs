@@ -130,4 +130,10 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// Whoever builds carrick into a program of their own gets a kernel with their flags and their profile. `build.rs` of
+    /// `carrick-linux` makes it.
+    TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
+    NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
+        says "nobody says what to do"];
 }
