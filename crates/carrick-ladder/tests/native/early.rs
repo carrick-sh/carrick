@@ -380,7 +380,6 @@ fn the_records_are_what_linux_says() {
 /// The same for the official images. No check may depend on somebody else's server, so this one has to be asked for. It asks the server
 /// only if this machine doesn't have the images yet: `src/images.rs`.
 #[test]
-#[ignore = "it may ask a registry on the internet"]
 fn the_official_images_say_what_their_records_say() {
     #[cfg(target_os = "linux")]
     ask_linux(|image| matches!(image, Image::Official(_)))
