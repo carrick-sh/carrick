@@ -12,6 +12,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{
@@ -128,7 +129,7 @@ pub enum RecordError {
         expected: String,
         found: String,
     },
-    /// Its arguments, its environment, or the program that it brings.
+    /// Its arguments, its environment, or what it brings.
     CaseMismatch {
         expected: String,
         found: String,
@@ -192,9 +193,9 @@ type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
     let strings = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect();
     let mut brings = BTreeMap::new();
-    if let Some(other) = case.brings {
-        let bytes = programs::committed_bytes(programs::named(other), arch)?;
-        brings.insert(other.to_owned(), sha256_hex(&bytes));
+    for other in case.brings {
+        let (_, bytes) = programs::brought(other, arch)?;
+        brings.insert((*other).to_owned(), sha256_hex(&bytes));
     }
     Ok((strings(case.args), strings(case.env), brings))
 }
@@ -453,9 +454,25 @@ fn runnable() -> impl Iterator<Item = &'static Spec> {
         ProgramKind::Toy | ProgramKind::Front => false,
     })
 }
+
+fn plain_files(root: &Path) -> io::Result<()> {
+    let mut plain = programs::PLAIN.iter();
+    plain.try_for_each(|plain| write(root, plain.name, plain.runs, plain.bytes))
+}
 /// The program, at this path of the root folder.
 fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()> {
-    fs::write(root.join(path), programs::committed_bytes(spec, arch)?)
+    write(root, path, true, &programs::committed_bytes(spec, arch)?)
+}
+/// Everybody may read it, and run it if it `runs`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it goes into an image, and nobody runs it from here"
+)]
+fn write(root: &Path, path: &str, runs: bool, bytes: &[u8]) -> io::Result<()> {
+    let path = root.join(path);
+    fs::write(&path, bytes)?;
+    let mode = if runs { 0o755 } else { 0o644 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 /// Real Linux, as carrick runs a program: process 1 of a container that has the committed programs and nothing else.
@@ -470,16 +487,17 @@ pub struct Linux {
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
-        Linux::with(arch, runnable(), Vec::new(), |_| Ok(()))
+        Linux::with(arch, runnable(), Vec::new(), plain_files)
     }
-    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child: [`Form::Child`](programs::Form::Child). What such
-    /// a program brings is as ever.
+    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child:
+    /// [`Form::Child`](programs::Form::Child). What such a program brings is as ever.
     pub fn with_children(arch: TargetArch) -> io::Result<Linux> {
         Linux::with(arch, runnable(), Vec::new(), |root| {
             for case in programs::slice_2(arch) {
-                fs::write(root.join(case.program), case.in_a_child().file(arch)?)?
+                let file = case.in_a_child().file(arch)?;
+                write(root, case.program, true, &file)?
             }
-            Ok(())
+            plain_files(root)
         })
     }
     /// For the programs of a slice that hasn't begun. They find a few files more, and a name for the machine.
@@ -490,7 +508,7 @@ impl Linux {
                 fs::create_dir(root.join(folder))?
             }
             for (path, text) in early::TEXTS {
-                fs::write(root.join(path), text)?
+                write(root, path, true, text.as_ref())?
             }
             for (path, program) in early::PROGRAMS {
                 put(root, path, programs::named(program), arch)?
@@ -532,7 +550,8 @@ impl Linux {
         }
         files(&root)?;
         let mut tar = Command::new("tar")
-            .args(["--create", "--owner=0", "--group=0", "--mode=755"])
+            // Everybody may read, and run what anybody may run. The folder may be entered.
+            .args(["--create", "--owner=0", "--group=0", "--mode=u=rwX,go=rX"])
             .arg("--directory")
             .args([&root, Path::new(".")])
             .stdout(Stdio::piped())
