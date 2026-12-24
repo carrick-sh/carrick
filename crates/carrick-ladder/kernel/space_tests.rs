@@ -8,7 +8,8 @@ use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, Va
 use carrick_bare::{AtLeast, Meeting};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
 use carrick_mem::{
-    AccessError, MapError, Mapped, NewMapping, Ref, Space as AnySpace, Transfer, UserRange,
+    AccessError, MapError, Mapped, NewMapping, Promise, Ref, Space as AnySpace, Sys, Transfer,
+    UserRange, Where,
 };
 use carrick_wire::{Count, Racy, bytes_of};
 use core::{
@@ -38,6 +39,8 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_copy_into_another_space" => a_copy_into_another_space(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
+        "the_heap_grows_and_shrinks" => the_heap_grows_and_shrinks(cx),
+        "a_heap_that_meets_a_mapping" => a_heap_that_meets_a_mapping(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
         "every_cpu_cuts_one_space" => every_cpu_cuts_one_space(cx),
         "unmap_beside_a_copy" => unmap_beside_a_copy(cx),
@@ -131,11 +134,38 @@ pub fn map(
     pages: usize,
     rights: Rights,
 ) -> Result<UserVa, MapError> {
+    let at = at.map_or(Where::Anywhere, Where::Over);
+    map_at(cx, space, at, pages, rights)
+}
+pub fn map_at(
+    cx: &mut Cx,
+    space: &Space,
+    at: Where,
+    pages: usize,
+    rights: Rights,
+) -> Result<UserVa, MapError> {
     let new = NewMapping {
         at,
         pages: Pages(pages),
-        rights,
+        rights: Some(rights),
+        promise: Promise::Wanted,
         what: Mapped::Private(None),
+    };
+    space.map(&mut cx.at, &cx.me, new)
+}
+/// Takes addresses, and nobody can use them.
+pub fn reserve(
+    cx: &mut Cx,
+    space: &Space,
+    at: Option<UserVa>,
+    pages: usize,
+) -> Result<UserVa, MapError> {
+    let new = NewMapping {
+        at: at.map_or(Where::Anywhere, Where::Over),
+        pages: Pages(pages),
+        rights: None,
+        promise: Promise::Wanted,
+        what: Mapped::Reserved,
     };
     space.map(&mut cx.at, &cx.me, new)
 }
@@ -385,8 +415,9 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
         let mut mine = [0; EACH];
         for (n, (at, pages)) in mine.iter_mut().zip(&mut pages_of).enumerate() {
             *pages = 1 + cx.below([4, 700][n % 2]);
-            // Some far from each other and up to the last page, so that they need tables of all kinds.
-            let far = UserVa::END - (((EACH * who + n) as u64 * 3) << 38) - (*pages * PAGE) as u64;
+            // Some far from each other and from the lowest place on, so that they need tables of all kinds. The space puts
+            // the others at the end of the user half.
+            let far = UserVa::LOWEST.get() + (((EACH * who + n) as u64 * 3) << 38);
             let far = (n % 3 == 0).then_some(va(far));
             let got = map(cx, &space, far, *pages, WRITE).expect("room");
             assert!(far.is_none_or(|far| far == got));
@@ -423,21 +454,28 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
         cx.round_done();
     }
     if cx.cpu.0 == 0 {
-        find_the_lowest_gap(cx)
+        find_the_highest_gap(cx)
     }
 }
-/// The lowest place that is large enough, and it may lie between two others.
-fn find_the_lowest_gap(cx: &mut Cx) {
+/// The highest place that is large enough, and it may lie between two others.
+fn find_the_highest_gap(cx: &mut Cx) {
     let space = Active::own(cx);
-    let place = |page: usize| va((1 << 16) + (page * PAGE) as u64);
-    // Nothing is put below the lowest place, so what lies between this one and the others is no gap.
+    // So many pages below the end of the user half.
+    let place = |below: usize| va(UserVa::END - (below * PAGE) as u64);
+    for (below, pages) in [(3, 1), (9, 3)] {
+        map(cx, &space, Some(place(below)), pages, WRITE).expect("room");
+    }
+    for (pages, below) in [(4, 13), (3, 6), (2, 2), (1, 14)] {
+        assert_eq!(map(cx, &space, None, pages, WRITE), Ok(place(below)));
+    }
+    // Two pages are left above the lowest place, and more below it. Those are no gap.
+    let lowest = UserVa::LOWEST.get() as usize / PAGE;
+    let rest = UserVa::END as usize / PAGE - 14 - lowest - 2;
+    reserve(cx, &space, Some(place(14 + rest)), rest).expect("room");
     map(cx, &space, Some(va(PAGE as u64)), 1, WRITE).expect("room");
-    for (first, pages) in [(2, 1), (6, 3)] {
-        map(cx, &space, Some(place(first)), pages, WRITE).expect("room");
-    }
-    for (pages, first) in [(4, 9), (3, 3), (2, 0), (1, 13)] {
-        assert_eq!(map(cx, &space, None, pages, WRITE), Ok(place(first)));
-    }
+    assert_eq!(map(cx, &space, None, 3, WRITE), Err(MapError::NoRoom));
+    assert_eq!(map(cx, &space, None, 2, WRITE), Ok(UserVa::LOWEST));
+    assert_eq!(map(cx, &space, None, 1, WRITE), Err(MapError::NoRoom));
 }
 /// What the first CPU does is counted, and nobody else does anything.
 fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
@@ -552,7 +590,15 @@ pub fn a_large_mapping_costs_nothing(cx: &mut Cx) {
         let last = at.get() + (LAST * PAGE) as u64;
         for touched in [false, true] {
             let costs = frames_and_flushes(cx, |cx| {
-                map(cx, &space, Some(at), PAGES, WRITE).expect("room");
+                let new = NewMapping {
+                    at: Where::Over(at),
+                    pages: Pages(PAGES),
+                    rights: Some(WRITE),
+                    // There isn't that much.
+                    promise: Promise::Waived,
+                    what: Mapped::Private(None),
+                };
+                space.map(&mut cx.at, &cx.me, new).expect("room");
             });
             assert_eq!(costs, [0, 0], "a mapping");
             if touched {
@@ -650,7 +696,8 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
     const LEN: usize = 3 * PAGE;
     let space = Active::own(cx);
     let top = UserVa::END - LEN as u64;
-    let before_hole = map(cx, &space, None, 3, WRITE).expect("room").get();
+    let before_hole = map(cx, &space, Some(va(1 << 21)), 3, WRITE);
+    let before_hole = before_hole.expect("room").get();
     map(cx, &space, Some(va(top)), 3, WRITE).expect("room");
     for round in 0..cx.rounds() as usize {
         let (first, past) = [(before_hole, cx.below(5000)), (top, 0)][round % 2];
@@ -817,13 +864,8 @@ pub fn what_a_space_refuses(cx: &mut Cx) {
         }
         // Addresses alone need no memory, and nobody can have a right to them.
         let all = range(va(PAGE as u64), UserVa::END as usize / PAGE - 2);
-        let new = NewMapping {
-            at: Some(all.start),
-            pages: all.pages,
-            rights: WRITE,
-            what: Mapped::Reserved,
-        };
-        assert_eq!(space.map(&mut cx.at, &cx.me, new), Ok(all.start));
+        let reserved = reserve(cx, &space, Some(all.start), all.pages.0);
+        assert_eq!(reserved, Ok(all.start));
         assert_eq!(map(cx, &space, None, 2, WRITE), Err(MapError::NoRoom));
         assert_eq!(put(cx, &space, 1 << 30, &mut [1]), Err(0));
         let refused = Err(MapError::Refused);
@@ -877,59 +919,70 @@ pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
 /// it begins and ends. A page without any rights looks as if it were gone. So if one is lost, the space says so only
 /// when the next change needs a gap, or finds one.
 pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
+    /// Up to the highest place, so that the space finds its gaps here too. As many below these are free again after each
+    /// step, so there is always a gap.
     const PAGES: usize = 24;
+    const ALL: usize = 2 * PAGES;
     for _ in 0..cx.rounds() {
         let space = Active::own(cx);
-        // From the lowest place on, so that the space finds its gaps here too.
-        let place = |page: usize| va((1 << 16) + (page * PAGE) as u64);
+        let place = |page: usize| va(UserVa::END - ((ALL - page) * PAGE) as u64);
         // The rights, and the byte that was written last.
-        let mut want = [None::<(Option<Rights>, u8)>; PAGES];
+        let mut want = [None::<(Option<Rights>, u8)>; ALL];
         for step in 1..=60_u8 {
-            let first = cx.below(PAGES);
-            let pages = 1 + cx.below(PAGES - first);
+            let first = PAGES + cx.below(PAGES);
+            let pages = 1 + cx.below(ALL - first);
             let here = range(place(first), pages);
             let rights = [READ, WRITE][cx.below(2)];
             let new = Some((Some(rights), 0));
-            match cx.below(4) {
+            let free = |at: &usize| want[*at..][..pages].iter().all(Option::is_none);
+            match cx.below(6) {
                 0 => {
                     let at = map(cx, &space, Some(here.start), pages, rights);
                     assert_eq!(at, Ok(here.start));
-                    want[first..first + pages].fill(new)
+                    want[first..][..pages].fill(new)
                 }
                 1 => {
-                    let free = |at: &usize| want.iter().skip(*at).take(pages).all(Option::is_none);
-                    let lowest = (0..).find(free).expect("behind all the others");
-                    let at = map(cx, &space, None, pages, rights);
-                    assert_eq!(
-                        at,
-                        Ok(place(lowest)),
-                        "what the space says of its lowest gap after step {step}"
-                    );
-                    let inside = PAGES.min(lowest + pages);
-                    want[lowest.min(inside)..inside].fill(new);
-                    // What lies behind the place that this test looks at.
-                    unmap(cx, &space, range(place(PAGES), PAGES)).expect("it was cut before")
+                    let at = map_at(cx, &space, Where::IfFree(here.start), pages, rights);
+                    let want_at = free(&first).then_some(here.start);
+                    assert_eq!(at, want_at.ok_or(MapError::Taken), "a place if it is free");
+                    if at.is_ok() {
+                        want[first..][..pages].fill(new)
+                    }
                 }
-                2 => {
+                kind @ (2 | 3) => {
+                    let (to, hint) = match kind {
+                        2 => (Where::Anywhere, None),
+                        _ => (Where::Near(here.start), Some(first)),
+                    };
+                    let highest = || (0..=ALL - pages).rev().find(free);
+                    let there = hint.filter(free).or_else(highest).expect("there is a gap");
+                    assert_eq!(
+                        map_at(cx, &space, to, pages, rights),
+                        Ok(place(there)),
+                        "what the space says of its highest gap after step {step}"
+                    );
+                    want[there..][..pages].fill(new);
+                    unmap(cx, &space, range(place(0), PAGES)).expect("room");
+                    want[..PAGES].fill(None)
+                }
+                4 => {
                     unmap(cx, &space, here).expect("room");
-                    want[first..first + pages].fill(None)
+                    want[first..][..pages].fill(None)
                 }
                 _ => {
                     let to = [None, Some(READ), Some(WRITE)][cx.below(3)];
-                    let these = &mut want[first..first + pages];
-                    let all = these.iter().all(Option::is_some);
-                    let answer = if all { Ok(()) } else { Err(MapError::Refused) };
+                    let these = &mut want[first..][..pages];
+                    // It stops at the first hole.
+                    let hole = these.iter().position(Option::is_none);
                     assert_eq!(
                         protect(cx, &space, here, to),
-                        answer,
+                        hole.map_or(Ok(()), |_| Err(MapError::Refused)),
                         "what the space says of a change of rights in step {step}"
                     );
-                    if all {
-                        these
-                            .iter_mut()
-                            .flatten()
-                            .for_each(|(rights, _)| *rights = to)
-                    }
+                    these[..hole.unwrap_or(pages)]
+                        .iter_mut()
+                        .flatten()
+                        .for_each(|(rights, _)| *rights = to)
                 }
             }
             for (page, want) in want.iter_mut().enumerate() {
@@ -962,6 +1015,151 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
         cx.drain();
         cx.round_done();
     }
+}
+/// How many bytes the heap has once its end has been asked to be there.
+fn move_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
+    let end = space.move_heap(&mut cx.at, &cx.me, to);
+    end.expect("it has a heap").get() - start.get()
+}
+/// The end goes anywhere, and the program takes pages of its heap away, maps others there and changes their rights.
+/// Against a plain list, which does what `mappings` has seen real Linux do.
+pub fn the_heap_grows_and_shrinks(cx: &mut Cx) {
+    const PAGES: usize = 12;
+    let start = va(1 << 21);
+    let place = |page: usize| va(start.get() + (page * PAGE) as u64);
+    for _ in 0..cx.rounds() {
+        let space = Active::own(cx);
+        space.begin_heap(&mut cx.at, &cx.me, start);
+        // Behind the last page there is something else, and it stays.
+        map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
+        let mut end = 0_usize;
+        // Whether it may be written, and what was, at its beginning and at its end.
+        let mut want = [None::<(bool, u8)>; PAGES];
+        for step in 1..=60_u8 {
+            let first = cx.below(PAGES);
+            let pages = 1 + cx.below(PAGES - first);
+            let here = range(place(first), pages);
+            let writes = cx.below(2) == 0;
+            let rights = if writes { WRITE } else { READ };
+            match cx.below(6) {
+                0..=2 => {
+                    let to = cx.below((PAGES + 2) * PAGE);
+                    let (old, new) = (end.div_ceil(PAGE), to.div_ceil(PAGE));
+                    let may = if new > old {
+                        // One page more has to be free.
+                        new < PAGES && want[old..=new].iter().all(Option::is_none)
+                    } else {
+                        new == old || want[new..old].iter().any(Option::is_some)
+                    };
+                    if may {
+                        end = to;
+                        want[new.min(old)..old].fill(None);
+                        want[old.min(new)..new].fill(Some((true, 0)))
+                    }
+                    let to = va(start.get() + to as u64);
+                    let says = move_heap(cx, &space, start, to);
+                    assert_eq!(says, end as u64, "where the heap ends after step {step}");
+                    let below = move_heap(cx, &space, start, va(start.get() - 1));
+                    assert_eq!(below, end as u64, "a heap that ends before it begins")
+                }
+                3 => {
+                    unmap(cx, &space, here).expect("room");
+                    want[first..][..pages].fill(None)
+                }
+                4 => {
+                    map(cx, &space, Some(here.start), pages, rights).expect("room");
+                    want[first..][..pages].fill(Some((writes, 0)))
+                }
+                _ => {
+                    let these = &mut want[first..][..pages];
+                    let hole = these.iter().position(Option::is_none);
+                    let done = protect(cx, &space, here, Some(rights));
+                    assert_eq!(done.is_ok(), hole.is_none());
+                    these[..hole.unwrap_or(pages)]
+                        .iter_mut()
+                        .flatten()
+                        .for_each(|(may, _)| *may = writes)
+                }
+            }
+            for (page, want) in want.iter_mut().enumerate() {
+                for at in [place(page).get(), place(page + 1).get() - 1] {
+                    let mut was = [0];
+                    let there = get(cx, &space, at, &mut was).is_ok().then_some(was[0]);
+                    assert_eq!(
+                        there,
+                        want.map(|(_, byte)| byte),
+                        "what is in page {page} of a heap after step {step}"
+                    );
+                    let wrote = put(cx, &space, at, &mut [step]).is_ok();
+                    assert_eq!(wrote, want.is_some_and(|(may, _)| may), "page {page}")
+                }
+                if let Some((true, byte)) = want {
+                    *byte = step
+                }
+            }
+        }
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+}
+/// A heap that grows a page at a time is one mapping however long it gets, and ends a page before another one. A child
+/// has a heap of its own, which begins and ends where its parent's did.
+pub fn a_heap_that_meets_a_mapping(cx: &mut Cx) {
+    alone(cx, a_long_heap)
+}
+fn a_long_heap(cx: &mut Cx) {
+    const PAGES: usize = 700;
+    let start = va(1 << 21);
+    let bytes = |pages: usize| (pages * PAGE) as u64;
+    let place = |page: usize| va(start.get() + bytes(page));
+    let Pages(all) = OneEach::memory().frames.all();
+    let space = Active::own(cx);
+    let none = space.move_heap(&mut cx.at, &cx.me, start);
+    assert_eq!(none, None, "nobody has begun it");
+    space.begin_heap(&mut cx.at, &cx.me, start);
+    map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
+    let pieces = || out(Count::PieceOut, Count::PieceBack);
+    assert_eq!(move_heap(cx, &space, start, place(1)), bytes(1));
+    let one = pieces();
+    for page in 2..PAGES {
+        assert_eq!(move_heap(cx, &space, start, place(page)), bytes(page));
+    }
+    assert_eq!(pieces(), one, "a heap takes more for each page it grows by");
+    for (to, what) in [
+        (place(PAGES), "it touches the other one"),
+        (va(place(PAGES - 1).get() + 1), "a byte is a page"),
+        (place(PAGES + 1), "it goes over the other one"),
+        (va(UserVa::END - 1), "nothing is behind the last page"),
+    ] {
+        assert_eq!(move_heap(cx, &space, start, to), bytes(PAGES - 1), "{what}")
+    }
+    unmap(cx, &space, range(place(PAGES), 1)).expect("room");
+    // As much at once as there is memory, and then once more. But no more than that at once.
+    let mut end = PAGES - 1;
+    for (more, may) in [(all + 1, false), (all, true), (all + 1, false), (all, true)] {
+        let now = move_heap(cx, &space, start, place(end + more));
+        end += if may { more } else { 0 };
+        assert_eq!(now, bytes(end), "{more} pages more of {all}")
+    }
+    put(cx, &space, start.get(), &mut [1]).expect("it may be written");
+
+    let child = shared_tests::fork(cx, &space);
+    assert_eq!(move_heap(cx, &child, start, place(1)), bytes(1));
+    assert_eq!(
+        move_heap(cx, &child, start, place(3)),
+        bytes(3),
+        "a child's heap"
+    );
+    put(cx, &child, start.get(), &mut [2]).expect("it may be written");
+    let mut was = [0];
+    get(cx, &space, start.get(), &mut was).expect("it may be read");
+    assert_eq!(was, [1], "a child writes into its parent's heap");
+    assert_eq!(
+        move_heap(cx, &space, start, place(end - 1)),
+        bytes(end - 1),
+        "its parent's heap is as long as it was"
+    );
 }
 /// One mapping, whose pages belong to the CPUs in turn. Each does what it likes with its own, all at the same time,
 /// and finds there what it left. So a change may cut what another CPU is just cutting too. Nothing puts two parts

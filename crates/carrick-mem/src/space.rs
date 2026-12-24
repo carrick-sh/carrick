@@ -27,12 +27,21 @@ pub struct Space<S: Sys> {
 /// What is mapped where. No two overlap.
 struct Layout<S: Sys> {
     mappings: Map<UserVa, Mapping<S>, S, Gaps>,
+    heap: Option<Heap>,
+}
+/// Where a program's heap begins and ends. That is two numbers, and no mapping: a program may take a page out of its heap, or
+/// map something else there, and the end stays where it is.
+#[derive(Clone, Copy)]
+struct Heap {
+    start: UserVa,
+    end: UserVa,
 }
 type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
 struct Mapping<S: Sys> {
     pages: Pages,
     /// `None` if nothing may be done there. So it is if there are no pages.
     rights: Option<Rights>,
+    promise: Promise,
     holds: Holds<S>,
 }
 enum Holds<S: Sys> {
@@ -41,6 +50,15 @@ enum Holds<S: Sys> {
     /// All but the `first` so many of these. Those are another mapping's, or gone, and so are any that are left
     /// at the end.
     Private { front: Ref<Front<S>>, first: Pages },
+}
+impl<S: Sys> Holds<S> {
+    /// Pages of its own, which nobody has touched.
+    fn zeros<H: MaySleep>(at: &mut At<'_, H>) -> Result<Holds<S>, NoMemory> {
+        Ok(Holds::Private {
+            front: Front::new(at)?,
+            first: Pages(0),
+        })
+    }
 }
 impl<S: Sys> Mapping<S> {
     /// A part of it, behind so many `others`. The pages stay in the one set that both share.
@@ -59,7 +77,20 @@ impl<S: Sys> Mapping<S> {
         Mapping {
             pages,
             rights: self.rights,
+            promise: self.promise,
             holds,
+        }
+    }
+    /// Whether so many of its pages may get these rights.
+    fn may_get(&self, to: Option<Rights>, pages: Pages) -> Result<(), MapError> {
+        let writes = |rights: Option<Rights>| rights.is_some_and(|rights| rights.write);
+        match self.holds {
+            // One without pages has none that anybody could have a right to.
+            Holds::Nothing if to.is_some() => Err(MapError::Refused),
+            Holds::Private { .. } if writes(to) && !writes(self.rights) => {
+                self.promise.can_be_kept::<S>(pages)
+            }
+            Holds::Nothing | Holds::Private { .. } => Ok(()),
         }
     }
 }
@@ -104,6 +135,11 @@ fn end_of(at: UserVa, pages: Pages) -> u64 {
     at.get() + (pages.0 * PAGE) as u64
 }
 
+/// What a program may do with its heap.
+const HEAP: Rights = Rights {
+    write: true,
+    execute: false,
+};
 /// So many entries change in one hold of the lock on the page tables.
 pub(crate) const AT_ONCE: usize = 64;
 
@@ -193,6 +229,7 @@ impl<S: Sys> Layout<S> {
     const fn new() -> Layout<S> {
         Layout {
             mappings: Map::new(),
+            heap: None,
         }
     }
     /// All of them, from the lowest on, and where each starts.
@@ -211,6 +248,9 @@ impl<S: Sys> Layout<S> {
         me: &Current<'_, S>,
     ) -> Result<(Layout<S>, Sets<'_, S>), NoFork> {
         let (mut new, mut sets) = (Layout::new(), Map::new());
+        if !wrong!(AChildHasNoHeap) {
+            new.heap = self.heap
+        }
         for (start, mapping) in self.each() {
             goes_on(me)?;
             let holds = match &mapping.holds {
@@ -254,6 +294,13 @@ impl<S: Sys> Layout<S> {
         let (at, mapping) = self.mappings.up_to(&va)?;
         (va.get() < end_of(*at, mapping.pages)).then_some((*at, mapping))
     }
+    /// Whether the mapping that has the first page of `range` may get these rights, as far as `range` goes.
+    fn may_all_get(&self, range: VaRange, to: Option<Rights>) -> Result<(), MapError> {
+        let (at, mapping) = self.at(range.start).ok_or(MapError::Refused)?;
+        let end = end_of(at, mapping.pages).min(range.end());
+        let pages = index((end - range.start.get()) / PAGE as u64);
+        mapping.may_get(to, Pages(pages))
+    }
     /// The lowest mapping that has a page in `range`.
     fn first_in(&self, range: VaRange) -> Option<(UserVa, &Mapping<S>)> {
         self.at(range.start).or_else(|| {
@@ -261,44 +308,67 @@ impl<S: Sys> Layout<S> {
             (at.get() < end_of(range.start, range.pages)).then_some((*at, mapping))
         })
     }
-    /// Is every page of `range` mapped, by a mapping that is `like` this?
-    fn all(&self, range: VaRange, like: impl Fn(&Mapping<S>) -> bool) -> bool {
-        let end = end_of(range.start, range.pages);
-        let mut next = Some(range.start);
-        while let Some(va) = next.filter(|va| va.get() < end) {
-            let Some((at, mapping)) = self.at(va).filter(|(_, mapping)| like(mapping)) else {
-                return false;
-            };
-            next = UserVa::new(end_of(at, mapping.pages))
-        }
-        true
-    }
-    /// The lowest place with nothing in it. Each step goes one entry down.
+    /// The highest place with nothing in it. Each step goes one entry down.
     fn gap(&self, pages: Pages) -> Option<VaRange> {
         let len = pages.0.checked_mul(PAGE)? as u64;
-        // Nobody has anything from `start` on, as far as the first of what is below `place`.
-        let (mut start, mut place) = (UserVa::LOWEST.get(), self.mappings.top());
+        // Nobody has anything below `end`, as far as the last of what is above `place`.
+        let (mut end, mut place) = (UserVa::END, self.mappings.top());
         while let Some(entry) = place {
-            let fits = |end: u64| end.saturating_sub(start) >= len;
-            place = match &entry.left {
-                Some(left) if fits(left.about.start) || left.about.widest >= len => &entry.left,
-                left => {
-                    start = left.as_ref().map_or(start, |left| left.about.end);
-                    if entry.key.get().saturating_sub(start) >= len {
+            let fits = |start: u64| end.saturating_sub(start) >= len;
+            place = match &entry.right {
+                Some(right) if fits(right.about.end) || right.about.widest >= len => &entry.right,
+                right => {
+                    end = right.as_ref().map_or(end, |right| right.about.start);
+                    let its_end = end_of(entry.key, entry.value.pages);
+                    if end.saturating_sub(its_end) >= len {
                         break;
                     }
-                    let end = end_of(entry.key, entry.value.pages);
-                    start = start.max(end);
-                    &entry.right
+                    end = end.min(entry.key.get());
+                    &entry.left
                 }
             }
         }
-        whole(UserVa::new(start)?, pages)
+        let start = end.checked_sub(len)?;
+        let start = UserVa::new(start).filter(|start| *start >= UserVa::LOWEST)?;
+        whole(start, pages)
     }
     /// Is it all in one mapping?
     fn all_one(&self, range: VaRange) -> bool {
         self.at(range.start)
             .is_some_and(|(at, m)| end_of(at, m.pages) >= end_of(range.start, range.pages))
+    }
+    /// So many more pages at `range`, where nothing is. They go on with the mapping that ends there, if that is alike. So one
+    /// that grows page by page stays one, however often it does.
+    ///
+    /// A page's number in its set follows its address, so the others who have the same set never meet these.
+    fn grow(
+        &mut self,
+        at: &mut At<'_, LayoutL>,
+        range: VaRange,
+        rights: Rights,
+    ) -> Result<(), NoMemory> {
+        let promise = Promise::Wanted;
+        let below = self.mappings.up_to(&range.start);
+        let goes_on = below.is_some_and(|(at, mapping)| {
+            end_of(*at, mapping.pages) == range.start.get()
+                && matches!(mapping.holds, Holds::Private { .. })
+                && (mapping.rights, mapping.promise) == (Some(rights), promise)
+        });
+        let below = below.map(|(at, _)| *at);
+        if let Some(below) = below.filter(|_| goes_on && !wrong!(EachPageOfAHeapIsAMapping)) {
+            let (room, mut mapping) = must(self.mappings.take(&below), "it was there just now");
+            mapping.pages.0 += range.pages.0;
+            self.mappings.insert(room, below, mapping);
+            return Ok(());
+        }
+        let mapping = Mapping {
+            pages: range.pages,
+            rights: Some(rights),
+            promise,
+            holds: Holds::zeros(at)?,
+        };
+        self.mappings.insert(Vacant::new(at)?, range.start, mapping);
+        Ok(())
     }
     /// Which ends of `range` are inside a mapping. That one is cut there.
     fn cuts(&self, range: VaRange) -> [bool; 2] {
@@ -622,8 +692,8 @@ impl<S: Sys> Space<S> {
     pub(crate) fn root(&self) -> &<S::A as Arch>::Root {
         &self.root
     }
-    /// Takes addresses, and no memory for pages: each comes with its first touch, and is all zeros. Whatever was at a
-    /// given place is gone. If it fails, nothing has changed.
+    /// Takes addresses, and no memory for pages: each comes with its first touch, and is all zeros. If it fails, nothing
+    /// has changed.
     pub fn map(
         &self,
         at: &mut At<'_, Top>,
@@ -631,40 +701,108 @@ impl<S: Sys> Space<S> {
         m: NewMapping<S>,
     ) -> Result<UserVa, MapError> {
         // Before any memory is taken, because a program chooses the length.
-        let first = whole(m.at.unwrap_or(UserVa::LOWEST), m.pages);
-        let too_long = m.at.is_none() && m.pages.0 > 0;
-        let first = first.ok_or(if too_long {
-            MapError::NoRoom
-        } else {
-            MapError::Refused
+        let given = match m.at {
+            Where::Anywhere => None,
+            Where::Near(start) | Where::IfFree(start) | Where::Over(start) => Some(start),
+        };
+        let range = whole(given.unwrap_or(UserVa::LOWEST), m.pages);
+        let range = range.ok_or(match m.at {
+            Where::Anywhere if m.pages.0 > 0 => MapError::NoRoom,
+            _ => MapError::Refused,
         })?;
-        if wrong!(MapTakesOutFirst) && m.at.is_some() {
-            self.unmap(at, me, first)?
+        if m.rights.is_some_and(|rights| rights.write) {
+            m.promise.can_be_kept::<S>(m.pages)?
+        }
+        if wrong!(MapTakesOutFirst) && matches!(m.at, Where::Over(_)) {
+            self.unmap(at, me, range)?
         }
         let holds = match m.what {
             Mapped::Reserved => Holds::Nothing,
-            Mapped::Private(None) => Holds::Private {
-                front: Front::new(at)?,
-                first: Pages(0),
-            },
+            Mapped::Private(None) => Holds::zeros(at)?,
             #[expect(clippy::todo, reason = "slice 3: objects")]
             Mapped::Private(Some(_)) | Mapped::Shared(..) => todo!("slice 3: objects"),
         };
         let mapping = Mapping {
             pages: m.pages,
-            rights: matches!(holds, Holds::Private { .. }).then_some(m.rights),
+            rights: m.rights.filter(|_| matches!(holds, Holds::Private { .. })),
+            promise: m.promise,
             holds,
         };
         let room = Vacant::new(at)?;
         self.layout.write(at, me, |layout, at| {
+            let is_free = |range: VaRange| layout.first_in(range).is_none();
             let range = match m.at {
-                None => layout.gap(m.pages).ok_or(MapError::NoRoom)?,
-                Some(_) => first,
+                Where::Near(_) if is_free(range) => range,
+                Where::Anywhere | Where::Near(_) => layout.gap(m.pages).ok_or(MapError::NoRoom)?,
+                Where::IfFree(_) if !is_free(range) && !wrong!(IfFreeGoesOver) => {
+                    return Err(MapError::Taken);
+                }
+                Where::IfFree(_) | Where::Over(_) => range,
             };
             self.take_out(at, layout, range)?;
             layout.mappings.insert(room, range.start, mapping);
             Ok(range.start)
         })
+    }
+    /// The program's heap is here from now on, with nothing in it.
+    pub fn begin_heap(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, start: UserVa) {
+        let heap = Heap { start, end: start };
+        self.layout
+            .write(at, me, |layout, _| layout.heap = Some(heap))
+    }
+    /// Moves the end of the heap, if that can be, and says where it is then. `None` if there is no heap.
+    ///
+    /// New pages are zeros and may be written. They need as many free places and one more, so that nobody runs from the
+    /// heap into another mapping. Whatever is mapped behind a new end is gone, whoever mapped it. But if nothing is there,
+    /// the end stays. So it is on Linux.
+    pub fn move_heap(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        to: UserVa,
+    ) -> Option<UserVa> {
+        self.layout.write(at, me, |layout, at| {
+            let heap = layout.heap?;
+            let end = match self.fit_heap(at, layout, heap, to) {
+                Ok(()) => to,
+                Err(_) => heap.end,
+            };
+            layout.heap = Some(Heap { end, ..heap });
+            Some(end)
+        })
+    }
+    /// If it fails, nothing has changed.
+    fn fit_heap(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        heap: Heap,
+        to: UserVa,
+    ) -> Result<(), MapError> {
+        if to < heap.start {
+            return Err(MapError::Refused);
+        }
+        let up = |va: UserVa| UserVa::new(va.get().next_multiple_of(PAGE as u64));
+        let (old, new) = (up(heap.end), up(to));
+        let (old, new) = (old.ok_or(MapError::NoRoom)?, new.ok_or(MapError::NoRoom)?);
+        let pages = Pages(index(old.get().abs_diff(new.get()) / PAGE as u64));
+        if new > old {
+            let start = old;
+            let apart = usize::from(!wrong!(TheHeapTouchesOthers));
+            let free = whole(start, Pages(pages.0 + apart)).ok_or(MapError::NoRoom)?;
+            if layout.first_in(free).is_some() {
+                return Err(MapError::Taken);
+            }
+            Promise::Wanted.can_be_kept::<S>(pages)?;
+            layout.grow(at, VaRange { start, pages }, HEAP)?
+        } else if new < old {
+            let gone = VaRange { start: new, pages };
+            if layout.first_in(gone).is_none() && !wrong!(TheHeapGivesBackNothing) {
+                return Err(MapError::Refused);
+            }
+            self.take_out(at, layout, gone)?
+        }
+        Ok(())
     }
     /// Makes entries for a mapping that has none. Only those pages get one that are there and have a page table.
     fn show(&self, at: &mut At<'_, LayoutL>, start: UserVa, mapping: &Mapping<S>, rights: Rights) {
@@ -724,7 +862,9 @@ impl<S: Sys> Space<S> {
                     self.tables.with(at, |tables, _| {
                         for (va, n) in turn.each() {
                             tables.change(va, slots.slot(n), None, &mut old);
-                            slots.replace(n, PageSlot::empty(), &mut old)
+                            if !wrong!(HeapKeepsOldBytes) {
+                                slots.replace(n, PageSlot::empty(), &mut old)
+                            }
                         }
                     })
                 })
@@ -735,8 +875,10 @@ impl<S: Sys> Space<S> {
         }
         Ok(())
     }
-    /// `None` takes away every right. What a page holds stays. When it returns, every CPU does as the
-    /// new rights say. All of `range` has to be mapped, or nothing changes.
+    /// `None` takes away every right. What a page holds stays. When it returns, every CPU does as the new rights say.
+    ///
+    /// From the lowest page on. If it comes to one that isn't mapped, or to a mapping that can't have these rights, it
+    /// stops there, and what came before has them. So it is on Linux. Without memory nothing changes.
     pub fn protect(
         &self,
         at: &mut At<'_, Top>,
@@ -746,18 +888,18 @@ impl<S: Sys> Space<S> {
     ) -> Result<(), MapError> {
         let range = whole(range.start, range.pages).ok_or(MapError::Refused)?;
         self.layout.write(at, me, |layout, at| {
-            // One without pages has none that anybody could have a right to.
-            let may = |m: &Mapping<S>| to.is_none() || matches!(m.holds, Holds::Private { .. });
-            if !layout.all(range, may) {
-                return Err(MapError::Refused);
-            }
             let ends = layout.cuts(range).into_iter().filter(|cut| *cut).count();
             let mut rooms = Rooms::new(at, ends)?;
             let mut old = Shootdown::new(self);
             let mut next = Some(range);
+            let mut done = Ok(());
             while let Some(range) = next {
+                done = layout.may_all_get(range, to);
+                if done.is_err() {
+                    break;
+                }
                 let taken = layout.take_from(range, &mut rooms);
-                let (start, mut mapping) = must(taken, "all of it is mapped");
+                let (start, mut mapping) = must(taken, "its first page is mapped");
                 self.change(at, start, &mapping, to, &mut old);
                 mapping.rights = to;
                 let pages = Pages(range.pages.0 - mapping.pages.0);
@@ -768,7 +910,7 @@ impl<S: Sys> Space<S> {
                 layout.mappings.insert(rooms.get(), start, mapping);
             }
             old.release(at);
-            Ok(())
+            done
         })
     }
     /// From the rights that a mapping has to others.
@@ -1206,9 +1348,12 @@ pub enum AccessError {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapError {
+    /// Not for the mapping itself, or not for all of its pages at once: [`Promise`].
     NoMemory,
     /// Nothing that large is free.
     NoRoom,
+    /// Something is there.
+    Taken,
     /// The object can't give these rights, or part of the range isn't mapped. Or it isn't whole pages
     /// in the user half.
     Refused,
@@ -1240,11 +1385,42 @@ pub enum NoFork {
 }
 
 pub struct NewMapping<S: Sys> {
-    /// `None` lets the space choose. A given place replaces what was there.
-    pub at: Option<UserVa>,
+    pub at: Where,
     pub pages: Pages,
-    pub rights: Rights,
+    /// `None` if nothing may be done there, until somebody changes that.
+    pub rights: Option<Rights>,
+    pub promise: Promise,
     pub what: Mapped<S>,
+}
+/// Where a new mapping goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    /// The highest free place, and nothing below [`UserVa::LOWEST`].
+    Anywhere,
+    /// Here if nothing is there, and otherwise as if no place was given.
+    Near(UserVa),
+    /// Here, or it's [`MapError::Taken`].
+    IfFree(UserVa),
+    /// Here. Whatever was there is gone.
+    Over(UserVa),
+}
+/// Whether there has to be memory for all of a mapping at once, as soon as somebody may write to it. Each is looked at by
+/// itself, so together they may want more than there is, and then a program can find none at a touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promise {
+    /// One that is longer than all of the machine's memory is refused.
+    Wanted,
+    /// The program knows that it may find none.
+    Waived,
+}
+impl Promise {
+    fn can_be_kept<S: Sys>(self, pages: Pages) -> Result<(), MapError> {
+        let too_many = pages.0 > S::memory().frames.all().0;
+        if self == Promise::Wanted && too_many && !wrong!(PromisesWhatNeverFits) {
+            return Err(MapError::NoMemory);
+        }
+        Ok(())
+    }
 }
 /// Offsets are in pages.
 pub enum Mapped<S: Sys> {

@@ -15,7 +15,7 @@ use carrick_ladder::{
     toy::{EXIT, TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{Limit, Rlimit, Word};
-use carrick_mem::{Mapped, NewMapping, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Mapped, NewMapping, Pool, Pooled, Promise, Ref, Sys, Where, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, News, PersonalityName, StartError, bytes_of};
 
@@ -65,12 +65,13 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let room = NewMapping {
-            at: UserVa::new(ROOM),
+            at: UserVa::new(ROOM).map_or(Where::Anywhere, Where::Over),
             pages: Pages(1),
-            rights: Rights {
+            rights: Some(Rights {
                 write: true,
                 execute: false,
-            },
+            }),
+            promise: Promise::Wanted,
             what: Mapped::Private(None),
         };
         let mapped = cx.space.map(&mut cx.at, &cx.me, room);

@@ -18,13 +18,13 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoFork,
-    NoMemory, Pool, Pooled, Ref, Sys, Vacant,
+    NoMemory, Pool, Pooled, Promise, Ref, Sys, Vacant, Where,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
-use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, unmap, va};
+use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, reserve, unmap, va};
 use std::{
     array,
     cell::{Cell, RefCell},
@@ -121,6 +121,8 @@ mod rows {
         a_copy_into_another_space: 200;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
+        the_heap_grows_and_shrinks: 40;
+        a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
         every_cpu_cuts_one_space: 180;
         unmap_beside_a_copy: 500;
@@ -965,13 +967,8 @@ fn a_kill_ends_a_fork_within_a_turn() {
                     map(cx, &space, Some(pages(first, 1).start), len, WRITE).expect("room");
                 }
                 for n in 0..500 {
-                    let reserved = NewMapping {
-                        at: Some(pages(2000 + 2 * n, 1).start),
-                        pages: Pages(1),
-                        rights: READ,
-                        what: Mapped::Reserved,
-                    };
-                    space.map(&mut cx.at, &cx.me, reserved).expect("room");
+                    let at = pages(2000 + 2 * n, 1).start;
+                    reserve(cx, &space, Some(at), 1).expect("room");
                 }
                 space
             };
@@ -1179,9 +1176,10 @@ fn a_reserved_page_is_nobodys() {
                 execute: true,
             };
             let new = NewMapping {
-                at: Some(va(SOMEWHERE)),
+                at: Where::Over(va(SOMEWHERE)),
                 pages: Pages(1),
-                rights,
+                rights: Some(rights),
+                promise: Promise::Wanted,
                 what: Mapped::Reserved,
             };
             let at = space.map(&mut cx.at, &cx.me, new).expect("room");
@@ -1254,31 +1252,23 @@ fn a_gap_is_found_beside_thousands() {
         once(64 << 20, |cx| {
             let space = Active::own(cx);
             // Every second page is free, and that's too little for two.
-            let mut reserve = |at: Option<u64>, pages| {
-                let new = NewMapping {
-                    at: at.map(|page| va(SOMEWHERE + page * PAGE as u64)),
-                    pages: Pages(pages),
-                    rights: WRITE,
-                    what: Mapped::Reserved,
-                };
+            // So many pages below the end of the user half.
+            let end = carrick_arch::UserVa::END;
+            let place = |below: u64| va(end - below * PAGE as u64);
+            let mut take = |at: Option<u64>, pages| {
                 let start = Instant::now();
-                let at = space.map(&mut cx.at, &cx.me, new).expect("room");
-                (at.get(), start.elapsed())
+                let at = reserve(cx, &space, at.map(place), pages).expect("room");
+                (at, start.elapsed())
             };
-            // Below them all.
-            reserve(None, 512 - 16);
-            for n in 0..MANY {
-                reserve(Some(2 * n), 1);
+            for n in 1..=MANY {
+                take(Some(2 * n), 1);
             }
             let mut middle = |given: bool| {
                 let mut times: Vec<_> = (0..500)
                     .map(|n| {
-                        let behind = 2 * MANY + 2 * n + if given { 2_000 } else { 0 };
-                        let (at, time) = reserve(given.then_some(behind), 2);
-                        assert_eq!(
-                            at,
-                            SOMEWHERE + (behind - 1 + u64::from(given)) * PAGE as u64
-                        );
+                        let below = 2 * MANY + 2 * (n + 1) + if given { 2_000 } else { 0 };
+                        let (at, time) = take(given.then_some(below), 2);
+                        assert_eq!(at, place(below));
                         time
                     })
                     .collect();

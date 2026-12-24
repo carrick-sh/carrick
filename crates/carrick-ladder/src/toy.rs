@@ -284,9 +284,10 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
             execute: false,
         };
         let m = NewMapping {
-            at: None,
+            at: Where::Anywhere,
             pages: Pages(1),
-            rights,
+            rights: Some(rights),
+            promise: Promise::Wanted,
             what: Mapped::Private(None),
         };
         space

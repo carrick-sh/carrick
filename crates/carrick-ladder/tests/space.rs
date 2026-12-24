@@ -68,6 +68,14 @@ fn an_unmapped_page_is_gone_everywhere() {
     passes("an_unmapped_page_is_gone_everywhere", 20_000);
 }
 #[test]
+fn the_heap_grows_and_shrinks() {
+    passes("the_heap_grows_and_shrinks", 300);
+}
+#[test]
+fn a_heap_that_meets_a_mapping() {
+    passes("a_heap_that_meets_a_mapping", 100);
+}
+#[test]
 fn a_mapping_is_cut_anywhere() {
     passes("a_mapping_is_cut_anywhere", 300);
 }
