@@ -134,10 +134,11 @@ fn a_child_killed_before_its_first_step(row: &mut Row<'_, '_, '_>) {
         round_done()
     }
 }
-/// Under no lock, under one, and after a sleep in which every CPU was idle. The idle check looks at it then.
+/// Under no lock, under one, and after a sleep in which every CPU was idle. The idle check looks at it then. Or the
+/// family refuses it, in the middle of its commit.
 fn an_abandoned_child_leaves_nothing(row: &mut Row<'_, '_, '_>) {
     for n in 0..rounds() {
-        let parent = launch_with(row, Kins::GivesUp, n % 3);
+        let parent = launch_with(row, Kins::GivesUp, n % 4);
         assert_eq!(empty(row, &parent), WELL, "how the parent left");
         round_done()
     }
@@ -150,7 +151,7 @@ fn a_fork_without_memory_leaves_nothing(row: &mut Row<'_, '_, '_>) {
     let_go(row, &keeper);
     round_done()
 }
-/// Its child sleeps for ever, and takes its time to leave.
+/// Its child has its program from the start, sleeps for ever, and takes its time to leave.
 fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
     for _ in 0..rounds() {
         LEFT.store(0, Relaxed);
@@ -161,9 +162,17 @@ fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
     }
 }
 /// There are so many processes in it that they aren't all killed in one hold, and the last one forks without a pause.
-/// Somebody ends the container, or its first process leaves.
+/// Somebody ends the container, or its first process leaves. That process hears why, wherever it was in its fork.
+///
+/// It goes on until a kill has come often enough in the middle of a commit, in each of the two ways.
 fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
-    for n in 0..rounds() {
+    for n in 0.. {
+        let met = MET_IN_A_COMMIT.each_ref().map(|met| met.load(Relaxed));
+        if n >= rounds() && met.iter().all(|met| *met >= MEETINGS) {
+            shared().out[1].store(met[0].into(), Relaxed);
+            shared().out[4].store(met[1].into(), Relaxed);
+            break;
+        }
         let first = launch_with(row, Kins::Crowd, n % 2);
         row.wait_for_turn(FIRST);
         turn().with(row.at, |turn, _| turn.0 = 0);
@@ -171,14 +180,16 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
         while Cpu::now().0 < until {
             spin_loop()
         }
-        let how = if n % 2 == 0 {
-            first.container().end(row.at, Kill::Asked);
-            KILLED
+        let (how, others) = if n % 2 == 0 {
+            first.container().end(row.at, Kill::OutOfMemory);
+            (OUT_OF_MEMORY, How::OutOfMemory)
         } else {
             turn().with(row.at, |turn, _| turn.0 = LEAVERS);
-            WELL
+            (WELL, How::Killed)
         };
         assert_eq!(empty(row, &first), how, "how the first one left");
+        let forker = FORKER.load(Relaxed);
+        assert_eq!(forker, others as u32, "why the one that forks has ended");
         turn().with(row.at, |turn, _| turn.0 = 0);
         round_done()
     }
@@ -186,6 +197,15 @@ fn a_container_ends_as_a_process_forks(row: &mut Row<'_, '_, '_>) {
 
 /// The turn of a first process that leaves its crowd.
 const LEAVERS: u32 = 4;
+const OUT_OF_MEMORY: End = End {
+    how: How::OutOfMemory,
+    code: 0,
+};
+/// How often a commit has refused though the parent was alive when it began, by who ended the container.
+static MET_IN_A_COMMIT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+const MEETINGS: u32 = 8;
+/// Why the last process has ended that forked for ever.
+static FORKER: AtomicU32 = AtomicU32::new(0);
 /// How many children have gone that were never to run.
 static GONE: AtomicU32 = AtomicU32::new(0);
 /// How many children that sleep have left.
@@ -436,7 +456,7 @@ impl KinThread {
         change: impl FnOnce(&mut <Cpu as Arch>::Regs),
     ) -> Result<ForkReady<'a, Machine>, NoFork> {
         let calls = AtomicU32::new(self.calls.load(Relaxed));
-        let (kin, how) = (self.kin, 0);
+        let (kin, how) = (self.kin, self.how);
         let child = KinThread {
             kin,
             does,
@@ -510,6 +530,11 @@ impl KinThread {
         match self.how {
             0 => drop(ready),
             1 => self.kin.family.with(&mut cx.at, |_, _| drop(ready)),
+            // It would run once this lock is open.
+            2 => self.kin.family.with(&mut cx.at, |_, at| {
+                let made = ready.commit(at, |_| Err(None::<Killed>));
+                assert!(matches!(made, Err(None)), "the family refuses")
+            }),
             _ => {
                 let until = Until {
                     deadline: Some(Ticks(Cpu::now().0 + soon())),
@@ -587,8 +612,28 @@ impl KinThread {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
         let too_late = too_late();
         loop {
-            let child = self.fork(cx, Kins::Leaves, |_| {});
-            if self.commit(cx, child).is_err() || cx.breathe().is_err() {
+            let ready = match self.fork(cx, Kins::Leaves, |_| {}) {
+                Ok(ready) => ready,
+                Err(NoFork::Killed(_)) => return,
+                Err(NoFork::NoMemory) => panic!("no memory for a child"),
+            };
+            let mut lived = false;
+            let word = cx.me.word();
+            let made = self.kin.family.with(&mut cx.at, |_, at| {
+                ready.commit(at, |_| {
+                    lived = word.alive().is_ok();
+                    // It takes its time, so a kill often comes just now.
+                    let until = Cpu::now().0 + soon() / 20;
+                    while Cpu::now().0 < until {
+                        spin_loop()
+                    }
+                    Ok::<_, Killed>(())
+                })
+            });
+            if made.is_err() && lived {
+                MET_IN_A_COMMIT[self.how as usize].fetch_add(1, Relaxed);
+            }
+            if made.is_err() || cx.breathe().is_err() {
                 return;
             }
             assert!(Cpu::now() < too_late, "nobody has killed it")
@@ -624,7 +669,9 @@ impl ThreadRole<Machine> for KinThread {
                 Kins::HasNoMemory => self.has_no_memory(cx),
                 Kins::LeavesAChild => {
                     let child = self.fork(cx, Kins::Sleeps, |_| {});
-                    self.commit(cx, child).expect("nobody kills it");
+                    let child = self.commit(cx, child).expect("nobody kills it");
+                    let loaded = child.loaded(&mut cx.at, &cx.me, Until::default());
+                    assert_eq!(loaded.ok(), Some(Ok(())), "a copy has its program");
                     cx.end_process(WELL)
                 }
                 Kins::Crowd => self.has_a_crowd(cx),
@@ -660,7 +707,10 @@ impl Pooled for KinProcess {
 }
 impl ProcessRole<Machine> for KinProcess {
     /// A child that sleeps needs a while for this. Whoever doesn't wait for it is earlier.
-    fn ending(&self, _: &mut LastOut<'_, Machine>, _: End) {
+    fn ending(&self, _: &mut LastOut<'_, Machine>, end: End) {
+        if self.does == Kins::ForksForEver {
+            FORKER.store(end.how as u32, Relaxed)
+        }
         if self.does == Kins::Sleeps {
             let until = Cpu::now().0 + soon();
             while test() == "a_container_ends_with_its_first_process" && Cpu::now().0 < until {

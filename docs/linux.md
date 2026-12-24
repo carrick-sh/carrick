@@ -17,7 +17,8 @@ A program starts if its file is
 - and small enough for the limits below.
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
-root. Its stack doesn't grow.
+root, as process 1 of a container of its own, as with `docker run`. If it ends, all
+others in there are killed. Its stack doesn't grow.
 
 A page of its memory is there once the program touches it, so it may have more than the
 machine. A program isn't started, with `StartError::NoMemory`, if
@@ -34,10 +35,10 @@ Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
 How far a program with a C library gets depends on the library, because `mmap` and
 `brk` aren't written yet:
 
-- **C with musl:** nobody has run one on carrick. On real Linux, with only the calls
-  below allowed, one that calls `printf` runs to its end.
-- **C with glibc:** nobody has run one on carrick. On real Linux, with only the calls
-  below allowed, it gives up before `main`.
+- **C with musl:** nobody has run one on carrick. On real Linux, with only 15 of
+  the calls below allowed, one that calls `printf` runs to its end.
+- **C with glibc:** nobody has run one on carrick. On real Linux, with the same 15 calls,
+  it gives up before `main`.
 - **Rust's standard library with musl:** five were run on carrick on x86-64, and each
   ended with SIGSEGV.
 
@@ -77,13 +78,21 @@ These work:
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
+| `clone` | both | Only what `fork` does, also with another stack for the child. ENOSYS with any other flag than SIGCHLD |
+| `fork` | x86-64 | All of it |
+| `wait4` | both | For one child, or for any. ENOSYS with an option, for a group, or if the usage is wanted |
+| `getpid` | both | All of it |
+| `getppid` | both | All of it |
+| `gettid` | both | All of it |
+| `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
+| `exit` | both | All of it. A process has only one thread |
 | `exit_group` | both | All of it |
 
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `clone`, `exit`, `get_robust_list`, `getpid`, `getppid`, `gettid`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `prlimit64`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `set_robust_list`, `set_tid_address`, `sigaltstack`, `tkill`, `umask`, `uname`, `wait4`, `waitid`
-- Only on x86-64: `fork`, `pipe`
+- On both CPUs: `brk`, `get_robust_list`, `kill`, `mmap`, `mprotect`, `munmap`, `pipe2`, `prlimit64`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `set_robust_list`, `sigaltstack`, `tkill`, `umask`, `uname`, `waitid`
+- Only on x86-64: `pipe`
 
 ## Features that you can switch off
 
@@ -144,6 +153,7 @@ Nobody has chosen these for good. Don't rely on them.
 |---|---|
 | **No SIGPIPE** | If nobody reads its output any more, `write` answers EPIPE, and the program goes on. Linux also sends a signal, which ends most programs |
 | **No memory left** | The program that touches a new page then is ended, and you get `How::OutOfMemory`. Linux chooses which program to end, and that may be another one |
+| **How many processes there may be** | Only the machine's memory is a limit. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
 | **A full disk** | With `Stdio::Inherit` into a file, a `write` succeeds before the bytes are on the disk. If that fails, a later `write` answers EIO, whatever the reason was. If there is no later one, the program never hears of it. On Linux the `write` itself answers ENOSPC |
@@ -155,6 +165,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
 | **What a program can ask about its start** | The auxiliary vector has no `AT_HWCAP` or `AT_HWCAP2`, no `AT_EXECFN`, no `AT_MINSIGSTKSZ`, nothing about `rseq`, and no vDSO |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
+| **`wait4` with a status that is half in a bad address** | It answers EFAULT, and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
@@ -164,7 +175,8 @@ Nobody has chosen these for good. Don't rely on them.
   `/proc`, `/dev` or `/tmp`.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
-- **Children and threads.** `fork`, `clone`, `execve` and `wait4` aren't there.
+- **Other programs, and threads.** A program can fork, but not start another one:
+  `execve` isn't there. There is no `pipe` between a program and its child either.
 - **Signals.** A program can't catch or send any. A fault ends it, with the signal that
   Linux would use.
 - **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be

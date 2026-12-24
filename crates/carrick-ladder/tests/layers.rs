@@ -43,11 +43,12 @@ const TABLE: &[Row] = &[
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
     ("carrick-soft", ENGINE, &["libc"]),
     ("carrick-soft-x86", &["carrick-soft", "carrick-machine", "carrick-cpu-model", "carrick-wire"], &["iced-x86"]),
-    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-cpu-model"], NONE),
+    ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], NONE),
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
         "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], &["libc"]),
     ("carrick-linux", &["carrick", "carrick-linux-abi"], NONE),
-    ("carrick-oci", &["carrick-linux"], NONE),
+    ("carrick-oci", &["carrick-linux", "carrick-wire"], &["rustls", "rustls-graviola", "rustls-native-certs", "serde",
+        "serde_json", "sha2", "ureq"]),
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
     // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest
     // with its rows.
@@ -144,4 +145,11 @@ fn layers_catches_each_mistake() {
         ["carrick-machine may not use kvm-ioctls"]
     );
     assert_eq!(one("carrick-kvm", "kvm-ioctls"), [""; 0]);
+    // Whoever embeds a machine and pulls no images never compiles what pulls them.
+    for krate in ["carrick", "carrick-linux"] {
+        assert_eq!(
+            one(krate, "carrick-oci"),
+            [format!("{krate} may not use carrick-oci")]
+        );
+    }
 }

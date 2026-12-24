@@ -16,7 +16,7 @@ mod programs;
 mod threads;
 
 pub use crate::one_each::OneEach as Fake;
-pub use host::{Asked, Host};
+pub use host::{Asked, Host, total};
 pub use memory::{FakeFlush, FakePte, FakeRoot};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
@@ -26,19 +26,20 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, RAM_BASE};
+use carrick_mem::{Mapped, NewMapping, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
-use carrick_sync::{At, Current, Top, Word};
+use carrick_sync::{At, Current, Level, Top, Word};
 use carrick_wire::{BootRecord, MAX_CPUS, index, wrong};
 use std::{
     cell::Cell,
     ops::Range,
     panic, process,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -495,6 +496,7 @@ impl Fake {
                 // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
                 let mut at = unsafe { Fake::enter(id, free, setup.drain) };
                 let word = Word::new(OwnSeat::default());
+                WORDS[index(id.0.into())].store((&raw const word).cast_mut(), Release);
                 // SAFETY: it's this thread's, which never ends.
                 let me = unsafe { Current::new(&word) };
                 // SAFETY: `Fake::run` returns only once every CPU has finished, and never unwinds, so `cpu` is
@@ -523,6 +525,43 @@ impl Fake {
             stop("a CPU has halted, and what it should do isn't done")
         }
         machine
+    }
+}
+
+/// Of the thread on each CPU of [`Fake::run`]. That thread never ends.
+static WORDS: [AtomicPtr<Word<Fake>>; MAX_CPUS] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; MAX_CPUS];
+impl Fake {
+    /// Kills the thread that another CPU has, as when its process ends.
+    pub fn kill<H: Level>(at: &mut At<'_, H>, cpu: CpuId) {
+        // SAFETY: null, or the thread's own, which stays.
+        let word = unsafe { WORDS[index(cpu.0.into())].load(Acquire).as_ref() };
+        word.expect("that CPU has begun").kill(at)
+    }
+    /// Does `f` as a program with a space of its own. In it are `pages` that it may read and write, and behind them
+    /// a hole. `f` gets their first address.
+    pub fn with_pages<R>(
+        at: &mut At<'_, Top>,
+        me: &Current<'_, Fake>,
+        pages: usize,
+        f: impl FnOnce(&mut At<'_, Top>, &Space<Fake>, UserVa) -> R,
+    ) -> R {
+        let space = Space::new(at).expect("memory for a space");
+        let new = NewMapping {
+            at: UserVa::new(1 << 22),
+            pages: Pages(pages),
+            rights: Rights {
+                write: true,
+                execute: false,
+            },
+            what: Mapped::Private(None),
+        };
+        let start = space.map(at, me, new).expect("memory for its pages");
+        // SAFETY: `space` stays until `deactivate`.
+        unsafe { space.activate() };
+        let done = f(at, &space, start);
+        Space::<Fake>::deactivate();
+        done
     }
 }
 

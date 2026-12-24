@@ -55,8 +55,13 @@ impl<S: Sys> OfProcess<S> {
         }
         Ok(OfProcess { open })
     }
+    /// For a child, before its fork is committed.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let open = self.open.copy_for_a_child(at)?;
+        Ok(OfProcess { open })
+    }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {
@@ -81,6 +86,8 @@ pub(crate) fn read<S: Sys>(
         What::Null => Ok(ByteCount::capped(0)),
         // Slice 3: standard input.
         What::Stream(_) => Err(Early::Unwritten),
+        // 2.5: `pipe2` and this come together. `access` has said already that nobody reads a writing end.
+        What::Reading(_) | What::Writing(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -270,7 +277,8 @@ fn set_flags<S: Sys, C: Cpu>(
     let unwritten = match file.what() {
         What::Null if to.has(OpenFlag::DIRECT) => return Err(Errno::EINVAL.into()),
         What::Null => to.has(OpenFlag::NOATIME),
-        What::Stream(_) => {
+        // An output is a pipe to the program.
+        What::Stream(_) | What::Reading(_) | What::Writing(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
