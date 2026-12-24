@@ -1,0 +1,77 @@
+# A wait that also asks for the time that its child has used answers ENOSYS (-38), and nothing happens to the child. Nobody
+# counts that time before slice 4.
+ it ends: Exited(0)
+ waitid, any child -10
+ waitid, any child, at once -10
+ waitid, no options -22
+ waitid, no kind of end -22
+ waitid, an unknown option -22
+ waitid, an unknown kind -22
+ waitid, process 0 -22
+ waitid, process -1 -22
+ waitid, itself -10
+ waitid, nobody -10
+ waitid, group 0 -10
+ waitid, group -1 -22
+ waitid, nobody's group -10
+ waitid, descriptor -1 -22
+ waitid, a missing descriptor -9
+ waitid, a descriptor of something else -9
+ waitid, a missing descriptor, no options -22
+ waitid, nobody, no options -22
+ waitid, nobody, nowhere to tell -14
+ waitid, no options, nowhere to tell -14
+ wait4, any child -10
+ wait4, WEXITED -22
+ wait4, WNOWAIT -22
+ wait4, the least number -3
+ wait4, the least number, an unknown option -22
+ wait4, nobody, an unknown option -22
+ wait4, nobody, nowhere to tell -10
+ waitid, a look 0
+   signal 17
+   error 0
+   code 1
+   its number 1
+   user 0
+   status 3
+ waitid, a look 0
+   signal 17
+   error 0
+   code 1
+   its number 1
+   user 0
+   status 3
+ waitid, only if it stopped -10
+   signal 0
+   number 0
+ waitid, a look, nowhere to tell -14
+ waitid, nowhere to tell -14
+   it's still there -10
+-waitid, nowhere for its use -14
+-  it's still there -10
++waitid, nowhere for its use -38
++  it's still there 1
+ waitid, nothing to tell 0
+   it's still there -10
+ wait4, nowhere to tell -14
+   it's still there -10
+-wait4, nowhere for its use -14
+-  status 768
+-  it's still there -10
++wait4, nowhere for its use -38
++  status 0
++  it's still there 1
+ waitid, not yet 0
+   signal 0
+   error 0
+   code 0
+   number 0
+   user 0
+   status 0
+ waitid, not yet, nowhere to tell -14
+ wait4, not yet 0
+   status 7
+ wait4, not yet, nowhere to tell 0
+ wait4, its end 1
+   status 1024

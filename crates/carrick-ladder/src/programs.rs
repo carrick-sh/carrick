@@ -699,24 +699,6 @@ const SLICE_2: &[Case] = &[
     Case::plain("waitpgid"),
 ];
 
-/// Cases of slice 2 that ask for something that nobody has written, in every form. `no_unwritten_case` in `tests/forms.rs` wants
-/// exactly these. So whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed.
-/// Slice 2 closes when nothing is left.
-pub fn unfinished(arch: TargetArch) -> impl Iterator<Item = &'static str> {
-    let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
-    let names = slice_2(arch).map(|case| case.name);
-    names.filter(move |name| UNFINISHED.contains(name) || stays == Some(*name))
-}
-const UNFINISHED: &[&str] = &[
-    "waits",
-    "clones",
-    "orders",
-    "ctrel0",
-    "mailboxregs",
-    "nativex18",
-    "syscallregpreserve",
-];
-
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
 /// its own for that.

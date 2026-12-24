@@ -112,7 +112,7 @@ carrick_wire::mistakes! {
     /// Whoever asks for a program in a child gets it as process 1, and most of them say the same there.
     EverybodyIsProcess1 => ["carrick-ladder every_form_of_every_program::as_a_child"
         says "grandchildren that process 1 inherited"];
-    /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
+    /// A case lacks nothing any more, and still has a file that says what it lacks.
     AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
     OneNeverEnds => ["carrick-ladder every_form_of_every_program::as_process_1"

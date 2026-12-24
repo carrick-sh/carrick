@@ -1,0 +1,38 @@
+# `clone` answers ENOSYS (-38) to all but what `fork` asks for. Threads come in slice 4, and namespaces later.
+-it ends: Exited(1)
+-handlers without memory -22
+-a thread without handlers -22
+-a sibling of process 1 0
++it ends: Exited(0)
++handlers without memory -38
++a thread without handlers -38
++a sibling of process 1 -38
++new mounts -38
++new mounts and a shared root -38
++new numbers -38
++new numbers and a sibling -38
++new numbers, handlers without memory -38
++new users and a shared root -38
++new mounts, handlers without memory -38
++a descriptor in the parent's number's place -38
++a descriptor for a detached child -38
++a descriptor, nowhere to put it -38
++a child is left -10
++a child that tells nobody 0
++  a plain wait -10
++  a wait for all 0
++a child that tells it with SIGTERM's number -38
++a child that tells it with 65 0
++  a plain wait -10
++  a wait for all 0
++a child that tells it with 255 0
++  a plain wait -10
++  a wait for all 0
++its number for the parent 0
++  the child sees it too -10
++its number for the child, seen by the parent 0
++  seen by the child -10
++its number for the parent, nowhere to put it -38
++  the child ends with -10
++its number for the child, nowhere to put it -38
++  the child ends with -10

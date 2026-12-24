@@ -1,0 +1,59 @@
+# `MAP_SHARED_VALIDATE` answers ENOSYS (-38): there is no shared memory yet.
+# Nothing ever grows, and there are no large pages, whatever their size or place.
+# The other lines have two mistakes at once, and carrick names another one of them than Linux does.
+ it ends: Exited(0)
+-taken, and more than there is -17
+-taken, and neither private nor shared -17
+-taken, and of an unknown size -22
++taken, and more than there is -12
++taken, and neither private nor shared -22
++taken, and of an unknown size -12
+ more than there is, neither private nor shared -22
+ longer than any gap -12
+-  and neither private nor shared -12
++  and neither private nor shared -22
+   and without a promise -12
+-shared, but not a known flag -22
++shared, but not a known flag -38
+ shared or private, and both -22
+   what was there 0
+-a large page of an unknown size -22
++a large page of an unknown size -12
+   neither private nor shared -22
+-a large page, fixed inside one -22
++a large page, fixed inside one -12
+   neither private nor shared -22
+-  where another is -22
++  where another is -12
+   what was there 0
+ outside, inside a page -22
+   and length 0 -22
+ outside, length 0 0
+ outside, an unknown right -22
+ a length that wraps around -12
+   an unknown right -12
+   inside a page -22
+   what was there 0
+-growing down, over a hole -12
+-growing up, over a hole -12
++growing down, over a hole -22
++growing up, over a hole -22
+ growing down, before a hole -22
+   length 0 0
+   an unknown right -22
+ both ways -22
+   length 0 -22
+   a length that wraps around -22
+   what was there 0
+ half of all addresses -12
+   the first page -14
+   the second page -14
+ more than a program has -12
+   the first page -14
+   the second page -14
+ over a hole -12
+   the first page -14
+   the second page -14
+   behind it 0
+ the last page 0
+   and one behind it -12
