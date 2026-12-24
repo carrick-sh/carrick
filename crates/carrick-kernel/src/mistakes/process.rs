@@ -31,4 +31,11 @@ carrick_wire::mistakes! {
     /// `Stop` ends every program first, and one that comes just after that still starts.
     ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
+    /// The host hears that a program's outputs are closed, and in a second trip that it has ended.
+    ItsOutputsRingAlone => ["carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
+    /// A thread on its way out leaves the bell to the next one, and that one doesn't know. So the host hears of a closed
+    /// output whenever somebody rings for something else.
+    NobodyRingsForWhoLeaves => [
+        "carrick-guest-linux calls::a_closed_output_is_heard_beside_a_busy_program" says "nobody rings",
+        "carrick-guest-linux calls::a_closed_output_is_heard_before_the_cpu_sleeps" says "nobody rings"];
 }
