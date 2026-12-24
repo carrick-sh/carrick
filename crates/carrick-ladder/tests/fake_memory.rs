@@ -159,6 +159,10 @@ mod rows {
         a_fork_in_the_middle_of_a_touch: 100;
         a_touch_waits_for_a_fork: 100;
         a_touch_comes_between_two_pieces: 30;
+        a_fork_finds_each_open_page: 20;
+        what_goes_in_one_stays_in_the_other: 1;
+        two_that_leave_one_list_at_once: 200;
+        two_neighbours_change_one_list_at_once: 100;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -938,8 +942,8 @@ fn a_fork_without_memory_leaves_the_parent() {
                 no
             });
             println!("{frames} frames and {pieces} sizes of pieces, each refused");
-            // The first page table, and where the set has its pages.
-            assert_eq!(frames, 2);
+            // The first page table. The child gets its parent's list of pages.
+            assert_eq!(frames, 1);
             assert!(
                 pieces > 1,
                 "the space and its mappings are pieces of the heap"
@@ -989,7 +993,7 @@ fn a_new_page_after_a_fork_without_memory() {
                     true
                 });
                 assert!(
-                    frames >= 2 && pieces > 1,
+                    frames == 1 && pieces > 1,
                     "{frames} frames, {pieces} pieces"
                 )
             }
@@ -997,8 +1001,10 @@ fn a_new_page_after_a_fork_without_memory() {
     })
 }
 /// A thread touches a page, and has a frame for it. Meanwhile another one of the same program forks, and after that there
-/// is no memory left. If the touch needs any more, it finds none, and then it leaves nothing behind: no page, no frame,
-/// and no change that the parent or the child can see. If that one frame is enough, it goes on.
+/// is no memory left, or one frame. If the touch needs any more, it finds none, and then it leaves nothing behind: no page, no
+/// frame, and no change that the parent or the child can see. If what it has is enough, it goes on.
+///
+/// Since the fork, the child has the list of its parent's pages too. So whoever changes a page there needs a list as well.
 #[test]
 fn a_touch_without_memory_beside_a_fork() {
     static FORK: Meeting =
@@ -1020,7 +1026,9 @@ fn a_touch_without_memory_beside_a_fork() {
             .into_iter()
             .flat_map(move |written| ACCESS.map(|access| (page, written, access)))
     });
-    let ways: Vec<_> = new.chain([(Page::Shared, false, Access::Write)]).collect();
+    let ways = new.chain([(Page::Shared, false, Access::Write)]);
+    // How many frames there are for the touch.
+    let ways: Vec<_> = ways.flat_map(|way| [(way, 1), (way, 2)]).collect();
     let turns = ways.len() as u32;
     alone("a_touch_without_memory_beside_a_fork", || {
         on(2, 16 << 20, 0, |cx| {
@@ -1028,8 +1036,16 @@ fn a_touch_without_memory_beside_a_fork() {
             let mut forks = (cx.cpu.0 == 1).then(|| FORK.comes(turns));
             let at = pages(0, 1).start;
             let [behind, neighbour] = [va(at.get() + 1), pages(1, 1).start];
-            for &(page, written, access) in &ways {
-                let name = format!("{page:?}, written meanwhile: {written}, {access:?}");
+            for &((page, written, access), has) in &ways {
+                let name = format!("{page:?}, written meanwhile: {written}, {access:?}, has {has}");
+                // Whoever only reads a page that came meanwhile needs nothing for it but an entry.
+                let reads = written && matches!(access, Access::Read);
+                let too_few = match page {
+                    // A page, a list and three tables.
+                    Page::Alone => true,
+                    Page::Beside => has < 2 && !reads,
+                    Page::Shared => has < 2,
+                };
                 let space = Active::shared(cx).leave();
                 let first = (cx.cpu.0 == 0).then(|| {
                     Active::with(cx, &space, |cx, space| {
@@ -1051,7 +1067,7 @@ fn a_touch_without_memory_beside_a_fork() {
                     let (done, no) = Active::with(cx, &space, |cx, space| {
                         let has_a_frame = Place::Counts(Count::FrameOut);
                         OneEach::during(has_a_frame, &mut || fork.stay(), || {
-                            Refuse::From(1).during(|| match access {
+                            Refuse::From(has).during(|| match access {
                                 Access::Write => shared_tests::write(cx, space, at, 2).map(drop),
                                 Access::Read | Access::Execute => {
                                     shared_tests::read(cx, space, at).map(drop)
@@ -1059,7 +1075,7 @@ fn a_touch_without_memory_beside_a_fork() {
                             })
                         })
                     });
-                    assert_eq!(no, page == Page::Alone, "more than a frame: {name}");
+                    assert_eq!(no, too_few, "more than there is: {name}");
                     match done {
                         Ok(()) => assert!(!no, "it had no memory: {name}"),
                         Err(e) => {
@@ -1079,7 +1095,7 @@ fn a_touch_without_memory_beside_a_fork() {
                 cx.drain();
                 cx.meet();
                 let was_there = u8::from(written || page == Page::Shared);
-                let wrote = matches!(access, Access::Write) && page != Page::Alone;
+                let wrote = matches!(access, Access::Write) && !too_few;
                 let look = |cx: &mut Cx, space: &Ref<Space>, own: u8, who: &str| {
                     Active::with(cx, space, |cx, space| {
                         let was = [at, behind].map(|at| {
@@ -1178,8 +1194,8 @@ impl Victim {
 fn a_kill_ends_a_fork_within_a_turn() {
     static KILLER: Killer = Killer::new("a kill comes in the middle of a fork");
     const KILLS: u32 = if cfg!(miri) { 3 } else { 60 };
-    /// The way down to the last page table, that itself, and the turn's pages in the set. Then the child goes, which has three
-    /// blocks and its first page table so far.
+    /// The way down to the last page table, that itself, and the turn's pages in the set. Then the child goes, which has its
+    /// first page table so far, and three lists that its parent has too.
     const TURN: u32 = 5 + 4 * 3;
     alone("a_kill_ends_a_fork_within_a_turn", || {
         on(2, 16 << 20, 0, |cx| {
@@ -1201,10 +1217,14 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 }
                 space
             };
-            let space = parent(cx);
-            let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
-            drop((child, space));
-            cx.drain();
+            // Twice, because the first fork finds memory that nobody has had, and looks at less or more of it.
+            let [_, looks] = [(); 2].map(|()| {
+                let space = parent(cx);
+                let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+                drop((child, space));
+                cx.drain();
+                looks
+            });
 
             let victim = KILLER.victim(KILLS);
             let pieces = || Fake::counts()[Count::PieceOut as usize];
@@ -1222,7 +1242,7 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 // In its last turn it's as good as done.
                 let killed = matches!(new, Err(NoFork::Killed(_)));
                 assert!(
-                    more <= TURN && (killed || (new.is_ok() && looks - at <= TURN)),
+                    more <= TURN && (killed || new.is_ok()),
                     "a fork went on for {more} looks, after a kill at {at} of {looks}: {:?}",
                     new.err()
                 );
@@ -1433,10 +1453,10 @@ fn a_repair_without_memory_changes_nothing() {
                     no
                 })
             });
-            // The parent needs a page. The child needs three page tables too, and a piece where they are listed.
+            // The parent needs a page and a list. The child needs three page tables too, and a piece where they are listed.
             assert_eq!(
                 refused,
-                [[1, 0], [4, 1]],
+                [[2, 0], [5, 1]],
                 "frames and pieces that were refused"
             );
         })

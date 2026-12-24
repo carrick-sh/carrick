@@ -659,8 +659,8 @@ fn what_it_costs(cx: &mut Cx, pages: usize, touched: bool) -> [u64; 7] {
     }
     let mut child = None;
     let costs = step(cx, &mut |cx| child = Some(shared_tests::fork(cx, &space)));
-    // Its first page table, and a block for the page that is there.
-    assert_eq!(costs, [1 + flush, flush], "a fork, with {pages} pages");
+    // Its first page table. The list with the page that is there is its parent's too.
+    assert_eq!(costs, [1, flush], "a fork, with {pages} pages");
     drop(child);
     // In the middle, so that both ends stay.
     let costs = step(cx, &mut |cx| {
@@ -1360,8 +1360,8 @@ fn places_that_come_and_go(cx: &mut Cx) {
     }
     let before = frames(cx);
     let child = shared_tests::fork(cx, &space);
-    assert_eq!(frames(cx) - before, 2, "frames for a child with one page");
-    // It has touched nothing, so there isn't even a page table.
+    assert_eq!(frames(cx) - before, 1, "frames for a child with one page");
+    // It has touched nothing, so there isn't even a page table. The list that it needed for this goes with its last page.
     unmap(cx, &child, range(va(STAYS), 2)).expect("a whole one");
     assert_eq!(frames(cx) - before, 1, "frames for a child with nothing");
     drop(child);

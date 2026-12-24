@@ -1407,8 +1407,9 @@ struct Short<const LAUNCHES: bool> {
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// So often does a fork of this program need memory: four times for its family, five times for its three descriptors, once for
 /// what it wants done with its signals, twice for what Linux knows of a process and its thread, and the rest for the kernel's
-/// half. That part grows by one for each mapping, and by two for each 2 MiB in which the program has touched a page.
-const PLACES: u32 = 29;
+/// half. That part grows by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of
+/// those pages needs nothing, because the child gets its parent's.
+const PLACES: u32 = 26;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
