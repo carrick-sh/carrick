@@ -135,9 +135,16 @@ where
         must(range, "there is always room for a stack");
     }
     let range = range.ok_or(StartError::NoMemory)?;
-    let promise = Promise::NotYet.opens::<S>(range.pages);
+    // On Linux a stack begins short, and grows as the program needs it. Each step is promised by itself, so a machine may have
+    // less memory than the longest stack. This one is as long from the start, so nothing may be promised for it.
+    let promise = if wrong!(AStackIsPromisedWhole) {
+        let whole = Promise::NotYet.opens::<S>(range.pages);
+        whole.ok_or(StartError::NoMemory)?
+    } else {
+        Promise::Waived
+    };
     let kept = Kept {
-        promise: promise.ok_or(StartError::NoMemory)?,
+        promise,
         grows_down: true,
     };
     map(space, at, me, range, kept)?;
@@ -256,11 +263,14 @@ fn no_map(e: MapError) -> StartError {
     }
 }
 
-/// Where its heap begins: behind the highest of its parts, as on Linux. If that ends where the user half does, the heap can't
-/// ever grow, wherever it begins.
+/// Where its heap begins: behind the highest of its parts, as on Linux. If that has the last page, no address is behind it, and
+/// no heap can ever grow. It can't from the last byte either, so there it begins.
 fn behind(program: &Program<'_>) -> UserVa {
     let ends = program.parts().map(|part| part.pages.end());
-    ends.max().and_then(UserVa::new).unwrap_or(UserVa::LOWEST)
+    let end = ends.max().and_then(UserVa::new);
+    let last = UserVa::new(UserVa::END.saturating_sub(1));
+    let last = last.filter(|_| !wrong!(NoRoomForAHeapIsNoMatter));
+    end.or(last).unwrap_or(UserVa::LOWEST)
 }
 /// The highest place for so many pages where the program has nothing, nor in the [`GUARD`] below.
 fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
