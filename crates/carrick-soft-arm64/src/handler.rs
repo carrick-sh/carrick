@@ -352,6 +352,11 @@ pub trait GuestMemory {
         0
     }
 
+    /// Where that count is, if translated code may look at it.
+    fn code_epoch_place(&self) -> Option<&core::sync::atomic::AtomicU64> {
+        None
+    }
+
     /// Monotonic non-zero stage-1/stage-2 TLB invalidation epoch (`0` when
     /// untracked or exhausted, failing closed so `PhysicalTlb` and chain links
     /// do not persist across dispatcher calls). Must advance on every stage-2

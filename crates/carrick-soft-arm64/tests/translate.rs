@@ -136,20 +136,17 @@ fn register_only_words_copy_through() {
 #[test]
 fn exits_and_branches_classify() {
     let cases = [
-        (
-            0xd5033fdf,
-            InstructionClass::Exit(ExitReason::InstructionSynchronization),
-        ), // isb
-        (0xf9400020, InstructionClass::Exit(ExitReason::Memory)), // ldr x0, [x1]
-        (0xa9bf7bfd, InstructionClass::Exit(ExitReason::Memory)), // stp x29, x30, [sp, #-16]!
-        (0xc85f7c20, InstructionClass::Exit(ExitReason::Memory)), // ldxr x0, [x1]
-        (0xf8f1021f, InstructionClass::Exit(ExitReason::Memory)), // ldaddal x17, xzr, [x16]
-        (0x58000040, InstructionClass::Exit(ExitReason::Memory)), // ldr x0, #8 (literal)
+        (0xd5033fdf, InstructionClass::Copy(CopyKind::Synchronize)), // isb
+        (0xf9400020, InstructionClass::Exit(ExitReason::Memory)),    // ldr x0, [x1]
+        (0xa9bf7bfd, InstructionClass::Exit(ExitReason::Memory)),    // stp x29, x30, [sp, #-16]!
+        (0xc85f7c20, InstructionClass::Exit(ExitReason::Memory)),    // ldxr x0, [x1]
+        (0xf8f1021f, InstructionClass::Exit(ExitReason::Memory)),    // ldaddal x17, xzr, [x16]
+        (0x58000040, InstructionClass::Exit(ExitReason::Memory)),    // ldr x0, #8 (literal)
         (
             0xd5381000,
             InstructionClass::Exit(ExitReason::SystemRegister),
         ), // mrs x0, sctlr_el1
-        (0xd50342ff, InstructionClass::Exit(ExitReason::Pstate)), // msr daifclr, #2
+        (0xd50342ff, InstructionClass::Exit(ExitReason::Pstate)),    // msr daifclr, #2
         (
             0xd508871f,
             InstructionClass::Exit(ExitReason::SystemOperation),
@@ -545,24 +542,17 @@ fn verbatim_words_never_name_the_stack_pointer() {
 
 // ---- production witnesses (env-gated, no pinned counts) -------------------
 
+/// What stands behind an ISB was fetched before it. That is right as long as no code has changed since, so the block goes on
+/// only then, and otherwise it leaves at the ISB. The row `rewrite_behind_isb` shows that it does.
 #[test]
-fn isb_prevents_fetching_the_following_instruction_in_the_same_block() {
-    let mut fetched = Vec::new();
-    let block = split_block(PC, BlockLimits::default(), |pc| {
-        fetched.push(pc);
-        match pc.0 - PC.0 {
-            0 => Some(0xd503_3bbf), // dmb ish
-            4 => Some(0xd503_3fdf), // isb
-            8 => Some(0xd503_201f), // nop
-            _ => None,
-        }
-    });
-    assert_eq!(fetched, [PC, ProgramCounter(PC.0 + 4)]);
-    assert_eq!(block.next_pc(), ProgramCounter(PC.0 + 8));
-    assert!(matches!(
-        emit_block(&block).unwrap().exits(),
-        [BlockExit::Handler(_)]
-    ));
+fn a_block_can_leave_at_its_isb() {
+    let mut words = [0xd503_3bbf, 0xd503_3fdf, 0xd503_201f].into_iter(); // dmb ish; isb; nop
+    let block = emit_block(&split_block(PC, BlockLimits::default(), |_| words.next())).unwrap();
+    let after = ProgramCounter(PC.0 + 12);
+    let [BlockExit::Handler(isb), BlockExit::Continue(next)] = block.exits() else {
+        panic!("{:?}", block.exits());
+    };
+    assert_eq!((isb.pc(), *next), (ProgramCounter(PC.0 + 4), after));
 }
 
 #[test]

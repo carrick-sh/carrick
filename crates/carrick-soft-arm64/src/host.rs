@@ -310,6 +310,10 @@ impl HostBlockRunner {
         slots[frame::INLINE_WRITE_TLB as usize / 8] = memory
             .write_tlb()
             .map_or(0, |plane| plane.entries_ptr() as u64);
+        let seen = memory.code();
+        slots[frame::CODE_EPOCH as usize / 8] =
+            seen.map_or(0, |seen| core::ptr::from_ref(seen.place) as u64);
+        slots[frame::CODE_SEEN as usize / 8] = seen.map_or(0, |seen| seen.count);
         // Derived from the whole region: host signal frames land below `top`.
         let slot = self.region.as_mut_ptr().wrapping_add(top);
         // SAFETY: `code.entry` is the RX start of an emitted AAPCS64
@@ -333,6 +337,7 @@ impl HostBlockRunner {
                 core::mem::transmute::<usize, extern "C" fn(*mut BlockFrame) -> u64>(code.entry);
             block_fn(slot)
         };
+        self.region[top].slots[frame::CODE_EPOCH as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_READ_TLB as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_WRITE_TLB as usize / 8] = 0;
         self.region[top].store_to_for(cpu, code.simd);

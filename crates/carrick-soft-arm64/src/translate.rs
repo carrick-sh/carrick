@@ -42,6 +42,10 @@ pub enum CopyKind {
     OtherStack(SystemDirection),
     /// `MSR DAIFSet`. Whoever takes interrupts away has nothing to look at, unlike `DAIFClr`.
     MaskInterrupts(InterruptMasks),
+    /// Reads of `CNTVCT_EL0` at EL1, if the guest's counter is the host's. Otherwise the handler has it.
+    Clock,
+    /// ISB. While no CPU has new code, no block is out of date. If one has, or nobody can say, the handler goes on.
+    Synchronize,
 }
 impl CopyKind {
     /// What a system instruction does that changes neither translation nor what the CPU has to look at next.
@@ -51,6 +55,17 @@ impl CopyKind {
             Instruction::SystemAccess(a) if el1 && a.register == NamedSystemRegister::SpEl0 => {
                 Some(Self::OtherStack(a.direction))
             }
+            Instruction::SystemAccess(a)
+                if el1
+                    && a.register == NamedSystemRegister::CntvctEl0
+                    && a.direction == SystemDirection::Read =>
+            {
+                Some(Self::Clock)
+            }
+            Instruction::Barrier(Barrier {
+                kind: BarrierKind::Isb,
+                ..
+            }) => Some(Self::Synchronize),
             Instruction::SystemAccess(a) => {
                 SystemValueRegister::of(a, el).map(|register| Self::Value(register, a.direction))
             }
@@ -118,7 +133,6 @@ pub enum ExitReason {
     SystemOperation,
     AddressTranslate,
     ClearExclusive,
-    InstructionSynchronization,
     Exception(ExceptionKind),
     Eret,
     Hint(Hint),
@@ -163,10 +177,6 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
                 InstructionClass::Copy(CopyKind::Verbatim)
             }
         }
-        Instruction::Barrier(Barrier {
-            kind: BarrierKind::Isb,
-            ..
-        }) => InstructionClass::Exit(ExitReason::InstructionSynchronization),
         Instruction::Barrier(_) if wrong!(BarrierDropped) => {
             InstructionClass::Copy(CopyKind::NoOperation)
         }
@@ -734,8 +744,12 @@ pub mod frame {
     pub const STACKS: u32 = 0x1e0;
     /// `PSTATE.DAIF`, as `DAIFSet` has it.
     pub const DAIF: u32 = 0x1f0;
-    /// With one that nobody uses, so that the vectors are aligned.
-    pub const SLOTS: usize = 64;
+    /// Not 0 if the guest's counter is the host's.
+    pub const HOST_CLOCK: u32 = 0x1f8;
+    /// Where the count of changes to code is, or 0, and what it was before the CPU looked for this block.
+    pub const CODE_EPOCH: u32 = 0x200;
+    pub const CODE_SEEN: u32 = 0x208;
+    pub const SLOTS: usize = 66;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
     /// changes it.
@@ -850,6 +864,7 @@ impl BlockFrame {
         self.slots[slot(frame::STACKS)] = cpu.sp_el0.0;
         self.slots[slot(frame::STACKS) + 1] = cpu.sp_el1.0;
         self.slots[slot(frame::DAIF)] = cpu.pstate.daif.0.into();
+        self.slots[slot(frame::HOST_CLOCK)] = cpu.counter.is_the_hosts().into();
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
     }
@@ -1021,6 +1036,12 @@ pub mod encode {
     /// STR Xt, [Xn|SP, #imm] (unsigned offset).
     pub const fn str(rt: u32, rn: u32, offset: u32) -> u32 {
         0xf900_0000 | ((offset / 8) << 10) | (rn << 5) | rt
+    }
+    pub const DMB_ISHLD: u32 = 0xd503_39bf;
+    pub const ISB: u32 = 0xd503_3fdf;
+    /// `MRS Xt, CNTVCT_EL0`.
+    pub const fn mrs_cntvct(rt: u32) -> u32 {
+        0xd53b_e040 | rt
     }
     /// ORR Xd, Xn, Xm.
     pub const fn orr(rd: u32, rn: u32, rm: u32) -> u32 {
@@ -1388,6 +1409,52 @@ impl Emitter {
         words.push(0);
         words[in_use] = cbz(s, false, words.len() - in_use);
         words.push(ldr(s, SP, frame::SCRATCH));
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
+    }
+
+    fn clock(&mut self, i: &GuestInstruction) {
+        use encode::{b, cbz, ldr, mrs_cntvct};
+        let rt = i.word & 31;
+        // Whichever way it goes, `rt` gets a new value. As XZR it is always 0 here, and takes the handler.
+        self.words.extend([
+            ldr(rt, SP, frame::HOST_CLOCK),
+            cbz(rt, false, 3),
+            mrs_cntvct(rt),
+        ]);
+        let done = self.words.len();
+        self.words.push(0);
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
+    }
+
+    fn synchronize(&mut self, i: &GuestInstruction) {
+        use encode::{DMB_ISHLD, ISB, b, cbz, eor, ldp, ldr, stp};
+        let words = &mut self.words;
+        // What the guest loaded before, such as a flag that says "the code is new", comes before the look at the count.
+        words.extend([
+            stp(16, 17, SP, frame::SCRATCH as i32),
+            DMB_ISHLD,
+            ldr(16, SP, frame::CODE_EPOCH),
+        ]);
+        let unknown = words.len();
+        words.extend([
+            0,
+            ldr(16, 16, 0),
+            ldr(17, SP, frame::CODE_SEEN),
+            eor(16, 16, 17),
+        ]);
+        let changed = words.len();
+        words.extend([0, ldp(16, 17, SP, frame::SCRATCH as i32), ISB]);
+        let done = words.len();
+        words.push(0);
+        words[unknown] = cbz(16, false, words.len() - unknown);
+        words[changed] = if wrong!(IsbSeesNoNewCode) {
+            b(4)
+        } else {
+            cbz(16, true, words.len() - changed)
+        };
+        words.push(ldp(16, 17, SP, frame::SCRATCH as i32));
         self.exit(BlockExit::Handler(*i));
         self.words[done] = b(4 * (self.words.len() - done) as i64);
     }
@@ -2027,6 +2094,12 @@ pub(crate) fn emit_block_for_run(
             }
             InstructionClass::Copy(CopyKind::SelectStack(to)) => e.select_stack(to),
             InstructionClass::Copy(CopyKind::OtherStack(direction)) => e.other_stack(i, direction),
+            InstructionClass::Copy(CopyKind::Clock) => e.clock(i),
+            InstructionClass::Copy(CopyKind::Synchronize) => {
+                e.synchronize(i);
+                // So that the frame has the count.
+                inline_memory = true;
+            }
             InstructionClass::Copy(CopyKind::MaskInterrupts(bits)) => e.words.extend([
                 encode::stp(16, 17, SP, frame::SCRATCH as i32),
                 encode::ldr(16, SP, frame::DAIF),

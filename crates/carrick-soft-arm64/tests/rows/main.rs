@@ -279,7 +279,7 @@ macro_rules! natively {
 natively! {
     ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
-    rewrite rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
+    rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
 
 /// Rounds of the rows whose CPUs wait for each other in each one.
@@ -313,6 +313,8 @@ rows! {
 
     // Code that changes. B2.4.4.
     rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
+    /// The branch that changes stands directly behind the caller's ISB.
+    rewrite_behind_isb: [rewrite_page call_behind_isb], N, N, Answers, "it called code that was gone";
     rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
     /// The caller stores beside its own code while the other one changes the page that it calls.
     rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
@@ -462,6 +464,19 @@ fn a_mere_value_stays_in_translated_code() {
         [written[5], written[6]]
     );
     // One for the block, and one more after the first load has asked for its page.
+    assert!(
+        dispatches <= 3,
+        "it left translated code {dispatches} times"
+    );
+}
+/// The kernel looks at the clock with each call of a program.
+#[test]
+fn the_clock_is_read_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(clock));
+    let [first, second] = [9, 10].map(|number| cpu.read_operand(machine::register(number)).0);
+    assert!(0 < first && first <= second, "{first} and then {second}");
+    // As in the test above.
     assert!(
         dispatches <= 3,
         "it left translated code {dispatches} times"

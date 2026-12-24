@@ -345,7 +345,7 @@ unmap_1:
         cbz     x11, 1b
         through
 
-// The page at x8 begins with a branch to one of 64 functions, and each returns its number. This changes the branch as the
+// At x8 there is a branch to one of 64 functions, and each returns its number. This changes the branch as the
 // manual says (B2.4.4), and then says so. It goes on when somebody has called it since.
         .macro  rewrite, tell:vararg
 1:      ldr     x11, [x0, #64]
@@ -375,11 +375,11 @@ rewrite_page:
 rewrite_all:
         rewrite ic ialluis
 // \store may come between the two looks at the number.
-        .macro  call, store:vararg
+        .macro  call, to, store:vararg
 1:      ldar    x9, [x0]
         \store
         isb
-        blr     x8
+        blr     \to
         ldar    x11, [x0]
         // How new was it, and how new may it have been? After 62 changes in one call nobody knows.
         sub     x12, x15, x9
@@ -398,14 +398,19 @@ rewrite_all:
         .endm
         .globl  call_latest
 call_latest:
-        call
+        call    x8
+// Before the branch there are another look at the number and an ISB, in one block with it.
+        .globl  call_behind_isb
+call_behind_isb:
+        sub     x22, x8, #8
+        call    x22
 // It also stores into the page that its own code is in. The engine does such a store in Rust.
         .balign 64
 beside: .skip   16
         .globl  call_and_store
 call_and_store:
         adr     x22, beside
-        call    str q0, [x22]
+        call    x8, str q0, [x22]
 
 // One stores a number at 0 and then at 64. The other reads them the other way round. It must not find the second newer.
         .macro  writes, store, fence:vararg
@@ -708,6 +713,19 @@ own_stack:
         msr     spsel, #0
         mrs     x3, sp_el0
         hvc     #2
+
+// Two looks at the clock, as our kernel does it.
+        .globl  clock
+clock:
+        ldr     x5, 1f
+        isb
+        mrs     x9, cntvct_el0
+        isb
+        mrs     x10, cntvct_el0
+        mrs     xzr, tpidr_el1
+        hvc     #2
+        .balign 8
+1:      .quad   0
 
 // X0 turns of one block, which adds 3 to X1 each time.
         .globl  turns

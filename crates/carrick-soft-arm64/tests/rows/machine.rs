@@ -10,8 +10,8 @@ use carrick_soft_arm64::{
     handler::Event,
     memory::Shared,
     state::{
-        CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect, SystemValue,
-        VirtualAddress,
+        CounterSource, CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+        SystemValue, VirtualAddress,
     },
 };
 use carrick_wire::{Gpa, Racy};
@@ -138,8 +138,8 @@ impl Machine {
             machine.put(entry_of(page), if page == WINDOW { 0 } else { leaf(page) });
         }
 
-        let mut words = vec![0x1400_0010_u32]; // b .+64
-        words.resize(16, 0);
+        let mut words = vec![0xc8df_fc09_u32, 0xd503_3fdf, 0x1400_0010]; // ldar x9, [x0]; isb; b .+64
+        words.resize(2 + 16, 0);
         for number in 0..64 {
             words.extend([0x5280_000f | number << 5, 0xd65f_03c0]); // movz w15, #number; ret
         }
@@ -179,7 +179,7 @@ impl Machine {
             (5, leaf(FRAMES[0])),
             (6, leaf(FRAMES[1])),
             (7, self.seen(FRAMES[0])),
-            (8, self.seen(CODE)),
+            (8, self.seen(CODE + 8)),
             (28, rounds),
         ]
     }
@@ -195,6 +195,7 @@ impl Machine {
         cpu.el1.tcr = SystemValue(TCR);
         cpu.el1.sctlr = Sctlr(SCTLR);
         cpu.named.ttbr0 = SystemValue(BASE);
+        cpu.counter = CounterSource::host();
         for (number, value) in self.registers(id, rounds) {
             cpu.write_operand(register(number), RegisterValue(value));
         }

@@ -179,6 +179,7 @@ pub struct CpuState {
 pub struct CounterSource {
     read: Option<fn() -> u64>,
     offset: u64,
+    hosts: bool,
 }
 
 impl CounterSource {
@@ -187,7 +188,19 @@ impl CounterSource {
         Self {
             read: Some(read),
             offset,
+            hosts: false,
         }
+    }
+    /// The host's own `CNTVCT_EL0`, which translated code reads by itself.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub const fn host() -> Self {
+        Self {
+            hosts: true,
+            ..Self::provider(crate::machine::ticks, 0)
+        }
+    }
+    pub(crate) const fn is_the_hosts(self) -> bool {
+        self.hosts
     }
 
     /// The virtual count now, if this source is live.
@@ -225,7 +238,8 @@ impl core::fmt::Debug for CounterSource {
 /// they last observed is architectural state, the clock is the provider's.
 impl PartialEq for CounterSource {
     fn eq(&self, other: &Self) -> bool {
-        self.read.is_some() == other.read.is_some() && self.offset == other.offset
+        self.read.is_some() == other.read.is_some()
+            && (self.offset, self.hosts) == (other.offset, other.hosts)
     }
 }
 

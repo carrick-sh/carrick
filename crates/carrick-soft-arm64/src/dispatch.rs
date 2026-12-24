@@ -36,7 +36,7 @@ use carrick_soft::{
 };
 use carrick_wire::{Gpa, wrong};
 use core::fmt;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// Sealed, permission-checked direct-mapped inline TLB views, borrowed for one
 /// native block launch inside an active dispatcher run.
@@ -57,8 +57,14 @@ use core::sync::atomic::{AtomicU8, Ordering};
 pub struct BlockMemory<'a> {
     read_tlb: Option<ReadTlbView<'a>>,
     write_tlb: Option<WriteTlbView<'a>>,
+    code: Option<CodeSeen<'a>>,
 }
-
+/// How often code had changed before the CPU looked for a block, and where it can see whether that is still so.
+#[derive(Clone, Copy)]
+pub struct CodeSeen<'a> {
+    pub place: &'a AtomicU64,
+    pub count: u64,
+}
 impl<'a> BlockMemory<'a> {
     /// An empty inline memory view (no direct RAM loans).
     #[must_use]
@@ -66,17 +72,24 @@ impl<'a> BlockMemory<'a> {
         Self {
             read_tlb: None,
             write_tlb: None,
+            code: None,
         }
     }
 
     pub(crate) const fn new(
         read_tlb: Option<ReadTlbView<'a>>,
         write_tlb: Option<WriteTlbView<'a>>,
+        code: Option<CodeSeen<'a>>,
     ) -> Self {
         Self {
             read_tlb,
             write_tlb,
+            code,
         }
+    }
+    #[must_use]
+    pub const fn code(&self) -> Option<CodeSeen<'a>> {
+        self.code
     }
 
     /// Read-only direct-mapped inline TLB view for this launch, if active.
@@ -1003,6 +1016,7 @@ impl MeasuredMemory<'_, '_, '_> {
         cpu: &CpuState,
         allow_write: bool,
         monitor: &ExclusiveMonitor,
+        code_seen: Option<u64>,
     ) -> BlockMemory<'_> {
         if !self.inline_memory || !mmu::enabled(cpu) {
             return BlockMemory::empty();
@@ -1012,6 +1026,9 @@ impl MeasuredMemory<'_, '_, '_> {
         BlockMemory::new(
             Some(bank.read.view()),
             (allow_write && !monitor.is_open() && !monitor.whole_window).then(|| bank.write.view()),
+            code_seen
+                .zip(self.inner.code_epoch_place())
+                .map(|(count, place)| CodeSeen { place, count }),
         )
     }
 
@@ -1393,9 +1410,12 @@ pub fn run<'ram, X: ExecuteBlock>(
         };
         let key = BlockKey::for_cpu(cpu);
         let mut active_handle = None;
+        // Before the look for the block. A later count could hide that the block is out of date.
+        let mut code_seen = None;
         if chaining {
             let (domain, enabled, cur_code_epoch, cur_tlb_gen) = if can_persist {
                 let cur_code_epoch = memory.inner.code_epoch();
+                code_seen = Some(cur_code_epoch);
                 let cur_tlb_gen = memory.inner.tlb_generation();
                 (
                     (persist_domain, inline_memory),
@@ -1558,7 +1578,9 @@ pub fn run<'ram, X: ExecuteBlock>(
         let mut launch_quantum_bound = false;
         let inline_ram =
             if block.inline_memory || (chain_exit && inline_memory && mmu::enabled(cpu)) {
-                memory.inline_ram(cpu, resident.is_some(), monitor)
+                // Changes to a page that has no version aren't counted.
+                let code_seen = code_seen.filter(|_| resident.is_some());
+                memory.inline_ram(cpu, resident.is_some(), monitor, code_seen)
             } else {
                 BlockMemory::default()
             };
@@ -2419,21 +2441,6 @@ mod tests {
     }
 
     #[test]
-    fn isb_retires_and_starts_a_new_dispatch_at_the_next_word() {
-        let mut m = Flat::default();
-        m.code(ENTRY, &[0xd503_3fdf, 0xd400_0002]); // isb; hvc #0
-        let r = go(&mut el1(), &mut m, &mut GuestSemantics, 2);
-        assert_eq!((r.blocks, r.pc), (2, ProgramCounter(ENTRY + 8)));
-        assert!(matches!(
-            r.stop,
-            Stop::Event {
-                event: Event::ProviderExit(_),
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn tlbi_is_absorbed_and_execution_continues() {
         let mut m = Flat::default();
         // tlbi vmalle1 ; hvc #0
@@ -2638,7 +2645,7 @@ mod tests {
 
         let mut monitor = ExclusiveMonitor::default();
         // Closed monitor + code-tracked block: both planes lent.
-        let bm = mm.inline_ram(&cpu, true, &monitor);
+        let bm = mm.inline_ram(&cpu, true, &monitor, None);
         assert!(bm.read_tlb().is_some());
         assert!(bm.write_tlb().is_some());
         assert!(
@@ -2670,12 +2677,12 @@ mod tests {
             Outcome::Continue
         );
         assert!(monitor.is_open());
-        let bm_open = mm.inline_ram(&cpu, true, &monitor);
+        let bm_open = mm.inline_ram(&cpu, true, &monitor, None);
         assert!(bm_open.read_tlb().is_some());
         assert!(bm_open.write_tlb().is_none());
         monitor.clear();
         // Negative witness 2: uncached block (`allow_write == false`) suppresses write plane.
-        let bm_uncached = mm.inline_ram(&cpu, false, &monitor);
+        let bm_uncached = mm.inline_ram(&cpu, false, &monitor, None);
         assert!(bm_uncached.read_tlb().is_some());
         assert!(bm_uncached.write_tlb().is_none());
         let _ = (&data_va, &mut data_buf);
@@ -2789,7 +2796,7 @@ mod tests {
 
         let assert_el1_both_flushed =
             |mm: &mut MeasuredMemory<'_, '_, '_>, cpu: &CpuState, label: &str| {
-                let bm = mm.inline_ram(cpu, true, &monitor);
+                let bm = mm.inline_ram(cpu, true, &monitor, None);
                 assert_eq!(
                     bm.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
                     SoftTlbEntry::INVALID,
@@ -2836,7 +2843,7 @@ mod tests {
         );
         cpu.pstate.el = ExceptionLevel::El0;
         {
-            let bm_el0 = mm.inline_ram(&cpu, true, &monitor);
+            let bm_el0 = mm.inline_ram(&cpu, true, &monitor, None);
             assert_eq!(
                 bm_el0.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
                 SoftTlbEntry::INVALID,
@@ -2850,7 +2857,7 @@ mod tests {
         }
         cpu.pstate.el = ExceptionLevel::El1;
         {
-            let bm_el1 = mm.inline_ram(&cpu, true, &monitor);
+            let bm_el1 = mm.inline_ram(&cpu, true, &monitor, None);
             assert!(
                 bm_el1
                     .read_tlb()
@@ -2879,7 +2886,7 @@ mod tests {
         );
         cpu.named.ttbr0 = crate::state::SystemValue(0x1000);
         {
-            let bm_back = mm.inline_ram(&cpu, true, &monitor);
+            let bm_back = mm.inline_ram(&cpu, true, &monitor, None);
             assert!(
                 bm_back
                     .read_tlb()
@@ -3717,7 +3724,6 @@ mod tests {
     #[test]
     fn measured_memory_refuses_device_inline_loans_and_flushes_on_mair_change() {
         use carrick_soft::{InlineRamPage, InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
-        use core::sync::atomic::{AtomicU64, Ordering};
 
         const PAGE: u64 = CODE_PAGE_BYTES;
         const TABLES: u64 = 0x10_0000;
@@ -3908,7 +3914,7 @@ mod tests {
             // 3. MSR MAIR_EL1 Normal -> Device invalidates PhysicalTlb AND flushes SoftTlbPlane.
             cpu.el1.mair = crate::state::SystemValue(0x00_00);
             {
-                let bm = mm.inline_ram(&cpu, true, &monitor);
+                let bm = mm.inline_ram(&cpu, true, &monitor, None);
                 assert_eq!(
                     bm.read_tlb()
                         .unwrap()
