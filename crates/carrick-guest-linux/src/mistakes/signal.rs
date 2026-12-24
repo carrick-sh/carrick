@@ -1,5 +1,15 @@
 //! What can go wrong in `signal.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A signal for one process stops its fork. So with a timer that is faster than its fork it never has a child.
+    ATimerStopsAFork => [
+        "carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many" says "Process, meanwhile",
+        "carrick-ladder a_signal_to_the_one_that_forks" says "there is no new child"];
+    /// A signal to a whole group is there before a fork begins, and only what comes later counts. The child never hears of it.
+    AForkForgetsWhatWaits => ["carrick-guest-linux signal::tests::a_fork_looks_for_signals_to_many"
+        says "Many, before it begins"];
+    /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child would be interrupted.
+    TheSignalComesFirst => ["carrick-guest-linux signal::tests::a_child_comes_before_its_signal"
+        says "before the child is there, and after"];
     /// A signal that a process ignores is thrown away although it is held back. Linux keeps it, because the process may want
     /// something else by the time it lets it through.
     IgnoredBeforeHeldBack => [

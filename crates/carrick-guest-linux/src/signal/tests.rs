@@ -72,6 +72,81 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
         }
     })
 }
+const SETUP: Setup = Setup {
+    cpus: 1,
+    ram: 32 << 20,
+    drain: own_errands,
+};
+/// What a fork has to know of SIGQUIT, which its process takes itself. The signal comes before the fork begins, or meanwhile.
+#[test]
+fn a_fork_looks_for_signals_to_many() {
+    const IT: Signal = Signal::SIGQUIT;
+    alone("signal::tests::a_fork_looks_for_signals_to_many", || {
+        Fake::run(SETUP, |_, at, _| {
+            for (to, stops) in [(To::Many, true), (To::Process, false), (To::Thread, false)] {
+                let it = OfProcess::<Fake>::new(at, Whose::Another).expect("memory");
+                let begins = |at: &mut At<'_, Top>| it.copy(at).expect("memory");
+                let hold = |at: &mut At<'_, Top>, how| {
+                    it.all.with(at, |all, _| all.changes_mask(how, IT.into()))
+                };
+                let gets = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.gets(IT, to));
+                // It isn't there for the child, and the process has nothing to do first.
+                hold(at, MaskChange::Block);
+                let (_, since) = begins(at).expect("nothing waits");
+                assert_eq!(gets(at), Now::Nothing);
+                assert_eq!(it.sent_to_many(at), since, "{to:?}, and it's held back");
+                assert!(begins(at).is_some(), "{to:?}, and it's held back");
+                it.all.with(at, |all, _| {
+                    all.wants(
+                        IT,
+                        SigAction {
+                            handler: SigAction::IGNORE,
+                            ..SigAction::NONE
+                        },
+                    )
+                });
+                it.all.with(at, |all, _| all.wants(IT, SigAction::NONE));
+                hold(at, MaskChange::Unblock);
+                let (_, since) = begins(at).expect("nothing waits");
+                assert_eq!(gets(at), Now::TakeIt);
+                assert_eq!(it.sent_to_many(at) != since, stops, "{to:?}, meanwhile");
+                assert!(begins(at).is_none(), "{to:?}, before it begins");
+                drop(it);
+                own_errands(&mut at.lend())
+            }
+        });
+    })
+}
+struct Nobody;
+impl Law for Nobody {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// The signal counts at the moment when a handler for it would run. By then the child has entered.
+#[test]
+fn a_child_comes_before_its_signal() {
+    alone("signal::tests::a_child_comes_before_its_signal", || {
+        Fake::run(SETUP, |_, at, _| {
+            let handlers = || Fake::counts()[Count::UnknownCall as usize];
+            let it = OfProcess::<Fake>::new(at, Whose::First).expect("memory");
+            let new = SigAction {
+                handler: 0x1000.into(),
+                ..SigAction::NONE
+            };
+            it.wants(at, Signal::SIGCHLD, new);
+            let known = Locked::<Nobody, FamilyL, Fake>::new(Nobody);
+            let before = known.with(at, |_, at| {
+                it.hears_of_a_child(at, Some(Signal::SIGCHLD), |_, _| handlers())
+            });
+            assert_eq!(
+                [before, handlers()],
+                [0, 1],
+                "before the child is there, and after"
+            );
+            drop(it);
+            own_errands(&mut at.lend())
+        });
+    })
+}
 /// Real Linux has said what waits after each of thousands of random steps, and which signal ended whom. The table says the same.
 ///
 /// `random_signals_do_what_linux_says` in the ladder runs the whole program.
@@ -83,12 +158,7 @@ fn random_steps_do_what_linux_says() {
         let case = slice_2(arch).find(|case| case.name == "signals");
         let record = record_of(case.expect("one of ours"), arch);
         let said = record.expect("its record").stdout.expect("text");
-        let setup = Setup {
-            cpus: 1,
-            ram: 32 << 20,
-            drain: own_errands,
-        };
-        Fake::run(setup, |_, at, _| {
+        Fake::run(SETUP, |_, at, _| {
             let first = OfProcess::<Fake>::new(at, Whose::First).expect("memory");
             let stops = Step::read("i20");
             assert_eq!(does(at, &first, &stops), None);
@@ -109,6 +179,7 @@ fn random_steps_do_what_linux_says() {
                 };
                 assert_eq!(goes(at, &first, own.trim()), None, "process 1 has ended");
                 let child = first.copy(at).expect("memory");
+                let (child, _) = child.expect("process 1 has none to take");
                 // Its last two words are process 1's again: how the child ended, and what waits then.
                 let words: Vec<_> = childs.split_whitespace().collect();
                 let [words @ .., by, after] = &words[..] else {

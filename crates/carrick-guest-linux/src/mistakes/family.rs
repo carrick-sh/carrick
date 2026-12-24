@@ -100,6 +100,6 @@ carrick_wire::mistakes! {
     AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it gets"];
     /// SIGQUIT comes to a whole group while one of them forks. The process takes it, and its new child never hears of it.
     GroupMissesTheNewChild => [
-        "carrick-ladder a_signal_beside_a_fork" says "the child lives",
+        "carrick-ladder a_signal_to_everybody_beside_a_fork" says "there is a new child",
         "carrick-ladder a_signal_at_any_moment" says "strikes: not as on Linux"];
 }

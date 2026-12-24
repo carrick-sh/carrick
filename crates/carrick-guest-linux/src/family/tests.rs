@@ -170,6 +170,7 @@ fn has_a_child_that_sends(
         member,
         place,
         at_its_end,
+        ..
     } = child;
     parent.family.known.with(at, |known, at| {
         (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end));
@@ -362,6 +363,7 @@ fn no_memory_for_a_child() {
                         }
                         Err(NoChild::NoMemory) => failed += 1,
                         Err(NoChild::NoNumber) => panic!("there are numbers"),
+                        Err(NoChild::Signal) => panic!("nobody has sent one"),
                     }
                     assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }

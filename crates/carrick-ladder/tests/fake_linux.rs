@@ -1860,6 +1860,7 @@ fn a_broken_pipe_ends_its_writer() {
     const SIGPIPE: u64 = 13;
     let mut all = Family::new();
     let child = all.here();
+    all.comes_to(SECOND);
     all.asks(
         [WRITE, with_a_third(1, 8), FAR],
         ByteCount::capped(8).into(),
@@ -1874,9 +1875,16 @@ fn a_broken_pipe_ends_its_writer() {
     alone("a_broken_pipe_ends_its_writer", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
+        host.hold(SECOND);
         launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        // The stream is open. Without that nobody would send yet, and the CPU that hears of it may be the one that is held.
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        host.let_go(SECOND);
         let sends = |_: &Slow, request: &Request| matches!(request, Request::Send { .. });
-        for asked in slow.keep(&mut host, sends) {
+        let sent = slow.keep(&mut host, sends);
+        assert_eq!(sent.len(), 1, "the first write is on its way");
+        for asked in sent {
             host.answer(asked, refused(HostError::Closed))
         }
         slow.serve(&mut host, |_, _| ());
@@ -1887,13 +1895,28 @@ fn a_broken_pipe_ends_its_writer() {
         stop(host)
     })
 }
-/// SIGQUIT comes to everybody while one of them is in the middle of a fork: it has all but its child's kernel stack. The signal
-/// counts only when a thread takes it, so the process isn't dead yet. Its child would live on, because it wasn't there when the
-/// signal came. So there is no child.
+/// A child is in the middle of a fork: it has all but the new one's kernel stack. Then process 1 sends SIGQUIT to everybody. The
+/// signal counts only when a thread takes it, so whoever forks isn't dead yet. The new child would live on, because it wasn't there
+/// when the signal came. So there is no child.
 #[test]
-fn a_signal_beside_a_fork() {
+fn a_signal_to_everybody_beside_a_fork() {
     const EVERYBODY: u64 = u32::MAX as u64;
-    const LATER: u64 = SECOND + 8;
+    alone("a_signal_to_everybody_beside_a_fork", || {
+        let none: [u64; 0] = [];
+        assert_eq!(quits_beside_a_fork(EVERYBODY), none, "there is a new child")
+    })
+}
+/// The same signal goes only to the one that forks. That doesn't disturb the fork, and the new child lives.
+#[test]
+fn a_signal_to_the_one_that_forks() {
+    alone("a_signal_to_the_one_that_forks", || {
+        assert_eq!(quits_beside_a_fork(2), [LATER], "there is no new child")
+    })
+}
+const LATER: u64 = SECOND + 8;
+/// Where the new child is after that, if there is one. Process 1 doesn't end before that, or it would take the child along.
+fn quits_beside_a_fork(whom: u64) -> Vec<u64> {
+    const LAST: u64 = LATER + 8;
     let mut all = Family::new();
     let grandchild = all.here();
     all.comes_to(LATER);
@@ -1905,26 +1928,39 @@ fn a_signal_beside_a_fork() {
     let begins = all.here();
     all.forks(child, 2);
     all.comes_to(SECOND);
-    all.asks([KILL, EVERYBODY, SIGQUIT], ().into());
+    all.asks([KILL, whom, SIGQUIT], ().into());
     all.waits_for_one_that(2, SIGQUIT);
-    all.waits_for_nobody();
+    all.comes_to(LAST);
     all.ends();
-    alone("a_signal_beside_a_fork", || {
-        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        [FIRST, SECOND, LATER]
-            .into_iter()
-            .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        host.hold(Host::NEW_STACK);
-        for at in [FIRST, SECOND, Host::NEW_STACK] {
-            host.let_go(at);
-            slow.serve(&mut host, |_, _| ())
-        }
-        assert_eq!(host.held(), [], "the child lives");
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
-        stop(host)
-    })
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    let held = |host: &Host| -> Vec<_> {
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        held
+    };
+    for at in [FIRST, SECOND, LATER, LAST] {
+        host.hold(at)
+    }
+    launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    // Until now all stacks were new ones too.
+    host.hold(Host::NEW_STACK);
+    host.let_go(FIRST);
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(held(&host), [SECOND, Host::NEW_STACK], "one is in its fork");
+    host.let_go(SECOND);
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(held(&host), [Host::NEW_STACK], "the signal has been sent");
+    host.let_go(Host::NEW_STACK);
+    slow.serve(&mut host, |_, _| ());
+    let mut there = held(&host);
+    assert_eq!(there.pop(), Some(LAST), "process 1 has heard of its child");
+    host.let_go(LATER);
+    host.let_go(LAST);
+    slow.serve(&mut host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+    stop(host);
+    there
 }
 /// Somebody kills a process that is in the middle of a fork: it has all but its child's kernel stack. So its commit refuses, and
 /// there never was a child.

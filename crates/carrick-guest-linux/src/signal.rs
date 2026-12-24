@@ -36,7 +36,14 @@ struct Signals<S: Sys> {
     for_thread: SignalSet,
     /// What waits for any thread of the process.
     for_process: SignalSet,
+    sent_to_many: SentToMany,
 }
+/// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
+/// it began, it was sent to a group that the child isn't in yet, and the child would never hear of it.
+///
+/// One that the process holds back or ignores doesn't count. It came before the child did, and nobody has to do anything first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SentToMany(u64);
 /// Whose signals they are.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Whose {
@@ -85,6 +92,8 @@ pub(crate) fn until_a_signal() -> Until {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum To {
     Process,
+    /// To everybody in a group or in the container, and this process is one of them.
+    Many,
     Thread,
 }
 /// What becomes of a signal at the moment when it's sent.
@@ -107,6 +116,7 @@ impl<S: Sys> Signals<S> {
             held_back: SignalSet::EMPTY,
             for_thread: SignalSet::EMPTY,
             for_process: SignalSet::EMPTY,
+            sent_to_many: SentToMany(0),
         })
     }
     /// What it does to this process once nothing holds it back. A handler doesn't run before slice 5. So the signal does what it
@@ -149,10 +159,14 @@ impl<S: Sys> Signals<S> {
             if now != Now::TakeIt {
                 return now;
             }
+            if to == To::Many || wrong!(ATimerStopsAFork) {
+                let so_many = self.sent_to_many.0.checked_add(1);
+                self.sent_to_many.0 = must(so_many, "nobody sends 2^64 signals")
+            }
             now
         };
         let waiting = match to {
-            To::Process => &mut self.for_process,
+            To::Process | To::Many => &mut self.for_process,
             To::Thread => &mut self.for_thread,
         };
         *waiting = waiting.with(signal.into());
@@ -269,11 +283,20 @@ impl<S: Sys> OfProcess<S> {
         let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
-    /// For a child, before its fork is committed: fork(2). It wants the same and holds back the same, and nothing waits for it.
-    /// Only this process's own threads change any of that, and it has one.
-    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    /// For a child, as its fork begins: fork(2). It wants the same and holds back the same, and nothing waits for it. Only this
+    /// process's own threads change any of that, and it has one.
+    ///
+    /// With it comes what the fork compares [when it's done](Self::sent_to_many). `None` if the process has a signal to take first:
+    /// that one came before the fork, and it may have been sent to many.
+    pub(crate) fn copy(
+        &self,
+        at: &mut At<'_, Top>,
+    ) -> Result<Option<(Self, SentToMany)>, NoMemory> {
         let mut copy = Signals::new(at, Whose::Another)?;
-        self.all.with(at, |all, _| {
+        let since = self.all.with(at, |all, _| {
+            if all.has_any() && !wrong!(AForkForgetsWhatWaits) {
+                return None;
+            }
             for signal in Signal::all() {
                 if wrong!(AChildForgetsTheActions) {
                     continue;
@@ -289,13 +312,16 @@ impl<S: Sys> OfProcess<S> {
             if wrong!(ChildInheritsWhatWaits) {
                 copy.for_process = all.for_process
             }
+            Some(all.sent_to_many)
         });
         let all = Locked::new(copy);
-        Ok(OfProcess { all })
+        Ok(since.map(|since| (OfProcess { all }, since)))
     }
     /// A child of its has ended, or comes to it and had ended before. Everything that the process can learn of that is one step, in
-    /// one hold of this lock: SIGCHLD, if the child sends that, and `enters`, which puts the child among its children, or doesn't if
-    /// nothing remains. So whoever finds the signal finds the child too (#4694, fact 12).
+    /// one hold of this lock: `enters`, which puts the child among its children, or doesn't if nothing remains, and SIGCHLD, if the
+    /// child sends that. So whoever finds the signal finds the child too (#4694, fact 12).
+    ///
+    /// The child comes first. Slice 5: a handler for the signal ends a wait, and whoever waits for this child gets it all the same.
     ///
     /// By default the signal does nothing, and so it disturbs nobody. What remains counts at this moment, and never before or after
     /// (#4694, fact 6).
@@ -306,20 +332,27 @@ impl<S: Sys> OfProcess<S> {
         enters: impl FnOnce(&mut At<'_, SignalsL>, Remains) -> T,
     ) -> T {
         self.all.with(at, |all, at| {
-            if sends == Some(Signal::SIGCHLD) {
-                all.child_has_ended()
-            }
             let remains = all.what_remains();
-            enters(at, remains)
+            let mut tells = || {
+                if sends == Some(Signal::SIGCHLD) {
+                    all.child_has_ended()
+                }
+            };
+            if wrong!(TheSignalComesFirst) {
+                tells();
+                return enters(at, remains);
+            }
+            let entered = enters(at, remains);
+            tells();
+            entered
         })
     }
     /// The process wants this done with the signal from now on. Gives back what it wanted before.
     pub(crate) fn wants(&self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
         self.all.with(at, |all, _| all.wants(signal, new))
     }
-    /// Whether the thread has any to take before it goes on.
-    pub(crate) fn has_any<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.all.with(at, |all, _| all.has_any())
+    pub(crate) fn sent_to_many<H: Level>(&self, at: &mut At<'_, H>) -> SentToMany {
+        self.all.with(at, |all, _| all.sent_to_many)
     }
     /// One of its container's programs sends it a signal, or it does so itself. These are its process and the thread.
     fn gets<H: Level>(
@@ -472,7 +505,11 @@ pub(crate) fn kill<S: Sys>(
     args: KillArgs,
 ) -> Result<(), Early> {
     let whom = args.whom.read()?;
-    send(cx, me, whom, args.signal.read(), To::Process)
+    let to = match whom {
+        Whom::One(_) => To::Process,
+        Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => To::Many,
+    };
+    send(cx, me, whom, args.signal.read(), to)
 }
 /// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there, and does
 /// nothing with it.
