@@ -34,7 +34,8 @@ fn main() {
         let mut reaped = 0usize;
         for &pid in &pids {
             let mut status = 0i32;
-            if libc::waitpid(pid, &mut status, 0) == pid {
+            let ended = libc::waitpid(pid, &mut status, 0) == pid;
+            if ended && libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
                 reaped += 1;
             }
         }

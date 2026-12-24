@@ -17,7 +17,7 @@ use slice5::must;
 #[path = "../slice5/mod.rs"]
 mod slice5;
 
-/// Issue `count` real syscalls. `getpid` is chosen because it is the cheapest
+/// Makes system calls until some of the CPU went to the kernel. `getpid` is chosen because it is the cheapest
 /// syscall that genuinely enters the kernel on aarch64 Linux: not vDSO-served,
 /// no fd or memory state, and nothing for a compiler to elide. Called through
 /// `syscall(2)` so glibc's `getpid` caching cannot turn it into a memory read.
@@ -45,8 +45,7 @@ fn children_split_us() -> (i64, i64) {
     )
 }
 
-/// Spin until `ms` milliseconds of wall time have elapsed. The loop never
-/// sleeps or blocks, so wall time is CPU time and the burn is attributable.
+/// Uses this many milliseconds of CPU.
 fn burn_cpu(ms: u64) {
     let start = cpu_ms();
     let mut sink: u64 = 0;

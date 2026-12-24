@@ -39,7 +39,10 @@ Slice 5 has 118. 40 are left out, to be written anew from the manual pages, and 
 - **`forkexecstorm` is new inside.** It had 1,500 lines to supervise itself. Now four threads start 50 programs each with `vfork` and `execve`, and each of those ends with 7.
 - **In `childsubreaper` and a part of `proclife`, a child asks.** Process 1 gets every orphan anyway, and may not change its group.
 - **`cloneexitsig` shows that a plain `waitpid` doesn't find a child with another signal than SIGCHLD.** Only `__WALL` does.
-- **No wait has a limit, and no sleep has to be long enough.** `procstatstate` asks until the state is the one it wants. `tlbibroadcast`'s reader ends only when it notices that its page has gone.
+- **`execvereset` compares the alternate signal stack with the old one.** It only looked whether there was one, and Rust's start always makes one.
+- **`mtforkcorrupt` makes 200 rounds.** The old mistake took about 130, and it had 40.
+- **`setpgidparentgroup`'s child leaves the group first.** It was in it already, so a `setpgid` that does nothing passed. `procladder` looks how each child ended, and `forkchildkernelcow` where its handler ran.
+- **No wait has a limit, and a right kernel needs no sleep to be long enough.** Three still sleep: `forksleepfork`, `mtforkcorrupt` and `procladder_mt`. On a slow machine a wrong kernel can pass there. `procstatstate` asks until the state is the one it wants. `tlbibroadcast`'s reader ends only when it notices that its page has gone.
 - **`roprotect` sees where and why the store failed,** gives the page its right, and lets the same store run again.
 - **`timeschildren` burns CPU time and not wall time,** so that a busy machine doesn't change the answer.
 

@@ -3,8 +3,8 @@
 //!   * SIG_IGN dispositions -> preserved
 //!   * the blocked signal mask -> preserved
 //!   * blocked pending signals -> preserved across the exec
-//!   * the old alternate signal stack -> discarded; this Rust probe's new-image
-//!     startup installs a fresh replacement, observed as enabled by `main`
+//!   * the old alternate signal stack -> discarded. Rust's start sets up a new
+//!     one if there is none, so stage2 compares it with the old one
 //!
 //! In the old carrick, the address of the old program's handler stayed in force, and the first signal made the new
 //! program jump there.
@@ -22,6 +22,9 @@ use std::ffi::CString;
 
 #[path = "../slice5/mod.rs"]
 mod slice5;
+
+/// The old program's alternate stack is this long. Rust's start makes a smaller one.
+const OLD_STACK: usize = 80 * 1024;
 
 extern "C" fn caught_handler(_: i32) {
     // A REAL handler address — the bug was carrick leaking *this* address into
@@ -50,8 +53,9 @@ fn stage1(exe_arg: &str) {
         // Alt signal stack. Leak the buf — execve replaces the address space
         // immediately, so this isn't a real leak. Linux discards this stack;
         // the Rust startup in stage2 installs a fresh one before `main`.
-        let mut stack_buf: Vec<u8> = vec![0; 64 * 1024];
+        let mut stack_buf: Vec<u8> = vec![0; OLD_STACK];
         let alt_armed = arm_altstack(&mut stack_buf);
+        let old_stack = stack_buf.as_ptr() as usize;
         core::mem::forget(stack_buf);
         if !alt_armed {
             report!(stage1_altstack_armed = false);
@@ -67,8 +71,13 @@ fn stage1(exe_arg: &str) {
         // execve self with stage2 arg.
         let path = CString::new(exe_arg).expect("argv[0]");
         let stage2_arg = CString::new("stage2").expect("stage2");
-        let argv: [*const libc::c_char; 3] =
-            [path.as_ptr(), stage2_arg.as_ptr(), core::ptr::null()];
+        let old_stack = CString::new(old_stack.to_string()).expect("a number");
+        let argv: [*const libc::c_char; 4] = [
+            path.as_ptr(),
+            stage2_arg.as_ptr(),
+            old_stack.as_ptr(),
+            core::ptr::null(),
+        ];
         let env = CString::new("CARRICK_EXECVE_MARK=1").expect("env");
         let envp: [*const libc::c_char; 2] = [env.as_ptr(), core::ptr::null()];
         libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
@@ -78,7 +87,7 @@ fn stage1(exe_arg: &str) {
     }
 }
 
-fn stage2() {
+fn stage2(old_stack: usize) {
     unsafe {
         let sigchld_reset_to_dfl = current_disposition(libc::SIGCHLD) == libc::SIG_DFL;
         let sigusr2_reset_to_dfl = current_disposition(libc::SIGUSR2) == libc::SIG_DFL;
@@ -86,9 +95,8 @@ fn stage2() {
 
         let mut alt: libc::stack_t = std::mem::zeroed();
         must(libc::sigaltstack(core::ptr::null(), &mut alt));
-        // This Rust probe's startup installs its own alternate stack in the new
-        // image. Assert the Linux-oracle observation affirmatively; the old
-        // image's stack address is still discarded by exec.
+        // Rust's start asks first, and sets up a stack of its own only if there is none.
+        let altstack_is_a_new_one = (alt.ss_sp as usize, alt.ss_size) != (old_stack, OLD_STACK);
         let altstack_size_is_nonzero = alt.ss_size != 0;
         let altstack_sp_is_nonnull = !alt.ss_sp.is_null();
         let altstack_flag_enabled = (alt.ss_flags & libc::SS_DISABLE) == 0;
@@ -100,6 +108,7 @@ fn stage2() {
             sigchld_reset_to_dfl = sigchld_reset_to_dfl,
             sigusr2_reset_to_dfl = sigusr2_reset_to_dfl,
             sigpipe_still_ign = sigpipe_still_ign,
+            altstack_is_a_new_one = altstack_is_a_new_one,
             altstack_size_is_nonzero = altstack_size_is_nonzero,
             altstack_sp_is_nonnull = altstack_sp_is_nonnull,
             altstack_flag_enabled = altstack_flag_enabled,
@@ -117,7 +126,10 @@ fn main() {
             let exe = args[0].as_str();
             stage1(exe);
         }
-        "stage2" => stage2(),
+        "stage2" => {
+            let old_stack = args.get(2).and_then(|old| old.parse().ok());
+            stage2(old_stack.expect("where the old stack was"))
+        }
         other => println!("unknown_stage={other}"),
     }
 }

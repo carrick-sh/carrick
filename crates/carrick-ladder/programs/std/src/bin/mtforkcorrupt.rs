@@ -40,10 +40,8 @@ extern "C" fn pipe_churner(_: *mut c_void) -> *mut c_void {
 }
 
 const N_CANARY: usize = 1 << 16; // 64Ki u64 = 512 KiB heap canary region
-// The stale-owner/COW-arm failure this fixture guards is exercised on the first
-// child and every subsequent child. Keep enough repetitions to accumulate
-// canary damage while fitting the serialized probe gate's one-minute bound.
-const ITERS: usize = 40;
+/// More than the 130 rounds that the old mistake took.
+const ITERS: usize = 200;
 
 #[inline]
 fn canary(i: usize) -> u64 {
@@ -89,8 +87,7 @@ fn main() {
 
         let pid = unsafe { must(libc::fork()) };
         if pid == 0 {
-            // Child: set up 3 stdio pipes like Popen(PIPE,PIPE,PIPE), then fail
-            // to exec — must _exit without returning into Rust.
+            // Fails to exec, and must _exit without returning into Rust.
             unsafe {
                 libc::execve(bogus.as_ptr(), argv.as_ptr(), envp.as_ptr());
                 libc::_exit(if errno() == libc::ENOENT { 127 } else { 1 });

@@ -17,7 +17,7 @@
 //! Deterministic: counts, errnos and booleans only.
 
 use conformance_probes::report;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use slice5::must;
 
 #[path = "../slice5/mod.rs"]
@@ -31,8 +31,12 @@ const BEFORE_FORK: u8 = 0xa5;
 const STRADDLE: usize = 2 * 4096 - 8;
 
 static HANDLED: AtomicBool = AtomicBool::new(false);
+/// Where the handler had its own stack.
+static HANDLED_AT: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn on_usr1(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    let here = 0u8;
+    HANDLED_AT.store(&raw const here as usize, Ordering::SeqCst);
     HANDLED.store(true, Ordering::SeqCst);
 }
 
@@ -143,6 +147,8 @@ fn main() {
     // The calling thread by its tid, so the signal names no process id.
     unsafe { must(libc::syscall(libc::SYS_tkill, tid, libc::SIGUSR1)) };
     let handler_ran = HANDLED.load(Ordering::SeqCst);
+    let first = stack.ss_sp as usize;
+    let on_its_stack = (first..first + stack.ss_size).contains(&HANDLED_AT.load(Ordering::SeqCst));
 
     send(go[1], 1);
     let holder_kept_pre_fork_bytes = receive(back[0]) == Some(1);
@@ -167,13 +173,12 @@ fn main() {
         altstack_set = stack_set,
         handler_set = handler_set,
         copies = COPIES,
-        // Linux: 0 and 0. Main: the process dies at the frame below first.
         copy_failures = copy_failures,
         straddle_failures = straddle_failures,
         copy_errno = copy_errno,
         parent_copies_landed = parent_copies_landed,
-        // Linux: true. Main: the frame write forced SIGSEGV (exit 139).
         handler_ran = handler_ran,
+        handler_on_the_alternate_stack = on_its_stack,
         holder_kept_pre_fork_bytes = holder_kept_pre_fork_bytes,
         holder_exit = holder_exit,
     );

@@ -1,10 +1,11 @@
 //! Pages past the program break are not mapped, before or after an execve.
 //!
-//! Linux maps the heap a page at a time: `brk(b)` makes `[start_brk, PAGE_ALIGN(b))` an anonymous read/write,
-//! non-executable mapping and leaves everything above it unmapped. So an access in the break's own page past `b`
-//! succeeds, an access in the next page faults with SIGSEGV (SEGV_MAPERR), an instruction fetch from the heap faults with
-//! SIGSEGV (SEGV_ACCERR), a shrunk range faults again, and a fresh image after execve sees nothing of the previous
-//! image's heap.
+//! brk(2): the program break is the end of the process's data segment. To raise it gives the process memory, and to lower it
+//! takes that away. So whoever reads, writes or runs what is beyond it gets SIGSEGV, after a change to a lower break too, and
+//! execve(2) leaves nothing of the old program's memory.
+//!
+//! The page doesn't say what holds between the break and the end of its page, or whether memory from `brk` can be run. This
+//! prints what Linux does there.
 //!
 //! In the old carrick it did: the new image could read, write and run what the previous one had left there.
 //!
