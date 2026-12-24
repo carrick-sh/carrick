@@ -195,7 +195,7 @@ fn a_child_and_its_parent() {
         say(b"it sets one ", set(list.at() + LEN, LEN));
         ready.give(0);
         go.wait();
-        must(set(0, LEN));
+        // It still has it when it ends. Nobody goes through it: it's in nobody's memory any more.
         exit(0)
     }
     let (ready, go) = (ready.reader(), go.writer());
@@ -214,6 +214,8 @@ fn a_child_and_its_parent() {
         (places.head == list.at()).into(),
     );
     go.give(0);
+    has_ended(child);
+    say_get(b"  about its child, which has ended ", child);
     ended(child, 0);
     say_get(b"  about its child, which is gone ", child);
     must(set(0, LEN));
