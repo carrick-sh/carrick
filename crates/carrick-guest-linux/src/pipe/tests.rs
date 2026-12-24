@@ -1139,14 +1139,14 @@ fn the_last_writer_ends_in_a_child() {
                 assert_eq!(heard.as_deref(), Ok(&b"last words"[..]));
                 let heard = program.read(&reading, 99, WAITS);
                 assert_eq!(heard, Ok(vec![]), "the child has ended");
-                parent.close_all(program.at)
+                drop(parent.close_all(program.at))
             } else {
                 program.come(&meeting, 2);
                 let (child, writing) = childs.lock().unwrap().take().unwrap();
                 let writing = child.get(program.at, writing).unwrap();
                 assert_eq!(program.write(&writing, b"last words", WAITS), Bytes(10));
                 drop(writing);
-                child.close_all(program.at);
+                drop(child.close_all(program.at));
                 program.drain();
                 program.come(&meeting, 2)
             }

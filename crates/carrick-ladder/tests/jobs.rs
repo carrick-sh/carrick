@@ -3,21 +3,22 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
-use carrick_arch::{Arch, KernelStack, Ticks};
+use carrick_arch::{Arch, KernelStack};
 use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Roles, run};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole,
-        boot, boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
-        only_one_is_at, page, refused, short, sorted, stop, stop_beside, took, write, writers,
+        CODE, DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, ROOM, SLEEPER, Sleeper, Slow,
+        THERE, WAIT, are_whole, boot, boot_with, code, fill, in_pieces, kill,
+        kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short, sorted,
+        stop, stop_beside, took, write, writers,
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Ref, Space, Sys};
-use carrick_sync::{At, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
+use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
     Verb, bytes_of,
@@ -566,7 +567,7 @@ fn a_time_comes_before_its_alarm() {
     alone("a_time_comes_before_its_alarm", || {
         let mut host = boot_with(1, 64 << 20, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                kinds.add(at, Sleeper(Toy::new(|| ()), Gate::new(Never)))?;
+                kinds.add(at, Sleeper::default())?;
                 kinds.add(at, Toy::new(|| ()))
             })
         });
@@ -591,47 +592,6 @@ fn a_time_comes_before_its_alarm() {
         serve(&mut host, &mut slow);
         host.wait_for_the_end()
     })
-}
-/// A personality whose programs sleep for an hour, and then are the toy's.
-struct Sleeper<S: Sys>(Toy<S>, Gate<Never, ObjectL, S>);
-const SLEEPER: PersonalityName = PersonalityName::of(b"sleeper");
-const HOUR: Ticks = Ticks(3600 * FakeCpu::HZ);
-struct Never;
-impl State for Never {
-    type Want = ();
-    type Got = ();
-    const NAME: &'static str = "what never comes";
-    fn ready(&self, (): &()) -> bool {
-        false
-    }
-    fn take(&mut self, (): &()) {}
-}
-impl<S: Sys> Personality<S> for Sleeper<S>
-where
-    <S::A as Arch>::Regs: ToyRegs,
-{
-    fn name(&self) -> PersonalityName {
-        SLEEPER
-    }
-    fn admit(
-        &'static self,
-        at: &mut At<'_, Top>,
-        what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
-        self.0.admit(at, what)
-    }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let until = Until {
-            deadline: Some(Ticks(S::A::now().0 + HOUR.0)),
-            ..Until::default()
-        };
-        let slept = self.1.wait(&mut cx.at, &cx.me, (), until);
-        assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
-        self.0.load(cx, what)
-    }
-    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        self.0.audit(idle)
-    }
 }
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
 /// goes to look for another one.

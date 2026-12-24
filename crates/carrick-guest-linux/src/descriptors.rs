@@ -11,7 +11,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -554,12 +554,25 @@ impl<S: Sys> Files<S> {
             ControlFlow::Continue(())
         })
     }
-    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
-    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
-        let all = self
+    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
+    /// them all out, and then they are closed without the lock.
+    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S> {
+        let table = self
             .table
             .with(at, |table, _| mem::replace(table, Table::new()));
-        drop(all)
+        Closing(table.all.into_iter())
+    }
+}
+/// What a process had open at its end. What is left goes with this.
+pub(crate) struct Closing<S: Sys>(Apart<Fd, Entry<S>, S, Row<Fd>>);
+impl<S: Sys> Closing<S> {
+    /// So many are closed in one stretch, in about 25 us. All of 524,200 take about 100 ms.
+    const IN_ONE_STRETCH: usize = 128;
+    /// Closes one stretch of them. If there may be more, the caller has to [pause](carrick_kernel::LastOut::pauses) before the
+    /// next one.
+    pub(crate) fn goes_on(&mut self) -> bool {
+        let stretch = self.0.by_ref().take(Self::IN_ONE_STRETCH);
+        stretch.map(drop).count() == Self::IN_ONE_STRETCH
     }
 }
 /// Why nothing has changed.

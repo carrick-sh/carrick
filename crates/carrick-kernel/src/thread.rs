@@ -1,6 +1,8 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble,
+    drain::catch_up,
+    drain_here,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -241,15 +243,13 @@ pub struct Cx<'a, S: Sys> {
     regs: &'a mut <S::A as Arch>::Regs,
 }
 impl<S: Sys> Kernel<S> {
-    /// The running thread is in the middle of something long: a drain point, and then others have a turn.
+    /// The running thread is in the middle of something long: a drain point, a look at the clock, and then others have a turn.
     ///
     /// A fork may do that although it has its space's `change`. Only other threads of its own program can wait for that, and
     /// no program has two yet. Once it has, one of them may wait there in the middle of a pipe's turn, and then another program
     /// waits for that one. So with threads (slice 4) come time slices too, or a program that computes would hold up all three.
     pub(crate) fn pauses(&self, at: &mut At<'_, ChangeL>) {
-        if !wrong!(LongLoopKeepsErrands) {
-            drain_here::<S>(&mut at.lend())
-        }
+        catch_up::<S>(at);
         if !wrong!(LongLoopKeepsItsCpu) {
             (self.sched.give_way)(at)
         }
@@ -296,8 +296,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at.lend())
     }
-    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
-    /// also not for anybody who has a turn that others wait for.
+    /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
+    /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
         self.kernel().pauses(&mut self.at.lend());
         if wrong!(LongLoopIsDeaf) {

@@ -2,7 +2,7 @@
 #![deny(clippy::todo)]
 use crate::ThisCpu;
 use carrick_mem::Sys;
-use carrick_sync::{At, Drain};
+use carrick_sync::{At, Drain, Level};
 use carrick_wire::wrong;
 
 /// Replies, granted objects and dead objects, until there are none, and then one doorbell for all that
@@ -40,5 +40,14 @@ pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
         if !replies && !ran {
             break;
         }
+    }
+}
+/// In the middle of something long: does what others want of this CPU, and looks at its clock.
+pub(crate) fn catch_up<S: Sys>(at: &mut At<'_, impl Level>) {
+    if wrong!(LongLoopMissesTheAlarm) {
+        drain_here::<S>(&mut at.lend())
+    } else if !wrong!(LongLoopKeepsErrands) {
+        let (cpu, mut at) = ThisCpu::<S>::here(at);
+        cpu.catch_up(&mut at);
     }
 }

@@ -357,7 +357,7 @@ Where nobody could write since the last fork, there is nothing to go over but th
 | `a_container_ends_for_one_reason`, on the fake CPU: two end it at once, and one overtakes the other between two portions | `EachEndHasItsReason` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
-| `a_long_loop_breathes`: it's killed by a thread that needs its CPU | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopIsDeaf` |
+| `a_long_loop_breathes`: it's killed by a thread that needs its CPU, and it hears when a time has come. The end of its process hears that too | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopMissesTheAlarm`, `LongLoopIsDeaf` |
 | `a_personality_changes_a_thread_pointer` | `ExtraIsOnlyLookedAt` |
 | `an_abandoned_child_leaves_nothing`, also after a sleep with it in hand, and if its family refuses it | `UnusedStackIsLost`, `UncommittedIsLost`, `RefusalIsIgnored` |
 | `a_fork_without_memory_leaves_nothing`, at each place where it can fail | `LaunchLosesItsStack` |
@@ -416,6 +416,7 @@ enum Got { Child(Pid, WaitStatus), NotYet, Nobody }        // `Nobody` is ECHILD
 - **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
 - **A child has its own copy of its parent's descriptors,** as they were at one moment, with the same open files behind them and with the same close-on-exec marks: fork(2). `files::OfProcess::copy` makes it, with all else that the child's `LinuxProcess` has and before the commit. `Cx::fork` knows nothing of descriptors, and takes the child's roles as they are.
 - **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. If a parent hears of it, the host hears first that an output is closed, with a bell of its own. Otherwise the parent, on another CPU, could tell the host something before that. On Linux nobody can see such a thing: whoever reads both pipes finds the end of the child's no later than what its parent writes next.
+- **Very many files close in stretches,** of 128 at most. One short hold takes the whole table out, and they close without the lock. After each stretch the thread pauses (`LastOut::pauses`): what a closed file leaves behind is done, so whoever waited for a pipe goes on at another CPU at once, and an alarm of this CPU is heard. No kill cuts that short. **It doesn't let others have its CPU:** a thread on its way out is first in the queue, or a kill would wait behind a program that computes, and that may be for ever. Giving way comes with time slices, in slice 4. *Tests:* `an_end_with_many_files_looks_at_the_clock` and `the_last_of_many_closes_beside_the_parent`. *Planted:* `AnEndNeverPauses`, `AnEndStopsAtItsFirstPause`.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
 - **A group and a session keep their maker's number taken,** also after somebody has waited for that one (#4694, fact 9). `Number` counts who is in them, and goes with the last.
 
@@ -597,7 +598,7 @@ impl<S: Sys> Files<S> {
     pub fn close(&self, at, fd: Fd) -> Result<(), Errno>;
     pub fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory>;   // F4, before the commit. To give it up, drop it
     pub fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>);                           // F5, after the commit. It can't fail
-    pub fn close_all<H: Level>(&self, at: &mut At<'_, H>);                                // F4, for a last thread. It can't fail
+    pub fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S>;                  // F4, for a last thread. It can't fail. `Closing::goes_on` closes one stretch
 }
 ```
 

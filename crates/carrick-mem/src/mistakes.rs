@@ -36,6 +36,9 @@ carrick_wire::mistakes! {
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
+    /// The same while a map is taken apart. So a file that a process had open may close too early, or never.
+    ComingApartLosesASide => ["carrick-ladder collections_keep_what_they_hold"
+        says "a map that comes apart loses something"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
     CutLosesAPiece => [
         "carrick-ladder a_heap_that_doesnt_add_up_is_named"
