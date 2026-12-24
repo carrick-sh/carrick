@@ -3,6 +3,9 @@
 //! A program that is refused a call has to say something else than its record, or the record would also be right for a
 //! kernel that can't do it. It has to end too, for a run that never ends says nothing about where it went wrong.
 //!
+//! `exit` and `exit_group` are refused to nobody. A program can't say that they failed. With one thread it ends all the
+//! same, because the C library asks for the other one next. With several, and without a C library, it hangs.
+//!
 //! This doesn't show everything. The call answers ENOSYS here. A kernel that answers 0 and does nothing is another
 //! mistake, and only what a program looks at afterwards finds it. And if the C library makes a call as well, a program
 //! may fail there, long before it comes to its own.
@@ -31,11 +34,11 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
         aarch64: Some(aarch64),
     }
 }
-/// `exit` and `exit_group`, which nobody is refused. A program can't say that they failed. With one thread it ends all the
-/// same, because the C library asks for the other one next. With several, and without a C library, it hangs.
-pub const NEVER_RETURN: &[Number] = &[both(60, 93), both(231, 94)];
+/// `rt_sigreturn`. Nobody can listen to it: a signal at that moment would end the program. So every program is refused it,
+/// and only one that notices is taken to make it.
+pub const UNHEARD: Number = both(15, 139);
 
-/// The cases that make no other calls than those, or only ones that Linux doesn't have either.
+/// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
 pub const NEED_NOTHING: &[&str] = &["calls", "fault"];
 
 /// The cases that make millions of calls, too many for `refuses` to hear them all. Their source is one loop with one call, so

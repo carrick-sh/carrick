@@ -8,7 +8,8 @@
 //! `refuses calls ...` says which calls the program makes. A second process hears of each one, writes its number if it is
 //! new, and then lets it through. That is a bit slower, and the program has a child more, so what it prints goes to
 //! `/dev/null`. After 40 seconds nobody listens any more. Then the last line is `late`, and all further calls are refused:
-//! that ends it. `exit` and `exit_group` always go through unheard.
+//! that ends it. `exit`, `exit_group` and `rt_sigreturn` always go through unheard. A signal can end the wait for the
+//! listener, and then the call isn't made: seccomp_unotify(2). Behind `rt_sigreturn` nothing would go on after that.
 //!
 //! Both use a filter of seccomp(2). A process needs no rights for one once it has given up getting new ones.
 
@@ -45,6 +46,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
     }
 }
 const WRITE: u64 = number(1, 64);
+const RT_SIGRETURN: u64 = number(15, 139);
 const IOCTL: u64 = number(16, 29);
 const EXIT: u64 = number(60, 93);
 const CLOSE: u64 = number(3, 57);
@@ -67,6 +69,9 @@ const ENOSYS: u32 = 38;
 /// From here on: seccomp(2) and seccomp_unotify(2).
 const SECCOMP_SET_MODE_FILTER: u64 = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
+/// Once the listener has heard of a call, only a signal that kills ends the wait. This one is from the crates `libc` and
+/// `linux-raw-sys`.
+const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u64 = 1 << 5;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
@@ -124,8 +129,8 @@ struct Step(u16, u8, u8, u32);
 #[repr(C)]
 struct Filter(u16, *const Step);
 
-/// From now on `verdict` meets the call with this number. Without a number it meets every call but the two that end a
-/// program.
+/// From now on `verdict` meets the call with this number. Without a number it meets every call but the three that nobody
+/// hears of.
 fn filter(only: Option<u32>, verdict: u32, flags: u64) -> u64 {
     // Load the call's number. Go to the verdict or past it. Return.
     let steps = match only {
@@ -136,11 +141,13 @@ fn filter(only: Option<u32>, verdict: u32, flags: u64) -> u64 {
             Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
             Step(0x06, 0, 0, verdict),
             Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
         ],
         None => [
             Step(0x20, 0, 0, 0),
-            Step(0x15, 2, 0, EXIT as u32),
-            Step(0x15, 1, 0, EXIT_GROUP as u32),
+            Step(0x15, 3, 0, EXIT as u32),
+            Step(0x15, 2, 0, EXIT_GROUP as u32),
+            Step(0x15, 1, 0, RT_SIGRETURN as u32),
             Step(0x06, 0, 0, verdict),
             Step(0x06, 0, 0, SECCOMP_RET_ALLOW),
         ],
@@ -276,7 +283,7 @@ extern "C" fn main(stack: *const u64) -> ! {
         filter(
             None,
             SECCOMP_RET_USER_NOTIF,
-            SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
         );
     } else {
         filter(refused, SECCOMP_RET_ERRNO | ENOSYS, 0);

@@ -155,6 +155,8 @@ pub enum RecordError {
     },
     /// It makes calls for so long that nobody heard the last ones.
     TooManyCalls,
+    /// It ended in another way while `refuses` listened, so maybe it didn't make all its calls.
+    EndedOtherwise(RecordStatus),
     /// It printed something, and these are all calls that anybody heard.
     LostCalls(Vec<u32>),
 }
@@ -622,10 +624,11 @@ impl Linux {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
-        let calls = self.run_by(&[REFUSES.name, "calls"], case, RUN_TIMEOUT)?;
-        let calls = calls.stdout.unwrap_or_default();
+        let heard = self.run_by(&[REFUSES.name, "calls"], case, RUN_TIMEOUT)?;
+        let calls = heard.stdout.unwrap_or_default();
         let calls = match calls.strip_suffix("late\n") {
-            None => &calls,
+            None if heard.status == record.status => &calls,
+            None => return Err(RecordError::EndedOtherwise(heard.status)),
             Some(calls) if refused::MILLIONS.contains(&case.name) => calls,
             Some(_) => return Err(RecordError::TooManyCalls),
         };
@@ -639,15 +642,12 @@ impl Linux {
         if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
             return Err(RecordError::LostCalls(calls));
         }
-        for call in calls {
-            if refused::NEVER_RETURN
-                .iter()
-                .any(|never| never.on(arch) == Some(call))
-            {
-                continue;
-            }
+        let unheard = refused::UNHEARD.on(arch);
+        for call in calls.into_iter().chain(unheard) {
             let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
             let list = match compare_run(record, &record.kernel, &run) {
+                // Nobody knows whether it made this one.
+                Ok(()) if Some(call) == unheard => continue,
                 Ok(()) => &mut refused.unnoticed,
                 Err(_) => &mut refused.noticed,
             };
