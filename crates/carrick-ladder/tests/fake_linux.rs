@@ -1559,6 +1559,33 @@ fn a_long_write_breathes() {
         in_this_order_on(linux_with(1), all, begins, &[FIRST]);
     })
 }
+/// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
+/// parent takes one page. The child stands behind him, although it's the first to run. If it took that page, the brother would
+/// find the pipe full, and their parent would wait for him for ever.
+#[test]
+fn who_breathes_goes_behind_the_others() {
+    let mut all = Family::new();
+    let writes = all.here();
+    all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
+    all.ends();
+    let brother = all.here();
+    all.moves(WRITE, [4, PAGE as u32], FAR, bytes(PAGE));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.changes_size(4, MOST as u32, bytes(MOST));
+    alone_with_its_cpu(&mut all);
+    all.forks(writes, 2);
+    all.forks(brother, 3);
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    all.waits_for_a_good_one(3);
+    all.moves(READ, [3, MOST as u32], FAR, bytes(MOST));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("who_breathes_goes_behind_the_others", || {
+        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
 /// What a program has so much of that a fork takes more than one piece.
 #[derive(Clone, Copy, Debug)]
 enum Much {
@@ -1662,31 +1689,34 @@ fn a_kill_ends_a_long_fork() {
         stop(host)
     })
 }
-/// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
-/// parent takes one page. The child stands behind him, although it's the first to run. If it took that page, the brother would
-/// find the pipe full, and their parent would wait for him for ever.
+/// SIGQUIT may leave a core, so the process takes it itself. It comes from the first child, in the middle of a fork that copies
+/// very many files. The fork breaks off, and there never is a second child.
 #[test]
-fn who_breathes_goes_behind_the_others() {
+fn a_signal_ends_a_long_fork() {
     let mut all = Family::new();
-    let writes = all.here();
-    all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
+    let first = all.here();
+    all.asks([KILL, 2, SIGQUIT], ().into());
     all.ends();
-    let brother = all.here();
-    all.moves(WRITE, [4, PAGE as u32], FAR, bytes(PAGE));
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let forks = all.here();
+    Much::Files.comes(&mut all);
+    all.forks(first, 3);
+    all.forks(second, 4);
     all.ends();
     let begins = all.here();
-    all.pipes(OWN, 0, [3, 4]);
-    all.changes_size(4, MOST as u32, bytes(MOST));
-    alone_with_its_cpu(&mut all);
-    all.forks(writes, 2);
-    all.forks(brother, 3);
-    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
-    all.waits_for_a_good_one(3);
-    all.moves(READ, [3, MOST as u32], FAR, bytes(MOST));
-    all.waits_for_a_good_one(2);
+    all.forks(forks, 2);
+    all.waits_for_one_that(2, SIGQUIT);
     all.ends();
-    alone("who_breathes_goes_behind_the_others", || {
-        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    alone("a_signal_ends_a_long_fork", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        host.hold(SECOND);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held(), [], "it went on to the end");
+        assert!(slow.news.contains(&(1, EXITED)), "{:?}", slow.news);
+        stop(host)
     })
 }
 /// A child writes over 2 MiB, so it breathes twice, and both times in the middle of a piece. Its parent prints what it reads,
