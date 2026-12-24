@@ -168,6 +168,7 @@ fn tells(to: u64, what: u64, value: u64) {
 const ALONE: u64 = 1;
 const BEGINS: u64 = 2;
 const OVER: u64 = 3;
+const FROM: u64 = 4;
 
 extern "C" fn main(stack: *const u64) -> ! {
     let arg = |n: usize| {
@@ -198,6 +199,8 @@ extern "C" fn main(stack: *const u64) -> ! {
             tells(news[1], BEGINS, 0);
             spin(20_000);
             let from = now();
+            tells(news[1], FROM, from);
+            let from = now();
             let sent = call(KILL, [u64::MAX, signal]);
             let took = now() - from;
             tells(news[1], OVER, if sent == 0 { took } else { 0 });
@@ -225,6 +228,7 @@ extern "C" fn main(stack: *const u64) -> ! {
         spin(3_000_000);
         give(go[1]);
         let (mut longest, mut quiet) = (0, 0);
+        let mut from = 0;
         let mut last = now();
         let took = loop {
             call(GETPPID, []);
@@ -237,6 +241,7 @@ extern "C" fn main(stack: *const u64) -> ! {
                 match words[0] {
                     ALONE => longest = 0,
                     BEGINS => (quiet, longest) = (longest, 0),
+                    FROM => from = words[1],
                     _ => break words[1],
                 }
                 last = now()
@@ -245,10 +250,14 @@ extern "C" fn main(stack: *const u64) -> ! {
         say(b"quiet ", quiet as i64);
         say(b"waits ", longest as i64);
         say(b"kill ", took as i64);
-        let mut ended = 0;
-        while call(WAIT4, [u64::MAX]) > 0 {
-            ended += 1
+        let (mut ended, mut of_it) = (0, 0);
+        let mut status = 0u32;
+        while call(WAIT4, [u64::MAX, &raw mut status as u64]) > 0 {
+            ended += 1;
+            of_it += u64::from(status == if signal == 0 { 9 } else { signal as u32 })
         }
+        say(b"gone ", (now() - from) as i64);
+        say(b"of it ", of_it as i64);
         if ended != members + 1 {
             say(b"only so many have ended: ", ended as i64);
             exit(2)

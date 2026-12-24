@@ -7,6 +7,7 @@
 //! what the other CPU sees at most without a `kill`.
 use carrick::{Machine, System};
 use carrick_ladder::run::launch_file;
+use carrick_wire::Count;
 use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(1500);
@@ -39,7 +40,8 @@ fn hold() {
         };
         let file = std::fs::read(format!("{}/spike/hold.{arch}", env!("CARGO_MANIFEST_DIR")));
         let file = file.expect("build it first");
-        for members in ["2000"] {
+        let sizes = std::env::var("MEMBERS").unwrap_or("2000".into());
+        for members in sizes.split(',') {
             for (signal, name) in [
                 ("0", "only the walk"),
                 ("9", "SIGKILL"),
@@ -91,14 +93,23 @@ fn hold() {
                             us(all.len() * 9 / 10)
                         )
                     };
+                    let of_it = all("of it ");
+                    let counts = machine.shutdown_counted(Duration::ZERO).expect("it stops");
+                    let each =
+                        |count: Count| counts.kernel[count as usize] as f64 / of_it.len() as f64;
                     println!(
-                        "MEASURED {members} {name}, {how}: {}; {}; {}; {:?}",
+                        "MEASURED {members} {name}, {how}: {}; {}; {}; {}; {} to {} ended of the signal; per run {:.0} wakes, {:.0} switches, {:.0} exits; {:?}",
                         show("waits "),
                         show("kill "),
+                        show("gone "),
                         show("quiet "),
+                        of_it[0],
+                        of_it[of_it.len() - 1],
+                        each(Count::Wake),
+                        each(Count::Switch),
+                        counts.exits as f64 / of_it.len() as f64,
                         output.end
                     );
-                    machine.shutdown(Duration::ZERO).expect("it stops");
                 }
             }
         }
