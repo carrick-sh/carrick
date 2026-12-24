@@ -165,6 +165,20 @@ carrick_wire::mistakes! {
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
+    /// A container never came, and only the listener's error is told, not Docker's.
+    TheReasonIsLost => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
+        says "no such image"] only_on "x86_64";
+    /// Nobody tells the listener that the container is gone, so it waits until its time is over.
+    NobodyHangsUp => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
+        says "hasn't called"] only_on "x86_64";
+    /// The refused calls of `wait4-groups` are taken for those of `wait4-clones`, because it is the same program.
+    ArgumentsDontCount => ["carrick-ladder native::tests::a_list_is_of_one_case" says "it is another case"];
+    /// A program says something else while somebody listens, and its calls are taken for all that it makes.
+    NobodyComparesWhoIsHeard => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
+        says "it said something else"] only_on "x86_64";
+    /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
+    AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
+        says "it went on"] only_on "x86_64";
     /// The refused calls of a record are of an older program, and nobody sees it.
     AnyListWillDo => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];

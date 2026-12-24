@@ -7,7 +7,7 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use crate::{
-    listen::{self, Ear, Heard},
+    listen::{self, Heard},
     refused,
 };
 use carrick_wire::wrong;
@@ -160,8 +160,9 @@ pub enum RecordError {
     },
     /// It makes calls for so long that nobody heard the last ones.
     TooManyCalls,
-    /// It ended in another way while `refuses` listened, so maybe it didn't make all its calls.
-    EndedOtherwise(RecordStatus),
+    /// It said something else than its record while somebody listened, or ended in another way. A signal can end the wait for the
+    /// listener, and then the call says EINTR. So maybe it didn't make all its calls.
+    HeardOtherwise(Box<RecordError>),
     /// It printed something, and these are all calls that anybody heard.
     LostCalls(Vec<u32>),
 }
@@ -478,17 +479,18 @@ pub fn say_now(line: &str) {
     _ = io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
-/// What the list of a record's refused calls has to rest on now: `programs/refuses.rs`, the program, and what that brings.
+/// What the list of a record's refused calls has to rest on now: `programs/refuses.rs`, the program, its arguments and its
+/// environment, and what it brings.
 fn asks(record: &NativeRecord, arch: TargetArch) -> io::Result<String> {
-    let mut all = sha256_hex(&programs::committed_bytes(&REFUSES, arch)?);
-    for one in [&record.program_sha256]
-        .into_iter()
-        .chain(record.brings.values())
-    {
-        all.push('\n');
-        all.push_str(one)
-    }
-    Ok(sha256_hex(all.as_bytes()))
+    let refuses = sha256_hex(&programs::committed_bytes(&REFUSES, arch)?);
+    let (args, env) = if wrong!(ArgumentsDontCount) {
+        (&Vec::new(), &Vec::new())
+    } else {
+        (&record.args, &record.env)
+    };
+    // As JSON, so that no two of them can look the same.
+    let all = serde_json::to_vec(&(refuses, &record.program_sha256, args, env, &record.brings))?;
+    Ok(sha256_hex(&all))
 }
 /// Has this very program been refused its calls, by the `refuses` that is here? If not, Linux has to be asked again.
 pub fn is_asked(record: &NativeRecord, arch: TargetArch) -> io::Result<bool> {
@@ -699,21 +701,12 @@ impl Linux {
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
         let (run, heard) = self.run_heard(case)?;
-        if heard.late && !refused::MILLIONS.contains(&case.name) {
-            return Err(RecordError::TooManyCalls);
-        }
-        if !heard.late && run.status != record.status {
-            return Err(RecordError::EndedOtherwise(run.status));
-        }
-        let calls = heard.calls;
+        let calls = all_calls(case.name, arch, record, &run, heard)?;
         let mut refused = Refused {
             by_sha256: asks(record, arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
         };
-        if record.stdout_bytes > 0 && refused::lost_the_last(&calls, arch) {
-            return Err(RecordError::LostCalls(calls));
-        }
         for call in calls {
             let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
             let list = match compare_run(record, &record.kernel, &run) {
@@ -734,33 +727,23 @@ impl Linux {
     /// Once, and somebody hears of each call. If it still makes some when nobody listens any more, it is ended.
     #[cfg(target_os = "linux")]
     pub fn run_heard(&self, case: &Case) -> io::Result<(RunDigest, Heard)> {
-        let ear = Ear::new()?;
-        let socket = format!(
-            "type=bind,source={},target={}",
-            ear.path().display(),
-            listen::IN_THE_CONTAINER
-        );
         let name = container(case);
         let most = if refused::MILLIONS.contains(&case.name) {
             listen::A_WHILE
         } else {
             listen::TO_THE_END
         };
-        let (tx, rx) = mpsc::channel();
-        let ends = name.clone();
-        thread::spawn(move || {
-            _ = tx.send(ear.listen(most, || {
-                // If it has ended by itself, there is nothing to end.
-                _ = docker(Command::new("docker").args(["kill", &ends]))
-            }))
-        });
-        let more = ["--mount", &socket];
-        let run = self.run_in(&name, &more, &[REFUSES.name, "calls"], case, RUN_TIMEOUT);
-        // Nobody of the container is there any more, so this is over at once.
-        let heard = rx.recv_timeout(DOCKER_TIMEOUT).map_err(io::Error::other)?;
-        // What went wrong for the listener is why the program ended as it did.
-        let heard = heard?;
-        Ok((run?, heard))
+        // If it has ended by itself, there is nothing to end.
+        let end = || _ = docker(Command::new("docker").args(["kill", &name]));
+        listen::while_it_runs(most, end, |socket| {
+            let socket = format!(
+                "type=bind,source={},target={}",
+                socket.display(),
+                listen::IN_THE_CONTAINER
+            );
+            let more = ["--mount", &socket];
+            self.run_in(&name, &more, &[REFUSES.name, "calls"], case, RUN_TIMEOUT)
+        })
     }
     /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
     fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
@@ -808,6 +791,29 @@ impl Linux {
         Ok(RunDigest { status, ..run })
     }
 }
+/// The calls that somebody heard, if these are all that the program makes.
+#[cfg(target_os = "linux")]
+fn all_calls(
+    case: &str,
+    arch: TargetArch,
+    record: &NativeRecord,
+    run: &RunDigest,
+    heard: Heard,
+) -> Result<Vec<u32>, RecordError> {
+    if heard.late {
+        // It was ended, so it couldn't say all that it says.
+        if !refused::MILLIONS.contains(&case) && !wrong!(AnybodyMayGoOn) {
+            return Err(RecordError::TooManyCalls);
+        }
+    } else if !wrong!(NobodyComparesWhoIsHeard) {
+        compare_run(record, &record.kernel, run)
+            .map_err(|why| RecordError::HeardOtherwise(Box::new(why)))?
+    }
+    if record.stdout_bytes > 0 && refused::lost_the_last(&heard.calls, arch) {
+        return Err(RecordError::LostCalls(heard.calls));
+    }
+    Ok(heard.calls)
+}
 /// A name that no other container has.
 fn container(case: &Case) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -824,11 +830,12 @@ impl Drop for Linux {
 
 /// How long Docker itself may take for one command.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
-/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was.
+/// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was. If it fails, the
+/// error has its reason.
 fn docker(command: &mut Command) -> io::Result<String> {
     let child = command
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || _ = tx.send(child.wait_with_output()));
@@ -837,8 +844,14 @@ fn docker(command: &mut Command) -> io::Result<String> {
         let busy = how_busy();
         io::Error::other(format!("{command:?} doesn't end: {busy}"))
     })??;
+    let why = String::from_utf8_lossy(&ran.stderr);
+    let why = why.trim_end();
     if !ran.status.success() {
-        return Err(io::Error::other(format!("{command:?}: {}", ran.status)));
+        let status = ran.status;
+        return Err(io::Error::other(format!("{command:?}: {status}: {why}")));
+    }
+    if !why.is_empty() {
+        say_now(why)
     }
     let said = String::from_utf8(ran.stdout).map_err(io::Error::other)?;
     Ok(said.trim_end().to_owned())
@@ -1053,5 +1066,85 @@ mod tests {
         assert!(why.contains("there is no exit"), "{why}");
         assert!(why.contains("/proc/loadavg "), "{why}");
         assert!(why.contains("MemAvailable"), "{why}")
+    }
+
+    /// Records that are committed, of one program each time.
+    fn records(names: &[&str]) -> Vec<NativeRecord> {
+        let arch = TargetArch::X86_64;
+        let of = |name: &&str| {
+            let mut all = programs::recorded(arch);
+            let case = all.find(|case| case.name == *name).expect("it is ours");
+            record_of(&case, arch).expect("its record")
+        };
+        names.iter().map(of).collect()
+    }
+    #[test]
+    fn a_list_is_of_one_case() {
+        let asks = |record: &NativeRecord| asks(record, TargetArch::X86_64).expect("`refuses`");
+        let two = records(&["wait4-groups", "wait4-clones"]);
+        assert_eq!(two[0].program_sha256, two[1].program_sha256);
+        assert_ne!(asks(&two[0]), asks(&two[1]), "it is another case");
+        type Change = fn(&mut NativeRecord);
+        let changes: [Change; 5] = [
+            |other| other.program_sha256 = "0".into(),
+            |other| other.args.push("x".into()),
+            // The same word in another place.
+            |other| other.env = std::mem::take(&mut other.args),
+            |other| _ = other.brings.insert("x".into(), "0".into()),
+            |other| _ = other.brings.insert("y".into(), "0".into()),
+        ];
+        let mut all: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                let mut other = two[0].clone();
+                change(&mut other);
+                asks(&other)
+            })
+            .collect();
+        all.push(asks(&two[0]));
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), changes.len() + 1, "it is another case");
+        // What Linux said is no part of it.
+        let mut same = two[0].clone();
+        (same.kernel, same.refused) = ("6.12".into(), None);
+        assert_eq!(asks(&same), asks(&two[0]));
+    }
+
+    /// A signal can end the wait for the listener. Then a call says EINTR that never does so otherwise, and the program may go another way.
+    #[test]
+    fn only_who_said_the_same_was_heard() {
+        let arch = TargetArch::X86_64;
+        let record = &records(&["wait4"])[0];
+        let (calls, text) = (vec![1, 61], record.stdout.clone().expect("it's short"));
+        let run = |text: &str| RunDigest::of(record.status, text.as_bytes(), b"");
+        let heard = |calls: &[u32], late| Heard {
+            calls: calls.to_vec(),
+            late,
+        };
+        let all = |case, run: &RunDigest, heard| all_calls(case, arch, record, run, heard);
+
+        let same = all("wait4", &run(&text), heard(&calls, false));
+        assert_eq!(same.expect("it said the same"), calls);
+        let other = run(&format!("{text}and more\n"));
+        let why = all("wait4", &other, heard(&calls, false));
+        let why = why.expect_err("it said something else");
+        assert!(matches!(why, RecordError::HeardOtherwise(_)), "{why:?}");
+        let mut ended = run(&text);
+        ended.status = RecordStatus::Exited(77);
+        let why = all("wait4", &ended, heard(&calls, false));
+        let why = why.expect_err("it said something else");
+        assert!(matches!(why, RecordError::HeardOtherwise(_)), "{why:?}");
+
+        // Only `calls` and `lines` may still go on when the time is over.
+        let why = all("wait4", &run(&text), heard(&calls, true));
+        let why = why.expect_err("it went on");
+        assert!(matches!(why, RecordError::TooManyCalls), "{why:?}");
+        for name in refused::MILLIONS {
+            let some = all(name, &run(""), heard(&calls, true));
+            assert_eq!(some.expect("it may go on"), calls);
+        }
+        let why = all("wait4", &run(&text), heard(&[61], false));
+        assert!(matches!(why, Err(RecordError::LostCalls(_))), "{why:?}");
     }
 }

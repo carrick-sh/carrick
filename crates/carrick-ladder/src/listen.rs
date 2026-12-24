@@ -17,8 +17,8 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
-    ptr,
+    path::{Path, PathBuf},
+    ptr, thread,
     time::{Duration, Instant},
 };
 
@@ -46,6 +46,33 @@ pub struct Heard {
     pub calls: Vec<u32>,
     /// It still made calls when the time was over.
     pub late: bool,
+}
+
+/// Listens for so long to what `run` starts, which gets the path of the socket. `run` comes back once nobody of the container is there
+/// any more. `end` has to end the container, as in [`Ear::listen`].
+pub fn while_it_runs<T>(
+    most: Duration,
+    end: impl Fn() + Send,
+    run: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<(T, Heard)> {
+    let ear = Ear::new()?;
+    let socket = ear.path();
+    thread::scope(|scope| {
+        let hears = scope.spawn(|| ear.listen(most, end));
+        let ran = run(&socket);
+        // If `refuses` never called, nobody will any more. This tells the listener, who would wait for the whole time otherwise. If it did
+        // call, the socket is gone.
+        if !wrong!(NobodyHangsUp) {
+            drop(UnixStream::connect(&socket))
+        }
+        let heard = hears.join().expect("the listener doesn't panic");
+        // If the container never came, only `run` knows why. If the listener failed, that is why the program ended as it did.
+        if wrong!(TheReasonIsLost) {
+            let heard = heard?;
+            return Ok((ran?, heard));
+        }
+        Ok((ran?, heard?))
+    })
 }
 
 impl Ear {
@@ -265,6 +292,24 @@ mod tests {
         let heard = heard.expect("nothing went wrong");
         assert!(!heard.late && heard.calls.is_empty(), "{heard:?}");
         assert_eq!(ended, 0);
+    }
+    /// Docker's reason is what counts, and nobody waits for the listener's time to be over.
+    #[test]
+    fn a_container_that_never_comes_says_why() {
+        let why = |run: fn() -> io::Result<()>| {
+            while_it_runs(Duration::from_secs(20), || {}, |_| run())
+                .expect_err("nobody has called")
+                .to_string()
+        };
+        // `refuses` ran and ended without a word.
+        assert_eq!(
+            why(|| Ok(())),
+            "`refuses` ended before it sent a descriptor"
+        );
+        assert_eq!(
+            why(|| Err(io::Error::other("no such image"))),
+            "no such image"
+        );
     }
     /// The program never came, or something else ended first.
     #[test]
