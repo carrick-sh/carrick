@@ -239,7 +239,7 @@ impl<S: Sys> Cx<'_, S> {
 
 *Files:* `carrick-linux-abi/src/{call,errno,status}.rs` and new `{pid,signal,records}.rs`; `carrick-guest-linux/src/door.rs`; and one new file there for each family: `family`, `files`, `pipe`, `memory`, `signal`, `start`, `exec`.
 
-- **`Call` gets this slice's calls** (D7), each CPU with its own numbers and argument order. `clone`'s last two arguments change places between x86-64 and arm64 (clone(2)). x86-64 also has `fork`, `pipe` and `tkill`, and both need `get_robust_list`, for `robustlist`.
+- **`Call` gets this slice's calls** (D7), each CPU with its own numbers and argument order. `clone`'s last two arguments change places between x86-64 and arm64 (clone(2)). x86-64 also has `fork`, `pipe` and `tkill`, and both need `get_robust_list`, for `robust_list`.
 - **The door sends each call to a function in its family's file.** All of them start as "unwritten".
 - **New types,** each defined once: `Pid`, `Group`, `Signal`, `SignalSet`, `WaitStatus`, `Limit`, and `record!`s for `stat` (one for each CPU), `utsname`, `rlimit64`, `iovec`, `pollfd`, `sigaction`, `stack_t` and `siginfo`.
 - **`Answer`** can hold only a byte count today *(code)*. It gets `From<Pid>`, `From<Fd>` and `From<UserVa>`, and still no way in from a bare number.
@@ -544,7 +544,7 @@ impl<S: Sys> Files<S> {
 
 *Tests of what is remembered,* each on real Linux and on carrick: `an_action_is_remembered`, `a_mask_is_remembered`, `another_stack_is_remembered`, `a_robust_list_is_remembered`, `a_limit_is_remembered`, `a_umask_is_remembered`, `a_program_hears_that_this_is_linux`. *Planted:* `AnySignalCanBeHeldBack`, `ABlockForgetsTheOthers`, `EveryActionFlagIsKept`, `AnyStackIsLongEnough`, `AFullStackIsInUse`, `TheStackInUseCanChange`, `HowIsAlwaysRead`, `SoftAboveHard`, `AnybodyRaisesALimit`, `ALimitThatNobodyHolds`.
 
-*Yardstick:* `getrandomflags`, `rlimitresource`, `rlimitroundtrip`, `nofiledefault`, `robustlist`, `dsrconstantpool`, `syscallregpreserve`, `mailboxregs`, `nativex18`, `ctrel0`. Then those that waited for a C library: 2.1's, 2.2's and 2.3's, and with F4 `forkcow`, `forkheapalloc`, `forkhighva`, `clonestack`, `exitstatus127`, `budget_two_proc`, `waitexitstorm` and `execpermitchurn`.
+*Yardstick:* our `getrandom`, `prlimit64` and `robust_list`, and `rlimitroundtrip`, `nofiledefault`, `dsrconstantpool`, `syscallregpreserve`, `mailboxregs`, `nativex18`, `ctrel0`. Then those that waited for a C library: 2.1's, 2.2's and 2.3's, and with F4 `forkcow`, `forkheapalloc`, `forkhighva`, `clonestack`, `exitstatus127`, `budget_two_proc`, `waitexitstorm` and `execpermitchurn`.
 
 *Done when* all of these pass on both machines.
 
@@ -633,7 +633,7 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_copy_into_the_last_page` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
 
-*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* what a byte there and back costs, in 2.10. On one CPU nobody has to be woken from idle. On several, a turn wakes the other side before it's given back, so the woken one may find the turn taken and sleep once more.
+*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `getppid`, `pipes`, `pages` and `sleepers`. *Exact:* what a byte there and back costs, in 2.10. On one CPU nobody has to be woken from idle. On several, a turn wakes the other side before it's given back, so the woken one may find the turn taken and sleep once more.
 
 `the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does.
 
@@ -683,7 +683,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 | 22, 23 | What a fork's child has of its parent's settings. For the blocked signals and what waits: `ChildInheritsWhatWaits` | 2.4, and 2.7 for signals |
 | 9 | A group keeps its leader's number | Slice 5, in `Known::is_free` |
 
-*Yardstick:* `waitpgid`, and our `exitfork`, `subshell` and `init`. *Done when* `exitfork` and `subshell` pass a thousand times on each machine, with 2 and with 4 CPUs.
+*Yardstick:* our `wait4`, `exitfork`, `subshell` and `init`. *Done when* `exitfork` and `subshell` pass a thousand times on each machine, with 2 and with 4 CPUs.
 
 ### 2.7 Signals that kill (D)
 
@@ -773,7 +773,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | Program | Doubt | Now |
 |---|---|---|
 | `execpermitchurn` | It passed without ever calling `execve`, because that needs an environment variable | It has two cases, with the variable and without |
-| `nofiledefault`, `rlimitresource` | They print limits, so they pass only if carrick's fixed limits are those of the record | They stay. The record has carrick's limits, and `surroundings` checks each of them |
+| `nofiledefault` | It prints limits, so it passes only if carrick's fixed limits are those of the record | It stays. The record has carrick's limits, and `surroundings` checks each of them |
 | `ctrel0`, `forkfpregs` | They built only for arm64 | `forkfpregs` asks on both. `ctrel0` is about arm64's own registers and stays |
 | `syscallregpreserve`, `mailboxregs`, `nativex18` | On x86-64 they printed "not applicable" and proved nothing | They are for arm64 only, and there is no x86-64 build |
 | `forkaltstack` | It repeated `wait4` for as long as that failed. With a wrong `wait4` it would hang, and not fail | It asks once, and says how the child ended. So do `forkhighva` and `forkfpregs`, which did the same |
