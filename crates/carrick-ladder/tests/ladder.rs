@@ -15,7 +15,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{Call, FileCommand, FromArg, aarch64, x86_64};
-use carrick_wire::{Count, How};
+use carrick_wire::{Count, How, Out};
 use std::{
     env,
     ops::Range,
@@ -168,14 +168,9 @@ fn leaves_only_for_that(counts: &Counts, cpus: u64) {
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
 }
-/// How many frames, pieces of the heap and kernel stacks are still out in the end.
-fn left(counts: &Counts) -> [u64; 3] {
-    [
-        (Count::FrameOut, Count::FrameBack),
-        (Count::PieceOut, Count::PieceBack),
-        (Count::StackOut, Count::StackBack),
-    ]
-    .map(|(out, back)| count(counts, out) - count(counts, back))
+/// What is still out in the end.
+fn left(counts: &Counts) -> Out {
+    Out::of(|what| count(counts, what)).expect("more came back than was out")
 }
 fn start(machine: &Machine, program: &str, args: &[&str]) -> Running {
     let spec = programs::all().find(|spec| spec.name == program);
@@ -275,8 +270,8 @@ fn nothing_is_left_after_two_thousand_programs() {
             }
             left(&stop(machine))
         };
-        assert_eq!(after(2_000), [0; 3], "frames, pieces and stacks");
-        assert_eq!(after(1_000), [0; 3], "frames, pieces and stacks");
+        assert_eq!(after(2_000), Out::NOTHING);
+        assert_eq!(after(1_000), Out::NOTHING);
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.
@@ -312,7 +307,7 @@ fn the_toy_beside_hello() {
         for toy in [toy, other] {
             assert_eq!(ends_well(toy).end.code, 0)
         }
-        assert_eq!(left(&stop(machine)), [0; 3]);
+        assert_eq!(left(&stop(machine)), Out::NOTHING);
     })
 }
 /// Two programs hand the token on, and each has to wait for the other. `meanwhile` gets the machine once they pass it,
@@ -330,7 +325,7 @@ fn token(program: &str, meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) ->
         assert!(ends.iter().all(|end| end.how == How::Exited), "{ends:?}");
         ends.map(|end| end.code)
     });
-    assert_eq!(left(&stop(machine)), [0; 3]);
+    assert_eq!(left(&stop(machine)), Out::NOTHING);
     codes
 }
 /// One CPU asks for the token and has to wait, while the other one is just about to hand it on. Whatever a gate does
@@ -417,7 +412,7 @@ fn nothing_a_program_passes_stops_the_kernel() {
             assert_eq!(output.end.code, 0, "{calls:?}");
         }
         says_hello(&machine);
-        assert_eq!(left(&stop(machine)), [0; 3]);
+        assert_eq!(left(&stop(machine)), Out::NOTHING);
     })
 }
 /// SplitMix64, by Sebastiano Vigna, who gave it to everybody (CC0).
