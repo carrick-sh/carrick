@@ -56,7 +56,9 @@ const MAIR: u64 = 0xff;
 const SCTLR: u64 = 1 | (1 << 2) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 26);
 
 pub struct Machine {
-    ram: GuestRam,
+    pub ram: GuestRam,
+    /// Where the guest sees its RAM.
+    base: u64,
 }
 
 /// How one CPU ended.
@@ -81,7 +83,7 @@ fn entry_of(at: u64) -> u64 {
 /// there are fewer than `shares` it changes nothing.
 ///
 /// The scheduler wouldn't see to it: beside a load it may leave both of them on one CPU for minutes. They never meet then.
-fn stay_apart(share: usize, shares: usize) {
+pub fn stay_apart(share: usize, shares: usize) {
     // SAFETY: it's a list of bits, and none of them need be set.
     let [mut all, mut mine]: [libc::cpu_set_t; 2] = unsafe { std::mem::zeroed() };
     // SAFETY: 0 is this thread, and `all` is as long as we say.
@@ -103,14 +105,22 @@ fn stay_apart(share: usize, shares: usize) {
 }
 
 impl Machine {
-    /// The guest's code, its page tables, and the 64 functions that `rewrite` chooses from.
+    /// For the engine.
     pub fn new() -> Machine {
+        Machine::with(|_| BASE)
+    }
+    /// For the host's own CPU, which finds the RAM where this process has it.
+    pub fn native() -> Machine {
+        Machine::with(|ram| ram.mapping().0.as_ptr().addr() as u64)
+    }
+    /// The guest's code, its page tables, and the 64 functions that `rewrite` chooses from.
+    fn with(base: impl FnOnce(&GuestRam) -> u64) -> Machine {
         unsafe extern "C" {
             static guest_start: u8;
         }
-        let machine = Machine {
-            ram: GuestRam::new(Gpa(BASE), RAM).unwrap(),
-        };
+        let ram = GuestRam::new(Gpa(BASE), RAM).unwrap();
+        let base = base(&ram);
+        let machine = Machine { ram, base };
         let len = at!(guest_end) - BLOB;
         assert!(len <= SH - BLOB, "the guest runs into what comes after it");
         // SAFETY: these bytes are the guest's code in this program. Nobody writes there.
@@ -150,6 +160,28 @@ impl Machine {
         self.word(at).load(SeqCst)
     }
 
+    /// The address that the guest has for this one.
+    pub fn seen(&self, at: u64) -> u64 {
+        at - BASE + self.base
+    }
+
+    /// What each guest finds in its registers. `guest.s` says what they are.
+    pub fn registers(&self, id: usize, rounds: u64) -> [(u8, u64); 10] {
+        let flag = |id: usize| SH + 256 + 64 * id as u64;
+        [
+            (0, self.seen(SH)),
+            (1, self.seen(flag(id))),
+            (2, self.seen(flag(usize::from(id == 0)))),
+            (3, self.seen(WINDOW)),
+            (4, self.seen(entry_of(WINDOW))),
+            (5, leaf(FRAMES[0])),
+            (6, leaf(FRAMES[1])),
+            (7, self.seen(FRAMES[0])),
+            (8, self.seen(CODE)),
+            (28, rounds),
+        ]
+    }
+
     /// A CPU as the guest's first instruction finds it.
     fn start(&self, id: usize, entry: u64, rounds: u64) -> CpuState {
         let mut cpu = CpuState::default();
@@ -161,20 +193,7 @@ impl Machine {
         cpu.el1.tcr = SystemValue(TCR);
         cpu.el1.sctlr = Sctlr(SCTLR);
         cpu.named.ttbr0 = SystemValue(BASE);
-        let flag = |id: usize| SH + 256 + 64 * id as u64;
-        let registers = [
-            (0, SH),
-            (1, flag(id)),
-            (2, flag(usize::from(id == 0))),
-            (3, WINDOW),
-            (4, entry_of(WINDOW)),
-            (5, leaf(FRAMES[0])),
-            (6, leaf(FRAMES[1])),
-            (7, FRAMES[0]),
-            (8, CODE),
-            (28, rounds),
-        ];
-        for (number, value) in registers {
+        for (number, value) in self.registers(id, rounds) {
             cpu.write_operand(register(number), RegisterValue(value));
         }
         cpu
@@ -282,7 +301,7 @@ fn run_cpu(cpu: &mut Cpu<'_>, place: &[AtomicU64; 2]) -> Result<Said, String> {
 }
 
 type News = std::sync::mpsc::Receiver<(usize, Result<Said, String>)>;
-fn watch(
+pub fn watch(
     cpus: &[u64],
     places: &[[AtomicU64; 2]],
     news: &News,
@@ -296,7 +315,11 @@ fn watch(
         match news.recv_timeout(Duration::from_millis(50)) {
             Ok((id, Ok(end))) => said[id] = Some(end),
             Ok((id, Err(reason))) => {
-                why.get_or_insert(format!("CPU {id} {reason}"));
+                let reason = format!("CPU {id} {reason}");
+                why = Some(match why {
+                    Some(first) => format!("{first}; {reason}"),
+                    None => reason,
+                });
                 // The others wait for it.
                 kick_all();
             }
@@ -319,6 +342,10 @@ fn watch(
             };
             for (id, place) in places.iter().enumerate() {
                 let [rounds, pc] = [0, 1].map(|i| place[i].load(Relaxed));
+                // A thread on the host's own CPU says so only when it's back.
+                if pc == 0 {
+                    continue;
+                }
                 let pc = pc.wrapping_sub(cpus[id]).cast_signed();
                 let _ = write!(
                     story,
