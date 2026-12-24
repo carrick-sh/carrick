@@ -274,11 +274,17 @@ fn as_the_host_says(top: &Path) -> BTreeMap<Vec<u8>, (Found, (u64, u64))> {
     all
 }
 
-/// Files with sizes on each side of a page, some deep folders, links, and names that aren't text.
+/// Files with sizes on each side of a page, some deep folders, links, and an odd name. That one isn't text where the host
+/// takes such a name. A Mac refuses it, and may take an accent off its letter, but not this stroke.
+/// [`a_name_needs_no_text`] is for all hosts.
 #[expect(clippy::disallowed_methods, reason = "nobody runs what is in there")]
 fn some_folder() -> Scratch {
     let top = Scratch::new();
-    let odd = std::ffi::OsStr::from_bytes(b"\xff\n \xc3");
+    let odd = match cfg!(target_os = "macos") {
+        true => "\n ø".as_bytes(),
+        false => b"\xff\n \xc3",
+    };
+    let odd = std::ffi::OsStr::from_bytes(odd);
     for (i, size) in [0, 1, 4095, 4096, 4097, 3 * 4096 + 17]
         .into_iter()
         .enumerate()
@@ -405,6 +411,31 @@ fn names_are_sorted_by_bytes() {
         let found = &tree[&[b"/names/", name].concat()];
         assert_eq!(found.what, Inside::File(name.into()));
     }
+}
+
+/// Any byte but `/` and zero, in the name of a folder, a file and a link, and in where a link leads. No folder of the host is
+/// asked, because a Mac's can't have such names.
+#[test]
+fn a_name_needs_no_text() {
+    let mut packer = Packer::new();
+    let mut all = BTreeMap::new();
+    for byte in (1..=u8::MAX).filter(|byte| *byte != b'/') {
+        let folder = [&b"/folder"[..], &[byte]].concat();
+        let file = [&folder[..], b"/", &[byte], b"\n \xc3"].concat();
+        let link = [&folder[..], b"/link", &[byte]].concat();
+        let at = |path: &Vec<u8>| TreePath::new(path.clone()).expect("a name of any bytes");
+        packer.folder(&at(&folder), ABOUT).unwrap();
+        let bytes = Contents::Here(vec![byte]);
+        packer.file(&at(&file), ABOUT, bytes).unwrap();
+        packer.link(&at(&link), ABOUT, &[byte]).unwrap();
+        all.insert(folder, Inside::Folder);
+        all.insert(file, Inside::File(vec![byte]));
+        all.insert(link, Inside::Link(vec![byte]));
+    }
+    let tree = without_ours(tree(&Image::of(packer).unwrap())).into_iter();
+    let tree = tree.map(|(path, found)| (path, found.what));
+    let tree: BTreeMap<_, _> = tree.filter(|(path, _)| path != b"/").collect();
+    assert!(tree == all, "a name of any bytes comes back as it was");
 }
 
 #[test]

@@ -31,7 +31,8 @@ impl TreePath {
             b"/" => true,
             [b'/', names @ ..] => {
                 let mut names = names.split(|byte| *byte == b'/');
-                names.all(|name| Name::new(name).is_ok())
+                let fits = |name| !wrong!(OnlyTextIsAName) || str::from_utf8(name).is_ok();
+                names.all(|name| Name::new(name).is_ok() && fits(name))
             }
             _ => false,
         };

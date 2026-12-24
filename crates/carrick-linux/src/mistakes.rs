@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// A folder's names come in some other order, and whoever looks for one in the middle doesn't find it.
     NamesAreNotSorted => ["carrick-linux names_are_sorted_by_bytes" says "aren't sorted"];
+    /// An archive has a name in some old encoding, and nobody can make an image of it.
+    OnlyTextIsAName => ["carrick-linux a_name_needs_no_text" says "a name of any bytes"];
     /// A program that maps a file sees something behind its end.
     TheLastPageHasMore => ["carrick-linux nothing_lies_between_two_files" says "behind the end of a file"];
     /// So does one if the packed file was longer once.
