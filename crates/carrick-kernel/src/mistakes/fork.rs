@@ -18,7 +18,14 @@ carrick_wire::mistakes! {
             says "a process joins a container that has ended",
         "carrick-kernel model::forks::one::a_large_container_ends"
             says "a process joins a container that has ended"];
-    /// A child is there, and its family hears of it only in the next hold of its lock.
+    /// Only the first process of a container can fork. Any other hears that it has been killed, and nobody has.
+    OnlyTheFirstForks => [
+        "carrick-kernel model::forks::many::the_first_one_leaves"
+            says "a process was ended, and its thread hasn't heard of it",
+        "carrick-kernel model::forks::one::the_first_one_leaves"
+            says "a process was ended, and its thread hasn't heard of it"];
+    /// A child is there, and its family hears of it only in the next hold of its lock. This is planted in the model's own small
+    /// family, `model/family.rs`, which ships nowhere. It moves to Linux's `family.rs` once the model runs that one (#4636).
     FamilyHearsLater => [
         "carrick-kernel model::forks::many::a_kill_of_everybody"
             says "1 children, and so many made a step",

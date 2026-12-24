@@ -193,7 +193,8 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
 impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
         let known = &self.family.known;
-        drop(known.with(&mut last.at(), |known, _| known.all.remove(&self.number)))
+        let known = known.with(&mut last.at(), |known, _| known.all.remove(&self.number));
+        assert!(known.is_some(), "its family has never heard of it")
     }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
         unreachable!("nobody here is asked")

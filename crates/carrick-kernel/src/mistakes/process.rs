@@ -16,6 +16,15 @@ carrick_wire::mistakes! {
             says "a process ends, and its thread goes on",
         "carrick-kernel model::forks::one::the_first_one_leaves_beside_a_kill"
             says "a process ends, and its thread goes on"];
+    /// The first process of a container is killed, and nobody ends the others. Its child has yet to make its first step, and
+    /// makes it.
+    AKilledFirstEndsNobody => [
+        "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
+            says "every thread sleeps, and the row isn't over",
+        "carrick-kernel model::forks::many::a_killed_first_one_goes_before_its_child_begins"
+            says "1 children, and so many made a step",
+        "carrick-kernel model::forks::one::a_killed_first_one_goes_before_its_child_begins"
+            says "1 children, and so many made a step"];
     /// Two want to end a process, and the second one says how it has ended.
     TheSecondEndWins => [
         "carrick-ladder the_first_to_end_a_process_wins"

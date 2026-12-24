@@ -30,10 +30,11 @@ macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
     mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
 } }
 scenarios! {
-    a_kill_of_the_parent = a_fork_beside::<KillsTheParent, ONE>, None;
-    a_kill_of_everybody = a_fork_beside::<KillsEverybody, ONE>, None;
-    the_end_of_the_container = a_fork_beside::<EndsTheContainer, ONE>, None;
-    the_end_and_a_kill = a_fork_beside::<EndsAndKills, ONE>, Some(3);
+    a_kill_of_the_parent = a_fork_beside::<KillsTheParent, false, ONE>, None;
+    a_killed_first_one_goes_before_its_child_begins = a_fork_beside::<KillsTheParent, true, ONE>, None;
+    a_kill_of_everybody = a_fork_beside::<KillsEverybody, false, ONE>, None;
+    the_end_of_the_container = a_fork_beside::<EndsTheContainer, false, ONE>, None;
+    the_end_and_a_kill = a_fork_beside::<EndsAndKills, false, ONE>, Some(3);
     the_first_one_leaves = the_first_one_leaves::<0, false, ONE>, Some(3);
     the_first_one_leaves_beside_a_kill = the_first_one_leaves::<0, true, ONE>, Some(2);
     a_large_container_ends = the_first_one_leaves::<FULL, false, ONE>, Some(3);
@@ -113,7 +114,10 @@ impl Meets for EndsAndKills {
 }
 
 /// The parent is the first process of its container. It stays in its call until everybody else is done.
-fn a_fork_beside<W: Meets, const ONE: bool>() {
+///
+/// Its child runs before the parent leaves. Or it's too late for that (`GOES_FIRST`): the container has ended by then, and the
+/// child makes no step.
+fn a_fork_beside<W: Meets, const GOES_FIRST: bool, const ONE: bool>() {
     CHILDREN.take();
     start::<ONE>(add);
     let parent = launch(kernel::<ONE>(), |cx, its| {
@@ -129,15 +133,19 @@ fn a_fork_beside<W: Meets, const ONE: bool>() {
             assert!(!ended, "a process forks after its end");
             CHILDREN.set([1, 0]);
             join_all::<ONE>();
-            // Now, because the container ends with its first process, and the child with it.
-            beside::<ONE>(run_the_last::<ONE>)
+            if !GOES_FIRST {
+                beside::<ONE>(run_the_last::<ONE>)
+            }
+        } else {
+            // Somebody has ended it before that, or it could have forked.
+            knows_of_its_end(cx)
         }
         join_all::<ONE>();
         knows_of_its_end(cx);
         leaves(cx, its)
     });
     run_all::<ONE>();
-    everybody_has_left(parent, W::ENDS_ALL)
+    everybody_has_left(parent, W::ENDS_ALL || GOES_FIRST)
 }
 
 /// With the first process that makes 16, and so many are killed in one hold of a container's end. So whoever forks is
@@ -161,6 +169,8 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>(
             reach::<ONE>(1);
             if its.family.commit(&mut cx.at, child).is_ok() {
                 CHILDREN.set([1, 0])
+            } else {
+                knows_of_its_end(cx)
             }
             wait_for::<ONE>(2);
             knows_of_its_end(cx);

@@ -1,8 +1,14 @@
-//! The model `families` of `SLICE2.md` section 5: processes that fork, end and are ended, in every order.
+//! The model `families` of `SLICE2.md` section 5: processes that fork, end and are ended. Each scenario in `forks.rs`
+//! takes all orders of what it lets meet, or those with a few forced switches: its line there says which.
 //!
 //! **It runs the kernel's own code,** from [`launch`](crate::Kernel::launch) to a thread's last act, with
 //! `carrick-mem`'s own memory. Only the CPU, the scheduler and the personality are the model's: `machine.rs` and
-//! `family.rs`. Each loom thread is a CPU. Memory's atomics aren't loom's, so it can't say anything about those.
+//! `family.rs`. Each loom thread is a CPU.
+//!
+//! **What it can't see:** memory's atomics, which aren't loom's, and an alert that is posted or read with a too weak order.
+//! Interrupts and the order of the run queue, because the CPU and the scheduler here have neither. Whose reason counts if
+//! two end a process, because no scenario asks. And a child that a CPU takes while its parent's call or a kill still goes on:
+//! here it begins only when the others have stopped. The lists of mistakes name other tests for these.
 //!
 //! | Meeting | Where |
 //! |---|---|
