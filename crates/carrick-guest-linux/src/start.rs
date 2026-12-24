@@ -15,7 +15,7 @@ use carrick_linux_abi::{
     UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
-use carrick_sync::{At, Law, Level, Locked, ObjectL};
+use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{Racy, must, wrong};
 use core::ffi::CStr;
 
@@ -27,6 +27,15 @@ struct AllLimits(Limits);
 impl Law for AllLimits {
     /// Each has a law of its own, and [`Rlimit::may_become`] is that.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> OfProcess<S> {
+    /// How many descriptors the process may have. One that it has already stays, whatever its number is.
+    pub(crate) fn open_files(&self, at: &mut At<'_, Top>) -> Rlimit {
+        if wrong!(DescriptorsKeepTheFirstLimit) {
+            return first_limit(Resource::OpenFiles);
+        }
+        self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
+    }
 }
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {

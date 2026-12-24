@@ -150,6 +150,7 @@ const EBADF: i64 = -9;
 const ENOMEM: i64 = -12;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
+const EMFILE: i64 = -24;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -863,6 +864,54 @@ fn a_limit_is_remembered() {
     all.put(new, &[1, 1]);
     ask(&mut all, 0, CORE, new, BAD, EFAULT);
     holds(&mut all, CORE, [1, 1]);
+    everywhere([all.case()]);
+}
+/// `RLIMIT_NOFILE` in getrlimit(2). The soft limit is one more than the highest number that a program may get, and as many
+/// can be in a list for `poll`. A descriptor that is there already stays.
+#[test]
+fn a_limit_on_descriptors_holds() {
+    const FILES: u64 = 7;
+    const DUP_FROM: u64 = 0;
+    const FLAGS: u64 = 1;
+    let (new, list) = (*TAKES, *GIVES);
+    let no_time = new + 16;
+    let mut all = Steps::default();
+    all.put(no_time, &[0, 0]);
+    // No descriptor in any of them.
+    all.put(list, &[0xffff_ffff; 8]);
+    let limit = |all: &mut Steps, soft| {
+        all.put(new, &[soft, 9]);
+        all.call(host::SYS_PRLIMIT64, [0, FILES, new, 0], 0)
+    };
+    let dup = |all: &mut Steps, answer| all.call(host::SYS_DUP, [0], answer);
+    let over = |all: &mut Steps, to, answer| all.call(host::SYS_DUP3, [0, to, 0], answer);
+    let above =
+        |all: &mut Steps, from, answer| all.call(host::SYS_FCNTL, [0, DUP_FROM, from], answer);
+    let polls =
+        |all: &mut Steps, n, answer| all.call(host::SYS_PPOLL, [list, n, no_time, 0, 8], answer);
+    limit(&mut all, 5);
+    for answer in [3, 4, EMFILE] {
+        dup(&mut all, answer)
+    }
+    over(&mut all, 4, 4);
+    over(&mut all, 5, EBADF);
+    above(&mut all, 4, EMFILE);
+    above(&mut all, 5, EINVAL);
+    polls(&mut all, 5, 0);
+    polls(&mut all, 6, EINVAL);
+    // 3 and 4 are above it now. They stay, and once they are closed nobody gets them again.
+    limit(&mut all, 3);
+    all.call(host::SYS_FCNTL, [4, FLAGS], 0);
+    over(&mut all, 4, EBADF);
+    all.call(host::SYS_CLOSE, [4], 0);
+    dup(&mut all, EMFILE);
+    limit(&mut all, 0);
+    dup(&mut all, EMFILE);
+    polls(&mut all, 0, 0);
+    polls(&mut all, 1, EINVAL);
+    limit(&mut all, 9);
+    dup(&mut all, 4);
+    above(&mut all, 8, 8);
     everywhere([all.case()]);
 }
 

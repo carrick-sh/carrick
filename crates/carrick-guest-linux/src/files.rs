@@ -13,19 +13,13 @@ use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
-    ReadyCount, Rlimit, SignalSet, TimeSpec, Umask,
+    ReadyCount, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::{Array, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 use core::mem::replace;
 
-/// How many descriptors a process may have: `RLIMIT_NOFILE`. These are the ones that the records in
-/// `carrick-ladder/native` were taken with.
-const OPEN_FILES: Rlimit = Rlimit {
-    soft: Limit(1024),
-    hard: Limit(524_288),
-};
 const STAYS: CloseOnExec = CloseOnExec(false);
 
 pub(crate) struct OfProcess<S: Sys> {
@@ -151,7 +145,7 @@ pub(crate) fn dup<S: Sys>(
     me: &LinuxThread<S>,
     args: DupArgs,
 ) -> Result<Fd, Early> {
-    let (old, any) = (args.old.read()?, from(Fd::STDIN));
+    let (old, any) = (args.old.read()?, from(cx, me, Fd::STDIN));
     Ok(me.process.files.open.dup(&mut cx.at, old, any, STAYS)?)
 }
 arguments! {
@@ -196,12 +190,13 @@ fn dup_over<S: Sys>(
     new: Fd,
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
+    let below = me.process.start.open_files(&mut cx.at).soft;
     let open = &me.process.files.open;
-    Ok(open.dup_over(&mut cx.at, old, new, OPEN_FILES.soft, closes)?)
+    Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
-fn from(from: Fd) -> Numbers {
-    let below = OPEN_FILES.soft;
+fn from<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, from: Fd) -> Numbers {
+    let below = me.process.start.open_files(&mut cx.at).soft;
     Numbers { from, below }
 }
 arguments! {
@@ -225,7 +220,7 @@ where
     let file = open.get(&mut cx.at, fd)?;
     Ok(match args.command.read()? {
         FileCommand::Dup(closes) => {
-            let numbers = from(args.with.read().read(Errno::EINVAL)?);
+            let numbers = from(cx, me, args.with.read().read(Errno::EINVAL)?);
             // From the limit on there is no number at all, and that isn't the same as none that is free (EMFILE).
             if !numbers.any() && !wrong!(NoSuchNumberIsNoneFree) {
                 return Err(Errno::EINVAL.into());
@@ -352,7 +347,7 @@ fn look<S: Sys>(
     asked: PollList,
     patience: Patience,
 ) -> Result<ReadyCount, Early> {
-    let range = asked.within(OPEN_FILES)?;
+    let range = asked.within(me.process.start.open_files(&mut cx.at))?;
     let mut all: Array<PollFd, S> = list(cx, range)?;
     let mut ready = 0u32;
     for one in all.iter_mut() {
