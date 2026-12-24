@@ -22,4 +22,7 @@ carrick_wire::mistakes! {
         says "there is a place for its stack: BadProgram"];
     /// A stack that grows too long goes on in the first thing that the program has mapped.
     NoGuardBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "how close a new mapping comes to the stack"];
+    /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
+    TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
+        says "what carrick says that the CPU can do"] only_on "x86_64";
 }

@@ -13,6 +13,7 @@ use carrick_wire::{End, How, PersonalityName, Racy, StartError};
 use core::{
     convert::Infallible,
     fmt::Write,
+    hint::spin_loop,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
@@ -389,13 +390,17 @@ impl<S: Sys> ToyThread<S> {
     }
     /// Nothing interrupts a thread between its two steps here. So if one is refused while another has done only the
     /// first, that one is on another CPU, and is the next to hand the token on. A gate that looks and queues in two
-    /// holds of its lock would let it in between them.
+    /// holds of its lock would let it in between them. So that this isn't left to chance, we keep the lock until it
+    /// stands in line there.
     fn meet(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let Toy { token, coming, .. } = self.toy;
         coming.fetch_add(1, Relaxed);
-        let look = |token: &mut Token, _: &mut At<'_, ObjectL>| {
+        let look = |token: &mut Token, at: &mut At<'_, ObjectL>| {
             let others = coming.fetch_sub(1, Relaxed) > 1;
             if others && !token.ready(&self.number) {
+                while !ThisCpu::<S>::others_want_the_lock(at) {
+                    spin_loop()
+                }
                 token.meetings += 1
             }
             Ok(())

@@ -61,6 +61,8 @@ pub enum Open {
     Code(u64),
     /// Make every CPU drop its writable pages, then call [`Code::became`] with this number, and ask again.
     Becoming(u64),
+    /// Somebody else is at that already, and this is the number. Do the same: nobody may read it before.
+    HalfWay(u64),
     /// Somebody stores there at this moment. Wait until they have done it, and ask again.
     Changing,
 }
@@ -111,11 +113,11 @@ impl Code {
                 Open::Becoming(it.since)
             }
             State::Becoming if wrong!(OnlyTheFirstWaits) => Open::Code(it.version),
-            State::Becoming => Open::Becoming(it.since),
+            State::Becoming => Open::HalfWay(it.since),
             State::Code => Open::Code(it.version),
         }
     }
-    /// After [`open`](Self::open) said `Becoming(since)`, every CPU has dropped its writable pages.
+    /// After [`open`](Self::open) said `Becoming(since)` or `HalfWay(since)`, every CPU has dropped its writable pages.
     pub fn became(&self, frame: AuthenticatedGpa, since: u64) {
         let mut frames = self.frames();
         let it = frames.entry(frame.raw()).or_default();
@@ -239,7 +241,7 @@ mod tests {
         assert_eq!(code.open(page), Open::Becoming(1));
         assert_eq!(
             code.open(page),
-            Open::Becoming(1),
+            Open::HalfWay(1),
             "only the first one waits"
         );
         assert!(code.is_code(page), "a store has to come here from now on");
@@ -281,7 +283,7 @@ mod tests {
         assert!(code.is_changing(page));
         code.changed(two, &everyone);
         // The stores went on while somebody waited to make it into code. That doesn't have to begin again.
-        assert_eq!(code.open(page), Open::Becoming(1));
+        assert_eq!(code.open(page), Open::HalfWay(1));
         code.became(page, 1);
         assert_eq!(code.open(page), Open::Code(3));
     }
@@ -301,7 +303,7 @@ mod tests {
         assert_eq!(code.open(page), Open::Becoming(2));
         // Whoever began before it went has waited for the wrong thing.
         code.became(page, 1);
-        assert_eq!(code.open(page), Open::Becoming(2));
+        assert_eq!(code.open(page), Open::HalfWay(2));
     }
 
     /// 0 means that nobody can rely on the count, so it must stay there.

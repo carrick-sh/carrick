@@ -16,9 +16,9 @@ use carrick_linux_abi::{
 use carrick_mem::{MapError, Mapped, NewMapping, Promise, Sys, Where};
 use carrick_wire::{must, stop, wrong};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfProcess {}
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {

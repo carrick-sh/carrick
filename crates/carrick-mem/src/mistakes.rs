@@ -139,7 +139,9 @@ carrick_wire::mistakes! {
     AForkFlushesAlone => ["carrick-ladder rows::a_touch_waits_for_a_fork"
         says "a touch begins when a fork is about to flush"];
     /// An entry stays as it is, and the CPUs flush it all the same.
-    WhatStaysIsFlushed => ["carrick-ladder rows::each_step_costs_what_it_must" says "a second fork"];
+    WhatStaysIsFlushed => [
+        "carrick-ladder rows::each_step_costs_what_it_must" says "a second fork",
+        "carrick-ladder the_first_child" says "first_child on 1 CPUs"];
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
     ForkLowersFirst => [
         "carrick-ladder a_fork_without_memory_leaves_the_parent" says "the parent lost a right",

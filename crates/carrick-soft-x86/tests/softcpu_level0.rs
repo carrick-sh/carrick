@@ -5301,8 +5301,8 @@ const LACKING_MMX: &str = "
     Psignb_mm_mmm64 Psignw_mm_mmm64 Psignd_mm_mmm64 Pmulhrsw_mm_mmm64 Pabsb_mm_mmm64 Pabsw_mm_mmm64 Pabsd_mm_mmm64
     Palignr_mm_mmm64_imm8
 ";
-/// String I/O, far calls and returns, `ENTER` with 16 bits, everything with FS and GS, `PREFETCHW`'s neighbours, and four leftovers of the
-/// first coprocessors.
+/// String I/O, far calls and returns, `ENTER` with 16 bits, `PUSH`, `POP`, `LFS` and `LGS` for FS and GS, `LSS`, `PREFETCHW`
+/// with a register, and four leftovers of the first coprocessors.
 const LACKING: &str = "
     Insb_m8_DX Insw_m16_DX Insd_m32_DX Outsb_DX_m8 Outsw_DX_m16 Outsd_DX_m32 Retfw_imm16 Retfd_imm16 Retfq_imm16
     Retfw Retfd Retfq Enterw_imm16_imm8 Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
@@ -5344,6 +5344,22 @@ fn what_the_engine_lacks_has_a_name() {
         repaired.is_empty() && unlisted.is_empty(),
         "no longer lacking: {repaired:?}\nlacking, but not in the list: {unlisted:?}"
     );
+}
+
+/// `PREFETCH`, `PREFETCHW` and their neighbours are hints. They do nothing, wherever they point, and no fault comes of it. So it
+/// is on a Ryzen 9 7950X3D, which has all eight.
+#[test]
+fn a_hint_to_write_is_only_a_hint() {
+    for middle in 0..8 {
+        for to in [0x0080_0000, 0xdead_0000_0000_0000] {
+            let (mut cpu, mut mem, va) = setup_snippet(&[0x0f, 0x0d, middle << 3, 0x0f, 0x05]);
+            cpu.context_mut().gpr[reg::RAX] = to;
+            let before = cpu.context().gpr;
+            let exit = cpu.step_block(&mut mem).unwrap();
+            assert_eq!(exit, sys(va + 3, va + 5), "/{middle} at {to:x}");
+            assert_eq!(cpu.context().gpr, before);
+        }
+    }
 }
 
 /// Nobody promised these, so they are the guest's own mistake and have no name.
@@ -7658,6 +7674,34 @@ fn sixteen_bytes_are_no_instruction() {
             next_rip: end + 2,
         };
         step_ok(&mut cpu, &mut mem, expected.map_or(done, |fault| fault(va)));
+    }
+}
+
+/// What is no instruction has a length as well, and with a sixteenth byte it is `#GP`. So it is on a Ryzen 9 7950X3D.
+#[test]
+fn what_is_no_instruction_can_be_too_long_as_well() {
+    let cases: [&[u8]; 6] = [
+        // `BLENDPS XMM0, XMM1, 1` and `PSRLDQ XMM1, 1`, without the `66` that they need.
+        &[0x0f, 0x3a, 0x0c, 0xc1, 1],
+        &[0x0f, 0x73, 0xd9, 1],
+        &[0x48, 0x0f, 0x3a, 0x0c, 0xc1, 1],
+        // There is nothing with these opcodes, but the length of all their neighbours is the same.
+        &[0x0f, 0x3a, 0x00, 0xc1, 1],
+        &[0x0f, 0x3a, 0x00, 0x84, 0x88, 1, 0, 0, 0, 1],
+        &[0x0f, 0x38, 0x0c, 0x44, 0x88, 1],
+    ];
+    for rest in cases {
+        for (len, fault) in [
+            (rest.len(), ud as fn(u64) -> _),
+            (15, ud),
+            (16, gp),
+            (17, gp),
+        ] {
+            let code = [&vec![0x2e; len - rest.len()], rest].concat();
+            let (mut cpu, mut mem, va) = setup_snippet(&code);
+            let exit = cpu.step_block(&mut mem).unwrap();
+            assert_eq!(exit, fault(va), "{code:02x?}");
+        }
     }
 }
 

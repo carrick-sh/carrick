@@ -13,7 +13,8 @@ pub struct Planted {
     /// All of them must notice.
     pub tests: &'static [Witness],
     /// The only kind of CPU where it shows, as in [`std::env::consts::ARCH`]. x86-64 makes up for many a
-    /// missing barrier, and a CPU layer runs only on its own. `"miri"` is for what no CPU shows every time.
+    /// missing barrier, and a CPU layer runs only on its own. `"miri"` is for what no CPU shows every time, and
+    /// `"aarch64-linux"` for what a Mac can't run.
     ///
     /// [`std::env::consts::ARCH`]: https://doc.rust-lang.org/std/env/consts/constant.ARCH.html
     pub only_on: Option<&'static str>,
@@ -135,6 +136,7 @@ macro_rules! mistakes {
             #[expect(non_upper_case_globals, reason = "a mistake is called the same everywhere")]
             pub const $name: u32 = $crate::mistake_number($crate::mistakes!(@name $name));
         )+
+        /// All of them, with the tests that notice each.
         #[cfg(any(carrick_planted, test))]
         pub const MISTAKES: &[&[$crate::Planted]] = &[&[$($crate::Planted {
             name: $crate::mistakes!(@name $name),
@@ -150,10 +152,11 @@ macro_rules! mistakes {
     (@waits) => { None };
     (@waits $cores:literal) => { Some($cores) };
     (@known "aarch64") => {};
+    (@known "aarch64-linux") => {};
     (@known "x86_64") => {};
     (@known "miri") => {};
     (@known $cpu:tt) => {
-        compile_error!("a mistake shows only on \"aarch64\", on \"x86_64\", or under \"miri\"");
+        compile_error!("a mistake shows only on \"aarch64\", on \"aarch64-linux\", on \"x86_64\", or under \"miri\"");
     };
 }
 
@@ -194,6 +197,7 @@ pub const fn not_joined(list: &'static [&'static [Planted]]) -> &'static [Plante
 macro_rules! mistakes_of {
     ($($list:ident),+ $(,)?) => {
         $(#[cfg(carrick_planted)] pub use $list::*;)+
+        /// All of them, with the tests that notice each.
         #[cfg(any(carrick_planted, test))]
         pub const MISTAKES: &[&[$crate::Planted]] = &[$($crate::not_joined($list::MISTAKES)),+];
     };

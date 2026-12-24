@@ -5,7 +5,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, UserRegs, UserVa};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu, Feature, SegmentBase, Word};
+use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, Errno, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -18,6 +18,8 @@ pub trait LinuxRegs: UserRegs {
     const MACHINE: Machine;
     /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
     const PLATFORM: &'static CStr;
+    /// What this CPU can do, for `AT_HWCAP`. `None` if nobody can say it, and then a program hears nothing.
+    fn can() -> Option<Word>;
     /// The arguments are in the same order on both CPUs.
     ///
     /// Only for the door, once for each call, and `clippy.toml` sees to that. Each time gives six arguments that nobody
@@ -26,8 +28,13 @@ pub trait LinuxRegs: UserRegs {
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
+    /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
+    /// clone(2).
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
     /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
+    /// Where the program's stack is now. It can be any number.
+    fn sp(&self) -> Word;
 }
 /// One of a program's segment bases, in its CPU's own state.
 pub struct Base<'a>(&'a mut u64);
@@ -49,6 +56,13 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     type Extra = carrick_cpu_x86::Extra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"x86_64";
+    /// A program that asks the CPU itself hears the same.
+    fn can() -> Option<Word> {
+        #[cfg(target_arch = "x86_64")]
+        return Some(Word::from(u64::from(carrick_cpu_x86::features())));
+        #[cfg(not(target_arch = "x86_64"))]
+        None
+    }
     #[inline]
     fn call(&self) -> (Call, [Arg; 6]) {
         let args = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
@@ -61,6 +75,12 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.rsp = top
+        }
+        Ok(())
+    }
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
         let swapped = carrick_wire::wrong!(FsAndGsAreSwapped);
         Some(Base(match which {
@@ -69,6 +89,9 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
             SegmentBase::Fs | SegmentBase::Gs => &mut extra.gs_base,
         }))
     }
+    fn sp(&self) -> Word {
+        Word::from(self.rsp)
+    }
 }
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_arm64::Regs {
@@ -76,6 +99,10 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     type Extra = carrick_cpu_arm64::Extra;
     const MACHINE: Machine = Machine::AARCH64;
     const PLATFORM: &'static CStr = c"aarch64";
+    /// Which of its features a program sees, and how it asks for them, is decided first: #4711.
+    fn can() -> Option<Word> {
+        None
+    }
     #[inline]
     fn call(&self) -> (Call, [Arg; 6]) {
         let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
@@ -91,7 +118,19 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            if !top.is_multiple_of(16) {
+                return Err(Errno::EINVAL);
+            }
+            self.sp = top
+        }
+        Ok(())
+    }
     fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
         None
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
     }
 }

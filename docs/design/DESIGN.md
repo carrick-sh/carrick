@@ -61,7 +61,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder | carrick, linux-abi |
-| `carrick-oci`, `-cli` | image pull, unpack, pack; command line | carrick-linux |
+| `carrick-oci` | image pull and store *(#4693)*, unpack, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde` and `sha2` |
+| `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
 | `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | wire, machine, cpu-model; from outside, `libc` and `iced-x86` |
@@ -132,6 +133,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
 | **Tests that sleep, change the process, write a program to run it, or don't run** | `disallowed_methods` for `thread::sleep`, `set_var`, `set_current_dir`, and what makes a file a program; `ignore_without_reason` |
 | **A library that talks or quits** | `print_stdout`, `print_stderr` and `exit`, in `carrick` |
+| **A public name that nobody explains** | `missing_docs`, in what an embedder uses: `carrick` and `carrick-linux`. Each denies it itself, and `habits.rs` looks for that |
 
 **Left out, because they would mostly be noise:** `as_conversions` (an enum's number and a pointer have no other way), `cast_ptr_alignment` (every look through the kernel's window), `multiple_unsafe_ops_per_block` (one reason often covers a pair of steps that are only safe together), `large_types_passed_by_value` (it sees only `Copy` types), `map_err_ignore`, `must_use_candidate`. `unreachable_pub` was half of all findings on today's guest crates, and not one was a mistake. Outside the crates that take a program's numbers, `arithmetic_side_effects` is out too: there an overflow stops loudly already.
 
@@ -217,6 +219,7 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn interrupt(&self, cpu: CpuId);  // wakes it if idle; several may merge
     fn kick(&self, cpu: CpuId);  // if pending at entry, `run` returns before any guest instruction
     fn entry_refusals(&self) -> u64;  // how often the host refused to enter, and we entered again (#4436)
+    fn entry_moves(&self) -> u64;     // how often a CPU's thread went to another host CPU because of that
     fn exits(&self) -> u64;  // how often a CPU came back from the guest, also when the backend saw to that by itself
 }
 pub trait Cpu {
@@ -244,9 +247,9 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 
 - Only for this reason. Any other breaks the CPU at once.
-- After a few refusals the thread gives its host CPU away, so that it can move. A kick between two tries counts.
-- A CPU that can't enter for one second is broken, and says how often it was refused and on which host CPUs. This is the only place where a clock decides that a machine is dead.
-- `entry_refusals` counts them for each machine. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
+- After a few refusals the thread leaves that host CPU. `sched_yield` isn't enough: the thread waits for its turn on the same one. So the adapter takes the CPU out of the thread's mask with `sched_setaffinity`, and puts the old mask back at once. The mask is the embedder's, and the thread never runs outside it. If it has only this one CPU, the thread stays and yields. A kick between two tries counts.
+- A CPU that can't enter for one second is broken, and says how often it was refused, on which host CPUs, and how often its thread went to another one. This is the only place where a clock decides that a machine is dead.
+- `entry_refusals` counts them for each machine, and `entry_moves` how often a thread left. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
@@ -713,7 +716,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 - *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
 - *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. HVF still needs its row. If it refuses, we read the packed file into RAM, and nothing else changes.
 
-**Soft CPUs taking turns: only while building arm64's.** x86-64's run in parallel from the start. The owner decided that they count only then (section 7).
+**Soft CPUs taking turns: no.** Both engines have a host thread for each CPU and run in parallel from the start. The owner decided that they count only then (section 7).
 
 ### 6.3 Where the critique is wrong
 
@@ -730,8 +733,8 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 | **0** | A bare guest takes interrupts, flushes, wakes and faults on two CPUs, on both machines | | 3,700–5,600 |
 | **1** | A static `hello` and a toy program, side by side | x86-64 imported. Its harness passes in parallel | 5,500–7,800 |
 | **2** | A C program forks a storm of children that exit as it forks | arm64 imported, the same way. x86-64 runs the ladder, in parallel | 6,600–9,700 |
-| **3** | `sh -c 'seq 1000 \| sort -rn \| head -3'` from an image | arm64 runs the ladder, taking turns. x86-64 as before | 4,300–6,500 |
-| **4** | A dynamically linked `sort --parallel=4` | arm64 in parallel. x86-64 returns stay in translated code | 3,100–4,700 |
+| **3** | `sh -c 'seq 1000 \| sort -rn \| head -3'` from an image | arm64 runs the ladder, in parallel. x86-64 as before | 4,300–6,500 |
+| **4** | A dynamically linked `sort --parallel=4` | arm64 as before. x86-64 returns stay in translated code | 3,100–4,700 |
 | **5** | **The threaded process stress: first half of the proof** | The same, in parallel, on both | 4,400–6,800 |
 | **6** | `find`, `sort`, `tar` and a build tree in a Debian image, on a writable layer | arm64 returns, and slow vector instructions | 7,300–11,200 |
 | **7** | *A milestone:* a terminal with job control, and `apt` installing `tmux` and `nginx` from local files | The same | 4,600–7,500 |
@@ -750,9 +753,9 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 | Slice | |
 |---|---|
-| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `rseq` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` |
+| **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` |
 | **3** | `execve` `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
-| **4** | `futex` `clone3` `vfork` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
+| **4** | `futex` `rseq` `clone3` `vfork` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
 | **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal` |
 | **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `fchdir` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
@@ -896,7 +899,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 1. **Import, with the fixes in the first commit that builds.** Copy only what an engine needs, and nothing that was the old kernel's. x86-64 brings #4397's seven, three of them as types: one way to store to guest memory, one "code is changing" state, one "stop every CPU" step. The engine then becomes a `Backend` like the others, and last it is cleaned to our own rules (`SLICES.md` 1.7a to c). arm64 brings #4398's native exclusives and its latest fix: a page's version is read before its code is fetched, not after. With three CPUs racing over a page that was becoming code, and a code change that didn't stop the others, the engine ran stale code 6,157 times in 20,000 rewrites without the fix and never with it. That's under emulation so far. Its slow stores also go through `memcpy`, like x86's bug 6, so they need the one way to store too.
 2. **The harness comes with the engine,** and passes in parallel, idle and loaded, before any kernel runs on it. Each bug that we fixed is also a planted mistake, and its row must catch it.
-3. **On every ladder program so far, in parallel.** The imported x86-64 engine has a host thread for each CPU, and 1.7b keeps that. So it runs in parallel from its first run with two CPUs. arm64 first takes turns on one host thread, as a building stage.
+3. **On every ladder program so far, in parallel.** The imported x86-64 engine has a host thread for each CPU, and 1.7b keeps that. So it runs in parallel from its first run with two CPUs. So does arm64's, which was to take turns on one host thread first: #4398 had already made it run in parallel. *What shows it:* in the row `sb_plain`, two CPUs each store and then load what the other stores, with no barrier. Now and then neither sees the other's store. If they took turns, however short, whoever loaded last would see it, so the row fails if that never happens. The planted mistake `CpusTakeTurns` tries it.
 4. **Taking turns finds races, and proves nothing.** In an order set by a seed, a failure replays. Either engine may use that, and nothing waits for it.
 5. **Fast enough for a compiler.** Calls and returns are about 100 times slower than KVM on x86-64 and 8 to 13 times slower than native on arm64, because each return leaves translated code. We aim for under 10 times on both. The x86-64 half is designed and not built. What counts in the end is the owner's limit for the whole proof (Speed, above).
 
@@ -1034,6 +1037,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 
 - **Host side:** folders (slice 9), and events for host edits. Packet networking, ping, raw sockets. Giving memory back. On a Mac that works only by unmapping and mapping again, which leaves a hole in the guest's view for about 15 µs per 2 MiB, so the kernel must hold the memory back until the host answers. Core files, a live debugger. A second machine on a Mac. Strict caching of live files, which Linux's file leases might allow and macOS can't.
 - **Kernel:** `unshare` and `setns`, though each container has its own namespaces from the start. POSIX timers, which nothing in the census uses. Limits beyond scratch, freezing, huge pages, swap, `ptrace`, kernel preemption.
+- **How many processes there may be:** `RLIMIT_NPROC` comes with slice 4, because Linux counts threads for it too. A container's own limit, which Linux has as `pids.max`, comes with slice 9 or later. Until then only the machine's memory is a limit, so one container that forks without end can use up the memory of the others.
 - **Programs aren't put at a random place.** Linux moves its stack, its mappings and any program that can go anywhere, so that nobody can guess an address. Here each is at the same place in every run. So a run that fails can be repeated exactly, and an attacker who finds a mistake in a program knows its addresses. Carrick promises no security today. Nothing may depend on these places.
 - **Tested only on an M4 with macOS 27.** The charter promises macOS 15 and later, and the owner keeps that. An M1 has fewer address bits and perhaps 8-bit address-space ids, and nobody has run this there.
 - **Machine:** KVM on arm64, since we have no machine to prove it on. Snapshots, `/dev/kvm` for guests, bhyve, Windows hosts.

@@ -5,12 +5,53 @@
 //! `programs/std`.
 
 use crate::{early, toy::MAX_CODE};
+use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` asks a running kernel for all the
+/// others, and `docs/linux.md` has a line for each of these.
+pub const WRITTEN: &[Call] = &[
+    Call::Write,
+    Call::Writev,
+    Call::Read,
+    Call::Close,
+    Call::CloseRange,
+    Call::Fstat,
+    Call::Dup,
+    Call::Dup2,
+    Call::Dup3,
+    Call::Fcntl,
+    Call::Poll,
+    Call::Ppoll,
+    Call::Brk,
+    Call::Mmap,
+    Call::Munmap,
+    Call::Mprotect,
+    Call::Getrandom,
+    Call::ArchPrctl,
+    Call::RtSigaction,
+    Call::RtSigprocmask,
+    Call::Sigaltstack,
+    Call::SetRobustList,
+    Call::GetRobustList,
+    Call::Prlimit64,
+    Call::Umask,
+    Call::Uname,
+    Call::Clone,
+    Call::Fork,
+    Call::Wait4,
+    Call::Getpid,
+    Call::Getppid,
+    Call::Gettid,
+    Call::SetTidAddress,
+    Call::Exit,
+    Call::ExitGroup,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
@@ -187,6 +228,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("init"),
     linux("exitfork"),
     linux("subshell"),
+    linux("inherits"),
     linux("rewrite"),
     linux("untouched"),
     linux("pipes"),
@@ -201,6 +243,8 @@ pub const CHILDREN: &[Spec] = &[
     linux("clones"),
     linux("null"),
     linux("descriptors"),
+    linux("pages"),
+    linux("sleepers"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -342,6 +386,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("init"),
     Case::plain("exitfork"),
     Case::plain("subshell"),
+    Case::plain("inherits"),
     Case::plain("rewrite"),
     Case::plain("untouched"),
     Case::plain("pipes"),
@@ -363,6 +408,8 @@ const SLICE_2: &[Case] = &[
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
+    Case::plain("pages"),
+    Case::plain("sleepers"),
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

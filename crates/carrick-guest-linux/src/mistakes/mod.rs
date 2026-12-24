@@ -2,22 +2,30 @@
 mod args;
 mod descriptors;
 mod door;
+mod family;
 mod files;
 mod linux;
 mod load;
 mod memory;
+mod pipe;
+mod process;
 mod regs;
+mod signal;
 mod start;
 mod write;
 carrick_wire::mistakes_of!(
     args,
     descriptors,
     door,
+    family,
     files,
     linux,
     load,
     memory,
+    pipe,
+    process,
     regs,
+    signal,
     start,
     write
 );

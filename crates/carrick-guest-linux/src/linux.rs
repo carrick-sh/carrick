@@ -1,17 +1,22 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
-    LinuxRegs, descriptors::OpenFile, door, family, files, memory, pipe, place, signal, start,
+    LinuxRegs,
+    descriptors::OpenFile,
+    door,
+    family::{Families, Member},
+    files, memory, pipe, place, process, signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
-use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
+use carrick_wire::{Count, End, PersonalityName, StartError, must, stop, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
+    families: Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     files: Pool<OpenFile<S>>,
@@ -19,10 +24,84 @@ pub struct Linux<S: Sys> {
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
         Linux {
+            families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
         }
+    }
+}
+impl<S: Sys> Linux<S> {
+    fn roles(
+        &'static self,
+        at: &mut At<'_, Top>,
+        process: Ref<LinuxProcess<S>>,
+        thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
+    ) -> Result<Roles<S>, NoMemory>
+    where
+        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+    {
+        let thread = Ref::new(at, &self.threads, thread(process.clone()))?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<S>),
+            thread: as_dyn!(thread, dyn ThreadRole<S>),
+        })
+    }
+}
+impl<S: Sys> LinuxThread<S> {
+    /// What a child of this process starts with, which `member` will be in its family. Whoever gives a part something that a
+    /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
+    pub(crate) fn copy(
+        &self,
+        at: &mut At<'_, Top>,
+        member: &Ref<Member<S>>,
+    ) -> Result<Roles<S>, NoMemory>
+    where
+        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+    {
+        let LinuxProcess {
+            linux,
+            features,
+            family: _,
+            files,
+            pipe,
+            memory,
+            signal,
+            start,
+        } = &*self.process;
+        let features = if wrong!(AChildGetsEverything) {
+            Features::default()
+        } else {
+            *features
+        };
+        let process = LinuxProcess {
+            linux,
+            features,
+            family: process::OfProcess {
+                member: member.clone(),
+            },
+            files: if wrong!(AChildStartsWithThree) {
+                files::OfProcess::first(at, &linux.files, &[None, None, None])?
+            } else {
+                files.copy(at)?
+            },
+            pipe: pipe.clone(),
+            memory: memory.clone(),
+            signal: signal.copy(at)?,
+            start: start.copy(at),
+        };
+        let (signal, start) = (self.signal.copy(at), self.start.for_a_child(at));
+        let thread = |process| LinuxThread {
+            process,
+            family: self.family.clone(),
+            files: self.files.clone(),
+            pipe: self.pipe.clone(),
+            memory: self.memory.clone(),
+            signal,
+            start,
+        };
+        let process = Ref::new(at, &linux.processes, process)?;
+        linux.roles(at, process, thread)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
@@ -44,17 +123,19 @@ where
             payload.features
         };
         let process = LinuxProcess {
+            linux: self,
             features,
-            family: Default::default(),
+            family: process::OfProcess {
+                member: self.families.first(at)?,
+            },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
-            signal: Default::default(),
+            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
-        let process = Ref::new(at, &self.processes, process)?;
-        let thread = LinuxThread {
-            process: process.clone(),
+        let thread = |process| LinuxThread {
+            process,
             family: Default::default(),
             files: Default::default(),
             pipe: Default::default(),
@@ -62,11 +143,10 @@ where
             signal: Default::default(),
             start: Default::default(),
         };
-        let thread = Ref::new(at, &self.threads, thread)?;
-        Ok(Roles {
-            process: as_dyn!(process, dyn ProcessRole<S>),
-            thread: as_dyn!(thread, dyn ThreadRole<S>),
-        })
+        let process = Ref::new(at, &self.processes, process)?;
+        // Only now, because if the launch fails, the process's own last act takes it back.
+        Member::begins(&process.family.member, at);
+        Ok(self.roles(at, process, thread)?)
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
@@ -101,15 +181,14 @@ impl From<Errno> for Early {
 }
 
 /// Each family of calls has a part of its own, and `OfThread` in its file says what that is.
-#[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
 pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) process: Ref<LinuxProcess<S>>,
-    pub(crate) family: family::OfThread,
+    pub(crate) family: process::OfThread,
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
-    pub(crate) signal: signal::OfThread,
-    pub(crate) start: start::OfThread,
+    pub(crate) signal: signal::OfThread<S>,
+    pub(crate) start: start::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -122,10 +201,15 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)
     }
-    /// The program can't handle a signal before slice 5. So each does what it does to a program that has said
-    /// nothing about it, and all of these end it: signal(7).
+    /// Each of these signals ends the program: signal(7). It doesn't help to ignore one that comes from a fault, or to hold
+    /// it back. If the program has a handler, Linux runs that, and nobody has written it before slice 5. So the program ends
+    /// all the same, and it's counted.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        cx.end_process(Status::Signalled(signal(t)).into())
+        let signal = signal(t);
+        if signal::has_handler(cx, self, signal) && !wrong!(AHandlerIsForgotten) {
+            S::count(Count::UnknownCall)
+        }
+        cx.end_process(Status::Signalled(signal).into())
     }
     fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
         stop("nobody posts an alert to a Linux thread yet")
@@ -147,24 +231,43 @@ fn signal(t: Trouble) -> Signal {
 }
 
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
-#[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
 pub(crate) struct LinuxProcess<S: Sys> {
+    linux: &'static Linux<S>,
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
-    pub(crate) family: family::OfProcess,
+    pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess,
-    pub(crate) start: start::OfProcess,
+    pub(crate) signal: signal::OfProcess<S>,
+    pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        Member::never_ran(&self.family.member, at)
+    }
 }
 impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
-    fn ending(&self, last: &mut LastOut<'_, S>, _: End) {
+    fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
+        let how = must(
+            Status::try_from(end).ok(),
+            "no Linux process ends like that",
+        );
+        let (member, mut at) = (&self.family.member, last.at());
+        let somebody_hears = member.parent(&mut at).is_some();
+        if wrong!(StatusBeforeTheFiles) {
+            member.leaves(&mut at, how.into())
+        }
         if !wrong!(AnEndLeavesFilesOpen) {
-            self.files.open.close_all(&mut last.at())
+            self.files.open.close_all(&mut at)
+        }
+        // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
+        // included. Without a parent nobody hears, and the kernel does this together with the rest.
+        if somebody_hears && !wrong!(ClosesAfterTheStatus) {
+            drain_here::<S>(&mut at)
+        }
+        if !wrong!(StatusBeforeTheFiles) {
+            member.leaves(&mut at, how.into())
         }
     }
     #[expect(clippy::todo, reason = "slice 5: signals")]
