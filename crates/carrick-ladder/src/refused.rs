@@ -64,8 +64,8 @@ pub fn not_asked_yet(list: &[&str], lacking: &BTreeMap<&str, Vec<&str>>) -> Vec<
     for (name, cpus) in lacking {
         if !cpus.is_empty() && !list.contains(name) && !wrong!(NobodyIsMissedOnTheList) {
             wrong.push(format!(
-                "nobody has refused {name} its calls on {}. The test `native_linux_agrees_with_the_record` does that in \
-                 GitHub's jobs `native-arm64` and `checks`, and prints the records to commit. If that can't wait, and only \
+                "nobody has refused {name} its calls on {}. The test `native_linux_agrees_with_the_record` does that on \
+                 GitHub, on both CPUs, and prints the records to commit. If that can't wait, and only \
                  until slice 2 closes: put it into NOT_ASKED_YET in src/refused.rs",
                 cpus.join(" and ")
             ))
@@ -230,6 +230,12 @@ pub const EXCEPTIONS: &[Exception] = &[
             "threadspawn",
             "vforkvmshare",
         ]),
+    },
+    Exception {
+        name: "prctl",
+        call: both(157, 167),
+        why: "prctl: without it the machine may make core dumps, and nobody reads them",
+        whose: Cases(&["mprotect", "mprotect-file", "mprotect-kinds"]),
     },
     Exception {
         name: "openat",

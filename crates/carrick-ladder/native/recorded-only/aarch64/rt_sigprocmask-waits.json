@@ -1,0 +1,34 @@
+{
+  "program": "rt_sigprocmask",
+  "arch": "aarch64",
+  "program_sha256": "a191b42c7dc934a2fff7811097a74f925f41fbb31ce1bdedfd9fe401c074f0a0",
+  "args": [
+    "waits"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 238,
+  "stdout_sha256": "235ac5819e1d4e655824886ae59936c19251c72b8af8dec63d3cf64fa24e6b64",
+  "stdout": "blocked signals come: 35, 34 twice, 12, 10 twice\n  heard 0\n  SIG_UNBLOCK 12 0\n  heard 1\n      12\n  SIG_BLOCK one more 0\n  heard 0\n  SIG_SETMASK none 0\n  heard 4\n      10\n      34\n      34\n      35\none that isn't blocked: heard 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      129,
+      134,
+      135,
+      172
+    ],
+    "unnoticed": []
+  }
+}

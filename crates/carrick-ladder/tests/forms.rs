@@ -14,7 +14,7 @@ use carrick::{Machine, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
-    programs::{Case, Form, TargetArch, slice_2, unfinished},
+    programs::{Case, Form, TargetArch, does_without, slice_2, unfinished},
     run::{digest, launch_case},
     soft_arm64::too_slow_here,
 };
@@ -46,7 +46,7 @@ enum Did {
     TheSame,
     /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
     Otherwise(String),
-    /// It has asked for something that nobody has written.
+    /// It has asked for something that nobody has written, and that it needs.
     Unwritten,
 }
 /// All of them, each once, however many tests ask.
@@ -98,10 +98,11 @@ fn does(case: &Case) -> Result<Did, String> {
     let machine = Machine::builder(kernel).cpus(2).memory(memory_for(case));
     let machine = machine.start(HANGS.time()).map_err(says)?;
     let running = machine.run(launch_case(case)).map_err(says)?;
+    let without = does_without(case);
     let hangs = thread::scope(|all| {
         let (over, ended) = channel();
         let (machine, program) = (&machine, &running);
-        let watcher = all.spawn(move || watches(machine, program, &ended));
+        let watcher = all.spawn(move || watches(machine, program, &ended, without));
         let end = running.wait();
         drop(over);
         watcher.join().expect("it only looks")?;
@@ -111,25 +112,35 @@ fn does(case: &Case) -> Result<Did, String> {
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
     let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
-    if UNWRITTEN
-        .iter()
-        .any(|what| counts.kernel[*what as usize] > 0)
-    {
+    let unwritten = gaps(|what| counts.kernel[what as usize]);
+    if unwritten > without {
         return Ok(Did::Unwritten);
+    }
+    if unwritten < without {
+        let why =
+            format!("only {unwritten} of its calls are unwritten, so `DOES_WITHOUT` is wrong");
+        return Err(why);
     }
     let linux = record_of(&case.recorded_as(), host()).map_err(says)?;
     let did = digest(case, &output)?;
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
 }
-/// If one of these isn't 0, the program can't do what it does on Linux.
-const UNWRITTEN: [Count; 2] = [Count::UnknownCall, Count::HandlerMissed];
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(count: impl Fn(Count) -> u64) -> u64 {
+    count(Count::UnknownCall) + count(Count::HandlerMissed)
+}
 fn says(why: impl Debug) -> String {
     format!("{why:?}")
 }
 /// Until it has `ended`. A program that asks for what isn't there may wait for ever, and nobody needs its answer, so this kills it.
 /// If any other one doesn't end, that's an error, with what the CPUs did.
-fn watches(machine: &Machine, program: &Running, ended: &Receiver<()>) -> Result<(), String> {
+fn watches(
+    machine: &Machine,
+    program: &Running,
+    ended: &Receiver<()>,
+    without: u64,
+) -> Result<(), String> {
     let (limit, since) = (HANGS.time(), Instant::now());
     // Whoever is only slow has had a turn just now.
     let (mut turns, mut last) = (0, since);
@@ -145,7 +156,7 @@ fn watches(machine: &Machine, program: &Running, ended: &Receiver<()>) -> Result
         if now != turns {
             (turns, last) = (now, Instant::now());
         }
-        if !killed && UNWRITTEN.iter().any(|what| machine.count_so_far(*what) > 0) {
+        if !killed && gaps(|what| machine.count_so_far(what)) > without {
             program.kill().map_err(says)?;
             killed = true
         }

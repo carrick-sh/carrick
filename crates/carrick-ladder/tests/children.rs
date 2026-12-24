@@ -556,7 +556,9 @@ fn programs_from_the_manuals() {
         };
         for case in programs::slice_2(host()).filter(ours) {
             for cpus in [1, 2] {
-                has_all_its_calls(&as_on_linux_with(cpus, 128 << 20, case))
+                let counts = as_on_linux_with(cpus, 128 << 20, case);
+                let (name, without) = (case.name, programs::does_without(case));
+                assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
             }
         }
     })

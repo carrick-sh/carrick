@@ -1,7 +1,7 @@
 //! What the library does to the process that starts it. Each of these has a process of its own.
 use super::{output::*, *};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     env,
     io::{self, Read, Write},
     mem::MaybeUninit,
@@ -910,18 +910,28 @@ fn an_embedder_starts_children_while_an_image_is_mapped() {
                     assert_eq!(left_to_others(), to_others, "child {n}");
                 }
             });
-            // So many that a new one comes most of the time, and that all of them fit in.
-            let mut images = Vec::new();
+            // So many that a new one comes most of the time, and that all of them fit in. Only the newest stay open here: the
+            // machine doesn't need the others' files any more, and a process on a Mac may have 256 files at first.
+            const IMAGES: usize = 500;
+            const OPEN: usize = 16;
+            let mut images = VecDeque::new();
             for n in 1.. {
                 if others.is_finished() {
                     break;
                 }
-                if images.len() < 500 {
+                if n as usize <= IMAGES {
                     let [new, _] = carrick_bare::zeros(2 << 20);
-                    images.push(Arc::new(new));
+                    images.push_front(Arc::new(new));
+                    images.truncate(OPEN);
                 }
+                // Every second program has the newest, so that its image isn't mapped yet. The others share those that are open.
+                let which = if n % 2 == 1 {
+                    0
+                } else {
+                    n as usize % images.len()
+                };
                 let program = machine.run(LaunchSpec {
-                    image: Some(images[n as usize % images.len()].clone()),
+                    image: Some(images[which].clone()),
                     ..script().loaded(n).ended(n).end()
                 });
                 assert_eq!(program.unwrap().wait().unwrap(), DONE);
