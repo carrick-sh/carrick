@@ -8,9 +8,17 @@
 //! by an instruction that is written down here. C's `memcpy` doesn't promise that: it writes 5 bytes as two pieces
 //! that overlap, and between the two another CPU can answer in the same place, and lose its answer.
 //!
-//! What the CPU promises to be one access is one here (Intel's Software Developer's Manual, volume 3A, "Guaranteed
-//! Atomic Operations"): 1, 2, 4 or 8 bytes, and 16 aligned ones, because our CPU shows AVX. What is longer goes in
-//! such pieces, from the front.
+//! What the CPU promises to be one access is one here. What it doesn't goes in such pieces, from the front.
+//!
+//! - **x86-64** (Intel's Software Developer's Manual, volume 3A, "Guaranteed Atomic Operations"): 1, 2, 4 or 8 bytes,
+//!   and 16 aligned ones, because our CPU shows AVX.
+//! - **arm64** (Arm Architecture Reference Manual, "Single-copy atomicity"): 1, 2, 4 or 8 aligned bytes. If the host has
+//!   FEAT_LSE2, also any of these lengths that lies inside 16 aligned bytes, and those 16 themselves. Without it nobody
+//!   is promised more than 8, and the guest mustn't be told that it has it. An access that crosses such a border goes
+//!   in the largest aligned pieces, so each half of a pair of registers is still whole.
+//!
+//! No place crosses a page, because the two may lie apart in the host. Whoever has an access that does makes two places,
+//! and looks up both before the first byte moves: so a fault in the second page leaves the first one as it was.
 use crate::{domains::HostVa, tlb::SoftTlb};
 use carrick_wire::wrong;
 use core::{
@@ -46,6 +54,7 @@ pub struct Checked<'t> {
 }
 
 /// Which way a string instruction goes.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
     Up,
@@ -64,11 +73,11 @@ impl<'t> Checked<'t> {
             of: PhantomData,
         }
     }
-    /// A place that no CPU has looked up.
+    /// A place that no CPU has looked up, because it goes by the guest's physical address.
     ///
     /// # Safety
-    /// All `len` bytes are the guest's, and stay so as long as this value is used.
-    pub(crate) unsafe fn of_the_host(at: *mut u8, len: usize) -> Checked<'static> {
+    /// All `len` bytes are in one page of the guest's, and stay the guest's as long as this value is used.
+    pub unsafe fn of_the_host(at: *mut u8, len: usize) -> Checked<'static> {
         Checked {
             at,
             len,
@@ -101,6 +110,7 @@ impl<'t> Checked<'t> {
         unsafe { pieces(self.at, bytes.as_mut_ptr(), self.len, self.at, Now::Load) }
     }
 
+    #[cfg(target_arch = "x86_64")]
     /// `REP MOVS` with elements of `width` bytes, from place to place. If the two don't overlap, the host's own
     /// instruction does it. If they do, or if it goes down, one element comes after the other.
     ///
@@ -138,6 +148,7 @@ impl<'t> Checked<'t> {
             }
         });
     }
+    #[cfg(target_arch = "x86_64")]
     /// `REP STOS`: the first `width` bytes of `element`, again and again.
     ///
     /// # Panics
@@ -148,6 +159,7 @@ impl<'t> Checked<'t> {
             put(element.as_ptr(), at, width)
         });
     }
+    #[cfg(target_arch = "x86_64")]
     fn each(&self, width: usize, way: Way, mut f: impl FnMut(*mut u8, usize)) {
         assert!(
             matches!(width, 1 | 2 | 4 | 8),
@@ -162,6 +174,7 @@ impl<'t> Checked<'t> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     /// Asks the host to write this place's cache line back and drop it, as `CLFLUSH` does.
     pub fn flush_line(&self) {
         // SAFETY: `new` was promised the place. The instruction changes nothing that anybody can see.
@@ -187,7 +200,8 @@ unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: 
     let mut done = 0;
     while done < len {
         let left = len - done;
-        let aligned = (guest.addr() + done).is_multiple_of(16);
+        let place = guest.addr() + done;
+        let aligned = place.is_multiple_of(16);
         // SAFETY: `n` is never more than what is left.
         unsafe {
             let (from, to) = (from.add(done), to.add(done));
@@ -203,9 +217,9 @@ unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: 
                     continue;
                 }
                 16.. if aligned => 16,
-                8.. => 8,
-                4.. => 4,
-                2.. => 2,
+                8.. if whole(place, 8) => 8,
+                4.. if whole(place, 4) => 4,
+                2.. if whole(place, 2) => 2,
                 _ => 1,
             };
             match now {
@@ -216,6 +230,18 @@ unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: 
         }
     }
 }
+/// Can `n` bytes there be one access? On x86-64 one that crosses a cache line isn't promised to be, but nor is any
+/// smaller piece of it.
+#[cfg(target_arch = "x86_64")]
+fn whole(_place: usize, _n: usize) -> bool {
+    true
+}
+#[cfg(target_arch = "aarch64")]
+fn whole(place: usize, n: usize) -> bool {
+    let inside_16 = place % 16 + n <= 16;
+    place.is_multiple_of(n) || (inside_16 && std::arch::is_aarch64_feature_detected!("lse2"))
+}
+
 /// One piece of a store.
 ///
 /// # Safety
@@ -234,6 +260,7 @@ unsafe fn put(from: *const u8, to: *mut u8, n: usize) {
 ///
 /// # Safety
 /// `from` can be read and `to` written, for `n` bytes.
+#[cfg(target_arch = "x86_64")]
 unsafe fn one(from: *const u8, to: *mut u8, n: usize) {
     macro_rules! through {
         ($register:ident, $load:literal, $store:literal) => {
@@ -251,6 +278,31 @@ unsafe fn one(from: *const u8, to: *mut u8, n: usize) {
         8 => through!(reg, "mov {t:r}, [{from}]", "mov [{to}], {t:r}"),
         // On a CPU with AVX, which this host has to have, these do the same as the aligned ones if it is.
         16 => through!(xmm_reg, "movdqu {t}, [{from}]", "movdqu [{to}], {t}"),
+        _ => unreachable!("no piece is that long"),
+    }
+}
+
+/// As for x86-64. `LDP` and `STP` of 16 aligned bytes are one access each if the host has FEAT_LSE2, and two if not.
+///
+/// # Safety
+/// As there.
+#[cfg(target_arch = "aarch64")]
+unsafe fn one(from: *const u8, to: *mut u8, n: usize) {
+    macro_rules! through {
+        ($load:literal, $store:literal) => {
+            // SAFETY: the caller's promise. It uses no stack and no flag.
+            unsafe {
+                asm!($load, $store, from = in(reg) from, to = in(reg) to, t = out(reg) _, u = out(reg) _,
+                    options(nostack, preserves_flags))
+            }
+        };
+    }
+    match n {
+        1 => through!("ldrb {t:w}, [{from}]", "strb {t:w}, [{to}] // {u}"),
+        2 => through!("ldrh {t:w}, [{from}]", "strh {t:w}, [{to}] // {u}"),
+        4 => through!("ldr {t:w}, [{from}]", "str {t:w}, [{to}] // {u}"),
+        8 => through!("ldr {t:x}, [{from}]", "str {t:x}, [{to}] // {u}"),
+        16 => through!("ldp {t:x}, {u:x}, [{from}]", "stp {t:x}, {u:x}, [{to}]"),
         _ => unreachable!("no piece is that long"),
     }
 }
@@ -305,6 +357,7 @@ mod tests {
     }
 
     /// Against what the manual says that `REP MOVS` and `REP STOS` do, one element after the other.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn strings_go_as_the_manual_says() {
         let tlb = SoftTlb::new();
@@ -334,5 +387,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One CPU stores all zeros and all ones in turn, another loads the same bytes. Where the CPU promises one access,
+    /// no load may see some of each. They go on until each place has changed often enough between two loads.
+    #[test]
+    fn no_load_sees_part_of_a_store() {
+        use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        struct Shared(*mut u8);
+        // SAFETY: only `Checked` uses the address.
+        unsafe impl Sync for Shared {}
+        const CHANGES: u32 = 2_000;
+
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
+            assert!(std::env::var_os("CI").is_none(), "it can't race on one CPU");
+            eprintln!("NO RACE TRIED: no_load_sees_part_of_a_store needs 2 CPUs");
+            return;
+        }
+        let mut page = Page([0; 4096]);
+        let base = Shared(page.0.as_mut_ptr());
+        let base = &base;
+        for len in [1usize, 2, 4, 8, 16] {
+            for at in (0..16).filter(|&at| {
+                if len == 16 {
+                    at == 0
+                } else {
+                    whole(at, len) && at + len <= 16
+                }
+            }) {
+                if len == 16 && !sixteen_are_whole() {
+                    continue;
+                }
+                let quit = AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let tlb = SoftTlb::new();
+                        // SAFETY: inside the page, which outlives this scope. Both threads use only `Checked`.
+                        let place = unsafe { Checked::new(&tlb, base.0.add(at), len) };
+                        while !quit.load(Relaxed) {
+                            place.store(&[0xff; 16][..len]);
+                            place.store(&[0; 16][..len]);
+                        }
+                    });
+                    let tlb = SoftTlb::new();
+                    // SAFETY: as above.
+                    let place = unsafe { Checked::new(&tlb, base.0.add(at), len) };
+                    let start = std::time::Instant::now();
+                    let (mut changes, mut last, mut torn) = (0, 0, None);
+                    while changes < CHANGES && torn.is_none() {
+                        let mut saw = [0; 16];
+                        place.load(&mut saw[..len]);
+                        if saw[..len].iter().any(|&b| b != saw[0]) {
+                            torn = Some(saw);
+                        }
+                        changes += u32::from(saw[0] != last);
+                        last = saw[0];
+                        if start.elapsed().as_secs() > 60 {
+                            break;
+                        }
+                    }
+                    quit.store(true, Relaxed);
+                    assert_eq!(torn, None, "it saw part of a store of {len} bytes at {at}");
+                    assert!(
+                        changes >= CHANGES,
+                        "only {changes} changes seen, {len} bytes at {at}"
+                    );
+                });
+            }
+        }
+    }
+    fn sixteen_are_whole() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::arch::is_x86_feature_detected!("avx");
+        #[cfg(target_arch = "aarch64")]
+        return std::arch::is_aarch64_feature_detected!("lse2");
     }
 }

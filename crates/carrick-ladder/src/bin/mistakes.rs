@@ -29,6 +29,8 @@ fn main() -> ExitCode {
     const LIMIT: Duration = Duration::from_secs(300);
     /// The compiler that has Miri. `checks.yml` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
+    /// The soft arm64 CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
+    const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
     let all = [
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
         carrick_mem::mistakes::MISTAKES,
         carrick_oci::mistakes::MISTAKES,
         carrick_soft::mistakes::MISTAKES,
+        carrick_soft_arm64::mistakes::MISTAKES,
         carrick_soft_x86::mistakes::MISTAKES,
         carrick_sync::mistakes::MISTAKES,
         carrick_wire::mistakes::MISTAKES,
@@ -66,14 +69,14 @@ fn main() -> ExitCode {
     let mut wrong = forgotten(&have_a_list, &all);
     wrong.append(&mut misplaced(LANES, &all));
 
-    let (everything, whole) = (all.clone(), all.len());
+    let everything = all.clone();
     let asked = env::args().nth(1);
     let lane = LANES
         .iter()
         .find(|lane| asked.as_deref() == Some(lane.name));
     match asked.as_deref() {
         None => {}
-        Some(_) if lane.is_some() => {}
+        Some(_) if lane.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") => {
             print!("{}", listed(&all));
@@ -104,17 +107,23 @@ fn main() -> ExitCode {
             let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
             let lanes = lanes.join(", ");
             eprintln!(
-                "mistakes.sh knows `list`, `miri`, a lane ({lanes}), or nothing at all, and not {other:?}"
+                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), or nothing at all, and not {other:?}"
             );
             return ExitCode::FAILURE;
         }
     }
-    let all: Vec<_> = all
-        .into_iter()
-        .filter(|mistake| lane.is_none_or(|lane| lane.plants(mistake)))
-        .collect();
+    // Only what shows nowhere else, or it would take hours.
+    let on_arm_linux = asked.as_deref() == Some(ARM_LINUX);
+    let mut all = all;
+    all.retain(|mistake| !on_arm_linux || mistake.only_on == Some(ARM_LINUX));
+    let whole = all.len();
+    all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
 
-    let cpu = env::consts::ARCH;
+    let cpu = if on_arm_linux {
+        ARM_LINUX
+    } else {
+        env::consts::ARCH
+    };
     let cargo = env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
     let packages: BTreeSet<&str> = all
         .iter()
