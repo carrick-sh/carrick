@@ -207,23 +207,29 @@ fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u6
 /// A parent and its child both write to their stack at the same time, and nothing else: the parent touches `PAGE` again only
 /// after its wait. That is one page for each fork.
 ///
-/// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
-/// more, its `.got`, and that is one page. The one for arm64 has a second page of code, and is longer than two pages, so its
-/// launch is copied into four frames and not into two. That makes three. A child needs a block for the program's parts and one
-/// for the stack, however many parts there are.
+/// The program's code and its words are the image's own pages. So they cost no frame and no copy, only a fault, in each process
+/// that touches one: a new child has none of them in its map yet.
+///
+/// Both CPUs do the same work, but each has a file of its own. The one for x86-64 has a part that can be written to, its `.got`,
+/// and it ends in the middle of a page. That page is copied at the launch, and the rest of it cleared: a copy and a frame more
+/// than on arm64. In the second case process 1 compares its argument with a word. On x86-64 that word is in the code. On arm64
+/// it's among the other words, and what compares it is on a second page of code: two faults more.
 #[test]
 fn the_first_child() {
+    const X86: bool = cfg!(target_arch = "x86_64");
+    /// The page of the `.got`.
+    const GOT: u64 = X86 as u64;
     let first = |alone| Work {
         calls: 7,
-        pages_copied: 2,
-        frames: if cfg!(target_arch = "x86_64") { 59 } else { 61 },
+        pages_copied: 2 + GOT,
+        frames: 54 + GOT,
         both_write: 1,
         alone,
     };
     let second = |alone| Work {
         calls: 10,
-        pages_copied: 3,
-        frames: if cfg!(target_arch = "x86_64") { 69 } else { 71 },
+        pages_copied: 3 + GOT,
+        frames: 64 + GOT,
         both_write: 2,
         alone,
     };
@@ -238,8 +244,11 @@ fn the_first_child() {
             let cpus = 1 + round % 2;
             let alone = |faults, flushes| (cpus == 1).then(|| hosts(faults, flushes));
             for (name, work) in [
-                ("first_child", first(alone(6, 4))),
-                ("first_child-child", second(alone(10, 6))),
+                ("first_child", first(alone(8, 2))),
+                (
+                    "first_child-child",
+                    second(alone(if X86 { 11 } else { 13 }, 4)),
+                ),
             ] {
                 let counts = as_on_linux(cpus, case(name));
                 let did = Work::of(&counts, cpus, &work);

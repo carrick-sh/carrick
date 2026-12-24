@@ -12,7 +12,7 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
     hosted::{
         File, LinuxLaunch, ROOM, Slow, boot_with, kill, launch_linux, launch_linux_in, linux_files,
-        only_one_is_at, stop,
+        linux_told, only_one_is_at, stop,
     },
     toy::map_pages,
 };
@@ -23,6 +23,7 @@ use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
 use std::{
+    ffi::CString,
     string::String,
     sync::{Mutex, OnceLock},
     vec,
@@ -410,13 +411,13 @@ fn an_argument_goes_while_it_is_copied() {
 
 /// Launches it and kills it at the last of these places. It comes to each of them in turn. Then it goes on, and must not come
 /// as far as `soon`.
-pub(crate) fn killed_at(
+pub(crate) fn killed_at<P: Into<u64> + Copy>(
     host: &mut Host,
     image: Packer<'_>,
     job: u32,
     program: &LinuxLaunch,
-    places: &[u32],
-    soon: u32,
+    places: &[P],
+    soon: P,
     what: &str,
 ) -> Vec<News> {
     let mut slow = Slow::new(ROOM);
@@ -500,25 +501,41 @@ fn a_kill_ends_a_long_exec() {
         stop(host)
     })
 }
-/// The same for the launch of a large program. A step copies 512 bytes.
+/// The same for a launch with a long environment. A step copies 512 bytes. A large program is no work: its pages stay in its
+/// file.
 #[test]
 fn a_kill_ends_a_long_load() {
     const PAGES: usize = 100;
-    let large = file(&[], &vec![1; PAGES * PAGE]);
-    let program = linux_files(Features::default(), &[File::unnamed(&large)]);
+    /// Behind the strings there are the program's path, `/tmp/it`, and 8 bytes that are zero.
+    const BEHIND: usize = 8 + 8;
+    let its_page = |n: usize| UserVa::END - ((PAGES - n) * PAGE) as u64;
+    let code = file(&[], &[]);
+    // With `it` they begin at the start of a page.
+    let long = vec![b'x'; PAGES * PAGE - BEHIND - c"it".count_bytes() - 2];
+    let env = CString::new(long).expect("no zeros");
+    let program = linux_told(Features::default(), &[File::unnamed(&code)], &[&env]);
     alone("exec::tests::a_kill_ends_a_long_load", || {
         let mut host = boot();
-        let soon = page(1 + SOON * 512 / PAGE);
+        let (at, soon) = (its_page(1), its_page(1 + SOON * 512 / PAGE));
         let news = killed_at(
             &mut host,
             Packer::new(),
             1,
             &program,
-            &[page(1)],
+            &[at],
             soon,
             "loading",
         );
         assert_eq!(news, [News::NotStarted(StartError::Killed)]);
+        // Without the kill it comes there.
+        host.hold(soon);
+        launch_linux(&mut host, 2, [0; 3], &program);
+        let mut slow = Slow::new(ROOM);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, soon);
+        host.let_go(soon);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(2, News::Loaded), (2, News::Ended(WELL))]);
         stop(host)
     })
 }

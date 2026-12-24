@@ -40,10 +40,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on",
         "carrick-guest-linux exec::tests::a_kill_ends_a_long_load" says "loading: it goes on and on"];
     /// However many strings there are, all of them are copied before anybody else gets a turn or a kill is heard.
-    StringsAreOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "copying: it goes on and on"];
-    /// However large a program is, all of it is copied before anybody else gets a turn or a kill is heard.
-    AProgramIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_load"
-        says "loading: it goes on and on"];
+    StringsAreOneStretch => [
+        "carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "copying: it goes on and on",
+        "carrick-guest-linux exec::tests::a_kill_ends_a_long_load" says "loading: it goes on and on"];
     /// `AT_HWCAP` says that the CPU can do nothing, and CPUID says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
         says "what carrick says that the CPU can do"] only_on "x86_64";

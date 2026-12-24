@@ -826,8 +826,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("strikes", Lacks::As(Form::First)),
     ("targets", Lacks::As(Form::First)),
     ("waits", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),

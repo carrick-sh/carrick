@@ -164,15 +164,19 @@ pub struct LinuxLaunch {
 }
 /// What Linux is launched with, for the first of these. That one can run them all.
 pub fn linux_files(features: Features, files: &[File<'_>]) -> LinuxLaunch {
+    linux_told(features, files, &[])
+}
+/// The same with an environment.
+pub fn linux_told(features: Features, files: &[File<'_>], env: &[&CStr]) -> LinuxLaunch {
     let args = [c"it"];
     let first = First {
         path: files.first().expect("a program").path,
         folder: c"/",
         features,
     };
-    let len = Payload::len(&first, &args, &[]).expect("it's short");
+    let len = Payload::len(&first, &args, env).expect("not too much");
     let mut payload = vec![0; len];
-    Payload::write(&first, &args, &[], &mut payload).expect("room");
+    Payload::write(&first, &args, env, &mut payload).expect("room");
     LinuxLaunch {
         payload,
         files: files.iter().map(File::in_root).collect(),
