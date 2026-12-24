@@ -142,7 +142,7 @@ impl<S: Sys> Side<S> {
         self.seen.with(at, |seen, _| seen.others_gone = true)
     }
     /// Sleeps until [`Something`], which may be for ever. Only this waits at `seen`, and only the first in line has a token of
-    /// this level. Whoever has the pipe's turn hasn't, so a wait with that turn doesn't build.
+    /// this level. Whoever has the pipe's turn hasn't, so a wait through this with that turn doesn't build.
     fn sleeps(
         &self,
         at: &mut At<'_, PositionL>,

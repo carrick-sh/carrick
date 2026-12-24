@@ -876,11 +876,11 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 | Held | Taken under it | By whom | For what |
 |---|---|---|---|
-| `PositionL` | `SizeL`, `ObjectL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something |
-| `SizeL` | `LayoutL`, `HeapL`, `ObjectL` | whoever has a pipe's turn | it copies from or to its program, takes and gives back the pipe's pages, and says to both sides what is there now |
-| `LayoutL` | `FrontL`, `TablesL`, `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | the pages, their entries, and memory for both |
+| `PositionL` | `SizeL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
+| `SizeL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
+| `LayoutL` | `FrontL`, `TablesL`, `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | the pages and their entries. A fork and an unmapping also take memory for their lists |
 | `FrontL` | `TablesL` | every change of a page | the page and its entry change in one hold. With #4710 (2.2) `FrontL` goes, and `LayoutL` alone guards the pages |
-| `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object |
+| `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object. With the clock, only test kernels do that yet |
 
 **Five orders that would be wrong, and what is done instead:**
 

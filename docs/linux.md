@@ -9,7 +9,9 @@ its security. **Never run untrusted code in it.**
 
 Containers in one machine share one kernel. Nothing keeps them apart against side
 channels of the CPU, such as Meltdown and Spectre: a program might guess what is in
-another container's memory. **Use one machine for each level of trust.**
+another container's memory, or in that of the process that runs the machine. **Use one
+machine for each level of trust**, on a Mac one process. That is only a precaution:
+nobody has tested whether it is enough.
 
 ## Which programs start
 
