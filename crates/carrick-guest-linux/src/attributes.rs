@@ -114,7 +114,7 @@ fn itself<S: Sys>(
         RelativeTo::Descriptor(fd) => open(cx, me, fd),
         RelativeTo::Nothing => Err(Errno::EBADF.into()),
         RelativeTo::WorkingFolder => {
-            let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+            let place = me.process.paths.now(&mut cx.at);
             now(cx, me, &place.folder)
         }
     }

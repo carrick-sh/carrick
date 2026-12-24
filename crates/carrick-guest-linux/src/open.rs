@@ -270,7 +270,7 @@ pub(crate) fn getcwd<S: Sys>(
     me: &LinuxThread<S>,
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
-    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+    let place = me.process.paths.now(&mut cx.at);
     let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)

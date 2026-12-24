@@ -167,9 +167,10 @@ where
         } else {
             payload.first().features
         };
-        // The host has written the image. If it's no image, that is no program either.
-        let root = what.image.map(Node::root_of).transpose();
-        let root = root.map_err(|_| StartError::BadProgram)?;
+        // A program is a file of an image, and so is all that it can see. The host has written it. If it's no image, that is no
+        // program either.
+        let image = what.image.ok_or(StartError::BadProgram)?;
+        let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
         let process = LinuxProcess {
             linux: self,
             features,

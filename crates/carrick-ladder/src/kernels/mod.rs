@@ -6,7 +6,7 @@ mod code;
 mod exec;
 mod family;
 mod idle_check;
-mod load;
+pub mod load;
 mod memory;
 mod programs;
 mod shared;

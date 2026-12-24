@@ -168,19 +168,29 @@ pub fn linux_files(features: Features, files: &[File<'_>]) -> LinuxLaunch {
 }
 /// The same with an environment.
 pub fn linux_told(features: Features, files: &[File<'_>], env: &[&CStr]) -> LinuxLaunch {
+    LinuxLaunch {
+        payload: told(features, files.first().expect("a program").path, env),
+        files: files.iter().map(File::in_root).collect(),
+    }
+}
+/// What Linux is launched with, for a program that is in the image anyway, or isn't.
+pub fn linux_path(path: &CStr) -> LinuxLaunch {
+    LinuxLaunch {
+        payload: told(Features::default(), path, &[]),
+        files: Vec::new(),
+    }
+}
+fn told(features: Features, path: &CStr, env: &[&CStr]) -> Vec<u8> {
     let args = [c"it"];
     let first = First {
-        path: files.first().expect("a program").path,
+        path,
         folder: c"/",
         features,
     };
     let len = Payload::len(&first, &args, env).expect("not too much");
     let mut payload = vec![0; len];
     Payload::write(&first, &args, env, &mut payload).expect("room");
-    LinuxLaunch {
-        payload,
-        files: files.iter().map(File::in_root).collect(),
-    }
+    payload
 }
 /// With an image that has only what it needs.
 pub fn launch_linux(host: &mut Host, job: u32, stdio: [u32; 3], what: &LinuxLaunch) {

@@ -143,7 +143,7 @@ impl Texts {
     }
 }
 
-const CODE: u32 = 0x40_0000;
+pub(crate) const CODE: u32 = 0x40_0000;
 /// The program can write here.
 pub(crate) const DATA: u32 = 0x50_0000;
 pub(crate) const PAGE: usize = 4096;
@@ -162,16 +162,31 @@ pub(crate) fn file(steps: &[Step], data: &[u8]) -> Vec<u8> {
 pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8> {
     let code = code(&[steps, &[call(SYS_EXIT_GROUP, [0])]].concat());
     assert!(code.len() <= PAGE && data.len() <= in_memory);
-    let segment = |at: u32, flags, offset, len: usize, in_memory: usize| Segment {
+    let segments = [
+        segment(CODE, 5, PAGE, code.len(), PAGE),
+        segment(DATA, 6, 2 * PAGE, data.len(), in_memory),
+    ];
+    let mut pages = code;
+    pages.resize(PAGE, 0);
+    pages.extend(data);
+    pages.resize(pages.len().next_multiple_of(PAGE), 0);
+    file_of(&segments, &pages)
+}
+/// A part of a program: where it goes, what may be done there, where in the file it is, and how long it is there and in memory.
+pub(crate) fn segment(at: u32, flags: u32, offset: usize, len: usize, in_memory: usize) -> Segment {
+    Segment {
         kind: SegmentKind::LOAD,
         flags: SegmentFlags(flags),
-        offset: FileOffset(offset),
+        offset: FileOffset(offset as u64),
         address: Address(at.into()),
         physical: Address(at.into()),
         file_len: len as u64,
         memory_len: in_memory as u64,
         align: PAGE as u64,
-    };
+    }
+}
+/// A file with these parts, which begins at [`CODE`]. Its head is a page, and then come these.
+pub(crate) fn file_of(segments: &[Segment], pages: &[u8]) -> Vec<u8> {
     let header = FileHeader {
         ident: Ident::ELF64,
         kind: FileKind::FIXED,
@@ -183,21 +198,16 @@ pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8
         flags: 0,
         own_len: size_of::<FileHeader>() as u16,
         segment_len: size_of::<Segment>() as u16,
-        segment_count: 2,
+        segment_count: segments.len() as u16,
         section_len: 0,
         section_count: 0,
         section_names: 0,
     };
-    let mut file = vec![0; 2 * PAGE + data.len().next_multiple_of(PAGE)];
+    let mut file = vec![0; PAGE];
     let mut to = Writer::new(&mut file);
     to.put(&header).unwrap();
-    let segments = [
-        segment(CODE, 5, PAGE as u64, code.len(), PAGE),
-        segment(DATA, 6, 2 * PAGE as u64, data.len(), in_memory),
-    ];
-    to.put(&segments).unwrap();
-    file[PAGE..][..code.len()].copy_from_slice(&code);
-    file[2 * PAGE..][..data.len()].copy_from_slice(data);
+    segments.iter().for_each(|one| to.put(one).unwrap());
+    file.extend(pages);
     file
 }
 fn boot() -> Host {

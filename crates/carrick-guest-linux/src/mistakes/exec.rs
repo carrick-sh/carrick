@@ -1,5 +1,7 @@
 //! What can go wrong in `exec.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A folder may be run, as its mode seems to say.
+    AFolderIsRun => ["carrick-guest-linux load::tests::whoever_asks_for_no_program_goes_on" says "/folder"];
     /// Whoever asks for a file that isn't there hears of its bad list first.
     ListsBeforeTheFile => ["carrick-ladder what_an_exec_refuses" says "no file, and a bad list: -14"];
     /// The arguments are looked at before the environment, so of two bad strings the wrong one is found.

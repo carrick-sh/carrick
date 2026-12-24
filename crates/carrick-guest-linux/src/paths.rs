@@ -184,7 +184,7 @@ fn begin<S: Sys>(
     path: &Path<S>,
 ) -> Result<Place<S>, Errno> {
     // Without an image nothing is there.
-    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+    let place = me.process.paths.now(&mut cx.at);
     if path.is_absolute() && !wrong!(TheDescriptorIsAlwaysAsked) {
         return Ok(place);
     }
@@ -518,30 +518,24 @@ impl<S: Sys> Law for Place<S> {
     /// The folder is in the root. Whoever sets one has just come from there.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// Where a process is: chdir(2). `None` if its container has no image, and then no path leads anywhere.
-pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
+/// Where a process is: chdir(2).
+pub(crate) struct OfProcess<S: Sys>(Locked<Place<S>, ObjectL, S>);
 impl<S: Sys> OfProcess<S> {
     /// In the root of the image.
-    pub(crate) fn new(root: Option<Node<S>>) -> OfProcess<S> {
+    pub(crate) fn new(root: Node<S>) -> OfProcess<S> {
         let folder = root.clone();
-        let place = root
-            .zip(folder)
-            .map(|(root, folder)| Place { root, folder });
-        OfProcess(place.map(Locked::new))
+        OfProcess(Locked::new(Place { root, folder }))
     }
     /// For a child: fork(2). It goes its own ways from then on.
     pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> OfProcess<S> {
-        OfProcess(self.now(at).map(Locked::new))
+        OfProcess(Locked::new(self.now(at)))
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
-    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Option<Place<S>> {
-        let place = self.0.as_ref()?;
-        Some(place.with(at, |now, _| now.clone()))
+    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Place<S> {
+        self.0.with(at, |now, _| now.clone())
     }
     pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Node<S>) {
-        if let Some(place) = &self.0 {
-            place.with(at, |now, _| now.folder = folder)
-        }
+        self.0.with(at, |now, _| now.folder = folder)
     }
 }
 

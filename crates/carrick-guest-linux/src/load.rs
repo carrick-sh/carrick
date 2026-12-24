@@ -255,6 +255,9 @@ fn put_part<S: Sys>(
         };
         let mapped = Mapped::Private(Some(source));
         map_part(space, by, shown, rights, mapped)?;
+        if wrong!(TextIsCopied) && rights.is_some() {
+            copies_each_page(space, by, shown, rights)?
+        }
         // On Linux too the rest shows the file if the program can't write there.
         if part.has_zeros && may_write(rights) && !wrong!(TheRestOfAPageStays) {
             clear(space, by, end, shown.end())?
@@ -264,6 +267,26 @@ fn put_part<S: Sys>(
         map_part(space, by, zeros, rights, Mapped::Private(None))?
     }
     Ok(())
+}
+/// The mistake `TextIsCopied`: somebody writes to each page what is there, so each is the program's own.
+fn copies_each_page<S: Sys>(
+    space: &Space<S>,
+    by: &mut impl Loader<S>,
+    pages: VaRange,
+    rights: Option<Rights>,
+) -> Result<(), StartError> {
+    allow(space, by, pages, Some(WRITE))?;
+    for page in (pages.start.get()..pages.end()).step_by(PAGE) {
+        #[expect(clippy::disallowed_methods, reason = "a page that is mapped")]
+        let first = UserRange::new(page, 1).ok_or(StartError::BadProgram)?;
+        let mut byte = [0];
+        by.with(|at, me| {
+            Transfer::new(space, first).get(at, me, &Racy::of(&mut byte))?;
+            Transfer::new(space, first).put_bytes(at, me, &byte)
+        })
+        .map_err(no_page)?
+    }
+    allow(space, by, pages, rights)
 }
 /// Whoever writes gets a page of its own, and the file stays.
 const ALL: Rights = Rights {
@@ -507,3 +530,6 @@ fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
     let start = UserVa::new(below.get().checked_add(apart.checked_mul(PAGE)? as u64)?)?;
     Some(VaRange { start, pages })
 }
+
+#[cfg(test)]
+mod tests;
