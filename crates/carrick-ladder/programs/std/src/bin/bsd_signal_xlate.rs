@@ -100,7 +100,7 @@ fn main() {
 
         must(libc::close(pipefd[1]));
         let mut ready = [0u8; 1];
-        let ready_read = libc::read(pipefd[0], ready.as_mut_ptr().cast(), 1);
+        let ready_read = must(libc::read(pipefd[0], ready.as_mut_ptr().cast(), 1));
         must(libc::close(pipefd[0]));
 
         let child_ready = ready_read == 1 && ready[0] == 1;
