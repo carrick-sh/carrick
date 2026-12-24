@@ -524,6 +524,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 
 ```rust
 pub trait ThreadRole<A: Arch>: Send + Sync {
+    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // only on a launch's first thread
     fn syscall(&self, cx: &mut Cx<A>, imm: u16);
     fn trouble(&self, cx: &mut Cx<A>, t: Trouble);  // a fault the core couldn't resolve
     fn attention(&self, cx: &mut Cx<A>, bits: Alerts);
@@ -538,7 +539,6 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
 pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
-    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Ref<Bytes>, pub stdio: [Option<Ref<Stream>>; 3] }

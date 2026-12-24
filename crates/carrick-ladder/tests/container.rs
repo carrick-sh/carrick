@@ -178,6 +178,14 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         }
         Ok(roles)
     }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
+}
+impl<S: Sys> Pooled for Member<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> ThreadRole<S> for Member<S> {
     /// Only the enders have code that makes a call. Whoever has an output stops once, and is in trouble after that.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let Some(n) = what.payload.first() else {
@@ -189,14 +197,6 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         let (_, at) = ENDERS[usize::from(*n)];
         load_code(cx, &code(&[Step::Load(at), Step::Call([0; 3])]))
     }
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
-    }
-}
-impl<S: Sys> Pooled for Member<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
-}
-impl<S: Sys> ThreadRole<S> for Member<S> {
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let Does::Ends(why) = self.does else {
             unreachable!("nobody else has code")

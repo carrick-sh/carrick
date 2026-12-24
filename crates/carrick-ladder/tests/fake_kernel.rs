@@ -170,9 +170,6 @@ impl Personality<Machine> for Hosted {
             thread: as_dyn!(thread, dyn ThreadRole<Machine>),
         })
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        (test().program)(cx, what.payload[0])
-    }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         (test().audit)();
         Ok(())
@@ -183,6 +180,9 @@ impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
+    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
+        (test().program)(cx, what.payload[0])
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         (test().call)(cx)
     }
