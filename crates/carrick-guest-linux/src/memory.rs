@@ -11,7 +11,7 @@ use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    NewRights, PageSize, Stretch,
+    NewRights, PageSize, Rlimit, Stretch,
 };
 use carrick_mem::{Allowed, MapError, Mapped, Mappings, Mark, NewMapping, Part, Space, Sys};
 use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever};
@@ -121,6 +121,137 @@ fn refused(why: MapError) -> Early {
     }
 }
 
+/// How much a process may have mapped, and how much of that may be data: `RLIMIT_AS` and `RLIMIT_DATA` in getrlimit(2). What counts
+/// is in the record of `prlimit64-memory`.
+#[derive(Clone, Copy, Debug)]
+pub struct Most {
+    addresses: Limit,
+    data: Limit,
+    /// Only for how long the heap is.
+    heap: Limit,
+}
+impl Most {
+    pub const ANYTHING: Most = Most {
+        addresses: Limit::INFINITY,
+        data: Limit::INFINITY,
+        heap: Limit::INFINITY,
+    };
+    pub fn of(addresses: Rlimit, data: Rlimit) -> Most {
+        // The page doesn't say that 0 is no limit of its own, and that then the hard one holds *(record)*.
+        let none = data.soft == Limit(0) && !wrong!(NoDataIsNone);
+        Most {
+            addresses: addresses.soft,
+            data: if none { data.hard } else { data.soft },
+            heap: data.soft,
+        }
+    }
+}
+/// Whether so many pages are within a limit.
+fn is_within(has: Pages, more: Pages, most: Limit) -> bool {
+    Pages(has.0.saturating_add(more.0)).bytes() <= most.0
+}
+/// Whether these count as data: private pages that can be written, but not a stack.
+fn is_data(rights: Option<Rights>, kept: Kept) -> bool {
+    rights.is_some_and(|rights| rights.write) && (!kept.grows_down || wrong!(AStackIsData))
+}
+/// What a process has, as its limits count it.
+struct Has {
+    addresses: Pages,
+    data: Pages,
+    /// So many of its pages lie in the range that somebody has asked about.
+    there: Pages,
+}
+impl Has {
+    /// It goes over every mapping. So whoever asks for a process without limits doesn't do it.
+    fn of<S: Sys>(
+        all: &Mappings<'_, S>,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+        range: VaRange,
+    ) -> Has {
+        let stack = begin_of_the_stack(all, at, me);
+        let mut has = Has {
+            addresses: Pages(0),
+            data: Pages(0),
+            there: Pages(0),
+        };
+        let add = |to: &mut Pages, pages: Pages| to.0 = to.0.saturating_add(pages.0);
+        all.find(at, me, |part| {
+            let (kept, mut its) = (Kept::of(part), part.range);
+            if kept.grows_down {
+                its = VaRange::up_to(its.start.max(stack), its.end())
+            }
+            add(&mut has.addresses, its.pages);
+            if is_data(part.rights, kept) {
+                add(&mut has.data, its.pages)
+            }
+            let start = its.start.max(range.start);
+            let there = VaRange::up_to(start, its.end().min(range.end()));
+            add(&mut has.there, there.pages);
+            false
+        });
+        has
+    }
+    /// So many of them, which it has already, can be written from now on. Says whether they may.
+    ///
+    /// If the process also has so many addresses that it couldn't map them once more, Linux doesn't refuse it *(record)*.
+    fn may_be_data(&mut self, pages: Pages, most: Most) -> bool {
+        let may = is_within(self.data, pages, most.data)
+            || !is_within(self.addresses, pages, most.addresses);
+        self.data.0 = self.data.0.saturating_add(pages.0);
+        may || wrong!(OnlyNewDataCounts)
+    }
+}
+/// On Linux a stack begins short, with 32 pages that nobody has touched yet, and grows down to each page that somebody touches.
+/// Ours has all its addresses from the start. So this says where Linux's would begin by now. If there is no stack, it's
+/// anywhere.
+fn begin_of_the_stack<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+) -> UserVa {
+    const AT_FIRST: u64 = Pages(33).bytes();
+    let mut whole: Option<VaRange> = None;
+    all.find(at, me, |part| {
+        if Kept::of(part).grows_down {
+            let start = whole.map_or(part.range.start, |whole| whole.start);
+            whole = Some(VaRange::up_to(start, part.range.end()))
+        }
+        false
+    });
+    let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) else {
+        return UserVa::LOWEST;
+    };
+    let touched = all.lowest_page(at, me, whole);
+    let at_first = UserVa::new(whole.end().saturating_sub(AT_FIRST));
+    let least = at_first.unwrap_or(whole.start);
+    touched.map_or(least, |touched| touched.min(least))
+}
+/// Whether the process may have a new mapping there, or it's ENOMEM.
+///
+/// What gives way to it doesn't count any more. On Linux that is so for the data even if nobody could write there: a program can
+/// get more of that than it may have, if it maps it in the place of something else *(record)*.
+fn may_map<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    range: VaRange,
+    rights: Option<Rights>,
+) -> bool {
+    if (most.addresses, most.data) == (Limit::INFINITY, Limit::INFINITY) {
+        return true;
+    }
+    let has = Has::of(all, at, me, range);
+    let mut more = range.pages;
+    if !wrong!(WhatGivesWayStillCounts) {
+        more.0 = more.0.saturating_sub(has.there.0)
+    }
+    let is_data = is_data(rights, Kept::from(Promise::NotYet));
+    is_within(has.addresses, more, most.addresses)
+        && (!is_data || is_within(has.data, more, most.data))
+}
+
 /// What a program may do with its heap.
 const HEAP: Rights = Rights {
     write: true,
@@ -146,11 +277,15 @@ pub fn begin_heap<S: Sys, H: MayWaitForever>(
 /// New pages are zeros and may be written. They need as many free places and one more, so that nobody runs from the heap into
 /// another mapping. Whatever is mapped behind a new end is gone, whoever mapped it. But if nothing is there, the end stays. So it
 /// is on Linux.
+///
+/// It also stays if the heap is longer than `most` allows, even if it wouldn't grow. Linux adds what the program's file has for
+/// its data to that: docs/linux.md.
 pub fn move_heap<S: Sys, H: MayWaitForever>(
     space: &Space<S>,
     at: &mut At<'_, H>,
     me: &Current<'_, S>,
     to: Option<UserVa>,
+    most: Most,
 ) -> Result<UserVa, Killed> {
     space.change(at, me, |all, at| {
         let [start, end] = must(
@@ -160,7 +295,11 @@ pub fn move_heap<S: Sys, H: MayWaitForever>(
         let Some(to) = to.filter(|to| *to >= start) else {
             return Ok(end);
         };
-        match fit_heap(all, at, me, end, to) {
+        if to.get().saturating_sub(start.get()) > most.heap.0 && !wrong!(AHeapOnlyGrowsIntoItsLimit)
+        {
+            return Ok(end);
+        }
+        match fit_heap(all, at, me, end, to, most) {
             Ok(()) => {
                 *all.notes = Some([start, to]);
                 Ok(to)
@@ -176,6 +315,7 @@ fn fit_heap<S: Sys>(
     me: &Current<'_, S>,
     end: UserVa,
     to: UserVa,
+    most: Most,
 ) -> Result<(), MapError> {
     // The bytes that the heap still has in its last page stay.
     let up = |va: UserVa| {
@@ -193,6 +333,9 @@ fn fit_heap<S: Sys>(
         }
         if free.end() > UserVa::END || all.first_in(at, me, free).is_some() {
             return Err(MapError::Refused);
+        }
+        if !may_map(all, at, me, most, range, Some(HEAP)) {
+            return Err(MapError::NoMemory);
         }
         let promise = Promise::NotYet.opens::<S>(range.pages);
         let new = NewMapping {
@@ -218,10 +361,12 @@ arguments! {
 /// brk(2), "C library/kernel differences": it answers where the heap ends now, whether or not that has changed.
 pub(crate) fn brk<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: BrkArgs,
 ) -> Result<UserVa, Early> {
-    Ok(move_heap(&cx.space, &mut cx.at, &cx.me, args.end.read())?)
+    let most = me.process.start.memory(&mut cx.at);
+    let to = args.end.read();
+    Ok(move_heap(&cx.space, &mut cx.at, &cx.me, to, most)?)
 }
 arguments! {
     pub(crate) struct MmapArgs<C: Cpu> {
@@ -239,7 +384,7 @@ arguments! {
 /// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
 /// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
 /// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
-/// and last whether there is memory.
+/// and last whether the process may have so much, and whether there is memory.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -274,7 +419,8 @@ where
         }
     };
     let MapRights(rights) = args.rights.read();
-    let most = me.process.start.locked_memory(&mut cx.at);
+    let locked = me.process.start.locked_memory(&mut cx.at);
+    let most = me.process.start.memory(&mut cx.at);
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
         let range = match wanted {
@@ -289,7 +435,7 @@ where
             Some(_) | None => all.gap(at, who, pages).ok_or(Errno::ENOMEM)?,
         };
         if flags.is_locked() {
-            may_lock(pages, most)?
+            may_lock(pages, locked)?
         }
         match flags.kind().ok_or(Errno::EINVAL)? {
             MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
@@ -305,6 +451,9 @@ where
             } else {
                 Errno::ENOMEM.into()
             });
+        }
+        if !may_map(all, at, who, most, range, rights) {
+            return Err(Errno::ENOMEM.into());
         }
         let mut promise = if flags.is_unreserved() {
             Promise::Waived
@@ -416,11 +565,11 @@ arguments! {
 }
 /// mprotect(2). Linux's order: an address inside a page and rights that contradict each other (EINVAL), nothing to do (0), a
 /// length that wraps around (ENOMEM), rights that nobody knows (EINVAL). Then it goes from page to page, and all that can
-/// stop it is ENOMEM: a hole, the end of the user half, or more to write to than there is memory. What came before that has
-/// its new rights.
+/// stop it is ENOMEM: a hole, the end of the user half, or more to write to than there is memory or than the process may have.
+/// What came before that has its new rights.
 pub(crate) fn mprotect<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: MprotectArgs<CpuOf<S>>,
 ) -> Result<(), Early>
 where
@@ -443,20 +592,28 @@ where
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
-    let me = &cx.me;
-    cx.space.change(&mut cx.at, me, |all, at| {
+    let most = me.process.start.memory(&mut cx.at);
+    let who = &cx.me;
+    cx.space.change(&mut cx.at, who, |all, at| {
         let (range, rights) = match rights {
             NewRights::These(rights) => (range, rights),
-            NewRights::GrowsDown(rights) => (and_all_below(all, at, me, range)?, rights),
+            NewRights::GrowsDown(rights) => (and_all_below(all, at, who, range)?, rights),
             NewRights::GrowsUp => {
-                let first = all.first_in(at, me, range);
+                let first = all.first_in(at, who, range);
                 let there = first.is_some_and(|part| part.range.start == range.start);
                 return Err(if there { Errno::EINVAL } else { Errno::ENOMEM }.into());
             }
             NewRights::Unknown | NewRights::BothWays => return Err(Errno::EINVAL.into()),
         };
+        let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
         let says = |part: &Part| {
             let mut kept = Kept::of(part);
+            if let Some(has) = &mut has
+                && is_data(rights, kept)
+                && !is_data(part.rights, kept)
+            {
+                has.may_be_data(part.range.pages, most).then_some(())?
+            }
             kept.promise = if rights.is_some_and(|rights| rights.write) {
                 kept.promise.opens::<S>(part.range.pages)?
             } else {
@@ -467,7 +624,7 @@ where
                 mark: kept.mark(),
             })
         };
-        match all.protect(at, me, range, says) {
+        match all.protect(at, who, range, says) {
             Err(MapError::Killed(why)) => return Err(why.into()),
             Err(MapError::NoMemory | MapError::Refused) => return Err(Errno::ENOMEM.into()),
             Ok(()) => {}

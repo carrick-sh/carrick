@@ -6,7 +6,7 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
 use carrick_bare::{AtLeast, Meeting};
-use carrick_guest_linux::{begin_heap, move_heap};
+use carrick_guest_linux::{Most, begin_heap, move_heap};
 use carrick_ladder::{
     one_each::{Cpu, OneEach, Place},
     toy::allow,
@@ -1396,7 +1396,7 @@ fn places_that_come_and_go(cx: &mut Cx) {
 }
 /// How many bytes the heap has once its end has been asked to be there.
 fn end_of_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
-    let end = move_heap(space, &mut cx.at, &cx.me, Some(to));
+    let end = move_heap(space, &mut cx.at, &cx.me, Some(to), Most::ANYTHING);
     end.expect("nobody kills it").get() - start.get()
 }
 /// The end goes anywhere, and the program takes pages of its heap away, maps others there and changes their rights.

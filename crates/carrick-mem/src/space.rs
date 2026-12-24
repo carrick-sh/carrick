@@ -527,6 +527,14 @@ impl<S: Sys> Front<S> {
     fn block_from(&self, nr: BlockNr) -> Option<BlockNr> {
         self.blocks.starting_at(&nr).map(|(nr, _)| *nr)
     }
+    /// The first page that is there, from the start of this range on.
+    fn lowest(&self, range: VaRange) -> Option<UserVa> {
+        let mut turns = Turns(Some(range));
+        let is_there = |va: &UserVa| self.slot(*va).frame().is_some();
+        iter::from_fn(|| turns.next(self))
+            .flat_map(each_page)
+            .find(is_there)
+    }
     fn add(&mut self, nr: BlockNr, NewBlock(room, block): NewBlock<S>) {
         let old = self.blocks.insert(room, nr, block);
         check(old.is_none(), "PAGE: a block takes the place of another")
@@ -1502,6 +1510,19 @@ impl<S: Sys> Mappings<'_, S> {
             let mut all = layout.each().map(|(start, mapping)| mapping.part(start));
             all.find(|part| like(part))
         })
+    }
+    /// The lowest page of `range` that the space has: somebody has touched it, or had before a fork. It looks at each page below
+    /// that, but not where nobody has touched any of 2 MiB.
+    pub fn lowest_page(
+        &self,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+        range: VaRange,
+    ) -> Option<UserVa> {
+        let space = self.space;
+        space
+            .layout
+            .read(at, me, |layout, _| layout.front.lowest(range))
     }
     /// Whatever was in `range` is gone, and this is there. It takes addresses, and no memory for pages: each comes with its
     /// first touch, and is all zeros.

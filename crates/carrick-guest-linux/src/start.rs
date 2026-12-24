@@ -6,6 +6,7 @@ use crate::{
     args::not_copied,
     arguments,
     linux::{Early, LinuxThread},
+    memory::Most,
     process,
     write::split,
 };
@@ -40,6 +41,14 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
         let limits = self.limits.with(at, |all, _| all.0);
         limits.of(Resource::LockedMemory).soft
+    }
+    /// How much memory it may have.
+    pub(crate) fn memory(&self, at: &mut At<'_, Top>) -> Most {
+        let limits = self.limits.with(at, |all, _| all.0);
+        if wrong!(MemoryHasNoLimit) {
+            return Most::ANYTHING;
+        }
+        Most::of(limits.of(Resource::AddressSpace), limits.of(Resource::Data))
     }
     /// For a child: getrlimit(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
@@ -290,10 +299,10 @@ fn is_the_caller<S: Sys>(me: &LinuxThread<S>, who: Option<Tid>) -> Result<(), Ea
 /// here.
 fn nobody_holds_it(what: Resource) -> bool {
     match what {
-        // Nobody counts a process's memory, its time or its children yet.
-        Resource::Cpu | Resource::Data | Resource::Processes | Resource::AddressSpace => {
-            !wrong!(ALimitThatNobodyHolds)
-        }
+        // Nobody counts a process's time or its children yet.
+        Resource::Cpu | Resource::Processes => !wrong!(ALimitThatNobodyHolds),
+        // `memory` goes by them.
+        Resource::Data | Resource::AddressSpace => false,
         // For the next program, as on Linux. This one has its stack already, and that stays as long as it is.
         Resource::Stack => false,
         // `descriptors` goes by it.
