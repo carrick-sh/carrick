@@ -320,29 +320,27 @@ extern "C" fn worker_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
         if !reserve_base.is_null() {
             let res_w = (rng.next_u32() as usize) % (reserve_size / WINDOW_SIZE);
             let res_addr = unsafe { reserve_base.add(res_w * WINDOW_SIZE) };
-            let rc = unsafe {
-                libc::mprotect(
+            unsafe {
+                must(libc::mprotect(
                     res_addr as *mut libc::c_void,
                     WINDOW_SIZE,
                     libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
-            if rc == 0 {
-                // Touch chunk 1 (offset 16 KiB) first
-                let p_chunk1 = unsafe { res_addr.add(COMPOUND_SIZE) as *mut u64 };
-                let c1 = canary(p_chunk1 as usize, iter);
-                unsafe { p_chunk1.write_volatile(c1) };
+                ));
+            }
+            // Touch chunk 1 (offset 16 KiB) first
+            let p_chunk1 = unsafe { res_addr.add(COMPOUND_SIZE) as *mut u64 };
+            let c1 = canary(p_chunk1 as usize, iter);
+            unsafe { p_chunk1.write_volatile(c1) };
 
-                // Then touch chunk 0 (offset 0)
-                let p_chunk0 = res_addr as *mut u64;
-                let c0 = canary(p_chunk0 as usize, iter);
-                unsafe { p_chunk0.write_volatile(c0) };
+            // Then touch chunk 0 (offset 0)
+            let p_chunk0 = res_addr as *mut u64;
+            let c0 = canary(p_chunk0 as usize, iter);
+            unsafe { p_chunk0.write_volatile(c0) };
 
-                // Verify chunk 1 was not wiped by chunk 0's fault window
-                let read1 = unsafe { p_chunk1.read_volatile() };
-                if read1 != c1 {
-                    PATTERN_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-                }
+            // Verify chunk 1 was not wiped by chunk 0's fault window
+            let read1 = unsafe { p_chunk1.read_volatile() };
+            if read1 != c1 {
+                PATTERN_MISMATCHES.fetch_add(1, Ordering::Relaxed);
             }
         }
 

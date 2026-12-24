@@ -1,10 +1,10 @@
-//! Many processes at once: a parent has eight children that live at the same time, each blocked in `pause(2)`, and then ends
-//! and reaps them all.
+//! Many processes at once: a parent has eight children that live at the same time. Each says that it runs, and then waits in
+//! `pause(2)`. The parent ends and reaps them all.
 //!
 //!   * ladder_forked_all: all forks succeeded
 //!   * ladder_reaped_all: every forked child was SIGKILLed and reaped
 
-use conformance_probes::{errno, report};
+use conformance_probes::{errno, pipe2, report};
 use slice5::must;
 
 #[path = "../slice5/mod.rs"]
@@ -12,26 +12,14 @@ mod slice5;
 
 const CHILDREN: usize = 8;
 
-/// Comes back when the child sleeps, and a child here does that only in `pause`. Its state is the letter behind its name,
-/// says proc_pid_stat(5).
-fn until_it_sleeps(pid: i32) {
-    loop {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("a child's state");
-        let (_, behind) = stat.rsplit_once(") ").expect("the name is in brackets");
-        match behind.as_bytes()[0] {
-            b'S' => return,
-            b'Z' | b'X' => panic!("a child has ended by itself"),
-            _ => {}
-        }
-    }
-}
-
 fn main() {
     let mut pids: Vec<i32> = Vec::with_capacity(CHILDREN);
     unsafe {
+        let (hears, says) = pipe2();
         for _ in 0..CHILDREN {
             let pid = must(libc::fork());
             if pid == 0 {
+                must(libc::write(says, b"I".as_ptr().cast(), 1));
                 while libc::pause() == -1 && errno() == libc::EINTR {}
                 libc::_exit(1);
             }
@@ -41,8 +29,12 @@ fn main() {
             pids.push(pid);
         }
         let forked = pids.len();
-        for &pid in &pids {
-            until_it_sleeps(pid);
+        // Each says that it runs. Whether it sleeps in `pause` by then, or is still on its way there, SIGKILL has to end it.
+        must(libc::close(says));
+        for _ in &pids {
+            let mut byte = 0u8;
+            let here = must(libc::read(hears, (&raw mut byte).cast(), 1));
+            assert_eq!(here, 1, "a child has ended by itself");
         }
         for &pid in &pids {
             must(libc::kill(pid, libc::SIGKILL));
