@@ -12,6 +12,9 @@ pub struct Hoard<S: Sys> {
     stacks: Array<KernelStack, S>,
     /// Pieces of the heap, 64 bytes long, 128, and so on up to a page.
     pieces: [Array<Bytes<S>, S>; SIZES],
+    /// The first one of a page whose others are spare. Without it, the heap would give the page back, and that's a free
+    /// frame.
+    firsts: Array<Bytes<S>, S>,
 }
 /// So many frames that a hoard leaves.
 #[derive(Clone, Copy, Debug)]
@@ -34,14 +37,16 @@ impl<S: Sys> Hoard<S> {
             between: Array::new(),
             stacks: Array::new(),
             pieces: [const { Array::new() }; SIZES],
+            firsts: Array::new(),
         };
         let frames = (ram / PAGE as u64) as usize;
         for all in [&mut all.frames, &mut all.between] {
             all.reserve(at, frames).expect("room for the frames")
         }
         all.stacks.reserve(at, 64).expect("room for the stacks");
-        // Each time that somebody runs short of one size, the heap may cut one more page for it, and that stays cut. So a test
-        // that goes on for long needs a larger machine.
+        all.firsts.reserve(at, frames).expect("room for the firsts");
+        // Each time that somebody runs short of one size, the heap may cut one more page for it, and the hoard keeps what it
+        // finds of that. So a test that goes on for long needs a larger machine.
         for pieces in &mut all.pieces {
             let room = pieces.reserve(at, frames.max(8_192));
             room.expect("room for the pieces")
@@ -61,13 +66,7 @@ impl<S: Sys> Hoard<S> {
     ) {
         static ZEROS: [u8; PAGE] = [0; PAGE];
         let memory = S::memory();
-        drain_here::<S>(&mut at.lend());
-        while let Ok(frame) = memory.frames.take(at) {
-            self.frames
-                .push(frame)
-                .ok()
-                .expect("no more than there are")
-        }
+        self.take_frames(at);
         // Without a frame, nobody can make a new stack or a new piece.
         while stacks.is_some()
             && let Ok(stack) = memory.stacks.take(at)
@@ -79,8 +78,20 @@ impl<S: Sys> Hoard<S> {
                 pieces.push(piece).ok().expect("room")
             }
             let few = short.filter(|short| short.0 == size);
-            (0..few.map_or(ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
+            let mut left = few.map_or(ENOUGH, |short| short.1);
+            while left > 0
+                && let Some(piece) = pieces.pop()
+            {
+                if 64 << size < PAGE && piece.as_ptr().addr().is_multiple_of(PAGE) {
+                    self.firsts.push(piece).ok().expect("room")
+                } else {
+                    drop(piece);
+                    left -= 1
+                }
+            }
         }
+        // Of those that are a page long, the heap keeps a few.
+        self.take_frames(at);
         let (frames, each) = match frames {
             Free::Apart(frames) => (frames, 2),
             Free::SideBySide(frames) => (frames, 1),
@@ -102,6 +113,14 @@ impl<S: Sys> Hoard<S> {
             )
         }
         drain_here::<S>(&mut at.lend())
+    }
+    /// All that are free, also those that are on their way back.
+    fn take_frames(&mut self, at: &mut At<'_, Top>) {
+        drain_here::<S>(&mut at.lend());
+        while let Ok(frame) = S::memory().frames.take(at) {
+            let full = self.frames.push(frame);
+            full.ok().expect("no more than there are")
+        }
     }
     /// A stack doesn't go back by itself.
     pub fn give_back(mut self, at: &mut At<'_, Top>) {

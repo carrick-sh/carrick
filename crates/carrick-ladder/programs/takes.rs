@@ -1,0 +1,143 @@
+#![no_std]
+#![no_main]
+
+//! `takes PIPES`: opens so many pipes, or as many as it gets, and then has children until a fork finds no memory. None of them
+//! ends by itself, and each has all the pipes too. Then it says `taken`, and waits for ever.
+//!
+//! All that is done by a child of process 1, because whoever finds no memory for a page is ended (`docs/linux.md`). Process 1
+//! touches nothing new meanwhile, so it is still there.
+
+use core::{arch::asm, ffi::CStr, panic::PanicInfo};
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    exit(99)
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".globl _start",
+    "_start:",
+    "mov rdi, rsp",
+    "call {main}",
+    main = sym main,
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".globl _start",
+    "_start:",
+    "mov x0, sp",
+    "bl {main}",
+    main = sym main,
+);
+
+/// The number of each call on x86-64 and on arm64: syscalls(2).
+const fn number(x86: u64, arm: u64) -> u64 {
+    if cfg!(target_arch = "x86_64") {
+        x86
+    } else {
+        arm
+    }
+}
+const READ: u64 = number(0, 63);
+const WRITE: u64 = number(1, 64);
+const CLONE: u64 = number(56, 220);
+const WAIT4: u64 = number(61, 260);
+const EXIT_GROUP: u64 = number(231, 94);
+const PIPE2: u64 = number(293, 59);
+
+/// What isn't given is 0.
+fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
+    let arg = |which: usize| args.get(which).copied().unwrap_or(0);
+    let answer;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: each caller below gives it memory of its own.
+    unsafe {
+        asm!("syscall", inlateout("rax") n => answer, in("rdi") arg(0), in("rsi") arg(1), in("rdx") arg(2),
+            in("r10") arg(3), in("r8") arg(4), in("r9") arg(5), lateout("rcx") _, lateout("r11") _)
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: each caller below gives it memory of its own.
+    unsafe {
+        asm!("svc #0", in("x8") n, inlateout("x0") arg(0) => answer, in("x1") arg(1), in("x2") arg(2),
+            in("x3") arg(3), in("x4") arg(4), in("x5") arg(5))
+    }
+    answer
+}
+fn exit(code: u64) -> ! {
+    call(EXIT_GROUP, [code]);
+    loop {}
+}
+/// Its answer, or this program ends with 1.
+fn must(answer: i64) -> u64 {
+    if answer < 0 {
+        exit(1)
+    }
+    answer as u64
+}
+/// All that `fork` asks of `clone`: a signal when the child ends.
+const SIGCHLD: u64 = 17;
+/// What Linux calls these: errno(3).
+const ENOMEM: i64 = -12;
+const EMFILE: i64 = -24;
+/// Its reading end and its writing end, or why there is none.
+fn pipe() -> Result<[u64; 2], i64> {
+    let mut ends = [0u32; 2];
+    match call(PIPE2, [ends.as_mut_ptr() as u64]) {
+        0 => Ok(ends.map(u64::from)),
+        why => Err(why),
+    }
+}
+/// Nobody ever writes there, and everybody could.
+fn sleep(gate: u64) -> ! {
+    let mut byte = 0u8;
+    call(READ, [gate, &raw mut byte as u64, 1]);
+    exit(5)
+}
+/// It ends with 0 once there is nothing left.
+fn take(gate: u64, pipes: u64) -> ! {
+    for _ in 0..pipes {
+        match pipe() {
+            Ok(_) => {}
+            Err(ENOMEM | EMFILE) => break,
+            Err(_) => exit(3),
+        }
+    }
+    loop {
+        match call(CLONE, [SIGCHLD]) {
+            0 => sleep(gate),
+            ENOMEM => exit(0),
+            why if why < 0 => exit(4),
+            _ => {}
+        }
+    }
+}
+
+extern "C" fn main(stack: *const u64) -> ! {
+    // SAFETY: that's how a program's first stack is: how many arguments, a pointer to each, and then a null pointer.
+    let pipes = unsafe {
+        if *stack != 2 {
+            exit(2)
+        }
+        CStr::from_ptr(*stack.add(2) as *const _).to_bytes()
+    };
+    let pipes = pipes
+        .iter()
+        .fold(0, |all, digit| 10 * all + u64::from(digit - b'0'));
+    let Ok([gate, _]) = pipe() else { exit(1) };
+    let taker = must(call(CLONE, [SIGCHLD]));
+    if taker == 0 {
+        take(gate, pipes)
+    }
+    let mut status = 0u32;
+    must(call(WAIT4, [taker, &raw mut status as u64]));
+    // Or it was itself the one that found no memory for a page, and SIGKILL has ended it.
+    if status != 0 && status != 9 {
+        exit(u64::from(status >> 8))
+    }
+    let said = b"taken\n";
+    if call(WRITE, [1, said.as_ptr() as u64, said.len() as u64]) != said.len() as i64 {
+        exit(1)
+    }
+    sleep(gate)
+}

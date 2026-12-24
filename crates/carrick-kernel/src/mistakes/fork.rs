@@ -24,13 +24,6 @@ carrick_wire::mistakes! {
             says "a process was ended, and its thread hasn't heard of it",
         "carrick-kernel model::forks::one::the_first_one_leaves"
             says "a process was ended, and its thread hasn't heard of it"];
-    /// A child is there, and its family hears of it only in the next hold of its lock. This is planted in the model's own small
-    /// family, `model/family.rs`, which ships nowhere. It moves to Linux's `family.rs` once the model runs that one (#4636).
-    FamilyHearsLater => [
-        "carrick-kernel model::forks::many::a_kill_of_everybody"
-            says "1 children, and so many made a step",
-        "carrick-kernel model::forks::one::a_kill_of_everybody"
-            says "1 children, and so many made a step"];
     /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
     CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];
