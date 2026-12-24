@@ -54,6 +54,10 @@ impl Shared {
     }
 }
 
+/// So many rounds of `every_instruction_ends_in_the_kernel` run all of them once. In one round, a slow CPU would have
+/// nothing to count for a long time.
+pub const ODD_PARTS: u32 = 64;
+
 /// The memory that `every_instruction_ends_in_the_kernel` gives to its program. It is RAM, so nothing that the program does
 /// with it is for the host.
 pub fn odd_memory(ram: Frame) -> Frame {

@@ -250,7 +250,11 @@ impl Space {
     /// Puts code at `at`, `times` over, where programs may run it and not write it. Returns the
     /// address after it, where more can follow.
     pub fn map_code(&self, at: u64, code: &[u8], times: u64) -> u64 {
-        let mut left = (0..times).flat_map(|_| code).peekable();
+        self.map_code_bytes(at, (0..times).flat_map(|_| code).copied())
+    }
+    /// The same for code that is nowhere as a whole. Each page is published once.
+    pub fn map_code_bytes(&self, at: u64, code: impl Iterator<Item = u8>) -> u64 {
+        let mut left = code.peekable();
         let mut to = at;
         while left.peek().is_some() {
             let page = match Pte::decode(self.entry(user(to)).load(Acquire)) {
@@ -258,7 +262,7 @@ impl Space {
                 Entry::Absent | Entry::Table(_) => new_frame(),
             };
             let (start, skip) = (to, to as usize % PAGE);
-            for &byte in left.by_ref().take(PAGE - skip) {
+            for byte in left.by_ref().take(PAGE - skip) {
                 // SAFETY: inside the frame, and no program runs it yet.
                 unsafe { A::window(page).add(to as usize % PAGE).write(byte) };
                 to += 1;

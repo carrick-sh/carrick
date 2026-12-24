@@ -1,6 +1,7 @@
 //! Whatever a program runs, it goes on after that, or the kernel hears of a fault. It never leaves the machine.
 use crate::support::*;
 use carrick_arch::*;
+use carrick_bare::ODD_PARTS;
 use programs::{ODD_COUNT, ODD_SLOT, odd_code};
 
 const CODE: u64 = 0x4000_0000;
@@ -8,8 +9,9 @@ const DATA: u64 = 0x60_0000;
 /// Longer than any of them needs, except those that wait for an interrupt.
 const WAITS: u64 = 1_000_000;
 
-/// Each with all registers 0, then with a place in memory, then with all their bits. `out[cpu]` has the last one's
-/// first bytes: if it stops the machine, only the host can say which one it was.
+/// In each round one of [`ODD_PARTS`]. Each instruction runs with all registers 0, then with a place in memory, then with
+/// all their bits. `out[cpu]` has the last one's first bytes: if it stops the machine, only the host can say which one it
+/// was.
 pub fn ends_in_the_kernel(cx: &mut Cx) {
     let space = Space::new();
     let data = Rights {
@@ -17,15 +19,16 @@ pub fn ends_in_the_kernel(cx: &mut Cx) {
         execute: false,
     };
     space.map(DATA, carrick_bare::odd_memory(new_frame()), data);
-    for n in 0..ODD_COUNT {
+    let all = (0..ODD_COUNT).flat_map(|n| {
         let mut slot = [0; ODD_SLOT];
         odd_code(n, &mut slot);
-        space.map_code(CODE + (n * ODD_SLOT) as u64, &slot, 1);
-    }
+        slot
+    });
+    space.map_code_bytes(CODE, all);
     space.activate();
 
-    for round in 1..=cx.rounds() {
-        for n in 0..ODD_COUNT {
+    for round in 0..cx.rounds() {
+        for n in ((round % ODD_PARTS) as usize..ODD_COUNT).step_by(ODD_PARTS as usize) {
             let mut code = [0; ODD_SLOT];
             let len = odd_code(n, &mut code) as u64;
             let name = code
@@ -49,7 +52,7 @@ pub fn ends_in_the_kernel(cx: &mut Cx) {
                 );
             }
         }
-        cx.record_done(round);
+        cx.record_done(round + 1);
     }
 }
 /// Some of them wait for an interrupt, so there is one.

@@ -1,8 +1,8 @@
 //! The bare guest on x86-64 KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_bare::{
-    End, GUEST_PROFILE, TESTS, TestKernel, assert_passed, guest_file, passes, passes_with, run,
-    run_with,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, assert_passed, guest_file, passes,
+    passes_with, run, run_with,
     switch_cost::{self, SwitchCost},
 };
 use carrick_kvm::{Kvm, KvmOptions};
@@ -340,7 +340,7 @@ fn every_instruction_ends_in_the_kernel() {
     let kernel = guest();
     for cpus in [1, 4] {
         let test = "every_instruction_ends_in_the_kernel";
-        passes::<Kvm>(&kernel, opts(), test, cpus, 20);
+        passes::<Kvm>(&kernel, opts(), test, cpus, 20 * ODD_PARTS);
     }
 }
 

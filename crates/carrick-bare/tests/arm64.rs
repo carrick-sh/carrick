@@ -2,7 +2,7 @@
 #![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use carrick_bare::{
-    End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw,
     switch_cost::{self, SwitchCost},
 };
 #[cfg(target_os = "macos")]
@@ -130,7 +130,7 @@ fn a_forged_frame_cannot_raise_privilege() {
 #[test]
 fn every_instruction_ends_in_the_kernel() {
     for cpus in [1, 4] {
-        run("every_instruction_ends_in_the_kernel", cpus, 1);
+        run("every_instruction_ends_in_the_kernel", cpus, ODD_PARTS);
     }
 }
 
