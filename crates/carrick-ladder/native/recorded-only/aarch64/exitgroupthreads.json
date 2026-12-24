@@ -1,0 +1,41 @@
+{
+  "program": "exitgroupthreads",
+  "arch": "aarch64",
+  "program_sha256": "014950928ba97972c2a90b7f6308db9656f41d443054fdef86be3c11b0e2dd40",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "90f89f06ec8eb445ddae631fb18a5c1d4705eaf76fd41f477af46c6e7c460042",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 53,
+  "stdout_sha256": "8f30c603efdf7232b9f116d4941022fada986346a7b710f98d1dd78dce397593",
+  "stdout": "child_exited_normally=true\nchild_exit_status_37=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

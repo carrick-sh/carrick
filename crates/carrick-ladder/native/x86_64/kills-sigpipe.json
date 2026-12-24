@@ -15,5 +15,17 @@
   "stdout": "a child does it to itself, signal 13\n  it was ended by signal 13\nprocess 1 does it to itself, signal 13\n  write answers -32\nprocess 1 goes on: 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      3,
+      39,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
 }

@@ -12,5 +12,22 @@
   "stdout": "lines of children: 1000\nlines of children that leave one: 500\nlines of the inherited: 500\nlines of those who wait: 500\nother lines: 0\nall their numbers together: 2498500\nended by themselves: 1500\nall their codes together: 74000\ninherited: 500\nkilled: 500\nthe last wait answers -10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      129,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": [
+      124
+    ]
+  }
 }

@@ -1,0 +1,40 @@
+{
+  "program": "altstacktid",
+  "arch": "x86_64",
+  "program_sha256": "6e146712a0ffc2ca4056d95b9fb7ccfc4d28843f94f121a843df53efde88d714",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 51,
+  "stdout_sha256": "d1703cef2169b13ad9299eed2628cce8df0bdd3cf553e9a59c5f40b78f9fa6af",
+  "stdout": "b_kept_own=true\na_kept_own=true\nbufs_distinct=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      131,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      202,
+      218
+    ]
+  }
+}

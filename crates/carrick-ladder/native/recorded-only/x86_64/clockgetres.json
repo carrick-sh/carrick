@@ -1,0 +1,39 @@
+{
+  "program": "clockgetres",
+  "arch": "x86_64",
+  "program_sha256": "e32f1bac20f279786d35a6f22014e8b8e04ead0aff7f35f373046a100a0679a5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 180,
+  "stdout_sha256": "4aa89747879f585952a478baaee82b599da8e3244b0a7b2abf11ef812fcb5a9c",
+  "stdout": "realtime_rc_zero=true\nrealtime_sec_zero=true\nmonotonic_rc_zero=true\nmonotonic_sec_zero=true\nmonoraw_rc_zero=true\nmonoraw_sec_zero=true\nboottime_rc_zero=true\nboottime_sec_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      229
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

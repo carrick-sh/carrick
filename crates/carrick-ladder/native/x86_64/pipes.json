@@ -12,5 +12,21 @@
   "stdout": "writes of 4096 until it is full: 16\n4095 bytes less, and a write would wait: 1\n4096 bytes less, and a write would wait: 0\na write of 131072 answers 131072\nthe reader gets 131072\nall in order: 1\nlines from one of four writers: 500\nlines from one of four writers: 500\nlines from one of four writers: 500\nlines from one of four writers: 500\ntorn lines: 0\nafter the last writer, a read answers 0\nthe writer has gone, and a read answers 3\nand the next one 0\nthe reader goes while the writer waits: 0\nthe writer ignores SIGPIPE: 0\n  the writer ends with -13\nthe reader goes while the writer waits: 0\nthe writer ignores SIGPIPE: 1\n  a write answers -32\n  the writer ends with 0\nthe reader goes while the writer waits: 1\nthe writer ignores SIGPIPE: 0\n  the writer ends with -13\nthe reader goes while the writer waits: 1\nthe writer ignores SIGPIPE: 1\n  a write answers 65536\n  the writer ends with 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      56,
+      61,
+      271,
+      293
+    ],
+    "unnoticed": [
+      24
+    ]
+  }
 }

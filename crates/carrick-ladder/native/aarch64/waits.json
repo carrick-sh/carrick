@@ -12,5 +12,18 @@
   "stdout": "waitid, any child -10\nwaitid, any child, at once -10\nwaitid, no options -22\nwaitid, no kind of end -22\nwaitid, an unknown option -22\nwaitid, an unknown kind -22\nwaitid, process 0 -22\nwaitid, process -1 -22\nwaitid, itself -10\nwaitid, nobody -10\nwaitid, group 0 -10\nwaitid, group -1 -22\nwaitid, nobody's group -10\nwaitid, descriptor -1 -22\nwaitid, a missing descriptor -9\nwaitid, a descriptor of something else -9\nwaitid, a missing descriptor, no options -22\nwaitid, nobody, no options -22\nwaitid, nobody, nowhere to tell -14\nwaitid, no options, nowhere to tell -14\nwait4, any child -10\nwait4, WEXITED -22\nwait4, WNOWAIT -22\nwait4, the least number -3\nwait4, the least number, an unknown option -22\nwait4, nobody, an unknown option -22\nwait4, nobody, nowhere to tell -10\nwaitid, a look 0\n  signal 17\n  error 0\n  code 1\n  its number 1\n  user 0\n  status 3\nwaitid, a look 0\n  signal 17\n  error 0\n  code 1\n  its number 1\n  user 0\n  status 3\nwaitid, only if it stopped -10\n  signal 0\n  number 0\nwaitid, a look, nowhere to tell -14\nwaitid, nowhere to tell -14\n  it's still there -10\nwaitid, nowhere for its use -14\n  it's still there -10\nwaitid, nothing to tell 0\n  it's still there -10\nwait4, nowhere to tell -14\n  it's still there -10\nwait4, nowhere for its use -14\n  status 768\n  it's still there -10\nwaitid, not yet 0\n  signal 0\n  error 0\n  code 0\n  number 0\n  user 0\n  status 0\nwaitid, not yet, nowhere to tell -14\nwait4, not yet 0\n  status 7\nwait4, not yet, nowhere to tell 0\nwait4, its end 1\n  status 1024\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }

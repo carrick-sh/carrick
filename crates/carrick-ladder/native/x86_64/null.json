@@ -12,5 +12,16 @@
   "stdout": "fstat 0\n  mode 8630\n  links 1\n  user 0\n  group 0\n  which device 259\n  size 0\n  a block 4096\n  blocks 0\nfstat, nowhere to tell -14\nfstat, a missing descriptor -9\nits own flags 0\nits file's flags 32768\nread 0\nread, nowhere to put it 0\nwrite -9\npoll 1\n  found 5\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      0,
+      1,
+      5,
+      72,
+      271
+    ],
+    "unnoticed": []
+  }
 }

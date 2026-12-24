@@ -1,0 +1,44 @@
+{
+  "program": "forkcowwaitoutput",
+  "arch": "aarch64",
+  "program_sha256": "f80a4daf66b3a9220df42d617856e37997d6bdaba417509b2fe27f34db83469b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "90f89f06ec8eb445ddae631fb18a5c1d4705eaf76fd41f477af46c6e7c460042",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 470,
+  "stdout_sha256": "6bbd0dc0e004db1068a1faf940606722f521c2d7991f429d9dbc77837d0706f2",
+  "stdout": "map_ok=true\npipes_ok=true\nready_rc=0\nready_errno=0\nready_named=true\nparked_rc=0\nparked_errno=0\nparked_named=true\ncloser_ended_well=true\nnowait_rc=0\nnowait_errno=0\nnowait_named=true\nnowait_wait4_errno=0\nnowait_wait4_exit=7\nnohang_rc=0\nnohang_errno=0\nnohang_empty=true\nnohang_child_ended_well=true\nstraddle_rc=0\nstraddle_errno=0\nstraddle_named=true\nwait4_named_child=true\nwait4_errno=0\nwait4_status_exit=7\nrusage_written=true\nholder_kept_pre_fork_bytes=true\nholder_exit=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      95,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      101,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

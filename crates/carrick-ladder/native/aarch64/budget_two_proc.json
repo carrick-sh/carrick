@@ -12,5 +12,26 @@
   "stdout": "parent_pid_positive=true\nchild_ppid_matches=true\nchild_ok\nchild_forked=true\nchild_pid_distinct=true\nchild_exited_zero=true\nparent_pid_stable=true\nchild_reaped_once=true\nparent_ok\nparent_write_ok=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      64,
+      73,
+      134,
+      172,
+      173,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }

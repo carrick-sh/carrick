@@ -12,5 +12,15 @@
   "stdout": "handlers without memory -22\na thread without handlers -22\na sibling of process 1 -22\nnew mounts -1\nnew mounts and a shared root -22\nnew numbers -1\nnew numbers and a sibling -22\nnew numbers, handlers without memory -22\nnew users and a shared root -22\nnew mounts, handlers without memory -22\na descriptor in the parent's number's place -22\na descriptor for a detached child -22\na descriptor, nowhere to put it -14\na child is left -10\na child that tells nobody 0\n  a plain wait -10\n  a wait for all 0\na child that tells it with SIGTERM's number 0\n  a plain wait -10\n  a wait for all 0\na child that tells it with 65 0\n  a plain wait -10\n  a wait for all 0\na child that tells it with 255 0\n  a plain wait -10\n  a wait for all 0\nits number for the parent 1\n  the child sees it too 0\nits number for the child, seen by the parent 0\n  seen by the child 1\nits number for the parent, nowhere to put it 0\n  the child ends with 5\nits number for the child, nowhere to put it 0\n  the child ends with 6\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1,
+      39,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
 }

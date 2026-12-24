@@ -1,10 +1,10 @@
 {
   "program": "hugepage",
   "arch": "x86_64",
-  "program_sha256": "099742a381b21d6d1782f41e9ef15c1d24caab2ef842f704da2a8321319711ee",
+  "program_sha256": "0d30602c5a3d2d7797590a39a1b0de67f866af1b89dee86d88cfa0a59c867a14",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runner_sha256": "53b17caaaa687730815aafb83cb93346d4c4b74e6817c7171a646362c6db3559",
     "runs": 20
   },
   "status": {
@@ -18,18 +18,18 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "870c6925f6c7806d4997176bebff9acb0cb3234f00e053730eaa9bc1cb8a253b",
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
     "noticed": [
       1,
       7,
       9,
       10,
+      11,
       13,
       28,
       158
     ],
     "unnoticed": [
-      11,
       12,
       14,
       131,

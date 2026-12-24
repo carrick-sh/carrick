@@ -12,5 +12,22 @@
   "stdout": "a child that computes, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that reads, signal 15\n  it was ended by signal 15\n  kill answers 0\na child that waits, signal 15\n  it was ended by signal 15\n  kill answers 0\n  process 1 inherits its child, which ends with 4\na child that has ended, signal 15\n  it ended with 3\n  kill answers 0\na child that blocks it, signal 15\n  it ended with 3\n  kill answers 0\na child that ignores it, signal 15\n  it ended with 3\n  kill answers 0\na child that computes, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that reads, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that waits, signal 9\n  it was ended by signal 9\n  kill answers 0\n  process 1 inherits its child, which ends with 4\na child that has ended, signal 9\n  it ended with 3\n  kill answers 0\na child that blocks it, signal 9\n  it was ended by signal 9\n  kill answers 0\na child that ignores it, signal 9\n  it was ended by signal 9\n  kill answers 0\na child kills process 1: 0\na child kills process 1: 0\nprocess 1 kills itself: 0\nprocess 1 kills itself: 0\nkill nobody: -3\nkill with signal 65: -22\nkill with signal 0: 0\nprocess 1 goes on: 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      129,
+      134,
+      135,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }

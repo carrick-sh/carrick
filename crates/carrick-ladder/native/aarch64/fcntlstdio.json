@@ -12,5 +12,23 @@
   "stdout": "getfl_fd0_ok=true\nsetfl_nonblock_fd0_ok=true\ngetfd_fd0_ok=true\nsetfd_fd0_ok=true\ngetfl_fd1_ok=true\nsetfl_nonblock_fd1_ok=true\ngetfd_fd1_ok=true\nsetfd_fd1_ok=true\ngetfl_fd2_ok=true\nsetfl_nonblock_fd2_ok=true\ngetfd_fd2_ok=true\nsetfd_fd2_ok=true\nsetfl_badfd_ebadf=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      25,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }

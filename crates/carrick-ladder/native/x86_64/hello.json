@@ -12,5 +12,12 @@
   "stdout": "hello from carrick\n",
   "stderr_bytes": 13,
   "stderr_sha256": "92ee5f57107a584f0d09245e5c699ab70b5b1d0a31bb663bc0e471cdef852c25",
-  "stderr": "hello stderr\n"
+  "stderr": "hello stderr\n",
+  "refused": {
+    "by_sha256": "ff1c6f1dc3af01986b9af13b4775f3c24048ac11b6db21b1b7104a3b62ae894b",
+    "noticed": [
+      1
+    ],
+    "unnoticed": []
+  }
 }
