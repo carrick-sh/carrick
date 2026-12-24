@@ -85,12 +85,13 @@ impl<'a> File<'a> {
 }
 
 /// How many strings a program gets as it starts, and how long they are together, each with its zero.
-///
-/// Bare: two counts of strings, and one of bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Told {
+    /// Bare: a count of strings.
     pub args: usize,
+    /// Bare: a count of strings.
     pub env: usize,
+    /// Bare: a count of bytes.
     pub bytes: usize,
 }
 

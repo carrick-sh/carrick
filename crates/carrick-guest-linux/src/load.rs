@@ -42,8 +42,6 @@ pub trait Strings<S: Sys> {
     ) -> Result<usize, Self::Error>;
 }
 /// Those that came with a launch: what is left of them.
-///
-/// Bare: strings, which mean something only to the program.
 pub struct Brought<'a>(pub &'a [u8]);
 impl<S: Sys> Strings<S> for Brought<'_> {
     type Error = StartError;

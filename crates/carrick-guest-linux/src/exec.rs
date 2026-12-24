@@ -218,9 +218,7 @@ impl Lists {
         Ok(Told { args, env, bytes })
     }
 }
-/// How much there is so far, and never more than [`LONGEST`].
-///
-/// Bare: a count of bytes.
+/// How many bytes there are so far, and never more than [`LONGEST`].
 struct Total(usize);
 impl Total {
     /// Bare: a count of bytes.

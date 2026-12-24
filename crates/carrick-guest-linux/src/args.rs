@@ -327,8 +327,6 @@ pub(crate) struct Texts {
 }
 impl Texts {
     /// So many cross the kernel's own stack at once.
-    ///
-    /// Bare: a count of pointers.
     pub(crate) const AT_ONCE: usize = 16;
     fn all(&self) -> &[Word] {
         must(self.all.get(..self.n), "at most all of them")

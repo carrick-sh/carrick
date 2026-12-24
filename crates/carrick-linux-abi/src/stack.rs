@@ -260,9 +260,8 @@ const ENTRIES: usize = 17;
 /// How many zeros are behind the last string. So the stack ends with them, at the end of a page.
 const BEHIND: usize = 8;
 
-/// Goes down from the end. All of it is in the user half, so no difference can be too small.
-///
-/// Bare: an address that may be the end of the user half, which no [`UserVa`] is.
+/// Goes down from the end. All of it is in the user half, so no difference can be too small. It may be the end of the user
+/// half itself, which no [`UserVa`] is.
 struct End(u64);
 impl End {
     /// Bare: a count of bytes.
@@ -305,9 +304,11 @@ struct Lists {
     /// Where the first of `all` goes.
     to: UserVa,
     all: [Word; Lists::AT_ONCE],
-    /// Bare: how many of them there are, and how many strings are still to come.
+    /// Bare: how many of them there are.
     used: usize,
+    /// Bare: how many arguments are still to come.
     args: usize,
+    /// Bare: how many strings of the environment are still to come.
     env: usize,
 }
 impl Lists {
