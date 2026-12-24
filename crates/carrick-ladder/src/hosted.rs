@@ -12,7 +12,7 @@ use carrick_elf::{
 use carrick_guest_linux::{Arg, Base, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, Payload, SegmentBase, X86_64,
+    Answer, Call, ChildStack, Errno, Feature, Features, Payload, SegmentBase, Word, X86_64,
 };
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
@@ -61,6 +61,10 @@ impl LinuxRegs for FakeRegs {
     type Extra = FakeExtra;
     const MACHINE: carrick_elf::Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
+    /// Nothing that Linux has a name for.
+    fn can() -> Option<Word> {
+        Some(Word::ZERO)
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "it is how these registers answer the door's one question"
@@ -83,6 +87,9 @@ impl LinuxRegs for FakeRegs {
             self.sp = top
         }
         Ok(())
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
     }
 }
 /// The first argument of a Linux call that has three. Neither of the two may need more than 32 bits.

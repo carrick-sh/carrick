@@ -8,6 +8,7 @@ mod linux;
 mod load;
 mod process;
 mod regs;
+mod signal;
 mod start;
 mod write;
 carrick_wire::mistakes_of!(
@@ -20,6 +21,7 @@ carrick_wire::mistakes_of!(
     load,
     process,
     regs,
+    signal,
     start,
     write
 );

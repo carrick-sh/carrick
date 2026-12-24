@@ -2019,8 +2019,8 @@ mod linux {
                 // Exact table from `docs/design/DESIGN.md` section 7 (plus musl x86-64 synonyms).
                 "fork" | "wait4" | "waitid" | "waitpid" | "pipe" | "pipe2" | "read" | "getpid"
                 | "getppid" | "gettid" | "dup" | "dup2" | "dup3" | "close" | "fstat" | "writev"
-                | "set_robust_list" | "rseq" | "prlimit64" | "getrandom" | "uname"
-                | "sched_yield" | "umask" => {
+                | "set_robust_list" | "prlimit64" | "getrandom" | "uname" | "sched_yield"
+                | "umask" => {
                     bump(&mut reasons, "2", call.clone());
                 }
                 "execveat" | "stat" | "lstat" | "newfstatat" | "access" | "faccessat"
@@ -2030,7 +2030,7 @@ mod linux {
                 | "clock_gettime" | "fadvise64" | "madvise" | "mremap" => {
                     bump(&mut reasons, "3", call.clone());
                 }
-                "vfork" | "futex" | "futex_waitv" | "clock_getres" | "clock_nanosleep"
+                "vfork" | "futex" | "rseq" | "futex_waitv" | "clock_getres" | "clock_nanosleep"
                 | "nanosleep" | "sched_getaffinity" | "sched_setaffinity" | "getrusage"
                 | "restart_syscall" | "membarrier" => {
                     bump(&mut reasons, "4", call.clone());

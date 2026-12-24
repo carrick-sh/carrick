@@ -1,7 +1,7 @@
 //! How a program gets into its space.
 use crate::LinuxRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program};
+use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program, Word};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Racy, StartError, check, must, stop, wrong};
@@ -106,7 +106,12 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let platform = <S::A as Arch>::Regs::PLATFORM;
-    let stack = FirstStack::new(what, program, platform, random).ok_or(StartError::NoMemory)?;
+    let mut can = <S::A as Arch>::Regs::can();
+    if wrong!(TheCpuCanDoNothing) {
+        can = can.and(Some(Word::ZERO));
+    }
+    let stack = FirstStack::new(what, program, platform, can, random);
+    let stack = stack.ok_or(StartError::NoMemory)?;
     let len = stack.len();
     let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
     let range = pages.and_then(|pages| hole(program, pages));

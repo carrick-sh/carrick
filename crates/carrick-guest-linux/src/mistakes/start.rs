@@ -8,4 +8,7 @@ carrick_wire::mistakes! {
         says "the same 16 bytes twice"];
     /// `getrandom` runs into a hole and says EFAULT, although the program has got the bytes before it.
     AHoleLosesTheCount => ["carrick-ladder random_bytes_stop_at_a_hole" says "carrick's answers to"];
+    /// A program sets a limit, nobody holds it, and nobody hears of that.
+    ALimitThatNobodyHolds => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
+        says "carrick's answers to"];
 }

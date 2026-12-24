@@ -87,17 +87,18 @@ impl<S: Sys> LinuxThread<S> {
             },
             pipe: pipe.clone(),
             memory: memory.clone(),
-            signal: signal.clone(),
-            start: start.clone(),
+            signal: signal.copy(at)?,
+            start: start.copy(at),
         };
+        let its_signals = self.signal.copy(at);
         let thread = |process| LinuxThread {
             process,
             family: self.family.clone(),
             files: self.files.clone(),
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
-            signal: self.signal.clone(),
-            start: self.start.clone(),
+            signal: its_signals,
+            start: Default::default(),
         };
         let process = Ref::new(at, &linux.processes, process)?;
         linux.roles(at, process, thread)
@@ -130,7 +131,7 @@ where
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
-            signal: Default::default(),
+            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
         let thread = |process| LinuxThread {
@@ -186,8 +187,8 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
-    pub(crate) signal: signal::OfThread,
-    pub(crate) start: start::OfThread,
+    pub(crate) signal: signal::OfThread<S>,
+    pub(crate) start: start::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -233,8 +234,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess,
-    pub(crate) start: start::OfProcess,
+    pub(crate) signal: signal::OfProcess<S>,
+    pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {

@@ -65,4 +65,24 @@ carrick_wire::mistakes! {
     ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
     /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
     AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
+    /// A program can hold SIGKILL back, or have it handled.
+    AnySignalCanBeHeldBack => [
+        "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+    /// `SIG_BLOCK` forgets which signals were held back before.
+    ABlockForgetsTheOthers => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
+    /// A program that asks which flags of an action there are hears that it has them all.
+    EveryActionFlagIsKept => ["carrick-ladder an_action_is_remembered" says "carrick's answers to"];
+    /// A stack for signals may be too short for one.
+    AnyStackIsLongEnough => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
+    /// A thread is on its other stack although not a byte is free there.
+    AFullStackIsInUse => ["carrick-linux-abi a_thread_is_on_its_other_stack" says "0 from its base"];
+    /// The limit that holds can be above the one that it can't go over.
+    SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
+    /// A program takes itself a higher limit than it was given.
+    AnybodyRaisesALimit => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
+    /// A program hears that its own headers aren't in memory. So it finds none of its thread's own variables.
+    NoProgramHeaders => [
+        "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
+        "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
 }

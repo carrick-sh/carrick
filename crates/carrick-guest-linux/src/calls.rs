@@ -50,6 +50,12 @@ impl LinuxRegs for FakeRegs {
         self.call[0] = a.register();
         ANSWERS.lock().unwrap().push(a.register().cast_signed())
     }
+    fn can() -> Option<Word> {
+        None
+    }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
+    }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None

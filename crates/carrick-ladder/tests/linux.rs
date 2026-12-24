@@ -6,8 +6,12 @@
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use carrick_arch::PAGE;
 use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
-use carrick_linux_abi::{Program as Parsed, Signal, Status};
-use std::sync::LazyLock;
+#[cfg(target_arch = "aarch64")]
+use carrick_linux_abi::aarch64 as host;
+#[cfg(target_arch = "x86_64")]
+use carrick_linux_abi::x86_64 as host;
+use carrick_linux_abi::{AuxKey, Program as Parsed, Signal, Status};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 /// What a program's standard output is, and what comes out there.
 enum Out {
@@ -83,15 +87,18 @@ static END: LazyLock<u64> = LazyLock::new(|| {
     let (_, end) = *parts().last().expect("it has a buffer");
     end
 });
-/// Where each part of the program begins and ends, in order.
-fn parts() -> Vec<(u64, u64)> {
+fn program() -> Parsed<'static> {
     use carrick_elf::Machine;
     let machine = if X86 {
         Machine::X86_64
     } else {
         Machine::AARCH64
     };
-    let program = Parsed::parse(&FILE, machine).expect("a program");
+    Parsed::parse(&FILE, machine).expect("a program")
+}
+/// Where each part of the program begins and ends, in order.
+fn parts() -> Vec<(u64, u64)> {
+    let program = program();
     let parts = program.parts();
     let mut parts: Vec<_> = parts
         .map(|p| (p.pages.start.get(), p.pages.end()))
@@ -138,13 +145,13 @@ impl Call {
             .collect()
     }
 }
+const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
 const EBADF: i64 = -9;
 const ECHILD: i64 = -10;
+const ENOMEM: i64 = -12;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
-#[cfg(target_arch = "x86_64")]
-const EPERM: i64 = -1;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -172,6 +179,14 @@ mod natively {
             .env_clear()
             .envs(env)
             .stdin(Stdio::null());
+        // What a program starts with. Ours starts with the umask of whoever runs the tests.
+        // SAFETY: umask(2) is safe after a fork.
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o022);
+                Ok(())
+            })
+        };
         command
     }
     pub fn check(case: &Case) {
@@ -641,6 +656,492 @@ fn linux_fills_a_buffer_with_random_bytes() {
     let got = natively::command(&random_and_others()).output();
     are_random("Linux", &got.expect("Linux runs it").stdout);
 }
+/// What one program does, one after the other, and what it hears each time.
+#[derive(Default)]
+struct Steps {
+    words: Vec<String>,
+    hears: Vec<i64>,
+}
+impl Steps {
+    fn call<const N: usize>(&mut self, n: u32, args: [u64; N], answer: i64) {
+        let args = args.map(|arg| format!(",{arg:x}")).concat();
+        self.words.push(format!("call:{n:x}{args}"));
+        self.hears.push(answer);
+    }
+    /// A record of the program's own.
+    fn put(&mut self, at: u64, words: &[u64]) {
+        let each = words.iter().zip((at..).step_by(8));
+        let each = each.map(|(word, at)| format!("put:{at:x},{word:x}"));
+        self.words.extend(each)
+    }
+    /// What is there now.
+    fn finds(&mut self, at: u64, words: &[u64]) {
+        for (word, at) in words.iter().zip((at..).step_by(8)) {
+            self.words.push(format!("get:{at:x}"));
+            self.hears.push(*word as i64);
+        }
+    }
+    fn case(self) -> Case {
+        Case {
+            err: self.hears.iter().map(|n| format!("{n}\n")).collect(),
+            ..Case::asks(self.words)
+        }
+    }
+}
+/// Two places in the program's own buffer, for what a call takes and for what it gives back.
+static TAKES: LazyLock<u64> = LazyLock::new(|| *END - 0x1000);
+static GIVES: LazyLock<u64> = LazyLock::new(|| *END - 0x800);
+/// In the kernel's half on both CPUs, so nothing can be there.
+const BAD: u64 = 0xffff_8000_0000_0000;
+/// Nothing that anybody would put there.
+const JUNK: u64 = 0x1234_5678_9abc_def0;
+/// No signal, no limit, and no way to change a mask.
+const NONE: u64 = 9999;
+const MINUS: u64 = u64::MAX;
+const HIGH: u64 = 1 << 32;
+
+/// sigaction(2). A program hears its own actions back, less what Linux doesn't keep of them.
+#[test]
+fn an_action_is_remembered() {
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let act = |all: &mut Steps, signal, new, old, len, answer| {
+        all.call(host::SYS_RT_SIGACTION, [signal, new, old, len], answer)
+    };
+    // Every bit of one that a program can set. Signals 9 and 19 can't be held back.
+    let every = [MINUS; 4];
+    let kept = [MINUS, 0xdc00_0807, MINUS, !(1 << 8 | 1 << 18)];
+    let one = [0x1111, 0x0400_0004, 0x2222, 1 << 63 | 1];
+    let ignore = [1, 0, 0, 2];
+    all.put(old, &[JUNK; 5]);
+    act(&mut all, 10, 0, old, 8, 0);
+    all.finds(old, &[0, 0, 0, 0, JUNK]);
+    // Each signal has its own, and only the low half of a number counts.
+    for (signal, action, was) in [
+        (10, every, [0; 4]),
+        (12, one, [0; 4]),
+        (64, ignore, [0; 4]),
+        (1, one, [0; 4]),
+        (HIGH | 10, one, kept),
+        (12, [0; 4], one),
+    ] {
+        all.put(new, &action);
+        act(&mut all, signal, new, old, 8, 0);
+        all.finds(old, &was);
+    }
+    for (signal, now) in [(10, one), (12, [0; 4]), (64, ignore), (1, one), (2, [0; 4])] {
+        act(&mut all, signal, 0, old, 8, 0);
+        all.finds(old, &now);
+    }
+    // The old one may go where the new one came from.
+    all.put(new, &ignore);
+    act(&mut all, 10, new, new, 8, 0);
+    all.finds(new, &one);
+    act(&mut all, 10, 0, old, 8, 0);
+    all.finds(old, &ignore);
+    // Whoever only asks may name SIGKILL and SIGSTOP.
+    for signal in [9, 19] {
+        act(&mut all, signal, 0, old, 8, 0);
+        all.finds(old, &[0; 4]);
+        act(&mut all, signal, new, 0, 8, EINVAL);
+    }
+    // First the length, then the new one, then the signal.
+    for len in [0, 7, 16, HIGH | 8] {
+        act(&mut all, NONE, BAD, BAD, len, EINVAL);
+    }
+    act(&mut all, NONE, BAD, BAD, 8, EFAULT);
+    act(&mut all, 9, BAD, BAD, 8, EFAULT);
+    act(&mut all, 10, *END - 24, old, 8, EFAULT);
+    for signal in [0, 65, NONE, MINUS, HIGH] {
+        act(&mut all, signal, new, BAD, 8, EINVAL);
+        act(&mut all, signal, 0, BAD, 8, EINVAL);
+    }
+    act(&mut all, 10, 0, old, 8, 0);
+    all.finds(old, &ignore);
+    // There is no place for the old one, but the new one holds.
+    all.put(new, &one);
+    act(&mut all, 10, new, BAD, 8, EFAULT);
+    act(&mut all, 10, 0, old, 8, 0);
+    all.finds(old, &one);
+    everywhere([all.case()]);
+}
+
+/// sigprocmask(2).
+#[test]
+fn a_mask_is_remembered() {
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let mask = |all: &mut Steps, how, new, old, len, answer| {
+        all.call(host::SYS_RT_SIGPROCMASK, [how, new, old, len], answer)
+    };
+    all.put(old, &[JUNK; 2]);
+    mask(&mut all, NONE, 0, old, 8, 0);
+    all.finds(old, &[0, JUNK]);
+    const NEVER: u64 = 1 << 8 | 1 << 18;
+    let mut now = 0;
+    for (how, these, then) in [
+        (0, 0b11, 0b11),
+        (0, 0b110, 0b111),
+        (1, 0b101, 0b010),
+        (1, 0, 0b010),
+        (2, 0b1100, 0b1100),
+        (HIGH, 1 << 63, 1 << 63 | 0b1100),
+        (0, MINUS, !NEVER),
+        (1, NEVER, !NEVER),
+        (2, NEVER, 0),
+        (2, NEVER | 0b1000, 0b1000),
+    ] {
+        all.put(new, &[these]);
+        mask(&mut all, how, new, old, 8, 0);
+        all.finds(old, &[now]);
+        now = then;
+    }
+    // Nothing new, so nobody looks at how.
+    mask(&mut all, NONE, 0, new, 8, 0);
+    all.finds(new, &[now]);
+    // The old one may go where the new one came from.
+    all.put(new, &[0b10]);
+    mask(&mut all, 2, new, new, 8, 0);
+    all.finds(new, &[now]);
+    // First the length, then the new one, then how.
+    for len in [0, 7, 16, HIGH | 8] {
+        mask(&mut all, NONE, BAD, BAD, len, EINVAL);
+        mask(&mut all, NONE, 0, 0, len, EINVAL);
+    }
+    mask(&mut all, NONE, BAD, BAD, 8, EFAULT);
+    mask(&mut all, 0, *END - 4, 0, 8, EFAULT);
+    for how in [3, NONE, MINUS] {
+        mask(&mut all, how, new, BAD, 8, EINVAL);
+    }
+    mask(&mut all, NONE, 0, BAD, 8, EFAULT);
+    mask(&mut all, NONE, 0, 0, 8, 0);
+    mask(&mut all, 0, 0, old, 8, 0);
+    all.finds(old, &[0b10]);
+    // There is no place for the old one, but the new one holds.
+    all.put(new, &[0b100]);
+    mask(&mut all, 0, new, BAD, 8, EFAULT);
+    mask(&mut all, 0, 0, old, 8, 0);
+    all.finds(old, &[0b110]);
+    everywhere([all.case()]);
+}
+
+/// sigaltstack(2). The three words are where the stack is, its flags, and how long it is.
+#[test]
+fn another_stack_is_remembered() {
+    const DISABLED: [u64; 3] = [0, 2, 0];
+    const DISARMS: u64 = 0x8000_0000;
+    let shortest = if X86 { 2048 } else { 5120 };
+    let (new, old) = (*TAKES, *GIVES);
+    let ask =
+        |all: &mut Steps, new, old, answer| all.call(host::SYS_SIGALTSTACK, [new, old], answer);
+    let mut all = Steps::default();
+    all.put(old, &[JUNK; 4]);
+    ask(&mut all, 0, old, 0);
+    all.finds(old, &[0, 2, 0, JUNK]);
+    let mut now = DISABLED;
+    // The program itself isn't on any of these.
+    for (words, then) in [
+        ([0x1000, 0, shortest], [0x1000, 0, shortest]),
+        ([0x1000, 1, 1 << 16], [0x1000, 0, 1 << 16]),
+        // Whatever is above the flags' 32 bits is a gap.
+        ([0, HIGH, 1 << 16], [0, 0, 1 << 16]),
+        ([BAD, DISARMS, 1 << 16], [BAD, DISARMS, 1 << 16]),
+        ([1, DISARMS | 1, 1 << 40], [1, DISARMS, 1 << 40]),
+        // Nothing is left of the place then, and nobody looks at the length.
+        ([0x1000, 2, 1], DISABLED),
+        ([0x1000, 0, 1 << 16], [0x1000, 0, 1 << 16]),
+        ([0x1000, DISARMS | 2, 1 << 16], [0, DISARMS | 2, 0]),
+        ([0x2000, 0, shortest], [0x2000, 0, shortest]),
+    ] {
+        all.put(new, &words);
+        ask(&mut all, new, old, 0);
+        all.finds(old, &now);
+        now = then;
+    }
+    // The old one may go where the new one came from.
+    let last = [0x3000, DISARMS, 1 << 16];
+    all.put(new, &last);
+    ask(&mut all, new, new, 0);
+    all.finds(new, &now);
+    // First the new one, then its flags, then its length, then the place for the old one.
+    ask(&mut all, BAD, BAD, EFAULT);
+    ask(&mut all, *END - 16, old, EFAULT);
+    for flags in [3, 4, DISARMS | 3, 0x4000_0000, 0xffff_ffff] {
+        all.put(new, &[0x1000, flags, 0]);
+        ask(&mut all, new, BAD, EINVAL);
+    }
+    for len in [0, 1, shortest - 1] {
+        all.put(new, &[0x1000, 0, len]);
+        ask(&mut all, new, BAD, ENOMEM);
+    }
+    ask(&mut all, 0, old, 0);
+    all.finds(old, &last);
+    // There is no place for the old one, but the new one holds.
+    all.put(new, &[0x4000, 0, 1 << 16]);
+    ask(&mut all, new, BAD, EFAULT);
+    ask(&mut all, 0, old, 0);
+    all.finds(old, &[0x4000, 0, 1 << 16]);
+
+    // All of the user half, so the program is on it, and nobody may change it then. A mistake in the new one comes later,
+    // but for its place.
+    let mut on_it = Steps::default();
+    let whole = if X86 { 1 << 47 } else { 1 << 48 };
+    on_it.put(new, &[1, 0, whole]);
+    ask(&mut on_it, new, old, 0);
+    on_it.finds(old, &DISABLED);
+    for words in [
+        [1, 0, whole],
+        [0x1000, 0, 1 << 16],
+        [0, 2, 0],
+        [0, 99, 0],
+        [0, 0, 0],
+    ] {
+        on_it.put(new, &words);
+        ask(&mut on_it, new, old, EPERM);
+        ask(&mut on_it, new, BAD, EPERM);
+    }
+    ask(&mut on_it, BAD, old, EFAULT);
+    on_it.finds(old, &DISABLED);
+    ask(&mut on_it, 0, old, 0);
+    on_it.finds(old, &[1, 1, whole]);
+
+    // Unless it's one that a handler takes away as it begins.
+    let mut disarmed = Steps::default();
+    let whole = [1, DISARMS, whole];
+    disarmed.put(new, &whole);
+    ask(&mut disarmed, new, old, 0);
+    ask(&mut disarmed, new, old, 0);
+    disarmed.finds(old, &whole);
+    everywhere([all.case(), on_it.case(), disarmed.case()]);
+}
+
+/// get_robust_list(2) has both calls.
+#[test]
+fn a_robust_list_is_remembered() {
+    let (head, len) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let set = |all: &mut Steps, head, len, answer| {
+        all.call(host::SYS_SET_ROBUST_LIST, [head, len], answer)
+    };
+    let get = |all: &mut Steps, who, head, len, answer| {
+        all.call(host::SYS_GET_ROBUST_LIST, [who, head, len], answer)
+    };
+    all.put(head, &[JUNK; 2]);
+    all.put(len, &[JUNK; 2]);
+    get(&mut all, 0, head, len, 0);
+    all.finds(head, &[0, JUNK]);
+    all.finds(len, &[24, JUNK]);
+    // Nobody looks where it is. Linux 6.12.115 remembers the last 4095 numbers too, but then takes each for an error when it's
+    // asked. Here they are numbers like all others.
+    for at in [head, 1, BAD, MINUS - 4095, 0, 0x1234] {
+        set(&mut all, at, 24, 0);
+        get(&mut all, HIGH, head, len, 0);
+        all.finds(head, &[at]);
+    }
+    for bad in [0, 23, 25, HIGH | 24, MINUS] {
+        set(&mut all, head, bad, EINVAL);
+    }
+    // Who comes first, then the length, then the head. Whether there is a thread with a good number is for `order.rs`.
+    for nobody in [MINUS, 1 << 31] {
+        get(&mut all, nobody, BAD, BAD, ESRCH);
+    }
+    all.put(head, &[JUNK]);
+    get(&mut all, 0, head, BAD, EFAULT);
+    all.finds(head, &[JUNK]);
+    all.put(len, &[JUNK]);
+    get(&mut all, 0, BAD, len, EFAULT);
+    all.finds(len, &[24]);
+    get(&mut all, 0, head, len, 0);
+    all.finds(head, &[0x1234]);
+    everywhere([all.case()]);
+}
+
+/// prlimit(2), with limits that any program may set for itself. Each is the soft one and the hard one.
+#[test]
+fn a_limit_is_remembered() {
+    const STACK: u64 = 3;
+    const CORE: u64 = 4;
+    const FILES: u64 = 7;
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let ask = |all: &mut Steps, who, what, new, old, answer| {
+        all.call(host::SYS_PRLIMIT64, [who, what, new, old], answer)
+    };
+    let holds = |all: &mut Steps, what, limit: [u64; 2]| {
+        ask(all, 0, what, 0, old, 0);
+        all.finds(old, &limit)
+    };
+    // They may be raised up to the hard one, which only goes down.
+    all.put(old, &[JUNK; 3]);
+    for limit in [
+        [0x2000, 0x8000],
+        [0x8000, 0x8000],
+        [0, 0x4000],
+        [0x4000, 0x4000],
+    ] {
+        all.put(new, &limit);
+        ask(&mut all, 0, CORE, new, 0, 0);
+        holds(&mut all, CORE, limit);
+    }
+    all.finds(old + 16, &[JUNK]);
+    // Each has its own.
+    for (what, limit) in [
+        (FILES, [20, 100]),
+        (STACK, [1 << 20, 1 << 22]),
+        (HIGH | CORE, [1, 2]),
+    ] {
+        all.put(new, &limit);
+        ask(&mut all, HIGH, what, new, 0, 0);
+    }
+    for (what, limit) in [
+        (FILES, [20, 100]),
+        (STACK, [1 << 20, 1 << 22]),
+        (CORE, [1, 2]),
+    ] {
+        holds(&mut all, what, limit);
+    }
+    // The old one may go where the new one came from.
+    all.put(new, &[0, 1]);
+    ask(&mut all, 0, CORE, new, new, 0);
+    all.finds(new, &[1, 2]);
+    // First the new one, then who, then what, and only then what is in the new one. Whether there is a process with a good
+    // number is for `order.rs`.
+    ask(&mut all, MINUS, NONE, BAD, BAD, EFAULT);
+    for who in [MINUS, 1 << 31] {
+        ask(&mut all, who, NONE, new, BAD, ESRCH);
+        ask(&mut all, who, CORE, 0, 0, ESRCH);
+    }
+    for what in [16, NONE, MINUS] {
+        ask(&mut all, 0, what, new, BAD, EINVAL);
+        ask(&mut all, 0, what, 0, 0, EINVAL);
+    }
+    for (limit, answer) in [
+        ([1, 0], EINVAL),
+        ([MINUS, 5], EINVAL),
+        ([0, 2], EPERM),
+        ([MINUS, MINUS], EPERM),
+    ] {
+        all.put(new, &limit);
+        ask(&mut all, 0, CORE, new, BAD, answer);
+    }
+    holds(&mut all, CORE, [0, 1]);
+    for what in 0..16 {
+        ask(&mut all, 0, what, 0, 0, 0);
+    }
+    // There is no place for the old one, but the new one holds.
+    all.put(new, &[1, 1]);
+    ask(&mut all, 0, CORE, new, BAD, EFAULT);
+    holds(&mut all, CORE, [1, 1]);
+    everywhere([all.case()]);
+}
+
+/// umask(2). It always answers the one before.
+#[test]
+fn a_umask_is_remembered() {
+    let mut all = Steps::default();
+    let mut now = 0o22;
+    for (new, then) in [
+        (0o777, 0o777),
+        (0, 0),
+        (MINUS, 0o777),
+        (0o1027, 0o027),
+        (HIGH | 1, 1),
+        (0o22, 0o22),
+        (0, 0),
+    ] {
+        all.call(host::SYS_UMASK, [new], now);
+        now = then;
+    }
+    everywhere([all.case()]);
+}
+
+/// What it finds there, in the order in which the test below asks.
+fn has_its_first_stack(who: &str, case: &Case, [out, err]: [&[u8]; 2]) {
+    let strings = case.args.iter().chain(&case.env).map(String::as_str);
+    let cpu = if X86 { "x86_64" } else { "aarch64" };
+    let want: Vec<_> = strings.chain([cpu]).collect();
+    let out = String::from_utf8_lossy(out);
+    assert_eq!(out.lines().collect::<Vec<_>>(), want, "{who}'s strings");
+
+    let err = String::from_utf8_lossy(err);
+    let mut numbers = err
+        .lines()
+        .map(|n| n.parse::<i64>().expect("a number") as u64);
+    let mut vector = BTreeMap::new();
+    while let Some(key @ 1..) = numbers.next() {
+        vector.insert(key, numbers.next().expect("each key has a value"));
+    }
+    let program = program();
+    let (headers, count) = program.headers();
+    let headers = headers.expect("they are in its memory").get();
+    for (key, value) in [
+        (AuxKey::PHDR, headers),
+        (AuxKey::PHENT, 56),
+        (AuxKey::PHNUM, count.into()),
+        (AuxKey::PAGESZ, PAGE as u64),
+        (AuxKey::BASE, 0),
+        (AuxKey::FLAGS, 0),
+        (AuxKey::ENTRY, program.entry.get()),
+        (AuxKey::CLKTCK, 100),
+        (AuxKey::SECURE, 0),
+    ] {
+        let there = vector.get(&key.0).copied();
+        assert_eq!(there, Some(value), "what {who} says for {key:?}");
+    }
+    if X86 {
+        let can = vector.get(&AuxKey::HWCAP.0).copied();
+        assert_eq!(can, numbers.next(), "what {who} says that the CPU can do");
+    }
+}
+/// What a program that was really started finds on its first stack, less the 16 random bytes: getauxval(3). `tests/stack.rs`
+/// in `carrick-linux-abi` compares many more stacks with those of real Linux, but only as bytes.
+#[test]
+fn the_first_stack_is_linuxs() {
+    let both = ["args", "env", "vector", "named:f"];
+    let words = both.into_iter().chain(X86.then_some("features"));
+    let case = Case {
+        env: vec!["A=1".to_owned(), "B=".to_owned()],
+        ..Case::asks(words)
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let got = natively::command(&case).output().expect("Linux runs it");
+        has_its_first_stack("Linux", &case, [&got.stdout, &got.stderr]);
+    }
+    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+    carrick::alone(move || {
+        let machine = carrick::machine();
+        let got = carrick::run(&machine, carrick::spec(&FILE, &case)).expect("it runs");
+        let said = [&*got.stdout.bytes, &got.stderr.bytes];
+        has_its_first_stack("carrick", &case, said);
+        carrick::stop(machine);
+    })
+}
+
+/// What uname(2) says of the system and of its CPU. The other four texts are for each system to say.
+#[test]
+fn a_program_hears_that_this_is_linux() {
+    let at = *TAKES;
+    let ask = |at| Call {
+        n: host::SYS_UNAME.into(),
+        fd: at,
+        at: 0,
+        len: 0,
+    };
+    let texts = [
+        (0, "Linux\0"),
+        (4, if X86 { "x86_64\0" } else { "aarch64\0" }),
+    ];
+    let looks = texts.map(|(which, text)| {
+        let len = text.len() as u64;
+        (write(1, at + 65 * which, len), len as i64)
+    });
+    let bad = [0, BAD, *END - 389].map(|at| (ask(at), EFAULT));
+    everywhere([Case {
+        out: Out::Bytes(texts.map(|(_, text)| text).concat().into_bytes()),
+        ..Case::into_nothing(&[&[(ask(at), 0)], &looks[..], &bad].concat())
+    }]);
+}
 
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
 fn unknown() -> Case {
@@ -786,6 +1287,14 @@ mod on_carrick {
         Named::Getppid,
         Named::Gettid,
         Named::SetTidAddress,
+        Named::RtSigaction,
+        Named::RtSigprocmask,
+        Named::Sigaltstack,
+        Named::SetRobustList,
+        Named::GetRobustList,
+        Named::Prlimit64,
+        Named::Umask,
+        Named::Uname,
     ];
 
     fn program(name: &str) -> Vec<u8> {
@@ -935,7 +1444,86 @@ mod on_carrick {
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
                 assert_eq!(counted, 6, "codes of arch_prctl were counted");
             }
+            // Limits that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
+            let mut limits = Steps::default();
+            let changes = [0, 2, 6, 9];
+            for what in changes {
+                for (limit, answer) in [
+                    ([MINUS, MINUS], 0),
+                    ([5, MINUS], ENOSYS),
+                    ([5, 5], ENOSYS),
+                    ([6, 5], EINVAL),
+                    ([MINUS, MINUS], 0),
+                ] {
+                    limits.put(*TAKES, &limit);
+                    let args = [0, what, *TAKES, *GIVES];
+                    limits.call(host::SYS_PRLIMIT64, args, answer);
+                }
+                limits.finds(*GIVES, &[MINUS, MINUS]);
+            }
+            let machine = machine();
+            runs(&machine, &limits.case());
+            let counted = stop(machine).kernel[Count::UnknownCall as usize];
+            assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
         })
+    }
+    /// What a program has before it has asked for anything, as the records in `native` say of real Linux: see
+    /// `surroundings` in `tests/native.rs`.
+    #[test]
+    fn a_program_starts_with_these_limits() {
+        const ALL: u64 = MINUS;
+        let limits = [
+            [ALL, ALL],
+            [ALL, ALL],
+            [ALL, ALL],
+            [8 << 20, ALL],
+            [0, ALL],
+            [ALL, ALL],
+            [ALL, ALL],
+            [1024, 524_288],
+            [8 << 20, 8 << 20],
+            [ALL, ALL],
+            [ALL, ALL],
+            [65_536, 65_536],
+            [819_200, 819_200],
+            [0, 0],
+            [0, 0],
+            [ALL, ALL],
+        ];
+        let mut all = Steps::default();
+        for (what, limit) in (0..).zip(limits) {
+            all.call(host::SYS_PRLIMIT64, [0, what, 0, *GIVES], 0);
+            all.finds(*GIVES, &limit);
+        }
+        carrick::check(vec![all.case()]);
+    }
+    /// Which Linux it says that it is. That's one of the few things that are different on purpose.
+    #[test]
+    fn uname_says_which_linux_this_is() {
+        let ask = Call {
+            n: host::SYS_UNAME.into(),
+            fd: *TAKES,
+            at: 0,
+            len: 0,
+        };
+        let cpu = if X86 { "x86_64" } else { "aarch64" };
+        let texts = [
+            "Linux",
+            "carrick",
+            "6.12.0-carrick",
+            "#1 SMP",
+            cpu,
+            "(none)",
+        ];
+        let texts = texts.map(|text| {
+            let mut all = text.as_bytes().to_vec();
+            all.resize(65, 0);
+            all
+        });
+        carrick::check(vec![Case {
+            out: Out::Bytes(texts.concat()),
+            ..Case::into_nothing(&[(ask, 0), (write(1, *TAKES, 390), 390)])
+        }]);
     }
     /// Every call that belongs to a feature, by its number here.
     fn calls_of(feature: Feature) -> impl Iterator<Item = (Call, i64)> {
