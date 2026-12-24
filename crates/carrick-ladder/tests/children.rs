@@ -5,12 +5,12 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
-use carrick_bare::{HangLimit, build_kernel};
+use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
-    run::{launch, status},
+    run::{launch, launch_file, status},
     toy::InUse,
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -864,4 +864,138 @@ fn a_yield_costs_exactly_this() {
             }
         }
     })
+}
+/// Only to measure, and never to land (#4811): what it costs to give stacks back. The kernel is the product's, but for this: a
+/// machine with 2 MiB more memory keeps every stack. Both take turns. It always fails, so that everybody sees the numbers.
+fn what_a_flush_costs(cpus: u32) {
+    const HAS: u64 = 512 << 20;
+    const KEEPS_ALL: u64 = HAS + (2 << 20);
+    /// In each run of waves.
+    const CHILDREN: u64 = 4_000;
+    carrick_bare::alone(HangLimit::secs(900), move || {
+        let kernel = build_kernel_as("release", "carrick-kernel-linux", "carrick-kernel-linux");
+        let spec = programs::Spec {
+            name: "waves",
+            kind: programs::ProgramKind::Linux,
+        };
+        let folder = std::env::temp_dir().join(format!("waves-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let program = programs::build(&spec, host(), &folder).expect("it builds");
+        std::fs::remove_dir_all(&folder).expect("it was there");
+        let machine = |memory| {
+            let kernel = System::from_kernel_file(kernel.clone());
+            let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
+            machine.start(LIMIT.time() / 2).expect("a machine")
+        };
+        let begin = |machine: &Machine, part: &str| {
+            let launch = launch_file(program.clone(), "waves", &[part]);
+            machine.run(launch).expect("a launch")
+        };
+        let ends = |running: Running, part: &str| {
+            let output = running.wait_with_output().expect("it runs");
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(
+                (output.end.how, output.end.code),
+                (How::Exited, 0),
+                "{part}: {said}"
+            );
+        };
+        // A machine's whole life, and how long the program took after another one like it had warmed it up.
+        let waves = |memory, size: u64| {
+            let part = format!("{size}x{}", CHILDREN / size);
+            let machine = machine(memory);
+            ends(begin(&machine, &format!("{size}x1")), "the first");
+            let since = Instant::now();
+            ends(begin(&machine, &part), &part);
+            let took = since.elapsed().as_secs_f64() * 1e6 / CHILDREN as f64;
+            let counts = machine.shutdown_counted(Duration::ZERO).expect("it halts");
+            (took, counts.kernel[Count::Flush as usize])
+        };
+        let median = |mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            all[all.len() / 2]
+        };
+        let mut said = String::new();
+        for size in [8, 16, 32, 64, 1_000] {
+            let (mut gives, mut keeps, mut ratios) = (vec![], vec![], vec![]);
+            let mut flushes = [0; 2];
+            for turn in 0..11 {
+                let mut took = [0.0; 2];
+                // Whoever comes first changes each time.
+                for which in [turn % 2, 1 - turn % 2] {
+                    (took[which], flushes[which]) = waves([HAS, KEEPS_ALL][which], size);
+                }
+                gives.push(took[0]);
+                keeps.push(took[1]);
+                ratios.push(took[0] / took[1])
+            }
+            let (least, most) = (
+                ratios.iter().copied().fold(f64::MAX, f64::min),
+                ratios.iter().copied().fold(0.0, f64::max),
+            );
+            said += &format!(
+                "waves of {size}: {:.1} us a child, and {:.1} if all stay. By pairs {:.3}, from {least:.3} to {most:.3}. Flushes {flushes:?}\n",
+                median(gives),
+                median(keeps),
+                median(ratios)
+            );
+        }
+        // Beside programs that compute, one for each other CPU. How long those take.
+        if cpus > 1 {
+            let computes = |memory, beside: Option<&str>| {
+                let machine = machine(memory);
+                let mut waves = beside.map(|part| begin(&machine, part));
+                let since = Instant::now();
+                let all: Vec<_> = (1..cpus).map(|_| begin(&machine, "c10000")).collect();
+                all.into_iter().for_each(|one| ends(one, "computes"));
+                let took = since.elapsed().as_secs_f64() * 1e3;
+                if let Some(waves) = &mut waves {
+                    waves.kill().expect("it is still there");
+                    waves.wait().expect("it ends");
+                }
+                let counts = machine.shutdown_counted(Duration::ZERO).expect("it halts");
+                (
+                    took,
+                    counts.kernel[Count::Flush as usize],
+                    counts.kernel[Count::StackOut as usize],
+                )
+            };
+            let nobody = median((0..5).map(|_| computes(HAS, None).0).collect());
+            said += &format!("computing beside nobody: {nobody:.0} ms\n");
+            for size in [8, 32, 1_000] {
+                let (mut gives, mut keeps, mut ratios) = (vec![], vec![], vec![]);
+                let mut did = [(0, 0); 2];
+                for turn in 0..11 {
+                    let mut took = [0.0; 2];
+                    for which in [turn % 2, 1 - turn % 2] {
+                        let (time, flushes, stacks) =
+                            computes([HAS, KEEPS_ALL][which], Some(&format!("{size}x0")));
+                        (took[which], did[which]) = (time, (flushes, stacks));
+                    }
+                    gives.push(took[0]);
+                    keeps.push(took[1]);
+                    ratios.push(took[0] / took[1])
+                }
+                let (least, most) = (
+                    ratios.iter().copied().fold(f64::MAX, f64::min),
+                    ratios.iter().copied().fold(0.0, f64::max),
+                );
+                said += &format!(
+                    "computing beside waves of {size}: {:.0} ms, and {:.0} if all stay. By pairs {:.3}, from {least:.3} to {most:.3}. Flushes and stacks {did:?}\n",
+                    median(gives),
+                    median(keeps),
+                    median(ratios)
+                );
+            }
+        }
+        panic!("MEASURED on {cpus} CPUs:\n{said}")
+    })
+}
+#[test]
+fn what_a_flush_costs_on_one() {
+    what_a_flush_costs(1)
+}
+#[test]
+fn what_a_flush_costs_on_four() {
+    what_a_flush_costs(4)
 }

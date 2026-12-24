@@ -78,7 +78,16 @@ impl<S: Sys> Memory<S> {
         check(rest.0 <= free.end.0, "there is no free memory");
         Memory {
             // SAFETY: the caller's.
-            stacks: unsafe { Stacks::new(free.start) },
+            stacks: unsafe {
+                Stacks::new(
+                    free.start,
+                    if free.end.0 & (2 << 20) == 0 {
+                        16
+                    } else {
+                        usize::MAX
+                    },
+                )
+            },
             // SAFETY: the caller's.
             frames: unsafe { Frames::new(rest..free.end) },
             heap: Heap::new(),

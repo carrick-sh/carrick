@@ -23,6 +23,10 @@ struct FreeStacks {
     ///
     /// Bare: a count of bytes.
     deepest: usize,
+    /// Only to measure (#4811): so many spare ones make some go.
+    ///
+    /// Bare: a count of stacks.
+    enough: usize,
     /// How many somebody has.
     ///
     /// Bare: a count of stacks.
@@ -99,7 +103,7 @@ impl<S: Sys> Stacks<S> {
         clippy::disallowed_methods,
         reason = "a table of our own, not bytes that mean something"
     )]
-    pub(crate) unsafe fn new(table: Gpa) -> Stacks<S> {
+    pub(crate) unsafe fn new(table: Gpa, enough: usize) -> Stacks<S> {
         let first = S::A::window(Frame(table.0 / PAGE as u64)).cast::<u64>();
         let places = Places {
             // SAFETY: the caller's. Zero is a word.
@@ -110,6 +114,7 @@ impl<S: Sys> Stacks<S> {
             free: Locked::new(FreeStacks {
                 spare: FreeList::new(),
                 spares: 0,
+                enough,
                 places,
                 deepest: 0,
                 out: 0,
@@ -155,7 +160,7 @@ impl<S: Sys> Stacks<S> {
             if spares != free.spares || spares + free.out != made {
                 return Err("STACK: a stack got lost");
             }
-            if spares >= STAY + AT_ONCE {
+            if spares >= free.enough {
                 return Err("STACK: more stacks stay than should");
             }
             if free.deepest > MOST {
@@ -225,7 +230,7 @@ impl<S: Sys> Stacks<S> {
                 unsafe { free.spare.push(stack.lowest().add(LINK)) }
             }
             free.spares += 1;
-            if free.spares < STAY + AT_ONCE || wrong!(EverySpareStackStays) {
+            if free.spares < free.enough || wrong!(EverySpareStackStays) {
                 return None;
             }
             free.spares = STAY;
