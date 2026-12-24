@@ -7,6 +7,7 @@ carrick_wire::mistakes! {
     /// A parent's place for the status is bad, and the wait says all the same that it has written it.
     ABadPlaceIsForgotten => ["carrick-ladder a_status_without_a_place" says "how the parent ended"];
     /// A child asks for its parent's number, and hears that this is outside its container.
-    NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
-        says "what two processes hear"];
+    NobodyHasAParent => [
+        "carrick-ladder a_process_knows_who_it_is" says "what two processes hear",
+        "carrick-ladder programs_from_the_manuals" says "getppid: not as on Linux"];
 }

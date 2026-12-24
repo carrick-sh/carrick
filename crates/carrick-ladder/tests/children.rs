@@ -205,6 +205,20 @@ fn programs_that_talk_through_pipes() {
     })
 }
 
+/// Each asks one call, or a family of them, what its manual page promises. `getrandom` has a buffer of 32 MiB.
+#[test]
+fn programs_from_the_manuals() {
+    alone(|| {
+        for name in ["getppid", "getrandom"] {
+            for cpus in [1, 2] {
+                let counts = as_on_linux_with(cpus, 128 << 20, case(name));
+                let unknown = counts.kernel[Count::UnknownCall as usize];
+                assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
+            }
+        }
+    })
+}
+
 /// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
 fn in_use(machine: &Machine) -> Out {
     let toy = machine.run(launch(programs::named("toy_counts"), &[]));

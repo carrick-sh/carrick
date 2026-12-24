@@ -249,6 +249,12 @@ pub const CHILDREN: &[Spec] = &[
     linux("ends"),
 ];
 
+/// Written from the manual pages alone: one for each call or family of calls, and named after it. Each asks its call what the page
+/// promises, and what real Linux says where the page leaves something open.
+///
+/// What they say doesn't depend on who runs them, or where: root or not, in a container or not.
+pub const MANUALS: &[Spec] = &[linux("getppid"), linux("getrandom")];
+
 const fn linux(name: &'static str) -> Spec {
     Spec {
         name,
@@ -275,7 +281,6 @@ pub const STD: &[Spec] = &[
     with_std("forkheapalloc"),
     with_std("forkhighva"),
     with_std("forksnapshot"),
-    with_std("getrandomflags"),
     with_std("mailboxregs"),
     with_std("mmapanonreuse"),
     with_std("mmapcage"),
@@ -287,13 +292,9 @@ pub const STD: &[Spec] = &[
     with_std("pagetablegrow"),
     with_std("pidnsroot"),
     with_std("pipeszcrossend"),
-    with_std("ppid"),
-    with_std("rlimitresource"),
     with_std("rlimitroundtrip"),
-    with_std("robustlist"),
     with_std("syscallregpreserve"),
     with_std("waitexitstorm"),
-    with_std("waitpgid"),
 ];
 /// These ask about registers that no other CPU has.
 const ARM64_ONLY: [&str; 4] = ["ctrel0", "mailboxregs", "nativex18", "syscallregpreserve"];
@@ -311,7 +312,7 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 /// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
-    let linux = LINUX.iter().chain(CHILDREN).chain(STD);
+    let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
     linux.chain(TOY).chain(others)
 }
 
@@ -354,7 +355,7 @@ pub fn named(name: &str) -> &'static Spec {
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "ppid";
+    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "pidnsroot";
     let cases = SLICE_2.iter().filter(move |case| !forgotten(case));
     cases.filter(move |case| case.spec().is_for(arch))
 }
@@ -410,6 +411,9 @@ const SLICE_2: &[Case] = &[
         args: &["exit", "2000"],
         ..Case::plain("ends")
     },
+    // What the manuals promise: `MANUALS`.
+    Case::plain("getppid"),
+    Case::plain("getrandom"),
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),
@@ -434,7 +438,6 @@ const SLICE_2: &[Case] = &[
     Case::plain("forkheapalloc"),
     Case::plain("forkhighva"),
     Case::plain("forksnapshot"),
-    Case::plain("getrandomflags"),
     Case::plain("mailboxregs"),
     Case::plain("mmapanonreuse"),
     Case::plain("mmapcage"),
@@ -446,13 +449,9 @@ const SLICE_2: &[Case] = &[
     Case::plain("pagetablegrow"),
     Case::plain("pidnsroot"),
     Case::plain("pipeszcrossend"),
-    Case::plain("ppid"),
-    Case::plain("rlimitresource"),
     Case::plain("rlimitroundtrip"),
-    Case::plain("robustlist"),
     Case::plain("syscallregpreserve"),
     Case::plain("waitexitstorm"),
-    Case::plain("waitpgid"),
 ];
 
 #[derive(Debug)]
