@@ -38,3 +38,4 @@ pub use role::*;
 pub use sched::*;
 pub use stream::*;
 pub use thread::*;
+pub use trace::Out;

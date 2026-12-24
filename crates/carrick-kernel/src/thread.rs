@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
-    trace::{count, trace},
+    trace::{Out, count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
@@ -279,6 +279,12 @@ impl<'a, S: Sys> Cx<'a, S> {
             return Ok(());
         }
         self.me.word().alive()
+    }
+    /// What is out of the kernel's memory, if nobody but this thread does anything just now: every other CPU sleeps, and no
+    /// thread waits for one. Otherwise `None`, because somebody may be in the middle of something. So a test can say that a
+    /// program that goes on has left nothing behind (CLEAN). The caller's own is in it too.
+    pub fn out_if_alone(&mut self) -> Option<Out> {
+        (self.kernel().sched.out_if_alone)(&mut self.at)
     }
     /// Says whether the new program may run.
     fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {

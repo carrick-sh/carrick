@@ -1,0 +1,19 @@
+{
+  "program": "ends",
+  "arch": "x86_64",
+  "program_sha256": "1f6452cd78bbad157dac9892381daaf58591430b046ce59a07f36752bb31efbf",
+  "args": [
+    "exit",
+    "2000"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 41,
+  "stdout_sha256": "0c79fe0f834ed2550aab0bf7b535cfdf0a06f617dc799a10de5cbe11a8ef273a",
+  "stdout": "children that ended as they should: 2000\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413"
+}

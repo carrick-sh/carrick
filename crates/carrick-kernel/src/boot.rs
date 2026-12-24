@@ -9,7 +9,8 @@ use crate::{
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{Desk, Real, RunQueue, give_way, hurry, may_run, prepare},
+    sched::{Desk, Real, RunQueue, give_way, hurry, may_run, out_if_alone, prepare},
+    trace::Out,
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
@@ -132,6 +133,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, Top>),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
+    pub(crate) out_if_alone: fn(&mut At<'_, Top>) -> Option<Out>,
     /// For the idle check, and so is the next one.
     pub(crate) has_stack: fn(&S::Seat) -> bool,
     pub(crate) is_started: fn(&S::Seat) -> bool,
@@ -159,6 +161,7 @@ impl<A: Arch> Real<A> {
         unused_stack: Seat::unused_stack,
         give_way: give_way::<A>,
         hurry: hurry::<A>,
+        out_if_alone: out_if_alone::<A>,
         has_stack: Seat::has_stack,
         is_started: Seat::is_started,
     };
