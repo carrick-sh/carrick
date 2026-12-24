@@ -75,6 +75,19 @@ fn main() -> ExitCode {
     ]
     .concat();
 
+    // PROTOTYPE, for a measurement: only what these crates can touch.
+    let all: Vec<_> = match env::var("AFFECTED") {
+        Ok(crates) => {
+            let hit = |name: &str| crates.split(' ').any(|c| c == name.replace('_', "-"));
+            all.into_iter()
+                .filter(|m| {
+                    hit(m.name.split_once("::").expect("crate::Name").0)
+                        || m.tests.iter().any(|w| hit(w.test.split_once(' ').expect("package test").0))
+                })
+                .collect()
+        }
+        Err(_) => all.to_vec(),
+    };
     // Only what shows nowhere else, or it would take hours.
     match env::args().nth(1).as_deref() {
         None => {}
