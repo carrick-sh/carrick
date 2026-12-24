@@ -699,6 +699,12 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         ..Case::plain("storm").as_a(Form::Child)
     },
     Case {
+        name: "storm-exit-orphan-exec-in-a-child",
+        args: &["exit", "orphan", "exec"],
+        brings: &["storm"],
+        ..Case::plain("storm").as_a(Form::Child)
+    },
+    Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").as_a(Form::Child)
     },
