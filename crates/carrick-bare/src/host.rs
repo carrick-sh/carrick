@@ -10,12 +10,13 @@ use std::{
     any::Any,
     fmt,
     fs::File,
+    ops::Mul,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
     ptr::NonNull,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc::{RecvTimeoutError, Sender, channel},
     },
@@ -24,14 +25,52 @@ use std::{
 };
 
 const RAM: u64 = 64 << 20;
+
+/// How long a test waits for something before it says that it hangs. That has nothing to do with how long anything should
+/// take: a limit that a test is about is a plain [`Duration`].
+///
+/// It's the same work on each CPU, so our own arm64 CPU has longer for it.
+#[derive(Clone, Copy)]
+pub struct HangLimit(Duration);
+impl HangLimit {
+    /// On a real CPU.
+    pub const fn secs(secs: u64) -> HangLimit {
+        HangLimit(Duration::from_secs(secs))
+    }
+    /// On this one.
+    pub fn time(self) -> Duration {
+        self.0 * slower(cfg!(all(target_os = "linux", target_arch = "aarch64")))
+    }
+}
+impl Mul<u32> for HangLimit {
+    type Output = HangLimit;
+    fn mul(self, times: u32) -> HangLimit {
+        HangLimit(self.0 * times)
+    }
+}
+/// How much longer our own arm64 CPU has. It's the only one on arm64 Linux.
+///
+/// The limits were chosen for real CPUs. On GitHub's Arm machines, the longest case of `forms.rs` takes 12 to 21.2 s there, and
+/// its limit is 20 s. The longest test of `line.rs` takes 16 to 25 s and more, and has 30 s. The same work takes up to 1.7
+/// times as long on one of those machines as on another. With this, the slowest that anybody has seen needs little more than a
+/// third of its time.
+const SLOWER: u32 = 3;
+fn slower(our_own_arm64: bool) -> u32 {
+    if our_own_arm64 && !wrong!(OurOwnCpuIsAsFast) {
+        SLOWER
+    } else {
+        1
+    }
+}
+
 /// How long a CPU may take for one round. Far longer than it needs, however busy the host is. A whole test
 /// may take longer.
-const STUCK: Duration = Duration::from_secs(60);
+const STUCK: HangLimit = HangLimit::secs(60);
 /// In that time, the runner looks at the counts so often. It counts looks and not seconds: if the host
 /// doesn't let the runner run, it hasn't let the guest run either.
 const LOOKS: u32 = 20;
 /// How long to wait for kicked CPU threads to leave `run_cpu` before giving up and naming them.
-const JOIN_WAIT: Duration = Duration::from_secs(10);
+const JOIN_WAIT: HangLimit = HangLimit::secs(10);
 
 /// A kernel file for the runner, and the tests that it knows, in its own order.
 pub struct TestKernel {
@@ -89,6 +128,9 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")
         .arg(all)
+        // `build.rs` of `carrick-linux` switches off a wrapper of somebody else's in this way. It says why Cargo counts even
+        // that. So both make the same file, byte for byte.
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
         .output()
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
@@ -98,20 +140,77 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
 }
 
 /// Runs one test at a time, because a Mac's process has one machine at a time. If the test never ends, this
-/// panics after `limit`.
-pub fn alone(limit: Duration, test: impl FnOnce() + Send + 'static) {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+/// panics after `limit`, and says how far it got.
+pub fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    static ONE: Mutex<Passed> = Mutex::new(Passed {
+        tests: 0,
+        longest: Duration::ZERO,
+    });
+    let mut passed = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    *steps() = Steps {
+        done: 0,
+        last: None,
+    };
+    let begin = Instant::now();
     let (tell, news) = channel();
     let test = thread::spawn(move || {
         test();
         let _ = tell.send(());
     });
-    if let Err(RecvTimeoutError::Timeout) = news.recv_timeout(limit) {
-        panic!("after {limit:?} it is still waiting for the kernel")
+    if let Err(RecvTimeoutError::Timeout) = news.recv_timeout(limit.time()) {
+        let (limit, steps) = (limit.time(), *steps());
+        panic!("after {limit:?} it is still waiting for the kernel. {steps}. {passed}")
     }
     if let Err(panic) = test.join() {
         resume_unwind(panic)
+    }
+    passed.tests += 1;
+    passed.longest = passed.longest.max(begin.elapsed());
+}
+/// The test that runs [`alone`] has come one step further. If it never ends, that tells a slow one from one that hangs.
+pub fn step() {
+    if !wrong!(NobodyCountsSteps) {
+        let mut steps = steps();
+        steps.done += 1;
+        steps.last = Some(Instant::now());
+    }
+}
+fn steps() -> MutexGuard<'static, Steps> {
+    static STEPS: Mutex<Steps> = Mutex::new(Steps {
+        done: 0,
+        last: None,
+    });
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// How far a test is.
+#[derive(Clone, Copy)]
+struct Steps {
+    done: u32,
+    last: Option<Instant>,
+}
+impl fmt::Display for Steps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.last {
+            Some(last) => {
+                let (done, ago) = (self.done, last.elapsed());
+                write!(f, "The last of its {done} steps was {ago:.1?} ago")
+            }
+            None => write!(f, "It has told of no step"),
+        }
+    }
+}
+/// The tests of this process that have passed.
+struct Passed {
+    tests: u32,
+    longest: Duration,
+}
+impl fmt::Display for Passed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Passed { tests, longest } = self;
+        write!(
+            f,
+            "Tests that passed before it: {tests}, in at most {longest:.1?} each"
+        )
     }
 }
 
@@ -354,8 +453,8 @@ pub fn run_with<B: Backend>(
         rounds,
         |_| {},
         Arc::new(before_bind),
-        STUCK,
-        JOIN_WAIT,
+        STUCK.time(),
+        JOIN_WAIT.time(),
     )
 }
 
@@ -369,7 +468,15 @@ pub fn run_told<B: Backend>(
 ) -> End {
     let nothing = Arc::new(|_| {});
     run_inner::<B>(
-        kernel, own, test, cpus, 1, change, nothing, STUCK, JOIN_WAIT,
+        kernel,
+        own,
+        test,
+        cpus,
+        1,
+        change,
+        nothing,
+        STUCK.time(),
+        JOIN_WAIT.time(),
     )
 }
 
@@ -1001,6 +1108,42 @@ mod tests {
         assert!(msg.contains("CpuId(1)"), "{msg}");
         assert!(msg.contains("cpu 0"), "{msg}");
         assert!(!msg.contains("bind_failure"), "{msg}");
+    }
+
+    /// The limits of a real CPU stay as they are.
+    #[test]
+    fn only_our_own_arm64_cpu_has_longer() {
+        assert_eq!([slower(true), slower(false)], [3, 1], "how much longer");
+        let ours = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        let time = HangLimit::secs(20).time();
+        assert_eq!(time.as_secs(), if ours { 60 } else { 20 });
+    }
+
+    /// A busy host may not let the test begin before its limit, so this doubles that until the three steps are in it.
+    #[test]
+    fn whoever_never_ends_says_how_far_it_got() {
+        alone(HangLimit::secs(60), || {});
+        let says = |limit| {
+            let (go, waits) = channel::<()>();
+            let test = move || {
+                (0..3).for_each(|_| step());
+                let _ = waits.recv();
+            };
+            let said = std::panic::catch_unwind(|| alone(HangLimit(limit), test));
+            drop(go);
+            panic_message(said.expect_err("it never ends"))
+        };
+        let mut all = (0..8).map(|n| says(Duration::from_millis(50 << n)));
+        let said = all.find(|said| said.contains("The last of its 3 steps was "));
+        let said = said.expect("nobody hears how far it got");
+        assert!(
+            said.contains("it is still waiting for the kernel"),
+            "{said}"
+        );
+        assert!(
+            said.contains("Tests that passed before it: 1, in at most "),
+            "{said}"
+        );
     }
 
     /// What the runner says at each look, for as long as `counts` has any.

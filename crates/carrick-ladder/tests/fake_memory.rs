@@ -15,7 +15,8 @@ use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{
-        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, frame_at, page_among_tables,
+        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, at_stack_flush, frame_at,
+        page_among_tables,
     },
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
@@ -126,6 +127,7 @@ mod rows {
         a_copy_carries_on_where_it_stopped: 200;
         a_copy_into_another_space: 200;
         a_copy_in_pieces_into_another_space: 200;
+        bytes_that_nobody_may_change: 100;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         the_heap_grows_and_shrinks: 40;
@@ -547,6 +549,45 @@ fn stacks_go_while_others_come() {
                     cx.drain()
                 }
                 cx.round_done()
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "all of them")
+            }
+            cx.meet()
+        })
+    })
+}
+/// In the middle of a flush another CPU wants more stacks than are spare. It gets places that nobody has had, because the old
+/// stacks may still be known. The fake CPU stops whoever maps a stack where one is still known.
+#[test]
+fn a_place_is_taken_until_the_flush_is_over() {
+    static FLUSH: Meeting = Meeting::new("a CPU takes stacks in the middle of a flush");
+    alone("a_place_is_taken_until_the_flush_is_over", || {
+        on(2, 16 << 20, 0, |cx| {
+            let take = |cx: &mut Cx| -> Vec<_> {
+                (0..=STACKS_STAY)
+                    .map(|_| memory().stacks.take(&mut cx.at).expect("a stack"))
+                    .collect()
+            };
+            let give = |cx: &mut Cx, all: Vec<KernelStack>| {
+                for stack in all {
+                    memory().stacks.give(&mut cx.at.lend(), stack)
+                }
+                cx.drain()
+            };
+            if cx.cpu.0 == 1 {
+                let mut comes = FLUSH.comes(1);
+                comes.wait();
+                let all = take(cx);
+                comes.come();
+                cx.meet();
+                give(cx, all)
+            } else {
+                let all = take(cx);
+                let mut stays = FLUSH.stays(1);
+                at_stack_flush(move || stays.stay(), || give(cx, all));
+                cx.meet()
             }
             cx.meet();
             if cx.cpu.0 == 0 {
@@ -1990,7 +2031,7 @@ fn a_kill_ends_a_change_within_a_turn() {
     /// For each page four page tables, and three times its place in the set.
     const EACH: u32 = 7;
     /// Before the first page it takes as many places in the list at most. Each is a piece of the heap, which looks once at that
-    /// piece's page.
+    /// piece's page. If no piece were free, the heap would cut a new page, and that's two looks more. Here one always is.
     const ROOMS: u32 = 3;
     #[derive(Clone, Copy, Debug)]
     enum How {
@@ -2658,6 +2699,198 @@ fn a_family_on_several_cpus() {
                 cx.meet();
                 cx.round_done()
             }
+        })
+    })
+}
+/// A child has a list that its parent has too, and finds no memory at one of its requests. At each of the
+/// kernel's looks before and after that, the parent does something with the same list, on another CPU. What was refused has
+/// changed nothing, it can be done afterwards, and neither has what the other one did.
+#[test]
+fn a_parent_comes_in_while_its_child_finds_no_memory() {
+    use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
+    static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
+        f(&mut ASKED.lock().expect("a panic ends the process"))
+    }
+    fn until(turn: impl Fn(u32) -> bool) -> u32 {
+        loop {
+            let now = TURN.load(Acquire);
+            if turn(now) {
+                return now;
+            }
+            hint::spin_loop()
+        }
+    }
+    fn parents_turn() {
+        TURN.store(1, Release);
+        until(|now| now == 0);
+    }
+    /// Whether it was done. If not, there was no memory.
+    fn tries(
+        cx: &mut Cx,
+        space: &Ref<Space>,
+        does: Does,
+        byte: u8,
+        refuse: Refuse,
+    ) -> (bool, bool) {
+        let first = |n: u64| pages(n, 1).start;
+        Active::with(cx, space, |cx, space| {
+            let of_map = |done: Result<(), MapError>| match done {
+                Ok(()) => true,
+                Err(MapError::NoMemory) => false,
+                Err(e) => panic!("{does:?}: {e:?}"),
+            };
+            let of_write = |done: Result<u64, AccessError>| match done {
+                Ok(_) => true,
+                Err(AccessError::NoMemory) => false,
+                Err(e) => panic!("{does:?}: {e:?}"),
+            };
+            refuse.during(|| match does {
+                Writes(n) => of_write(shared_tests::write(cx, space, first(n), byte)),
+                UnmapsOne(n) => of_map(unmap(cx, space, pages(n, 1))),
+                UnmapsAll => of_map(unmap(cx, space, pages(0, 3))),
+                MapsOver(n) => of_map(map(cx, space, Some(first(n)), 1, WRITE).map(drop)),
+                Opens(n) => {
+                    let both = [None, Some(WRITE)];
+                    let done = both.map(|rights| of_map(protect(cx, space, pages(0, 3), rights)));
+                    assert_eq!(done, [true; 2], "a change of all rights cuts nothing");
+                    of_write(shared_tests::write(cx, space, first(n), byte))
+                }
+                Forks => match space.duplicate(&mut cx.at, &cx.me) {
+                    Ok(_) => true,
+                    Err(NoFork::NoMemory) => false,
+                    Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
+                },
+                Ends => unreachable!("an end wants no memory"),
+            })
+        })
+    }
+    fn has(cx: &mut Cx, space: &Ref<Space>) -> [Option<u8>; 3] {
+        Active::with(cx, space, |cx, space| {
+            [0, 1, 2].map(|page| byte(cx, space, page))
+        })
+    }
+    alone("a_parent_comes_in_while_its_child_finds_no_memory", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                while until(|now| now != 0) != 2 {
+                    let (does, space) = asked(Option::take).expect("it was asked");
+                    let left = does.does(cx, space.expect("it hasn't ended"), 2);
+                    asked(|asked| *asked = Some((does, left)));
+                    TURN.store(0, Release)
+                }
+                return;
+            }
+            let (mut met, mut refused, mut spared) = (0, 0, 0);
+            for childs in [Writes(1), UnmapsOne(1), MapsOver(1), Opens(1), Forks] {
+                let mut most = 0;
+                for parents in [
+                    Writes(0),
+                    Writes(1),
+                    UnmapsOne(1),
+                    UnmapsAll,
+                    MapsOver(1),
+                    Opens(0),
+                    Forks,
+                    Ends,
+                ] {
+                    for refuse in [Refuse::Only, Refuse::From] {
+                        for k in 0.. {
+                            // Whether any of these was refused. If not, the child wants no more than `k`.
+                            let mut any = false;
+                            for n in 0.. {
+                                let name = format!(
+                                    "{parents:?} at look {n} of a child that {childs:?}, {:?}",
+                                    refuse(k)
+                                );
+                                cx.drain();
+                                let before = left();
+                                let parent = Active::own(cx).leave();
+                                let child = Active::with(cx, &parent, |cx, space| {
+                                    map(cx, space, Some(pages(0, 1).start), 3, WRITE)
+                                        .expect("room");
+                                    for page in 0..3 {
+                                        shared_tests::write(cx, space, pages(page, 1).start, 1)
+                                            .expect("it may be written");
+                                    }
+                                    shared_tests::fork(cx, space)
+                                });
+                                assert_eq!(has(cx, &child), [Some(1); 3]);
+                                asked(|asked| *asked = Some((parents, Some(parent))));
+                                let came = Rc::new(Cell::new(None));
+                                let comes = {
+                                    let came = came.clone();
+                                    move || {
+                                        let may = !OneEach::has_the_memory();
+                                        came.set(Some(may));
+                                        if may {
+                                            parents_turn()
+                                        }
+                                    }
+                                };
+                                let ((done, no), _) =
+                                    at_look(n, comes, || tries(cx, &child, childs, 3, refuse(k)));
+                                assert!(
+                                    done || no,
+                                    "it says there is no memory, and nobody refused any: {name}"
+                                );
+                                any |= no;
+                                refused += u32::from(!done);
+                                spared += u32::from(no && done);
+                                met += u32::from(came.get() == Some(true));
+                                let want = if done { childs.leaves(3) } else { [Some(1); 3] };
+                                assert_eq!(
+                                    has(cx, &child),
+                                    want,
+                                    "what the child has, done: {done}: {name}"
+                                );
+                                if came.get() != Some(true) {
+                                    parents_turn()
+                                }
+                                let parent = asked(Option::take).and_then(|(_, space)| space);
+                                let its =
+                                    |cx: &mut Cx| parent.as_ref().map(|parent| has(cx, parent));
+                                let theirs = parent.as_ref().map(|_| parents.leaves(2));
+                                assert_eq!(its(cx), theirs, "what the parent has: {name}");
+                                if !done {
+                                    let again =
+                                        tries(cx, &child, childs, 3, Refuse::Only(u32::MAX));
+                                    assert_eq!(again, (true, false), "now there is memory: {name}")
+                                }
+                                assert_eq!(
+                                    has(cx, &child),
+                                    childs.leaves(3),
+                                    "what the child has in the end: {name}"
+                                );
+                                assert_eq!(
+                                    its(cx),
+                                    theirs,
+                                    "what the parent has in the end: {name}"
+                                );
+                                assert_eq!(finding(cx), Ok(()), "{name}");
+                                drop((child, parent));
+                                cx.drain();
+                                assert_eq!(left(), before, "something stayed behind: {name}");
+                                if came.get().is_none() {
+                                    break;
+                                }
+                            }
+                            if !any {
+                                break;
+                            }
+                            most = most.max(k + 1)
+                        }
+                    }
+                }
+                println!("a child that {childs:?} asks for up to {most} frames")
+            }
+            TURN.store(2, Release);
+            println!("met {met}, refused {refused}, refused and done all the same {spared}");
+            assert!(
+                met > 100 && refused > 100,
+                "it came only {met} times, and only {refused} were refused"
+            )
         })
     })
 }

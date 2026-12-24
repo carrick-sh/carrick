@@ -51,8 +51,12 @@ carrick_wire::mistakes! {
     TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: a frame got lost"];
     /// A page of the heap comes back whole, and stays cut into its old size.
-    AnEmptyPageStays => ["carrick-ladder the_heap_gives_its_pages_back"
-        says "PAGE: the heap keeps a page that nobody needs"];
+    AnEmptyPageStays => [
+        "carrick-ladder the_heap_gives_its_pages_back" says "PAGE: the heap keeps a page that nobody needs",
+        "carrick-ladder a_program_starts_after_a_long_list_without_memory"
+            says "PAGE: the heap keeps a page that nobody needs",
+        "carrick-ladder a_program_starts_after_many_files_without_memory"
+            says "PAGE: the heap keeps a page that nobody needs"];
     /// The heap sees that a page is whole, lets go of the lock, and gives the page back later.
     AnEmptyPageGoesLater => ["carrick-kernel model::heap::a_page_empties_beside_a_take"
         says "PAGE: somebody wrote to memory after it was given back"];
@@ -77,7 +81,7 @@ carrick_wire::mistakes! {
     /// The frames of a stack go back while a CPU may still reach them.
     StacksGoBeforeTheFlush => ["carrick-ladder stacks_go_back_to_the_frames" says "is still a stack's"];
     /// Another stack may have a place while a CPU may still reach the one that was there.
-    PlacesGoBeforeTheFlush => ["carrick-ladder stacks_go_while_others_come" says "there is a stack at place"];
+    PlacesGoBeforeTheFlush => ["carrick-ladder a_place_is_taken_until_the_flush_is_over" says "there is a stack at place"];
     /// A stack goes, and with it what it says about how deep it was used.
     ADeepStackIsForgotten => ["carrick-ladder a_deep_stack_is_named_when_it_has_gone" says "nobody noticed"];
     /// Nobody looks how deep a thread went on its stack.
@@ -265,8 +269,10 @@ carrick_wire::mistakes! {
         "carrick-ladder a_parent_comes_in_at_any_look_of_its_child" says "something stayed behind",
         "carrick-ladder rows::two_that_leave_one_list_at_once" says "frames left"];
     /// The first one that lets go of a list takes the pages with it.
-    TheFirstEmptiesTheList => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "one of them sees what the other wrote"];
+    TheFirstEmptiesTheList => [
+        "carrick-ladder rows::both_write_and_neither_sees_it"
+        says "one of them sees what the other wrote",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory" says "what the child has, done: false"];
     /// An entry lets a program write, and the next fork doesn't hear of it. So it leaves out that block.
     AnOpenEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_each_open_page"
         says "PAGE: a shared page may still be written"];
@@ -374,6 +380,8 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// Bytes that nobody changes begin again with each page that the kernel fills itself.
+    BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.
     NoMemoryForgetsTheBytes => ["carrick-ladder a_copy_in_pieces_goes_on_after_no_memory"
         says "after 0 bytes"];

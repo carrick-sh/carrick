@@ -44,6 +44,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
         "a_copy_into_another_space" => a_copy_into_another_space(cx),
         "a_copy_in_pieces_into_another_space" => a_copy_in_pieces_into_another_space(cx),
+        "bytes_that_nobody_may_change" => bytes_that_nobody_may_change(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "the_heap_grows_and_shrinks" => the_heap_grows_and_shrinks(cx),
@@ -936,6 +937,61 @@ pub fn a_copy_in_pieces_into_another_space(cx: &mut Cx) {
         drop((space, mine));
         cx.drain();
         cx.round_done()
+    }
+}
+
+/// A text goes to a program from where nobody may write, as an image's bytes do. On its way are a page that a child shares, two
+/// that nobody has touched, and a hole. All that lies before the hole arrives, in one copy or in two, and the child keeps its
+/// own page.
+pub fn bytes_that_nobody_may_change(cx: &mut Cx) {
+    static TEXT: [u8; 4 * PAGE] = {
+        let mut text = [0; 4 * PAGE];
+        let mut n = 0;
+        while n < text.len() {
+            text[n] = (n % 251) as u8;
+            n += 1
+        }
+        text
+    };
+    /// As much as a kernel stack has room for.
+    const SOME: usize = PAGE / 8;
+    let start = va(1 << 21);
+    let first_page = (start.get()..start.get() + PAGE as u64).step_by(SOME);
+    for _ in 0..cx.rounds() {
+        let space = Active::own(cx);
+        map(cx, &space, Some(start), 3, WRITE).expect("room");
+        for at in first_page.clone() {
+            put(cx, &space, at, &mut [0xff; SOME]).expect("it may be written");
+        }
+        let child = shared_tests::fork(cx, &space);
+
+        let skip = cx.below(PAGE);
+        let (whole, past) = (3 * PAGE - skip, cx.below(100));
+        let (at, first) = (start.get() + skip as u64, cx.below(whole));
+        let user = range_of(at, whole + past).expect("in the user half");
+        let mut copy = Transfer::new(&*space, user);
+        let (one, two) = TEXT[..whole + past].split_at(first);
+        let end = copy.put_bytes(&mut cx.at, &cx.me, one);
+        assert_eq!(end.map_err(how_far), Ok(()));
+        let end = copy.put_bytes(&mut cx.at, &cx.me, two);
+        assert_eq!(
+            end.map_err(how_far),
+            if past > 0 { Err(whole) } else { Ok(()) }
+        );
+
+        let mut was = [0; SOME];
+        for (nr, want) in TEXT[..whole].chunks(SOME).enumerate() {
+            let was = &mut was[..want.len()];
+            get(cx, &space, at + (nr * SOME) as u64, was).expect("it's there");
+            assert_eq!(was, want, "other bytes");
+        }
+        for at in first_page.clone() {
+            get(cx, &child, at, &mut was).expect("it's there");
+            assert_eq!(was, [0xff; SOME], "the child's page");
+        }
+        drop((child, space));
+        cx.drain();
+        cx.round_done();
     }
 }
 
