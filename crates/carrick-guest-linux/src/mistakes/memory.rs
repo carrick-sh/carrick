@@ -52,6 +52,8 @@ carrick_wire::mistakes! {
     WhatGivesWayStillCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The heap goes back, and nobody looks whether it's still longer than it may be. On Linux it stays then.
     AHeapOnlyGrowsIntoItsLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A heap may be as long as it is, and can't get shorter, because all of the program's data together is over the limit.
+    ASmallerHeapIsNewData => ["carrick-ladder a_limit_stops_no_stack_and_no_smaller_heap" says "how the parent ended"];
     /// A program becomes another one, which has more memory than its limits allow.
     ANewProgramMayHaveAnything => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.

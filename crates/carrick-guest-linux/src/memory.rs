@@ -381,6 +381,9 @@ fn fit_heap<S: Sys>(
         };
         all.map(at, me, range, new)
     } else if new < old {
+        if wrong!(ASmallerHeapIsNewData) && !may_map(all, at, me, most, range, Some(HEAP)) {
+            return Err(MapError::NoMemory);
+        }
         if all.first_in(at, me, range).is_none() && !wrong!(TheHeapGivesBackNothing) {
             return Err(MapError::Refused);
         }

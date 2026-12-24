@@ -2843,6 +2843,35 @@ fn a_new_program_fits_into_its_limits() {
         stop(host)
     })
 }
+/// What the limits let through here, and not on Linux: docs/linux.md. The stack still grows when the process has as many addresses as
+/// it may. And a heap that is too long only together with the data in the program's file can shrink.
+#[test]
+fn a_limit_stops_no_stack_and_no_smaller_heap() {
+    const PAGES: u64 = PAGE as u64;
+    /// `file` gives the program these pages to write to.
+    const DATA: u64 = 1 + (MOST as u64).div_ceil(PAGES) + 1;
+    const HEAP: u64 = FAR + MOST as u64 + PAGES;
+    const DEEP: u64 = UserVa::END - (1 << 20);
+    let heap = |pages: u64| HEAP + pages * PAGES;
+    let ends_at = |pages: u64| UserVa::new(heap(pages)).expect("a user address").into();
+    let mut all = Family::new();
+    let begins = all.here();
+    all.asks([BRK, heap(100), 0], ends_at(100));
+    all.puts(&[(DATA + 60) * PAGES, u64::MAX]);
+    all.does(limit(Resource::Data.number(), TAKES, 0));
+    all.asks([BRK, heap(101), 0], ends_at(100));
+    all.asks([BRK, heap(90), 0], ends_at(90));
+    all.puts(&[PAGES, u64::MAX]);
+    all.does(limit(Resource::AddressSpace.number(), TAKES, 0));
+    all.asks([BRK, heap(91), 0], ends_at(90));
+    all.finds_at(DEEP, 0);
+    all.0.push(Step::Store(DEEP, u64::MAX));
+    all.finds_at(DEEP, u64::MAX);
+    all.ends();
+    alone("a_limit_stops_no_stack_and_no_smaller_heap", || {
+        assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
+    })
+}
 /// Linux's rules for what may be promised to a program, as a plain list. Each entry is three eighths of all memory, so two of
 /// them fit and three don't.
 ///
