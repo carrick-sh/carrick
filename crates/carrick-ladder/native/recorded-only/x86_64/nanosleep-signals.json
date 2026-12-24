@@ -1,7 +1,7 @@
 {
   "program": "nanosleep",
   "arch": "x86_64",
-  "program_sha256": "d562548a36b0ed77ee029af218fcfbc7d94cb5df8200c21e642aea44dde323a6",
+  "program_sha256": "938fba442b1ef8b3d6476005214dca4a9c30796e2af47b5e7aab97987d4b9e6f",
   "args": [
     "signals"
   ],
@@ -14,9 +14,9 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 550,
-  "stdout_sha256": "8e63e7a97ce14280bf80beae34d39337c294504fcd557b6bcb2eaa876f607243",
-  "stdout": "a handler hears a signal, again and again\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\nwith SA_RESTART\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\na signal that nobody has a handler for, again and again\n  20 milliseconds 0\n    so much has passed 1\n    it says what is left 0\n",
+  "stdout_bytes": 742,
+  "stdout_sha256": "bbde0aa568e4a7fc14e129b102b23c3f45060d886eb4bc765f6323fdce0d4e51",
+  "stdout": "a handler hears a signal, again and again\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\nwith SA_RESTART\n  1000 seconds -4\n    nearly all of it is left 1\n  nobody wants to know what is left -4\n  what is left goes nowhere -14\n  both times have one place -4\n    nearly all of it is left 1\na signal that nobody has a handler for, again and again\n  20 milliseconds 0\n    so much has passed 1\n    it says what is left 0\nsomebody stops it again and again, and it goes on each time\n  1000 seconds, until a handler hears a signal -4\n    it has ended before that 0\n    nearly all of it is left 1\n  the child's end 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
@@ -27,11 +27,13 @@
       9,
       13,
       14,
+      24,
       35,
       39,
       56,
       61,
       62,
+      219,
       228
     ],
     "unnoticed": []

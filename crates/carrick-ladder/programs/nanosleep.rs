@@ -116,6 +116,37 @@ fn signals() {
         (end - begin >= 20 * MILLISECOND).into(),
     );
     say(b"    it says what is left ", (left != UNKNOWN).into());
+    stopped()
+}
+/// signal(7) names calls that end when somebody has stopped their thread and it goes on again. This isn't one of them.
+fn stopped() {
+    const WNOHANG: u64 = 1;
+    title(b"somebody stops it again and again, and it goes on each time");
+    // Whether its parent has begun to send the signal that ends its sleep.
+    let last = Together::new();
+    let child = fork();
+    if child == 0 {
+        let mut left = UNKNOWN;
+        let answer = sleep(&LONG, &raw mut left as u64);
+        let too_early = last.get() == 0;
+        say(b"  1000 seconds, until a handler hears a signal ", answer);
+        say(b"    it has ended before that ", too_early.into());
+        say(b"    nearly all of it is left ", nearly_all(left));
+        exit(0)
+    }
+    for _ in 0..10 {
+        stop_and_go(child)
+    }
+    last.add();
+    // It may not be asleep yet, so one signal isn't enough.
+    let status = until_some(|| {
+        let mut status = 0u32;
+        must(call(KILL, [child, SIGUSR1]));
+        must(sleep(&[0, MILLISECOND], 0));
+        let ended = must(call(WAIT4, [child, &raw mut status as u64, WNOHANG]));
+        (ended == child).then_some(status)
+    });
+    say(b"  the child's end ", status.into());
 }
 
 fn main(start: Start) {

@@ -639,3 +639,18 @@ pub fn limit(what: u64, most: u64) {
     both[0] = most;
     must(call(PRLIMIT64, [0, what, &raw const both as u64]));
 }
+
+/// This child stops, and as soon as it has, it goes on. Between two of these, it gets on for a millisecond.
+#[track_caller]
+pub fn stop_and_go(child: u64) {
+    const WUNTRACED: u64 = 2;
+    must(call(KILL, [child, SIGSTOP]));
+    let mut status = 0u32;
+    must(call(WAIT4, [child, &raw mut status as u64, WUNTRACED]));
+    if status != (SIGSTOP as u32) << 8 | 0x7f {
+        stop(b"  it hasn't stopped, but ", status.into())
+    }
+    must(call(KILL, [child, SIGCONT]));
+    let millisecond = [0u64, 1_000_000];
+    must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+}
