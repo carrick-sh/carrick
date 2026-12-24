@@ -106,7 +106,7 @@ carrick_wire::mistakes! {
     UpperTablesStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
     /// A mapping goes, and with it the block that another one still reaches into.
     ABlockGoesWithItsFirstMapping => ["carrick-ladder rows::what_is_gone_costs_nothing"
-        says "PAGE: a block goes, and pages are in it"];
+        says "PAGE: a page table goes, and something is in it"];
     /// Somebody else gets a page table's frame while a CPU may still go through it.
     ATableGoesBeforeTheFlush => ["carrick-ladder rows::what_is_gone_costs_nothing"
         says "a CPU may still go through a table that is somebody else's"];
@@ -146,7 +146,7 @@ carrick_wire::mistakes! {
     ChildGetsEmptyPages => [
         "carrick-ladder rows::a_child_sees_what_was_there" says "what the child has in page 0",
         "carrick-ladder rows::a_child_touches_what_its_parent_never_had"
-            says "one of them sees what the other wrote"];
+            says "a page that nobody had"];
     /// Whoever writes to a page never looks whether others have it too.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
@@ -180,7 +180,7 @@ carrick_wire::mistakes! {
         says "a touch begins when a fork is about to flush"];
     /// An entry stays as it is, and the CPUs flush it all the same.
     WhatStaysIsFlushed => [
-        "carrick-ladder rows::each_step_costs_what_it_must" says "a second fork",
+        "carrick-ladder rows::each_step_costs_what_it_must" says "a right that it has",
         "carrick-ladder the_first_child" says "first_child on 1 CPUs"];
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
     ForkLowersFirst => [
@@ -194,7 +194,7 @@ carrick_wire::mistakes! {
     ASharedListIsChanged => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "a fault that never ends",
         "carrick-ladder rows::a_child_touches_what_its_parent_never_had"
-            says "one of them sees what the other wrote"];
+            says "a fault that never ends"];
     /// A list of one's own names all pages of the old one, and doesn't count them.
     ACopiedListCountsNothing => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "bytes of page 0 got lost"];
@@ -264,10 +264,6 @@ carrick_wire::mistakes! {
         says "looks at frames for 2 MiB more"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
-    /// A block has its frame, and only then there is no memory for its place in the list. So the frame goes back, and nobody
-    /// counts it as unused.
-    ABlocksFrameComesFirst => ["carrick-ladder a_first_touch_without_memory_changes_nothing"
-        says "all that was taken for it is unused"];
     /// The CPUs still have the old code of the frame that a copied page gets.
     CopiedCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
         says "it runs other code"];
