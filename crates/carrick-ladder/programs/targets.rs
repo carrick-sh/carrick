@@ -403,8 +403,8 @@ fn has_to_be_process_1() {
 }
 
 extern "C" fn main(_: *const u64) -> ! {
-    has_to_be_process_1();
     leaves_no_core();
+    has_to_be_process_1();
     mask(BLOCK, SIGUSR1);
     alone();
     one_child();

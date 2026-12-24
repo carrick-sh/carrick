@@ -374,8 +374,8 @@ fn has_to_be_process_1() {
 }
 
 extern "C" fn main(_: *const u64) -> ! {
-    has_to_be_process_1();
     leaves_no_core();
+    has_to_be_process_1();
     for signal in DEADLY {
         beside(b"beside an exit, signal ", signal, || {});
         beside(b"beside a mask, signal ", signal, || {

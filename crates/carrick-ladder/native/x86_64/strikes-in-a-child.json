@@ -1,7 +1,7 @@
 {
   "program": "strikes",
   "arch": "x86_64",
-  "program_sha256": "13c949bf0f548951990d01ae55d1c96f05c3c23e4106547a615d8503e2d809a7",
+  "program_sha256": "25a9b3d3d848f3b6dc3ecf208e8a4bd8e363e7b13c4b72c98c8e052f1ce9d278",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
