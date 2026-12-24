@@ -52,16 +52,13 @@ pub const RUN: [Part; 5] = [
         libraries: &[],
     },
     Part {
-        files: &[
-            ladder("children"),
-            ladder("kernel_exec"),
-            ladder("kernel_programs"),
-        ],
+        files: &[ladder("children"), ladder("kernel_exec")],
         libraries: &[],
     },
     Part {
         files: &[
             ladder("forms"),
+            ladder("kernel_programs"),
             TestFile {
                 package: "carrick",
                 name: "machine",
