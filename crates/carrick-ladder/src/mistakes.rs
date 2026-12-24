@@ -130,4 +130,7 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// Linux says something else than the record that is here, and the new one takes its place without a word.
+    AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
+        says "nobody saw that the answer changed"];
 }
