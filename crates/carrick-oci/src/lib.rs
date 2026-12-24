@@ -50,7 +50,8 @@ use std::{ops::ControlFlow, path::Path, time::Duration};
 pub struct Limits {
     /// The most bytes that an image may have, as it is in the registry. Unpacked it's larger.
     pub image: u64,
-    /// How long a registry may say nothing at all. After that the pull is over.
+    /// How long a registry may say nothing at all. After that the pull is over. All that isn't a layer, such as a
+    /// manifest, has to be here whole by then.
     pub silence: Duration,
 }
 

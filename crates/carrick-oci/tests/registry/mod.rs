@@ -13,12 +13,16 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 pub const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const INDEX: &str = "application/vnd.oci.image.index.v1+json";
 pub const SETTINGS: &str = "application/vnd.oci.image.config.v1+json";
+
+/// The pause between two bytes of [`Reply::Drips`].
+pub const DRIP: Duration = Duration::from_millis(25);
 
 /// What it does when asked for a path.
 #[derive(Clone, Debug)]
@@ -38,6 +42,8 @@ pub enum Reply {
     Silence,
     /// It says that there are more, and sends nothing after these.
     Stall(Vec<u8>),
+    /// These, head and all, one after the other, with a pause after each. So it's never silent for long.
+    Drips(Vec<u8>),
     /// 401 with this for `WWW-Authenticate`.
     Challenge(String),
 }
@@ -233,6 +239,17 @@ impl State {
                 to.write_all(sized(bytes.len() as u64 + 1).as_bytes())?;
                 to.write_all(&bytes)?;
                 self.waiting.lock().unwrap().push(to);
+                Ok(())
+            }
+            Reply::Drips(bytes) => {
+                to.set_read_timeout(Some(DRIP))?;
+                for byte in bytes {
+                    to.write_all(&[byte])?;
+                    // Nothing more comes from the other side. So this ends when they have gone, or the time is over.
+                    if to.read(&mut [0]).is_ok_and(|n| n == 0) {
+                        break;
+                    }
+                }
                 Ok(())
             }
         }

@@ -54,4 +54,6 @@ carrick_wire::mistakes! {
     AnyCpuWillDo => ["carrick-oci pull::an_image_for_another_cpu_is_an_error" says "it should have been refused"];
     /// A pull takes a file in the store for good if it's as long as it should be. So it never mends one.
     LengthIsEnough => ["carrick-oci store::a_pull_mends_a_damaged_image" says "bytes have another digest than its name says"];
+    /// A registry that sends a byte now and then keeps a pull for ever, and nobody can stop it.
+    DripsForEver => ["carrick-oci hostile::a_registry_that_drips_is_given_up" says "we waited for these to the end"];
 }

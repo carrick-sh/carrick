@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::{
     io::{self, Read},
     sync::Arc,
+    time::Duration,
 };
 use ureq::{
     Agent, Body,
@@ -65,14 +66,14 @@ impl Registry {
     /// The manifest, or the list of manifests, that has this tag or digest. Nobody has checked it yet.
     pub(crate) fn manifest(&mut self, which: &str) -> Result<Vec<u8>, Error> {
         let path = format!("/v2/{}/manifests/{which}", self.repository);
-        let answer = self.get(&path, &manifest::kinds())?;
+        let answer = self.get(&path, &manifest::kinds(), self.soon())?;
         self.short(answer, "a manifest", Limits::DOCUMENT)
     }
 
     /// A blob's bytes, as they come. Nobody has checked them yet.
     pub(crate) fn blob(&mut self, digest: &Digest) -> Result<impl Read + use<>, Error> {
         let path = format!("/v2/{}/blobs/{digest}", self.repository);
-        let answer = self.get(&path, "application/octet-stream")?;
+        let answer = self.get(&path, "application/octet-stream", None)?;
         Ok(answer.into_body().into_reader())
     }
 
@@ -81,8 +82,21 @@ impl Registry {
         unreachable(&self.host, ureq::Error::from(why))
     }
 
+    /// A manifest or a token has to be here whole by then. A layer may take as long as it likes: whoever watches hears
+    /// of each piece, and can stop it.
+    fn soon(&self) -> Option<Duration> {
+        (!wrong!(DripsForEver)).then_some(self.limits.silence)
+    }
+
     /// Asks, goes where the registry sends us, and gets a token when it wants one.
-    fn get(&mut self, path: &str, accept: &str) -> Result<Response<Body>, Error> {
+    ///
+    /// `within` is how long all of the answer may take, if there is a limit.
+    fn get(
+        &mut self,
+        path: &str,
+        accept: &str,
+        within: Option<Duration>,
+    ) -> Result<Response<Body>, Error> {
         let mut at = self.beside(&self.home, path)?;
         let mut redirects = 0..REDIRECTS;
         // A token may run out between two layers. So whoever is refused gets a new one, once for each question.
@@ -95,7 +109,7 @@ impl Registry {
                 .as_ref()
                 .filter(|_| ours || wrong!(TokenGoesAlong));
             let token = token.map(|token| token.0.clone());
-            let answer = self.ask(&at, accept, token)?;
+            let answer = self.ask(&at, accept, token, within)?;
             match answer.status() {
                 StatusCode::OK => return Ok(answer),
                 StatusCode::MOVED_PERMANENTLY
@@ -135,8 +149,10 @@ impl Registry {
         at: &Uri,
         accept: &str,
         token: Option<HeaderValue>,
+        within: Option<Duration>,
     ) -> Result<Response<Body>, Error> {
-        let mut question = self.agent(at)?.get(at).header(ACCEPT, accept);
+        let question = self.agent(at)?.get(at).header(ACCEPT, accept);
+        let mut question = question.config().timeout_recv_body(within).build();
         if let Some(token) = token {
             question = question.header(AUTHORIZATION, token);
         }
@@ -158,7 +174,9 @@ impl Registry {
         };
         let realm = self.beside(&self.home, &bearer.realm)?;
         let server = host(&realm);
-        let mut question = self.agent(&realm)?.get(&realm);
+        let soon = self.soon();
+        let question = self.agent(&realm)?.get(&realm);
+        let mut question = question.config().timeout_recv_body(soon).build();
         for (key, value) in [("service", bearer.service), ("scope", bearer.scope)] {
             if let Some(value) = value {
                 question = question.query(key, value);
@@ -222,6 +240,7 @@ impl Registry {
     }
 
     fn agent(&mut self, at: &Uri) -> Result<&Agent, Error> {
+        let soon = self.soon();
         let secure = at.scheme() == Some(&Scheme::HTTPS);
         let place = if secure {
             &mut self.secure
@@ -238,6 +257,7 @@ impl Registry {
             .max_redirects_will_error(false)
             .timeout_resolve(silence)
             .timeout_connect(silence)
+            .timeout_recv_response(soon)
             .timeout_per_read(silence)
             .timeout_per_write(silence);
         let config = if secure {

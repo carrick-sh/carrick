@@ -1,6 +1,6 @@
 //! A registry that lies, or can't do better. The pull ends with an error that says so, and the store is as before.
 use super::{registry::*, *};
-use carrick_oci::Digest;
+use carrick_oci::{Digest, What};
 use serde_json::json;
 use std::time::Duration;
 
@@ -453,4 +453,79 @@ fn a_registry_that_falls_silent_is_given_up() {
             "{path} {reply:?}: {why}"
         );
     }
+}
+
+/// A byte now and then isn't silence, and nobody hears of a manifest's bytes. So nobody could stop this either.
+#[test]
+fn a_registry_that_drips_is_given_up() {
+    let head = "HTTP/1.1 200 So\r\nConnection: close\r\n";
+    // It takes several times as long as we wait, though no pause does.
+    let long = " ".repeat(200);
+    let (body, headers) = (
+        format!("{head}\r\n{long}"),
+        format!("{head}X-Long: {long}\r\n\r\none"),
+    );
+    let layer = blob_path(b"one");
+    let cases = [
+        ("a manifest", "/v2/a/manifests/1", &body),
+        ("a manifest's headers", "/v2/a/manifests/1", &headers),
+        ("a token", "/token", &body),
+        ("a layer's headers", &layer, &headers),
+    ];
+    let given_up = |path: &str, bytes: &str| {
+        let (registry, folder) = (Registry::new(), Folder::new());
+        registry.add("a", "1", &image(CPU, &["one"]));
+        if path == "/token" {
+            let ours = format!("Bearer realm=\"http://{}/token\"", registry.address);
+            registry.reply("/v2/a/manifests/1", Reply::Challenge(ours));
+        }
+        registry.reply(path, Reply::Drips(bytes.into()));
+        let limits = Limits {
+            silence: DRIP * 40,
+            ..Limits::default()
+        };
+        let store = Store::open(folder.path()).unwrap();
+        let done = store.pull(&name(&registry, "a:1"), CPU, &limits, &mut on);
+        matches!(done, Err(Error::Silent { .. }))
+    };
+    let all: Vec<_> = std::thread::scope(|scope| {
+        let each = cases.map(|(_, path, bytes)| scope.spawn(move || given_up(path, bytes)));
+        each.map(|it| it.join().unwrap()).into()
+    });
+    let whole: Vec<_> = cases
+        .iter()
+        .zip(all)
+        .filter(|(_, given_up)| !given_up)
+        .collect();
+    let whole: Vec<_> = whole.iter().map(|((what, ..), _)| what).collect();
+    assert!(
+        whole.is_empty(),
+        "we waited for these to the end: {whole:?}"
+    );
+}
+
+/// A large layer may take longer than any silence may last. Whoever watches can stop it.
+#[test]
+fn a_layer_may_take_its_time() {
+    let (registry, folder) = (Registry::new(), Folder::new());
+    let long = "a long layer".repeat(100_000);
+    registry.add("a", "1", &image(CPU, &[&long]));
+    let limits = Limits {
+        silence: Duration::from_secs(3),
+        ..Limits::default()
+    };
+    let layer = Digest::of(long.as_bytes());
+    let mut first = true;
+    let store = Store::open(folder.path()).unwrap();
+    let pulled = store.pull(&name(&registry, "a:1"), CPU, &limits, &mut |step| {
+        let ours = matches!(step, Step::Has { what: What::Blob(it), .. } if *it == layer);
+        if ours && std::mem::take(&mut first) {
+            // Most of the layer is still to come.
+            #[expect(clippy::disallowed_methods, reason = "that time goes by is the event")]
+            std::thread::sleep(limits.silence * 5 / 4);
+        }
+        ControlFlow::Continue(())
+    });
+    let pulled = pulled.expect("a layer may take its time");
+    assert!(!first && contents(&pulled) == [long]);
 }
