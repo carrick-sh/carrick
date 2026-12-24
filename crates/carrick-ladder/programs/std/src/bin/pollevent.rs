@@ -227,6 +227,14 @@ fn poll_probe() {
     };
 }
 
+/// A set for select(2) with one descriptor: one bit for each, in words of 64. `libc::FD_SET` isn't used, because it can
+/// panic, and so brings the name of a folder of whoever builds this. Then each machine would give other bytes.
+fn only(fd: i32) -> [u64; libc::FD_SETSIZE / 64] {
+    let mut set = [0; libc::FD_SETSIZE / 64];
+    set[fd as usize / 64] = 1 << (fd % 64);
+    set
+}
+
 /// select / pselect6: a pipe read-end with a short timeout. Nothing written →
 /// rc 0; after writing → rc 1.
 fn select_probe() {
@@ -238,9 +246,7 @@ fn select_probe() {
     let (rd, wr) = (fds[0], fds[1]);
 
     // select with empty pipe → timeout (rc 0).
-    let mut set: libc::fd_set = unsafe { std::mem::zeroed() };
-    unsafe { libc::FD_ZERO(&mut set) };
-    unsafe { libc::FD_SET(rd, &mut set) };
+    let mut set = only(rd);
     let mut tv = libc::timeval {
         tv_sec: 0,
         tv_usec: 10_000,
@@ -248,7 +254,7 @@ fn select_probe() {
     let rc0 = unsafe {
         libc::select(
             rd + 1,
-            &mut set as *mut _,
+            set.as_mut_ptr().cast(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut tv as *mut _,
@@ -263,8 +269,7 @@ fn select_probe() {
     // pselect6 with data available → rc 1.
     let msg = b"z";
     unsafe { must(libc::write(wr, msg.as_ptr() as *const _, msg.len())) };
-    unsafe { libc::FD_ZERO(&mut set) };
-    unsafe { libc::FD_SET(rd, &mut set) };
+    set = only(rd);
     let ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 50_000_000,
@@ -272,7 +277,7 @@ fn select_probe() {
     let rc1 = unsafe {
         libc::pselect(
             rd + 1,
-            &mut set as *mut _,
+            set.as_mut_ptr().cast(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &ts as *const _,
