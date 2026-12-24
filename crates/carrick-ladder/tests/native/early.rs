@@ -43,6 +43,16 @@ fn the_lists_are_the_page() {
     }
 }
 
+/// The container of a slice has only the programs on its list. A case of another one would end there with 127.
+#[test]
+fn every_early_case_has_its_program() {
+    for early in SLICES {
+        let its = |case: &&Case| early.programs.iter().any(|spec| spec.name == case.program);
+        let without: Vec<_> = early.cases.iter().filter(|case| !its(case)).collect();
+        assert!(without.is_empty(), "slice {}: {without:?}", early.slice);
+    }
+}
+
 /// A case must pass, or it is only recorded. Never both. One program can have cases of both kinds.
 #[test]
 fn what_must_pass_isnt_only_recorded() {

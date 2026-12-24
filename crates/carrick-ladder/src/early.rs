@@ -352,7 +352,10 @@ const SLICE_4: Early = Early {
 const SLICE_5: Early = Early {
     slice: 5,
     programs: &[
+        linux("clock_nanosleep"),
+        linux("clone"),
         linux("epoll"),
+        linux("futex"),
         linux("getitimer"),
         linux("kill"),
         linux("rt_sigaction"),
