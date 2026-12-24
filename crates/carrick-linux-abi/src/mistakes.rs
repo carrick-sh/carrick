@@ -89,6 +89,14 @@ carrick_wire::mistakes! {
     AnyStackIsLongEnough => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
+    ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
+    /// A program can give advice that nobody knows, and hears that all is well.
+    AnyAdviceIsGood => ["carrick-linux-abi there_are_six_kinds_of_advice" says "advice 0x6"];
+    /// A file from before 1970 seems to be from after it, by a second or two.
+    TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
+    /// `statx` says that it knows when a file was made, and gives 1970.
+    AMaskPromisesMore => ["carrick-linux-abi statx_says_the_same_in_another_shape" says "left"];
     /// The limit that holds can be above the one that it can't go over.
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.

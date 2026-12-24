@@ -166,6 +166,89 @@ fn each_field_is_where_the_libc_crate_has_it() {
     places!(libc::siginfo_t, info, { si_signo = 17, si_errno = 0, si_code = 2, });
 }
 
+/// What Linux writes for statx(2), as the `libc` crate has it. Behind these bytes are the number of a mount and other things that
+/// we leave out.
+const STATX: usize = offset_of!(libc::statx, stx_dev_minor) + 4;
+/// `STATX_BASIC_STATS`
+const BASIC: u32 = 0x7ff;
+fn statx_bytes(theirs: &libc::statx) -> [u8; STATX] {
+    // SAFETY: its fields leave no gaps, and all of them have been written.
+    unsafe { (&raw const *theirs).cast::<[u8; STATX]>().read() }
+}
+#[test]
+fn statx_says_the_same_in_another_shape() {
+    // SAFETY: zeros are a value of each of its fields.
+    let mut theirs: libc::statx = unsafe { std::mem::zeroed() };
+    let time = |tv_sec| {
+        // SAFETY: as above.
+        let mut time: libc::statx_timestamp = unsafe { std::mem::zeroed() };
+        time.tv_sec = tv_sec;
+        time.tv_nsec = tv_sec as u32 + 1;
+        time
+    };
+    theirs.stx_mask = BASIC;
+    theirs.stx_blksize = 9;
+    theirs.stx_nlink = 4;
+    theirs.stx_uid = 5;
+    theirs.stx_gid = 6;
+    theirs.stx_mode = 3;
+    theirs.stx_ino = 2;
+    theirs.stx_size = 8;
+    theirs.stx_blocks = 10;
+    theirs.stx_atime = time(11);
+    theirs.stx_mtime = time(13);
+    theirs.stx_ctime = time(15);
+    theirs.stx_rdev_minor = 7;
+    theirs.stx_dev_minor = 1;
+    let ours = Statx::from(info());
+    let (known, rest) = bytes_of(&ours).split_at(STATX);
+    assert_eq!(known, statx_bytes(&theirs));
+    assert!(rest.iter().all(|byte| *byte == 0));
+    assert_eq!(bytes_of(&ours).len(), size_of::<libc::statx>());
+}
+/// A name in a folder, and each part of what is before it.
+#[test]
+fn a_folders_entry_is_linuxs() {
+    let folder = File::open(env!("CARGO_MANIFEST_DIR")).expect("our own");
+    let mut room = [0u64; 512];
+    let len = ask(
+        host::SYS_GETDENTS64,
+        [folder.as_raw_fd() as u64, place(&mut room), 4096],
+    );
+    let all = bytes_of(&room);
+    let mut rest = &all[..len.expect("a list") as usize];
+    let mut kinds = Vec::new();
+    while !rest.is_empty() {
+        let at = |at| Cursor::starting(rest, at).expect("a whole entry");
+        let (inode, next): (Inode, u64) = (at(0).take().unwrap(), at(8).take().unwrap());
+        let (len, kind): (u16, u8) = (at(16).take().unwrap(), at(18).take().unwrap());
+        let name = CStr::from_bytes_until_nul(&rest[19..])
+            .expect("a name")
+            .count_bytes();
+        assert_eq!(EntryHead::whole(name), len.into(), "for a name of {name}");
+        let kind = match kind {
+            libc::DT_DIR => EntryKind::Folder,
+            libc::DT_REG => EntryKind::File,
+            other => panic!("what is of kind {other}?"),
+        };
+        let next = Position::new(next).expect("a place");
+        let ours = EntryHead::new(inode, next, name, kind).expect("a short name");
+        assert_eq!(bytes_of(&ours), &rest[..size_of::<EntryHead>()]);
+        kinds.push(kind);
+        rest = &rest[usize::from(len)..]
+    }
+    assert!(kinds.contains(&EntryKind::File) && kinds.contains(&EntryKind::Folder));
+    assert_eq!(EntryKind::Link as u8, libc::DT_LNK);
+    assert_eq!(EntryKind::Unknown as u8, libc::DT_UNKNOWN);
+}
+#[test]
+fn a_device_without_hardware_has_a_number_of_its_own() {
+    for nr in [0, 1, 0xff, 0x100, 0x101, 0xf_ffff] {
+        let Device(ours) = Device::unnamed(nr);
+        assert_eq!(ours, libc::makedev(0, nr as u32), "{nr:#x}");
+    }
+}
+
 #[test]
 fn a_files_record_is_linuxs() {
     let mut kinds = Vec::new();
@@ -198,6 +281,22 @@ fn a_files_record_is_linuxs() {
         let fd = file.as_raw_fd() as u64;
         let stat: <Host as Cpu>::Stat = whole(|to| ask(host::SYS_FSTAT, [fd, to]));
         assert_eq!(bytes_of(&stat), bytes_of(&<Host as Cpu>::Stat::from(ours)));
+
+        // SAFETY: zeros are a value of each of its fields.
+        let mut theirs: libc::statx = unsafe { std::mem::zeroed() };
+        let (empty, to) = (
+            at(c"".to_bytes_with_nul().first().unwrap()),
+            place(&mut theirs),
+        );
+        let flags = libc::AT_EMPTY_PATH as u64;
+        ask(host::SYS_STATX, [fd, empty, flags, BASIC.into(), to]).expect("its own file");
+        // It may know more than anybody has asked for.
+        theirs.stx_mask &= BASIC;
+        (theirs.stx_attributes, theirs.stx_attributes_mask) = (0, 0);
+        // SAFETY: as above.
+        theirs.stx_btime = unsafe { std::mem::zeroed() };
+        let ours = Statx::from(ours);
+        assert_eq!(bytes_of(&ours)[..STATX], statx_bytes(&theirs));
         kinds.push(linux.mode() & libc::S_IFMT);
     }
     use libc::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG};

@@ -1,1 +1,399 @@
+//! Whole programs on the fake CPU that list a folder of an image.
+extern crate std;
 
+use crate::{
+    calls::{DATA, PAGE, Texts, boot_on, call, file_with, no, program, runs_in},
+    exec::tests::{KILLED, both_are_at, killed_at},
+};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::Step,
+    hosted::{ROOM, Slow, launch_in, linux_files, stop},
+};
+use carrick_linux::{About, Contents, Device, Image, Packer, Special, TreePath};
+use carrick_linux_abi::{
+    EntryHead, Errno, Features, File, Gid, Inode, LINUX, Mode, StatX86, Uid, x86_64::*,
+};
+use carrick_wire::{Cursor, News, WallTime};
+use core::iter;
+use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+
+const SET: u32 = 0;
+/// The first descriptor that a program opens.
+const FOLDER: u32 = 3;
+const HEAD: usize = size_of::<EntryHead>();
+/// As the record of `whatfiles lists` has it.
+const NO_MORE: i64 = 0;
+
+/// `/empty`, and `/all` with these files and one thing of each other kind.
+fn tree(files: impl Iterator<Item = String>) -> Image {
+    let mut packer = Packer::new();
+    let about = About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(0o755),
+        modified: WallTime(0),
+    };
+    let path = |path: &str| TreePath::new(path).expect("a path");
+    for folder in ["/empty", "/all", "/all/a folder"] {
+        packer.folder(&path(folder), about).expect("it's new")
+    }
+    let link = packer.link(&path("/all/a link"), about, b"a folder");
+    let null = Special::Characters(Device::NULL);
+    let null = packer.device(&path("/all/null"), about, null);
+    let fifo = packer.device(&path("/all/a pipe"), about, Special::Pipe);
+    link.and(null).and(fifo).expect("they are new");
+    for name in files {
+        let bytes = Contents::Here(Vec::new());
+        let done = packer.file(&path(&format!("/all/{name}")), about, bytes);
+        done.expect("it's new")
+    }
+    Image::of(packer).expect("room for it")
+}
+/// Names of 1 to 255 bytes.
+fn of_any_length() -> impl Iterator<Item = String> {
+    (1..=255_usize)
+        .step_by(7)
+        .chain([255])
+        .enumerate()
+        .map(|(n, len)| {
+            let name = format!("{n}");
+            format!("{name}{}", "x".repeat(len.saturating_sub(name.len())))
+        })
+}
+
+struct Entry {
+    nr: Inode,
+    /// Where a list goes on behind it.
+    behind: i64,
+    /// `d_type` in readdir(3).
+    kind: u8,
+    name: String,
+}
+/// What one call has written: whole entries, and nothing behind the last one.
+fn entries(mut list: &[u8]) -> Vec<Entry> {
+    let mut all = Vec::new();
+    while !list.is_empty() {
+        let head = |at: usize| list.get(at..).map(Cursor::new);
+        let field = |at| head(at).expect("a whole head");
+        let len: u16 = field(16).take().expect("its length");
+        let len = usize::from(len);
+        assert!(
+            len <= list.len() && len.is_multiple_of(8),
+            "an entry of {len} bytes, and there is room for {}",
+            list.len()
+        );
+        let (one, rest) = list.split_at(len);
+        let (_, name) = one.split_at(HEAD);
+        let name = name.split(|byte| *byte == 0).next().expect("a name");
+        assert_eq!(len, (HEAD + name.len() + 1).next_multiple_of(8));
+        all.push(Entry {
+            nr: field(0).take().expect("a number"),
+            behind: field(8).take().expect("a place"),
+            kind: field(18).take().expect("a kind"),
+            name: String::from_utf8(name.to_vec()).expect("our own name"),
+        });
+        list = rest
+    }
+    all
+}
+fn names(all: &[Entry]) -> Vec<&str> {
+    all.iter().map(|entry| &*entry.name).collect()
+}
+/// A program that opens a folder, lists it so many times, and writes the whole buffer after each.
+fn lists(folder: &str, room: u32, times: usize) -> Vec<u8> {
+    let mut texts = Texts::default();
+    let (path, to) = (texts.at(folder), DATA + PAGE as u32);
+    let steps = [
+        call(SYS_OPEN, [path, 0]),
+        call(SYS_GETDENTS64, [FOLDER, to, room]),
+        call(SYS_WRITE, [1, to, room]),
+        Step::Repeat {
+            back: 2,
+            times: times as u64 - 1,
+        },
+    ];
+    let in_memory = PAGE + (room as usize).next_multiple_of(PAGE);
+    let program = file_with(&steps, &texts.0, in_memory);
+    linux_files(Features::default(), &[File::unnamed(&program)])
+}
+/// The answers to those lists, and what each has written.
+fn listed(room: u32, (out, answers): (Vec<u8>, Vec<i64>)) -> Vec<Vec<Entry>> {
+    let answers = answers[1..].iter().step_by(2);
+    let all = answers.zip(out.chunks(room as usize)).map(|(len, list)| {
+        let len = usize::try_from(*len).expect("no error");
+        entries(&list[..len])
+    });
+    all.collect()
+}
+
+#[test]
+fn a_list_with_each_size_of_buffer() {
+    alone("folders::tests::a_list_with_each_size_of_buffer", || {
+        let mut host = boot_on(1);
+        let image = tree(of_any_length());
+        let there = host.map_image(image.file());
+        let large = 64 << 10;
+        let whole = listed(
+            large,
+            runs_in(&mut host, Some(&there), 1, &lists("/all", large, 2)),
+        );
+        let [all, nothing] = &whole[..] else {
+            unreachable!("two lists")
+        };
+        assert!(nothing.is_empty(), "it goes on and on");
+        let mut want: Vec<_> = of_any_length().collect();
+        want.extend([".", "..", "a folder", "a link", "a pipe", "null"].map(String::from));
+        want.sort();
+        let mut sorted = names(all);
+        assert_eq!(sorted[..2], [".", ".."], "Linux begins with them");
+        sorted.sort();
+        assert_eq!(sorted, want);
+
+        // The longest entry has 280 bytes. Any more that is no 8 bytes makes no difference.
+        let sizes = (280..840).step_by(8).chain([281, 287, 1000, 4096]);
+        for (job, room) in (2..).zip(sizes) {
+            // Each list has one name at least, so that many are enough, and one more has none.
+            let times = want.len().div_ceil((room as usize / 280).max(1)) + 1;
+            let lists = listed(
+                room,
+                runs_in(&mut host, Some(&there), job, &lists("/all", room, times)),
+            );
+            assert!(
+                lists.last().is_some_and(Vec::is_empty),
+                "it goes on and on: {room}"
+            );
+            let some: Vec<_> = lists.iter().flat_map(|list| names(list)).collect();
+            assert_eq!(some, names(all), "with room for {room}")
+        }
+        let two = listed(
+            280,
+            runs_in(&mut host, Some(&there), 100, &lists("/empty", 280, 2)),
+        );
+        assert_eq!(names(&two[0]), [".", ".."]);
+        assert!(two[1].is_empty());
+        stop(host)
+    })
+}
+
+/// Its number is the one that `lstat` says, and its kind too, but for a device: Linux's file systems may leave that open, and the
+/// program then asks. Behind it a list goes on with the next one.
+#[test]
+fn an_entry_says_what_the_file_is() {
+    alone("folders::tests::an_entry_says_what_the_file_is", || {
+        const STAT: u32 = size_of::<StatX86>() as u32;
+        let mut host = boot_on(1);
+        let image = tree(["one", "two", "three"].map(String::from).into_iter());
+        let there = host.map_image(image.file());
+        let list = listed(
+            4096,
+            runs_in(&mut host, Some(&there), 1, &lists("/all", 4096, 1)),
+        );
+        let [all] = &list[..] else {
+            unreachable!("one list")
+        };
+        let kinds: BTreeMap<_, _> = all.iter().map(|one| (&*one.name, one.kind)).collect();
+        // `DT_UNKNOWN` and three others.
+        let [unknown, a_folder, a_file, a_link] = [0, 4, 8, 10];
+        let want = [
+            (".", a_folder),
+            ("..", a_folder),
+            ("a folder", a_folder),
+            ("a link", a_link),
+            ("a pipe", unknown),
+            ("null", unknown),
+            ("one", a_file),
+            ("three", a_file),
+            ("two", a_file),
+        ];
+        assert_eq!(kinds, want.into());
+
+        let mut texts = Texts::default();
+        let (folder, to) = (texts.at("/all"), DATA + 1024);
+        let mut steps = vec![call(SYS_OPEN, [folder, 0])];
+        for one in all {
+            let path = texts.at(&format!("/all/{}", one.name));
+            let behind = u32::try_from(one.behind).expect("a small number");
+            steps.extend([
+                call(SYS_LSTAT, [path, to]),
+                call(SYS_WRITE, [1, to, STAT]),
+                call(SYS_LSEEK, [FOLDER, behind, SET]),
+                call(SYS_GETDENTS64, [FOLDER, to, 32]),
+                call(SYS_WRITE, [1, to, 32]),
+            ])
+        }
+        assert!(texts.0.len() < 1024);
+        let (out, answers) = runs_in(&mut host, Some(&there), 2, &program(&steps, &texts.0));
+        let answers = answers[1..].chunks(5);
+        let next = all.iter().skip(1).map(Some).chain([None]);
+        let (said, rest) = out.as_chunks::<{ STAT as usize + 32 }>();
+        assert!(rest.is_empty());
+        for (((one, next), said), answers) in all.iter().zip(next).zip(said).zip(answers) {
+            let (stat, list) = said.split_at(STAT as usize);
+            let mut stat = Cursor::new(stat);
+            let _: Option<Device> = stat.take();
+            assert_eq!(stat.take(), Some(one.nr), "the number of {}", one.name);
+            let list = entries(&list[..usize::try_from(answers[3]).expect("no error")]);
+            let next: Vec<_> = next.map(|next| &*next.name).into_iter().collect();
+            assert_eq!(names(&list), next, "behind {}", one.name)
+        }
+        stop(host)
+    })
+}
+
+/// Both have copied the same names before either claims them: they are held where their buffers begin. Every list is full, so
+/// there are just as many as the names need.
+#[test]
+fn two_processes_list_one_folder() {
+    const TIMES: usize = 20;
+    const NAMES: usize = 10;
+    /// Each name takes 24 bytes.
+    const LEN: u32 = NAMES as u32 * 24;
+    alone("folders::tests::two_processes_list_one_folder", || {
+        let mut packer = Packer::new();
+        let about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o755),
+            modified: WallTime(0),
+        };
+        let folder = TreePath::new("/all").expect("a path");
+        packer.folder(&folder, about).expect("it's new");
+        for n in 2..2 * TIMES * NAMES {
+            let path = TreePath::new(format!("/all/{n}")).expect("a path");
+            let file = packer.file(&path, about, Contents::Here(Vec::new()));
+            file.expect("it's new")
+        }
+        let image = Image::of(packer).expect("room for it");
+
+        let mut texts = Texts::default();
+        let (path, to) = (texts.at("/all"), DATA + PAGE as u32);
+        let steps = [
+            call(SYS_OPEN, [path, 0]),
+            call(SYS_FORK, []),
+            call(SYS_GETDENTS64, [FOLDER, to, LEN]),
+            call(SYS_WRITE, [1, to, LEN]),
+            Step::Repeat {
+                back: 2,
+                times: TIMES as u64 - 1,
+            },
+            // The first program takes its children with it when it ends.
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+        ];
+        let program = file_with(&steps, &texts.0, 2 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let there = host.map_image(image.file());
+        host.hold(to.into());
+        let mut slow = Slow::new(ROOM);
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [to, to]);
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, crate::calls::ENDED)));
+        let lists = slow.closed[0].chunks(LEN as usize).map(entries);
+        let mut all: Vec<_> = lists.flatten().map(|one| one.name).collect();
+        all.sort();
+        let own = [".", ".."].map(String::from);
+        let mut want: Vec<_> = (2..2 * TIMES * NAMES).map(|n| format!("{n}")).collect();
+        want.extend(own);
+        want.sort();
+        assert_eq!(all, want, "each name once");
+        stop(host)
+    })
+}
+
+/// There is one CPU, so nobody hears of the kill unless the list gives way.
+#[test]
+fn a_long_list_is_killed() {
+    alone("folders::tests::a_long_list_is_killed", || {
+        const NAMES: usize = 3000;
+        let mut host = boot_on(1);
+        let image = tree((0..NAMES).map(|n| format!("{n}")));
+        let there = host.map_image(image.file());
+        let to = DATA + PAGE as u32;
+        let program = lists("/all", 32 * NAMES as u32, 1);
+        // 256 names fit into 8 KiB.
+        let soon = to + (16 << 10);
+        let news = killed_at(&mut host, Some(&there), 1, &program, &[to], soon, "a list");
+        assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
+        stop(host)
+    })
+}
+
+/// What Linux 6.12.115 said to `whatfiles lists`: a program with too little room, or a hole where the names go, or something that
+/// isn't a folder.
+#[test]
+fn linux_said_it_of_each_mistake() {
+    alone("folders::tests::linux_said_it_of_each_mistake", || {
+        const NOT_OPEN: u32 = 99;
+        const FILE: u32 = 4;
+        const PLACE: u32 = 5;
+        const PIPE: u32 = 6;
+        /// The program itself. It can only read there.
+        const CODE: u32 = 0x40_0800;
+        let mut texts = Texts::default();
+        let (empty, file, pipe) = (texts.at("/empty"), texts.at("/all/one"), DATA + 1024);
+        let to = DATA + 2048;
+        // The page behind the program's data.
+        let hole = DATA + PAGE as u32;
+        let begin = call(SYS_LSEEK, [FOLDER, 0, SET]);
+        let list = |to, room| call(SYS_GETDENTS64, [FOLDER, to, room]);
+        let of = |fd, to| call(SYS_GETDENTS64, [fd, to, 1000]);
+        let [invalid, fault, not_a_folder, bad] =
+            [Errno::EINVAL, Errno::EFAULT, Errno::ENOTDIR, Errno::EBADF].map(no);
+        const O_PATH: u32 = 0o10_000_000;
+        let rows = [
+            ("the folder", call(SYS_OPEN, [empty, 0]), FOLDER.into()),
+            ("a file", call(SYS_OPEN, [file, 0]), FILE.into()),
+            ("a place", call(SYS_OPEN, [empty, O_PATH]), PLACE.into()),
+            ("a pipe", call(SYS_PIPE, [pipe]), 0),
+            ("a list of a file", of(FILE, to), not_a_folder),
+            ("and no place for it", of(FILE, hole), not_a_folder),
+            ("of the null device", of(0, to), not_a_folder),
+            ("of a pipe", of(PIPE, to), not_a_folder),
+            ("of a place", of(PLACE, to), bad),
+            ("of nothing", of(NOT_OPEN, to), bad),
+            ("room for 0", list(to, 0), invalid),
+            ("room for 1", list(to, 1), invalid),
+            ("room for 23", list(to, 23), invalid),
+            ("no place", list(hole, 1000), fault),
+            ("no place and no room", list(hole, 23), invalid),
+            ("one may only read there", list(CODE, 1000), fault),
+            ("room for 47", list(to, 47), 24),
+            ("and it goes on", list(to, 1000), 24),
+            ("at the end", list(to, 1000), NO_MORE),
+            ("without room", list(to, 0), NO_MORE),
+            ("without a place", list(hole, 1000), NO_MORE),
+            ("back again", begin, 0),
+            ("a hole behind both", list(hole - 48, 1000), 48),
+            ("once more", list(to, 1000), NO_MORE),
+            ("back again", begin, 0),
+            ("a hole behind the first", list(hole - 24, 1000), 24),
+            ("once more", list(to, 1000), 24),
+            ("back again", begin, 0),
+            ("and 8 bytes", list(hole - 32, 1000), 24),
+            ("once more", list(to, 1000), 24),
+            ("back again", begin, 0),
+            ("a hole in the first", list(hole - 16, 1000), fault),
+            ("once more", list(to, 1000), 48),
+            (
+                "far behind",
+                call(SYS_LSEEK, [FOLDER, 1 << 30, SET]),
+                1 << 30,
+            ),
+            ("and there is nothing", list(to, 1000), NO_MORE),
+        ];
+        let steps = rows.map(|(_, step, _)| step);
+        let mut host = boot_on(1);
+        let image = tree(iter::once("one".into()));
+        let there = host.map_image(image.file());
+        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        for ((what, _, want), said) in rows.iter().zip(&answers) {
+            assert_eq!(said, want, "{what}")
+        }
+        assert_eq!(answers.len(), rows.len());
+        stop(host)
+    })
+}
