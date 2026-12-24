@@ -280,25 +280,28 @@ where
         Ok(())
     }
 }
-/// Maps a page with `code` and one for a stack, and has the program begin with the first byte.
+/// Maps a page with `code`, the lowest that a program may have, and one behind it for a stack. The program begins with
+/// the first byte.
 pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
     let space = &cx.space;
-    let mut page = || {
+    let mut page = |n: usize| {
+        let at = UserVa::LOWEST.get() + (n * PAGE) as u64;
         let rights = Rights {
             write: true,
             execute: false,
         };
         let m = NewMapping {
-            at: None,
+            at: Where::Over(UserVa::new(at).ok_or(StartError::BadProgram)?),
             pages: Pages(1),
-            rights,
+            rights: Some(rights),
+            promise: Promise::Wanted,
             what: Mapped::Private(None),
         };
         space
             .map(&mut cx.at, &cx.me, m)
             .or(Err(StartError::NoMemory))
     };
-    let (start, stack) = (page()?, page()?);
+    let (start, stack) = (page(0)?, page(1)?);
 
     let mut copy = [0; MAX_CODE];
     let copy = copy.get_mut(..code.len()).ok_or(StartError::BadProgram)?;

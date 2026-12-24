@@ -9,6 +9,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("the_last_one_keeps_the_page"),
     each_cpu("a_right_never_opens_a_shared_page"),
     each_cpu("a_child_opens_what_it_never_touched"),
+    each_cpu("a_child_has_the_highest_pages"),
     each_cpu("a_cut_mapping_forks_its_pages_once"),
     each_cpu("a_fork_gives_back_every_frame"),
     each_cpu("a_child_writes_from_a_page_it_never_touched"),

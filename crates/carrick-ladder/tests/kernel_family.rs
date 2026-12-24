@@ -51,7 +51,7 @@ fn a_fork_without_memory_leaves_nothing() {
     // A change that gives a fork more to allocate, or less, changes this number too. The program hasn't touched its stack by
     // then, so nothing is allocated for that. Nobody has read an Arm CPU's number yet.
     if cfg!(target_arch = "x86_64") {
-        assert_eq!(places, 16, "at so many places a fork can fail")
+        assert_eq!(places, 12, "at so many places a fork can fail")
     }
 }
 #[test]

@@ -97,7 +97,7 @@ crates/carrick-ladder/src/   lib fake_cpu toy        tests/ layers.rs interface.
    ```
 
    `carrick-kernel` implements it for the real machine, and `carrick-ladder` for the fake one.
-2. *Lock levels.* `Top` 0, `PositionL` 8, `NameL` 10, `SizeL` 12, `LayoutL` 20, `Drain` 25, `FamilyL` 30, `SignalsL` 40, `MembersL` 50, `ObjectL` 60, `FrontL` 70, `PagesL` 75, `TablesL` 80, `TimerL` 85, `CpuL` 90, `HeapL` 95. The first four are `MayWaitForever`. They and `LayoutL` are `MaySleep`. Those after `Drain` are `Spin`, and only they can be a spinlock's. `carrick-sync` keeps one more for itself, `NodeL` 100, for a waiting object's own result.
+2. *Lock levels.* `Top` 0, `PositionL` 8, `NameL` 10, `SizeL` 12, `LayoutL` 20, `Drain` 25, `FamilyL` 30, `SignalsL` 40, `MembersL` 50, `ObjectL` 60, `PagesL` 75, `TablesL` 80, `TimerL` 85, `CpuL` 90, `HeapL` 95. The first four are `MayWaitForever`. They and `LayoutL` are `MaySleep`. Those after `Drain` are `Spin`, and only they can be a spinlock's. `carrick-sync` keeps one more for itself, `NodeL` 100, for a waiting object's own result.
 3. *Releases.* `fn release<H: Level>(self, at: &mut At<H>)` on `OldSpace` and `Loan`, and `fn release<H: MaySleep>(self, at: &mut At<H>)` on `Shootdown`. Locks are closures.
 4. *Trait objects.* Stable Rust won't turn our `Ref<T>` into `Ref<dyn Trait>`, so a small macro does it.
 5. *Records.* `record.rs` holds `Event`, `Entry`, `TraceRing` and `CrashRecord` (D4.1). `Event` is `repr(u32)` and starts at 1.

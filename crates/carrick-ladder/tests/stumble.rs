@@ -405,6 +405,10 @@ fn without_memory(call: Call) -> &'static [Came] {
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
+        // mmap(2), munmap(2), mprotect(2).
+        Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
+        // brk(2) never says ENOMEM. It answers where the end is, and that's where it was.
+        Call::Brk => &[Came::Part],
         // These want none, or aren't written yet.
         Call::Wait4
         | Call::Waitid
@@ -420,10 +424,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::CloseRange
         | Call::Fstat
         | Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
         | Call::Kill
         | Call::Tkill
         | Call::RtSigaction

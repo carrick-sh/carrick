@@ -31,6 +31,10 @@ pub const WRITTEN: &[Call] = &[
     Call::Fcntl,
     Call::Poll,
     Call::Ppoll,
+    Call::Brk,
+    Call::Mmap,
+    Call::Munmap,
+    Call::Mprotect,
     Call::Getrandom,
     Call::ArchPrctl,
     Call::RtSigaction,
@@ -240,6 +244,8 @@ pub const CHILDREN: &[Spec] = &[
     linux("forks"),
     linux("pingpong"),
     linux("maps"),
+    linux("mappings"),
+    linux("orders"),
     linux("waits"),
     linux("clones"),
     linux("null"),
@@ -401,6 +407,13 @@ const SLICE_2: &[Case] = &[
     Case::plain("pingpong"),
     // What the manuals leave open.
     Case::plain("maps"),
+    Case::plain("mappings"),
+    Case::plain("orders"),
+    Case {
+        name: "mappings-child",
+        args: &["child"],
+        ..Case::plain("mappings")
+    },
     Case::plain("waits"),
     Case::plain("clones"),
     Case::plain("null"),

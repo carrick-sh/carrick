@@ -26,7 +26,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, RAM_BASE};
-use carrick_mem::{Mapped, NewMapping, Space};
+use carrick_mem::{Mapped, NewMapping, Promise, Space, Where};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -551,12 +551,13 @@ impl Fake {
     ) -> R {
         let space = Space::new(at).expect("memory for a space");
         let new = NewMapping {
-            at: UserVa::new(1 << 22),
+            at: Where::Over(UserVa::new(1 << 22).expect("a program's address")),
             pages: Pages(pages),
-            rights: Rights {
+            rights: Some(Rights {
                 write: true,
                 execute: false,
-            },
+            }),
+            promise: Promise::Wanted,
             what: Mapped::Private(None),
         };
         let start = space.map(at, me, new).expect("memory for its pages");
