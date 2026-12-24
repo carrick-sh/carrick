@@ -162,7 +162,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
     /// Only a write counts as a touch, and nobody hears of one behind a read.
     AReadLeavesNoTrace => ["carrick-ladder rows::alike_neighbours_are_one" says "one that is in use",
-        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
+        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended",
+        "carrick-ladder promises_are_kept_as_a_list_says" says "one of these has another answer"];
     /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
     ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
             says "there was always a page here",
