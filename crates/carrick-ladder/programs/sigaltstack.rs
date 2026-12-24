@@ -358,6 +358,29 @@ fn in_a_handler() {
     title(b"    afterwards");
     now().say();
 }
+/// "The kernel automatically aligns the address given in ss.ss_sp to a suitable address boundary." For both CPUs that is one of 16.
+extern "C" fn says_whether_its_stack_is_aligned(_: i32) {
+    #[repr(align(16))]
+    struct Aligned(u8);
+    say_where();
+    // The compiler relies on the stack that it's given, so this is at a multiple of 16 only if that is right.
+    let mine = Aligned(0);
+    let at = core::hint::black_box(&raw const mine as u64);
+    say(b"      its variables are aligned ", (at % 16 == 0).into());
+    core::hint::black_box(mine.0);
+}
+fn at_an_odd_address() {
+    title(b"a stack that begins at an odd address, and has an odd length");
+    Stack::of(another() + 1, 0, SIZE - 2).set();
+    handler(SIGUSR1, says_whether_its_stack_is_aligned, SA_ONSTACK);
+    send(SIGUSR1);
+    let now = now();
+    say(
+        b"    the address is still odd ",
+        (now.at == another() + 1).into(),
+    );
+    say(b"    its size ", now.size as i64);
+}
 /// The page's own use of it: a program has used up its stack, and wants to hear of it.
 extern "C" fn hears_of_the_end(_: i32) {
     say_where();
@@ -443,6 +466,7 @@ fn main(start: Start) {
         }
         b"handler" => {
             in_a_handler();
+            at_an_odd_address();
             without_a_stack();
         }
         b"exec" => before_exec(start.path),

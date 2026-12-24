@@ -7,7 +7,8 @@
 //! - `rt_sigaction` asks about the call itself, and what it takes and gives back.
 //! - `rt_sigaction handler` asks what holds while a handler runs, and what the flags do.
 //! - `rt_sigaction children` asks what SIGCHLD tells, and what becomes of children that nobody wants to hear of.
-//! - `rt_sigaction fault` asks about a signal that the CPU causes.
+//! - `rt_sigaction fault` asks about a signal that comes from a wrong address.
+//! - `rt_sigaction traps` asks about the others that the CPU causes. What they tell isn't the same on both CPUs.
 //! - `rt_sigaction exec` asks what a child has of its parent's, and what is left when a program begins (fork(2), execve(2)).
 //!
 //! What each signal does by itself is in `kill`.
@@ -643,6 +644,114 @@ fn fault() {
     heard(|info, _| info.say(me()));
 }
 
+/// Where the instruction is that the CPU stumbles over.
+static INSTRUCTION: AtomicUsize = AtomicUsize::new(0);
+/// Does this instruction, after it has said where that is.
+macro_rules! instruction {
+    ($x86:literal, $arm:literal) => {{
+        let place = INSTRUCTION.as_ptr();
+        // SAFETY: whoever does this is a child, and its handler ends it. If the CPU goes on, it goes on here, with other numbers in two
+        // registers that nobody uses.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("lea rax, [rip + 2f]", "mov [rcx], rax", "xor edx, edx", "2:", $x86, in("rcx") place, out("rax") _, out("rdx") _)
+        };
+        // SAFETY: the same.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("adr x9, 2f", "str x9, [x10]", "2:", $arm, in("x10") place, out("x9") _)
+        };
+    }};
+}
+/// Says what it hears, and ends the child: whoever goes back would meet the same again.
+extern "C" fn says_and_ends(_: i32, info: *const Info, _: u64) {
+    // SAFETY: the kernel gives it a whole one.
+    let info = unsafe { &*info };
+    let at = INSTRUCTION.load(Ordering::Relaxed) as u64;
+    let address = u64::from(info.pid as u32) | u64::from(info.uid) << 32;
+    say(b"    signal ", info.signal.into());
+    say(b"      errno ", info.error.into());
+    say(b"      code ", info.code.into());
+    say(b"      it tells the right address ", (address == at).into());
+    let without_a_tag = at & (1 << 56) - 1;
+    say(
+        b"      it tells the lower 56 bits of it ",
+        (address == without_a_tag).into(),
+    );
+    say(b"      it tells 0 ", (address == 0).into());
+    exit(0)
+}
+fn traps(path: &core::ffi::CStr) {
+    let page = must(call(MMAP, [0, PAGE as u64, 3, 0x22, u64::MAX, 0]));
+    let beyond = beyond_the_end(path);
+    // Whoever reads or runs something says itself where that is.
+    fn reads(at: u64) {
+        INSTRUCTION.store(at as usize, Ordering::Relaxed);
+        // SAFETY: it isn't. This ends the child, as it should.
+        unsafe { (at as *const u8).read_volatile() };
+    }
+    fn runs(at: u64) {
+        INSTRUCTION.store(at as usize, Ordering::Relaxed);
+        // SAFETY: the same.
+        unsafe { core::mem::transmute::<u64, extern "C" fn()>(at)() }
+    }
+    for (words, does) in [
+        (
+            &b"an instruction that there isn't"[..],
+            &(|| instruction!("ud2", "udf #0")) as &dyn Fn(),
+        ),
+        (b"a breakpoint", &|| instruction!("int3", "brk #0")),
+        (b"an instruction that only the kernel may use", &|| {
+            instruction!("hlt", "msr daifset, #2")
+        }),
+        (b"a division by 0", &|| {
+            instruction!("div edx", "udiv x9, x9, xzr")
+        }),
+        // An x86-64 CPU has no such address, and says nothing of it. For arm64 the upper byte is a tag, and not a part of the address.
+        (b"a read where nothing is, and bit 62 is there too", &|| {
+            reads(1 << 62 | NOWHERE)
+        }),
+        (b"a read of the kernel's memory", &|| reads(KERNELS)),
+        (b"a read beyond the end of a file", &|| reads(beyond)),
+        (b"it runs what isn't there", &|| runs(NOWHERE)),
+        (b"it runs a page that isn't for that", &|| runs(page)),
+    ] {
+        title(words);
+        for signal in [4, 5, 7, 8, SIGSEGV] {
+            Action {
+                handler: says_and_ends as *const () as u64,
+                ..Action::heard(0)
+            }
+            .set(signal);
+        }
+        for (words, blocked) in [
+            (&b"  the child ends with "[..], NONE_AT_ALL),
+            (b"  the same, and every signal is blocked ", EVERY_ONE),
+        ] {
+            let child = fork();
+            if child == 0 {
+                block_only(blocked);
+                does();
+                title(b"    nothing happens");
+                exit(0)
+            }
+            // The bit 128 says that there is a core dump. That is for the machine to say.
+            say(words, (end_of(child) & !128).into());
+        }
+    }
+}
+/// A page of a file that has ended before it: mmap(2) has SIGBUS for that.
+fn beyond_the_end(path: &core::ffi::CStr) -> u64 {
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const LSEEK: u64 = number(8, 62);
+    const SEEK_END: u64 = 2;
+    let page = PAGE as u64;
+    let file = must(call(OPENAT, [AT_FDCWD, path.as_ptr() as u64, 0]));
+    let len = must(call(LSEEK, [file, 0, SEEK_END])).next_multiple_of(page);
+    const MAP_PRIVATE: u64 = 2;
+    must(call(MMAP, [0, len + page, 1, MAP_PRIVATE, file, 0])) + len
+}
+
 /// What a program finds is told by another start of it.
 fn before_exec(path: &core::ffi::CStr) {
     Action::heard(SA_RESTART).set(SIGUSR1);
@@ -701,6 +810,7 @@ fn main(start: Start) {
             block_only(NONE_AT_ALL);
             fault();
         }
+        b"traps" => traps(start.path),
         b"exec" => before_exec(start.path),
         b"after" => after_exec(),
         _ => no_such_part(),

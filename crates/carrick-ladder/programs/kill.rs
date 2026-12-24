@@ -10,7 +10,7 @@
 //! - `kill stopped` asks what a process hears that has been stopped.
 //!
 //! EPERM is about processes of others, so it depends on who runs this. A pid of -1 means every process that there is, and nobody
-//! knows here who that is.
+//! knows here who that is. Process 1 hears only what it has a handler for, and who that is depends on the container.
 
 mod shared;
 mod signals;
