@@ -9,14 +9,15 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
-    hosted::{linux_files, stop},
+    hosted::{File, linux_files, stop},
     one_each::own_errands,
 };
 use carrick_linux::{About, Contents, Image, Packer, TreePath};
-use carrick_linux_abi::{Features, File, Gid, Mode, Uid, x86_64::*};
+use carrick_linux_abi::{Features, Gid, Mode, Uid, x86_64::*};
 use carrick_wire::{News, WallTime};
 use std::{
     collections::BTreeMap,
+    ffi::CString,
     format,
     string::{String, ToString},
     vec,
@@ -90,7 +91,7 @@ pub(crate) enum Is {
     Link(&'static str),
 }
 pub(crate) type Tree = BTreeMap<String, Is>;
-fn image_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Image {
+fn image_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Packer<'static> {
     let mut packer = Packer::new();
     for (path, is) in tree {
         let about = About {
@@ -107,10 +108,11 @@ fn image_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Image {
         };
         new.expect("each is there once")
     }
-    Image::of(packer).expect("room for a small file")
+    packer
 }
 pub(crate) fn root_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Node<Fake> {
-    let image = FakeCpu::image(image_of(tree, mode).file());
+    let image = Image::of(image_of(tree, mode)).expect("room for a small file");
+    let image = FakeCpu::image(image.file());
     Node::root_of(image).expect("a good image")
 }
 
@@ -387,17 +389,8 @@ fn a_long_walk_is_killed() {
         let program = linux_files(Features::default(), &[File::unnamed(&program)]);
         let mut host = boot_on(1);
         let image = image_of(&tree, |_| 0o700);
-        let there = Some(host.map_image(image.file()));
         let places = [LOADED, path];
-        let news = killed_at(
-            &mut host,
-            there.as_ref(),
-            1,
-            &program,
-            &places,
-            SOON,
-            "a walk",
-        );
+        let news = killed_at(&mut host, image, 1, &program, &places, SOON, "a walk");
         assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
         stop(host)
     })

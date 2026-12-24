@@ -9,9 +9,9 @@ use crate::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{ROOM, Slow, launch_in, stop},
+    hosted::{ROOM, Slow, launch_linux_in, stop},
 };
-use carrick_linux_abi::{Errno, LINUX, x86_64::*};
+use carrick_linux_abi::{Errno, x86_64::*};
 use carrick_wire::{End, How, News};
 use std::vec::Vec;
 
@@ -107,8 +107,7 @@ fn a_mistake_with_a_file_is_linuxs() {
             (FREE, P, READ, PRIVATE | FIXED, FILE, -1, Errno::EOVERFLOW),
         ];
         let mut host = boot_on(1);
-        let image = numbers(1280);
-        let mapped = host.map_image(image.file());
+        let image = || numbers(1280);
         // A program has room for so many steps.
         for (job, some) in refused.chunks(20).enumerate() {
             let calls = some.iter().map(|&(at, len, rights, flags, fd, from, _)| {
@@ -121,7 +120,7 @@ fn a_mistake_with_a_file_is_linuxs() {
                 .chain([still_there])
                 .collect();
             let payload = program(&steps, &texts.0);
-            let (out, answers) = runs_in(&mut host, Some(&mapped), job as u32 + 1, &payload);
+            let (out, answers) = runs_in(&mut host, image(), job as u32 + 1, &payload);
             assert_eq!(answers[..5], [3, 4, 5, 0, there], "what it opens");
             for (one, answer) in some.iter().zip(&answers[5..]) {
                 assert_eq!(*answer, no(one.6), "{one:?}")
@@ -142,7 +141,7 @@ fn a_mistake_with_a_file_is_linuxs() {
             good.map(|(flags, rights, from)| maps(FREE, P, rights, flags | FIXED, FILE, from));
         let steps = [&opens[..], &calls].concat();
         let payload = program(&steps, &texts.0);
-        let (_, answers) = runs_in(&mut host, Some(&mapped), 9, &payload);
+        let (_, answers) = runs_in(&mut host, image(), 9, &payload);
         assert_eq!(answers[5..], [there; 6], "{good:?}");
         stop(host)
     })
@@ -218,9 +217,8 @@ fn a_call_uses_a_files_pages() {
         ];
         let mut host = boot_on(1);
         let image = numbers(1280);
-        let mapped = host.map_image(image.file());
         let payload = program(&steps.map(|(step, _)| step), &texts.0);
-        let (out, answers) = runs_in(&mut host, Some(&mapped), 1, &payload);
+        let (out, answers) = runs_in(&mut host, image, 1, &payload);
         for (n, ((step, want), was)) in steps.iter().zip(&answers).enumerate() {
             assert_eq!(was, want, "step {n}: {step:?}")
         }
@@ -244,8 +242,7 @@ fn behind_the_end_is_sigbus() {
         let mut texts = Texts::default();
         let path = texts.at("/numbers");
         let mut host = boot_on(1);
-        let image = numbers(1280);
-        let mapped = host.map_image(image.file());
+        let image = || numbers(1280);
         let last = u64::from(FREE + 3 * P - 8);
         let behind = u64::from(FREE + 3 * P);
         let hole = u64::from(FREE + 4 * P);
@@ -284,7 +281,7 @@ fn behind_the_end_is_sigbus() {
             ];
             let mut slow = Slow::new(ROOM);
             let payload = program(&steps, &texts.0);
-            launch_in(&mut host, LINUX, Some(&mapped), job, [0, 0, 0], &payload);
+            launch_linux_in(&mut host, image(), job, [0, 0, 0], &payload);
             slow.serve(&mut host, |_, _| ());
             let was = slow.news.last();
             assert_eq!(
@@ -306,8 +303,7 @@ fn a_files_promise_stays() {
         let mut texts = Texts::default();
         let path = texts.at("/numbers");
         let mut host = boot_on(1);
-        let image = numbers(8);
-        let mapped = host.map_image(image.file());
+        let image = || numbers(8);
         let too_much = no(Errno::ENOMEM);
         let both = READ | WRITE;
         let opens = call(SYS_MPROTECT, [FREE, 2 * MUCH, both]);
@@ -335,7 +331,7 @@ fn a_files_promise_stays() {
             ];
             let (steps, want): (Vec<_>, Vec<_>) = [&first, then].concat().into_iter().unzip();
             let payload = program(&steps, &texts.0);
-            let (_, answers) = runs_in(&mut host, Some(&mapped), job as u32 + 1, &payload);
+            let (_, answers) = runs_in(&mut host, image(), job as u32 + 1, &payload);
             assert_eq!(answers, want.concat(), "{flags:#x}")
         }
         stop(host)

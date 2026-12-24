@@ -38,8 +38,8 @@ use crate::{
     paths::{self, Last, There, find, path_of},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
-use carrick_kernel::Cx;
 use carrick_files::{Kind, Node};
+use carrick_kernel::Cx;
 use carrick_linux_abi::{BEHIND, Errno, Limit, RelativeTo, Resource, Told, Wanted};
 use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};

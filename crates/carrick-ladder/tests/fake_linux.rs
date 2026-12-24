@@ -11,14 +11,14 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        Dice, EXITED, KILLED, PAGE, Part, Slow, THERE, boot_linux, boot_with, code, kill, launch,
-        launch_as, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
-        with_a_fourth, with_a_third,
+        Dice, EXITED, File, KILLED, LinuxLaunch, PAGE, Part, Slow, THERE, boot_linux, boot_with,
+        code, kill, launch, launch_linux, linux_file, linux_files, linux_program, only_one_is_at,
+        refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, OpenFlag,
     OpenFlags, Pid, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
@@ -111,11 +111,11 @@ const FIRST: u64 = OWN + PAGE as u64 / 2;
 const SECOND: u64 = FIRST + 8;
 
 /// It begins at this step.
-fn program(steps: &[Step], begins: u64) -> Vec<u8> {
+fn program(steps: &[Step], begins: u64) -> LinuxLaunch {
     program_with(&[7; PAGE], steps, begins)
 }
 /// With these bytes at the far place.
-fn program_with(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
+fn program_with(far: &[u8], steps: &[Step], begins: u64) -> LinuxLaunch {
     let file = file(far, steps, begins);
     linux_files(Features::default(), &[File::unnamed(&file)])
 }
@@ -241,7 +241,7 @@ fn a_child_without_memory(call: [u64; 3]) {
     [FIRST, SECOND, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 5));
+    launch_linux(&mut host, 1, [0, 1, 0], &program(&steps, 5));
     slow.serve(&mut host, |_, _| ());
     // The child has its page.
     only_one_is_at(&host, FIRST);
@@ -538,7 +538,7 @@ fn a_child_has_its_own_descriptors() {
     all.ends();
     alone("a_child_has_its_own_descriptors", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -752,7 +752,7 @@ impl OneByOne {
         places.iter().for_each(|&at| self.host.hold(at));
         self.ran += 1;
         let program = program(&all.0, begins.0);
-        launch_as(&mut self.host, LINUX, self.ran, [0; 3], &program);
+        launch_linux(&mut self.host, self.ran, [0; 3], &program);
         self.slow.serve(&mut self.host, |_, _| ());
         for (n, &at) in places.iter().enumerate() {
             let mut held: Vec<_> = self.host.held().into_iter().map(|(_, at)| at).collect();
@@ -1087,7 +1087,7 @@ fn a_childs_output_closes_beside_its_parent() {
     alone("a_childs_output_closes_beside_its_parent", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let childs = only_one_is_at(&host, FIRST);
         assert_eq!(slow.open.len(), 1, "the child still has the output");
@@ -1167,7 +1167,7 @@ fn a_child_becomes_another_beside_its_parent() {
         [FIRST, SECOND, THIRD]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        launch_linux(&mut host, 1, [0, 1, 0], &payload);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         assert_eq!(slow.open.len(), 1, "the child still has the output");
@@ -1278,7 +1278,7 @@ fn a_pipe_says_that_a_child_is_another_program() {
         [FIRST, SECOND, THIRD]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         // The parent has read that the first one failed, and sleeps in the pipe again.
         only_one_is_at(&host, FIRST);
@@ -1623,7 +1623,7 @@ fn a_long_write_goes_on_where_it_was() {
     alone("a_long_write_goes_on_where_it_was", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let program = program_with(&far, &all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program);
+        launch_linux(&mut host, 1, [0, 1, 0], &program);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         let want: Vec<_> = pieces.flat_map(|(at, len)| &far[at..at + len]).collect();
@@ -1773,7 +1773,7 @@ fn a_kill_finds_who_sleeps_at_a_pipe() {
     all.ends();
     alone("a_kill_finds_who_sleeps_at_a_pipe", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [(1, News::Loaded)], "all three sleep");
         kill(&mut host, 1);
@@ -1785,7 +1785,7 @@ fn a_kill_finds_who_sleeps_at_a_pipe() {
 /// Nobody takes any order into account here: one process does all of it, and has to end well.
 fn does(family: Family, begins: Begin, what: &str) {
     let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-    launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
+    launch_linux(&mut host, 1, [0; 3], &program(&family.0, begins.0));
     slow.serve(&mut host, |_, _| ());
     assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{what}");
     stop(host)
@@ -1945,7 +1945,7 @@ fn a_status_without_a_place() {
     all.ends();
     alone("a_status_without_a_place", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -2078,7 +2078,7 @@ fn a_signal_ends_a_long_getrandom() {
             .into_iter()
             .for_each(|at| host.hold(at));
         let program = program(&all.0, begins.0);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        launch_linux(&mut host, 1, [0; 3], &program);
         for at in [SECOND, WITHIN] {
             slow.serve(&mut host, |_, _| ());
             host.let_go(at)
@@ -2111,7 +2111,7 @@ fn a_broken_pipe_ends_its_writer() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
         // The stream is open. Without that nobody would send yet, and the CPU that hears of it may be the one that is held.
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, SECOND);
@@ -2197,7 +2197,7 @@ fn quits_beside_a_fork(whom: u64) -> Vec<u64> {
     for at in [FIRST, SECOND, LATER, LAST] {
         host.hold(at)
     }
-    launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
     slow.serve(&mut host, |_, _| ());
     // Until now all stacks were new ones too.
     host.hold(Host::NEW_STACK);
@@ -2241,7 +2241,7 @@ fn a_kill_beside_a_fork() {
         });
         let mut slow = Slow::new(PAGE);
         host.hold(FIRST);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, 1));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, 1));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.hold(Host::NEW_STACK);
@@ -2279,7 +2279,7 @@ fn a_kill_beside_a_fork() {
 /// The model in `carrick-kernel/src/model/exits.rs` tries the orders in which two of them can leave. Here it is chance who meets whom.
 #[test]
 fn a_crowd_that_forks_is_killed() {
-    const CONTAINERS: u32 = if cfg!(miri) { 3 } else { 300 };
+    const CONTAINERS: u32 = 300;
     // The first process forks for ever. Its child, to which `fork` answers 0, goes on, and so do that one's own.
     let fork = Step::Call([CLONE, SIGCHLD, 0]);
     let steps = [
@@ -2293,7 +2293,7 @@ fn a_crowd_that_forks_is_killed() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let payload = program(&steps, 0);
         for job in 1..=CONTAINERS {
-            launch_as(&mut host, LINUX, job, [0; 3], &payload);
+            launch_linux(&mut host, job, [0; 3], &payload);
             slow.serve_until(&mut host, job, News::Loaded);
             let until = Instant::now() + Duration::from_micros(u64::from(job % 50) * 20);
             while Instant::now() < until {
@@ -2484,7 +2484,7 @@ fn a_launch_without_memory_is_refused() {
         let mut host = short::<true>();
         let mut slow = Slow::new(PAGE);
         let ends = [Step::Call([EXIT_GROUP, 0, 0])];
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&ends, 0));
+        launch_linux(&mut host, 1, [0; 3], &program(&ends, 0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
@@ -2505,7 +2505,7 @@ fn a_fork_without_memory_is_refused() {
     alone("a_fork_without_memory_is_refused", || {
         let mut host = short::<false>();
         let mut slow = Slow::new(PAGE);
-        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
@@ -2600,7 +2600,7 @@ fn a_program_at_the_top_has_no_heap() {
     let program = linux_program(Features::default(), &parts, AT + begins.0 * Step::LEN);
     alone("a_program_at_the_top_has_no_heap", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        launch_linux(&mut host, 1, [0; 3], &program);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             slow.news.last(),
@@ -2658,7 +2658,7 @@ fn a_new_program_has_its_own_heap() {
     let payload = linux_files(Features::default(), &files);
     alone("a_new_program_has_its_own_heap", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             slow.news.last(),
@@ -2836,7 +2836,7 @@ fn promises_are_kept_as_a_list_says() {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let mut all = [0; 3];
         for (job, (family, begins, said, refused)) in (1..).zip(&programs) {
-            launch_as(&mut host, LINUX, job, [0; 3], &program(&family.0, begins.0));
+            launch_linux(&mut host, job, [0; 3], &program(&family.0, begins.0));
             slow.serve(&mut host, |_, _| ());
             let news = slow.news.last();
             assert_eq!(
@@ -2888,7 +2888,7 @@ fn a_signal_during_an_execve(name: &'static str, signal: u64) {
         [FIRST, SECOND, THERE]
             .into_iter()
             .for_each(|at| host.hold(at));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        launch_linux(&mut host, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         // Not before, because the loader comes here too.
         host.hold(FAR);

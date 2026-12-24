@@ -2,10 +2,15 @@
 extern crate std;
 
 use super::*;
-use crate::calls::{DATA, Texts, boot_on, call, no, program, runs_in};
-use carrick_ladder::{alone::alone, fake_cpu::Step, hosted::stop};
-use carrick_linux::{About, Contents, Image, Packer, Special, TreePath};
-use carrick_linux_abi::{Gid, StatX86, Uid, x86_64::*};
+use crate::calls::{DATA, Texts, answers_of, boot_on, call, no, program, runs_in};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::Step,
+    hosted::{launch_in, stop},
+    run::packed,
+};
+use carrick_linux::{About, Contents, Packer, Special, TreePath};
+use carrick_linux_abi::{Gid, LINUX, StatX86, Uid, x86_64::*};
 use carrick_wire::{WallTime, bytes_of};
 use std::{format, os::unix::fs::FileExt, vec, vec::Vec};
 
@@ -22,7 +27,7 @@ const THEN: WallTime = WallTime(981_173_106 * SECOND + 123_456_789);
 /// One and a half seconds before 1970.
 const BEFORE: WallTime = WallTime(-SECOND - SECOND / 2);
 /// One thing of each kind. The numbers of files begin with 1, for the root, and go by their paths.
-pub(crate) fn tree() -> Image {
+pub(crate) fn tree() -> Packer<'static> {
     let mut packer = Packer::new();
     let about = |mode, modified| About {
         user: Uid(7),
@@ -50,7 +55,7 @@ pub(crate) fn tree() -> Image {
         packer.link(&at("/to_nothing"), about(0o777, THEN), b"nothing"),
     ];
     assert!(all.iter().all(Result::is_ok), "{all:?}");
-    Image::of(packer).expect("room for it")
+    packer
 }
 /// The rights and the kind of each, how many names it has, its size, its blocks, when it was written, and which device it is.
 ///
@@ -73,7 +78,7 @@ const EACH: [(&str, Row); 11] = [
     ("/to_nothing", (0o120_777, 1, 7, 8, THEN, NO)),
 ];
 /// The packer gives each file its number, and only that. So the test asks for it, and looks at it by itself.
-fn info(inode: Inode, (mode, links, size, blocks, modified, is): Row) -> FileInfo {
+fn info(image: u32, inode: Inode, (mode, links, size, blocks, modified, is): Row) -> FileInfo {
     let time = if modified == BEFORE {
         // 1.5 s before 1970 is half a second behind the second one before it.
         [-2_i64 as u64, 500_000_000]
@@ -83,8 +88,8 @@ fn info(inode: Inode, (mode, links, size, blocks, modified, is): Row) -> FileInf
     let mut two = carrick_wire::Cursor::new(bytes_of(&time));
     let time: TimeSpec = two.take().expect("two numbers");
     FileInfo {
-        // The first image, and 256 before it.
-        device: Device(0x10_0001),
+        // Each launch has an image of its own, and 256 are before the first.
+        device: Device::unnamed(0x100 + u64::from(image)),
         inode,
         mode: Mode(mode),
         links: Links(links),
@@ -115,8 +120,6 @@ const TO: u32 = DATA + 2048;
 fn linux_said_it_of_each_file() {
     alone("attributes::tests::linux_said_it_of_each_file", || {
         let mut host = boot_on(1);
-        let image = tree();
-        let there = host.map_image(image.file());
         let mut numbers: Vec<(&str, Inode)> = Vec::new();
         for (job, (path, its)) in (1..).zip(EACH) {
             let mut texts = Texts::default();
@@ -177,7 +180,7 @@ fn linux_said_it_of_each_file() {
                 }
                 steps.push(call(SYS_CLOSE, [3]))
             }
-            let (out, answers) = runs_in(&mut host, Some(&there), job, &program(&steps, &texts.0));
+            let (out, answers) = runs_in(&mut host, tree(), job, &program(&steps, &texts.0));
             let refused = answers.iter().filter(|answer| **answer < 0).count();
             let missing = if what.is_some() { 0 } else { 4 };
             assert_eq!(refused, missing, "{path}: {answers:?}");
@@ -193,7 +196,7 @@ fn linux_said_it_of_each_file() {
                     let (_, from) = said.split_at(32);
                     carrick_wire::Cursor::new(from).take().expect("a number")
                 };
-                let want = info(its, what);
+                let want = info(job, its, what);
                 let same = if len == STAT {
                     said == bytes_of(&StatX86::from(want))
                 } else {
@@ -232,8 +235,6 @@ fn an_open_device_is_the_file_that_was_there() {
         "attributes::tests::an_open_device_is_the_file_that_was_there",
         || {
             let mut host = boot_on(1);
-            let image = tree();
-            let there = host.map_image(image.file());
             let mut texts = Texts::default();
             let (null, file, folder) = (texts.at("/null"), texts.at("/file"), texts.at("/folder"));
             let write = call(SYS_WRITE, [1, TO, STAT]);
@@ -248,7 +249,7 @@ fn an_open_device_is_the_file_that_was_there() {
                 ]
             };
             let steps = [both(null), both(file), both(folder)].concat();
-            let (out, _) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+            let (out, _) = runs_in(&mut host, tree(), 1, &program(&steps, &texts.0));
             let (said, rest) = out.as_chunks::<{ 2 * STAT as usize }>();
             assert!(said.len() == 3 && rest.is_empty());
             for (path, both) in ["/null", "/file", "/folder"].iter().zip(said) {
@@ -266,8 +267,6 @@ fn an_open_device_is_the_file_that_was_there() {
 fn linux_said_who_may_what() {
     alone("attributes::tests::linux_said_who_may_what", || {
         let mut host = boot_on(1);
-        let image = tree();
-        let there = host.map_image(image.file());
         let (yes, run, root) = (0, no(Errno::EACCES), no(Errno::EROFS));
         let a_file = [yes, run, root, run, yes, run, root, run];
         let a_folder = [yes, yes, root, root, yes, yes, root, root];
@@ -293,7 +292,7 @@ fn linux_said_who_may_what() {
             ("/null/", no_folder),
         ];
         let steps: Vec<_> = all.iter().map(|(path, _)| *path).flat_map(modes).collect();
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (_, answers) = runs_in(&mut host, tree(), 1, &program(&steps, &texts.0));
         for ((path, want), said) in all.iter().zip(answers.chunks(9)) {
             assert_eq!(said[..8], *want, "{path}");
             assert_eq!(said[8], no(Errno::EINVAL), "{path} with mode 8")
@@ -319,7 +318,7 @@ fn linux_said_who_may_what() {
         for (fd, _) in all {
             steps.extend((0..8).map(|mode| call(SYS_FACCESSAT2, [fd, empty, mode, EMPTY_PATH])))
         }
-        let (_, answers) = runs_in(&mut host, Some(&there), 2, &program(&steps, &texts_too.0));
+        let (_, answers) = runs_in(&mut host, tree(), 2, &program(&steps, &texts_too.0));
         assert_eq!(answers[..3], [0, 5, 6]);
         for ((fd, want), said) in all.iter().zip(answers[3..].chunks(8)) {
             assert_eq!(said, want, "descriptor {}", fd.cast_signed())
@@ -334,8 +333,6 @@ fn linux_said_who_may_what() {
 fn which_mistake_comes_first() {
     alone("attributes::tests::which_mistake_comes_first", || {
         let mut host = boot_on(1);
-        let image = tree();
-        let there = host.map_image(image.file());
         let mut texts = Texts::default();
         let [file, nothing, empty, link] =
             ["/file", "/nothing", "", "/to_nothing"].map(|path| texts.at(path));
@@ -411,20 +408,11 @@ fn which_mistake_comes_first() {
             ("nor a mode", access_from(CWD, HOLE, 8), invalid),
         ];
         let steps = rows.map(|(_, step, _)| step);
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (_, answers) = runs_in(&mut host, tree(), 1, &program(&steps, &texts.0));
         for ((what, _, want), said) in rows.iter().zip(&answers) {
             assert_eq!(said, want, "{what}")
         }
         assert_eq!(answers.len(), rows.len());
-
-        // Without an image there is no path, and no folder to be in.
-        let steps = [
-            stat(CWD, file, 0),
-            stat(CWD, empty, EMPTY_PATH),
-            stat(1, empty, EMPTY_PATH),
-        ];
-        let (_, answers) = runs_in(&mut host, None, 2, &program(&steps, &texts.0));
-        assert_eq!(answers, [missing, missing, 0], "without an image");
         stop(host)
     })
 }
@@ -467,21 +455,6 @@ fn a_device_of_no_kind_is_damage() {
             let it = packer.device(&at(format!("/{n}/it")), about, Special::Blocks(device(n)));
             folder.and(it).expect("they are new")
         }
-        let image = Image::of(packer).expect("room for it");
-        let file = image.file();
-        let mut bytes = vec![0; file.metadata().expect("it's ours").len() as usize];
-        file.read_exact_at(&mut bytes, 0).expect("all of it");
-        for (n, (says, _)) in rows.iter().enumerate() {
-            let owner = |mode| Owner::new(device(n), user, group, mode);
-            let packed = owner(of_a(FileKind::Blocks));
-            let packed = bytes_of(&packed);
-            let mut places = bytes.windows(packed.len()).enumerate();
-            let place = places.find(|(_, bytes)| *bytes == packed);
-            let (place, _) = place.expect("the packer wrote it");
-            let done = file.write_all_at(bytes_of(&owner(*says)), place as u64);
-            done.expect("it's ours")
-        }
-
         let mut texts = Texts::default();
         let ask = (0..rows.len()).flat_map(|n| {
             let [folder, it] = [format!("/{n}"), format!("/{n}/it")].map(|path| texts.at(&path));
@@ -497,9 +470,27 @@ fn a_device_of_no_kind_is_damage() {
             ]
         });
         let steps: Vec<_> = ask.collect();
+        let program = program(&steps, &texts.0);
+        let image = packed(packer, program.files);
+        let file = image.file();
+        let mut bytes = vec![0; file.metadata().expect("it's ours").len() as usize];
+        file.read_exact_at(&mut bytes, 0).expect("all of it");
+        for (n, (says, _)) in rows.iter().enumerate() {
+            let owner = |mode| Owner::new(device(n), user, group, mode);
+            let packed = owner(of_a(FileKind::Blocks));
+            let packed = bytes_of(&packed);
+            let mut places = bytes.windows(packed.len()).enumerate();
+            let place = places.find(|(_, bytes)| *bytes == packed);
+            let (place, _) = place.expect("the packer wrote it");
+            let done = file.write_all_at(bytes_of(&owner(*says)), place as u64);
+            done.expect("it's ours")
+        }
+
         let mut host = boot_on(1);
         let there = host.map_image(file);
-        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program(&steps, &texts.0));
+        let (_, answers) = answers_of(&mut host, 1, |host| {
+            launch_in(host, LINUX, Some(&there), 1, [0, 1, 0], &program.payload)
+        });
         assert_eq!(answers.len(), steps.len());
         for ((Mode(mode), is), said) in rows.iter().zip(answers.chunks(8)) {
             // `.` and `..` take 24 bytes each, and so does its name.

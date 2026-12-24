@@ -7,9 +7,7 @@ use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{FileOffset, FileRange};
 use carrick_files::{FileEnd, Node};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{
-    BadProgram, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word,
-};
+use carrick_linux_abi::{BadProgram, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word};
 use carrick_mem::{
     AccessError, Allowed, Array, MapError, Mapped, MemObject, NewMapping, PageNr, Ref, Source,
     Space, Sys, Transfer, UserRange,

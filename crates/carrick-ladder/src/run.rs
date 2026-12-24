@@ -6,7 +6,7 @@ use crate::{
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
 use carrick_linux::{
-    About, Contents, Container, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
+    About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
 use carrick_linux_abi::{First, Payload, Status};
 use carrick_wire::wrong;
@@ -58,7 +58,10 @@ fn runs(name: &str, bytes: Vec<u8>) -> InRoot {
 }
 /// With these files, and what carrick puts into each image.
 pub fn image_of(files: Vec<InRoot>) -> Image {
-    let mut packer = Packer::new();
+    packed(Packer::new(), files)
+}
+/// The same with whatever somebody has packed before.
+pub fn packed(mut packer: Packer<'_>, files: Vec<InRoot>) -> Image {
     for InRoot { name, runs, bytes } in files {
         let about = About {
             user: Uid(0),
@@ -66,8 +69,13 @@ pub fn image_of(files: Vec<InRoot>) -> Image {
             mode: Mode(if runs { 0o755 } else { 0o644 }),
             modified: WallTime(0),
         };
-        let at = TreePath::new(format!("/{name}")).expect("a name");
-        let file = packer.file(&at, about, Contents::Here(bytes));
+        let at = |path: &str| TreePath::new(format!("/{path}")).expect("a name");
+        if let Some((folder, _)) = name.rsplit_once('/') {
+            let mode = Mode(0o755);
+            let there = packer.folder(&at(folder), About { mode, ..about });
+            there.expect("no file has its name")
+        }
+        let file = packer.file(&at(&name), about, Contents::Here(bytes));
         file.expect("nothing else is there")
     }
     Image::of(packer).expect("room for an image")
@@ -82,8 +90,10 @@ fn kept(name: &str, form: Form, files: impl FnOnce() -> Vec<InRoot>) -> Image {
 }
 /// Starts what `first` says. A [`Container`] starts each program by the first of its arguments, and a test may want another.
 pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString]) -> LaunchSpec {
-    let text = |all: &[CString]| all.iter().map(CString::as_c_str).collect::<Vec<&CStr>>();
-    let (args, env) = (text(args), text(env));
+    fn texts(all: &[CString]) -> Vec<&CStr> {
+        all.iter().map(CString::as_c_str).collect()
+    }
+    let (args, env) = (texts(args), texts(env));
     let len = Payload::len(first, &args, &env).expect("they are all in memory");
     let mut payload = vec![0; len];
     Payload::write(first, &args, &env, &mut payload).expect("room for all of it");

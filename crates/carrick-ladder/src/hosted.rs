@@ -2,6 +2,7 @@
 //! host that does as it's told.
 use crate::{
     fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, Host, Setup, Step},
+    run::{InRoot, packed},
     toy::{EXIT, START_BESIDE, TOY, Toy, WRITE_LINE},
 };
 use carrick_arch::CpuId;
@@ -9,8 +10,9 @@ use carrick_cpu_x86::Regs;
 use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
+use carrick_linux::Packer;
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, First, Payload, SegmentBase, Word,
+    Answer, Call, ChildStack, Errno, Feature, Features, First, LINUX, Payload, SegmentBase, Word,
     X86_64,
 };
 use carrick_mem::{Array, Counted, NoMemory, Sys};
@@ -125,17 +127,72 @@ pub struct Part<'a> {
     pub len: usize,
 }
 /// What Linux is launched with, for a program of these parts that begins at `entry`.
-pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<u8> {
+pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> LinuxLaunch {
     linux_files(features, &[File::unnamed(&linux_file(parts, entry))])
 }
+/// A file in the image of a launch.
+pub struct File<'a> {
+    pub path: &'a CStr,
+    /// May it be run? If not, `execve` says EACCES.
+    pub runs: bool,
+    pub bytes: &'a [u8],
+}
+impl<'a> File<'a> {
+    /// A program, somewhere where nobody looks: every image has a `/tmp`, so no other folder gets another name.
+    pub fn unnamed(bytes: &'a [u8]) -> File<'a> {
+        File {
+            path: c"/tmp/it",
+            runs: true,
+            bytes,
+        }
+    }
+    fn in_root(&self) -> InRoot {
+        let path = self.path.to_str().expect("our own path");
+        InRoot {
+            name: path.strip_prefix('/').expect("an absolute path").into(),
+            runs: self.runs,
+            bytes: self.bytes.into(),
+        }
+    }
+}
+/// What Linux is launched with.
+#[derive(Clone)]
+pub struct LinuxLaunch {
+    pub payload: Vec<u8>,
+    /// These have to be in its image. The first one is the program.
+    pub files: Vec<InRoot>,
+}
 /// What Linux is launched with, for the first of these. That one can run them all.
-pub fn linux_files(features: Features, files: &[File<'_>]) -> Vec<u8> {
+pub fn linux_files(features: Features, files: &[File<'_>]) -> LinuxLaunch {
     let args = [c"it"];
-    let first = First::brought(features);
-    let len = Payload::len(&first, &args, &[], files).expect("it's short");
+    let first = First {
+        path: files.first().expect("a program").path,
+        folder: c"/",
+        features,
+    };
+    let len = Payload::len(&first, &args, &[]).expect("it's short");
     let mut payload = vec![0; len];
-    Payload::write(&first, &args, &[], files, &mut payload).expect("room");
-    payload
+    Payload::write(&first, &args, &[], &mut payload).expect("room");
+    LinuxLaunch {
+        payload,
+        files: files.iter().map(File::in_root).collect(),
+    }
+}
+/// With an image that has only what it needs.
+pub fn launch_linux(host: &mut Host, job: u32, stdio: [u32; 3], what: &LinuxLaunch) {
+    launch_linux_in(host, Packer::new(), job, stdio, what)
+}
+/// With an image that has all of this too.
+pub fn launch_linux_in(
+    host: &mut Host,
+    image: Packer<'_>,
+    job: u32,
+    stdio: [u32; 3],
+    what: &LinuxLaunch,
+) {
+    let image = packed(image, what.files.clone());
+    let there = host.map_image(image.file());
+    launch_in(host, LINUX, Some(&there), job, stdio, &what.payload)
 }
 /// A Linux program's file.
 pub fn linux_file(parts: &[Part<'_>], entry: u64) -> Vec<u8> {
@@ -269,7 +326,7 @@ pub fn code(steps: &[Step]) -> Vec<u8> {
 /// Where a program of [`linux_payload`] has memory that it may write to.
 pub const MEMORY: u64 = CODE + PAGE as u64;
 /// What Linux is launched with, for a program of these steps. It has `memory` bytes at [`MEMORY`], all zeros.
-pub fn linux_payload(features: Features, steps: &[Step], memory: usize) -> Vec<u8> {
+pub fn linux_payload(features: Features, steps: &[Step], memory: usize) -> LinuxLaunch {
     let code = code(steps);
     let own = Part {
         at: CODE,

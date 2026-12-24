@@ -3,20 +3,21 @@
 extern crate std;
 
 use crate::{Arg, Base, Linux, LinuxRegs};
-use carrick_arch::{Arch, Gpa, UserVa};
+use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeExtra, FakeRegs, Host, Step},
     hosted::{
-        ROOM, Slow, boot_with, code, launch_as, launch_in, linux_files, only_one_is_at, refused,
-        stop,
+        File, LinuxLaunch, ROOM, Slow, boot_with, code, launch_linux, launch_linux_in, linux_files,
+        only_one_is_at, refused, stop,
     },
 };
+use carrick_linux::Packer;
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase, Word,
-    X86_64, x86_64::*,
+    Answer, Call, ChildStack, Errno, Feature, Features, Iovec, LINUX, SegmentBase, Word, X86_64,
+    x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -26,7 +27,6 @@ use carrick_wire::{
 };
 use core::{
     ffi::CStr,
-    ops::Range,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 use std::{sync::Mutex, vec, vec::Vec};
@@ -148,10 +148,10 @@ const CODE: u32 = 0x40_0000;
 pub(crate) const DATA: u32 = 0x50_0000;
 pub(crate) const PAGE: usize = 4096;
 /// A launch of one program: these steps, with a page of data.
-pub(crate) fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
+pub(crate) fn program(steps: &[Step], data: &[u8]) -> LinuxLaunch {
     program_with(Features::default(), steps, data)
 }
-fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
+fn program_with(features: Features, steps: &[Step], data: &[u8]) -> LinuxLaunch {
     linux_files(features, &[File::unnamed(&file(steps, data))])
 }
 /// A file with these steps, and with this data and zeros up to a page's end, or with one page of them. Then it ends with 0.
@@ -252,18 +252,28 @@ pub(crate) fn no(why: Errno) -> i64 {
 }
 /// Its standard output is a stream. The host takes nothing before the kernel sleeps, and then as much as there is.
 /// Returns what came out, and all answers.
-fn runs(host: &mut Host, job: u32, payload: &[u8]) -> (Vec<u8>, Vec<i64>) {
-    runs_in(host, None, job, payload)
+fn runs(host: &mut Host, job: u32, what: &LinuxLaunch) -> (Vec<u8>, Vec<i64>) {
+    runs_in(host, Packer::new(), job, what)
 }
-/// The same with an image that is mapped.
+/// The same with an image that has this too.
 pub(crate) fn runs_in(
     host: &mut Host,
-    image: Option<&Range<Gpa>>,
+    image: Packer<'_>,
     job: u32,
-    payload: &[u8],
+    what: &LinuxLaunch,
+) -> (Vec<u8>, Vec<i64>) {
+    answers_of(host, job, |host| {
+        launch_linux_in(host, image, job, [0, 1, 0], what)
+    })
+}
+/// The same for whatever starts this job, with its output as the first offer.
+pub(crate) fn answers_of(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
 ) -> (Vec<u8>, Vec<i64>) {
     let mut slow = Slow::new(ROOM);
-    launch_in(host, LINUX, image, job, [0, 1, 0], payload);
+    starts(host);
     // The host hasn't opened it yet, so it gets no bytes.
     let open = slow.keep_the_open(host);
     slow.serve(host, |_, _| ());
@@ -422,7 +432,7 @@ fn a_full_output_that_nobody_reads() {
         let steps = [&full[..], &broken].concat();
         let mut slow = Slow::new(ROOM);
         let payload = program(&steps, bytes_of(&data));
-        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        launch_linux(&mut host, 1, [0, 1, 0], &payload);
         let open = slow.keep_the_open(&mut host);
         let again = no(Errno::EAGAIN);
         while !ANSWERS.lock().unwrap().contains(&again) {
@@ -454,7 +464,7 @@ fn an_output_closes_with_its_last_descriptor() {
             (3, vec![dup, closes(1), write(3)], vec![3, 0, 1]),
         ] {
             let mut slow = Slow::new(ROOM);
-            launch_as(&mut host, LINUX, job, [0, 1, 0], &program(&steps, b"x"));
+            launch_linux(&mut host, job, [0, 1, 0], &program(&steps, b"x"));
             let mut heard = Vec::new();
             slow.serve(&mut host, |_, request| {
                 if let Request::Close { .. } = request {
@@ -501,7 +511,7 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
     let close_none = call(SYS_CLOSE, [9]);
     host.hold(here);
     let first = program(&[Step::Load(here), close_none], &[]);
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], &first);
+    launch_linux(&mut host, 1, [0, 1, 0], &first);
     let mut slow = Slow::new(ROOM);
     let open = slow.keep_the_open(&mut host);
     let loaded = slow.keep(&mut host, |_, asked| {
@@ -515,7 +525,7 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
         // It waits behind the first one, and then has the CPU for as long as the test wants.
         host.hold(there);
         let busy = program(&[Step::Load(there)], &[]);
-        launch_as(&mut host, LINUX, 2, [0; 3], &busy);
+        launch_linux(&mut host, 2, [0; 3], &busy);
     }
     host.let_go(here);
     let next = host.next_request().map(|asked| {

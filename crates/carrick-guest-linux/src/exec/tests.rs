@@ -5,21 +5,23 @@ use crate::{
     Linux,
     calls::{ANSWERS, DATA, PAGE, call, file, file_with, no},
 };
-use carrick_arch::{Gpa, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Pages, Rights, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
     hosted::{
-        ROOM, Slow, boot_with, kill, launch_as, launch_in, linux_files, only_one_is_at, stop,
+        File, LinuxLaunch, ROOM, Slow, boot_with, kill, launch_linux, launch_linux_in, linux_files,
+        only_one_is_at, stop,
     },
     toy::map_pages,
 };
-use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
+use carrick_linux::Packer;
+use carrick_linux_abi::{Errno, Features, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
-use core::{mem, ops::Range};
+use core::mem;
 use std::{
     string::String,
     sync::{Mutex, OnceLock},
@@ -210,7 +212,7 @@ fn data(there: u32) -> Vec<u8> {
 }
 /// The first program opens a descriptor that the second one doesn't get. It asks for that one twice, and says something in
 /// between. The second one tries that descriptor, and says something too.
-fn both(there: u32) -> Vec<u8> {
+fn both(there: u32) -> LinuxLaunch {
     const F_DUPFD_CLOEXEC: u32 = 1030;
     let execve = call(SYS_EXECVE, [PATH, ARGS, ENV]);
     let first = [
@@ -233,10 +235,10 @@ fn both(there: u32) -> Vec<u8> {
     linux_files(Features::default(), &[File::unnamed(&first), other])
 }
 /// How it ended, all answers, and what it wrote, if there are so many frames for the first `execve`.
-fn runs(host: &mut Host, job: u32, payload: &[u8], left: usize) -> (End, Vec<i64>, String) {
+fn runs(host: &mut Host, job: u32, payload: &LinuxLaunch, left: usize) -> (End, Vec<i64>, String) {
     *LEFT.lock().unwrap() = Some(left);
     let mut slow = Slow::new(ROOM);
-    launch_as(host, LINUX, job, [0, 1, 0], payload);
+    launch_linux(host, job, [0, 1, 0], payload);
     slow.serve(host, |_, _| ());
     let Some(&(_, News::Ended(end))) = slow.news.last() else {
         panic!("it hasn't ended: {:?}", slow.news)
@@ -376,13 +378,13 @@ fn an_argument_goes_while_it_is_copied() {
                 ),
             ]) {
                 let mut slow = Slow::new(ROOM);
-                launch_as(&mut host, LINUX, job, [0; 3], &first);
+                launch_linux(&mut host, job, [0; 3], &first);
                 slow.serve(&mut host, |_, _| ());
                 // A CPU that is held doesn't hear what the host says. So the host starts nobody any more once one is.
                 [TEXTS, BEFORE, AFTER]
                     .into_iter()
                     .for_each(|at| host.hold(at.into()));
-                launch_as(&mut host, LINUX, job + 1, [0; 3], &beside(does));
+                launch_linux(&mut host, job + 1, [0; 3], &beside(does));
                 slow.serve(&mut host, |_, _| ());
                 both_are_at(&host, [TEXTS, BEFORE]);
                 // The last string that is measured is the first one that is copied, and the next one is on that page.
@@ -410,19 +412,22 @@ fn an_argument_goes_while_it_is_copied() {
 /// as far as `soon`.
 pub(crate) fn killed_at(
     host: &mut Host,
-    image: Option<&Range<Gpa>>,
+    image: Packer<'_>,
     job: u32,
-    program: &[u8],
+    program: &LinuxLaunch,
     places: &[u32],
     soon: u32,
     what: &str,
 ) -> Vec<News> {
     let mut slow = Slow::new(ROOM);
-    let mut held = None;
+    let (mut held, mut image) = (None, Some(image));
     for &place in places {
         host.hold(place.into());
         match held.replace(place) {
-            None => launch_in(host, LINUX, image, job, [0, 1, 0], program),
+            None => {
+                let image = image.take().expect("the first place");
+                launch_linux_in(host, image, job, [0, 1, 0], program)
+            }
             Some(before) => host.let_go(before.into()),
         }
         slow.serve(host, |_, _| ());
@@ -489,7 +494,7 @@ fn a_kill_ends_a_long_exec() {
             ("copying", vec![its_page(0), its_page(1)], its_page(SOON)),
         ]) {
             let places = [vec![page(LOADED)], places].concat();
-            let news = killed_at(&mut host, None, job, &program, &places, soon, what);
+            let news = killed_at(&mut host, Packer::new(), job, &program, &places, soon, what);
             assert_eq!(news, [News::Loaded, News::Ended(KILLED)], "{what}");
         }
         stop(host)
@@ -504,7 +509,15 @@ fn a_kill_ends_a_long_load() {
     alone("exec::tests::a_kill_ends_a_long_load", || {
         let mut host = boot();
         let soon = page(1 + SOON * 512 / PAGE);
-        let news = killed_at(&mut host, None, 1, &program, &[page(1)], soon, "loading");
+        let news = killed_at(
+            &mut host,
+            Packer::new(),
+            1,
+            &program,
+            &[page(1)],
+            soon,
+            "loading",
+        );
         assert_eq!(news, [News::NotStarted(StartError::Killed)]);
         stop(host)
     })

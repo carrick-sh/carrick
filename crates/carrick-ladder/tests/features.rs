@@ -3,7 +3,10 @@
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Host, Step},
-    hosted::{EXITED, PAGE, Slow, boot_linux, launch_as, linux_payload, stop, with_a_third},
+    hosted::{
+        EXITED, LinuxLaunch, PAGE, Slow, boot_linux, launch_linux, linux_payload, stop,
+        with_a_third,
+    },
     programs::WRITTEN,
 };
 use carrick_linux_abi::{Answer, Call, Errno, Feature, Features, LINUX, x86_64};
@@ -12,7 +15,7 @@ use carrick_wire::{Count, News, StartError, Writer};
 /// All that `fork` asks of `clone`: a signal when the child ends.
 const SIGCHLD: u64 = 17;
 
-fn payload(features: Features, steps: &[Step]) -> Vec<u8> {
+fn payload(features: Features, steps: &[Step]) -> LinuxLaunch {
     linux_payload(features, steps, 0)
 }
 /// Makes each of these calls, and goes on once it has heard ENOSYS. Then it ends well.
@@ -38,7 +41,7 @@ fn missing(host: &mut Host, job: u32, features: Features, steps: &[Step]) -> u64
     let missing = |host: &Host| host.counts()[Count::UnknownCall as usize];
     let before = missing(host);
     let mut slow = Slow::new(PAGE);
-    launch_as(host, LINUX, job, [0; 3], &payload(features, steps));
+    launch_linux(host, job, [0; 3], &payload(features, steps));
     slow.serve(host, |_, _| ());
     assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
     missing(host) - before
@@ -158,13 +161,13 @@ fn a_senseless_set_starts_nothing() {
             (2, 1 << Feature::Sockets as u32, &[never]),
             (3, 1 << Feature::Epoll as u32, &[News::Loaded, EXITED]),
         ] {
-            let mut bytes = payload(Features::default(), &steps);
-            let mut head = Writer::new(&mut bytes);
+            let mut program = payload(Features::default(), &steps);
+            let mut head = Writer::new(&mut program.payload);
             head.put(&[1u32, 0])
                 .expect("one argument, and no environment");
             head.put(&off).expect("room");
             let mut slow = Slow::new(PAGE);
-            launch_as(&mut host, LINUX, job, [0; 3], &bytes);
+            launch_linux(&mut host, job, [0; 3], &program);
             slow.serve(&mut host, |_, _| ());
             let news: Vec<_> = news.iter().map(|news| (job, *news)).collect();
             assert_eq!(slow.news, news, "{off:#x} is off");

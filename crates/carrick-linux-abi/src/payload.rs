@@ -118,11 +118,7 @@ impl<'a> Payload<'a> {
     /// how many strings there are, and `write` does.
     ///
     /// Bare: a count of bytes.
-    pub fn len(
-        first: &First<'_>,
-        args: &[&CStr],
-        env: &[&CStr],
-    ) -> Option<usize> {
+    pub fn len(first: &First<'_>, args: &[&CStr], env: &[&CStr]) -> Option<usize> {
         let strings = [&first.path, &first.folder].into_iter();
         let strings = strings.chain(args).chain(env);
         let mut lens = strings.map(|text| text.to_bytes_with_nul().len());
