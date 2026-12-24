@@ -497,6 +497,7 @@ pub(crate) struct Files<S: Sys> { table: Locked<Table<S>, ObjectL, S> }
 impl<S: Sys> Files<S> {
     pub fn get(&self, at, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno>;                     // one look, and the number isn't used again
     pub fn open(&self, at, file: Ref<OpenFile<S>>, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;  // the lowest free one of these
+    pub fn open_new<const N: usize>(&self, cx, at, numbers: Numbers, make: impl FnOnce(cx, [Fd; N]) -> Result<[Descriptor<S>; N], E>) -> Result<(), E>;
     pub fn dup(&self, at, old: Fd, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;
     pub fn dup_over(&self, at, old: Fd, new: Fd, below: Limit, closes: CloseOnExec) -> Result<Fd, Errno>;        // dup2 and dup3
     pub fn close(&self, at, fd: Fd) -> Result<(), Errno>;
@@ -508,6 +509,10 @@ impl<S: Sys> Files<S> {
 
 **Each change is one hold of the lock, and its memory is there before.** So `copy_for_a_child` counts under the lock, takes memory without it, and looks again. If there are more by then, it does that once more. The first plan had `lowest_free` and `put`, and between those two another CPU could take the same number. And `dup2` in two steps could make two crosswise calls swap their files, which Linux never did.
 
+**A call that makes new files reserves their numbers first** (`open_new`, #4653), as `pipe2` does, and `open` in slice 3. A number in the table is either open or reserved. `make` gets the numbers once all of them are reserved, so EMFILE comes before anything is made. It may copy to the program, wait and fail. Then all of them get their files in one hold, which needs no memory, or all are free again. No call can forget one, because it never has more than the numbers inside `make`.
+
+What others see of a reserved number is what Linux 7.0 on x86-64 says of an `open` of a FIFO that still waits: EBADF for `close`, `fcntl` and `dup`, EBUSY for `dup2` onto it, the next free number is above it, and it is free in a child. `close_range` doesn't close it, but `CLOSE_RANGE_CLOEXEC` marks it, and its file has the mark later. *One thing is stricter than on Linux:* no child ever gets one end of a pipe without the other. On Linux 1 of 204,796 did *(by the review of #4734, by hand)*. `docs/linux.md` has it too.
+
 **The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. How long the lock is held with so many, and what may shorten that, is in #4652.
 
 *It has* `read`, `readv`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
@@ -518,7 +523,7 @@ impl<S: Sys> Files<S> {
 
 *Tests of the calls:* `descriptors`, compared with real Linux. And whole programs on the fake CPU, in `carrick-guest-linux/src/calls.rs`, where the host does as the test wants: `a_nonblocking_write_doesnt_wait`, `a_full_output_that_nobody_reads` (with the kernel's `BrokenLooksFull`), `an_output_closes_with_its_last_descriptor`, `a_closed_output_is_heard_beside_a_busy_program` and `a_closed_output_is_heard_before_the_cpu_sleeps` (with the kernel's `NobodyRingsForWhoLeaves`), `an_unwritten_case_is_counted`, `the_first_mistake_counts`. *Planted:* `EachPieceIsAWrite`, `NonblockingWaits`, `AnEndLeavesFilesOpen`, `PollNeverWaits`, `AnyFileIsWritten`, `DescriptorsBeforeTheFlags`, `NoSuchNumberIsNoneFree`.
 
-*Tests of the table:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. For `close_range`: `a_range_is_closed_or_marked`, with `RangeHasNoEnd` and `CloseRangeAlwaysCloses`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInManyHolds`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
+*Tests of the table:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. For `close_range`: `a_range_is_closed_or_marked`, with `RangeHasNoEnd` and `CloseRangeAlwaysCloses`. For reserved numbers: `a_reserved_number_is_nobodys`, `two_numbers_or_none`, `a_reserved_number_needs_no_more_memory`, `the_second_number_is_the_lowest_too`, and where two CPUs meet, `an_undone_call_closes_no_strangers_file` and `a_child_gets_both_files_or_none`, with `AReservationIsALook`, `CloseTakesAReservedNumber`, `DupCoversAReservedNumber`, `ACopyHidesWhatWasReserved`, `NobodyMarksAReservedNumber`, `AReservedNumberIsLost`, `NoNumberIsHeardOfLate`, `FillNeedsMemory` and `FillsOneByOne`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInManyHolds`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
 
 *Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` and `null` before that. That one needs no pipe and no child.
 
@@ -836,7 +841,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **11** | A child killed before its first instruction | It ends as any other, and gives everything back | Real: F3 |
 | **12** | Exit beside `wait4` | The status arrives once, whichever comes first | The gate's own models cover the wait. Real: F4 |
 | **13** | A child that ends before its parent's `fork` has returned | The parent can wait for it | Real: F4 |
-| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. In every order of the holds: `two_that_leave_at_once`. Real: `exitfork`, `subshell`, `inherits` |
+| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | Two exits, in every order of the holds: `two_that_leave_at_once`. **Missing:** an exit beside a fork or a wait of a relative meets only by chance. Fake: `a_crowd_that_forks_is_killed`. Real: `exitfork`, `subshell`, `inherits`. A model of three processes under `FamilyL` would have every order (below) |
 | **15** | A kill beside a wait that takes the child's number | The signal goes to the old process or to nobody, never to a new one with its number | Real: 2.7. `kill` turns the number into a `Ref` once, under `FamilyL` |
 | **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1. Real: F5 |
 | **17** | Exec beside a CPU that still has the old space | The old pages stay until that CPU has let go | Fake, Real: F5 |
@@ -870,7 +875,17 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
 | `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
 
-All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`.
+All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. If the container is ending, `CpuL` is the fourth, because the parent is killed right there (`Census::tell`).
+
+**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `SizeL` 12, `LayoutL` 20, `FrontL` 70, `TablesL` 80, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
+
+| Held | Taken under it | By whom | For what |
+|---|---|---|---|
+| `PositionL` | `SizeL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
+| `SizeL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
+| `LayoutL` | `FrontL`, `TablesL`, `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | the pages and their entries. A fork and an unmapping also take memory for their lists |
+| `FrontL` | `TablesL` | every change of a page | the page and its entry change in one hold. With #4710 (2.2) `FrontL` goes, and `LayoutL` alone guards the pages |
+| `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object. With the clock, only test kernels do that yet |
 
 **Five orders that would be wrong, and what is done instead:**
 
