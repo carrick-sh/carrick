@@ -1035,7 +1035,7 @@ impl<S: Sys> Space<S> {
                 && layout.loses(nr, part)
                 && let Some(list) = rooms.lists.iter_mut().find_map(Option::take)
             {
-                layout.own(nr, list)
+                self.own_list(at, layout, nr, list)
             }
         }
         if wrong!(WhatStayedIsSeenAgain) && layout.first_in(range).is_none() {
@@ -1210,6 +1210,20 @@ impl<S: Sys> Space<S> {
             }
         }
         Ok(theirs)
+    }
+    /// This space gets a list of its own for the block, and a test build looks at every entry there once more.
+    fn own_list(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        nr: BlockNr,
+        list: List<S>,
+    ) {
+        layout.own(nr, list);
+        if cfg!(debug_assertions) {
+            nr.turns()
+                .for_each(|turn| self.audit(at, &mut layout.front, turn))
+        }
     }
     /// No entry of the turn allows a write to a page that anybody else has. And if one allows a write at all, the next fork knows
     /// that it has to look.
@@ -1416,13 +1430,9 @@ impl<S: Sys> Space<S> {
             match has.room.take_if(|_| needs.room) {
                 Some(room) => layout.front.add(nr, room, list),
                 None => {
-                    layout.own(nr, list);
+                    self.own_list(at, layout, nr, list);
                     if wrong!(TheNewListLeavesOneOut) && matches!(found, Found::Shared(_)) {
                         *layout.front.slot_mut(page) = PageSlot::empty()
-                    }
-                    if cfg!(debug_assertions) {
-                        nr.turns()
-                            .for_each(|turn| self.audit(at, &mut layout.front, turn))
                     }
                 }
             }
