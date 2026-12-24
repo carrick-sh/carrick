@@ -26,6 +26,12 @@ pub const fn low_byte(n: u64) -> u8 {
     n as u8
 }
 
+/// A number of a row in which they are given out, the lowest free one first, as descriptors are.
+pub trait InARow: Copy + Ord {
+    /// The one right after it. `None` after the last that there can be.
+    fn after(self) -> Option<Self>;
+}
+
 /// Cases that cross the wire as numbers. None is 0, which is what a place holds that nobody has written.
 ///
 /// There is one list, so a case that can be sent can also be read.
