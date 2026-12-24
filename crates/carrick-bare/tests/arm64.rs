@@ -2,7 +2,7 @@
 #![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use carrick_bare::{
-    End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw,
     switch_cost::{self, SwitchCost},
 };
 #[cfg(target_os = "macos")]
@@ -123,6 +123,17 @@ fn copy_stops_at_a_hole() {
 fn a_forged_frame_cannot_raise_privilege() {
     for cpus in [1, 2, 4] {
         run("a_forged_frame_cannot_raise_privilege", cpus, 2_000);
+    }
+}
+
+/// Not every one that there is, but whole groups: the system instructions, with all registers that `MRS` and `MSR` can
+/// name; Apple's own; and those that raise an exception. And eight more: `ERET` and its like, `DRPS`, and the loads and
+/// stores of 64 bytes.
+#[test]
+fn every_instruction_ends_in_the_kernel() {
+    for cpus in [1, 4] {
+        let end = run("every_instruction_ends_in_the_kernel", cpus, ODD_PARTS);
+        assert_eq!(end.rings, 0, "a program rang the host's bell: {end}");
     }
 }
 

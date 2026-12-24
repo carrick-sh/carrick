@@ -120,9 +120,9 @@ fn atomic_transfer_reserved_fields_fail_shut() {
     // - 0xc89f7c20: STLLR (LORegions, unsupported)
     // - 0xc8bff820: CAS encoding with rt2 == 30 != 31
     // - 0x087f0020: byte-pair LDXP (size < 2)
-    // - 0x48207c20: CASP (128-bit pair CAS, unsupported)
+    // - 0x48217c20: CASP whose first pair begins with an odd register
     for word in [
-        0xc85f0020, 0xc8407c20, 0xc89f7c20, 0xc8bff820, 0x087f0020, 0x48207c20,
+        0xc85f0020, 0xc8407c20, 0xc89f7c20, 0xc8bff820, 0x087f0020, 0x48217c20,
     ] {
         assert_eq!(
             decode_instruction(word),

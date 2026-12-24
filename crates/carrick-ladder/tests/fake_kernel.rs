@@ -70,6 +70,7 @@ impl Row<'_, '_, '_> {
                 .and_then(|payload| payload.share(self.at))
                 .expect("room"),
             stdio: [None, None, None],
+            image: None,
         };
         self.kernel.launch(self.at, what).expect("a program")
     }
