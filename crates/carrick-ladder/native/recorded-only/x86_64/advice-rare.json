@@ -1,0 +1,37 @@
+{
+  "program": "advice",
+  "arch": "x86_64",
+  "program_sha256": "fb54cd1b7b0cb63d0704c65cc931dd30bc23188663a2bbf01871bc40ae60d044",
+  "args": [
+    "rare"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 296,
+  "stdout_sha256": "477ec9f1e525ac98073ab33cfc0ac8fd350fe523e66f5db53eab987731ef0287",
+  "stdout": "DONTNEED for a page that has to stay in memory: mlock(2)\n  that one alone -22\n  there is abc\n  all three -22\n  there is 0bc\nPOPULATE_WRITE\n  a page 0\n  there is a\n  one may only read there -22\n  POPULATE_READ there 0\n  POPULATE_READ, and nobody has any right -22\n  over a hole -12\n  there is a-c\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      11,
+      28,
+      149,
+      293
+    ],
+    "unnoticed": []
+  }
+}
