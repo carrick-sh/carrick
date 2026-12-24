@@ -15,9 +15,10 @@ planted="--cfg carrick_planted"
 # `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
 arm="$planted -C target-feature=+lse"
 # Both, so that a hook with a wrong name doesn't build on any machine. Miri runs no kernel, the
-# soft CPU's own tests have no use for ours, and a list needs none.
+# soft arm64 CPU only its own, and a list needs none.
 case "${1-}" in
-aarch64-linux | miri | list) ;;
+miri | list) ;;
+aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
 *)
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare

@@ -332,7 +332,7 @@ fn user_thread(t: &Thread<A>) -> ! {
 | Back to user | `IRETQ` only at first. `SYSRET` can follow with a measured gain and its non-canonical address check. | `ERET` |
 | Kernel stack | thread's own; double fault, NMI, machine check and debug get separate stacks | thread's own, in `SP_EL0`; exceptions always land on a per-CPU stack in `SP_EL1` |
 | Per-CPU pointer | `GS` base, swapped on entry | `TPIDR_EL1` |
-| Required features | x86-64-v3, SMEP, SMAP, FSGSBASE, x2APIC, constant TSC with deadline timer | ARMv8.1: LSE atomics and PAN; GICv3 |
+| Required features | x86-64-v3, SMEP, SMAP, FSGSBASE, x2APIC, constant TSC with deadline timer | ARMv8.1: LSE atomics and PAN; CRC32; GICv3; on hardware also FEAT_IDST (`DESIGN.md` 4.3) |
 
 - **A kernel fault is fatal, with one exception.** If the faulting instruction is in the short table of user-copy instructions, the handler jumps to its recorded recovery point. The old code wrote a recovery address to memory before every access and cleared it after (`carrick-el1/src/isa/x86/user_access.rs:270-305`). A static table costs nothing.
 - **A stack overflow is caught,** not silent. The guard page faults, and the handler has its own stack on both architectures.

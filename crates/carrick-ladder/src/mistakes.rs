@@ -142,9 +142,18 @@ carrick_wire::mistakes! {
     /// A case stands on the list of those that must pass, and on that of a slice that hasn't begun.
     ACaseIsOnBothLists => ["carrick-ladder early::what_must_pass_isnt_only_recorded"
         says "these must pass, and are only recorded"];
+    /// The parts in which GitHub asks Linux aren't all cases, so nobody asks about some.
+    ThePartsLeaveOneOut => ["carrick-ladder part::tests::the_parts_are_all_cases"
+        says "in 1 parts"];
+    /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
+    ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
+        says "renamed"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
+    /// A case waits for a later slice, and that one never hears of it.
+    NobodyAsksForItAgain => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
+        says "`openempty` waited for slice 4"];
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
