@@ -25,6 +25,15 @@ carrick_wire::mistakes! {
         says "the kernel opens the stream"];
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
+    /// Some numbers count as taken, although one between them is free. So nobody gets that one.
+    ARowHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+        says "the lowest from"];
+    /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
+    EachNumberIsLookedAt => [
+        "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
+        "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
+    /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
+    TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.

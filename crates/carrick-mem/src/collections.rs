@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, Racy, check, must, stop, wrong};
+use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -199,6 +199,24 @@ pub trait About<K, V>: Copy + PartialEq {
 impl<K, V> About<K, V> for () {
     fn new(_: &K, _: &V, _: Option<&()>, _: Option<&()>) {}
 }
+/// For a [`Map`] whose keys are numbers that are given out: the highest ones of a part that have no gap between them. With that
+/// [`lowest_free`](Map::lowest_free) needs only one way down, however many are taken.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Row<K> {
+    first: K,
+    last: K,
+}
+impl<K: InARow, V> About<K, V> for Row<K> {
+    fn new(key: &K, _: &V, left: Option<&Self>, right: Option<&Self>) -> Self {
+        let below = left.filter(|left| left.last.after() == Some(*key) || wrong!(ARowHidesAGap));
+        let first = below.map_or(*key, |below| below.first);
+        match right {
+            None => Row { first, last: *key },
+            Some(right) if key.after() == Some(right.first) => Row { first, ..*right },
+            Some(right) => *right,
+        }
+    }
+}
 /// Lower keys are on the left. The two sides differ in height by at most one.
 pub(crate) struct Entry<K, V, S: Sys, A> {
     pub(crate) key: K,
@@ -230,6 +248,16 @@ impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
             self.about = self.about_now()
         }
     }
+    /// In a test, whether all is as it should be here.
+    fn check(&self) {
+        if cfg!(debug_assertions) {
+            let (left, right) = (height(&self.left), height(&self.right));
+            let level = left.abs_diff(right) <= 1 && self.height == left.max(right) + 1;
+            check(level, "a map isn't level");
+            let knows = self.about == self.about_now();
+            check(knows, "a map's entry is wrong about what is below it");
+        }
+    }
     fn about_now(&self) -> A {
         let about = |tree: &Tree<K, V, S, A>| tree.as_ref().map(|entry| entry.about);
         let (left, right) = (about(&self.left), about(&self.right));
@@ -237,7 +265,7 @@ impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
     }
 }
 
-/// The way down from the top of a map, a bit for each turn. No map is 64 high, because it would have
+/// The turns on a way down from the top of a map, a bit for each. No map is 64 high, because it would have
 /// more entries than there are bytes of RAM.
 struct Way {
     /// Bare: a count of turns.
@@ -248,28 +276,61 @@ struct Way {
     right: u64,
 }
 impl Way {
-    const fn new() -> Way {
-        Way { turns: 0, right: 0 }
-    }
     fn turn(&mut self, side: Side) {
         self.right |= (side as u64) << self.turns;
         self.turns += 1
     }
-    fn follow<'a, K, V, S: Sys, A: About<K, V>>(
-        &self,
-        top: &'a mut Tree<K, V, S, A>,
-    ) -> &'a mut Tree<K, V, S, A> {
-        let mut place = top;
-        for turn in 0..self.turns {
-            S::step();
-            let side = if self.right >> turn & 1 == 0 {
-                Side::Left
-            } else {
-                Side::Right
-            };
-            place = must(place.as_mut(), "the way leaves the map").side(side)
+    /// The last turn isn't one any more.
+    fn back(&mut self) -> Side {
+        self.turns -= 1;
+        let last = 1 << self.turns;
+        let side = if self.right & last == 0 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        self.right &= !last;
+        side
+    }
+}
+/// Somebody is on the way down into a map, to change something there, and has the entries that they went past. Each of
+/// these has the one before it, in the place of the one that came next. So the way back up needs no memory, and nobody
+/// begins at the top again for each level.
+struct Down<K, V, S: Sys, A> {
+    last: Tree<K, V, S, A>,
+    way: Way,
+}
+impl<K, V, S: Sys, A: About<K, V>> Down<K, V, S, A> {
+    const fn new() -> Self {
+        let (turns, right) = (0, 0);
+        Down {
+            last: None,
+            way: Way { turns, right },
         }
-        place
+    }
+    /// Goes past this one, and answers what is on that side of it.
+    fn past(&mut self, mut entry: Owned<K, V, S, A>, side: Side) -> Tree<K, V, S, A> {
+        S::step();
+        let next = mem::replace(entry.side(side), self.last.take());
+        self.last = Some(entry);
+        self.way.turn(side);
+        next
+    }
+    /// Puts all of them together again, with what is there now at the end of the way. It's level itself, and those above
+    /// it are looked at until one is as it was.
+    fn up(mut self, end: Tree<K, V, S, A>) -> Tree<K, V, S, A> {
+        let (mut below, mut changes) = (end, true);
+        while let Some(mut entry) = self.last.take() {
+            S::step();
+            self.last = mem::replace(entry.side(self.way.back()), below);
+            if changes {
+                let before = (entry.height, entry.about);
+                entry = level(entry);
+                changes = (entry.height, entry.about) != before && !wrong!(TheWayUpEndsEarly)
+            }
+            below = Some(entry)
+        }
+        below
     }
 }
 
@@ -297,26 +358,32 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     }
     /// Can't fail. Returns what was there.
     pub fn insert(&mut self, room: Vacant<K, V, S, A>, key: K, v: V) -> Option<V> {
-        let mut way = self.way_to(&key);
-        let changed = way.turns;
-        let place = way.follow(&mut self.top);
-        let old = if let Some(entry) = place {
-            // The entry itself is to be looked at, too.
-            way.turn(Side::Left);
-            Some(mem::replace(&mut entry.value, v))
-        } else {
-            let new = Entry {
-                about: A::new(&key, &v, None, None),
-                key,
-                value: v,
-                height: 1,
-                left: None,
-                right: None,
+        let (mut below, mut down) = (self.top.take(), Down::new());
+        let (end, old) = loop {
+            let Some(mut entry) = below else {
+                let new = Entry {
+                    about: A::new(&key, &v, None, None),
+                    key,
+                    value: v,
+                    height: 1,
+                    left: None,
+                    right: None,
+                };
+                break (Own::new(room.memory, new), None);
             };
-            *place = Some(Own::new(room.memory, new));
-            None
+            entry.check();
+            let side = match key.cmp(&entry.key) {
+                Ordering::Less => Side::Left,
+                Ordering::Greater => Side::Right,
+                Ordering::Equal => {
+                    let old = mem::replace(&mut entry.value, v);
+                    entry.look_below();
+                    break (entry, Some(old));
+                }
+            };
+            below = down.past(entry, side)
         };
-        self.level_above(way, changed);
+        self.top = down.up(Some(end));
         old
     }
     pub fn get(&self, key: &K) -> Option<&V> {
@@ -334,8 +401,17 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     /// Whoever changes it leaves alone what an `A` is made of. A checked build looks at that on the next way
     /// down.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let way = self.way_to(key);
-        Some(&mut way.follow(&mut self.top).as_mut()?.value)
+        let mut place = &mut self.top;
+        while let Some(entry) = place {
+            S::step();
+            entry.check();
+            place = match key.cmp(&entry.key) {
+                Ordering::Less => &mut entry.left,
+                Ordering::Greater => &mut entry.right,
+                Ordering::Equal => return Some(&mut entry.value),
+            }
+        }
+        None
     }
     /// The entry with the highest key that is `key` or lower.
     pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
@@ -370,35 +446,35 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     }
     /// As [`remove`](Map::remove). The entry's memory can go to another one, so that needs none.
     pub fn take(&mut self, key: &K) -> Option<(Vacant<K, V, S, A>, V)> {
-        let mut way = self.way_to(key);
-        let changed = way.turns;
-        let place = way.follow(&mut self.top);
-        let mut found = place.take()?;
-        let (left, mut right) = (found.left.take(), found.right.take());
-        *place = if right.is_none() {
-            left
-        } else {
-            // The next higher one takes its place. That's the lowest on its right.
-            way.turn(Side::Right);
-            let (mut lowest, mut down) = (&right, Way::new());
-            while let Some(entry) = lowest
-                && entry.left.is_some()
-            {
-                S::step();
-                way.turn(Side::Left);
-                down.turn(Side::Left);
-                lowest = &entry.left
-            }
-            let lowest = down.follow(&mut right);
-            let mut next = must(lowest.take(), "there is one on the right");
-            *lowest = next.right.take();
-            next.left = left;
-            next.right = right;
-            // As it was here, so that `level_above` sees whether that changes.
-            (next.height, next.about) = (found.height, found.about);
-            Some(next)
+        let (mut below, mut down) = (self.top.take(), Down::new());
+        let mut found = loop {
+            let Some(entry) = below else {
+                self.top = down.up(None);
+                return None;
+            };
+            entry.check();
+            let side = match key.cmp(&entry.key) {
+                Ordering::Less => Side::Left,
+                Ordering::Greater => Side::Right,
+                Ordering::Equal => break entry,
+            };
+            below = down.past(entry, side)
         };
-        self.level_above(way, changed);
+        let end = match (found.left.take(), found.right.take()) {
+            (left, None) => left,
+            (left, Some(right)) => {
+                // The next higher one takes its place. That's the lowest on its right.
+                let (mut next, mut down) = (right, Down::new());
+                while let Some(lower) = next.left.take() {
+                    down.past(next, Side::Left);
+                    next = lower
+                }
+                next.right = down.up(next.right.take());
+                next.left = left;
+                Some(level(next))
+            }
+        };
+        self.top = down.up(end);
         let (entry, memory) = found.apart();
         let room = Vacant {
             memory,
@@ -406,48 +482,33 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         };
         Some((room, entry.value))
     }
-    /// To where the key is, or would be.
-    fn way_to(&self, key: &K) -> Way {
-        let (mut place, mut way) = (&self.top, Way::new());
+}
+impl<K: InARow, V, S: Sys> Map<K, V, S, Row<K>> {
+    /// The lowest number from this one on that has no entry. `None` if all have one, up to the last that there can be.
+    pub fn lowest_free(&self, from: K) -> Option<K> {
+        let mut free = Some(from);
+        if wrong!(EachNumberIsLookedAt) {
+            while free.is_some_and(|key| self.get(&key).is_some()) {
+                free = free.and_then(InARow::after)
+            }
+        }
+        // From `from` to `free` all are taken, but `free` itself may be too. Then its entry is still ahead.
+        let mut place = &self.top;
         while let Some(entry) = place {
             S::step();
-            if cfg!(debug_assertions) {
-                let (left, right) = (height(&entry.left), height(&entry.right));
-                let level = left.abs_diff(right) <= 1 && entry.height == left.max(right) + 1;
-                check(level, "a map isn't level");
-                let knows = entry.about == entry.about_now();
-                check(knows, "a map's entry is wrong about what is below it");
-            }
-            let side = match key.cmp(&entry.key) {
-                Ordering::Less => Side::Left,
-                Ordering::Greater => Side::Right,
-                Ordering::Equal => break,
-            };
-            way.turn(side);
-            place = match side {
-                Side::Left => &entry.left,
-                Side::Right => &entry.right,
+            let now = free?;
+            let full = |row: &Row<K>| row.first <= now && row.last.after() == Some(entry.key);
+            let left = entry.left.as_ref().map(|left| left.about);
+            place = if entry.key < now {
+                &entry.right
+            } else if entry.key == now || left.is_some_and(|row| full(&row)) {
+                free = entry.key.after();
+                &entry.right
+            } else {
+                &entry.left
             }
         }
-        way
-    }
-    /// Something came or went where `way` ends, and `changed` turns from the top. So this looks at each
-    /// entry above the first, from the lowest up. Above the second it stops at one that is as it was.
-    ///
-    /// Bare: a height, to compare with an entry's own.
-    fn level_above(&mut self, mut way: Way, changed: u32) {
-        while let Some(turns) = way.turns.checked_sub(1) {
-            way.turns = turns;
-            let place = way.follow(&mut self.top);
-            let entry = must(place.take(), "the way leaves the map");
-            let before = (entry.height, entry.about);
-            let entry = level(entry);
-            let same = (entry.height, entry.about) == before;
-            *place = Some(entry);
-            if same && turns <= changed {
-                break;
-            }
-        }
+        free
     }
 }
 /// Bare: a count of levels.
