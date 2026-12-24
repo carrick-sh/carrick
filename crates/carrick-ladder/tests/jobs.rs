@@ -255,6 +255,32 @@ fn a_program_that_gives_way_keeps_its_registers() {
         busy.host.wait_for_the_end()
     })
 }
+/// One CPU, and one of its programs computes for ever. Ten others end beside it, and the host hears at once that their
+/// outputs are closed, and that they are over. Nothing else would ring for that.
+#[test]
+fn an_end_is_heard_beside_a_program_that_computes() {
+    alone("an_end_is_heard_beside_a_program_that_computes", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        launch(&mut host, 1, [0; 3], &code(&COMPUTE));
+        slow.serve_until(&mut host, 1, News::Loaded);
+        for job in 2..12 {
+            launch(&mut host, job, [0, 1, 2], &code(&COMPUTE));
+            slow.serve_until(&mut host, job, News::Loaded);
+            kill(&mut host, job);
+            slow.serve_until(&mut host, job, KILLED);
+            while !slow.open.is_empty() {
+                let asked = host.next_request().expect("one program goes on");
+                slow.take(&mut host, asked)
+            }
+        }
+        assert_eq!(slow.closed.len(), 20, "each had two outputs");
+        assert!(!slow.news.contains(&(1, KILLED)), "it goes on");
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
 /// The one CPU of a machine whose programs all [compute](COMPUTE). It is held in one of them whenever the test
 /// says something.
 struct Busy {

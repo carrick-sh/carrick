@@ -60,6 +60,10 @@ fn a_copy_into_another_space() {
     passes("a_copy_into_another_space", 5_000);
 }
 #[test]
+fn a_copy_in_pieces_into_another_space() {
+    passes("a_copy_in_pieces_into_another_space", 5_000);
+}
+#[test]
 fn what_a_space_refuses() {
     passes("what_a_space_refuses", 100);
 }

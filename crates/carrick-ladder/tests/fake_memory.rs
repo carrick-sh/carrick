@@ -119,6 +119,7 @@ mod rows {
         a_transfer_stops_at_a_hole: 200;
         a_copy_carries_on_where_it_stopped: 200;
         a_copy_into_another_space: 200;
+        a_copy_in_pieces_into_another_space: 200;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         a_mapping_is_cut_anywhere: 10;

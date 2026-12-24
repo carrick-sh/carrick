@@ -12,6 +12,7 @@ use carrick_mem::{
 };
 use carrick_wire::{Count, Racy, bytes_of};
 use core::{
+    array::from_fn,
     hint::spin_loop,
     ops::Deref,
     ptr::{from_ref, null_mut},
@@ -36,6 +37,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
         "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
         "a_copy_into_another_space" => a_copy_into_another_space(cx),
+        "a_copy_in_pieces_into_another_space" => a_copy_in_pieces_into_another_space(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
@@ -785,6 +787,71 @@ pub fn a_copy_into_another_space(cx: &mut Cx) {
         );
         assert_eq!(get(cx, other, place(3) - 4, &mut [0; 8]), Err(4), "a hole");
         drop((child, spaces));
+        cx.drain();
+        cx.round_done()
+    }
+}
+
+/// A copy goes over the pieces of a program that runs nowhere, as writev(2) has them, while another one runs here and has
+/// pages at the same addresses. A piece in the middle reaches into a page that nobody has touched. If the last one ends at a
+/// hole, all that came before it is there, and counts.
+pub fn a_copy_in_pieces_into_another_space(cx: &mut Cx) {
+    const LEN: usize = 300;
+    let start = va(1 << 21);
+    let place = |page: usize| start.get() + (page * PAGE) as u64;
+    for round in 0..cx.rounds() {
+        let space = Active::own(cx);
+        map(cx, &space, Some(start), 6, WRITE).expect("room");
+        let space = space.leave();
+        unmap(cx, &space, range(va(place(5)), 1)).expect("it's mapped");
+        let mine = Active::own(cx);
+        map(cx, &mine, Some(start), 6, WRITE).expect("room");
+        touch(cx, &mine, range(start, 6));
+        // Where each begins, and how long it is. One of them is empty.
+        let up_to = |last| {
+            let middle = place(2) - 41;
+            [(place(0) + 7, 90), (middle, 0), (middle, 110), (last, 100)]
+        };
+        let (whole, holed) = (up_to(place(4) - 60), up_to(place(5) - 60));
+        let all = |some: [(u64, usize); 4]| {
+            let one = |(at, len)| range_of(at, len).expect("in the user half");
+            Transfer::of_pieces(&space, some.into_iter().map(one), LEN)
+        };
+        let byte = |n: usize| (n + round as usize) as u8;
+        let mut ours: [u8; LEN] = from_fn(byte);
+        let done = all(whole).put(&mut cx.at, &cx.me, &Racy::of(&mut ours));
+        assert_eq!(done.map_err(how_far), Ok(()));
+        // Each piece by itself, and then all of them.
+        let mut before = 0;
+        for (at, len) in whole {
+            let mut was = [1; LEN];
+            get(cx, &mine, at, &mut was[..len]).expect("it may be read");
+            assert_eq!(was[..len], [0; LEN][..len], "it was for another program");
+            get(cx, &space, at, &mut was[..len]).expect("it may be read");
+            assert_eq!(was[..len], ours[before..][..len], "what is in one piece");
+            before += len
+        }
+        let mut was = [0; LEN];
+        let done = all(whole).get(&mut cx.at, &cx.me, &Racy::of(&mut was));
+        assert_eq!(done.map_err(how_far), Ok(()));
+        assert_eq!(was, ours, "what is in all pieces");
+
+        let mut ours: [u8; LEN] = from_fn(|n| !byte(n));
+        let done = all(holed).put(&mut cx.at, &cx.me, &Racy::of(&mut ours));
+        assert_eq!(
+            done.map_err(how_far),
+            Err(260),
+            "how far it got in all pieces"
+        );
+        let mut was = [0; LEN];
+        let done = all(holed).get(&mut cx.at, &cx.me, &Racy::of(&mut was));
+        assert_eq!(
+            done.map_err(how_far),
+            Err(260),
+            "how far it got in all pieces"
+        );
+        assert_eq!(was[..260], ours[..260], "what came before the hole");
+        drop((space, mine));
         cx.drain();
         cx.round_done()
     }
