@@ -161,8 +161,7 @@ pub(crate) fn string(
     true
 }
 
-/// Stores into frames that may hold code. Another CPU may be waiting until that is done. So the CPU keeps the mark, and not
-/// this function, or a panic in `store` would leave it there for good.
+/// Stores into frames that may hold code. Another CPU may be waiting until that is done, or until `store` has panicked.
 fn changing(
     ctx: &mut SoftCpuContext,
     code: [Option<AuthenticatedGpa>; 2],
@@ -176,8 +175,15 @@ fn changing(
         }
         ctx.changing = Some(mark);
     }
-    store(ctx);
-    ctx.changed();
+    let marked = Marked(ctx);
+    store(marked.0);
+}
+/// Takes the mark away again, whatever happens.
+struct Marked<'c>(&'c mut SoftCpuContext);
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        self.0.changed();
+    }
 }
 
 /// The CPU has just looked `at` up, and hasn't been out since.

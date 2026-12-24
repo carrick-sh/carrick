@@ -1216,6 +1216,10 @@ impl SoftCpuContext {
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.0.give_back();
+                // It never goes in again, so nobody may wait until it is out.
+                if self.0.broken.is_some() && !wrong!(BrokenCpuStaysIn) {
+                    self.0.seat.park();
+                }
                 self.0.active_mem_ptr = None;
                 self.0.active_translate_fn = None;
                 self.0.active_block_insns_ptr = core::ptr::null();
@@ -2997,10 +3001,12 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
         code.extend_from_slice(&[0x48, 0xb8]);
         code.extend_from_slice(&helper.to_le_bytes());
         code.extend_from_slice(&[0xff, 0xd0]);
-        code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // test rax, rax; jz host_return
-        let patch = code.len();
-        let rel = (host_return as isize - (patch + 4) as isize) as i32;
-        code.extend_from_slice(&rel.to_le_bytes());
+        if slot != 3 || !wrong!(BlockGoesOnAfterACopy) {
+            code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // test rax, rax; jz host_return
+            let patch = code.len();
+            let rel = (host_return as isize - (patch + 4) as isize) as i32;
+            code.extend_from_slice(&rel.to_le_bytes());
+        }
         if slot == 2 {
             code.extend_from_slice(&[0x49, 0x89, 0xc6]);
         } // translated pointer in r14
