@@ -541,7 +541,7 @@ impl<S: Sys> LastOut<'_, S> {
     /// For long loops: a drain point, and a look at the clock. No kill ends the loop, because the process is over already, and
     /// what is left of it has to go.
     ///
-    /// It keeps its CPU, unlike [`Cx::breathe`](crate::Cx::breathe). The thread is [prompt](Thread::is_prompt), so of all that
+    /// It keeps its CPU, unlike [`Cx::breathe`](crate::Cx::breathe). The thread is prompt, so of all that
     /// are ready it would be the first again. If it went behind the others, the end of a process would wait for whatever program
     /// computes, and that may be for ever. That can change once a program's turn has an end (slice 4). Until then, other CPUs
     /// take whoever a pause has made ready.
