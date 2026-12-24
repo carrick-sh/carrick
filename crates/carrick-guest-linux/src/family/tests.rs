@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
-use carrick_linux_abi::{ExitCode, FromArg, WaitidOptions};
+use carrick_linux_abi::{ExitCode, FromArg, Group, SigAction, SigActionFlag, WaitidOptions};
 use carrick_mem::Bytes;
 use carrick_sync::{Node, Observer};
 use std::{
@@ -182,6 +182,7 @@ fn has_a_child_that_sends(
         member,
         place,
         at_its_end,
+        ..
     } = child;
     parent.family.known.with(at, |known, at| {
         let Belongs { group, .. } = known.begins(member.clone(), Some(parent.pid), None);
@@ -287,11 +288,13 @@ fn no_memory_for_a_child() {
                         }
                         Err(NoChild::NoMemory) => failed += 1,
                         Err(NoChild::NoNumber) => panic!("there are numbers"),
+                        Err(NoChild::Signal) => panic!("nobody has sent one"),
                     }
                     assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }
             }
-            assert_eq!(failed, 5, "places where a family needs memory");
+            // Its actions for signals, two pieces for its place with its parent, one for its number, one for the number's place, and itself.
+            assert_eq!(failed, 6, "places where a family needs memory");
         })
     })
 }
@@ -429,7 +432,7 @@ fn what_each_wait_hears() {
     alone("family::tests::what_each_wait_hears", || {
         first_process_of_each(ROUNDS, |round, at, first| {
             let mut mixed = Mixed(round as u32);
-            let mut all = World::new(first);
+            let mut all = World::new(at, first);
             for _ in 0..mixed.below(7) {
                 let ordinary = mixed.below(3) > 0;
                 let child = all.forks(at, 1, CHLD.filter(|_| ordinary));
@@ -474,6 +477,24 @@ fn each_target() -> impl Iterator<Item = Whom> {
         .chain(groups)
         .chain([Whom::OwnGroup, Whom::Everybody])
 }
+/// What a program can want done with SIGCHLD. With the last two its children leave nothing behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildSignal {
+    Default,
+    Ignored,
+    /// `SA_NOCLDWAIT`
+    NoZombies,
+}
+/// `who` wants this done with SIGCHLD from now on.
+fn wants_with_sigchld(at: &mut At<'_, Top>, who: &Member<Fake>, what: ChildSignal) {
+    let mut new = SigAction::NONE;
+    match what {
+        ChildSignal::Default => {}
+        ChildSignal::Ignored => new.handler = SigAction::IGNORE,
+        ChildSignal::NoZombies => new.flags = SigActionFlag::NOCLDWAIT.into(),
+    }
+    who.signals.wants(at, Signal::SIGCHLD, new);
+}
 /// A process 1, and a parent in its middle. What each sees when SIGCHLD is ignored, as #4694 has it from real Linux (facts 5 to 8).
 #[test]
 fn ignored_children_leave_nothing() {
@@ -488,7 +509,7 @@ fn ignored_children_leave_nothing() {
             // It counts when the child ends. What has ended before stays.
             let [early, late, last] = [(); 3].map(|_| has_a_child(at, first));
             ends(at, &early);
-            first.leaves_behind(at, Remains::Nothing);
+            wants_with_sigchld(at, first, ChildSignal::Ignored);
             assert!(hears(at, first, just(late.pid)).is_none(), "one that lives");
             ends(at, &late);
             assert!(!is_there(at, &late), "a number after an ignored end");
@@ -505,7 +526,7 @@ fn ignored_children_leave_nothing() {
             first.forgets(at, early.pid);
             assert!(hears(at, first, anybody()).is_none(), "one still lives");
             // Not when the child is made.
-            first.leaves_behind(at, Remains::Status);
+            wants_with_sigchld(at, first, ChildSignal::Default);
             ends(at, &last);
             let got = hears(at, first, anybody());
             assert!(
@@ -514,7 +535,7 @@ fn ignored_children_leave_nothing() {
             );
             first.forgets(at, last.pid);
             // Only for a child that sends SIGCHLD.
-            first.leaves_behind(at, Remains::Nothing);
+            wants_with_sigchld(at, first, ChildSignal::Ignored);
             let silent = has_a_child_that_sends(at, first, None);
             ends(at, &silent);
             let all = wants(Whom::Everybody, 1 << 30);
@@ -526,11 +547,11 @@ fn ignored_children_leave_nothing() {
             first.forgets(at, silent.pid);
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
-            assert!(
-                parent.what_remains(at) == Remains::Nothing,
-                "what a child has of its parent"
-            );
-            parent.leaves_behind(at, Remains::Status);
+            let remains = parent.family.known.with(at, |_, at| {
+                (parent.signals).hears_of_a_child(at, None, |_, remains| remains)
+            });
+            assert_eq!(remains, Remains::Nothing, "what a child has of its parent");
+            wants_with_sigchld(at, &parent, ChildSignal::Default);
             let [dead, lives] = [(); 2].map(|_| has_a_child(at, &parent));
             ends(at, &dead);
             assert!(is_there(at, &dead));
@@ -554,7 +575,7 @@ fn a_child_ends_while_its_parent_leaves() {
     alone("family::tests::a_child_ends_while_its_parent_leaves", || {
         first_process(|at, first| {
             let parent = has_a_child(at, first);
-            parent.leaves_behind(at, Remains::Nothing);
+            wants_with_sigchld(at, &parent, ChildSignal::Ignored);
             // One more than go in a hold.
             let silent = |_| has_a_child_that_sends(at, &parent, None);
             let children: Vec<_> = (0..=AT_ONCE).map(silent).collect();
@@ -749,16 +770,23 @@ struct World<'a> {
     plain: Plainly,
     /// Process 1 sleeps in this wait.
     sleeps: Option<(Ref<Sleeper>, Wants)>,
+    /// What process 1 wants done with SIGCHLD. It gets one all the same with `SA_NOCLDWAIT`.
+    first_wants: ChildSignal,
+    /// Process 1 is on its way out, so nobody asks any more what it hears.
+    first_leaves: bool,
     /// They have ended, and haven't all left yet. Nobody else may go.
     ended: Vec<Ref<Member<Fake>>>,
 }
 impl<'a> World<'a> {
-    fn new(first: &'a Ref<Member<Fake>>) -> Self {
+    fn new(at: &mut At<'_, Top>, first: &'a Ref<Member<Fake>>) -> Self {
+        assert!(!first.signals.has_come(at, Signal::SIGCHLD));
         World {
             first,
             living: [first.clone()].to_vec(),
             plain: Plainly::new(),
             sleeps: None,
+            first_wants: ChildSignal::Default,
+            first_leaves: false,
             ended: Vec::new(),
         }
     }
@@ -780,12 +808,15 @@ impl<'a> World<'a> {
         pid
     }
     fn ignores(&mut self, at: &mut At<'_, Top>, who: u32, ignores: bool) {
-        let remains = if ignores {
-            Remains::Nothing
-        } else {
-            Remains::Status
+        let what = match (ignores, self.first_wants) {
+            (false, _) => ChildSignal::Default,
+            (true, ChildSignal::NoZombies) => ChildSignal::Ignored,
+            (true, _) => ChildSignal::NoZombies,
         };
-        self.get(who).leaves_behind(at, remains);
+        wants_with_sigchld(at, &self.get(who), what);
+        if who == 1 {
+            self.first_wants = what
+        }
         let its = self.plain.0.iter_mut().find(|one| one.pid == who);
         its.expect("it lives").ignores = ignores
     }
@@ -846,9 +877,21 @@ impl<'a> World<'a> {
                 }
             }
             let told = self.plain.leaves(gone);
+            let sends = |one: &One| one.ordinary || one.parent != 1;
+            self.hears(at, &told, told.iter().any(sends));
             self.wakes(at, &told)
+        } else {
+            self.hears(at, &[], false)
         }
         is_done
+    }
+    /// SIGCHLD comes to process 1 just as whoever has sent it can be waited for, and never before.
+    fn hears(&self, at: &mut At<'_, Top>, told: &[One], sends: bool) {
+        let comes = sends && self.first_wants != ChildSignal::Ignored;
+        let has_come = self.first.signals.has_come(at, Signal::SIGCHLD);
+        if !self.first_leaves {
+            assert_eq!(has_come, comes, "whether SIGCHLD has come after {told:?}")
+        }
     }
     /// Process 1 begins to wait, unless it hears something at once.
     fn sleeps(&mut self, at: &mut At<'_, Top>, wants: Wants) {
@@ -957,7 +1000,7 @@ fn groups_and_sessions() {
     alone("family::tests::groups_and_sessions", || {
         first_process_of_each(ROUNDS, |round, at, first| {
             let mut mixed = Mixed(round as u32);
-            let mut all = World::new(first);
+            let mut all = World::new(at, first);
             for _ in 0..STEPS {
                 a_step(at, &mut all, &mut mixed);
                 is_as_plain(at, &all.living, &all.plain);
@@ -1010,7 +1053,7 @@ fn what_a_sleeper_hears() {
             let whom: Vec<_> = each_target().collect();
             let sleepy = each_way_to_wait().filter(|how| !how.at_once());
             let how: Vec<_> = sleepy.collect();
-            let mut all = World::new(first);
+            let mut all = World::new(at, first);
             for _ in 0..STEPS {
                 if all.sleeps.is_none() && mixed.below(2) > 0 {
                     all.ignores(at, 1, mixed.below(3) == 0);
@@ -1034,7 +1077,7 @@ fn leaving_is_one_step() {
     alone("family::tests::leaving_is_one_step", || {
         first_process_of_each(ROUNDS, |round, at, first| {
             let mut mixed = Mixed(round as u32);
-            let mut all = World::new(first);
+            let mut all = World::new(at, first);
             let mut parents = [1].to_vec();
             for _ in 0..3 {
                 let of = parents[mixed.below(parents.len() as u32) as usize];
@@ -1051,6 +1094,7 @@ fn leaving_is_one_step() {
             }
             let first_leaves_too = mixed.below(4) == 0;
             let mut leaving: Vec<_> = parents[1..].iter().map(|one| all.get(*one)).collect();
+            all.first_leaves = first_leaves_too;
             if first_leaves_too {
                 leaving.push(all.get(1))
             }
