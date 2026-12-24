@@ -36,6 +36,18 @@ carrick_wire::mistakes! {
     ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There is no large page, and what was at that place is still there. On Linux it's gone.
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A program that has a place in the tree and no file maps it all the same.
+    APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
+    /// A program that has a file open for reading gets a shared mapping to write to.
+    AReaderMapsToWrite => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 2, 1, 3, 0, Errno(13))"];
+    /// What is only open for writing can be mapped, and then read.
+    AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// Somebody who may never write to a shared file hears that there is no memory.
+    ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
+    /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
+    AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
 }

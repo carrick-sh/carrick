@@ -103,4 +103,18 @@ impl ImageBytes {
         let inside = at.checked_add(PAGE as u64)? <= self.file_len();
         inside.then(|| Frame(self.first.0 + at / PAGE as u64))
     }
+    /// Behind the file's end, its last page has zeros. In a damaged image there may be something else, such as another file, and
+    /// no program may see that. Then this says how many bytes of the page are the file's.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) fn has_more_behind(&self, file: FileBytes, page: PageNr) -> Option<usize> {
+        let file = file.piece();
+        let its = file.len().checked_sub(page.0.checked_mul(PAGE as u64)?)?;
+        let rest = (PAGE as u64).checked_sub(its)?;
+        let end = file.at().checked_add(file.len())?;
+        let rest = self.all.get(index(end)..index(end.checked_add(rest)?))?;
+        let (words, bytes) = rest.as_chunks::<8>();
+        let zeros = words.iter().all(|word| *word == [0; 8]) && bytes.iter().all(|byte| *byte == 0);
+        (!zeros && !wrong!(ARestIsntLookedAt)).then_some(index(its))
+    }
 }

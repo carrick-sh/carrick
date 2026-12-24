@@ -1,6 +1,6 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{ImageBytes, NoMemory, PageNr, Pooled, Ref, Sys};
-use carrick_arch::{Frame, Pages, Rights};
+use carrick_arch::{Frame, PAGE, Pages, Rights};
 use carrick_sync::{At, Drain, MaySleep};
 use carrick_wire::{image::FileBytes, wrong};
 use core::marker::PhantomData;
@@ -45,7 +45,13 @@ impl<S: Sys> MemObject<S> {
     }
     fn page(&self, nr: PageNr) -> Below {
         let Back::Image { image, file } = &self.back;
-        image.frame(*file, nr).map_or(Below::Nothing, Below::Image)
+        let Some(from) = image.frame(*file, nr) else {
+            return Below::Nothing;
+        };
+        match image.has_more_behind(*file, nr) {
+            None => Below::Image(from),
+            Some(len) => Below::Damaged(Copied { from, len }),
+        }
     }
 }
 
@@ -97,12 +103,26 @@ impl<S: Sys> Clone for Mapped<S> {
         self.behind(Pages(0))
     }
 }
+/// What a new page has at its beginning. Behind it there are zeros.
+#[derive(Clone, Copy)]
+pub(crate) struct Copied {
+    pub from: Frame,
+    /// Bare: a count of bytes, at most a page.
+    pub len: usize,
+}
+impl Copied {
+    pub(crate) fn all_of(from: Frame) -> Copied {
+        Copied { from, len: PAGE }
+    }
+}
 /// What a program finds in a page of a mapping, as long as its space has none of its own there.
 pub(crate) enum Below {
     Zeros,
     /// The image's own page, which nobody may write to.
     Image(Frame),
-    /// The object ends before it.
+    /// The same, but only this much of it is the file's.
+    Damaged(Copied),
+    /// The object has no such page.
     Nothing,
 }
 impl<S: Sys> Mapped<S> {

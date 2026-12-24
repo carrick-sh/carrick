@@ -7,7 +7,7 @@ use carrick_mem::{MemObject, PageNr, Source};
 use carrick_sync::Until;
 use shared_tests::{fork, read, write};
 use space_tests::{ALL, get, map_at, put};
-use std::os::unix::fs::FileExt;
+use std::{env, fs, fs::File, os::unix::fs::FileExt, process};
 
 /// The bytes of a file whose name is one letter. No two of its pages begin alike, and no two files.
 fn text(name: char, len: usize) -> Vec<u8> {
@@ -54,6 +54,21 @@ impl Files {
         let mut all = vec![0; file.metadata().expect("its length").len() as usize];
         file.read_exact_at(&mut all, 0).expect("its bytes");
         all
+    }
+    /// The same image, but with this byte behind the end of a file that has these bytes.
+    fn damaged(&self, file: &[u8], behind: usize, byte: u8) -> Node<Fake> {
+        let mut all = self.bytes();
+        let at = all.windows(file.len()).position(|some| some == file);
+        let there = at.expect("the file is there") + file.len() + behind;
+        assert_eq!(all[there], 0, "nothing is behind the end");
+        all[there] = byte;
+        let path = env::temp_dir().join(format!("carrick-damaged-{}-{behind}", process::id()));
+        let mut how = File::options();
+        let new = how.read(true).write(true).create_new(true).open(&path);
+        fs::remove_file(&path).expect("nobody else needs its name");
+        let new = new.expect("a new file");
+        new.write_all_at(&all, 0).expect("room for it");
+        Node::root_of(FakeCpu::image(&new)).expect("the head and the root are as they were")
     }
     /// Private pages over a file, from its page `first` on.
     fn map(
@@ -482,5 +497,270 @@ fn protect_cant_give_more() {
         }
         drop((space, object));
         cx.drain();
+    })
+}
+
+/// How somebody uses a page.
+#[derive(Clone, Copy, Debug)]
+enum Uses {
+    Reads,
+    Writes,
+    KernelReads,
+    KernelWrites,
+}
+/// A file has pages up to its end and no more, however long the mapping is. The program hears that from the page itself: it isn't
+/// a mistake in its addresses. A copy of the kernel's stops there, and says how far it came. Nobody pays for it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn behind_the_end_is_sigbus() {
+    alone_with_files("objects::behind_the_end_is_sigbus", |cx| {
+        let long = text('a', 2 * PAGE + 5);
+        // Another file comes behind it in the image, and one that has no page at all.
+        let files = Files::new(&[('a', long.clone()), ('b', text('b', PAGE)), ('e', vec![])]);
+        // The mapping's first page of the file, and how many pages the file has from there on.
+        for (from, there) in [
+            (('a', 0), 3),
+            (('a', 2), 1),
+            (('a', 3), 0),
+            (('a', 1 << 40), 0),
+            (('a', u64::MAX), 0),
+            (('b', 0), 1),
+            (('e', 0), 0),
+        ] {
+            let space = Active::own(cx);
+            files.map(cx, &space, from, pages(0, 6), WRITE);
+            for n in 0..there {
+                read(cx, &space, va(place(n))).expect("the file has this page");
+            }
+            for uses in [
+                Uses::Writes,
+                Uses::Reads,
+                Uses::KernelWrites,
+                Uses::KernelReads,
+            ] {
+                for n in there..6 {
+                    let at = place(n) + 9;
+                    let cost = costs(cx, |cx| {
+                        let end = match uses {
+                            Uses::Reads => read(cx, &space, va(at)).map(drop),
+                            Uses::Writes => write(cx, &space, va(at), 1).map(drop),
+                            Uses::KernelReads => {
+                                assert_eq!(get(cx, &space, at, &mut [0; 3]), Err(0));
+                                return;
+                            }
+                            Uses::KernelWrites => {
+                                assert_eq!(put(cx, &space, at, &mut [1; 3]), Err(0));
+                                return;
+                            }
+                        };
+                        let past = matches!(end, Err(TouchError::PastTheEnd));
+                        assert!(
+                            past,
+                            "{uses:?}: page {n} of a mapping with {there}: {end:?}"
+                        )
+                    });
+                    assert_eq!(cost, [0, 0, 0], "{uses:?} behind the end")
+                }
+                // Over the end.
+                if there > 0 {
+                    let at = place(there) - 2;
+                    let end = match uses {
+                        Uses::Reads | Uses::KernelReads => get(cx, &space, at, &mut [0; 5]),
+                        Uses::Writes | Uses::KernelWrites => put(cx, &space, at, &mut [0; 5]),
+                    };
+                    assert_eq!(end, Err(2), "{uses:?}: bytes before the end")
+                }
+            }
+            // Whoever may not write there makes a mistake of its own.
+            protect(cx, &space, pages(0, 6), Some(READ)).expect("it's mapped");
+            let end = write(cx, &space, va(place(5)), 1);
+            assert!(
+                matches!(end, Err(TouchError::Fault)),
+                "it may not write: {end:?}"
+            );
+        }
+        cx.drain();
+    })
+}
+
+/// Behind the last byte of a file, its page has zeros. If an image is damaged and has something else there, it may be another
+/// file's, and no program sees it: it gets a copy of what is the file's. It makes no difference for all other pages.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn the_rest_of_the_last_page_is_zero() {
+    alone_with_files("objects::the_rest_of_the_last_page_is_zero", |cx| {
+        for len in [1, 5, 8, PAGE - 1, PAGE] {
+            let long = text('a', PAGE + len);
+            let files = Files::new(&[('a', long.clone()), ('b', text('b', PAGE))]);
+            let mut wants = long.clone();
+            wants.resize(2 * PAGE, 0);
+            for rights in [READ, WRITE] {
+                let space = Active::own(cx);
+                files.map(cx, &space, ('a', 0), pages(0, 2), rights);
+                let mut was = vec![1; 2 * PAGE];
+                get(cx, &space, place(0), &mut was).expect("it may be read");
+                assert!(was == wants, "a file with {len} bytes in its last page");
+                if rights == WRITE {
+                    // What somebody writes there is only in its own page.
+                    let last = va(place(2) - 1);
+                    write(cx, &space, last, 7).expect("it may be written");
+                    assert_eq!(read(cx, &space, last).expect("it may be read").0, 7)
+                }
+            }
+            for behind in [0, (PAGE - len) / 2, PAGE.saturating_sub(len + 1)] {
+                if behind >= PAGE - len {
+                    continue;
+                }
+                let root = files.damaged(&long, behind, 0x55);
+                let files = Files {
+                    root,
+                    ..Files::new(&[])
+                };
+                for (rights, access) in [(READ, Access::Read), (WRITE, Access::Write)] {
+                    let space = Active::own(cx);
+                    files.map(cx, &space, ('a', 0), pages(0, 2), rights);
+                    read(cx, &space, va(place(0))).expect("this page is whole");
+                    let cost = costs(cx, |cx| {
+                        let there = space.resolve(&mut cx.at, &cx.me, va(place(1)), access);
+                        there.expect("the file has this page")
+                    });
+                    assert_eq!(cost, [1, 1, 0], "a copy, and nobody has to hear of it");
+                    let mut was = vec![1; 2 * PAGE];
+                    get(cx, &space, place(0), &mut was).expect("it may be read");
+                    assert!(was == wants, "a byte {behind} behind the end, {access:?}")
+                }
+            }
+        }
+        cx.drain();
+    })
+}
+
+/// A program may write to a page of its private mapping, then not, then again, and it may fork anywhere on the way. As long as
+/// nobody writes, the page stays the image's. Whoever does gets a page of its own, and all of them come back.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_right_that_comes_and_goes() {
+    /// When the program forks.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Forks {
+        AfterTheRead,
+        OnceItMayWrite,
+        OnceItMayNot,
+    }
+    alone_with_files("objects::a_right_that_comes_and_goes", |cx| {
+        let long = text('a', PAGE);
+        let files = Files::new(&[('a', long.clone())]);
+        let before = files.bytes();
+        let at = va(place(0) + 3);
+        let its = long[3];
+        for when in [
+            Forks::AfterTheRead,
+            Forks::OnceItMayWrite,
+            Forks::OnceItMayNot,
+        ] {
+            let parent = Active::own(cx);
+            files.map(cx, &parent, ('a', 0), pages(0, 1), READ);
+            assert_eq!(read(cx, &parent, at).expect("it may be read").0, its);
+            let mut child = None;
+            let mut step = |cx: &mut Cx, now: Forks, to: Rights| {
+                if now == when {
+                    child = Some(fork(cx, &parent))
+                }
+                protect(cx, &parent, pages(0, 1), Some(to)).expect("it's mapped");
+                assert_eq!(read(cx, &parent, at).expect("it may be read").0, its);
+            };
+            step(cx, Forks::AfterTheRead, WRITE);
+            step(cx, Forks::OnceItMayWrite, READ);
+            let end = write(cx, &parent, at, 1);
+            assert!(
+                matches!(end, Err(TouchError::Fault)),
+                "it may not any more: {end:?}"
+            );
+            step(cx, Forks::OnceItMayNot, WRITE);
+            let (parent, child) = (parent.leave(), child.expect("it forked"));
+            for (space, byte) in [(&child, 0xc0), (&parent, 0xa0)] {
+                Active::with(cx, space, |cx, space| {
+                    protect(cx, space, pages(0, 1), Some(WRITE)).expect("it's mapped");
+                    assert_eq!(
+                        read(cx, space, at).expect("it may be read").0,
+                        its,
+                        "{when:?}"
+                    );
+                    let cost = costs(cx, |cx| {
+                        write(cx, space, at, byte).expect("it may be written");
+                    });
+                    assert_eq!(cost[..2], [1, 1], "a page of its own, and a copy: {when:?}");
+                    protect(cx, space, pages(0, 1), Some(READ)).expect("it's mapped");
+                    let end = write(cx, space, at, 1);
+                    assert!(
+                        matches!(end, Err(TouchError::Fault)),
+                        "not any more: {end:?}"
+                    );
+                })
+            }
+            for (space, byte) in [(&child, 0xc0), (&parent, 0xa0)] {
+                let mut was = vec![0; PAGE];
+                get(cx, space, place(0), &mut was).expect("it may be read");
+                let mut wants = long.clone();
+                wants[3] = byte;
+                assert!(
+                    was == wants,
+                    "what it wrote, and the rest of the file's page: {when:?}"
+                )
+            }
+            drop((parent, child));
+            nothing_is_out(cx, "a parent and its child")
+        }
+        assert!(files.bytes() == before, "somebody has changed the image")
+    })
+}
+
+/// A thread reads an image's page all the time, so its CPU remembers it. Another one of the same program writes there, or the
+/// kernel does for it, which makes it another page. From then on nobody reads the image's.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_reader_never_sees_the_images_page() {
+    alone("objects::a_reader_never_sees_the_images_page", || {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        on(2, 32 << 20, 200, |cx| {
+            let long = text('a', PAGE);
+            let at = va(place(0));
+            let space = Active::shared(cx);
+            if cx.cpu.0 == 1 {
+                for round in 1..=cx.rounds() {
+                    cx.meet();
+                    assert_eq!(read(cx, &space, at).expect("it may be read").0, long[0]);
+                    let was = shared_tests::glances(at);
+                    assert_eq!(was, Some(long[0]), "it remembers the page");
+                    cx.meet();
+                    loop {
+                        let said = SAID.load(SeqCst);
+                        let now = read(cx, &space, at).expect("it may be read").0;
+                        if said == round {
+                            assert_eq!(now, 2, "it reads the image's page");
+                            break;
+                        }
+                        assert!(now == long[0] || now == 2)
+                    }
+                    cx.meet();
+                    cx.round_done()
+                }
+                return;
+            }
+            let files = Files::new(&[('a', long.clone())]);
+            for round in 1..=cx.rounds() {
+                files.map(cx, &space, ('a', 0), pages(0, 1), WRITE);
+                cx.meet();
+                cx.meet();
+                if round % 2 == 0 {
+                    write(cx, &space, at, 2).expect("it may be written");
+                } else {
+                    put(cx, &space, place(0), &mut [2]).expect("it may be written")
+                }
+                SAID.store(round, SeqCst);
+                cx.meet();
+                cx.round_done()
+            }
+        })
     })
 }

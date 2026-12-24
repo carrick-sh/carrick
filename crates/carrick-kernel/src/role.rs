@@ -105,6 +105,11 @@ pub enum Trouble {
         va: UserVa,
         access: Access,
     },
+    /// It may do that there, but what is mapped has no such page: [`TouchError::PastTheEnd`](carrick_mem::TouchError).
+    PastTheEnd {
+        va: UserVa,
+        access: Access,
+    },
     Cpu(UserFault),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

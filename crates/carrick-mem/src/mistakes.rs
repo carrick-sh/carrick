@@ -331,10 +331,21 @@ carrick_wire::mistakes! {
         says "a block and three tables"];
     /// The entry of an image's page says that the program may write there.
     AnImagePageIsWritable => ["carrick-ladder objects::a_write_copies_and_the_image_stays"
+        says "a program may write to an image's page",
+        "carrick-ladder objects::a_right_that_comes_and_goes"
         says "a program may write to an image's page"];
     /// A fork takes an image's page for one of RAM, and counts it.
     AnImagePageIsCounted => ["carrick-ladder objects::a_child_shares_what_it_should"
+        says "this frame isn't ours to count",
+        "carrick-ladder objects::a_right_that_comes_and_goes"
         says "this frame isn't ours to count"];
+    /// A program writes to an image's page that it has read, and gets another one. The CPUs aren't told.
+    AnImagesPageIsRemembered => ["carrick-ladder objects::a_reader_never_sees_the_images_page"
+        says "it reads the image's page"];
+    /// Behind the last page of a file there are more, with zeros.
+    PastTheEndIsZeros => ["carrick-ladder objects::behind_the_end_is_sigbus" says "Writes: page 3 of a mapping with 3"];
+    /// In a damaged image, something is behind the end of a file. A program that maps the file sees it.
+    ARestIsntLookedAt => ["carrick-ladder objects::the_rest_of_the_last_page_is_zero" says "a copy, and nobody has to hear of it"];
     /// What is left of a mapping shows its file from the beginning.
     ACutBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
     /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.

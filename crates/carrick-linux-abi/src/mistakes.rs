@@ -82,6 +82,10 @@ carrick_wire::mistakes! {
         "carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// A file is mapped from another place than the program has said.
     AnyOffsetWillDo => ["carrick-linux-abi an_offset_is_a_whole_page" says "offset 0x1"];
+    /// A mapping of a file may begin so far behind its start that no file reaches there.
+    AFileHasRoomForAnything => ["carrick-linux-abi a_file_ends_before_its_last_place" says "Pages(2) from MapOffset(Pages(2251799813685246))"];
+    /// A program asks for flags to be looked at with `MAP_SHARED_VALIDATE`, and nobody does.
+    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.

@@ -19,7 +19,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory, NewMapping,
-    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
+    NoFork, NoMemory, Pool, Pooled, Ref, Sys, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -1198,7 +1198,7 @@ fn a_touch_without_memory_beside_a_fork() {
                     match done {
                         Ok(()) => assert!(!no, "it had no memory: {name}"),
                         Err(e) => {
-                            assert!(no && matches!(e, AccessError::NoMemory), "{e:?}: {name}")
+                            assert!(no && matches!(e, TouchError::NoMemory), "{e:?}: {name}")
                         }
                     }
                 } else if let Some(touch) = &mut forks {
@@ -1513,7 +1513,7 @@ fn a_repair_without_memory_changes_nothing() {
                                 after[1] - before[1],
                                 "all that was taken for it is unused"
                             );
-                            assert!(matches!(wrote, Err(AccessError::NoMemory)));
+                            assert!(matches!(wrote, Err(TouchError::NoMemory)));
                             assert_eq!(shared_tests::glances(at), there, "a page went");
                             assert_eq!(self::there(cx, space).len(), 10);
                             shared_tests::write(cx, space, at, 77).expect("now there is memory");
@@ -1629,7 +1629,7 @@ fn a_first_touch_without_memory_changes_nothing() {
                 let after = all.map(count);
                 let [out, unused, back] = [0, 1, 2].map(|n| after[n] - before[n]);
                 if no {
-                    assert!(matches!(wrote, Err(AccessError::NoMemory)));
+                    assert!(matches!(wrote, Err(TouchError::NoMemory)));
                     assert_eq!(
                         [unused, back],
                         [out; 2],

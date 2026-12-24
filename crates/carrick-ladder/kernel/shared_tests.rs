@@ -9,7 +9,7 @@ use crate::{
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{AccessError, NoFork, Ref};
+use carrick_mem::{NoFork, Ref, TouchError};
 use carrick_wire::Count;
 use core::{
     array,
@@ -92,7 +92,7 @@ fn as_program(
     at: UserVa,
     access: Access,
     mut cpu: impl FnMut() -> usize,
-) -> Result<u64, AccessError> {
+) -> Result<u64, TouchError> {
     for faults in 0..100 {
         if cpu() == 0 {
             return Ok(faults);
@@ -104,7 +104,7 @@ fn as_program(
     panic!("a fault that never ends")
 }
 /// What is there, and how many faults that took.
-pub fn read(cx: &mut Cx, space: &Space, at: UserVa) -> Result<(u8, u64), AccessError> {
+pub fn read(cx: &mut Cx, space: &Space, at: UserVa) -> Result<(u8, u64), TouchError> {
     let mut byte = 0;
     // SAFETY: one byte of ours, and the space is active.
     let cpu = || unsafe { Cpu::read_user(&raw mut byte, at, 1) };
@@ -112,7 +112,7 @@ pub fn read(cx: &mut Cx, space: &Space, at: UserVa) -> Result<(u8, u64), AccessE
     Ok((byte, faults))
 }
 /// How many faults it took.
-pub fn write(cx: &mut Cx, space: &Space, at: UserVa, mut byte: u8) -> Result<u64, AccessError> {
+pub fn write(cx: &mut Cx, space: &Space, at: UserVa, mut byte: u8) -> Result<u64, TouchError> {
     // SAFETY: as above.
     let cpu = || unsafe { Cpu::write_user(at, &raw mut byte, 1) };
     as_program(cx, space, at, Access::Write, cpu)

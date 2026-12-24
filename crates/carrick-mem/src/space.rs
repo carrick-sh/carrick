@@ -2,7 +2,7 @@
 use crate::{
     About, Counted, Map, Mapped, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
     frames::PageSlot,
-    object::Below,
+    object::{Below, Copied},
     tables::{Missing, Shootdown, Spare, Tables},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
@@ -486,19 +486,19 @@ impl<S: Sys> Drop for Block<S> {
     }
 }
 /// Nobody can write to the `old` one meanwhile, because more than one has it.
-fn copy_page<S: Sys>(old: Frame, new: &Counted<S>) {
+fn copy_page<S: Sys>(old: Copied, new: &Counted<S>) {
     #[expect(
         clippy::disallowed_methods,
-        reason = "whole pages, and nobody writes to either"
+        reason = "pages, and nobody writes to either"
     )]
     // SAFETY: a frame each. The set keeps the old one, and nobody else has the new one.
     unsafe {
         let bytes = if wrong!(ACopyIsHalfAPage) {
-            PAGE / 2
+            old.len / 2
         } else {
-            PAGE
+            old.len.min(PAGE)
         };
-        S::A::window(old).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
+        S::A::window(old.from).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
     };
     S::count(Count::PageCopied)
 }
@@ -1061,15 +1061,14 @@ impl<S: Sys> Space<S> {
         }
         Ok(())
     }
-    /// After a CPU has refused this access: makes it possible, or says why it can't be. `Fault` is the program's
-    /// own mistake.
+    /// After a CPU has refused this access: makes it possible, or says why it can't be.
     pub fn resolve<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         va: UserVa,
         access: Access,
-    ) -> Result<(), AccessError> {
+    ) -> Result<(), TouchError> {
         self.with_page(at, me, va, access, |_| {})
     }
     /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
@@ -1088,7 +1087,7 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
         f: impl Fn(&Racy<'_>) -> R,
-    ) -> Result<R, AccessError> {
+    ) -> Result<R, TouchError> {
         let mut has = Supplies::none();
         if wrong!(AFrameJustInCase) {
             has.page = Some(S::memory().frames.take(at)?)
@@ -1104,7 +1103,7 @@ impl<S: Sys> Space<S> {
                 let new = S::memory().frames.take(at)?;
                 self.layout.read(at, me, |layout, _| {
                     if let Found::Shared(old) = layout.front.find(va) {
-                        copy_page(old, &new)
+                        copy_page(Copied::all_of(old), &new)
                     }
                 });
                 has.page = Some(new)
@@ -1135,7 +1134,7 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
         f: impl Fn(&Racy<'_>) -> R,
-    ) -> Result<R, AccessError> {
+    ) -> Result<R, TouchError> {
         let mut has = Supplies::none();
         let frame = loop {
             let found = self.layout.write(at, me, |layout, at| {
@@ -1162,7 +1161,7 @@ impl<S: Sys> Space<S> {
         access: Access,
         has: &mut Supplies<S>,
     ) -> Result<Frame, NotYet> {
-        const NO: NotYet = NotYet::Never(AccessError::Fault { done: 0 });
+        const NO: NotYet = NotYet::Never(TouchError::Fault);
         let (start, mapping) = layout.at(va).ok_or(NO)?;
         let rights = mapping.rights.filter(|rights| may(*rights, access));
         let rights = rights.ok_or(NO)?;
@@ -1187,17 +1186,22 @@ impl<S: Sys> Space<S> {
         let writes = matches!(access, Access::Write);
         let does = match (&found, below) {
             (Found::Own, _) => Does::Keep,
-            (Found::Shared(old), _) if writes => Does::Fill(Some(*old)),
+            (Found::Shared(old), _) if writes => Does::Fill(Some(Copied::all_of(*old))),
             (Found::Shared(_), _) => Does::Keep,
             (Found::NoBlock | Found::Nothing, Below::Zeros) => Does::Fill(None),
             (Found::NoBlock | Found::Nothing, Below::Image(old))
                 if writes || wrong!(AReadTakesACopy) =>
             {
-                Does::Fill(Some(old))
+                Does::Fill(Some(Copied::all_of(old)))
             }
             (Found::NoBlock | Found::Nothing, Below::Image(its)) => Does::Show(its),
-            #[expect(clippy::todo, reason = "3.4")]
-            (Found::NoBlock | Found::Nothing, Below::Nothing) => todo!("3.4"),
+            (Found::NoBlock | Found::Nothing, Below::Damaged(its)) => Does::Fill(Some(its)),
+            (Found::NoBlock | Found::Nothing, Below::Nothing) => {
+                if !wrong!(PastTheEndIsZeros) {
+                    return Err(NotYet::Never(TouchError::PastTheEnd));
+                }
+                Does::Fill(None)
+            }
         };
         let needs = Needs {
             page: matches!(does, Does::Fill(_)),
@@ -1267,6 +1271,7 @@ impl<S: Sys> Space<S> {
     ) {
         let mut old = Shootdown::new(self);
         let forgets = match new {
+            Some(_) if wrong!(AnImagesPageIsRemembered) => front.slot(va).counted().is_none(),
             Some(_) => wrong!(BreakDoesntFlush),
             None => wrong!(RaisedRightDoesntFlush),
         };
@@ -1296,8 +1301,8 @@ enum Does {
     Keep,
     /// The image's own page goes there, and it takes no memory.
     Show(Frame),
-    /// A page of the space's own goes there: a copy of this one, or zeros.
-    Fill(Option<Frame>),
+    /// A page of the space's own goes there: a copy of this, or zeros.
+    Fill(Option<Copied>),
 }
 /// What it takes to make a page usable, besides what is there.
 struct Needs {
@@ -1365,10 +1370,21 @@ impl<S: Sys> Supplies<S> {
 enum NotYet {
     /// It can, once this is there.
     Lacks(Needs),
-    Never(AccessError),
+    Never(TouchError),
 }
 
-/// Why a user address couldn't be used.
+/// Why a page can't be used at all.
+#[derive(Debug)]
+pub enum TouchError {
+    Killed(Killed),
+    /// As in [`AccessError`].
+    NoMemory,
+    /// Nothing is mapped there, or the mapping doesn't allow it. That's the program's own mistake.
+    Fault,
+    /// The mapping allows it, and what is mapped there has no such page: a file ends before it.
+    PastTheEnd,
+}
+/// Why a copy to or from a program stopped.
 #[derive(Debug)]
 pub enum AccessError {
     Killed(Killed),
@@ -1376,7 +1392,7 @@ pub enum AccessError {
     /// new one that nobody runs in yet, only its making fails. The type can't tell the two apart, so whoever
     /// began the access does.
     NoMemory,
-    /// `done` bytes were copied before it.
+    /// A page can't be used: [`TouchError::Fault`] or [`TouchError::PastTheEnd`]. `done` bytes were copied before it.
     Fault {
         /// Bare: a count of bytes.
         done: usize,
@@ -1406,9 +1422,9 @@ impl From<MapError> for StartError {
         }
     }
 }
-impl From<NoMemory> for AccessError {
+impl From<NoMemory> for TouchError {
     fn from(_: NoMemory) -> Self {
-        AccessError::NoMemory
+        TouchError::NoMemory
     }
 }
 impl From<NoMemory> for NoFork {

@@ -53,7 +53,7 @@ pub(crate) fn numbers(words: usize) -> Image {
     Image::of(packer).expect("room for it")
 }
 /// The words of what a program has written.
-fn words(out: &[u8]) -> Vec<u64> {
+pub(crate) fn words(out: &[u8]) -> Vec<u64> {
     assert_eq!(out.len() % 8, 0, "whole words");
     let mut out = Cursor::new(out);
     iter::from_fn(|| out.take()).collect()

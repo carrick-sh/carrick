@@ -726,7 +726,7 @@ impl<S: Sys> PageSlot<S> {
         (self.word != 0).then_some(Frame(self.word >> 1))
     }
     /// Its frame of RAM, which is counted.
-    fn counted(&self) -> Option<Frame> {
+    pub(crate) fn counted(&self) -> Option<Frame> {
         self.frame()
             .filter(|_| self.word & 1 == 0 || wrong!(AnImagePageIsCounted))
     }

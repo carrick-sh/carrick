@@ -13,7 +13,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     AccessError, Allowed, MapError, Mapped, Mark, NewMapping, Part, Ref, Space as AnySpace, Sys,
-    Transfer, UserRange,
+    TouchError, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy, bytes_of, index};
 use core::{
@@ -696,14 +696,14 @@ pub fn memory_runs_out_at_a_touch(cx: &mut Cx) {
                 false
             }
             Err(e) => {
-                assert!(matches!(e, AccessError::NoMemory), "{e:?}");
+                assert!(matches!(e, TouchError::NoMemory), "{e:?}");
                 true
             }
         });
         let there = there.expect("there was room for everything");
         let has = out(Count::FrameOut, Count::FrameBack);
         for page in [there, there, there + 1] {
-            assert!(matches!(touch(cx, page), Err(AccessError::NoMemory)));
+            assert!(matches!(touch(cx, page), Err(TouchError::NoMemory)));
             cx.drain();
             let now = out(Count::FrameOut, Count::FrameBack);
             assert_eq!(now, has, "it kept something")
