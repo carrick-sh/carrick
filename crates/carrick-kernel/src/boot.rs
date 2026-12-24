@@ -285,8 +285,9 @@ impl<A: Arch> Home<A> {
                 align_of::<Self>() <= PAGE,
                 "a page isn't aligned enough for the kernel",
             );
+            // The buffer is a run of frames that begins at a multiple of its length. So it needs twice that to be sure.
             check(
-                (size_of::<Self>() + ROOM) as u64 <= KERNEL_NEEDS,
+                (size_of::<Self>() + 2 * ROOM) as u64 <= KERNEL_NEEDS,
                 "the kernel and its first buffer need more than the loader leaves free",
             )
         };

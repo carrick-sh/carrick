@@ -2,7 +2,7 @@
 #![no_main]
 
 //! What a process does with its descriptors: numbers, close-on-exec, the flags of a file, and what an output is. The calls are
-//! close(2), dup(2), fcntl(2), fstat(2), poll(2), read(2) and writev(2). It needs no pipe and no child, so it can run before
+//! close(2), close_range(2), dup(2), fcntl(2), fstat(2), poll(2), read(2) and writev(2). It needs no pipe and no child, so it can run before
 //! there are any. pipe(7) says what an output is here, because Docker gives it a pipe.
 
 use core::{arch::asm, panic::PanicInfo};
@@ -47,6 +47,7 @@ const FCNTL: u64 = number(72, 25);
 const EXIT_GROUP: u64 = number(231, 94);
 const PPOLL: u64 = number(271, 73);
 const DUP3: u64 = number(292, 24);
+const CLOSE_RANGE: u64 = number(436, 436);
 
 /// What isn't given is 0.
 fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
@@ -114,7 +115,12 @@ const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const O_APPEND: u64 = 0o2000;
 const O_NONBLOCK: u64 = 0o4000;
+const O_ASYNC: u64 = 0o20000;
+const O_DIRECT: u64 = number(0o40000, 0o200000);
 const O_CLOEXEC: u64 = 0o2000000;
+
+/// Only the low half of a descriptor counts.
+const HIGH: u64 = 1 << 32;
 
 /// `struct stat`, up to the times.
 #[repr(C)]
@@ -231,6 +237,19 @@ fn numbers() {
     );
     say(b"dup3, missing ", call(DUP3, [MISSING, 10]));
     say(b"dup3 over the limit ", call(DUP3, [1, LIMIT]));
+    say(
+        b"dup3, no numbers at all ",
+        call(DUP3, [u32::MAX as u64, u32::MAX as u64 - 1]),
+    );
+    say(
+        b"dup3 over itself, by its low half ",
+        call(DUP3, [1, HIGH | 1]),
+    );
+    say(
+        b"from 30 on, by its low half ",
+        fcntl(0, F_DUPFD, HIGH | 30),
+    );
+    say(b"from below 0 on ", fcntl(0, F_DUPFD, u64::MAX));
     say(b"dup3, wrong flags ", call(DUP3, [MISSING, LIMIT, 1]));
     let mut last = 0;
     let why = loop {
@@ -254,6 +273,36 @@ fn numbers() {
     }
     say(b"dup, with all closed ", call(DUP, [0]));
     close(3);
+}
+/// What `F_GETFD` says of the six from 10 on.
+fn from_10_to_15() {
+    for number in 10..16 {
+        say(b"  ", fcntl(number, F_GETFD, 0));
+    }
+}
+fn ranges() {
+    const UNSHARE: u64 = 2;
+    const CLOEXEC: u64 = 4;
+    let range = |first, last, flags| call(CLOSE_RANGE, [first, last, flags]);
+    for number in 10..16 {
+        call(DUP3, [0, number]);
+    }
+    say(b"close_range, none are open ", range(20, 30, 0));
+    say(b"close_range, backwards ", range(12, 11, 0));
+    say(b"close_range, wrong flags ", range(12, 13, 1));
+    say(b"close_range 11 to 12, on exec ", range(11, 12, CLOEXEC));
+    from_10_to_15();
+    say(b"close_range 12 to 13 ", range(12, HIGH | 13, HIGH));
+    from_10_to_15();
+    say(b"close_range 10, unshared ", range(10, 10, UNSHARE));
+    say(b"close_range from 15 on ", range(15, u32::MAX as u64, 0));
+    from_10_to_15();
+    say(
+        b"close_range, no numbers at all ",
+        range(1 << 31, u32::MAX as u64, 0),
+    );
+    say(b"close_range from 3 on ", range(3, u64::MAX, 0));
+    from_10_to_15();
 }
 fn close_on_exec() {
     say(b"F_SETFD ", fcntl(0, F_SETFD, 1));
@@ -282,6 +331,18 @@ fn flags_of_a_file() {
     say(b"F_SETFL, an access mode ", fcntl(0, F_SETFL, 1));
     say(b"  its dup's flags ", flags(dup));
     say(b"F_SETFL, missing ", fcntl(MISSING, F_SETFL, 0));
+    say(
+        b"F_SETFL, past the page cache ",
+        fcntl(0, F_SETFL, O_DIRECT | O_APPEND),
+    );
+    say(b"  the input's flags ", flags(0));
+    say(
+        b"F_SETFL, a signal when it's ready ",
+        fcntl(0, F_SETFL, O_ASYNC),
+    );
+    say(b"F_SETFL, an output ", fcntl(1, F_SETFL, O_NONBLOCK));
+    say(b"  its flags ", flags(1));
+    say(b"  and back ", fcntl(1, F_SETFL, 0));
     say(b"an unknown command ", fcntl(0, 999, 0));
     say(b"an unknown command, missing ", fcntl(MISSING, 999, 0));
     close(dup);
@@ -306,6 +367,12 @@ fn bytes() {
     say(b"writev, no list ", call(WRITEV, [1, NOWHERE, 1]));
     say(b"writev, missing ", call(WRITEV, [MISSING, NOWHERE, 1025]));
     say(b"writev to the input ", call(WRITEV, [0, at, 3]));
+    pieces[2] = [NOWHERE, 8];
+    let at = (&raw const pieces) as u64;
+    say(
+        b"writev, the last piece is nowhere ",
+        call(WRITEV, [1, at, 3]),
+    );
     pieces[2][1] = u64::MAX;
     let at = (&raw const pieces) as u64;
     say(b"writev, a negative length ", call(WRITEV, [1, at, 3]));
@@ -352,6 +419,28 @@ fn looks() {
         call(PPOLL, [NOWHERE, 1, now, NOWHERE, 4]),
     );
     say(
+        b"poll, no such time, and no mask ",
+        call(PPOLL, [NOWHERE, 1, wrong, NOWHERE, 8]),
+    );
+    say(
+        b"poll, without a mask any length will do ",
+        call(PPOLL, [0, 0, now, 0, 7]),
+    );
+    // Nobody can write there.
+    static AT_ONCE: [u64; 2] = [0; 2];
+    say(
+        b"poll, nowhere for the rest of the time ",
+        call(PPOLL, [0, 0, &raw const AT_ONCE as u64]),
+    );
+    let mut time = [1000u64, 0];
+    let mut input = ask(0, 1);
+    say(
+        b"poll for a time ",
+        call(PPOLL, [&raw mut input as u64, 1, &raw mut time as u64]),
+    );
+    let left = time[0] <= 1000 && time[0] >= 900;
+    say(b"  most of it is left ", left.into());
+    say(
         b"poll, no mask ",
         call(PPOLL, [NOWHERE, LIMIT + 1, now, NOWHERE, 8]),
     );
@@ -383,6 +472,7 @@ fn older_calls() {
 extern "C" fn main(_: *const u64) -> ! {
     what_an_output_is();
     numbers();
+    ranges();
     close_on_exec();
     flags_of_a_file();
     bytes();

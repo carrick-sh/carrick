@@ -6576,7 +6576,8 @@ fn indirect_dispatch_of_1024_targets_hits_4k_block_cache_l1() {
 /// calls a run makes are bounded by a constant at 1,024, 4,096 and 1.5x the
 /// block budget (98,304 blocks under `X86_RESIDENCY`, so 32,768 evictions
 /// release their code too). One mapping per block made 1 `mmap`, 1 `mprotect`
-/// and 1 `munmap` for each.
+/// and 1 `munmap` for each. What a block has besides its code lies in smaller regions, which nobody runs: there a new region
+/// must be good for hundreds of blocks.
 #[test]
 fn translating_blocks_makes_no_mapping_call_per_block() {
     let resident = carrick_soft_x86::X86_RESIDENCY.blocks.get();
@@ -6587,6 +6588,7 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
         // The first block pays for the process's gateway and the first region.
         cpu.step_block(&mut mem).unwrap();
         let before = cpu.code_mapping_calls();
+        let data = cpu.data_mapping_calls();
         for _ in 1..blocks {
             assert!(matches!(
                 cpu.step_block(&mut mem).unwrap(),
@@ -6600,6 +6602,11 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
             assert!(evictions > 0, "the top scale point must exercise eviction");
         }
         census.push((blocks, cpu.code_mapping_calls().since(before)));
+        let data = cpu.data_mapping_calls().since(data).total();
+        assert!(
+            data <= blocks as u64 / 512,
+            "{data} calls for {blocks} blocks"
+        );
     }
     assert!(
         census.iter().all(|(_, calls)| calls.total() <= 8),
@@ -6721,7 +6728,7 @@ fn eviction_returns_code_arena_memory() {
 /// mapping another.
 #[test]
 fn dropping_every_block_unmaps_all_but_one_code_region() {
-    use carrick_soft::arena::REGION_BYTES;
+    use carrick_soft::arena::{DATA_REGION_BYTES, REGION_BYTES};
     let blocks = 16 * 1024;
     assert!(blocks <= carrick_soft_x86::X86_RESIDENCY.blocks.get());
     // 32 `inc rax` per block: each block's code takes several slot quanta,
@@ -6763,6 +6770,8 @@ fn dropping_every_block_unmaps_all_but_one_code_region() {
         (0, 0, (full.regions - 1) as u64)
     );
     assert_eq!(cpu.code_arena_spans().len(), 1);
+    assert!(full.data_bytes > DATA_REGION_BYTES);
+    assert_eq!(emptied.data_bytes, DATA_REGION_BYTES);
 
     assert!(matches!(
         cpu.step_block(&mut mem).unwrap(),
@@ -7721,24 +7730,27 @@ fn an_opcode_that_is_gone_needs_no_second_byte() {
     step_ok(&mut cpu, &mut mem, ud(va + 4095));
 }
 
-/// A block keeps more than its code: each instruction as the decoder left it, and what the CPU must know to run it. That is
-/// most of what a full cache weighs, so whoever asks must see it.
+/// A block keeps more than its code: for each instruction that a helper runs, what the helper must know. Whoever asks what a
+/// cache weighs must see that. All other instructions are only code once they are translated, and weigh nothing beside it.
 #[test]
 fn the_census_sees_more_than_the_code() {
-    let weight = |nops: usize| {
-        let mut code = vec![0x90; nops];
+    const NOP: &[u8] = &[0x90];
+    const POPCNT: &[u8] = &[0xf3, 0x0f, 0xb8, 0xc0]; // popcnt eax, eax
+    let weight = |insn: &[u8], times: usize| {
+        let mut code = insn.repeat(times);
+        let end = code.len() as u64;
         code.extend([0x0f, 0x05]);
         let (mut cpu, mut mem, va) = setup_snippet(&code);
-        let rip = va + nops as u64;
         let done = SoftCpuExit::Syscall {
-            rip,
-            next_rip: rip + 2,
+            rip: va + end,
+            next_rip: va + end + 2,
         };
         step_ok(&mut cpu, &mut mem, done);
         let census = cpu.code_residency();
         assert_eq!((census.blocks, census.peak_beside), (1, census.beside));
         census.beside
     };
-    let each = size_of::<carrick_soft_x86::DecodedInsn>() + 15;
-    assert!(weight(60) >= weight(1) + 59 * each);
+    assert_eq!(weight(NOP, 60), weight(NOP, 1));
+    let each = size_of::<iced_x86::Instruction>();
+    assert!(weight(POPCNT, 60) >= weight(POPCNT, 1) + 59 * each);
 }

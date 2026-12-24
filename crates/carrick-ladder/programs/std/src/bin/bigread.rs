@@ -9,7 +9,7 @@
 //! Crash-class: the read runs in a forked child so the parent can observe how
 //! the child terminated (clean short read vs killed).
 
-use conformance_probes::{errno, reap, report};
+use conformance_probes::{Child, errno, report};
 
 // Returns (rc, errno). Linux says EFAULT if the buffer with all of its 1<<46 bytes
 // would go past the last address that a program can have. Where a program has more
@@ -40,7 +40,7 @@ fn main() {
             let handled = r == 4 || (r == -1 && e == libc::EFAULT);
             libc::_exit(if handled { 0 } else { 2 });
         }
-        let (_, status) = reap(pid);
+        let status = Child::of(pid).ended();
         report!(
             runtime_survived_huge_read = libc::WIFEXITED(status),
             child_not_killed = !libc::WIFSIGNALED(status),

@@ -256,24 +256,39 @@ pub(crate) struct Run {
 const MXCSR_OFFSET: usize = 24;
 
 pub(crate) type LeafFn = unsafe extern "sysv64" fn(*mut Run);
-pub(crate) struct Leaf {
-    pub(crate) _buffer: crate::cpu::JitCodeBuffer,
-    pub(crate) execute: LeafFn,
-}
-
-pub(crate) fn key(insn: &Instruction) -> Result<Vec<u8>, String> {
-    let mut normalized = *insn;
-    if insn.op_kinds().any(|k| k == OpKind::Memory) {
-        normalized.set_segment_prefix(Register::None);
-        normalized.set_memory_base(Register::RSI);
-        normalized.set_memory_index(Register::None);
-        normalized.set_memory_index_scale(1);
-        normalized.set_memory_displacement64(0);
-        normalized.set_memory_displ_size(0);
+/// Whether the host has this instruction. If it hasn't, the guest's CPUID doesn't promise it either, and it is `#UD`.
+pub(crate) fn host_has(insn: &Instruction) -> bool {
+    let legacy = insn.encoding() == EncodingKind::Legacy;
+    if legacy_feature_mask(insn) != 0
+        && !(std::is_x86_feature_detected!("sse3")
+            && std::is_x86_feature_detected!("ssse3")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("sse4.2"))
+    {
+        return false;
     }
-    let mut encoder = Encoder::new(64);
-    encoder.encode(&normalized, 0).map_err(|e| e.to_string())?;
-    Ok(encoder.take_buffer())
+    if !legacy && !std::is_x86_feature_detected!("avx2") {
+        return false;
+    }
+    insn.cpuid_features().iter().all(|feature| match feature {
+        CpuidFeature::SSE => std::is_x86_feature_detected!("sse"),
+        CpuidFeature::SSE2 => std::is_x86_feature_detected!("sse2"),
+        CpuidFeature::BMI1 => std::is_x86_feature_detected!("bmi1"),
+        CpuidFeature::BMI2 => std::is_x86_feature_detected!("bmi2"),
+        CpuidFeature::FMA => std::is_x86_feature_detected!("fma"),
+        CpuidFeature::F16C => std::is_x86_feature_detected!("f16c"),
+        CpuidFeature::LZCNT => std::is_x86_feature_detected!("lzcnt"),
+        CpuidFeature::MOVBE => std::is_x86_feature_detected!("movbe"),
+        CpuidFeature::AES => std::is_x86_feature_detected!("aes"),
+        CpuidFeature::PCLMULQDQ => std::is_x86_feature_detected!("pclmulqdq"),
+        CpuidFeature::AVX
+        | CpuidFeature::AVX2
+        | CpuidFeature::SSE3
+        | CpuidFeature::SSSE3
+        | CpuidFeature::SSE4_1
+        | CpuidFeature::SSE4_2 => true,
+        _ => false,
+    })
 }
 
 fn slot(offset: usize) -> MemoryOperand {
@@ -284,41 +299,6 @@ fn slot(offset: usize) -> MemoryOperand {
 /// the leaf's context pointer. AVX GPR operands are explicit and remapped.
 pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
     let legacy = insn.encoding() == EncodingKind::Legacy;
-    if legacy_feature_mask(insn) != 0
-        && !(std::is_x86_feature_detected!("sse3")
-            && std::is_x86_feature_detected!("ssse3")
-            && std::is_x86_feature_detected!("sse4.1")
-            && std::is_x86_feature_detected!("sse4.2"))
-    {
-        return Err("legacy SIMD execution needs an SSE4.2-capable same-ISA host".into());
-    }
-    if !legacy && !std::is_x86_feature_detected!("avx2") {
-        return Err("AVX execution needs an AVX2-capable same-ISA host".into());
-    }
-    for feature in insn.cpuid_features() {
-        let available = match feature {
-            CpuidFeature::SSE => std::is_x86_feature_detected!("sse"),
-            CpuidFeature::SSE2 => std::is_x86_feature_detected!("sse2"),
-            CpuidFeature::BMI1 => std::is_x86_feature_detected!("bmi1"),
-            CpuidFeature::BMI2 => std::is_x86_feature_detected!("bmi2"),
-            CpuidFeature::FMA => std::is_x86_feature_detected!("fma"),
-            CpuidFeature::F16C => std::is_x86_feature_detected!("f16c"),
-            CpuidFeature::LZCNT => std::is_x86_feature_detected!("lzcnt"),
-            CpuidFeature::MOVBE => std::is_x86_feature_detected!("movbe"),
-            CpuidFeature::AES => std::is_x86_feature_detected!("aes"),
-            CpuidFeature::PCLMULQDQ => std::is_x86_feature_detected!("pclmulqdq"),
-            CpuidFeature::AVX
-            | CpuidFeature::AVX2
-            | CpuidFeature::SSE3
-            | CpuidFeature::SSSE3
-            | CpuidFeature::SSE4_1
-            | CpuidFeature::SSE4_2 => true,
-            _ => false,
-        };
-        if !available {
-            return Err(format!("native instruction requires host {feature:?}"));
-        }
-    }
     let mut encoder = Encoder::new(64);
     let mut emit = |instruction: Result<Instruction, iced_x86::IcedError>| -> Result<(), String> {
         encoder

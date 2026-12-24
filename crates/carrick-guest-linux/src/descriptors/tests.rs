@@ -612,3 +612,32 @@ fn no_memory_for_a_descriptor() {
         })
     })
 }
+
+/// 0 to 5 are open.
+#[test]
+fn a_range_is_closed_or_marked() {
+    alone("descriptors::tests::a_range_is_closed_or_marked", || {
+        on(1, |_, at| {
+            let (files, all) = with_files(at, 6);
+            let range = |first, last| {
+                let (first, last) = (fd(first), fd(last));
+                FdRange { first, last }
+            };
+            let marks = |only_on_exec| CloseRangeFlags { only_on_exec };
+            files.close_range(at, range(1, 2), marks(true));
+            let marked = (0..6).map(|n| files.closes_on_exec(at, fd(n)));
+            let marked: Vec<_> = marked.collect();
+            let want = [KEEPS, CLOSES, CLOSES, KEEPS, KEEPS, KEEPS].map(Ok);
+            assert_eq!(marked, want, "on exec");
+            files.close(at, fd(3)).unwrap();
+            files.close_range(at, range(2, 4), marks(false));
+            let left = [(0, 0), (1, 1), (5, 5)];
+            assert_eq!(names(at, &files, &all), left, "from 2 to 4");
+            files.close_range(at, range(1000, i32::MAX as u32), marks(false));
+            files.close_range(at, range(0, i32::MAX as u32), marks(false));
+            assert_eq!(names(at, &files, &all), []);
+            drop((files, all));
+            drain(at)
+        })
+    })
+}
