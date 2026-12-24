@@ -181,6 +181,28 @@ fn a_stack_is_wanted_or_not() {
     }
 }
 
+/// `a_thread_is_on_its_other_stack` asks real Linux the same. This one has its answers, so that a Mac asks them too.
+#[test]
+fn a_full_stack_isnt_in_use() {
+    let stack = |flags| SigStack::new(Word::from(0x1_0000_u64), flags, Word::from(0x4000_u64));
+    for (far, on_it) in [
+        (-16_i64, false),
+        (0, false),
+        (16, true),
+        (0x3ff0, true),
+        (0x4000, true),
+        (0x4010, false),
+    ] {
+        let sp = Word::from(0x1_0000_u64.wrapping_add_signed(far));
+        let said = stack(SigStackFlags::NONE).is_under(sp);
+        assert_eq!(said, on_it, "with sp {far} from its base");
+        assert!(
+            !stack(SigStackFlag::AUTODISARM.into()).is_under(sp),
+            "it's given up while a handler runs, with sp {far} from its base"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
