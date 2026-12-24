@@ -348,21 +348,22 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 ```rust
 /// One PID namespace: who is known by which number. Everything that ties processes together changes under this lock.
 pub(crate) struct Family<S: Sys> { known: Locked<Known<S>, FamilyL, S> }
-struct Known<S: Sys> { people: Map<Pid, Number<S>, S>, last: Pid }      // whatever is in the map can't be given out
+struct Known<S: Sys> { people: Map<Pid, Number<S>, S>, last: Pid, leaving: Option<Leaving<S>> }      // whatever is in the map can't be given out
 struct Number<S: Sys> { person: Person<S>, in_group: u32, in_session: u32 }   // 2.6: a group and a session have a number too, and can outlive their maker
 enum Person<S: Sys> { Comes, Lives { member: Ref<Member<S>>, parent: Option<Pid>, belongs: Belongs, .. }, Left(Belongs), OnlyAName(Session) }   // `Comes`: the number is taken, and the fork can still fail
 /// A process, as its family knows it. `LinuxProcess` has one, and the family has it from its first moment to its last.
 pub(crate) struct Member<S: Sys> { family: Ref<Family<S>>, pid: Pid, children: Gate<Children<S>, ObjectL, S>, .. }
 /// A process's own children, in a gate of its own.
-struct Children<S: Sys> { all: Map<Pid, Child, S>, row: Map<Stand, Pid, S>, came: Turn, leaving: u32 }
+struct Children<S: Sys> { all: Map<Pid, Child, S>, row: Map<Stand, Pid, S>, next: Turn, coming: Option<Coming>, .. }
 struct Child { turn: Turn, life: Life, group: Group, .. }  // its own copy of the group, because `ready` may look at nothing else
 enum Life { Lives, Over(WaitStatus) }
-struct Turn(u64);                                          // how many had come to this parent before it
-enum Stand { Over(Turn), Lives(Turn) }                     // in this order, so a wait for anybody takes the first of the row
+struct Turn { batch: Batch, before: u64 }                  // how many had come to this parent before it. All orphans of one parent are one batch
+struct Stand { group: Option<Group>, half: Half, sort: Sort, turn: Turn }   // in this order, so a wait takes the first of its part of the row
 struct Place<S: Sys> { .. }                                // room in both maps. It goes with a child to another parent
-struct Leaving<'a, S: Sys> { .. }                          // a process that leaves, in as many holds as its children need
+struct Leaving<S: Sys> { who: Ref<Member<S>>, .. }         // the one process that is just leaving process 1 its children, in as many holds as they need
+struct Coming { from: Pid, batch: Batch }                  // those that process 1 has by now. They are here for nobody until their parent has left
 enum Means { One(Pid), Group(Group), All }                 // whom a wait or a `kill` means
-enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD, and is granted as soon as no child could ever match
+enum Got { Child(Pid, WaitStatus), NotYet, Nobody }        // `Nobody` is ECHILD
 ```
 
 - **All memory is taken before the commit:** the child's three places with its parent, by number, in the row of all and in that of its group, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
@@ -372,7 +373,8 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 - **A number is taken before the fork,** so that nothing can fail after it. If the fork fails, the number is free again.
 - **A wait takes the child that came to this parent first,** and not the one that ended first (#4694). `row` has them in that order, with those that have ended before the others. So nobody looks at every child under the kernel's lock.
 - **Orphans go to process 1 already,** to the end of its row and in the order that they had, at most 16 in one hold, and without memory. `subshell` shows it, 1,000 times.
-- **On Linux a process and its orphans leave in one step.** Here that can take several holds, and nobody may see the difference. So process 1 keeps a turn for each of them when it gets the first, and until their parent has left, every wait of process 1 goes on, whatever has ended (`leaving`). If such parents followed each other without a pause, process 1 would wait for as long as that lasts (#4722). The process leaves in the hold in which it finds no child any more. With one more hold in between, somebody else could still leave it an orphan, whose number would never come back.
+- **On Linux a process and its orphans leave in one step.** Here that can take several holds, and nobody may see the difference. So process 1 has them in its row and hides them until their parent has left (`coming`). Until then no wait of process 1 finds one, `setpgid` says that it's no child of its, and `getppid` still says the first parent. If one of them ends meanwhile, it goes back to that parent's row. All other waits go on as if nobody were leaving, so parents that end without a pause hold nobody up (#4722).
+- **Only one process at a time leaves process 1 its children.** Another one that has some takes the next hold for the first one, until its own turn comes. So no two batches ever mix, nobody waits for somebody who isn't running, and the holds are no more than before. Whoever has no children needs no turn: it leaves in one hold.
 - **Four steps need the lock more than once,** and this is why nothing goes wrong in between:
 
   | The step | What others may do meanwhile | Why it's right |
@@ -380,7 +382,7 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
   | A wait takes a child. Its number is free in the next hold | Look for that number, or kill the parent | The number is `Left`, so nobody finds a process by it, and nobody new gets it. A kill can't take back what a gate has granted, so the parent frees the number before it ends |
   | A fork fails, or a kill refuses its commit. The number is free in the next hold | The same | The number is `Comes`: nobody has ever found a process by it, and no parent has it as a child |
   | An exit looks whether it has a parent, closes its files, and leaves in a later hold | The parent may end | Then nobody hears of this end, and only the bell for the host was too much. Nobody who has no parent gets one later |
-  | A process with more than 16 children leaves | Fork, end, wait, and leave process 1 orphans of their own. Process 1 may end | It is there until its last hold, and until then process 1's waits go on. If process 1 goes, the other children belong to nobody. `two_that_leave_at_once` has every order |
+  | A process with more than 16 children leaves | Fork, end, wait, and leave process 1 orphans of their own. Process 1 may end | It is there until its last hold, and until then its children are its own for everybody. If process 1 goes, the other children belong to nobody. `leaving_is_one_step` compares all of that with a plain list in which an end is one step |
 
 - **`clone` looks only at the lower half of its flags,** as Linux does (asked on 6.12 and 7.0).
 - **Only memory limits how many children a container has.** One container can take all of it from the others. `RLIMIT_NPROC` comes with slice 4, and a container's own limit with slice 9 or later (`DESIGN.md`, section 11).
@@ -698,22 +700,22 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 *Files:* `carrick-guest-linux/src/family.rs`.
 
-- **Orphans go to process 1** (pid_namespaces(7)). F4 has that. What is new: an orphan becomes an ordinary child, whatever signal its first parent asked for, so `Child` says whether a plain wait sees it. If process 1 ignores SIGCHLD and the orphan has ended already, it goes there and then, in `Leaving`.
+- **Orphans go to process 1** (pid_namespaces(7)). F4 has that. What is new: an orphan becomes an ordinary child, whatever signal its first parent asked for, so `Child` says whether a plain wait sees it. If process 1 ignores SIGCHLD in the hold in which the parent leaves, whoever has ended already goes right after that, and process 1 hears of each.
 - **A parent that ignores SIGCHLD** has children that leave nothing behind, and so has one with `SA_NOCLDWAIT`. What counts is its setting when the child ends, in `Known::loses`, and not at the fork or at the wait. It counts only for a child that ends with SIGCHLD. A wait for one such child is ECHILD when that one ends, and a wait for anybody when the last one has gone.
-- **`WNOHANG` waits for a parent that is just leaving** (`leaving`, F4). "Not yet" would be wrong, because on Linux there is no such moment.
+- **"Nobody" and "not yet" are only said in a hold of the family's lock.** An end is told at two gates if the parent isn't process 1. Whoever has heard of it at the first of the two must find it at the other one too.
 - **Groups and sessions:** `setpgid`, `getpgid`, `getpgrp`, `setsid` and `getsid`, with the errors of real Linux and in its order (asked on 6.12, x86-64). `groups_and_sessions` compares ours with a plain list, after each of many random steps. Four things in it aren't in the manuals:
   - `setpgid` looks whether that is the caller or its child (ESRCH) before it looks at the group (EPERM). Only a group below 0 comes first (EINVAL).
   - A leader of a session hears EPERM, also if nothing would change.
   - `setsid` is EPERM as long as anybody is in the group with the caller's number, also if that one has ended, and also if the caller itself has left it.
   - Whoever has ended can still be moved, and be found by its new group. It keeps its place in its parent's row.
 - **A child's group is in its parent's gate too,** because `ready` may look at nothing else. `setpgid` changes both in one hold of `FamilyL`, and needs no memory. `wait4(0)` means the group that the caller is in when the call begins.
-- **`kill(-group)` looks at every process of the container** in one hold, as `kill(-1)` does. A list for each group would need memory at `setpgid`.
-- **One difference on purpose:** a process waits for a group, and its last child in there moves to another one. Here the wait is ECHILD at once. On Linux it sleeps on, until a signal comes, or until another child has come into that group and ended.
+- **`kill(-group)` looks at every process of the container** in one hold, as `kill(-1)` does. So that hold grows with the container and not with the group. A list for each group would mend that, and needs one more place for each process. Nobody has measured yet whether it's worth that.
+- **A sleeping wait looks again only when somebody ends that it means,** or when an orphan comes that it means and that has ended (Linux 6.12, x86-64). So if the last child of a group goes to another one, a wait for the group sleeps on: that child may come back, or another one may come. A wait that begins then is ECHILD at once. What sort of child has ended doesn't count: a child that sends no signal ends a plain wait too, with ECHILD if no other is left. `ready` can't see that from the children alone, so `Known::loses` says in the same hold who has ended. `regroup` asks real Linux, and `what_a_sleeper_hears` compares far more cases with a plain list. After a signal, a wait asks once more as a new one does, and "nobody" comes before EINTR. That is 2.7's.
 - **F5:** `setpgid` for a child that has done an `execve` is EACCES. Linux looks at that after the session and before the group.
 - **`waitid`,** `WNOHANG`, `WNOWAIT`, `WEXITED`, and refusals as in wait(2). `WUNTRACED` and `WCONTINUED` are accepted, and nothing ever stops in this slice.
 - **When process 1 ends,** the container ends (F3). On Linux a fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)). Here nobody lives to see that: whoever tries to fork in a container that ends is killed by that, if the end hasn't reached them yet.
 
-*Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. `IgnoredChildStays` has two cases: the child ends, and process 1 inherits one that has ended. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
+*Tests:* in `family/tests.rs`: `groups_and_sessions`, `what_each_wait_hears`, `what_a_sleeper_hears`, `leaving_is_one_step` and `ignored_children_leave_nothing`. In the ladder: the programs `groups`, `regroup`, `waits` and parts of `clones`, each with a record from real Linux. *Planted:* `mistakes/family.rs` says what each is and who notices. *Still to write:* `regroup-ignored` has a record and runs with 2.7, because process 1 ignores SIGCHLD in it. Orphans and the end of process 1 as programs, and two parents that end at one moment on KVM and in the model.
 
 **Who has each fact of #4694.** Real Linux was asked all of them. Each becomes a test in the piece that this table names.
 

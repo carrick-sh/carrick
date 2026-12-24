@@ -383,6 +383,10 @@ impl<S: Sys> OfProcess<S> {
             entered
         })
     }
+    /// What would remain of a child that ended now and sent SIGCHLD.
+    pub(crate) fn what_remains(&self, at: &mut At<'_, FamilyL>) -> Remains {
+        self.all.with(at, |all, _| all.what_remains())
+    }
     /// The process wants this done with the signal from now on. Gives back what it wanted before.
     pub(crate) fn wants(&self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
         self.all.with(at, |all, _| all.wants(signal, new))

@@ -117,6 +117,17 @@ fn a_fork_looks_for_signals_to_many() {
         });
     })
 }
+impl OfProcess<Fake> {
+    /// Whether this signal has come since the last time. From now on it's held back, so that it waits.
+    pub(crate) fn has_come(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
+        self.all.with(at, |all, _| {
+            all.held_back = all.held_back.with(signal.into());
+            let has_come = all.for_process.has(signal);
+            all.for_process = all.for_process.without(signal.into());
+            has_come
+        })
+    }
+}
 struct Nobody;
 impl Law for Nobody {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}

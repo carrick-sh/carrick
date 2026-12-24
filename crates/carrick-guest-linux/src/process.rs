@@ -90,6 +90,11 @@ where
     }
     let mut regs = cx.regs().clone();
     regs.moves_to(args.stack.read())?;
+    let at_its_end = if wrong!(EveryCloneIsAFork) {
+        Some(Signal::SIGCHLD)
+    } else {
+        at_its_end
+    };
     new_process(cx, me, regs, at_its_end).map(Tid::first_of)
 }
 /// fork(2)
