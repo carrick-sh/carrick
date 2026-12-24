@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, Racy, check, must, stop, wrong};
+use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -199,6 +199,24 @@ pub trait About<K, V>: Copy + PartialEq {
 impl<K, V> About<K, V> for () {
     fn new(_: &K, _: &V, _: Option<&()>, _: Option<&()>) {}
 }
+/// For a [`Map`] whose keys are numbers that are given out: the highest ones of a part that have no gap between them. With that
+/// [`lowest_free`](Map::lowest_free) needs only one way down, however many are taken.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Row<K> {
+    first: K,
+    last: K,
+}
+impl<K: InARow, V> About<K, V> for Row<K> {
+    fn new(key: &K, _: &V, left: Option<&Self>, right: Option<&Self>) -> Self {
+        let below = left.filter(|left| left.last.after() == Some(*key) || wrong!(ARowHidesAGap));
+        let first = below.map_or(*key, |below| below.first);
+        match right {
+            None => Row { first, last: *key },
+            Some(right) if key.after() == Some(right.first) => Row { first, ..*right },
+            Some(right) => *right,
+        }
+    }
+}
 /// Lower keys are on the left. The two sides differ in height by at most one.
 pub(crate) struct Entry<K, V, S: Sys, A> {
     pub(crate) key: K,
@@ -211,12 +229,9 @@ pub(crate) struct Entry<K, V, S: Sys, A> {
 }
 type Owned<K, V, S, A> = Own<Entry<K, V, S, A>, S>;
 pub(crate) type Tree<K, V, S, A> = Option<Owned<K, V, S, A>>;
-/// Of an entry.
 #[derive(Clone, Copy)]
-pub enum Side {
-    /// Lower keys.
+enum Side {
     Left,
-    /// Higher keys.
     Right,
 }
 impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
@@ -426,19 +441,6 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         best
     }
-    /// One way down from the top, for whoever looks for something that isn't a key. `turn` hears the key of each entry on the
-    /// way and what is known about all below it that is lower, and says where to go on.
-    pub fn go_down(&self, mut turn: impl FnMut(&K, Option<&A>) -> Side) {
-        let mut place = &self.top;
-        while let Some(entry) = place {
-            S::step();
-            let left = entry.left.as_ref().map(|left| &left.about);
-            place = match turn(&entry.key, left) {
-                Side::Left => &entry.left,
-                Side::Right => &entry.right,
-            }
-        }
-    }
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.take(key).map(|(_, v)| v)
     }
@@ -479,6 +481,34 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
             entry: PhantomData,
         };
         Some((room, entry.value))
+    }
+}
+impl<K: InARow, V, S: Sys> Map<K, V, S, Row<K>> {
+    /// The lowest number from this one on that has no entry. `None` if all have one, up to the last that there can be.
+    pub fn lowest_free(&self, from: K) -> Option<K> {
+        let mut free = Some(from);
+        if wrong!(EachNumberIsLookedAt) {
+            while free.is_some_and(|key| self.get(&key).is_some()) {
+                free = free.and_then(InARow::after)
+            }
+        }
+        // From `from` to `free` all are taken, but `free` itself may be too. Then its entry is still ahead.
+        let mut place = &self.top;
+        while let Some(entry) = place {
+            S::step();
+            let now = free?;
+            let full = |row: &Row<K>| row.first <= now && row.last.after() == Some(entry.key);
+            let left = entry.left.as_ref().map(|left| left.about);
+            place = if entry.key < now {
+                &entry.right
+            } else if entry.key == now || left.is_some_and(|row| full(&row)) {
+                free = entry.key.after();
+                &entry.right
+            } else {
+                &entry.left
+            }
+        }
+        free
     }
 }
 /// Bare: a count of levels.

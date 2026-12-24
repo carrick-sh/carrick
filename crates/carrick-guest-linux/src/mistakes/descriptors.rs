@@ -6,12 +6,6 @@ carrick_wire::mistakes! {
     /// A new descriptor gets a number above all others, and not the lowest free one.
     NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
         says "from 2 on"];
-    /// Some numbers count as taken, although one between them is free. So nobody gets that one.
-    ARunHidesAGap => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
-        says "the lowest from"];
-    /// The search for a free number goes past each one that is taken, and every CPU waits meanwhile.
-    EachNumberIsLookedAt => ["carrick-guest-linux descriptors::tests::no_hold_is_long"
-        says "too many steps"];
     /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
@@ -31,8 +25,9 @@ carrick_wire::mistakes! {
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
     /// A child's copy looks at some descriptors after the others, and hears nothing of what has changed in between.
-    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
-        says "a child has lost a file"];
+    CopyInSteps => [
+        "carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy" says "a child has lost a file",
+        "carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment" says "the child's"];
     /// While a fork copies the table, somebody closes a descriptor that it already has. The child has it all the same.
     ACopyKeepsWhatWasClosed => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
@@ -42,6 +37,13 @@ carrick_wire::mistakes! {
     /// The same again, if a number was only reserved then and has its file by now.
     ACopyPassesOverWhatIsReserved => ["carrick-guest-linux descriptors::tests::a_file_comes_beside_a_fork"
         says "a reserved number stays"];
+    /// A fork fails in the middle, for want of memory. Its unfinished copy stays, and every change goes into it too.
+    AFailedForkLeavesItsCopy => [
+        "carrick-guest-linux descriptors::tests::no_memory_for_a_descriptor" says "left behind, with",
+        "carrick-guest-linux descriptors::tests::each_fork_has_its_own_number" says "after one that failed"];
+    /// The numbers of the forks that copy one table only go up. So they run out some day, although hardly any is taken.
+    NoCopysNumberIsFreeAgain => ["carrick-guest-linux descriptors::tests::each_fork_has_its_own_number"
+        says "after one that is whole"];
     /// However many there are, a fork copies all of them in one hold of the lock.
     CopyInOneHold => [
         "carrick-guest-linux descriptors::tests::a_copy_of_very_many" says "in one hold",

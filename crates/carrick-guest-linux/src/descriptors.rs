@@ -8,9 +8,9 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{About, Array, Map, NoMemory, Pooled, Ref, Side, Sys, Vacant};
+use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
-use carrick_wire::{StreamId, check, must, stop, wrong};
+use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
@@ -189,26 +189,8 @@ impl<S: Sys> Clone for Entry<S> {
         }
     }
 }
-type Room<S> = Vacant<Fd, Entry<S>, S, Run>;
-type Taken<S> = Map<Fd, Entry<S>, S, Run>;
-/// The highest numbers of a part of the table that lie side by side. All from the first to the last are taken, and the one
-/// below the first isn't, or it's in another part.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Run {
-    first: Fd,
-    last: Fd,
-}
-impl<S: Sys> About<Fd, Entry<S>> for Run {
-    fn new(fd: &Fd, _: &Entry<S>, left: Option<&Run>, right: Option<&Run>) -> Run {
-        let below = left.filter(|left| after(left.last) == Some(*fd) || wrong!(ARunHidesAGap));
-        let first = below.map_or(*fd, |below| below.first);
-        match right {
-            None => Run { first, last: *fd },
-            Some(right) if after(*fd) == Some(right.first) => Run { first, ..*right },
-            Some(right) => *right,
-        }
-    }
-}
+type Room<S> = Vacant<Fd, Entry<S>, S, Row<Fd>>;
+type Taken<S> = Map<Fd, Entry<S>, S, Row<Fd>>;
 /// Whoever changes it does that in [`insert`](Table::insert), [`take_out`](Table::take_out), [`fill`](Table::fill) or
 /// [`marks`](Table::marks). They change the copies too.
 struct Table<S: Sys> {
@@ -221,7 +203,7 @@ struct Table<S: Sys> {
     copies: Map<Nth, Half<S>, S>,
 }
 /// Which of the forks that copy one table.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Nth(u32);
 impl Nth {
     fn next(self) -> Nth {
@@ -258,9 +240,6 @@ impl Numbers {
 }
 fn is_below(fd: Fd, limit: Limit) -> bool {
     u64::from(fd.get()) < limit.0
-}
-fn after(fd: Fd) -> Option<Fd> {
-    Fd::new(u64::from(fd.get()).saturating_add(1))
 }
 
 /// A process's descriptors.
@@ -528,7 +507,7 @@ impl<S: Sys> Files<S> {
         while let Some(start) = from {
             from = self.table.with(at, |table, _| {
                 let (&fd, _) = table.all.starting_at(&start)?;
-                each(table, fd).is_continue().then(|| after(fd))?
+                each(table, fd).is_continue().then(|| fd.after())?
             })
         }
     }
@@ -651,6 +630,9 @@ impl<'a, S: Sys> Copying<'a, S> {
     fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Table<S>>, NoMemory> {
         let table = &self.from.table;
         if let Err(none) = self.rooms.add(at, self.missing) {
+            if wrong!(AFailedForkLeavesItsCopy) {
+                return Err(none);
+            }
             let half = table.with(at, |table, _| table.copies.remove(&self.nth));
             drop(half);
             return Err(none);
@@ -770,35 +752,19 @@ impl<S: Sys> Table<S> {
         let mut from = Some(from);
         iter::from_fn(move || {
             let (&fd, entry) = self.all.starting_at(&from?)?;
-            from = after(fd);
+            from = fd.after();
             Some((fd, entry))
         })
     }
     /// It goes one way down, however many are taken.
     fn lowest_free(&self, Numbers { from, below }: Numbers) -> Option<Fd> {
-        // All from `from` up to this one are taken, but perhaps not itself.
-        let mut free = Some(from);
-        if wrong!(NumberFromTheTop) {
-            free = free.max(self.each().last().and_then(|(fd, _)| after(fd)))
-        }
-        if wrong!(EachNumberIsLookedAt) {
-            while free.is_some_and(|fd| self.all.get(&fd).is_some()) {
-                free = free.and_then(after)
-            }
-        }
-        self.all.go_down(|fd, left| {
-            let Some(at) = free.filter(|at| at <= fd) else {
-                return Side::Right;
-            };
-            let reaches = |run: &Run| run.first <= at && after(run.last) == Some(*fd);
-            if at == *fd || left.is_some_and(reaches) {
-                free = after(*fd);
-                Side::Right
-            } else {
-                Side::Left
-            }
-        });
-        free.filter(|fd| is_below(*fd, below))
+        let from = if wrong!(NumberFromTheTop) {
+            let last = self.each().last();
+            last.and_then(|(fd, _)| fd.after()).max(Some(from))?
+        } else {
+            from
+        };
+        self.all.lowest_free(from).filter(|fd| is_below(*fd, below))
     }
     /// How many are copied in the next hold, if that begins here.
     ///
@@ -814,7 +780,9 @@ impl<S: Sys> Table<S> {
     fn starts_a_copy(&mut self, room: Vacant<Nth, Half<S>, S>) -> Nth {
         // The lowest that no other fork has. So they never run out, however long there is always one.
         let mut nth = Nth(0);
-        while self.copies.get(&nth).is_some() {
+        while self.copies.get(&nth).is_some()
+            || wrong!(NoCopysNumberIsFreeAgain) && self.copies.starting_at(&nth).is_some()
+        {
             nth = nth.next()
         }
         let (all, done_below) = (Map::new(), Fd::STDIN);
@@ -835,7 +803,7 @@ impl<S: Sys> Table<S> {
                 let missing = self.next_piece(fd);
                 return Err(TooFewRooms { missing });
             };
-            from = after(fd);
+            from = fd.after();
             if wrong!(ACopyPassesOverWhatIsReserved) && matches!(entry, Entry::Reserved(_)) {
                 continue;
             }
@@ -858,7 +826,7 @@ impl<S: Sys> Table<S> {
             if let Entry::Reserved(_) = entry {
                 drop(self.take_out(fd))
             }
-            from = after(fd)
+            from = fd.after()
         }
     }
 }
