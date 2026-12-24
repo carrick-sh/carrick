@@ -29,6 +29,8 @@ enum Shape {
     /// Readers have a turn, and writers have another. So a page can be read empty while somebody copies behind its
     /// bytes.
     TwoTurns,
+    /// Ours, but nobody hears of what a write has put there before it failed.
+    FailsInSilence,
     /// A free page is given to whoever sleeps, and is filled without a turn. A read that mustn't wait doesn't wait for
     /// a turn either.
     HandedOver,
@@ -259,7 +261,9 @@ impl Pipe {
                 next.programs[who].step = Step::Begins
             }
             Step::Sleeps => {
-                let there = if two {
+                // Linux's sleepers go by the pipe itself. If they went by our signal, a signal that never comes would look
+                // right.
+                let there = if two || shape == Shape::Whole {
                     [self.free > 0, self.readable()]
                 } else {
                     self.there
@@ -329,6 +333,9 @@ impl Pipe {
                 }
                 self.programs[who].step = Step::Looks;
                 if !copied {
+                    if shape == Shape::FailsInSilence {
+                        self.turn = [None; 2]
+                    }
                     return self.ends(who, Err(No::Fault));
                 }
                 self.programs[who].done += n;
@@ -556,7 +563,7 @@ fn one_turn_is_as_good_as_linux() {
     }
     assert!(tried > 800, "only {tried} starts")
 }
-/// The two mistakes that the review found (#4697), and one that this model found in the first mend.
+/// The two mistakes that the review found (#4697), one that this model found in the first mend, and a signal that is missing.
 #[test]
 fn other_shapes_are_found_out() {
     let sleeps = |end: &End, who: usize| end.0[who].2 == "sleeps for ever";
@@ -573,6 +580,15 @@ fn other_shapes_are_found_out() {
     // room.
     let start = Pipe::new(1, &[&[write(2 * PAGE + 1)], &[read(PAGE)]]);
     assert!(!wrong(Shape::TwoTurns, &start).is_empty());
+    // One page goes in, and the next one is a hole.
+    let hole = Write {
+        n: PAGE + 3,
+        good: PAGE,
+        waits: true,
+    };
+    let start = Pipe::new(0, &[&[hole], &[read(PAGE)]]);
+    let hangs = wrong(Shape::FailsInSilence, &start);
+    assert!(hangs.iter().any(|end| sleeps(end, 1)), "{hangs:#?}");
     // Two readers, and the last writer has gone.
     let start = Pipe::new(3, &[&[read(3)], &[read(3).now()]]).closes();
     let again = wrong(Shape::HandedOver, &start);
