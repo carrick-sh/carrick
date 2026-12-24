@@ -13,7 +13,7 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
-//! | 14, an exit beside a fork, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
+//! | 14, an exit beside a fork, an exec, an exit or a wait of a relative; 25, the same beside process 1's own end | `exits.rs` |
 //! | 16, `exec` beside a kill | `execs.rs` |
 //! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
 //!

@@ -137,6 +137,16 @@ pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
         }
     });
 }
+/// The one with this number, which lives.
+pub fn member<S: Sys>(other: &Member<S>, pid: Pid) -> Ref<Member<S>> {
+    let mut its = None;
+    other.means(&mut top(), Whom::One(pid), |_, _, found| {
+        if let Found::Lives { member, .. } = found {
+            its = Some(member.clone())
+        }
+    });
+    its.expect("it lives")
+}
 /// Where the one with this number runs, which lives.
 pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
     let mut its = None;
