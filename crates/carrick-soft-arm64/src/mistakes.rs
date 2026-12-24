@@ -76,7 +76,9 @@ carrick_wire::mistakes! {
         "carrick-soft-arm64 a_pair_is_stored_only_if_both_halves_are_as_expected" says "it stored a pair that it may not"];
     /// The engine takes the second register of a `CASP` pair for an address of its own.
     PairsAreOneRegister => [
-        "carrick-soft-arm64 a_pair_that_is_swapped_keeps_its_registers" says "it lost a register of a pair"];
+        "carrick-soft-arm64 translate::inline_pair_tests::a_pair_that_is_swapped_keeps_its_registers" says "it lost a register of a pair"];
+    /// A `CASP` that finds its page missing goes the slow way, which gives back every page that translated code has.
+    PairsGetNoPage => ["carrick-soft-arm64 a_swapped_pair_stays_in_translated_code" says "it left translated code"] only_on "aarch64-linux";
     /// The kernel doesn't hear which ID register a program wanted to read.
     NobodyAsksTheKernel => [
         "carrick-soft-arm64 a_program_that_reads_an_id_register_asks_the_kernel" says "mrs x3, ID_AA64ISAR0_EL1"];

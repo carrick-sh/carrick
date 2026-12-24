@@ -1706,15 +1706,23 @@ pub fn run<'ram, X: ExecuteBlock>(
             BlockExit::Handler(i) => {
                 // The generated block retires the prefix before the handler.
                 work.retired_instructions += i.pc().0.wrapping_sub(block.start.0) / 4;
-                if native_atomics
-                    && !monitor.whole_window
-                    && opens_window
-                    && let crate::Instruction::AtomicTransfer(t) = i.instruction()
-                {
-                    // The load didn't run. Lend its page for writing (the
-                    // store-exclusive needs that) and run the window again.
-                    monitor.clear();
-                    let va = handler::operand(cpu, t.base);
+                // It didn't run. Lend its page for writing, and run it again.
+                let wants_its_page = match i.instruction() {
+                    _ if !native_atomics => None,
+                    // The store-exclusive of its window writes there.
+                    crate::Instruction::AtomicTransfer(t)
+                        if opens_window && !monitor.whole_window =>
+                    {
+                        monitor.clear();
+                        Some(t.base)
+                    }
+                    // The handler wants the other CPUs stopped, and for that it leaves `run`. Then every page goes
+                    // back, so the next one would go the same way, for ever.
+                    crate::Instruction::AtomicPairCas(c) if !wrong!(PairsGetNoPage) => Some(c.base),
+                    _ => None,
+                };
+                if let Some(base) = wants_its_page {
+                    let va = handler::operand(cpu, base);
                     let site = (i.pc(), va & !(CODE_PAGE_BYTES - 1));
                     if filled != Some(site)
                         && memory

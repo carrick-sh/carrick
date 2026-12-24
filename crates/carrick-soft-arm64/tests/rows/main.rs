@@ -24,7 +24,7 @@ use carrick_soft_arm64::{
     cpu::Cpu,
     dispatch::Stop,
     exception::Syndrome,
-    state::{StackSelect, VirtualAddress},
+    state::{RegisterValue, StackSelect, VirtualAddress},
 };
 use machine::{BASE, Machine, NODES, SH};
 use std::{
@@ -489,6 +489,21 @@ fn a_loop_in_one_block_counts_its_steps() {
     assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
     assert_eq!(steps, 98);
     assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
+}
+/// `CASP` needs its page to be lent once. The slow way stops all other CPUs, and that is for pages that nobody may lend.
+#[test]
+fn a_swapped_pair_stays_in_translated_code() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(add_casp));
+    cpu.state
+        .write_operand(machine::register(28), RegisterValue(1000));
+    let (_, stop) = cpu.run(100_000);
+    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+    assert_eq!(machine.get(SH), 1000);
+    let times = cpu.work.memory_exits;
+    // The load at the start finds no page either.
+    assert!(times <= 1, "it left translated code {times} times");
 }
 /// So do the choice of a stack pointer, the other one's value, and masking interrupts.
 #[test]
