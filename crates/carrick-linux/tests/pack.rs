@@ -756,7 +756,7 @@ fn one_of_each() -> Packer<'static> {
 #[test]
 fn other_bytes_have_another_version() {
     /// Of the image above, one for each version. **Add a line, and change none.**
-    const DIGESTS: &[(u32, u64)] = &[(1, 0)];
+    const DIGESTS: &[(u32, u64)] = &[(1, 0xd96c_6e4f_25b4_5c33)];
     let all = Packed::of(Image::of(one_of_each()).unwrap().file()).all;
     // FNV-1a. It only has to notice a change.
     let digest = all.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
@@ -792,8 +792,18 @@ fn whatever_is_damaged_has_an_answer() {
         .unwrap()
         + 1;
     let wanted = [&b"a"[..], b"file", b"zz"].map(|name| Name::new(name).unwrap());
+    let kinds = (1..=many).map(|nr| match packed.node(node_nr(nr)).unwrap().1 {
+        What::File(_) => "file",
+        What::Folder(_) => "folder",
+        What::Link(_) => "link",
+        What::Special => "special",
+    });
+    let kinds: Vec<_> = kinds.collect();
+    let nodes = packed.tables.node(NodeNr::ROOT).unwrap().at() as usize;
 
-    let (mut heads, mut trees, mut same) = (0, 0, 0);
+    let (mut heads, mut trees) = (0, 0);
+    // The words that nobody looks at: whose, and which.
+    let mut unseen = BTreeSet::new();
     for at in (0..used.next_multiple_of(8)).step_by(8) {
         let word = packed.all[at..][..8].to_vec();
         let was: u64 = Cursor::new(&word).take().unwrap();
@@ -823,10 +833,12 @@ fn whatever_is_damaged_has_an_answer() {
         // All of it, and either half.
         let (low, high) = (0xffff_ffff, 0xffff_ffff << 32);
         let news = whole.flat_map(|is| [is, was & high | is & low, was & low | is << 32]);
+        let mut seen = false;
         for is in news.filter(|is| *is != was) {
             packed.all[at..][..8].copy_from_slice(bytes_of(&is));
             let Ok(tables) = Packed::look_at(&packed.all) else {
                 heads += 1;
+                seen = true;
                 continue;
             };
             packed.tables = tables;
@@ -846,17 +858,29 @@ fn whatever_is_damaged_has_an_answer() {
                     _ = packed.look_up(folder, name);
                 }
             }
-            match packed.tree() {
-                Err(_) => trees += 1,
-                Ok(tree) => same += usize::from(tree == right),
-            }
+            let tree = packed.tree();
+            trees += u32::from(tree.is_err());
+            seen |= tree.as_ref() != Ok(&right);
         }
         packed.all[at..][..8].copy_from_slice(&word);
+        if !seen {
+            let of = at.checked_sub(nodes).map(|at| at / size_of::<PackedNode>());
+            let whose = of.and_then(|nr| kinds.get(nr)).unwrap_or(&"no node");
+            unseen.insert((*whose, at.wrapping_sub(nodes) % size_of::<PackedNode>()));
+        }
     }
-    // The head has 11 words. In the tables, a wrong word is noticed or shows somewhere, unless nobody looks at it.
     assert!(heads > 11 * 20, "only {heads} heads were refused");
     assert!(trees > 1000, "only {trees} trees were damaged");
-    assert!(same < trees / 4, "{same} times nobody saw a difference");
+    // Only a folder has a name of its own, and a device has no bytes. Any other word is noticed or shows somewhere.
+    let (size, begins, own) = (16, 24, 40);
+    let nobodys = [
+        ("file", own),
+        ("link", own),
+        ("special", size),
+        ("special", begins),
+        ("special", own),
+    ];
+    assert_eq!(unseen, BTreeSet::from(nobodys));
 }
 
 /// What a tree can't be, and somebody makes a file of it all the same.

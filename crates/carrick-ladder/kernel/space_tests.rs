@@ -871,11 +871,16 @@ pub fn bytes_that_nobody_may_change(cx: &mut Cx) {
         }
         text
     };
+    /// As much as a kernel stack has room for.
+    const SOME: usize = PAGE / 8;
     let start = va(1 << 21);
+    let first_page = (start.get()..start.get() + PAGE as u64).step_by(SOME);
     for _ in 0..cx.rounds() {
         let space = Active::own(cx);
         map(cx, &space, Some(start), 3, WRITE).expect("room");
-        put(cx, &space, start.get(), &mut [0xff; PAGE / 8]).expect("it may be written");
+        for at in first_page.clone() {
+            put(cx, &space, at, &mut [0xff; SOME]).expect("it may be written");
+        }
         let child = shared_tests::fork(cx, &space);
 
         let skip = cx.below(PAGE);
@@ -892,15 +897,16 @@ pub fn bytes_that_nobody_may_change(cx: &mut Cx) {
             if past > 0 { Err(whole) } else { Ok(()) }
         );
 
-        let mut was = [0; 512];
-        for (nr, want) in TEXT[..whole].chunks(was.len()).enumerate() {
-            let (was, at) = (&mut was[..want.len()], at + (nr * was.len()) as u64);
-            get(cx, &space, at, was).expect("it's there");
+        let mut was = [0; SOME];
+        for (nr, want) in TEXT[..whole].chunks(SOME).enumerate() {
+            let was = &mut was[..want.len()];
+            get(cx, &space, at + (nr * SOME) as u64, was).expect("it's there");
             assert_eq!(was, want, "other bytes");
         }
-        let mut was = [0; PAGE / 8];
-        get(cx, &child, start.get(), &mut was).expect("it's there");
-        assert_eq!(was, [0xff; PAGE / 8], "the child's page");
+        for at in first_page.clone() {
+            get(cx, &child, at, &mut was).expect("it's there");
+            assert_eq!(was, [0xff; SOME], "the child's page");
+        }
         drop((child, space));
         cx.drain();
         cx.round_done();
