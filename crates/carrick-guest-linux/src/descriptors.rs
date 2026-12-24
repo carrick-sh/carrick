@@ -11,7 +11,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{StreamId, check, must, wrong};
+use carrick_wire::{StreamId, check, must, stop, wrong};
 use core::{iter, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
@@ -162,13 +162,20 @@ fn a_pipe(id: PipeId) -> FileInfo {
 }
 
 /// Close-on-exec belongs to the number, and not to the file.
-struct Descriptor<S: Sys> {
-    file: Ref<OpenFile<S>>,
-    closes: CloseOnExec,
+pub(crate) struct Descriptor<S: Sys> {
+    pub(crate) file: Ref<OpenFile<S>>,
+    pub(crate) closes: CloseOnExec,
 }
-type Room<S> = Vacant<Fd, Descriptor<S>, S>;
+/// What a number that isn't free stands for.
+enum Entry<S: Sys> {
+    Open(Descriptor<S>),
+    /// A call has it, and hasn't got its file yet. A program can't use the number, close it or cover it. But
+    /// close_range(2) can mark it for `execve` already, and its file is marked then.
+    Reserved(CloseOnExec),
+}
+type Room<S> = Vacant<Fd, Entry<S>, S>;
 struct Table<S: Sys> {
-    open: Map<Fd, Descriptor<S>, S>,
+    all: Map<Fd, Entry<S>, S>,
     /// Every number below this one is taken. So most searches for a free one begin at its end.
     taken_below: Fd,
 }
@@ -232,7 +239,75 @@ impl<S: Sys> Files<S> {
         numbers: Numbers,
         closes: CloseOnExec,
     ) -> Result<Fd, Errno> {
-        self.add(at, numbers, closes, |_| Ok(file))
+        self.add(at, numbers, |_| {
+            Ok(Entry::Open(Descriptor { file, closes }))
+        })
+    }
+    /// For a call that opens `N` new files at once, such as pipe2(2). It hears of EMFILE before it makes anything, and
+    /// while `make` works the numbers are nobody else's. `make` may copy to the program, wait, and fail. Then they are
+    /// free again, whatever the reason, so a call can't forget them. `at` finds the token in what `make` needs.
+    ///
+    /// Bare: a count of files.
+    #[cfg_attr(not(test), expect(dead_code, reason = "2.5: `pipe2` calls it"))]
+    pub(crate) fn open_new<'a, C, E: From<Errno>, const N: usize>(
+        &self,
+        cx: &mut C,
+        at: impl Fn(&mut C) -> &mut At<'a, Top>,
+        numbers: Numbers,
+        make: impl FnOnce(&mut C, [Fd; N]) -> Result<[Descriptor<S>; N], E>,
+    ) -> Result<(), E> {
+        let mut reserved = [None; N];
+        let mut all = Ok(());
+        for place in &mut reserved {
+            match self.reserve(at(cx), numbers) {
+                Ok(fd) => *place = Some(fd),
+                Err(why) => {
+                    all = Err(why.into());
+                    break;
+                }
+            }
+        }
+        let made = all.and_then(|()| {
+            let numbers = reserved.map(|fd| must(fd, "each has been reserved"));
+            make(cx, numbers)
+        });
+        match made {
+            Ok(files) => {
+                self.fill(at(cx), reserved.into_iter().flatten().zip(files));
+                Ok(())
+            }
+            Err(why) => {
+                if !wrong!(AReservedNumberIsLost) {
+                    self.give_back(at(cx), reserved.into_iter().flatten())
+                }
+                Err(why)
+            }
+        }
+    }
+    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, Errno> {
+        self.add(at, numbers, |_| Ok(Entry::Reserved(CloseOnExec(false))))
+    }
+    /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
+    fn fill(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = (Fd, Descriptor<S>)>) {
+        let mut all = all;
+        if wrong!(FillNeedsMemory) {
+            drop(must(Room::<S>::new(at).ok(), "there is memory for a file"))
+        }
+        if wrong!(FillsOneByOne) {
+            for one in all.by_ref() {
+                self.table.with(at, |table, _| table.fill(one))
+            }
+        }
+        self.table
+            .with(at, |table, _| all.for_each(|one| table.fill(one)))
+    }
+    fn give_back(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = Fd>) {
+        self.table.with(at, |table, _| {
+            for fd in all {
+                let reserved = matches!(table.take_out(fd), Some(Entry::Reserved(_)));
+                check(reserved, "only its owner gives it back")
+            }
+        })
     }
     /// The lowest free number for a file that has one: dup(2), and `F_DUPFD` in fcntl(2). EBADF comes before EMFILE.
     pub(crate) fn dup(
@@ -247,14 +322,16 @@ impl<S: Sys> Files<S> {
         } else {
             closes
         };
-        self.add(at, numbers, closes, |table| table.file(old))
+        self.add(at, numbers, |table| {
+            let file = table.file(old)?;
+            Ok(Entry::Open(Descriptor { file, closes }))
+        })
     }
     fn add(
         &self,
         at: &mut At<'_, Top>,
         numbers: Numbers,
-        closes: CloseOnExec,
-        file: impl FnOnce(&Table<S>) -> Result<Ref<OpenFile<S>>, Errno>,
+        entry: impl FnOnce(&Table<S>) -> Result<Entry<S>, Errno>,
     ) -> Result<Fd, Errno> {
         let early = if wrong!(NumberBeforeItsRoom) {
             self.table.with(at, |table, _| table.lowest_free(numbers))
@@ -264,17 +341,20 @@ impl<S: Sys> Files<S> {
         // The program's own mistakes come before a lack of memory.
         let room = Room::new(at);
         self.table.with(at, |table, _| {
-            let file = file(table)?;
+            let entry = entry(table)?;
             let free = early.or_else(|| table.lowest_free(numbers));
             let fd = free.ok_or(Errno::EMFILE)?;
             let room = room.map_err(no_memory)?;
-            let before = table.open.insert(room, fd, Descriptor { file, closes });
+            if wrong!(AReservationIsALook) && matches!(entry, Entry::Reserved(_)) {
+                return Ok(fd);
+            }
+            let before = table.all.insert(room, fd, entry);
             check(before.is_none(), "a free number has no file");
             Ok(fd)
         })
     }
     /// Gives a file this very number too, and closes what had it: dup2(2) and dup3(2). The same number twice changes
-    /// nothing, wherever the limit is.
+    /// nothing, wherever the limit is. EBUSY if a call has reserved the number and has no file for it yet.
     pub(crate) fn dup_over(
         &self,
         at: &mut At<'_, Top>,
@@ -300,8 +380,13 @@ impl<S: Sys> Files<S> {
             if !is_below(new, below) {
                 return Err(Errno::EBADF);
             }
+            let reserved = matches!(table.all.get(&new), Some(Entry::Reserved(_)));
+            if reserved && !wrong!(DupCoversAReservedNumber) {
+                return Err(Errno::EBUSY);
+            }
             let room = room.map_err(no_memory)?;
-            Ok(table.open.insert(room, new, Descriptor { file, closes }))
+            let entry = Entry::Open(Descriptor { file, closes });
+            Ok(table.all.insert(room, new, entry))
         })?;
         drop(before);
         Ok(new)
@@ -322,10 +407,8 @@ impl<S: Sys> Files<S> {
         at: &mut At<'_, H>,
         fd: Fd,
     ) -> Result<CloseOnExec, Errno> {
-        self.table.with(at, |table, _| {
-            let descriptor = table.open.get(&fd).ok_or(Errno::EBADF)?;
-            Ok(descriptor.closes)
-        })
+        self.table
+            .with(at, |table, _| Ok(table.descriptor(fd)?.closes))
     }
     /// `F_SETFD`
     pub(crate) fn set_closes_on_exec<H: Level>(
@@ -335,8 +418,7 @@ impl<S: Sys> Files<S> {
         closes: CloseOnExec,
     ) -> Result<(), Errno> {
         self.table.with(at, |table, _| {
-            let descriptor = table.open.get_mut(&fd).ok_or(Errno::EBADF)?;
-            descriptor.closes = closes;
+            table.descriptor_mut(fd).ok_or(Errno::EBADF)?.closes = closes;
             Ok(())
         })
     }
@@ -355,13 +437,19 @@ impl<S: Sys> Files<S> {
             }
             if !only_on_exec || wrong!(CloseRangeAlwaysCloses) {
                 drop(table.remove(fd))
-            } else if let Some(descriptor) = table.open.get_mut(&fd) {
-                descriptor.closes = CloseOnExec(true)
+            } else {
+                match table.all.get_mut(&fd) {
+                    Some(Entry::Open(Descriptor { closes, .. })) => *closes = CloseOnExec(true),
+                    Some(Entry::Reserved(closes)) if !wrong!(NobodyMarksAReservedNumber) => {
+                        *closes = CloseOnExec(true)
+                    }
+                    Some(Entry::Reserved(_)) | None => {}
+                }
             }
             ControlFlow::Continue(())
         })
     }
-    /// For each number that is open, from `first` up, in a hold of its own.
+    /// For each number that isn't free, from `first` up, in a hold of its own.
     fn walk<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -371,14 +459,15 @@ impl<S: Sys> Files<S> {
         let mut from = Some(first);
         while let Some(start) = from {
             from = self.table.with(at, |table, _| {
-                let (&fd, _) = table.open.starting_at(&start)?;
+                let (&fd, _) = table.all.starting_at(&start)?;
                 each(table, fd).is_continue().then(|| after(fd))?
             })
         }
     }
 
-    /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. Take it before
-    /// the child is committed, because it needs memory. If there is no child after all, drop it.
+    /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. A number
+    /// that is only reserved is free in the child. Take the copy before the child is committed, because it needs memory. If
+    /// there is no child after all, drop it.
     pub(crate) fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory> {
         let (mut torn, mut from) = (Table::new(), Some(Fd::STDIN));
         let mut rooms = Rooms::new();
@@ -391,7 +480,7 @@ impl<S: Sys> Files<S> {
         if in_steps {
             loop {
                 let next = self.table.with(at, |table, _| {
-                    let (&fd, Descriptor { file, closes }) = table.open.starting_at(&from?)?;
+                    let (fd, Descriptor { file, closes }) = table.each_from(from).next()?;
                     let (file, closes) = (file.clone(), *closes);
                     Some((fd, Descriptor { file, closes }))
                 });
@@ -399,7 +488,7 @@ impl<S: Sys> Files<S> {
                     return Ok(Files::of(torn));
                 };
                 let room = rooms.take().map_or_else(|| Room::new(at), Ok)?;
-                drop(torn.open.insert(room, fd, descriptor));
+                drop(torn.all.insert(room, fd, Entry::Open(descriptor)));
                 from = after(fd)
             }
         }
@@ -417,7 +506,7 @@ impl<S: Sys> Files<S> {
     #[cfg_attr(not(test), expect(dead_code, reason = "F5: `execve` calls it"))]
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
         self.walk(at, Fd::STDIN, |table, fd| {
-            let closes = table.open.get(&fd).is_some_and(|d| d.closes.0);
+            let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
             if closes && !wrong!(ExecClosesNothing) {
                 drop(table.remove(fd))
             }
@@ -484,27 +573,64 @@ impl<S: Sys> Rooms<S> {
 impl<S: Sys> Table<S> {
     const fn new() -> Table<S> {
         Table {
-            open: Map::new(),
+            all: Map::new(),
             taken_below: Fd::STDIN,
         }
     }
-    fn remove(&mut self, fd: Fd) -> Option<Descriptor<S>> {
-        let gone = self.open.remove(&fd)?;
+    /// If it's open.
+    fn remove(&mut self, fd: Fd) -> Option<Entry<S>> {
+        if self.descriptor(fd).is_err() && !wrong!(CloseTakesAReservedNumber) {
+            return None;
+        }
+        self.take_out(fd)
+    }
+    fn fill(&mut self, (fd, descriptor): (Fd, Descriptor<S>)) {
+        let entry = must(self.all.get_mut(&fd), "a reserved number stays");
+        let Entry::Reserved(CloseOnExec(marked)) = *entry else {
+            stop("only its owner fills a reserved number")
+        };
+        let Descriptor { file, closes } = descriptor;
+        let closes = CloseOnExec(closes.0 || marked);
+        *entry = Entry::Open(Descriptor { file, closes })
+    }
+    fn take_out(&mut self, fd: Fd) -> Option<Entry<S>> {
+        let gone = self.all.remove(&fd)?;
         if !wrong!(CloseHidesTheNumber) {
             self.taken_below = self.taken_below.min(fd)
         }
         Some(gone)
     }
     fn file(&self, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno> {
-        let descriptor = self.open.get(&fd).ok_or(Errno::EBADF)?;
-        Ok(descriptor.file.clone())
+        Ok(self.descriptor(fd)?.file.clone())
     }
+    fn descriptor(&self, fd: Fd) -> Result<&Descriptor<S>, Errno> {
+        match self.all.get(&fd) {
+            Some(Entry::Open(descriptor)) => Ok(descriptor),
+            Some(Entry::Reserved(_)) | None => Err(Errno::EBADF),
+        }
+    }
+    fn descriptor_mut(&mut self, fd: Fd) -> Option<&mut Descriptor<S>> {
+        match self.all.get_mut(&fd)? {
+            Entry::Open(descriptor) => Some(descriptor),
+            Entry::Reserved(_) => None,
+        }
+    }
+    /// Those that are open.
     fn each(&self) -> impl Iterator<Item = (Fd, &Descriptor<S>)> {
-        let mut from = Some(Fd::STDIN);
+        self.each_from(Some(Fd::STDIN))
+    }
+    fn each_from(&self, from: Option<Fd>) -> impl Iterator<Item = (Fd, &Descriptor<S>)> {
+        self.entries_from(from)
+            .filter_map(|(fd, entry)| match entry {
+                Entry::Open(descriptor) => Some((fd, descriptor)),
+                Entry::Reserved(_) => None,
+            })
+    }
+    fn entries_from(&self, mut from: Option<Fd>) -> impl Iterator<Item = (Fd, &Entry<S>)> {
         iter::from_fn(move || {
-            let (&fd, descriptor) = self.open.starting_at(&from?)?;
+            let (&fd, entry) = self.all.starting_at(&from?)?;
             from = after(fd);
-            Some((fd, descriptor))
+            Some((fd, entry))
         })
     }
     /// It walks up, one number after the other. If it starts where all are taken, it doesn't walk there again next time.
@@ -518,7 +644,7 @@ impl<S: Sys> Table<S> {
             if all_below {
                 self.taken_below = fd
             }
-            if self.open.get(&fd).is_none() {
+            if self.all.get(&fd).is_none() {
                 return Some(fd);
             }
             next = after(fd)
@@ -532,19 +658,26 @@ impl<S: Sys> Table<S> {
         if !enough {
             return Err(TooFewRooms { missing });
         }
-        let mut open = Map::new();
-        for (fd, Descriptor { file, closes }) in self.each() {
+        let (mut all, mut taken_below) = (Map::new(), self.taken_below);
+        for (fd, entry) in self.entries_from(Some(Fd::STDIN)) {
+            let Entry::Open(Descriptor { file, closes }) = entry else {
+                // Nobody has it in the copy.
+                if !wrong!(ACopyHidesWhatWasReserved) {
+                    taken_below = taken_below.min(fd)
+                }
+                continue;
+            };
             let room = rooms.take();
             if wrong!(CopyForgetsTheNewest) && room.is_none() {
                 break;
             }
             let room = must(room, "there is room for each of them");
             let (file, closes) = (file.clone(), *closes);
-            let before = open.insert(room, fd, Descriptor { file, closes });
+            let entry = Entry::Open(Descriptor { file, closes });
+            let before = all.insert(room, fd, entry);
             check(before.is_none(), "each number is there once");
         }
-        let taken_below = self.taken_below;
-        Ok(Table { open, taken_below })
+        Ok(Table { all, taken_below })
     }
 }
 
