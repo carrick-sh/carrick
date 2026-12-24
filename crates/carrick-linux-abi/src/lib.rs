@@ -54,7 +54,7 @@ pub use mapping::{
     Stretch,
 };
 pub use owner::{FileKind, Owner};
-pub use payload::{File, Payload, Told};
+pub use payload::{File, First, Payload, Told};
 pub use pid::{
     ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
     WaitOptions, WaitidOptions, WaitsFor, Whom,

@@ -732,7 +732,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 **Images as memory: yes.** Neither worry spoils it. *Page lifetime:* an image page is never written, counted or freed, so it has no lifetime. *16K hosts:* only the whole file has to line up, and it's padded to 2 MiB. The guest maps 4 KiB pieces of it as usual. It also saves a second copy of every image page in RAM.
 
-- *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
+- *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machines that use it, and `docs/linux.md` says how. Nobody inside a machine can.
 - *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. HVF still needs its row. If it refuses, we read the packed file into RAM, and nothing else changes.
 
 **Soft CPUs taking turns: no.** Both engines have a host thread for each CPU and run in parallel from the start. The owner decided that they count only then (section 7).

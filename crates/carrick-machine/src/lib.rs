@@ -149,8 +149,13 @@ pub enum CreateError {
 }
 #[derive(Debug)]
 pub enum MapError {
+    /// The file isn't whole blocks of 2 MiB, or it's empty.
+    NotWhole,
     /// The space kept for images is full.
-    NoRoom,
+    NoRoom {
+        /// How many bytes they can have together.
+        most: u64,
+    },
     Host(io::Error),
 }
 #[derive(Debug)]

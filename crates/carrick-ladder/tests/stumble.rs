@@ -157,6 +157,7 @@ impl Program {
     fn runs_in(&self, machine: &Machine) -> Result<Running, Error> {
         machine.run(LaunchSpec {
             payload: self.launch.payload.clone(),
+            image: self.launch.image.clone(),
             ..self.launch
         })
     }

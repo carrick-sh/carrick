@@ -223,7 +223,16 @@ image meant to have there, and nobody says so.
 If you pack a folder of the host with `Image::pack`, everything in it belongs to root, and files lose the
 bits that run them as their owner or its group. Pipes, sockets and devices in the folder are an error.
 
-A packed image may have 16 GiB, and all images of a machine together have no more than that.
+A packed image may have 16 GiB, and all images of a machine together have no more than that. A machine keeps
+each one until it ends, also if no program uses it any more, and one that is launched twice counts once.
+
+**Nobody may change a packed file while a machine uses it, or make it shorter.** Programs can't: for everything in
+the machine it can only be read. But whoever may write to the file on the host could. If its bytes change, every
+program of that image may find the new ones, at any moment. If it gets shorter, the machine may break when somebody
+reads what is gone, or the process that runs the machine may end with SIGBUS, with all its other machines. A Mac may
+also go on with the old bytes, so that nobody notices at first. `Image::pack` and `Image::of` write a file that has no
+name, so nobody else can open it. For one that you keep, see to it that only you can write to it. You may delete it at
+any time.
 
 ## Different on purpose
 
@@ -278,6 +287,9 @@ Nobody has chosen these for good. Don't rely on them.
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
 | **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
+| **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
+| **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
+| **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted

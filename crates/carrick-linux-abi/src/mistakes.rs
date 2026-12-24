@@ -1,5 +1,7 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A container's program begins at the root, whatever the image says.
+    TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
     LeftOverPasses => ["carrick-linux-abi a_file_with_something_left_over_is_refused"
         says "`read` has looked at each"];
