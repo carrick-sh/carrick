@@ -61,6 +61,8 @@ static TAKEN: Mutex<Option<Frames>> = Mutex::new(None);
 type Frames = Array<Counted<Fakes>, Fakes>;
 /// All that are free but for so many.
 fn takes_all_but(cx: &mut Cx<'_, Fakes>, left: usize) -> Frames {
+    // What somebody has just dropped comes back first.
+    drain_here::<Fakes>(&mut cx.at.lend());
     let mut hoard = Frames::new();
     hoard.reserve(&mut cx.at, RAM / PAGE).expect("room");
     while let Ok(frame) = Fakes::memory().frames.take(&mut cx.at) {
