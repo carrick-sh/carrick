@@ -6,7 +6,7 @@ use crate::{
     args::not_copied,
     arguments,
     linux::{Early, LinuxThread},
-    process,
+    process, signal,
     write::split,
 };
 use carrick_arch::Arch;
@@ -301,14 +301,14 @@ const PIECE: usize = 512;
 /// whole or not at all.
 pub(crate) fn getrandom<S: Sys>(
     cx: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
+    me: &LinuxThread<S>,
     args: GetrandomArgs,
 ) -> Result<ByteCount, Early> {
     let GetrandomArgs { to, flags } = args;
     flags.read()?;
     let to = to.read()?;
     let mut bytes = [0; PIECE];
-    let done = random_bytes(cx, to, &mut bytes);
+    let done = random_bytes(cx, me, to, &mut bytes);
     // The program's keys may be among the last ones. These writes are volatile, or the compiler would leave them out.
     Racy::of(&mut bytes).copy_from(&[0; PIECE]);
     done
@@ -318,6 +318,7 @@ pub(crate) fn getrandom<S: Sys>(
 /// Bare: random bytes, which mean nothing to us.
 fn random_bytes<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     mut rest: UserRange,
     bytes: &mut [u8; PIECE],
 ) -> Result<ByteCount, Early> {
@@ -343,7 +344,7 @@ fn random_bytes<S: Sys>(
         }
         // It can go on for 2 GiB, and nothing in it waits.
         if !rest.is_empty() && !wrong!(RandomNeverBreathes) {
-            cx.breathe().map_err(|_| Early::Dying)?
+            signal::breathe(cx, me)?
         }
     }
     Ok(ByteCount::capped(done))

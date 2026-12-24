@@ -98,6 +98,9 @@ where
 const AT: u64 = 0x40_0000;
 const OWN: u64 = AT + PAGE as u64;
 const FAR: u64 = 0x8000_0000;
+/// A buffer that no call fills in one go.
+const BUFFER: u64 = 0x4000_0000;
+const LONG: u64 = 16 * PAGE as u64;
 /// Where the test holds a child, first at one and then at the other. The file has nothing for that page, so the loader
 /// never comes there.
 const FIRST: u64 = OWN + PAGE as u64 / 2;
@@ -105,33 +108,42 @@ const SECOND: u64 = FIRST + 8;
 
 /// It begins at this step.
 fn program(steps: &[Step], begins: u64) -> Vec<u8> {
+    program_with(steps, begins, None)
+}
+/// The same, and it has this too.
+fn program_with(steps: &[Step], begins: u64, more: Option<Part>) -> Vec<u8> {
     let code = code(steps);
-    let part = |at, may, bytes| {
-        let len = PAGE;
-        Part {
-            at,
-            may,
-            bytes,
-            len,
-        }
-    };
-    let parts = [
+    let own = [
         part(AT, SegmentFlags::EXECUTE, &code[..]),
         part(OWN, SegmentFlags::WRITE, &[]),
         part(FAR, SegmentFlags::WRITE, &[7; PAGE]),
     ];
+    let parts: Vec<_> = own.into_iter().chain(more).collect();
     linux_program(Features::default(), &parts, AT + begins * Step::LEN)
+}
+/// A page.
+fn part(at: u64, may: SegmentFlags, bytes: &[u8]) -> Part<'_> {
+    let len = PAGE;
+    Part {
+        at,
+        may,
+        bytes,
+        len,
+    }
 }
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
+const GETRANDOM: u64 = 318;
 const KILL: u64 = 62;
 const FCNTL: u64 = 72;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
 const DUP3: u64 = 292;
 const SIGCHLD: u64 = 17;
+/// The first two may write a core file, so they count when a thread takes them.
+const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
 const SIGTERM: u64 = 15;
 
@@ -529,6 +541,69 @@ fn the_first_deadly_signal_counts() {
         let news = goes_through(all, begins, &order);
         let well = news.contains(&(1, EXITED));
         assert!(well, "the first signal that ends it says how: {news:?}")
+    })
+}
+/// A child sleeps until its own child ends, and nobody ends that one. Then SIGQUIT comes. That signal counts only when a thread
+/// takes it, so the wait has to end at once.
+#[test]
+fn a_signal_ends_a_wait_for_a_child() {
+    const LATER: u64 = SECOND + 8;
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let child = all.here();
+    all.forks(grandchild, 3);
+    all.waits(ANY, 3);
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    all.asks([KILL, 2, SIGQUIT], ().into());
+    all.waits_for_an_end(2, SIGQUIT);
+    all.comes_to(LATER);
+    // The orphan is the first process's now.
+    all.waits(ANY, 3);
+    all.ends();
+    alone("a_signal_ends_a_wait_for_a_child", || {
+        // The first process comes to the third place while its grandchild is still held at the first one.
+        let news = goes_through(all, begins, &[SECOND, LATER, FIRST]);
+        assert!(news.contains(&(1, EXITED)), "{news:?}")
+    })
+}
+/// A child wants many random bytes, and SIGQUIT comes in the middle. The call doesn't wait for anybody, so it has to look.
+#[test]
+fn a_signal_ends_a_long_getrandom() {
+    const WITHIN: u64 = BUFFER + PAGE as u64;
+    const LAST: u64 = BUFFER + LONG - 1;
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Call([GETRANDOM, BUFFER, LONG]));
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    all.asks([KILL, 2, SIGQUIT], ().into());
+    all.waits_for_an_end(2, SIGQUIT);
+    all.ends();
+    alone("a_signal_ends_a_long_getrandom", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [WITHIN, SECOND, LAST]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        let buffer = Part {
+            len: LONG as usize,
+            ..part(BUFFER, SegmentFlags::WRITE, &[])
+        };
+        let program = program_with(&all.0, begins.0, Some(buffer));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        for at in [SECOND, WITHIN] {
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(at)
+        }
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held(), [], "it went on to the end");
+        assert!(slow.news.contains(&(1, EXITED)), "{:?}", slow.news);
+        stop(host)
     })
 }
 /// Somebody kills a process that is in the middle of a fork: it has all but its child's kernel stack. So its commit refuses, and

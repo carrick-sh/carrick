@@ -10,7 +10,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
-use carrick_kernel::{Cx, Forked, Kill};
+use carrick_kernel::{Cx, Forked, Kill, Process, Thread};
 use carrick_linux_abi::{
     Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
 };
@@ -66,10 +66,13 @@ impl<S: Sys> Actions<S> {
 pub(crate) const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
-pub(crate) const UNTIL_A_SIGNAL: Until = Until {
-    deadline: None,
-    accept: Alerts::NONE.with(SIGNAL),
-};
+pub(crate) fn until_a_signal() -> Until {
+    let mut until = Until::default();
+    if !wrong!(AWaitThatHearsNothing) {
+        until.accept = Alerts::NONE.with(SIGNAL)
+    }
+    until
+}
 
 /// To whom a signal goes. A thread's own come before its process's: #4698, fact 7.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,30 +245,24 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn child_has_ended(&self, at: &mut At<'_, FamilyL>) {
         self.all.with(at, |all, _| all.child_has_ended())
     }
-    /// One of its container's programs sends it a signal, and `it` is what it runs on.
-    pub(crate) fn gets(
+    /// One of its container's programs sends it a signal, or it does so itself. These are its process and the thread.
+    fn gets<H: Level>(
         &self,
-        at: &mut At<'_, FamilyL>,
-        it: &Forked<S>,
+        at: &mut At<'_, H>,
+        (process, thread): (&Process<S>, &Thread<S>),
         signal: Signal,
         to: To,
     ) -> Result<(), Unwritten> {
-        self.all.with(at, |all, at| match all.gets(signal, to) {
-            Now::Nothing => Ok(()),
-            // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
-            Now::Ends(_) if wrong!(EverySignalIsSigkill) => {
-                it.process.end(at, Kill::Asked);
-                Ok(())
+        self.all.with(at, |all, at| {
+            match all.gets(signal, to) {
+                Now::Nothing => {}
+                // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
+                Now::Ends(_) if wrong!(EverySignalIsSigkill) => process.end(at, Kill::Asked),
+                Now::Ends(signal) => process.end_as(at, Status::Signalled(signal).into()),
+                Now::TakeIt => thread.post(at, SIGNAL),
+                Now::Stops => return Err(Unwritten),
             }
-            Now::Ends(signal) => {
-                it.process.end_as(at, Status::Signalled(signal).into());
-                Ok(())
-            }
-            Now::TakeIt => {
-                it.thread.post(at, SIGNAL);
-                Ok(())
-            }
-            Now::Stops => Err(Unwritten),
+            Ok(())
         })
     }
 }
@@ -298,6 +295,39 @@ pub(crate) fn ended<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: Ended)
         }
         Ended::TimedOut => stop("no call has a time limit yet"),
     }
+}
+
+/// A call that may go on for long and doesn't wait gives way here, and hears what would end a wait.
+pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
+    cx.breathe()?;
+    if !wrong!(LongCallIsDeafToSignals) && cx.me.word().take_attention() != Alerts::NONE {
+        look(cx, me);
+        cx.me.word().alive()?
+    }
+    Ok(())
+}
+/// The program has made a mistake, and the CPU says so. Its signal ends the process, whether that ignores it, holds it back or is
+/// process 1 (#4698, fact 19). A handler would run instead if nothing held the signal back, and nobody has written that.
+pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
+    let has_a_handler = me.signals().all.with(&mut cx.at, |all, _| {
+        let handler = all.actions.of(signal).handler;
+        !all.held_back.has(signal) && handler != SigAction::DEFAULT && handler != SigAction::IGNORE
+    });
+    if has_a_handler {
+        S::count(Count::UnknownCall)
+    }
+    cx.end_process(Status::Signalled(signal).into())
+}
+/// What a write answers when nobody can read what it writes any more: pipe(7). The thread gets SIGPIPE, and if it lives on, EPIPE.
+pub(crate) fn nobody_reads<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
+    if !wrong!(NobodyHearsOfABrokenPipe) {
+        let it = (&**cx.process(), &**cx.thread());
+        let sent = me
+            .signals()
+            .gets(&mut cx.at, it, Signal::SIGPIPE, To::Thread);
+        must(sent.ok(), "SIGPIPE stops nobody")
+    }
+    Errno::EPIPE.into()
 }
 
 /// What a thread has said that nobody else ever asks for. A child begins with a copy, and so does a thread that has a stack of its
@@ -357,7 +387,7 @@ fn send<S: Sys>(
     to: To,
 ) -> Result<(), Early> {
     let tell = |at: &mut At<'_, FamilyL>, all: &OfProcess<S>, it: &Forked<S>| match signal {
-        Ok(Some(signal)) => all.gets(at, it, signal, to),
+        Ok(Some(signal)) => all.gets(at, (&it.process, &it.thread), signal, to),
         Ok(None) | Err(_) => Ok(()),
     };
     let member = &me.process.family.member;

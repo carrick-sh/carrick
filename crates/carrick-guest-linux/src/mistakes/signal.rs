@@ -7,6 +7,10 @@ carrick_wire::mistakes! {
         "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
     /// A process ignores a signal that waits, and later that one still ends it.
     AnIgnoredOneStillWaits => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    /// A thread sleeps in a call, and a signal that should end that doesn't wake it.
+    AWaitThatHearsNothing => ["carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place"];
+    /// A call goes on for long without waiting, and never looks whether a signal has come.
+    LongCallIsDeafToSignals => ["carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end"];
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
     UnblockDoesntLook => [
         "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",

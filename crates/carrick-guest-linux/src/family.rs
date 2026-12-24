@@ -412,7 +412,7 @@ impl<S: Sys> Member<S> {
         me: &Current<'_, S>,
         who: Who,
     ) -> Result<Got, Ended> {
-        let got = self.children.wait(at, me, who, signal::UNTIL_A_SIGNAL)?;
+        let got = self.children.wait(at, me, who, signal::until_a_signal())?;
         if let Got::Child(pid, _) = got
             && !wrong!(NumberStaysTaken)
         {

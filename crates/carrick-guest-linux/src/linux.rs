@@ -207,10 +207,8 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)
     }
-    /// The program can't handle a signal before slice 5. So each does what it does to a program that has said
-    /// nothing about it, and all of these end it: signal(7).
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        cx.end_process(Status::Signalled(signal(t)).into())
+        signal::by_mistake(cx, self, signal(t))
     }
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
         signal::look(cx, self)

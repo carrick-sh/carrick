@@ -9,7 +9,7 @@ use crate::{
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
     pieces_of_writev,
-    signal::{UNTIL_A_SIGNAL, ended},
+    signal::{ended, nobody_reads, until_a_signal},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
@@ -106,7 +106,7 @@ fn send_all<S: Sys>(
         What::Stream(to) => to,
     };
     let waits = !file.flags(&mut cx.at).nonblocking || wrong!(NonblockingWaits);
-    let until = waits.then_some(UNTIL_A_SIGNAL);
+    let until = waits.then(until_a_signal);
     let (mut left, mut buffer) = (len, None);
     while left > 0 {
         let some = left.min(PIECE);
@@ -195,8 +195,7 @@ fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> Ear
             cx.process().end(&mut cx.at, Kill::OutOfMemory);
             Early::Dying
         }
-        // Linux sends SIGPIPE too. Slice 5 brings signals.
-        StreamEnd::Host(HostError::Closed) => Errno::EPIPE.into(),
+        StreamEnd::Host(HostError::Closed) => nobody_reads(cx, me),
         StreamEnd::Host(
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,
         ) => Errno::EIO.into(),
