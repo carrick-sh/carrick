@@ -292,15 +292,11 @@ pub fn odd_code(n: usize, slot: &mut [u8; ODD_SLOT]) -> usize {
 }
 /// Whether an [`odd_code`] is `MRS` or `MSR` with a register that no program may use. The register's number says so: `op1`
 /// is 3 for all that EL0 may ever have (Arm, "op0==0b10" and "op0==0b11" in "System register encoding").
-///
-/// The CPU's description of itself is left out for now: the soft CPU answers a program that reads it (#4808 ends that).
 pub fn odd_is_the_kernels(n: usize) -> bool {
     let word = odd_word(n);
-    let field = |from: u32, bits: u32| word >> from & ((1 << bits) - 1);
     let names_a_register = word & 0xffd0_0000 == SYSTEM | 1 << 20;
-    let [op1, crn, reads] = [field(16, 3), field(12, 4), field(21, 1)];
-    let describes_the_cpu = word >> 19 & 1 == 1 && op1 == 0 && crn == 0 && reads == 1;
-    names_a_register && op1 != 3 && !describes_the_cpu
+    let op1 = word >> 16 & 7;
+    names_a_register && op1 != 3
 }
 fn odd_word(mut n: usize) -> u32 {
     if n < 2 * SYSTEM_WHICH {
