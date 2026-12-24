@@ -95,13 +95,23 @@ impl GuestRam {
         // its bytes.
         Ok(unsafe { Racy::new(self.host.add(skip), len) })
     }
-    /// `listener` hears of every write of the host from now on. A soft CPU keeps translations of the guest's code, so
-    /// it has to know. Only one can listen.
+    /// `listener` hears of every write of the host from now on: on the thread that wrote, once the bytes are there. A
+    /// soft CPU keeps translations of the guest's code, so it has to know. On hardware nobody listens.
+    ///
+    /// - Call it before anybody writes, or it misses something.
+    /// - It returns only once no CPU runs what was there before. [`wrote`](GuestRam::wrote) returns then, and whoever
+    ///   waits for the bytes goes on. Two may write at once, and then it runs on both threads.
+    /// - It must not own this RAM. The RAM owns it, so neither would ever be freed.
+    ///
+    /// # Panics
+    /// Panics if somebody listens already.
     pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static) {
         let first = self.listener.set(Box::new(listener)).is_ok();
+        let first = first || wrong!(ASecondOneHearsNothing);
         assert!(first, "somebody listens to this RAM already");
     }
-    /// Call it after every write, for [`GuestRam::listen`].
+    /// Call it after every write, and before you tell anybody of the bytes. When it returns, no soft CPU runs what was
+    /// there before: see [`listen`](GuestRam::listen).
     pub fn wrote(&self, at: Gpa, len: u64) {
         debug_assert!(
             self.bytes(at, len).is_ok(),
@@ -109,7 +119,9 @@ impl GuestRam {
             self.base,
             self.len
         );
-        if let Some(listener) = self.listener.get() {
+        if let Some(listener) = self.listener.get()
+            && !wrong!(WroteTellsNobody)
+        {
             listener(at, len);
         }
     }
@@ -327,7 +339,12 @@ impl Images {
     pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]> {
         let mapped = (self.mapped.read()).expect("a hypervisor call doesn't panic");
         let mut skip = at.0.checked_sub(self.base.0)?;
-        for image in mapped.iter() {
+        let first = if wrong!(OnlyTheFirstImage) {
+            1
+        } else {
+            mapped.len()
+        };
+        for image in mapped.iter().take(first) {
             let size = image.len as u64;
             if skip < size {
                 let len = usize::try_from(len).ok()?;

@@ -253,7 +253,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
-**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So `GuestRam::wrote` tells whoever asked with `GuestRam::tell`: the soft engine, once, from its `create`. On hardware nobody asks. *(1.7b)*
+**A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`, and `GuestRam::wrote` calls it on the thread that wrote. On hardware nobody listens. The listener is a function, and it holds only the engine's list of pages with code. It was to be a trait and a weak reference to the whole engine, because the engine holds the memory, and a strong one would have kept both for ever. The list doesn't hold the memory, so it needs neither. The soft CPU also looks into the images by itself, with `Images::bytes`. *(1.7b)*
 
 **A write to an image stops the machine.** The kernel never maps one writable, so it's a kernel bug. KVM reports it as a write to a device and would carry on past the instruction, so the adapter must return `Stop::Broken` or the write vanishes silently.
 
@@ -316,7 +316,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
 | `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
 | `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
-| `GuestRam::wrote` | Called before the answer goes out. When it returns, no soft CPU still runs what was there before |
+| `GuestRam::wrote` | Called before the answer goes out. It returns when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
 
 ### 4.4 Waiting (`carrick-sync`)
 
