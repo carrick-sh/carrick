@@ -15,53 +15,54 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 6] = [
+pub const RUN: [TestFile; 9] = [
     ladder("linux"),
     ladder("kernel"),
     ladder("kernel_idle_check"),
+    ladder("kernel_threads"),
     ladder("line"),
+    ladder("load"),
     ladder("memory"),
+    TestFile {
+        package: "carrick",
+        name: "machine",
+    },
     TestFile {
         package: "carrick-bare",
         name: "arm64",
     },
 ];
 
-/// At least one test in them takes longer than it may, and why. Only a Mac runs them on arm64 until then. This list may
-/// get shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 10] = [
-    (ladder("children"), "nobody has tried it there"),
+/// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
+/// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
+/// shorter, never longer.
+pub const NOT_YET: [(TestFile, &str); 7] = [
+    (
+        ladder("children"),
+        "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
+    ),
     (
         ladder("code"),
-        "a page that is mapped just now takes too long",
+        "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
     ),
     (
         ladder("kernel_family"),
-        "a container that ends beside a fork takes too long",
+        "`a_container_ends_as_a_process_forks`. Nobody has looked why",
     ),
     (
         ladder("kernel_programs"),
-        "a program that computes for 0.1 s on a real CPU takes seconds",
-    ),
-    (
-        ladder("kernel_threads"),
-        "two threads that pass a token leave translated code at each call",
+        "`a_call_sets_a_time` counts to 537 million 20 times, and two others start thousands of programs",
     ),
     (
         ladder("ladder"),
-        "a storm of calls leaves translated code at each one",
+        "six tests with millions of calls didn't get to run, and each call leaves translated code",
     ),
-    (ladder("load"), "each round maps a whole program anew"),
     (
         ladder("shared"),
-        "each round flushes the pages that a fork shares",
+        "it takes minutes: each fork flushes the pages that it shares, and each flush stops every CPU",
     ),
-    (ladder("space"), "each round flushes a whole address space"),
     (
-        TestFile {
-            package: "carrick",
-            name: "machine",
-        },
-        "not all of it had a turn",
+        ladder("space"),
+        "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
     ),
 ];
