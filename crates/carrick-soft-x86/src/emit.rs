@@ -7,6 +7,7 @@ use iced_x86::{
     OpAccess, OpKind, Register,
 };
 
+use crate::address::on_stack;
 use crate::block::{BlockExit, PlannedBlock};
 use crate::context::{
     CTX_ACTIVE_INSNS_LEN_OFF, CTX_ACTIVE_INSNS_PTR_OFF, CTX_BLOCK_START_VA_OFF,
@@ -16,7 +17,7 @@ use crate::context::{
     CTX_PROBE_SPILL1_OFF, CTX_RIP_OFF, CTX_SAVED_LAHF_OFF, CTX_SLOW_PATH_FN_OFF, CTX_TLB_READ_OFF,
     CTX_TLB_TAG_BITS_OFF, CTX_TLB_WRITE_OFF, CTX_VIRT_SPILL0_OFF, CTX_VIRT_SPILL1_OFF,
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_EXCEPTION, EXIT_REASON_SENSITIVE,
-    EXIT_REASON_SYSCALL, LINE, pack_slow_path_meta,
+    EXIT_REASON_SYSCALL, LINE, META_ON_STACK, pack_slow_path_meta,
 };
 use crate::decode::{
     CflowKind, gpr_index, is_fp_arithmetic, is_locked, is_memory_kind, supported_body,
@@ -638,7 +639,7 @@ fn emit_mem_insn_storing(
         access_code,
         align16,
         locked,
-    );
+    ) | if on_stack(insn) { META_ON_STACK } else { 0 };
 
     emit_mov_r15_disp32_from_gpr(code, CTX_PROBE_SPILL0_OFF as i32, 0);
     emit_mov_r15_disp32_from_gpr(code, CTX_PROBE_SPILL1_OFF as i32, 1);

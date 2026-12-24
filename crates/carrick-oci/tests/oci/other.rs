@@ -62,9 +62,14 @@ impl Other {
         }
     }
     /// With the signal that nobody can catch.
-    pub fn kill(mut self) {
-        self.it.kill().unwrap();
-        self.it.wait().unwrap();
+    pub fn kill(self) {}
+}
+impl Drop for Other {
+    /// Also when the test fails. Otherwise that process would fail too, and write into the middle of what this one says.
+    fn drop(&mut self) {
+        // It may have ended by itself.
+        let _ = self.it.kill();
+        let _ = self.it.wait();
     }
 }
 /// In that process: the folder of its store. In every other one there is none.

@@ -34,6 +34,7 @@ macro_rules! cases { ($($name:ident = $test:expr;)*) => { $(
 )* } }
 
 type File = Ref<OpenFile<Fake>>;
+const PAGES: usize = PipeSize::FIRST.pages();
 const FULL: usize = PAGES * PAGE;
 /// More than a pipe holds.
 const PROGRAMS: usize = 24;
@@ -101,14 +102,20 @@ impl Program<'_, '_> {
             panic!("not a writing end")
         };
         let mut from = Transfer::new(self.space, range);
-        said(end.write(self.at, self.me, &mut from, until))
+        let mut done = 0;
+        loop {
+            let sent = end.write(self.at, self.me, &mut from, &mut done, |_| until);
+            if let Some(sent) = sent.transpose() {
+                return said(sent);
+            }
+        }
     }
     fn read_to(&mut self, from: &File, range: UserRange, until: Option<Until>) -> Said {
         let What::Reading(end) = from.what() else {
             panic!("not a reading end")
         };
         let mut to = Transfer::new(self.space, range);
-        said(end.read(self.at, self.me, &mut to, until))
+        said(end.read(self.at, self.me, &mut to, |_| until))
     }
     fn read(&mut self, from: &File, most: usize, until: Option<Until>) -> Result<Vec<u8>, Said> {
         let range = self.range(0, most);

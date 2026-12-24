@@ -404,8 +404,13 @@ fn place(va: UserVa) -> usize {
 struct NewBlock<S: Sys>(Vacant<BlockNr, Block<S>, S>, Block<S>);
 impl<S: Sys> NewBlock<S> {
     fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
-        let block = Block(S::memory().frames.take(at)?);
-        Ok(NewBlock(Vacant::new(at)?, block))
+        // The frame comes last. So if either is missing, no frame was taken for nothing.
+        if wrong!(ABlocksFrameComesFirst) {
+            let block = Block(S::memory().frames.take(at)?);
+            return Ok(NewBlock(Vacant::new(at)?, block));
+        }
+        let vacant = Vacant::new(at)?;
+        Ok(NewBlock(vacant, Block(S::memory().frames.take(at)?)))
     }
 }
 impl<S: Sys> Block<S> {
@@ -1016,6 +1021,9 @@ impl<S: Sys> Space<S> {
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, AccessError> {
         let mut has = Supplies::none();
+        if wrong!(AFrameJustInCase) {
+            has.page = Some(S::memory().frames.take(at)?)
+        }
         loop {
             if wrong!(BreaksBesideAnother) && matches!(access, Access::Write) {
                 // It has its frame before the first look. Otherwise it would have to wait for the list alone to hear that it
@@ -1157,11 +1165,25 @@ struct Needs {
     block: bool,
     tables: Missing,
 }
-/// Memory for a repair, taken while nothing is held. What is left over goes back.
+/// Memory for a repair, taken while nothing is held. What is left over goes back, and is counted.
+///
+/// Something is left over if somebody else was faster: a thread of the same program has repaired the page, or the only
+/// other one who had it has made a copy and let go. Nobody can know that before, because each space has a lock of its own.
 struct Supplies<S: Sys> {
     page: Option<Counted<S>>,
     block: Option<NewBlock<S>>,
     tables: Spare<S>,
+}
+impl<S: Sys> Drop for Supplies<S> {
+    fn drop(&mut self) {
+        if wrong!(UnusedIsntCounted) {
+            return;
+        }
+        let one = usize::from(self.page.is_some()) + usize::from(self.block.is_some());
+        for _ in 0..one + self.tables.left() {
+            S::count(Count::FrameUnused)
+        }
+    }
 }
 impl<S: Sys> Supplies<S> {
     const fn none() -> Supplies<S> {
@@ -1193,7 +1215,7 @@ impl<S: Sys> Supplies<S> {
             self.block = Some(block?)
         }
         if !self.tables.covers(needs.tables) {
-            self.tables = Spare::new(at, needs.tables)?
+            self.tables.fill(at, needs.tables)?
         }
         Ok(())
     }

@@ -23,6 +23,8 @@
 )]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod address;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod apic;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod avx;
@@ -80,7 +82,7 @@ pub use apic::{
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use block::{BlockExit, BlockFetchFault, MAX_INSN_BYTES, PlannedBlock, plan_block_from_memory};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use cflow::{compute_effective_va, eval_cc, resolve_cflow};
+pub use cflow::{eval_cc, resolve_cflow};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use context::{
     AdmitRefused, DescriptorTablePtr, FxsaveArea, HostAccess, SoftCpuContext, SoftSegment,

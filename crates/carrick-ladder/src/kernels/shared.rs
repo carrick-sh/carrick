@@ -20,6 +20,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_reader_never_sees_the_old_page"),
     each_cpu("an_old_page_goes_after_the_flush"),
     each_cpu("parent_and_child_write_at_once"),
+    each_cpu("whoever_writes_first_copies"),
     each_cpu("a_fork_beside_a_copy"),
     each_cpu("a_copy_finds_what_another_cpu_has_mapped"),
     each_cpu("a_child_touches_what_its_parent_never_had"),

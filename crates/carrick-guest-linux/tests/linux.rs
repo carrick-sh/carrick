@@ -2,7 +2,7 @@
 //! on arm64 in `native-arm64`.
 #![cfg(target_os = "linux")]
 use carrick_arch::{PAGE, UserRegs, UserVa};
-use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
+use carrick_guest_linux::{Arg, LinuxRegs, pieces_of};
 #[cfg(target_arch = "aarch64")]
 use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
@@ -138,9 +138,16 @@ fn linux_counts_records_as_we_do() {
                 len: Word::from(1),
             });
             let got = arg(at).pieces(arg(count));
-            let got = ours(got.map(|all| all.len() / size_of::<Iovec>()));
+            let got = got.map(|all| all.len() / size_of::<Iovec>());
             let says = linux(host::SYS_WRITEV, [fd, at, count]);
-            assert_eq!(says, got, "{count:#x} pieces at {at:#x}");
+            assert_eq!(says, ours(got), "{count:#x} pieces at {at:#x}");
+            // `/dev/null` has nothing to read, so all that is left are the errors.
+            let says = linux(host::SYS_READV, [fd, at, count]);
+            assert_eq!(
+                says,
+                ours(got.map(|_| 0)),
+                "{count:#x} pieces to read at {at:#x}"
+            );
 
             room.fill(PollFd {
                 fd: Fd::new(fd).unwrap().into(),
@@ -257,9 +264,11 @@ fn linux_reads_the_pieces_as_we_do() {
             len: Word::from(len),
         };
         let all: Vec<_> = list.iter().map(of).collect();
-        let got = pieces_of_writev(&all).map(|parts| parts.map(|part| part.len()).sum());
+        let got = pieces_of(&all).map(|parts| parts.map(|part| part.len()).sum());
         let place = all.as_ptr().expose_provenance() as u64;
         let says = linux(host::SYS_WRITEV, [fd, place, all.len() as u64]);
         assert_eq!(says, ours(got), "{list:x?}");
+        let says = linux(host::SYS_READV, [fd, place, all.len() as u64]);
+        assert_eq!(says, ours(got.map(|_| 0)), "to read: {list:x?}");
     }
 }
