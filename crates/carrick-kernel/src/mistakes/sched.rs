@@ -122,6 +122,12 @@ carrick_wire::mistakes! {
     /// Two CPUs have been woken. One has a thread now, and nobody counts on the other one any more.
     OneArrivalIsAll => ["carrick-kernel sched::tests::a_kill_needs_no_cpu_while_another_one_comes"
         says "one CPU still comes"];
+    /// Somebody asks what is out, and nobody looks whether another CPU is in the middle of something.
+    CountsBesideAnother => ["carrick-kernel sched::tests::a_cpu_is_alone_once_all_others_sleep"
+        says "CPU 1 is awake"];
+    /// The same, for a thread that waits for a CPU, and may be in the middle of something too.
+    CountsBeforeAnother => ["carrick-kernel sched::tests::a_cpu_is_alone_once_all_others_sleep"
+        says "a thread waits for the only CPU"];
     /// A CPU has been woken and has a thread now. The others still count on it.
     StaysOnItsWay => [
         "carrick-ladder a_program_kills_another_one"

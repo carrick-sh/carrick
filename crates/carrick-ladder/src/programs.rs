@@ -199,6 +199,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_meets",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_counts",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
@@ -242,6 +246,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("descriptors"),
     linux("pages"),
     linux("sleepers"),
+    linux("ends"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -409,6 +414,11 @@ const SLICE_2: &[Case] = &[
     Case::plain("descriptors"),
     Case::plain("pages"),
     Case::plain("sleepers"),
+    Case {
+        name: "ends-exit",
+        args: &["exit", "2000"],
+        ..Case::plain("ends")
+    },
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

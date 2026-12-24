@@ -202,6 +202,11 @@ impl<S: Sys> Census<S> {
             program.process.end(at, why)
         }
     }
+    /// Under a mistake: the launch has made this one.
+    #[cfg(carrick_planted)]
+    pub(crate) fn is_the_first(&self, member: &Thread<S>) -> bool {
+        self.first == First::Is(member.id())
+    }
     fn is_empty(&self) -> bool {
         self.all.starting_at(&ThreadId(0)).is_none()
     }

@@ -1,6 +1,6 @@
 //! Looks at every waiter while all CPUs are idle, and names what should have run.
 #![deny(clippy::todo)]
-use crate::{AllIdle, Channel, Container, job::Job};
+use crate::{AllIdle, Channel, Container, boot::Checks, job::Job};
 use carrick_arch::{Arch, CpuId, StackUse};
 use carrick_mem::Sys;
 use carrick_sync::Waits;
@@ -72,6 +72,7 @@ impl Display for StallReport {
 /// finds is in the report. What it can't see is in `core.md` 3.8.
 pub(crate) fn audit<S: Sys>(
     idle: &mut AllIdle<'_, S>,
+    checks: &Checks<S>,
     mut cpus: impl Iterator<Item = CpuId>,
 ) -> Result<(), Finding> {
     let kernel = idle.kernel;
@@ -79,7 +80,7 @@ pub(crate) fn audit<S: Sys>(
     let mut have_one = 0;
     idle.each(kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
-        let has_stack = (kernel.sched.has_stack)(thread.seat());
+        let has_stack = (checks.has_stack)(thread.seat());
         have_one += usize::from(has_stack);
         // Its first thread has a process's number in the container, and slice 2 has no others.
         let is_committed = (thread.program.as_ref())
@@ -91,7 +92,7 @@ pub(crate) fn audit<S: Sys>(
             // Or it's a child that its parent hasn't committed yet, and then nobody may queue it.
             Waits::No
                 if has_stack
-                    && ((kernel.sched.is_started)(thread.seat())
+                    && ((checks.is_started)(thread.seat())
                         || is_committed
                         || wrong!(UncommittedIsLost)) =>
             {

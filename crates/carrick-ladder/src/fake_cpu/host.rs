@@ -9,8 +9,8 @@ use super::{Machine, Power, Setup, book::Book, here, machine, place, threads};
 use carrick_arch::*;
 use carrick_machine::{counts, crashes};
 use carrick_wire::{
-    BootRecord, Command, Count, CpuRings, HostError, Reply, Request, Slot, SlotId, SlotTable, Span,
-    bytes_of,
+    BootRecord, Command, Count, CpuRings, HostError, Out, Reply, Request, Slot, SlotId, SlotTable,
+    Span, bytes_of,
 };
 use std::{
     collections::VecDeque,
@@ -223,15 +223,10 @@ impl Host {
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())
     }
-    /// How many frames, pieces of the heap and kernel stacks the kernel has now. Exact while it sleeps.
-    pub fn out(&self) -> [u64; 3] {
+    /// What the kernel has in use now. Exact while it sleeps.
+    pub fn out(&self) -> Out {
         let counts = self.counts();
-        [
-            (Count::FrameOut, Count::FrameBack),
-            (Count::PieceOut, Count::PieceBack),
-            (Count::StackOut, Count::StackBack),
-        ]
-        .map(|(out, back)| counts[out as usize] - counts[back as usize])
+        Out::of(|what| counts[what as usize]).expect("more came back than was out")
     }
     /// Waits until every CPU has halted, and wants each to be content, and nothing to be left of any program.
     pub fn wait_for_the_end(self) {
@@ -250,7 +245,8 @@ impl Host {
         drop(power);
         let left = self.out();
         assert_eq!(
-            left, [0; 3],
+            left,
+            Out::NOTHING,
             "frames, pieces of the heap and kernel stacks never came back"
         )
     }
