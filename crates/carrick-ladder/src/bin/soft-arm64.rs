@@ -1,6 +1,6 @@
 //! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
 //! `soft_arm64.rs` says which. GitHub's Arm machines call it, each with the number of its part. Without one it runs all.
-use carrick_ladder::soft_arm64::{LIBRARIES, NOT_YET, RUN, TestFile};
+use carrick_ladder::soft_arm64::{LIBRARIES, RUN, TestFile};
 use std::{
     env,
     io::{BufRead, BufReader},
@@ -38,10 +38,6 @@ fn main() -> ExitCode {
         lines.push(format!("{package} {name}: {said}, {:.1?}", start.elapsed()));
     }
     println!("\nWith building:\n{}", lines.join("\n"));
-    println!("\nNot here yet:");
-    for (TestFile { package, name }, why) in NOT_YET {
-        println!("{package} {name}: {why}");
-    }
     if good {
         ExitCode::SUCCESS
     } else {

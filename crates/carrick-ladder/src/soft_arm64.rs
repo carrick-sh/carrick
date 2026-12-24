@@ -34,22 +34,20 @@ pub const RUN: [&[TestFile]; 4] = [
         },
     ],
     &[ladder("linux"), ladder("shared")],
-    &[ladder("kernel_threads"), ladder("line"), ladder("space")],
+    &[
+        ladder("code"),
+        ladder("kernel_threads"),
+        ladder("line"),
+        ladder("space"),
+    ],
     &[ladder("children"), ladder("kernel_programs")],
 ];
 
 /// The packages whose unit tests start a machine too. They all pass there, in the first part.
 pub const LIBRARIES: [&str; 1] = ["carrick"];
 
-/// At least one test in them takes minutes on GitHub's Arm machine, and this says which. None gave a wrong answer. Until
-/// they are done sooner, only a Mac runs these files on arm64. This list may get shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 1] = [(
-    ladder("code"),
-    "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
-)];
-
-/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
-/// above.
+/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on
+/// the one above.
 pub const NO_MACHINE: [TestFile; 25] = [
     TestFile {
         package: "carrick-bare",

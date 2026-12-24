@@ -1,6 +1,6 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
-use carrick_ladder::soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile};
+use carrick_ladder::soft_arm64::{NO_MACHINE, RUN, TestFile};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
@@ -29,8 +29,7 @@ fn files() -> Vec<(TestFile, String)> {
 
 #[test]
 fn each_file_is_on_one_list() {
-    let not_yet = NOT_YET.map(|(file, _)| file);
-    let listed = [&RUN.concat()[..], &not_yet, &NO_MACHINE].concat();
+    let listed = [&RUN.concat()[..], &NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
     let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
