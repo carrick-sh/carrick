@@ -14,59 +14,39 @@ const fn ladder(name: &'static str) -> TestFile {
     }
 }
 
-/// Every test in them passes there.
-pub const RUN: [TestFile; 11] = [
-    ladder("linux"),
-    ladder("copies"),
-    ladder("kernel"),
-    ladder("kernel_family"),
-    ladder("kernel_idle_check"),
-    ladder("kernel_threads"),
-    ladder("line"),
-    ladder("load"),
-    ladder("memory"),
-    TestFile {
-        package: "carrick",
-        name: "machine",
-    },
-    TestFile {
-        package: "carrick-bare",
-        name: "arm64",
-    },
+/// Every test in them passes there. All of them take 20 minutes, so GitHub gives each part a machine of its own.
+pub const RUN: [&[TestFile]; 4] = [
+    &[
+        ladder("copies"),
+        ladder("kernel"),
+        ladder("kernel_family"),
+        ladder("kernel_idle_check"),
+        ladder("ladder"),
+        ladder("load"),
+        ladder("memory"),
+        TestFile {
+            package: "carrick",
+            name: "machine",
+        },
+        TestFile {
+            package: "carrick-bare",
+            name: "arm64",
+        },
+    ],
+    &[ladder("linux"), ladder("shared")],
+    &[ladder("kernel_threads"), ladder("line"), ladder("space")],
+    &[ladder("children"), ladder("kernel_programs")],
 ];
 
-/// The packages whose unit tests start a machine too. They all pass there.
+/// The packages whose unit tests start a machine too. They all pass there, in the first part.
 pub const LIBRARIES: [&str; 1] = ["carrick"];
 
-/// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
-/// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
-/// shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 6] = [
-    (
-        ladder("children"),
-        "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
-    ),
-    (
-        ladder("code"),
-        "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
-    ),
-    (
-        ladder("kernel_programs"),
-        "`a_call_sets_a_time` counts to 537 million 20 times, and two others start thousands of programs",
-    ),
-    (
-        ladder("ladder"),
-        "six tests with millions of calls didn't get to run, and each call leaves translated code",
-    ),
-    (
-        ladder("shared"),
-        "it takes minutes: each fork flushes the pages that it shares, and each flush stops every CPU",
-    ),
-    (
-        ladder("space"),
-        "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
-    ),
-];
+/// At least one test in them takes minutes on GitHub's Arm machine, and this says which. None gave a wrong answer. Until
+/// they are done sooner, only a Mac runs these files on arm64. This list may get shorter, never longer.
+pub const NOT_YET: [(TestFile, &str); 1] = [(
+    ladder("code"),
+    "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
+)];
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
 /// above.
