@@ -149,7 +149,16 @@ const SLICE_3: Early = Early {
         Case::plain("sysinfo"),
     ],
     not_ready: &[],
-    later: &[],
+    later: &[
+        (
+            "clocks-cpu-time",
+            "needs a count of what each thread has worked, and slice 4 brings that",
+        ),
+        (
+            "clocks-older",
+            "calls `gettimeofday` and `time`, and no slice has these yet",
+        ),
+    ],
 };
 
 const fn four(name: &'static str) -> Spec {
