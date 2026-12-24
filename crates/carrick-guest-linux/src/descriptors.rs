@@ -74,7 +74,12 @@ impl<S: Sys> OpenFile<S> {
     /// How long a read or a write of it may wait. `None` is not at all, for `O_NONBLOCK`.
     pub(crate) fn waits<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {
         let waits = !self.flags(at).nonblocking || wrong!(NonblockingWaits);
-        waits.then(signal::until_a_signal)
+        waits.then(|| {
+            if wrong!(ASleeperIsDeaf) {
+                return Until::default();
+            }
+            signal::until_a_signal()
+        })
     }
     /// In one hold, so that whoever changes only one of them keeps what another thread sets.
     pub(crate) fn change_flags<H: Level>(

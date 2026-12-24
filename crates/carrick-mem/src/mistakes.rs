@@ -183,8 +183,12 @@ carrick_wire::mistakes! {
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
     /// Whoever writes to a shared page gets a copy, and never lets go of the old one.
-    ACopyKeepsTheOldPage => ["carrick-ladder rows::a_fork_gives_back_every_frame"
-        says "a frame stayed behind"];
+    ACopyKeepsTheOldPage => [
+        "carrick-ladder rows::a_fork_gives_back_every_frame"
+            says "a frame stayed behind",
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+            says "what a process has after 1000 children",
+    ];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
     ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
         says "PAGE: nobody released a shootdown"];

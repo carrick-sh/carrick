@@ -4,6 +4,13 @@ mod locks;
 mod objects;
 mod platform;
 mod threads;
+use crate as sync;
+use std::sync::atomic::Ordering;
+
+/// Whoever is queued sees what was done before it.
+fn queues() -> Ordering {
+    carrick_wire::order!(Ordering::SeqCst, QueueCarriesNothing)
+}
 
 /// A test with many locks and one with one lock, for each scenario.
 macro_rules! scenarios { ($($name:ident = $f:ident($($arg:expr),*), $limit:expr;)*) => {

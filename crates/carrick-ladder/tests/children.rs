@@ -3,15 +3,19 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Machine, System};
+use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     native::{RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch},
     run::{launch, status},
 };
-use carrick_wire::{Count, End, How};
-use std::{sync::LazyLock, time::Duration};
+use carrick_wire::{Count, Cursor, End, How, Out};
+use std::{
+    io::{PipeReader, Read},
+    sync::LazyLock,
+    time::Duration,
+};
 
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
@@ -280,6 +284,87 @@ fn programs_that_talk_through_pipes() {
                 let unknown = counts.kernel[Count::UnknownCall as usize];
                 assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
             }
+        }
+    })
+}
+
+/// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
+fn in_use(machine: &Machine) -> Out {
+    let toy = machine.run(launch(programs::named("toy_counts"), &[]));
+    let output = toy.expect("a launch").wait_with_output().expect("it runs");
+    assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
+    let mut said = Cursor::new(&output.stdout.bytes);
+    let out = said.take().expect("three numbers");
+    assert!(said.is_empty());
+    out
+}
+/// A program whose children have come and gone. It has said so, and now it writes to its other output, which nobody reads. So it
+/// lives, and has nothing left to do.
+struct Parent {
+    running: Running,
+    fills: PipeReader,
+}
+impl Parent {
+    /// So many children, and each ends in this way.
+    fn of(machine: &Machine, how: &str, children: u32) -> Parent {
+        let children = children.to_string();
+        let launch = LaunchSpec {
+            stdout: Stdio::Piped,
+            stderr: Stdio::Piped,
+            ..launch(programs::named("ends"), &[how, &children])
+        };
+        let mut running = machine.run(launch).expect("a launch");
+        let says = format!("children that ended as they should: {children}\n");
+        let mut said = vec![0; says.len()];
+        let mut out = running.take_stdout().expect("a pipe");
+        out.read_exact(&mut said).expect("it says so");
+        assert_eq!(String::from_utf8_lossy(&said), says);
+        let fills = running.take_stderr().expect("a pipe");
+        Parent { running, fills }
+    }
+    fn ends(mut self) {
+        let rest = self.fills.read_to_end(&mut Vec::new()).expect("a pipe");
+        let end = self.running.wait().expect("it ends");
+        assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
+    }
+}
+/// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
+/// process that has had 2,000 children has as much as one that has never had any.
+///
+/// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
+/// and nobody would see it.
+#[test]
+fn nothing_is_left_after_two_thousand_children() {
+    alone(|| {
+        for cpus in [1, 4] {
+            let machine = machine(cpus, 64 << 20);
+            let mut before = in_use(&machine);
+            let mut parents = Vec::new();
+            let mut childless = None;
+            for children in [0, 1_000, 2_000] {
+                parents.push(Parent::of(&machine, "exit", children));
+                let now = in_use(&machine);
+                // Less than before would be a process that has taken away what isn't its own.
+                let more = |now: u64, before: u64| {
+                    let more = now.checked_sub(before);
+                    more.expect("a process more, and less is in use")
+                };
+                let its = Out {
+                    frames: more(now.frames, before.frames),
+                    pieces: more(now.pieces, before.pieces),
+                    stacks: more(now.stacks, before.stacks),
+                };
+                eprintln!("{children} children on {cpus} CPUs: {its:?}");
+                assert_eq!(its.stacks, 1, "a process has one stack");
+                assert_eq!(
+                    its,
+                    *childless.get_or_insert(its),
+                    "what a process has after {children} children, on {cpus} CPUs, and what one has without any"
+                );
+                before = now
+            }
+            parents.into_iter().for_each(Parent::ends);
+            stop(machine);
         }
     })
 }

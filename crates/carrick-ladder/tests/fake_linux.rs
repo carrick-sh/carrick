@@ -1173,22 +1173,27 @@ fn a_writer_hears_how_much_went_in() {
         stop(one.host)
     })
 }
-/// A process sleeps at a pipe, and SIGQUIT ends it there: in a read, in the middle of a write, and in the line behind another
-/// writer. It never hears how much went in.
+/// A process sleeps at a pipe, and a signal ends it there: in a read, in the middle of a write, and in the line behind another
+/// writer. It never hears how much went in. Whoever sends SIGTERM or SIGKILL ends it from outside. SIGQUIT may leave a core, so the
+/// sleeper has to wake and take it.
 #[test]
 fn a_signal_ends_a_pipes_wait() {
     let reads = |all: &mut Family| all.moves(READ, [3, 1], FAR, bytes(1));
-    let writes =
-        |all: &mut Family| all.moves(WRITE, [4, (FULL + PAGE) as u32], FAR, bytes(FULL + PAGE));
+    let writes = |all: &mut Family| {
+        let len = FULL + PAGE;
+        all.moves(WRITE, [4, len as u32], FAR, bytes(len))
+    };
     type Sleeps<'a> = &'a dyn Fn(&mut Family);
     let rows: [(_, &[Sleeps]); 3] = [
         ("in a read", &[&reads]),
         ("in the middle of a write", &[&writes]),
         ("in the line", &[&writes, &writes]),
     ];
+    let signals = [Signal::SIGTERM, Signal::SIGKILL, Signal::SIGQUIT];
     alone("a_signal_ends_a_pipes_wait", || {
         let mut one = OneByOne::new();
-        for (name, sleepers) in rows {
+        for (signal, (name, sleepers)) in signals.iter().flat_map(|it| rows.map(|row| (it, row))) {
+            let number = u64::from(signal.get());
             let mut all = Family::new();
             let children: Vec<_> = sleepers
                 .iter()
@@ -1209,12 +1214,12 @@ fn a_signal_ends_a_pipes_wait() {
             }
             // The last one first, so whoever is in front still sleeps.
             for n in (0..children.len() as u32).rev() {
-                all.asks([KILL, (2 + n).into(), SIGQUIT], ().into());
-                all.waits_for_one_that(2 + n, SIGQUIT)
+                all.asks([KILL, (2 + n).into(), number], ().into());
+                all.waits_for_one_that(2 + n, number)
             }
             all.ends();
             let (end, unwritten) = one.goes_through(&all, begins, &places);
-            assert_eq!((end, unwritten), (EXITED, 0), "{name}");
+            assert_eq!((end, unwritten), (EXITED, 0), "{name}, signal {number}");
         }
         stop(one.host)
     })
@@ -1604,6 +1609,43 @@ fn a_pipe_that_fails_leaves_no_number() {
     all.ends();
     alone("a_pipe_that_fails_leaves_no_number", || {
         does(all, begins, "nobody has a number")
+    })
+}
+/// A write into an empty pipe fails, because its buffer goes on where nothing is mapped. Then nothing is in the pipe, `poll` says
+/// so, and a read says so too. Linux 7.0 answers the same. After such a write, `poll` on Linux 6.12 finds that the pipe can be
+/// read, and the read then finds nothing (docs/linux.md). So this question is in no program that has a record.
+#[test]
+fn a_write_that_fails_leaves_an_empty_pipe() {
+    const GOOD: u64 = OWN + PAGE as u64 - 50;
+    const LIST: u64 = OWN + 0x100;
+    const AT_ONCE: u64 = OWN + 0x200;
+    const IN: u64 = 0x41;
+    const OUT: u64 = 0x104;
+    let half = |at: u64| u32::try_from(at).expect("half a register");
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    // A `struct pollfd` is one word: the descriptor, what is asked, and what is found.
+    let finds = |all: &mut Family, end: u64, asked: u64, found: u64| {
+        let word = end | asked << 32;
+        all.0.push(Step::Store(LIST, word));
+        let ready = u32::from(found != 0);
+        let call = [PPOLL, with_a_third(half(LIST), half(AT_ONCE)), 1];
+        all.0.push(Step::Call(call));
+        all.back(WRONG, ready);
+        all.finds_at(LIST, word | found << 48);
+    };
+    finds(&mut all, 3, IN, 0);
+    all.moves(WRITE, [4, 100], GOOD, Errno::EFAULT.into());
+    finds(&mut all, 3, IN, 0);
+    finds(&mut all, 4, OUT, OUT);
+    all.moves(READ, [3, 8], OWN, Errno::EAGAIN.into());
+    // The same question, once there is something.
+    all.moves(WRITE, [4, 8], OWN, bytes(8));
+    finds(&mut all, 3, IN, IN);
+    all.ends();
+    alone("a_write_that_fails_leaves_an_empty_pipe", || {
+        does(all, begins, "how a program with a failed write ended")
     })
 }
 /// `writev` writes one piece behind the other, and `readv` fills one buffer after the other. The ends never wait, because

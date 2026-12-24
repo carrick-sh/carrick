@@ -59,6 +59,37 @@ impl Count {
     pub const ALL: usize = Count::FrameUnused as usize + 1;
 }
 
+crate::record! {
+    /// What somebody has of the kernel's memory. The heap's own pages aren't in it, nor what is kept for ever.
+    ///
+    /// Bare: `frames`, `pieces` and `stacks` are counts.
+    pub struct Out {
+        pub frames: u64,
+        /// Of the kernel's heap. Each object is one, and so is each entry of a map: a process, a number that is taken, a
+        /// place in a row, an open file.
+        pub pieces: u64,
+        pub stacks: u64,
+    }
+}
+impl Out {
+    pub const NOTHING: Out = Out {
+        frames: 0,
+        pieces: 0,
+        stacks: 0,
+    };
+    /// `None` if more has come back than was ever taken.
+    ///
+    /// Bare: `total` says how often all CPUs have counted that.
+    pub fn of(total: impl Fn(Count) -> u64) -> Option<Out> {
+        let less = |out, back| total(out).checked_sub(total(back));
+        Some(Out {
+            frames: less(Count::FrameOut, Count::FrameBack)?,
+            pieces: less(Count::PieceOut, Count::PieceBack)?,
+            stacks: less(Count::StackOut, Count::StackBack)?,
+        })
+    }
+}
+
 /// One event. A number in `event` that isn't an [`Event`] means that nothing was written yet.
 #[repr(C)]
 pub struct Entry {

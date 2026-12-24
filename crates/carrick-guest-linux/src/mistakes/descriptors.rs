@@ -1,5 +1,7 @@
 //! What can go wrong in `descriptors.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// Whoever sleeps at a pipe hears that it has been killed, and nothing else. So SIGTERM ends it, and SIGQUIT never does.
+    ASleeperIsDeaf => ["carrick-ladder a_signal_ends_a_pipes_wait" says "in a read, signal 3"];
     /// `fstat` says that a program's output and its errors are the same file.
     EveryOutputIsOneFile => ["carrick-guest-linux descriptors::tests::what_a_file_is"
         says "two outputs"];

@@ -108,7 +108,6 @@ pub const X86_RESIDENCY: ResidencyBudget = CpuBudget::DEFAULT.residency();
 struct CachedBlock {
     plan: KeptPlan,
     prepared: crate::context::PreparedBlock,
-    _code: ArenaCode,
     entry: crate::mmu::HostVa,
     validated_epoch: core::cell::Cell<u64>,
     /// The blocks that last followed this one (#3644): a conditional branch's
@@ -119,8 +118,9 @@ struct CachedBlock {
     next_successor: core::cell::Cell<bool>,
     /// In-JIT chaining (#3863). `Some` when the block was emitted
     /// with a chained-entry prologue and chain tails. It is given back when the block dies,
-    /// before its code is.
+    /// before its code is, because fields are dropped in the order that they are declared in.
     chain: Option<BlockChain>,
+    _code: ArenaCode,
 }
 
 struct BlockChain {
@@ -481,7 +481,8 @@ impl SoftCpu {
         let residency = budget.residency();
         let blocks = BlockCache::new(residency);
         // A new block is there before an old one goes. Without a gateway nothing ever runs, so nothing is linked.
-        let linked = u32::try_from(residency.blocks.get() + 1).unwrap_or(u32::MAX);
+        let new_one = usize::from(!wrong!(NoPlaceForTheNewBlock));
+        let linked = u32::try_from(residency.blocks.get() + new_one).unwrap_or(u32::MAX);
         let (linked, exit) = host
             .gateway(0)
             .map_or((0, 0), |at| (linked, at.exit_trampoline));
@@ -1210,7 +1211,6 @@ impl SoftCpu {
                 let block = room.put(CachedBlock {
                     plan: plan.translated(pages),
                     prepared,
-                    _code: code,
                     entry,
                     // The epoch read before planning: a peer write that
                     // landed while this block was planned moved the epoch
@@ -1219,6 +1219,7 @@ impl SoftCpu {
                     successors: Default::default(),
                     next_successor: core::cell::Cell::new(false),
                     chain,
+                    _code: code,
                 });
                 let kept = Kept {
                     code: code_bytes,
