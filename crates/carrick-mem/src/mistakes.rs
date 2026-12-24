@@ -29,7 +29,7 @@ carrick_wire::mistakes! {
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
     CutLosesAPiece => [
-        "carrick-ladder as_many_frames_after_2n_rounds"
+        "carrick-ladder a_heap_that_doesnt_add_up_is_named"
             says "PAGE: a piece of the heap got lost",
         "carrick-ladder two_threads_pass_a_token"
             says "PAGE: a piece of the heap got lost"];
