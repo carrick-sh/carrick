@@ -511,8 +511,7 @@ pub struct Timed {
     /// Its one argument. A program without one always does the same.
     pub rounds: Option<Rounds>,
 }
-/// Two of slice 1, and then those of slice 2 that carrick can run so far. In Docker each of them has to take a second at
-/// least, on every machine that we time.
+/// Two of slice 1, and three of slice 2. In Docker each of them has to take a second at least, on every machine that we time.
 pub const TIMED: &[Timed] = &[
     Timed {
         program: "calls",
@@ -535,8 +534,8 @@ pub const TIMED: &[Timed] = &[
         rounds: Some(Rounds(100)),
     },
 ];
-/// Slice 2 can't close before these are timed too, and here is what each still lacks. `tests/ladder.rs` notices once one lacks
-/// nothing any more: then it moves up to [`TIMED`].
+/// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
+/// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
 pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
