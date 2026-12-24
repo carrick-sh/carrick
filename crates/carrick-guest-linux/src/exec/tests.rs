@@ -437,8 +437,8 @@ const KILLED: End = End {
     how: How::Killed,
     code: 0,
 };
-/// More than anybody may do in one stretch: 256 steps.
-const SOON: usize = 300;
+/// More than anybody may do in one stretch: 128 steps.
+const SOON: usize = 150;
 /// The `n`-th page of the first program's data.
 const fn page(n: usize) -> u32 {
     DATA + (n * PAGE) as u32
