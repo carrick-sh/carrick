@@ -923,6 +923,83 @@ fn a_long_write_breathes() {
         in_this_order_on(linux_with(1), all, begins, &[FIRST]);
     })
 }
+/// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
+/// parent takes one page. The child stands behind him, although it's the first to run. If it took that page, the brother would
+/// find the pipe full, and their parent would wait for him for ever.
+#[test]
+fn who_breathes_goes_behind_the_others() {
+    let mut all = Family::new();
+    let writes = all.here();
+    all.moves(WRITE, [4, (MOST + PAGE) as u32], FAR, bytes(MOST + PAGE));
+    all.ends();
+    let brother = all.here();
+    all.moves(WRITE, [4, PAGE as u32], FAR, bytes(PAGE));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.changes_size(4, MOST as u32, bytes(MOST));
+    alone_with_its_cpu(&mut all);
+    all.forks(writes, 2);
+    all.forks(brother, 3);
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    all.waits_for_a_good_one(3);
+    all.moves(READ, [3, MOST as u32], FAR, bytes(MOST));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("who_breathes_goes_behind_the_others", || {
+        in_this_order_on(linux_with(1), all, begins, &[FIRST]);
+    })
+}
+/// A child writes over 2 MiB, so it breathes twice, and both times in the middle of a piece. Its parent prints what it reads,
+/// and that has to be each byte once and in its place.
+#[test]
+fn a_long_write_goes_on_where_it_was() {
+    const LEN: usize = 2 * MOST + 3 * PAGE;
+    /// A program's file has to fit into a command.
+    const FAR_LEN: u64 = 48_000;
+    const PIECE: usize = 45_001;
+    let far: Vec<u8> = (0..FAR_LEN)
+        .map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    // Each begins somewhere else.
+    let pieces = (0..LEN.div_ceil(PIECE)).map(|n| (37 * n, PIECE.min(LEN - n * PIECE)));
+    let list: Vec<_> = pieces
+        .clone()
+        .map(|(at, len)| (FAR + at as u64, len as u64))
+        .collect();
+    let mut all = Family::new();
+    let child = all.here();
+    all.lists(PAGES, &list);
+    all.moves(WRITEV, [4, list.len() as u32], PAGES, bytes(LEN));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READ, [3, PAGE as u32], FAR, bytes(PAGE));
+    let prints = all.here();
+    all.moves(WRITE, [1, PAGE as u32], FAR, bytes(PAGE));
+    all.0
+        .push(Step::Call([READ, with_a_third(3, PAGE as u32), FAR]));
+    all.back(prints, 0);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_long_write_goes_on_where_it_was", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let program = program_with(&far, &all.0, begins.0);
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let want: Vec<_> = pieces.flat_map(|(at, len)| &far[at..at + len]).collect();
+        let [got] = &slow.closed[..] else {
+            panic!("one output")
+        };
+        assert_eq!(got.len(), want.len(), "bytes that came out");
+        let wrong = got.iter().zip(want).position(|(got, want)| got != want);
+        assert_eq!(wrong, None, "the first byte that isn't in its place");
+        stop(host)
+    })
+}
 /// `pipe` has no flags: its ends stay open in a program that `execve` starts, and they wait.
 #[test]
 fn pipe_makes_plain_ends() {

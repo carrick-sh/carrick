@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// A write into a pipe goes on for as long as somebody reads, and nobody else gets its CPU.
     ALongWriteNeverBreathes => ["carrick-ladder a_long_write_breathes" says "a wait takes them in the order"];
+    /// After a breath a write sends its first bytes again.
+    ABreathStartsOver => ["carrick-ladder a_long_write_goes_on_where_it_was" says "the first byte that isn't in its place"];
     /// A write finds that nobody reads. There is no SIGPIPE yet, and nobody counts that.
     NobodyMissesSigpipe => ["carrick-ladder a_writer_hears_how_much_went_in" says "a SIGPIPE for each"];
     /// `write` looks for a buffer before it looks at the descriptor.

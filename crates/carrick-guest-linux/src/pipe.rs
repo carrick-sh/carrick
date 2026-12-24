@@ -535,7 +535,7 @@ impl<S: Sys> Writing<S> {
         if from.left() == 0 {
             return Ok(Some(*done));
         }
-        let goes_on = (begun > 0).then(Until::default);
+        let goes_on = (begun > 0 && !wrong!(ABreathGoesPast)).then(Until::default);
         let all = pipe.call(at, me, &pipe.writers, goes_on, |ring, at| {
             if pipe.writers.others_gone(at) {
                 write::no_sigpipe::<S>();

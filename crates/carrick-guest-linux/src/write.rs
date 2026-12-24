@@ -190,6 +190,9 @@ fn behind(
     pieces: impl Iterator<Item = UserRange>,
     mut n: usize,
 ) -> impl Iterator<Item = UserRange> {
+    if wrong!(ABreathStartsOver) {
+        n = 0
+    }
     pieces.map(move |piece| {
         let (before, rest) = split(piece, n);
         n = n.saturating_sub(before.len());

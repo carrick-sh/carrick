@@ -24,6 +24,8 @@ carrick_wire::mistakes! {
     PacketsAreBytes => ["carrick-ladder what_a_pipe_cant_do_is_counted" says "a pipe of packets"];
     /// A writer sleeps on in the middle of its bytes although its end has `O_NONBLOCK` by now.
     AWriterAsksOnce => ["carrick-ladder a_sleeping_writer_hears_of_its_flag" says "a wait takes them in the order"];
+    /// After a breath a write looks before it lines up, like a new one, and takes the page that somebody in the line needs.
+    ABreathGoesPast => ["carrick-ladder who_breathes_goes_behind_the_others" says "a wait takes them in the order"];
     /// A reader that has waited in vain hears EAGAIN, because its end has `O_NONBLOCK` by now.
     AReaderAsksAgain => ["carrick-ladder a_sleeping_reader_doesnt_hear_of_its_flag" says "a wait takes them in the order"];
     /// A pipe grows, and a writer that waits for room sleeps on.

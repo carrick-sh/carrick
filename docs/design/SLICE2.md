@@ -642,14 +642,14 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 - `a_child_reads_what_its_parent_writes`: a parent writes, its child reads and ends, and the parent finds the end.
 - `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
 - `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Two missing SIGPIPEs are counted, until 2.7.
-- `a_sleeping_writer_hears_of_its_flag`, `a_sleeping_reader_doesnt_hear_of_its_flag`, and `a_long_write_breathes`, on one CPU.
+- `a_sleeping_writer_hears_of_its_flag`, `a_sleeping_reader_doesnt_hear_of_its_flag`, `a_long_write_breathes` and `who_breathes_goes_behind_the_others`, on one CPU, and `a_long_write_goes_on_where_it_was`, which compares each byte of over 2 MiB.
 - `pipe_makes_plain_ends`, and `what_a_pipe_cant_do_is_counted`.
 - `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
 - `a_pipe_has_the_size_that_it_is_given`, and `a_pipe_grows_and_its_writer_goes_on`. `how_much_a_pipe_can_hold`, in `carrick-linux-abi`, asks real Linux too.
 - `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
 - `a_pipe_that_fails_leaves_no_number`.
 
-*Planted:* `PipeForgetsItsFlags`, `AWriterForgetsItsFlags`, `PipeMarksItsEnds`, `PacketsAreBytes`, `AWriterAsksOnce`, `AReaderAsksAgain`, `AReadEndsWithAPage`, `ALongWriteNeverBreathes`, `NobodyMissesSigpipe`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
+*Planted:* `PipeForgetsItsFlags`, `AWriterForgetsItsFlags`, `PipeMarksItsEnds`, `PacketsAreBytes`, `AWriterAsksOnce`, `AReaderAsksAgain`, `AReadEndsWithAPage`, `ALongWriteNeverBreathes`, `ABreathStartsOver`, `ABreathGoesPast`, `NobodyMissesSigpipe`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
 
 *Done when* they pass, and the count holds a million times.
 
