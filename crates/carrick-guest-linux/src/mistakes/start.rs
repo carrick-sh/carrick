@@ -10,4 +10,6 @@ carrick_wire::mistakes! {
         says "the same 16 bytes twice"];
     /// `getrandom` runs into a hole and says EFAULT, although the program has got the bytes before it.
     AHoleLosesTheCount => ["carrick-ladder random_bytes_stop_at_a_hole" says "carrick's answers to"];
+    /// A long `getrandom` keeps its CPU to the end. So others wait, and it hears of a kill only then.
+    RandomNeverBreathes => ["carrick-ladder a_kill_ends_a_long_getrandom" says "it went on to the end"];
 }
