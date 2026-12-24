@@ -262,7 +262,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// once. A loop that may last therefore needs [`breathe`](Cx::breathe).
     ///
     /// Not while the caller has a turn that others wait for, such as a flag in a gate that says who copies. The locks
-    /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever.
+    /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever. So a function
+    /// that takes such a turn gets the token and the thread, and no `Cx`, and it gives the turn back before it returns. A
+    /// stream's and a pipe's do.
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at)
     }
