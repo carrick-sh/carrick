@@ -219,6 +219,7 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn interrupt(&self, cpu: CpuId);  // wakes it if idle; several may merge
     fn kick(&self, cpu: CpuId);  // if pending at entry, `run` returns before any guest instruction
     fn entry_refusals(&self) -> u64;  // how often the host refused to enter, and we entered again (#4436)
+    fn entry_moves(&self) -> u64;     // how often a CPU's thread went to another host CPU because of that
     fn exits(&self) -> u64;  // how often a CPU came back from the guest, also when the backend saw to that by itself
 }
 pub trait Cpu {
@@ -246,9 +247,9 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 
 - Only for this reason. Any other breaks the CPU at once.
-- After a few refusals the thread gives its host CPU away, so that it can move. A kick between two tries counts.
-- A CPU that can't enter for one second is broken, and says how often it was refused and on which host CPUs. This is the only place where a clock decides that a machine is dead.
-- `entry_refusals` counts them for each machine. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
+- After a few refusals the thread leaves that host CPU. `sched_yield` isn't enough: the thread waits for its turn on the same one. So the adapter takes the CPU out of the thread's mask with `sched_setaffinity`, and puts the old mask back at once. The mask is the embedder's, and the thread never runs outside it. If it has only this one CPU, the thread stays and yields. A kick between two tries counts.
+- A CPU that can't enter for one second is broken, and says how often it was refused, on which host CPUs, and how often its thread went to another one. This is the only place where a clock decides that a machine is dead.
+- `entry_refusals` counts them for each machine, and `entry_moves` how often a thread left. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
