@@ -3,15 +3,21 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Machine, System};
+use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
-    native::{RunDigest, compare_run, record_of},
+    native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch},
     run::{launch, status},
 };
-use carrick_wire::Count;
-use std::{sync::LazyLock, time::Duration};
+use carrick_wire::{Count, Cursor, How, Out};
+use std::{
+    array,
+    io::{PipeReader, Read},
+    iter,
+    sync::LazyLock,
+    time::Duration,
+};
 
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
@@ -97,18 +103,12 @@ struct Alone {
 impl Work {
     /// Compared with what it should be, `want`.
     fn of(counts: &Counts, cpus: u32, want: &Work) -> Work {
+        let counts = &without_who_was_first(counts, cpus, want.pages_copied, want.both_write);
         let count = |what: Count| counts.kernel[what as usize];
-        let unused = count(Count::FrameUnused);
-        let twice = count(Count::PageCopied).saturating_sub(want.pages_copied);
-        let most = if cpus == 1 { 0 } else { want.both_write };
-        assert!(
-            unused + twice <= most,
-            "{unused} frames for nothing and {twice} copies too many, where {most} pages can cost one: {counts:?}"
-        );
         Work {
             calls: count(Count::Call),
-            pages_copied: count(Count::PageCopied) - twice,
-            frames: count(Count::FrameOut) - unused - twice,
+            pages_copied: count(Count::PageCopied),
+            frames: count(Count::FrameOut),
             both_write: want.both_write,
             alone: (cpus == 1).then(|| Alone {
                 faults: count(Count::Fault),
@@ -118,6 +118,25 @@ impl Work {
             }),
         }
     }
+}
+/// The counts as they are if nobody meets anybody at a page that both write to: see [`Work`]. So many pages have to be copied, and
+/// at so many both may meet.
+fn without_who_was_first(counts: &Counts, cpus: u32, copied: u64, both_write: u64) -> Counts {
+    let count = |what: Count| counts.kernel[what as usize];
+    let unused = count(Count::FrameUnused);
+    let twice = count(Count::PageCopied).saturating_sub(copied);
+    let most = if cpus == 1 { 0 } else { both_write };
+    assert!(
+        unused + twice <= most,
+        "{unused} frames for nothing and {twice} copies too many, where {most} pages can cost one: {counts:?}"
+    );
+    let mut counts = counts.clone();
+    counts.kernel[Count::FrameUnused as usize] = 0;
+    counts.kernel[Count::PageCopied as usize] -= twice;
+    for what in [Count::FrameOut, Count::FrameBack] {
+        counts.kernel[what as usize] -= unused + twice
+    }
+    counts
 }
 /// It forks, and both write to a page that they had together. As the first process of its container, and in a child of that.
 /// There nobody has touched the page before the first fork, so the child gets a new one, and nothing is copied for it.
@@ -197,6 +216,268 @@ fn programs_that_talk_through_pipes() {
                 let unknown = counts.kernel[Count::UnknownCall as usize];
                 assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
             }
+        }
+    })
+}
+
+/// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
+fn in_use(machine: &Machine) -> Out {
+    let toy = machine.run(launch(programs::named("toy_counts"), &[]));
+    let output = toy.expect("a launch").wait_with_output().expect("it runs");
+    assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
+    let mut said = Cursor::new(&output.stdout.bytes);
+    let out = said.take().expect("three numbers");
+    assert!(said.is_empty());
+    out
+}
+/// A program whose children have come and gone. It has said so, and now it writes to its other output, which nobody reads. So it
+/// lives, and has nothing left to do.
+struct Parent {
+    running: Running,
+    fills: PipeReader,
+}
+impl Parent {
+    /// So many children, and each ends in this way.
+    fn of(machine: &Machine, how: &str, children: u32) -> Parent {
+        let children = children.to_string();
+        let launch = LaunchSpec {
+            stdout: Stdio::Piped,
+            stderr: Stdio::Piped,
+            ..launch(programs::named("ends"), &[how, &children])
+        };
+        let mut running = machine.run(launch).expect("a launch");
+        let says = format!("children that ended as they should: {children}\n");
+        let mut said = vec![0; says.len()];
+        let mut out = running.take_stdout().expect("a pipe");
+        out.read_exact(&mut said).expect("it says so");
+        assert_eq!(String::from_utf8_lossy(&said), says);
+        let fills = running.take_stderr().expect("a pipe");
+        Parent { running, fills }
+    }
+    fn ends(mut self) {
+        let rest = self.fills.read_to_end(&mut Vec::new()).expect("a pipe");
+        let end = self.running.wait().expect("it ends");
+        assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
+    }
+}
+/// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
+/// process that has had 2,000 children has as much as one that has never had any.
+///
+/// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
+/// and nobody would see it.
+#[test]
+fn nothing_is_left_after_two_thousand_children() {
+    alone(|| {
+        for cpus in [1, 4] {
+            let machine = machine(cpus, 64 << 20);
+            let mut before = in_use(&machine);
+            let mut parents = Vec::new();
+            let mut childless = None;
+            for children in [0, 1_000, 2_000] {
+                parents.push(Parent::of(&machine, "exit", children));
+                let now = in_use(&machine);
+                // Less than before would be a process that has taken away what isn't its own.
+                let more = |now: u64, before: u64| {
+                    let more = now.checked_sub(before);
+                    more.expect("a process more, and less is in use")
+                };
+                let its = Out {
+                    frames: more(now.frames, before.frames),
+                    pieces: more(now.pieces, before.pieces),
+                    stacks: more(now.stacks, before.stacks),
+                };
+                eprintln!("{children} children on {cpus} CPUs: {its:?}");
+                assert_eq!(its.stacks, 1, "a process has one stack");
+                assert_eq!(
+                    its,
+                    *childless.get_or_insert(its),
+                    "what a process has after {children} children, on {cpus} CPUs, and what one has without any"
+                );
+                before = now
+            }
+            parents.into_iter().for_each(Parent::ends);
+            stop(machine);
+        }
+    })
+}
+/// So many rounds of `costs`.
+const ROUNDS: u64 = 100;
+/// What a machine has done for twice [`ROUNDS`], less what one has done for so many. So what it does once isn't in here.
+struct Rounds([i64; Count::ALL]);
+impl Rounds {
+    /// `copied` says how many pages so many rounds have to copy, and at how many two writers may meet: see [`Work`].
+    fn of(cpus: u32, what: &str, pages: &[u64], copied: impl Fn(u64) -> (u64, u64)) -> Rounds {
+        let [some, twice] = [ROUNDS, 2 * ROUNDS].map(|rounds| {
+            let machine = machine(cpus, 64 << 20);
+            let numbers: Vec<_> = iter::once(&rounds)
+                .chain(pages)
+                .map(u64::to_string)
+                .collect();
+            let args: Vec<_> = iter::once(what)
+                .chain(numbers.iter().map(String::as_str))
+                .collect();
+            let running = machine.run(launch(programs::named("costs"), &args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            assert_eq!(status(output.end), RecordStatus::Exited(0), "{output:?}");
+            let (copied, both_write) = copied(rounds);
+            without_who_was_first(&stop(machine), cpus, copied, both_write)
+        });
+        Rounds(array::from_fn(|n| {
+            twice.kernel[n] as i64 - some.kernel[n] as i64
+        }))
+    }
+    /// Each round has cost this.
+    fn each_cost(&self, name: &str, want: &[(Count, i64)]) {
+        let did = |&(what, _): &(Count, i64)| (what, self.0[what as usize]);
+        let did: Vec<_> = want.iter().map(did).collect();
+        let want: Vec<_> = want
+            .iter()
+            .map(|(what, n)| (*what, n * ROUNDS as i64))
+            .collect();
+        assert_eq!(did, want, "{ROUNDS} rounds of {name}")
+    }
+    /// That, or less. On two CPUs these depend on who is faster.
+    fn each_cost_at_most(&self, name: &str, want: &[(Count, i64)]) {
+        for (what, n) in want {
+            let (did, most) = (self.0[*what as usize], n * ROUNDS as i64);
+            assert!(
+                did <= most,
+                "{ROUNDS} rounds of {name}: {what:?} {did} times, and not {most} at most"
+            )
+        }
+    }
+}
+impl Rounds {
+    /// Whether they are exact depends on how many CPUs there are.
+    fn on(&self, cpus: u32, name: &str, turns: &[(Count, i64)]) {
+        if cpus == 1 {
+            self.each_cost(name, &NEVER);
+            self.each_cost(name, turns)
+        } else {
+            self.each_cost(name, &NEVER[..4]);
+            self.each_cost_at_most(name, turns)
+        }
+    }
+}
+/// What nobody has to do for any program that only needs the kernel.
+const NEVER: [(Count, i64); 5] = [
+    (Count::UnknownCall, 0),
+    (Count::FrameUnused, 0),
+    (Count::Request, 0),
+    (Count::Reply, 0),
+    // Nobody asks for the host, so nobody rings for it.
+    (Count::Doorbell, 0),
+];
+/// So often can two CPUs make somebody sleep for one byte through an empty pipe. The writer waits if the reader is just looking. The
+/// reader waits for the byte, and is woken before the writer is quite done with the pipe, so it may wait for that too. Whether any
+/// of the three happens depends on who is faster. On GitHub's machines 100 rounds there and back have taken 225 wakes, and
+/// elsewhere 200.
+const SLEEPS_FOR_A_BYTE: i64 = 3;
+/// How many page tables are on the way to a page, below the first one.
+const TABLES: i64 = 3;
+
+/// What one fork costs, with its child's whole life. No number here comes from a run: each is what the kernel can't do without.
+///
+/// `costs` has three parts, on both CPUs: what it only reads, its code, and its memory, which is zeros at first. All of them are
+/// near each other, the code is one page, and the stack is far away.
+///
+/// Pieces of the heap aren't here. A process has many, and which ones is nobody's business but its owner's.
+#[test]
+fn a_fork_costs_exactly_this() {
+    let cost = |[parent, child, read, after]: [i64; 4]| {
+        // Both write to their stack as soon as they go on. Whoever is first gets a copy, and the other one keeps the page.
+        let copies = 1 + parent + child;
+        // A new space has its first table, and a list of pages for each part of the program and for the stack.
+        let space = 1 + (3 + 1);
+        // The child's tables are empty. So they come with the first page that it touches near its code, and with its stack.
+        let tables = 2 * TABLES;
+        // The byte that the child waits for is in a page of the pipe.
+        let byte = 1;
+        let frames = space + tables + byte + copies;
+        // The parent's stack, and each page that it writes to: no entry of its own lets it write there any more.
+        let parents = 1 + parent + after;
+        // The child has no entry at all: its code, its stack, and each page that it touches.
+        let childs = 1 + 1 + child + read;
+        [
+            // `clone`, the parent's `write` and `wait4`, the child's `read` and `exit_group`.
+            (Count::Call, 5),
+            (Count::Fault, parents + childs),
+            // All the parent's entries at once, as it forks. And then each that lets it write again: an entry that was there has
+            // to go from every CPU before another one comes. The child has none that could go.
+            (Count::Flush, 1 + parents),
+            // A page that the parent writes to after the child has gone is its alone, so nobody copies it.
+            (Count::PageCopied, copies),
+            (Count::FrameOut, frames),
+            (Count::FrameBack, frames),
+            (Count::StackOut, 1),
+            (Count::StackBack, 1),
+            // The byte into the pipe, the byte out of it, and how the child ended.
+            (Count::Copy, 3),
+        ]
+    };
+    // On one CPU the parent sleeps until its child has ended, and the child finds its byte there already. On two, a CPU switches to
+    // a thread that is new or has slept, and at most one is woken for that: for the child, for one byte, and for the child's end.
+    let turns = |cpus| match cpus {
+        1 => [(Count::Switch, 2), (Count::Wake, 0)],
+        _ => [
+            (Count::Switch, 2 + SLEEPS_FOR_A_BYTE),
+            (Count::Wake, 2 + SLEEPS_FOR_A_BYTE),
+        ],
+    };
+    alone(move || {
+        for cpus in [1, 2] {
+            for pages in [
+                [0; 4],
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [0, 0, 1, 0],
+                [0, 0, 0, 1],
+                [8, 7, 5, 6],
+            ] {
+                let name = format!("fork {pages:?} on {cpus} CPUs");
+                let [parent, child, ..] = pages;
+                let rounds = Rounds::of(cpus, "fork", &pages, |rounds| {
+                    (rounds * (1 + parent + child), rounds)
+                });
+                rounds.each_cost(&name, &cost(pages.map(|n| n as i64)));
+                rounds.on(cpus, &name, &turns(cpus))
+            }
+        }
+    })
+}
+/// What it costs to send a byte to another process and get it back. As above, no number comes from a run.
+#[test]
+fn a_pipe_costs_exactly_this() {
+    let cost = [
+        // Each of the two writes once and reads once.
+        (Count::Call, 4),
+        (Count::Copy, 4),
+        // An empty pipe has no page. So each byte brings one, and whoever reads it gives it back.
+        (Count::FrameOut, 2),
+        (Count::FrameBack, 2),
+        // All else has been there since the first round.
+        (Count::Fault, 0),
+        (Count::Flush, 0),
+        (Count::PageCopied, 0),
+        (Count::StackOut, 0),
+        (Count::StackBack, 0),
+    ];
+    // On one CPU whoever has sent the byte sleeps until it is back, and nobody has to wake the CPU.
+    let turns = |cpus| match cpus {
+        1 => [(Count::Switch, 2), (Count::Wake, 0)],
+        _ => [
+            (Count::Switch, 2 * SLEEPS_FOR_A_BYTE),
+            (Count::Wake, 2 * SLEEPS_FOR_A_BYTE),
+        ],
+    };
+    alone(move || {
+        for cpus in [1, 2] {
+            // The one fork: both write to their stack after it.
+            let rounds = Rounds::of(cpus, "pipe", &[], |_| (1, 1));
+            let name = format!("pipe on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.on(cpus, &name, &turns(cpus))
         }
     })
 }

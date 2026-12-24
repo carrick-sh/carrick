@@ -34,7 +34,10 @@ carrick_wire::mistakes! {
     OrphansStandApart => ["carrick-guest-linux family::tests::a_fork_beside_many_orphans"
         says "whom a wait takes"];
     /// A parent has waited for its child, and nobody gets the child's number again.
-    NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];
+    NumberStaysTaken => [
+        "carrick-ladder the_first_child" says "a number is still taken",
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+            says "what a process has after 1000 children, on 1 CPUs"];
     /// A launch fails before its first process begins, and nobody expects that one's number to be there still. The whole
     /// machine ends (#4758).
     WhoNeverBeganStays => [

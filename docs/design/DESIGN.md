@@ -247,7 +247,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 
 - Only for this reason. Any other breaks the CPU at once.
-- After a few refusals the thread leaves that host CPU. `sched_yield` isn't enough: the thread waits for its turn on the same one. So the adapter takes the CPU out of the thread's mask with `sched_setaffinity`, and puts the old mask back at once. The mask is the embedder's, and the thread never runs outside it. If it has only this one CPU, the thread stays and yields. A kick between two tries counts.
+- After a few refusals the thread leaves that host CPU. `sched_yield` isn't enough: the thread waits for its turn on the same one. So the adapter takes the CPU out of the thread's mask with `sched_setaffinity`, and puts the old mask back at once. The mask is the embedder's, so ours is only ever smaller. Linux can't compare a mask and set it in one step, so a new one that comes in these microseconds may be lost: an embedder sets it before the CPU runs. If it has only this one CPU, the thread stays and yields. A kick between two tries counts.
 - A CPU that can't enter for one second is broken, and says how often it was refused, on which host CPUs, and how often its thread went to another one. This is the only place where a clock decides that a machine is dead.
 - `entry_refusals` counts them for each machine, and `entry_moves` how often a thread left. `run` doesn't return for one, and `exits` leaves it out, so the exact counts of exits stay exact. Every test prints the number if it isn't 0.
 
@@ -833,7 +833,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork: 1 flush, and 1 new frame for each page written afterwards. A byte through a pipe and back: 2 wakes, no request | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 13 frames, 1 copied page, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
@@ -842,7 +842,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | **8** | A round trip on loopback: no request. A download: 1 request for each 64 KiB at most | A compile. A download. Loopback HTTP |
 | **9** | The table in 4.10 | `git status` on 50,000 files. A compile in the folder |
 
-The counts beyond slice 1 are my predictions. The builder who first measures one puts the true number here, and explains a difference. **Soft CPUs have no such target.** They must finish the first proof, the compile included, inside a limit. We propose that limit to the owner when slice 6 closes, because that is the first slice with a compile-like build on both engines.
+The counts beyond slice 2 are my predictions. The builder who first measures one puts the true number here, and explains a difference. **Soft CPUs have no such target.** They must finish the first proof, the compile included, inside a limit. We propose that limit to the owner when slice 6 closes, because that is the first slice with a compile-like build on both engines.
 
 **Slice 0. A bare machine.** Two or three people, growing #4400's guest, which already boots on both.
 - *Built:* the interface of section 4, compiling with real users; the prototype's code as leaf crates and adapters; the wait primitive (#4403) with objects added. The ladder's missing native results are recorded.

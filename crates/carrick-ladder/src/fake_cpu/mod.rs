@@ -75,6 +75,8 @@ pub struct Machine {
     /// See [`FakeCpu::dawdle`].
     dawdles: AtomicBool,
     started: Instant,
+    /// So many ticks have been left out: [`FakeCpu::skip_to`].
+    skipped: AtomicU64,
     /// What time it is, once the [`Host`] has stopped the clock. 0 until then.
     stands: AtomicU64,
     cpus: Vec<One>,
@@ -171,6 +173,7 @@ impl Machine {
             spaces: Mutex::default(),
             dawdles: AtomicBool::new(false),
             started: Instant::now(),
+            skipped: AtomicU64::new(0),
             stands: AtomicU64::new(0),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -263,7 +266,7 @@ impl Machine {
         }
         let since = self.started.elapsed();
         let part = u64::from(since.subsec_nanos()) * FakeCpu::HZ / NANOS;
-        Ticks(since.as_secs() * FakeCpu::HZ + part)
+        Ticks(since.as_secs() * FakeCpu::HZ + part + self.skipped.load(Relaxed))
     }
 
     fn wake(&self, cpu: CpuId) {
@@ -672,6 +675,18 @@ impl FakeCpu {
     /// an interrupt of the host may come there.
     pub fn dawdle() {
         machine().dawdles.store(true, Relaxed)
+    }
+    /// It's this time now, or later, and the clock goes on from there. Every alarm that is due by then has rung when this
+    /// returns. So a test can set one that never comes by itself, and have it ring when everybody is where the test wants them.
+    pub fn skip_to(time: Ticks) {
+        let left = time.0.saturating_sub(FakeCpu::now().0);
+        machine().skipped.fetch_add(left, Relaxed);
+        for one in &machine().cpus {
+            let alarm = one.alarm();
+            if alarm.is_some_and(|at| at <= FakeCpu::now()) {
+                machine().ring(one, alarm)
+            }
+        }
     }
     /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
     pub fn sleeps(cpu: CpuId) -> bool {

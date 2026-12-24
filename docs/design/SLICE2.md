@@ -634,7 +634,7 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_copy_into_the_last_page` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
 
-*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request. That has no test yet (#4725), and it's only exact on one CPU. A turn wakes the other side before it's given back, so on several CPUs the woken one may find the turn taken and sleep once more.
+*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* what a byte there and back costs, in 2.10. On one CPU nobody has to be woken from idle. On several, a turn wakes the other side before it's given back, so the woken one may find the turn taken and sleep once more.
 
 `the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does.
 
@@ -741,7 +741,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 |---|---|
 | `storm`, `thousand` | the demonstration, and 1,000 live processes on both machines |
 | `nothing_is_left_after_two_thousand_children` | CLEAN, for each kind of end: exit, kill, orphan, exec |
-| `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | D7's counts, corrected by section 4, item 2 |
+| `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | the counts below, on one CPU and on two |
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
@@ -750,6 +750,26 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. `no_unwritten_case` names those that ask for nothing unwritten, eleven so far, and they have to stay so. **To close the slice, that has to be the whole list.** The third form, after an `execve`, joins with F5.
 
 *Planted:* `EverybodyIsProcess1`, `ACallGetsLost`.
+
+**How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. So far a child can only exit. Each other kind of end joins with its piece.
+
+`COUNT` doesn't see what the host still has to do. A stream whose `Close` it hasn't answered is still out. So no program with a pipe or a file may end just before a count. Here the parents live until the last one, and the toy's own output stays in the machine's own process, where the answer comes before the CPU sleeps. The kernel that ships has no `COUNT` and nothing that it needs, and a test looks at that file. Whether ends and forks really met is for `storm` to say, not for this test.
+
+**What a fork and a pipe cost.** Our program `costs` forks a child, sends it a byte, and waits until it has ended. The child reads the byte and ends. Each number follows from what the kernel can't do without, and the tests say how. They are the same for both CPUs.
+
+| | Calls | Faults | Flushes | Pages copied | Frames | Copies to or from a program |
+|---|---|---|---|---|---|---|
+| **A fork with its child's whole life** | 5 | 3 | 2 | 1 | 13 | 3 |
+| and for each page that the parent writes to while the child lives | | 1 | 1 | 1 | 1 | |
+| that the child writes to | | 1 | 0 | 1 | 1 | |
+| that the child only reads | | 1 | 0 | 0 | 0 | |
+| that the parent writes to after the child has gone | | 1 | 1 | 0 | 0 | |
+| **A byte through a pipe and back** | 4 | 0 | 0 | 0 | 2 | 4 |
+
+- *The 13 frames:* the child's first page table and four lists of its pages, six more tables on the way to its code and to its stack, a page for the byte in the pipe, and one copy of the stack page that both write to. All of them come back.
+- *A byte's 2 frames:* an empty pipe has no page, so each byte brings one, and whoever reads it gives it back.
+- *Neither asks the host for anything.* A fork takes one kernel stack, and gives it back.
+- *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte. All the rest is exact there too.
 
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 
@@ -771,7 +791,7 @@ A case that asks for something unwritten can't do what it does on Linux. So the 
 
 **1. How two threads repair the same shared page. This is the most serious gap I found in the design.** To break a shared page, the old entry must go, every CPU must flush, and only then may the new page come. Nobody may wait for a flush under a spinlock (D4.5). So for a moment no spinlock protects the page. `core.md` 6.3 had a state for that, `Busy`. D4.5's slot has no room for it *(code)*, and the only repair that D5 traces holds the layout lock *shared*. Two threads that write to one page can then both copy it. One thread's writes are lost, or the kernel stops on its own check that an entry never goes from one page to another. In this slice each program has one thread, **so everything would pass, and slice 4 would find it.** *My recommendation:* a repair of a shared page holds the layout lock alone, and looks again once it has it. That needs no new state and no new kind of waiter. If slice 4's counts show threads queueing there, a `Busy` place in the slot can replace it inside `carrick-mem`. *(F2 is built so.)*
 
-**2. The predicted count of a fork is wrong.** D7 says "1 flush, and 1 new frame for each page written afterwards". But the parent's old entries are still there without write access, and changing an entry that was there needs a flush (T3b, with both CPU makers' manuals). So each page that the parent writes costs a flush of its own. `rewrite` makes 16,384 of them in each round. *The alternative:* the fork removes the entries. Then a write needs no flush, but every page that the parent only reads faults once. *I'd lower the rights, as `core.md` 6.5 does, and count both.* If `rewrite` is over twice Docker's time, try the other. *(F2 lowers the rights and counts both.)*
+**2. The predicted count of a fork is wrong.** D7 says "1 flush, and 1 new frame for each page written afterwards". But the parent's old entries are still there without write access, and changing an entry that was there needs a flush (T3b, with both CPU makers' manuals). So each page that the parent writes costs a flush of its own. `rewrite` makes 16,384 of them in each round. *The alternative:* the fork removes the entries. Then a write needs no flush, but every page that the parent only reads faults once. *I'd lower the rights, as `core.md` 6.5 does, and count both.* If `rewrite` is over twice Docker's time, try the other. *(F2 lowers the rights and counts both. 2.10 has the whole cost.)*
 
 **3. Copies: the CPU's own first, or only while the page is held.** The design wants this measured before the first page is repaired, with `carrick-bare`'s row `copies`. **Nobody has written that row** *(code: `copies.rs` tests where a copy stops)*, and the bare guest has no mappings to hold. The design also compares with the wrong thing: it expects held copies to queue behind the one kernel lock, because `core.md` copies under the lock on the page tables. The layout lock is enough: a fork, an unmap and a repair all need it alone. So bytes can move with no spinlock held. *My recommendation:* build the held path in 2.1, which needs it anyway for other spaces, and for refused copies beside a fork. *(F2 has it for refused copies already.)* Measure it there against the CPU's own, with 1 byte and 64 KiB, on 1, 4 and 8 CPUs. Keep D6.1's rule: if held copies are within 20% everywhere, the first try goes. I expect it to stay, because a held copy takes the kernel lock twice for each page *(inferred)*.
 
@@ -836,7 +856,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
 | **25** | Process 1 ends as another parent leaves it an orphan | The orphan goes to process 1 while that one can still give it on, or it belongs to nobody. Its number comes back either way | In every order of the holds: `two_that_leave_at_once`. Planted: `LeavesAfterItsLastLook`, which leaves in a hold of its own after the last look. Fake: `a_crowd_that_forks_is_killed` meets it only now and then |
 
-**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
+**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit` and `end` over loom's platform, and later the family code too, with small numbers: three processes, one fork, one exit, one kill. It is `carrick-kernel/src/model/`, and has 9 and 10. The shipped code needed no trait for that: the model gives it a small CPU and a scheduler, and `carrick-mem`'s own memory. *14 needs Linux's family,* which is in a crate that the model can't use, because that one builds on the kernel. Until 14 is there, the model has a small family of its own, `model/family.rs`, and what that notices says nothing about Linux's. With 14 comes the shipped `family.rs`, compiled into the model by its path, as `carrick-sync`'s loom machine is already.
 
 ### 5.1 Which locks are held together
 
@@ -873,7 +893,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 2. **2.4 may be too large.** It has a loader, a first stack and a dozen calls. If it doesn't stay whole and small in review, the calls split from the loading.
 3. **Whether a fork can meet the target of twice Docker's time.** Nothing has been measured. `rewrite` pays a fault, a flush, a copy and four short holds of the kernel lock for each page *(inferred)*.
 4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. None of the listed programs does that, but `storm` mustn't either.
-5. **`families` as a model.** I haven't checked how many orders three processes have, or whether that ends within a pull request's time limit.
+5. **`families` as a model of an exit.** A fork beside a kill or a container's end has a few dozen orders, or some thousands with three CPUs, and all of 9 and 10 takes seconds. A whole exit takes the one kernel lock dozens of times, mostly to give memory back. So two exits side by side, as in 14, have far too many orders to try each. They need a limit on forced switches, and that should be a small one.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.
 8. **What Linux does with process 1** had the most open points: its own SIGPIPE, SIGABRT, a fault, and whether Docker waits for its children. 2.0's table has the answers.
