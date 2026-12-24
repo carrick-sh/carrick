@@ -71,7 +71,14 @@ const NOT_HERE: [(&str, &str); 2] = [
 ];
 
 /// Of slice 2, some that need no feature. `tests/forms.rs` has all of that slice, with every feature.
-const SLICE_2: [&str; 5] = ["null", "descriptors", "maps", "mappings", "manyfiles"];
+const SLICE_2: [&str; 6] = [
+    "null",
+    "descriptors",
+    "maps",
+    "mappings",
+    "orders",
+    "manyfiles",
+];
 
 #[test]
 fn every_listed_program_ran() {
