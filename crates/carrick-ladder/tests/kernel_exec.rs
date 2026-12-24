@@ -35,6 +35,12 @@ fn an_old_space_has_to_be_released() {
     assert!(crash.why.contains(says), "{crash:?}");
 }
 #[test]
+fn a_process_has_to_be_reopened() {
+    let crash = machine::stops(&KERNEL, "a_process_has_to_be_reopened", 2);
+    let says = "LEAVE: nobody reopened a process";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
 fn a_sole_is_only_its_own_threads() {
     let crash = machine::stops(&KERNEL, "a_sole_is_only_its_own_threads", 2);
     let says = "LEAVE: this `Sole` is another thread's";

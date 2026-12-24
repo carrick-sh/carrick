@@ -8,5 +8,6 @@ pub(super) const ROWS: &[TestSpec] = &[
     in_all("a_program_changes_2000_times"),
     in_all("an_old_space_waits_for_every_cpu"),
     fatal("an_old_space_has_to_be_released"),
+    fatal("a_process_has_to_be_reopened"),
     fatal("a_sole_is_only_its_own_threads"),
 ];

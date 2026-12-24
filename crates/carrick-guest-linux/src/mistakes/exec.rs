@@ -16,9 +16,12 @@ carrick_wire::mistakes! {
     AnExecForgetsTheStackLimit => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
     /// However small the stack limit is, 128 KiB of strings fit onto the new stack.
     ASmallStackHoldsAll => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
+    /// The process is never told that its new program may have more threads.
+    AnExecNeverReopens => ["carrick-ladder a_program_becomes_another_one" says "LEAVE: nobody reopened a process"];
     /// Descriptors with close-on-exec are closed before the new program is there. Then there is none, and they are gone.
-    ClosesTooEarly => ["carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing"
-        says "[5, -12, -9"];
+    ClosesTooEarly => [
+        "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "[5, -12, -9",
+        "carrick-ladder a_pipe_says_that_a_child_is_another_program" says "one CPU should be at"];
     /// There is no memory for the new program, and the old one ends, as if one of its own pages had none.
     TheNewOnesNeedEndsTheOld => [
         "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "how: OutOfMemory",

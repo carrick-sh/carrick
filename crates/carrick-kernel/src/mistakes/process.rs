@@ -40,9 +40,13 @@ carrick_wire::mistakes! {
     /// A program is another one now, and the old one's memory stays.
     AnOldSpaceIsKept => [
         "carrick-ladder a_program_changes_2000_times" says "frames, pieces and stacks that are out",
-        "carrick-ladder an_old_space_waits_for_every_cpu" says "the old space never went"];
+        "carrick-ladder an_old_space_waits_for_every_cpu" says "the old space never went",
+        "carrick-ladder an_old_space_waits_for_the_other_cpu" says "the old space never went"] only_waits 1;
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
+        says "failed: halt 0 (done="];
+    /// A program has become another one, and its process could never have a second thread again.
+    NobodyMissesAReopen => ["carrick-ladder a_process_has_to_be_reopened"
         says "failed: halt 0 (done="];
     /// A thread changes its process's space with a proof that another process has only one thread.
     AnyonesSoleWillDo => ["carrick-ladder a_sole_is_only_its_own_threads"

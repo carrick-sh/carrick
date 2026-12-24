@@ -39,7 +39,8 @@ carrick_wire::mistakes! {
     /// What has close-on-exec stays open.
     ExecClosesNothing => [
         "carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked" says "open after an exec",
-        "carrick-ladder a_child_becomes_another_beside_its_parent" says "the new program can't have the output"];
+        "carrick-ladder a_child_becomes_another_beside_its_parent" says "the new program can't have the output",
+        "carrick-ladder a_pipe_says_that_a_child_is_another_program" says "the new program and its parent"];
     /// `close_range` goes on behind its last number.
     RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
         says "on exec"];

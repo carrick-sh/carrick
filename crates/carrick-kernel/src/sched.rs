@@ -998,6 +998,8 @@ impl<A: Arch> Desk<A> {
         {
             // SAFETY: the thread has a count on it, for as long as it says so.
             unsafe { self.cpu.enter(space) }
+        } else if wrong!(TheKernelsOwnThreadGivesItBack) {
+            drop(self.cpu.space.take())
         }
         trace::<Real<A>>(Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.

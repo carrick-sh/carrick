@@ -11,7 +11,7 @@ use carrick_ladder::{
     hosted::code,
     toy::load_code,
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
+use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Space, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Atomics, BootRecord, Count, CrashRecord, End, How, PersonalityName, StartError, TraceRing,
@@ -527,6 +527,87 @@ fn a_kill_meets_a_programs_own_end() {
         ..PLAIN
     };
     runs("a_kill_meets_a_programs_own_end", it)
+}
+
+/// A program has been on a CPU, which now runs a thread of the kernel's own. That one has no program, so the CPU still has the
+/// program's space, and may look into its tables whenever it likes. The program goes on at the other CPU and becomes another
+/// one there: the old tables stay until the first CPU lets go of them.
+///
+/// The fake CPU stops everything if a space goes that a CPU still has.
+#[test]
+fn an_old_space_waits_for_the_other_cpu() {
+    const ROUNDS: u32 = if cfg!(miri) { 2 } else { 500 };
+    const KEEPS_ITS_CPU: u8 = 0;
+    const MOVES: u8 = 1;
+    /// What has happened in this round. A CPU that comes too early waits.
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    const KEPT: u32 = 1;
+    const MAY_GO: u32 = 2;
+    const CHANGED: u32 = 3;
+    /// The program's first CPU.
+    static WAS_ON: AtomicU32 = AtomicU32::new(0);
+    static MET: AtomicU32 = AtomicU32::new(0);
+    fn until(done: impl Fn() -> bool, why: &str) {
+        let too_late = FakeCpu::now().0 + 10 * FakeCpu::HZ;
+        while !done() {
+            assert!(FakeCpu::now().0 < too_late, "{why}");
+            thread::yield_now()
+        }
+    }
+    fn comes(step: u32) {
+        until(|| STEP.load(Acquire) == step, "the other CPU never came")
+    }
+    fn frames() -> u64 {
+        total(Count::FrameOut) - total(Count::FrameBack)
+    }
+    let it = Test {
+        first: |row| {
+            for _ in 0..ROUNDS {
+                STEP.store(0, Relaxed);
+                let keeper = row.launch(KEEPS_ITS_CPU);
+                comes(KEPT);
+                let moves = row.launch(MOVES);
+                let got = token().wait(row.at, row.me, 1, Until::default());
+                got.expect("nobody kills it");
+                assert_eq!(FakeCpu::cpu().id.0, WAS_ON.load(Relaxed), "another CPU");
+                STEP.store(MAY_GO, Release);
+                comes(CHANGED);
+                // It sleeps, and so its CPU lets go of the old space.
+                row.end_of(&moves);
+                row.end_of(&keeper);
+            }
+            assert_eq!(MET.load(Relaxed), ROUNDS, "how often a CPU had the old one")
+        },
+        program: |cx, who| {
+            if who == KEEPS_ITS_CPU {
+                STEP.store(KEPT, Release);
+                comes(MAY_GO);
+                return Err(StartError::BadProgram);
+            }
+            let here = FakeCpu::cpu().id.0;
+            WAS_ON.store(here, Relaxed);
+            let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
+            got.expect("nobody kills it");
+            // The first thread can run now, and takes this CPU. The other one is free once the keeper has gone.
+            cx.give_way();
+            assert_ne!(FakeCpu::cpu().id.0, here, "it's still on its first CPU");
+            cx.breathe().expect("nobody kills it");
+            let before = frames();
+            let new = Space::new(&mut cx.at).expect("room");
+            let sole = cx.narrow().expect("nobody kills it");
+            let old = cx.commit_space(&sole, new);
+            cx.reopen(sole);
+            old.release(&mut cx.at);
+            cx.breathe().expect("nobody kills it");
+            assert!(frames() > before, "the old space went, and a CPU has it");
+            MET.fetch_add(1, Relaxed);
+            STEP.store(CHANGED, Release);
+            until(|| frames() == before, "the old space never went");
+            Err(StartError::BadProgram)
+        },
+        ..PLAIN
+    };
+    runs("an_old_space_waits_for_the_other_cpu", it)
 }
 
 /// Returns when both threads are here, so each has a CPU.

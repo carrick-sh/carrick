@@ -262,10 +262,10 @@ impl<S: Sys> Cx<'_, S> {
     pub fn reopen(&mut self, sole: Sole) {
         self.is_ours(&sole);
         let members = &self.process().members;
-        members.with(&mut self.at, |members, _| members.reopen(sole))
+        members.with(&mut self.at, |members, _| members.reopen(sole.spend()))
     }
     fn is_ours(&self, sole: &Sole) {
-        let ours = sole.0 == self.thread().id();
+        let ours = sole.thread == self.thread().id();
         check(
             ours || wrong!(AnyonesSoleWillDo),
             "LEAVE: this `Sole` is another thread's",
@@ -402,7 +402,7 @@ impl<S: Sys> Members<S> {
             self.phase = Phase::Narrowing(me)
         }
     }
-    fn reopen(&mut self, Sole(me): Sole) {
+    fn reopen(&mut self, me: ThreadId) {
         if self.phase == Phase::Narrowing(me) || wrong!(ReopenForgetsAKill) {
             self.phase = Phase::Open
         }
@@ -440,7 +440,10 @@ impl<S: Sys> State for Members<S> {
         match (want, self.load, self.phase) {
             (Want::Loaded, Some(how), _) => Got::Loaded(how),
             (Want::Closed, _, Phase::Closed(end)) => Got::Closed(end),
-            (Want::Sole(me), _, Phase::Narrowing(_)) => Got::Sole(Sole(*me)),
+            (Want::Sole(me), _, Phase::Narrowing(_)) => Got::Sole(Sole {
+                thread: *me,
+                spent: false,
+            }),
             (Want::Loaded | Want::Sole(_) | Want::Closed, ..) => stop("`ready` said so"),
         }
     }
@@ -452,9 +455,26 @@ impl<S: Sys> carrick_sync::Law for CurrentSpace<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
-/// Proof that its thread, the one with this number, is the only one left in its process. Spend it with [`Cx::reopen`].
-#[must_use]
-pub struct Sole(ThreadId);
+/// Proof that its thread, the one with this number, is the only one left in its process. Without
+/// [`reopen`](Cx::reopen) the process could never have another one.
+#[must_use = "a dropped `Sole` stops a test build: call `reopen`"]
+pub struct Sole {
+    thread: ThreadId,
+    spent: bool,
+}
+impl Sole {
+    fn spend(mut self) -> ThreadId {
+        self.spent = true;
+        self.thread
+    }
+}
+impl Drop for Sole {
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) && !wrong!(NobodyMissesAReopen) {
+            check(self.spent, "LEAVE: nobody reopened a process")
+        }
+    }
+}
 
 /// What `exec` or an exit has let go of. A vfork parent may be waiting for it.
 #[must_use = "a dropped `OldSpace` stops a test build: call `release`"]

@@ -1119,6 +1119,35 @@ fn a_new_program_keeps_what_linux_lets_it_keep() {
     all.call(host::SYS_DUP, [0], EMFILE);
     everywhere([all.case()]);
 }
+/// A new program reads what the old one has written into a pipe: execve(2), pipe(7). The end that is there still has no
+/// close-on-exec, and the other one has. So nobody can write any more, and the reader comes to the end.
+#[test]
+fn a_new_program_has_the_pipe_of_the_old_one() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const SET_MARK: u64 = 2;
+    const GET_MARK: u64 = 1;
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let pipe = |all: &mut Steps, flags, out: u64, into: u64| {
+        all.call(host::SYS_PIPE2, [new, flags], 0);
+        all.finds(new, &[into << 32 | out])
+    };
+    pipe(&mut all, 0, 3, 4);
+    pipe(&mut all, CLOSES_ON_EXEC, 5, 6);
+    all.put(new, &[JUNK]);
+    all.call(host::SYS_WRITE, [4, new, 8], 8);
+    all.call(host::SYS_FCNTL, [4, SET_MARK, 1], 0);
+
+    all.again();
+    all.call(host::SYS_FCNTL, [3, GET_MARK], 0);
+    for closed in [4, 5, 6] {
+        all.call(host::SYS_FCNTL, [closed, GET_MARK], EBADF);
+    }
+    all.call(host::SYS_READ, [3, old, 100], 8);
+    all.finds(old, &[JUNK]);
+    all.call(host::SYS_READ, [3, old, 100], 0);
+    everywhere([all.case()]);
+}
 /// A child has the handlers of its parent, and what it says about its signals doesn't save it either.
 #[test]
 fn a_childs_fault_ends_only_the_child() {

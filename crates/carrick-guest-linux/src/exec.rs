@@ -107,7 +107,9 @@ where
     if !wrong!(OldVectorsStay) {
         cx.extra(|extra| *extra = Default::default())
     }
-    cx.reopen(sole);
+    if !wrong!(AnExecNeverReopens) {
+        cx.reopen(sole)
+    }
     old.release(&mut cx.at);
     Ok(())
 }

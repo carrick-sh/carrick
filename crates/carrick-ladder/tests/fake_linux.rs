@@ -869,6 +869,74 @@ fn a_child_reads_what_its_parent_writes() {
         in_this_order(all, begins, &[SECOND, FIRST])
     })
 }
+/// How a parent hears whether its child has become another program: a pipe, and the child's end has close-on-exec. If `execve`
+/// fails, the child still has it and says why. If not, that end goes with the old program, and the parent finds the end of the
+/// pipe while the new program is still there. Many libraries that start programs do it like that.
+#[test]
+fn a_pipe_says_that_a_child_is_another_program() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const GET_MARK: u64 = 1;
+    const THIRD: u64 = SECOND + 8;
+    const BAD: &[u8] = b"/bad\0";
+    let word = OWN + 16;
+    let mut other = Family::new();
+    let begins = other.here();
+    other.comes_to(SECOND);
+    other.asks([FCNTL, 4, GET_MARK], Errno::EBADF.into());
+    other.ends();
+    let other = file(&[], &other.0, begins.0);
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks([CLOSE, 3, 0], ().into());
+    all.asks([EXECVE, FAR, 0], Errno::ENOEXEC.into());
+    all.0.push(Step::Store(word, 8));
+    all.moves(WRITE, [4, 8], word, bytes(8));
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR + BAD.len() as u64, 0], ().into());
+    let begins = all.here();
+    all.pipes(OWN, CLOSES_ON_EXEC, [3, 4]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.moves(READ, [3, 100], word, bytes(8));
+    all.finds_at(word, 8);
+    all.moves(READ, [3, 100], word, bytes(0));
+    all.comes_to(THIRD);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    let first = file(&[BAD, b"/other\0"].concat(), &all.0, begins.0);
+
+    let named = |path, bytes| File {
+        path,
+        ..File::unnamed(bytes)
+    };
+    let files = [
+        File::unnamed(&first),
+        named(c"/bad", b"no program"),
+        named(c"/other", &other),
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_pipe_says_that_a_child_is_another_program", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        // The parent has read that the first one failed, and sleeps in the pipe again.
+        only_one_is_at(&host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(held, [SECOND, THIRD], "the new program and its parent");
+        host.let_go(THIRD);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
 /// The end comes when nobody has a writing end any more, and a fork makes one more owner. The parent has closed its own, and
 /// reads what its child has left. Then it sleeps, because another child has that end too, and does nothing with it.
 #[test]

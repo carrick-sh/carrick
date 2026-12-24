@@ -22,6 +22,10 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
             let forgets = launch(row, Execs::ForgetsTheOldOne, 0);
             row.end_of(&forgets);
         }
+        "a_process_has_to_be_reopened" => {
+            let forgets = launch(row, Execs::ForgetsToReopen, 0);
+            row.end_of(&forgets);
+        }
         "a_sole_is_only_its_own_threads" => a_sole_is_only_its_own_threads(row),
         _ => return false,
     }
@@ -121,6 +125,7 @@ enum Execs {
     ChangesOften,
     Moves,
     ForgetsTheOldOne,
+    ForgetsToReopen,
     LendsItsSole,
     BorrowsASole,
 }
@@ -133,6 +138,7 @@ impl Execs {
             Execs::ChangesOften,
             Execs::Moves,
             Execs::ForgetsTheOldOne,
+            Execs::ForgetsToReopen,
             Execs::LendsItsSole,
             Execs::BorrowsASole,
         ];
@@ -347,6 +353,13 @@ impl ThreadRole<Machine> for ExecThread {
                 let sole = cx.narrow().expect("nobody kills it");
                 drop(cx.commit_space(&sole, new));
                 cx.reopen(sole);
+                cx.end_process(WELL)
+            }
+            Execs::ForgetsToReopen => {
+                let new = Space::new(&mut cx.at).expect("memory for a space");
+                let sole = cx.narrow().expect("nobody kills it");
+                cx.commit_space(&sole, new).release(&mut cx.at);
+                drop(sole);
                 cx.end_process(WELL)
             }
             Execs::LendsItsSole => {
