@@ -507,16 +507,20 @@ fn read_word(memory: &mut impl GuestMemory, pa: Gpa) -> Result<u32, MemoryFault>
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct BlockKey {
     pc: u64,
-    registers: Stage1Registers,
+    /// Not the space that maps it: a kernel's code is the same in all of them, and so is that of a program and its child.
+    frame: FrameGpa,
     el1: bool,
+    /// It says which accesses a block may do by itself.
+    sctlr: u64,
 }
 
 impl BlockKey {
-    fn for_cpu(cpu: &CpuState) -> Self {
+    fn for_cpu(cpu: &CpuState, frame: FrameGpa) -> Self {
         Self {
             pc: cpu.pc.0,
-            registers: Stage1Registers::for_cpu(cpu),
+            frame,
             el1: cpu.pstate.el == ExceptionLevel::El1,
+            sctlr: cpu.el1.sctlr.0,
         }
     }
 }
@@ -1421,7 +1425,8 @@ pub fn run<'ram, X: ExecuteBlock>(
             },
             Err(refused) => break Stop::Tables(refused),
         };
-        let key = BlockKey::for_cpu(cpu);
+        let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
+        let key = BlockKey::for_cpu(cpu, frame);
         let mut active_handle = None;
         // Before the look for the block. A later count could hide that the block is out of date.
         let mut code_seen = None;
@@ -1442,7 +1447,7 @@ pub fn run<'ram, X: ExecuteBlock>(
             let was_empty = chain_state.occupied_count() == 0;
             let generation = A64ChainGeneration {
                 domain,
-                regime: key.registers,
+                regime: Stage1Registers::for_cpu(cpu),
                 code_epoch: cur_code_epoch,
                 tlb_generation: cur_tlb_gen,
                 limits,
@@ -1476,7 +1481,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                 }
             }
         }
-        let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
         let identified = |generation| CodeIdentity { frame, generation };
         let known = memory.inner.known_code_generation(frame).map(identified);
         let uncached;
@@ -4396,6 +4400,12 @@ mod tests {
             report.work.stage1_walks <= 12,
             "#4038: pooled PhysicalTlb must walk only cold pages across 60 ASID switches (got {} walks)",
             report.work.stage1_walks
+        );
+        // Blocks begin at eight places of the first page, because each `MSR`, `ISB` and `B` ends one, and one in each work
+        // page. Both spaces run the first of them, from the same frame.
+        assert_eq!(
+            report.work.emitted_blocks, 10,
+            "it translated the same code twice"
         );
     }
 

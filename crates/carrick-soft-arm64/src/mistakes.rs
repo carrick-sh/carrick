@@ -18,6 +18,8 @@ carrick_wire::mistakes! {
     OldFlushesAreForgotten => ["carrick-soft-arm64 a_cpu_that_was_away_hears_of_each_flush" says "it read a page that was gone"] only_on "aarch64-linux";
     /// A flush of an address space leaves the links between its own blocks at EL1.
     SpacesOwnNoCode => ["carrick-soft-arm64 a_space_flush_is_for_its_own_code" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// A flush of one page takes only that page's own entry, though the CPU has others of the same large page.
+    ForgetsLargePages => ["carrick-soft-arm64 physical_tlb::tests::narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages" says "a piece of a large page is still there"] only_on "x86_64";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.
