@@ -4,7 +4,7 @@
 //! in `carrick-kernel` can run this very file.
 use crate::signal;
 use carrick_kernel::{ForkReady, Forked};
-use carrick_linux_abi::{Pid, WaitStatus};
+use carrick_linux_abi::{Pid, Tid, WaitStatus};
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
@@ -275,6 +275,10 @@ impl From<NoMemory> for NoChild {
     fn from(_: NoMemory) -> Self {
         NoChild::NoMemory
     }
+}
+/// Whose thread that is, if there is one with this number. Before slice 4 a process has only its first thread.
+pub(crate) fn process_of(thread: Tid) -> Option<Pid> {
+    Pid::new(thread.get()).filter(|process| Tid::first_of(*process) == thread)
 }
 /// No process has the number.
 pub(crate) struct NobodyThere;

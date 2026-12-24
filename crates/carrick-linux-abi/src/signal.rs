@@ -139,6 +139,12 @@ impl SignalSet {
         // An empty set has 64 zeros, and there is no signal 65.
         Signal::new(self.0.trailing_zeros().saturating_add(1))
     }
+    /// Those that stop a process, whoever sends them: signal(7).
+    pub fn that_stop() -> SignalSet {
+        Signal::all()
+            .filter(|one| one.does() == Does::Stops)
+            .collect()
+    }
     /// The signals of a program's own mistakes. A thread takes these before any other: #4698, fact 6.
     pub fn of_mistakes() -> SignalSet {
         [

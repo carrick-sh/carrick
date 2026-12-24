@@ -63,8 +63,10 @@ where
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
+        Call::Tgkill => passed.to(|args| signal::tgkill(cx, me, args)),
         Call::RtSigaction => passed.to(|args| signal::rt_sigaction(cx, me, args)),
         Call::RtSigprocmask => passed.to(|args| signal::rt_sigprocmask(cx, me, args)),
+        Call::RtSigpending => passed.to(|args| signal::rt_sigpending(cx, me, args)),
         Call::Sigaltstack => passed.to(|args| signal::sigaltstack(cx, me, args)),
 
         Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),

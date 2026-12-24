@@ -184,6 +184,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_program"),
     linux("second_program"),
     linux("kills"),
+    linux("signals"),
     linux("init"),
     linux("exitfork"),
     linux("subshell"),
@@ -338,6 +339,7 @@ const SLICE_2: &[Case] = &[
         args: &["fault"],
         ..Case::plain("kills")
     },
+    Case::plain("signals"),
     Case::plain("init"),
     Case::plain("exitfork"),
     Case::plain("subshell"),

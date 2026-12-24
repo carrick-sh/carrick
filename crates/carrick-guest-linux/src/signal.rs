@@ -5,14 +5,14 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    CpuOf, LengthOf, LinuxRegs, PlaceOrNull, arguments,
-    family::NobodyThere,
+    CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
+    family::{NobodyThere, process_of},
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Forked, Kill};
 use carrick_linux_abi::{
-    Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
+    Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
 };
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{Alert, Alerts, At, Ended, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
@@ -117,6 +117,7 @@ impl<S: Sys> Signals<S> {
     /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one
     /// waits too, because by the time it is let through, the process may want something else.
     pub(super) fn gets(&mut self, signal: Signal, to: To) -> Now {
+        self.takes_back(signal);
         let now = if self.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
             Now::Nothing
         } else {
@@ -133,6 +134,17 @@ impl<S: Sys> Signals<S> {
         };
         *waiting = waiting.with(signal.into());
         now
+    }
+    /// SIGCONT and the signals that stop a process take each other back, whether the new one then waits, does nothing or neither.
+    /// Real Linux 6.12 does so for `kill` and for `tkill`.
+    fn takes_back(&mut self, signal: Signal) {
+        let gone = match signal {
+            Signal::SIGCONT => SignalSet::that_stop(),
+            _ if signal.does() == Does::Stops => Signal::SIGCONT.into(),
+            _ => return,
+        };
+        self.for_thread = self.for_thread.without(gone);
+        self.for_process = self.for_process.without(gone)
     }
     /// The next one that ends the process. Whatever would come before it and does nothing is gone.
     pub(super) fn takes(&mut self) -> Option<Signal> {
@@ -293,7 +305,7 @@ arguments! {
         signal: Option<Signal> | EINVAL,
     }
 }
-/// kill(2). Nobody there (ESRCH) comes before a bad signal (EINVAL). It answers before the other one has ended.
+/// kill(2). It answers before the other one has ended. But a program that ends itself never hears an answer.
 ///
 /// So far it reaches one process, by its number.
 pub(crate) fn kill<S: Sys>(
@@ -304,31 +316,61 @@ pub(crate) fn kill<S: Sys>(
     let Whom::One(whom) = args.whom.read()? else {
         return Err(Early::Unwritten);
     };
-    let signal = args.signal.read();
-    let send = |at: &mut At<'_, FamilyL>, signals: &OfProcess<S>, it: &Forked<S>| match signal {
-        Ok(Some(signal)) => signals.gets(at, it, signal, To::Process),
+    send(cx, me, whom, args.signal.read(), To::Process)
+}
+/// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there.
+fn send<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    whom: Pid,
+    signal: Result<Option<Signal>, Errno>,
+    to: To,
+) -> Result<(), Early> {
+    let tell = |at: &mut At<'_, FamilyL>, all: &OfProcess<S>, it: &Forked<S>| match signal {
+        Ok(Some(signal)) => all.gets(at, it, signal, to),
         Ok(None) | Err(_) => Ok(()),
     };
     let member = &me.process.family.member;
-    let sent = member.tells(&mut cx.at, whom, send);
+    let sent = member.tells(&mut cx.at, whom, tell);
     let sent = sent.map_err(|NobodyThere| Errno::ESRCH)?;
     signal?;
-    Ok(sent.transpose().map(drop)?)
+    sent.unwrap_or(Ok(()))?;
+    Ok(())
 }
 arguments! {
-    pub(crate) unwritten struct TkillArgs {
+    pub(crate) struct TkillArgs {
         thread: Tid | EINVAL,
         signal: Option<Signal> | EINVAL,
     }
 }
-/// tkill(2). The first argument is a `Tid`, and no such number is EINVAL. Nobody there (ESRCH) comes before a bad signal
-/// (EINVAL).
+/// tkill(2). No such number is EINVAL. Then it goes like `kill`: nobody there (ESRCH) comes before a bad signal (EINVAL).
 pub(crate) fn tkill<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: TkillArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TkillArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    let thread = args.thread.read()?;
+    let process = process_of(thread).ok_or(Errno::ESRCH)?;
+    send(cx, me, process, args.signal.read(), To::Thread)
+}
+arguments! {
+    pub(crate) struct TgkillArgs {
+        /// By its first thread, whose number it has.
+        process: Tid | EINVAL,
+        thread: Tid | EINVAL,
+        signal: Option<Signal> | EINVAL,
+    }
+}
+/// tgkill(2). A thread of another process is nobody (ESRCH), and that also comes before a bad signal.
+pub(crate) fn tgkill<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TgkillArgs,
+) -> Result<(), Early> {
+    let (first, thread) = (args.process.read()?, args.thread.read()?);
+    let process = process_of(thread).filter(|process| Tid::first_of(*process) == first);
+    let process = process.ok_or(Errno::ESRCH)?;
+    send(cx, me, process, args.signal.read(), To::Thread)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {
@@ -407,6 +449,28 @@ pub(crate) fn rt_sigprocmask<S: Sys>(
     if let Some(to) = args.old.read() {
         to.put(cx, old)?
     }
+    Ok(())
+}
+arguments! {
+    pub(crate) struct RtSigpendingArgs {
+        to: Place<SignalSet>,
+        len: RoomFor<SignalSet>,
+    }
+}
+/// sigpending(2), with a second argument that only the kernel knows: how long the set is (EINVAL). Linux takes a shorter one too,
+/// and then writes only so many bytes. No C library asks for that, and nobody has written it.
+pub(crate) fn rt_sigpending<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: RtSigpendingArgs,
+) -> Result<(), Early> {
+    match args.len.read() {
+        Fits::Whole => {}
+        Fits::Shorter => return Err(Early::Unwritten),
+        Fits::Longer => return Err(Errno::EINVAL.into()),
+    }
+    let waiting = me.signals().all.with(&mut cx.at, |all, _| all.waiting());
+    args.to.read().put(cx, waiting)?;
     Ok(())
 }
 arguments! {

@@ -150,3 +150,10 @@ fn programs_that_only_need_children() {
         }
     })
 }
+/// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
+#[test]
+fn random_signals_do_what_linux_says() {
+    alone(|| {
+        as_on_linux(2, case("signals"));
+    })
+}

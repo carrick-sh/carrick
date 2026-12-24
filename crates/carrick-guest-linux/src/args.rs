@@ -26,7 +26,7 @@ use carrick_linux_abi::{
 use carrick_mem::{AccessError, Array, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Cursor, Record, bytes_of, check, index, low_half, must, received, sent, wrong};
-use core::{marker::PhantomData, mem::offset_of};
+use core::{cmp::Ordering, marker::PhantomData, mem::offset_of};
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
 pub trait Arguments {
@@ -223,6 +223,25 @@ impl<T: Record> Argument<1> for LengthOf<T> {
     type Read = Result<(), Errno>;
     fn read([len]: [Arg; 1]) -> Self::Read {
         len.length_of::<T>()
+    }
+}
+/// How much room the program has for a record, where Linux takes less than all of it too.
+pub struct RoomFor<T>(PhantomData<T>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fits {
+    Whole,
+    /// Only the first bytes of it.
+    Shorter,
+    Longer,
+}
+impl<T: Record> Argument<1> for RoomFor<T> {
+    type Read = Fits;
+    fn read([len]: [Arg; 1]) -> Fits {
+        match len.0.cmp(&(size_of::<T>() as u64)) {
+            Ordering::Less => Fits::Shorter,
+            Ordering::Equal => Fits::Whole,
+            Ordering::Greater => Fits::Longer,
+        }
     }
 }
 /// What it is depends on another argument, as in fcntl(2). Whoever knows that asks the [`Arg`].
