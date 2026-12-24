@@ -151,6 +151,15 @@ fn programs_that_only_need_children() {
         }
     })
 }
+/// Process groups and sessions, with every error of `setpgid` and `setsid`: 88 lines, each with an answer.
+#[test]
+fn groups_and_sessions_as_on_linux() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            as_on_linux(cpus, case("groups"));
+        }
+    })
+}
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
 /// Here is what isn't as on Linux yet. Whoever writes the missing piece takes it out.
 #[test]

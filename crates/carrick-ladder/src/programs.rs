@@ -240,6 +240,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("pingpong"),
     linux("maps"),
     linux("waits"),
+    linux("groups"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -398,6 +399,7 @@ const SLICE_2: &[Case] = &[
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("waits"),
+    Case::plain("groups"),
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),

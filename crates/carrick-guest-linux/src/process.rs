@@ -276,6 +276,7 @@ pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<
 impl From<Stays> for Early {
     fn from(why: Stays) -> Self {
         match why {
+            Stays::NotMine if wrong!(AStrangerIsForbidden) => Errno::EPERM.into(),
             Stays::NotMine => Errno::ESRCH.into(),
             Stays::NotAllowed => Errno::EPERM.into(),
         }
