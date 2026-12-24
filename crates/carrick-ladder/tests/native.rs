@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/early.rs"]
 mod early;
+#[path = "native/trace.rs"]
+mod trace;
 
 #[cfg(target_os = "linux")]
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
