@@ -18,8 +18,9 @@ use std::ffi::{CStr, CString};
 /// # }
 /// ```
 ///
-/// **It doesn't start yet.** The kernel gets the image and the command, and says that there's no program, until it can read
-/// one from an image. [`Program`](crate::Program) starts one that comes with the launch.
+/// **It doesn't start yet.** The kernel gets the image and the command, but it can't read a program from an image yet. So the
+/// launch fails with [`StartError::BadProgram`](carrick::StartError::BadProgram). [`Program`](crate::Program) starts one that
+/// comes with the launch.
 #[derive(Clone, Debug)]
 pub struct Container {
     /// All that the program can see of files.
@@ -69,7 +70,12 @@ impl From<Container> for LaunchSpec {
             folder: &what.folder,
             features: what.features,
         };
-        let payload = payload(&first, &what.args, &what.env, &[]);
+        let args = if wrong!(OnlyItsNameGoesAlong) {
+            what.args.get(..1).unwrap_or_default()
+        } else {
+            &what.args
+        };
+        let payload = payload(&first, args, &what.env, &[]);
         LaunchSpec {
             image: (!wrong!(TheImageStaysAtHome)).then(|| what.image.shared()),
             ..LaunchSpec::new(LINUX, payload.unwrap_or_default())
@@ -81,6 +87,7 @@ impl From<Container> for LaunchSpec {
 mod tests {
     use super::*;
     use crate::Packer;
+    use carrick_linux_abi::{Feature, Payload};
     use std::sync::Arc;
 
     fn empty() -> Image {
@@ -97,6 +104,31 @@ mod tests {
         // So a machine sees that two launches have the same one.
         assert!(Arc::ptr_eq(&file, &image.shared()));
         assert_eq!(launch.personality, LINUX);
+    }
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_container_says_what_to_run() {
+        let off = Features::without([Feature::Sockets, Feature::Internet]).expect("a whole set");
+        let one = Container {
+            env: vec![c"A=1".into(), c"B=2".into()],
+            folder: c"/home/me".into(),
+            features: off,
+            ..Container::new(empty()).command(["echo", "hello", "you"])
+        };
+        let first = First {
+            path: c"echo",
+            folder: c"/home/me",
+            features: off,
+        };
+        let (args, env) = ([c"echo", c"hello", c"you"], [c"A=1", c"B=2"]);
+        let mut wanted = vec![0; Payload::len(&first, &args, &env, &[]).expect("it's short")];
+        Payload::write(&first, &args, &env, &[], &mut wanted).expect("room");
+        let launch = LaunchSpec::from(one);
+        assert_eq!(launch.payload, wanted, "what the kernel gets to run");
+        // Nobody can start either of them, the first only until the kernel reads programs from an image.
+        assert!(Payload::read(&launch.payload).is_none());
+        let none = LaunchSpec::from(Container::new(empty()));
+        assert!(Payload::read(&none.payload).is_none());
     }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]
