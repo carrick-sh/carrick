@@ -534,6 +534,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Munmap
         | Call::Mprotect
         | Call::ArchPrctl
+        | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq

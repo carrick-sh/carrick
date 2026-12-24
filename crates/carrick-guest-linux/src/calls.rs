@@ -506,6 +506,35 @@ fn an_unwritten_case_is_counted() {
     })
 }
 
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
+/// those that nobody knows with them.
+#[test]
+fn another_operation_of_prctl_is_counted() {
+    alone("calls::another_operation_of_prctl_is_counted", || {
+        let mut host = boot();
+        const PDEATHSIG: u32 = 1;
+        const NAME: u32 = 15;
+        const NO_NEW_PRIVS: u32 = 38;
+        const SECCOMP: u32 = 21;
+        let others = [PDEATHSIG, NAME, NO_NEW_PRIVS, SECCOMP, 0, 1000, u32::MAX];
+        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        let written = [
+            (call(SYS_PRCTL, [3]), 1),
+            (call(SYS_PRCTL, [4, 0]), 0),
+            (call(SYS_PRCTL, [3]), 0),
+            (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
+        ];
+        let steps = [&others[..], &written.map(|(step, _)| step)].concat();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let mut want = vec![no(Errno::EINVAL); others.len()];
+        want.extend(written.map(|(_, answer)| answer));
+        assert_eq!(answers, want, "what `prctl` says");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, others.len() as u64, "gaps in carrick");
+        stop(host)
+    })
+}
+
 /// Without them, `fcntl` doesn't know the command, and that is no gap in carrick. A lease is no lock.
 #[test]
 fn locks_go_with_their_feature() {

@@ -137,11 +137,11 @@ impl<S: Sys> LinuxThread<S> {
             files,
             pipe: _,
             memory: _,
-            // Its limits stay: getrlimit(2).
-            start: _,
+            start,
         } = &**process;
         files.open.close_for_exec(at);
         member.signals.begin_again(at);
+        start.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)
     }

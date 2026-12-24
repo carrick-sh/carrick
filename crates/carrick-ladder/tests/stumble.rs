@@ -485,6 +485,7 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::RtSigpending
         | Call::Sigaltstack
         | Call::ArchPrctl
+        | Call::Prctl
         | Call::SetTidAddress
         | Call::SetRobustList
         | Call::GetRobustList

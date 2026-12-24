@@ -1,0 +1,30 @@
+{
+  "program": "dumpable",
+  "arch": "x86_64",
+  "program_sha256": "40269841455a1a0cd3a8a379692ffddebbb6dcbdab3274d758cb58374a1216f1",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 646,
+  "stdout_sha256": "d0cbe692e6c34ef5e43f868f47934fdb71e828299bd6b2aa205c879e4baa16dd",
+  "stdout": "whether there may be a core file\n  at the start 1\n  0 0\n    now 0\n  2 -22\n    now 0\n    and 1 0\n    now 1\n  2 -22\n    now 1\n  3 -22\n    now 1\n  the largest number -22\n    now 1\n  0 in the low half, and more above it -22\n    now 1\n  1 in the low half, and more above it -22\n    now 1\nsomething in an argument that nobody needs\n  to ask 1\n  to set 0 0\n    now 0\n  only the low half of the operation counts 0\n    now 1\na child\n  has what its parent has 0\n  and changes only its own 1\n  its parent's 0\na child that may not, and without a limit\n  is ended by signal 3\n  and has left a core file 0\na new program of a process that may not\n  may again 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      39,
+      56,
+      59,
+      61,
+      62,
+      157,
+      302
+    ],
+    "unnoticed": []
+  }
+}

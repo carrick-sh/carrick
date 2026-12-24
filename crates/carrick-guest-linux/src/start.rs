@@ -12,20 +12,24 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ArchPrctl, ByteCount, Errno, GetrandomFlags, Limit, Limits, Resource, Rlimit, RobustList, Tid,
-    UtsText, Utsname, Word,
+    Answer, ArchPrctl, ByteCount, Dumpable, Errno, GetrandomFlags, Limit, Limits, Prctl, Resource,
+    Rlimit, RobustList, Tid, UtsText, Utsname, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{Racy, must, wrong};
+use carrick_wire::{Count, Racy, must, wrong};
 use core::ffi::CStr;
 
 pub(crate) struct OfProcess<S: Sys> {
-    limits: Locked<AllLimits, ObjectL, S>,
+    allowed: Locked<Allowed, ObjectL, S>,
 }
-struct AllLimits(Limits);
-impl Law for AllLimits {
-    /// Each has a law of its own, and [`Rlimit::may_become`] is that.
+/// What a process may.
+struct Allowed {
+    limits: Limits,
+    dumpable: Dumpable,
+}
+impl Law for Allowed {
+    /// Each limit has a law of its own, and [`Rlimit::may_become`] is that.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
@@ -41,30 +45,45 @@ impl<S: Sys> OfProcess<S> {
         limit
     }
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
-        self.limits.with(at, |all, _| all.0.of(of))
+        self.allowed.with(at, |may, _| may.limits.of(of))
     }
-    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE`, core(5).
+    /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
-        self.limits
-            .with(at, |all, _| all.0.of(Resource::Core).soft != Limit(0))
+        self.allowed.with(at, |may, _| {
+            let wants = may.dumpable == Dumpable::Yes || wrong!(ACoreThatNobodyWants);
+            wants && may.limits.of(Resource::Core).soft != Limit(0)
+        })
     }
-    /// For a child: getrlimit(2).
+    /// For the next program. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on Linux if it has
+    /// rights that the old one hadn't, and here no program has any of its own.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ANewProgramLeavesNoCore) {
+            self.allowed.with(at, |may, _| may.dumpable = Dumpable::Yes)
+        }
+    }
+    /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasTheFirstLimits) {
             return OfProcess::default();
         }
-        let mut limits = self.limits.with(at, |all, _| all.0);
+        let (mut limits, mut dumpable) = self.allowed.with(at, |may, _| (may.limits, may.dumpable));
+        if wrong!(EveryChildMayLeaveACore) {
+            dumpable = Dumpable::Yes
+        }
         if wrong!(AChildHasOneFirstLimit) {
             limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
         }
-        let limits = Locked::new(AllLimits(limits));
-        OfProcess { limits }
+        let allowed = Locked::new(Allowed { limits, dumpable });
+        OfProcess { allowed }
     }
 }
 impl<S: Sys> Default for OfProcess<S> {
     fn default() -> Self {
-        let limits = Locked::new(AllLimits(Limits::new(first_limit)));
-        OfProcess { limits }
+        let allowed = Locked::new(Allowed {
+            limits: Limits::new(first_limit),
+            dumpable: Dumpable::Yes,
+        });
+        OfProcess { allowed }
     }
 }
 /// The limits that a program begins with: what the programs had that made the records in `carrick-ladder/native`: `surroundings` in `tests/native.rs`.
@@ -180,6 +199,37 @@ where
     }
 }
 arguments! {
+    pub(crate) struct PrctlArgs {
+        operation: Prctl,
+        value: Arg,
+    }
+}
+/// prctl(2), so far only for whether the process may leave a core file.
+///
+/// Every other operation is EINVAL, as Linux says it of one that it doesn't know. So a program goes on as on an older Linux. But some
+/// of them Linux does know, and nobody can tell which the program meant. So each of them is counted.
+pub(crate) fn prctl<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PrctlArgs,
+) -> Result<Answer, Early> {
+    let allowed = &me.process.start.allowed;
+    match args.operation.read() {
+        Prctl::Dumpable => Ok(allowed.with(&mut cx.at, |may, _| may.dumpable).into()),
+        Prctl::SetDumpable => {
+            let to = args.value.read().read(Errno::EINVAL)?;
+            allowed.with(&mut cx.at, |may, _| may.dumpable = to);
+            Ok(().into())
+        }
+        Prctl::Another => {
+            if !wrong!(AnotherOperationIsNoGap) {
+                S::count(Count::UnknownCall)
+            }
+            Err(Errno::EINVAL.into())
+        }
+    }
+}
+arguments! {
     pub(crate) struct SetTidAddressArgs { at: Word }
 }
 /// set_tid_address(2). It answers who the caller is, and it never fails.
@@ -277,14 +327,14 @@ pub(crate) fn prlimit64<S: Sys>(
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
     is_the_caller(me, args.who.read()?)?;
     let what = args.what.read()?;
-    let old = me.process.start.limits.with(&mut cx.at, |all, _| {
-        let old = all.0.of(what);
+    let old = me.process.start.allowed.with(&mut cx.at, |may, _| {
+        let old = may.limits.of(what);
         if let Some(new) = new {
             old.may_become(new)?;
             if new != old && nobody_holds_it(what) {
                 return Err(Early::Unwritten);
             }
-            all.0.set(what, new)
+            may.limits.set(what, new)
         }
         Ok(old)
     })?;

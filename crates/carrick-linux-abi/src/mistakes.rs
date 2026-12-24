@@ -89,4 +89,8 @@ carrick_wire::mistakes! {
     NoProgramHeaders => [
         "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
         "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
+    /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
+    TwoIsAYes => [
+        "carrick-linux-abi a_process_may_leave_a_core_or_not" says "0x2",
+        "carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
 }
