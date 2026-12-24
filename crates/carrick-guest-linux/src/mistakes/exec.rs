@@ -18,4 +18,8 @@ carrick_wire::mistakes! {
         "carrick-guest-linux exec::tests::whose_page_it_is_decides" says "and not with fewer"];
     /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
     OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
+    /// However many strings there are, all of them are counted before anybody else gets a turn or a kill is heard.
+    CountingIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "counting: it goes on and on"];
+    /// They are measured in one stretch, and only then others get a turn.
+    MeasuringIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "measuring: it goes on and on"];
 }

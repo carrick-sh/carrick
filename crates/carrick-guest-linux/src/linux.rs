@@ -3,7 +3,7 @@ use crate::{
     Brought, LinuxRegs,
     descriptors::OpenFile,
     door, exec, family, files,
-    load::{first_stack, parse, place},
+    load::{Steps, first_stack, parse, place},
     memory, pipe, signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
@@ -79,7 +79,8 @@ where
         let program = parse::<S>(bytes)?;
         let stack = first_stack(cx, payload.told(), path, &program)?;
         let mut strings = Brought(payload.strings());
-        let start = place(&cx.space, &mut cx.at, &cx.me, &stack, &mut strings)?;
+        let space = cx.space.share();
+        let start = place(&space, &mut Steps::new(cx), &stack, &mut strings)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
