@@ -69,6 +69,14 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 
+/// Would `signal` start a handler of the program now? One that the thread holds back doesn't.
+pub(crate) fn has_handler<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) -> bool {
+    let is_held_back = (me.signal.said).with(&mut cx.at, |said, _| said.held_back.has(signal));
+    let actions = &me.process.signal.actions;
+    let action = actions.with(&mut cx.at, |all, _| *all.of(signal));
+    !is_held_back && ![SigAction::DEFAULT, SigAction::IGNORE].contains(&action.handler)
+}
+
 arguments! {
     pub(crate) unwritten struct KillArgs {
         whom: Whom | ESRCH,

@@ -185,9 +185,7 @@ pub(crate) fn get_robust_list<S: Sys>(
     me: &LinuxThread<S>,
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    if args.who.read()?.is_some() {
-        return Err(Early::Unwritten);
-    }
+    is_the_caller(args.who.read()?)?;
     let head = me.start.robust.with(&mut cx.at, |now, _| now.0);
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
@@ -234,9 +232,7 @@ pub(crate) fn prlimit64<S: Sys>(
     args: Prlimit64Args,
 ) -> Result<(), Early> {
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
-    if args.who.read()?.is_some() {
-        return Err(Early::Unwritten);
-    }
+    is_the_caller(args.who.read()?)?;
     let what = args.what.read()?;
     let old = me.process.start.limits.with(&mut cx.at, |all, _| {
         let old = all.0.of(what);
@@ -254,6 +250,13 @@ pub(crate) fn prlimit64<S: Sys>(
     }
     Ok(())
 }
+/// Threads have no numbers yet. So a call about anybody else isn't written.
+fn is_the_caller(who: Option<Tid>) -> Result<(), Early> {
+    match who {
+        Some(_) if !wrong!(EverybodyIsTheCaller) => Err(Early::Unwritten),
+        _ => Ok(()),
+    }
+}
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.
 fn nobody_holds_it(what: Resource) -> bool {
@@ -262,7 +265,8 @@ fn nobody_holds_it(what: Resource) -> bool {
         Resource::Cpu | Resource::Data | Resource::Processes | Resource::AddressSpace => {
             !wrong!(ALimitThatNobodyHolds)
         }
-        // For the next program, as on Linux. This one has its stack already, and it's 8 MiB long whatever the limit says.
+        // For the next program, as on Linux. This one has its stack already. It's 128 KiB long whatever
+        // the limit says, until its pages come when they are touched.
         Resource::Stack => false,
         // `descriptors` goes by it.
         Resource::OpenFiles => false,

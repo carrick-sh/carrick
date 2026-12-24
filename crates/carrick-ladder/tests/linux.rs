@@ -376,6 +376,35 @@ fn a_fault_ends_the_program() {
     everywhere(faults());
 }
 
+/// The program has this for `signal`, holds back those in `mask`, and then makes a mistake.
+fn fault_with(signal: Signal, handler: u64, mask: u64, word: &str, ends: Signal) -> Case {
+    let mut all = Steps::default();
+    all.put(*TAKES, &[handler, 0, 0, 0, mask]);
+    let number = signal.get().into();
+    all.call(host::SYS_RT_SIGACTION, [number, *TAKES, 0, 8], 0);
+    all.call(host::SYS_RT_SIGPROCMASK, [0, *TAKES + 32, 0, 8], 0);
+    let mut case = all.case();
+    case.args.push(word.into());
+    case.status = Status::Signalled(ends);
+    case
+}
+/// Nobody has a handler there.
+const HANDLER: u64 = 0x1111;
+/// What a program has said about its signals doesn't save it, unless it has a handler for this one.
+fn faults_without_a_handler() -> [Case; 3] {
+    let (ours, other) = (Signal::SIGSEGV, Signal::SIGBUS);
+    let held_back = 1 << (ours.get() - 1);
+    [
+        fault_with(ours, 1, 0, "read:0", ours),
+        fault_with(ours, HANDLER, held_back, "read:0", ours),
+        fault_with(other, HANDLER, 0, "read:0", ours),
+    ]
+}
+#[test]
+fn a_fault_cant_be_ignored() {
+    everywhere(faults_without_a_handler());
+}
+
 /// Writes that run into a hole, and some that end before it: how many bytes are there, how many are asked for,
 /// and the answer.
 const HOLES: [(u64, u64, i64); 15] = {
@@ -1507,6 +1536,20 @@ mod on_carrick {
             runs(&hears, &limits.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
             assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
+            // Another process, and the caller keeps what it has.
+            let mut other = Steps::default();
+            let (new, old, who) = (*TAKES, *GIVES, 999);
+            other.put(new, &[5, 5]);
+            other.put(old, &[JUNK; 2]);
+            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ENOSYS);
+            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ENOSYS);
+            other.finds(old, &[JUNK; 2]);
+            other.call(host::SYS_PRLIMIT64, [0, 4, 0, old], 0);
+            other.finds(old, &[0, MINUS]);
+            let hears = machine();
+            runs(&hears, &other.case());
+            let counted = stop(hears).kernel[Count::UnknownCall as usize];
+            assert_eq!(counted, 2, "calls about others were counted");
             // What a call can be asked for, and nobody has written it yet.
             #[cfg(target_arch = "x86_64")]
             {
@@ -1518,6 +1561,21 @@ mod on_carrick {
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
                 assert_eq!(counted, 6, "codes of arch_prctl were counted");
             }
+        })
+    }
+    /// Slice 5 runs handlers. Until then the program ends as if it had none, and somebody has to hear of that.
+    #[test]
+    fn a_handler_that_doesnt_run_is_counted() {
+        alone(|| {
+            let counted = |cases: &[Case]| {
+                let machine = machine();
+                cases.iter().for_each(|case| runs(&machine, case));
+                stop(machine).kernel[Count::UnknownCall as usize]
+            };
+            let with = [(Signal::SIGSEGV, "read:0"), (Signal::SIGILL, "undefined")]
+                .map(|(signal, word)| fault_with(signal, HANDLER, 0, word, signal));
+            let got = [counted(&with), counted(&faults_without_a_handler())];
+            assert_eq!(got, [2, 0], "handlers were counted");
         })
     }
     /// What a program has before it has asked for anything, as the records in `native` say of real Linux: see

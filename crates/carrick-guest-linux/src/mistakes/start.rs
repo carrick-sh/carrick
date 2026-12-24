@@ -3,6 +3,9 @@ carrick_wire::mistakes! {
     /// A program sets a limit, nobody holds it, and nobody hears of that.
     ALimitThatNobodyHolds => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "carrick's answers to"];
+    /// A program lowers another one's limit, and gets it itself.
+    EverybodyIsTheCaller => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
+        says "carrick's answers to"];
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
         says "carrick's answers to"];
