@@ -220,10 +220,11 @@ fn forget_old_code(ram: &GuestRam, at: Gpa, len: usize) {
     }
 }
 fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) {
-    let len = bytes.len() as u64;
-    let place = ram.bytes(at, len).expect("inside RAM");
-    place.copy_from(bytes);
-    ram.wrote(at, len);
+    if wrong!(LoaderTellsNobody) {
+        let place = ram.bytes(at, bytes.len() as u64).expect("inside RAM");
+        return place.copy_from(bytes);
+    }
+    ram.write(at, &[bytes]).expect("inside RAM");
 }
 
 /// Why a kernel can't start in this RAM.
