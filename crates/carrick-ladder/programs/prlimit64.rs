@@ -392,8 +392,10 @@ fn brk(to: u64) -> u64 {
 }
 /// How many pages this program has by now, as this limit counts them. Nobody says so, but there is a lowest limit at which it
 /// gets one more.
+///
+/// It doesn't try 0, because that may be no limit at all: `no_data_at_all`. On arm64 this program begins without any page of data.
 fn has(which: u64) -> u64 {
-    let (mut low, mut high) = (0, 1 << 34);
+    let (mut low, mut high) = (1, 1 << 34);
     while low < high {
         let middle = (low + high) / 2;
         must(set(which, limit(pages(middle), RLIM_INFINITY)));
