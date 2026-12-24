@@ -667,6 +667,46 @@ fn another_program_is_an_ordinary_child() {
         })
     })
 }
+/// Its parent asked for no signal, and becomes another program itself. From then on that child sends SIGCHLD, and leaves nothing if that is
+/// ignored. A plain wait doesn't see it any better. The next child is as this program wants it (Linux 6.12, x86-64: `another`).
+#[test]
+fn its_parent_is_another_program() {
+    alone("family::tests::its_parent_is_another_program", || {
+        first_process(|at, first| {
+            let clones = || wants(Whom::Everybody, 1 << 31);
+            let hear = |at: &mut At<'_, Top>| {
+                [anybody(), clones()].map(|wants| asks(at, first, &wants).map(hears))
+            };
+            // Whether SIGCHLD comes when it ends, and whether anything is left of it.
+            let ends = |at: &mut At<'_, Top>, child: &Member<Fake>| {
+                child.leaves(&mut at.lend(), end_of(child.pid));
+                let comes = first.signals.has_come(at, Signal::SIGCHLD);
+                (comes, taken(at, first).contains(&child.pid))
+            };
+            let [early, old, ignored] =
+                [(); 3].map(|_| has_a_child_that_sends(at, first, None));
+            assert_eq!(ends(at, &early), (false, true), "one that ended before that");
+            assert!(matches!(asks(at, first, &clones()), Some(Got::Child(..))));
+            first.forgets(at, early.pid);
+            first.begins_again(at);
+            let new = has_a_child_that_sends(at, first, None);
+            assert_eq!(hear(at), [Some(Hears::Nobody), None], "while all live");
+            assert_eq!(ends(at, &old), (true, true), "an old one");
+            let its = Hears::Child(old.pid.get());
+            let want = [Some(Hears::Nobody), Some(its)];
+            assert_eq!(hear(at), want, "of an old one that has ended");
+            first.forgets(at, old.pid);
+            assert_eq!(ends(at, &new), (false, true), "a new one");
+            first.forgets(at, new.pid);
+            wants_with_sigchld(at, first, ChildSignal::Ignored);
+            let new = has_a_child_that_sends(at, first, None);
+            assert_eq!(ends(at, &ignored), (false, false), "an old one, and ignored");
+            assert_eq!(ends(at, &new), (false, true), "a new one, and ignored");
+            first.forgets(at, new.pid);
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}
 
 /// Somebody in a plain list, which has the rules of setpgid(2), setsid(2) and wait(2), and those for orphans, as real Linux has them
 /// (6.12, x86-64). It is so short that anybody can compare the two.
@@ -678,8 +718,10 @@ struct One {
     group: u32,
     session: u32,
     over: bool,
-    /// It sends SIGCHLD when it ends.
+    /// A plain wait sees it.
     ordinary: bool,
+    /// It sends SIGCHLD when it ends. An ordinary child always does.
+    sends: bool,
     /// It has become another program.
     another: bool,
     /// It ignores SIGCHLD, and whoever it forks does so too.
@@ -703,6 +745,7 @@ impl Plainly {
             session: 1,
             over: false,
             ordinary: true,
+            sends: true,
             another: false,
             ignores: false,
         };
@@ -753,12 +796,13 @@ impl Plainly {
         if my.parent == 1 {
             told.push(my)
         }
-        if my.parent != 0 && !(ignores(self, my.parent) && my.ordinary) {
+        if my.parent != 0 && !(ignores(self, my.parent) && my.sends) {
             others.insert(place, One { over: true, ..my })
         }
         let come = its.into_iter().map(|one| One {
             parent: heir,
             ordinary: true,
+            sends: true,
             ..one
         });
         others.extend(come.filter(|one| !(one.over && ignores(self, heir))));
@@ -860,6 +904,7 @@ impl<'a> World<'a> {
             pid,
             parent,
             ordinary: at_its_end == CHLD,
+            sends: at_its_end == CHLD,
             another: false,
             ..its
         });
@@ -901,7 +946,9 @@ impl<'a> World<'a> {
         self.get(me).begins_again(at);
         let mine = self.plain.0.iter_mut().find(|one| one.pid == me);
         let mine = mine.expect("whoever asks");
-        (mine.ordinary, mine.another) = (true, true);
+        (mine.ordinary, mine.sends, mine.another) = (true, true, true);
+        let its = self.plain.0.iter_mut().filter(|one| one.parent == me);
+        its.for_each(|one| one.sends = true);
         self.wakes(at, &[])
     }
     /// All of an end, without anything in between.
@@ -942,7 +989,7 @@ impl<'a> World<'a> {
                 }
             }
             let told = self.plain.leaves(gone);
-            let sends = |one: &One| one.ordinary || one.parent != 1;
+            let sends = |one: &One| one.sends || one.parent != 1;
             self.hears(at, &told, told.iter().any(sends));
             self.wakes(at, &told)
         } else {
@@ -1158,6 +1205,9 @@ fn leaving_is_one_step() {
                         all.ends(at, child)
                     }
                 }
+                if mixed.below(3) == 0 {
+                    all.execve(at, parent)
+                }
             }
             let first_leaves_too = mixed.below(4) == 0;
             let mut leaving: Vec<_> = parents[1..].iter().map(|one| all.get(*one)).collect();
@@ -1211,6 +1261,12 @@ fn leaving_is_one_step() {
                 }
             }
             if !first_leaves_too {
+                // Whoever has gone back to its first parent, and then has come here, is still the program that it was.
+                all.wakes_up(at);
+                let its = all.plain.0.iter().filter(|one| one.parent == 1);
+                for child in its.map(|one| one.pid).collect::<Vec<_>>() {
+                    all.setpgid(at, 1, child, child)
+                }
                 return all.all_go(at);
             }
             // Whoever is over by now has nobody who could wait for it, so its number is free.

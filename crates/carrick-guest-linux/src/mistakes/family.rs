@@ -164,6 +164,25 @@ carrick_wire::mistakes! {
     /// still sends nothing. SIGCHLD is ignored there, and process 1 hears of the child all the same.
     TheOldProgramGoesBack => [
         "carrick-guest-linux family::tests::another_program_ends_while_its_parent_leaves" says "whom a wait takes"];
+    /// The same, and it was another program already. Once process 1 has it, it can still be moved.
+    WhoGoesBackIsTheOldProgram => ["carrick-guest-linux family::tests::leaving_is_one_step" says "what setpgid says to 1"];
+    /// A process has a "clone" child and becomes another program. That child still sends nothing when it ends.
+    TheOldOnesSendTheSame => [
+        "carrick-guest-linux family::tests::its_parent_is_another_program" says "an old one",
+        "carrick-guest-linux family::tests::groups_and_sessions" says "whether SIGCHLD has come",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
+    /// The same, and a child that comes later sends SIGCHLD too.
+    EveryChildIsAnOldOne => [
+        "carrick-guest-linux family::tests::its_parent_is_another_program" says "one that ended before that",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
+    /// The same, and a plain wait sees the old ones from then on.
+    APlainWaitSeesTheOldOnes => [
+        "carrick-guest-linux family::tests::its_parent_is_another_program" says "while all live",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
+    /// The same, and SIGCHLD is ignored. An old one still leaves its status.
+    TheOldOnesArentIgnored => [
+        "carrick-guest-linux family::tests::its_parent_is_another_program" says "an old one, and ignored",
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
     /// Whoever leads a session goes to another group.
     ALeaderLeavesItsGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
     /// `setpgid` puts somebody into a group of another session.

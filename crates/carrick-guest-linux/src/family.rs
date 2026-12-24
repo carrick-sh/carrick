@@ -766,6 +766,9 @@ impl<S: Sys> Member<S> {
     /// It runs another program from now on: execve(2). So its parent can't move it to another group any more: setpgid(2). And when
     /// it ends, its parent gets SIGCHLD, whatever that one has asked for. A plain wait sees it from now on, and one with
     /// `__WCLONE` doesn't. Whoever sleeps in a wait looks again only once it ends.
+    ///
+    /// The children that it has already send it SIGCHLD too from now on, whatever the old program asked for, and leave nothing if that
+    /// one is ignored. No manual says so, but Linux does it (6.12, x86-64). Its waits see them as before.
     pub(crate) fn begins_again(&self, at: &mut At<'_, Top>) {
         #[cfg(carrick_planted)]
         if wrong!(AnExecTellsItsOldParent) {
@@ -780,6 +783,7 @@ impl<S: Sys> Member<S> {
             if let Some(parent) = known.stands_with(self.pid) {
                 (parent.children).with(at, |all, _| all.is_another(self.pid))
             }
+            (self.children).with(at, |all, _| all.their_parent_is_another())
         })
     }
     /// setsid(2): a session of its own, and a group of its own in it. Not if there is a group with its number, also if it has left
@@ -1016,6 +1020,8 @@ struct Children<S: Sys> {
     row: Map<Stand, Pid, S>,
     /// Whose turn is next.
     next: Turn,
+    /// Whoever came before this turn came before this parent last became another program.
+    since: Turn,
     /// Another parent is just leaving it these. Until it has left, they are here for nobody.
     coming: Option<Coming>,
     /// Only while it is told, in one hold of the gate: this one has ended. Whoever sleeps in a wait for it looks again.
@@ -1174,6 +1180,7 @@ impl<S: Sys> Children<S> {
             all: Map::new(),
             row: Map::new(),
             next: Turn::FIRST,
+            since: Turn::FIRST,
             coming: None,
             ended: None,
             came_in: None,
@@ -1234,6 +1241,7 @@ impl<S: Sys> Children<S> {
         let child = Child {
             turn,
             at_its_end,
+            is_another: child.is_another && !wrong!(WhoGoesBackIsTheOldProgram),
             ..child
         };
         Some((place, child))
@@ -1322,6 +1330,19 @@ impl<S: Sys> Children<S> {
         }
         self.puts(place, pid, child)
     }
+    /// They keep their places in the row, so nobody has to look at each of them.
+    fn their_parent_is_another(&mut self) {
+        if wrong!(APlainWaitSeesTheOldOnes) {
+            let mut next = Pid::new(1);
+            while let Some((&pid, _)) = next.and_then(|next| self.all.starting_at(&next)) {
+                let (place, mut child) = must(self.loses(pid), NOT_IN_THE_ROW);
+                child.at_its_end = Some(Signal::SIGCHLD);
+                self.puts(place, pid, child);
+                next = Pid::new(pid.get() + 1)
+            }
+        }
+        self.since = self.next
+    }
     fn loses(&mut self, pid: Pid) -> Option<(Place<S>, Child)> {
         let (number, child) = self.all.take(&pid)?;
         let stands = (child.stands()).map(|stand| {
@@ -1345,7 +1366,16 @@ impl<S: Sys> Children<S> {
     }
     /// The signal that this one sends when it ends.
     fn at_its_end(&self, pid: Pid) -> Option<Signal> {
-        self.all.get(&pid)?.at_its_end
+        self.sent_by(self.all.get(&pid)?)
+    }
+    /// SIGCHLD if this parent has become another program since the child came: see [`begins_again`](Member::begins_again).
+    fn sent_by(&self, child: &Child) -> Option<Signal> {
+        let is_older = child.turn < self.since || wrong!(EveryChildIsAnOldOne);
+        if is_older && !wrong!(TheOldOnesSendTheSame) {
+            Some(Signal::SIGCHLD)
+        } else {
+            child.at_its_end
+        }
     }
     /// Says whether it stays, for somebody to wait for. If this parent ignores its children, there never was a status. Whoever
     /// sleeps in a wait for it looks again now: see [`ended`](Children::ended).
@@ -1362,7 +1392,12 @@ impl<S: Sys> Children<S> {
             group: child.group,
         };
         self.ended = Some(ended);
-        let counts = child.sort() == Sort::Ordinary || wrong!(AnySignalIsIgnored);
+        let sent = if wrong!(TheOldOnesArentIgnored) {
+            child.at_its_end
+        } else {
+            self.sent_by(&child)
+        };
+        let counts = sent == Some(Signal::SIGCHLD) || wrong!(AnySignalIsIgnored);
         if remains == Remains::Nothing && counts && !wrong!(IgnoredChildStays) {
             if wrong!(AnIgnoredEndIsUnheard) {
                 self.ended = None

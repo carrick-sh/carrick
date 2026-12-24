@@ -5,7 +5,7 @@
 //! setpgid(2). And it sends SIGCHLD when it ends, whatever `clone` asked for: execve(2). So a plain wait sees it from then on.
 //!
 //! The manuals don't say which of two mistakes wins, what becomes of that when the child gets another parent, or what a wait hears that
-//! sleeps already.
+//! sleeps already. Nor do they say what the parent's own `execve` changes for the children that it has already.
 
 use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
@@ -42,12 +42,15 @@ const fn number(x86: u64, arm: u64) -> u64 {
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
 const CLOSE: u64 = number(3, 57);
+const RT_SIGACTION: u64 = number(13, 134);
+const RT_SIGPROCMASK: u64 = number(14, 135);
 const GETPID: u64 = number(39, 172);
 const CLONE: u64 = number(56, 220);
 const EXECVE: u64 = number(59, 221);
 const WAIT4: u64 = number(61, 260);
 const SETPGID: u64 = number(109, 154);
 const SETSID: u64 = number(112, 157);
+const RT_SIGPENDING: u64 = number(127, 136);
 const GETPGID: u64 = number(121, 155);
 const EXIT_GROUP: u64 = number(231, 94);
 const OPENAT: u64 = number(257, 56);
@@ -62,6 +65,10 @@ const WALL: u64 = 1 << 30;
 const WCLONE: u64 = 1 << 31;
 /// All that `fork` asks of `clone`: a signal when the child ends. Without one, wait(2) calls it a "clone" child.
 const SIGCHLD: u64 = 17;
+/// A set of signals: sigprocmask(2).
+static JUST_SIGCHLD: u64 = 1 << (SIGCHLD - 1);
+const SIG_BLOCK: u64 = 0;
+const SIG_IGN: u64 = 1;
 
 /// What isn't given is 0.
 fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
@@ -190,7 +197,7 @@ fn until(process: u64, state: u8) {
     }
 }
 
-/// What a process is told to do, by a letter. After each step but the last it answers with an error, or 0.
+/// What a process is told to do, by a letter. After each step but the last it answers with an error, or 0, or what it was asked for.
 const ENDS: u8 = b'e';
 /// It becomes this program, from its beginning.
 const RUNS: u8 = b'x';
@@ -204,8 +211,19 @@ const COMES: u8 = b'c';
 const BEGINS: u8 = b's';
 /// It has a child, which gets orders of its own.
 const FORKS: u8 = b'h';
+/// It has a "clone" child, which gets orders of its own.
+const CLONES: u8 = b'k';
 /// It moves its child to a group of that one's own.
 const MOVES: u8 = b'm';
+/// SIGCHLD stays with it, so that it can say whether one has come. An `execve` changes nothing there.
+const BLOCKS: u8 = b'b';
+/// It ignores SIGCHLD, and nor does an `execve` change that.
+const IGNORES: u8 = b'i';
+/// It waits for anybody, at once, and says what it hears: a plain wait, or one for all children.
+const WAITS: u8 = b'w';
+const WAITS_FOR_ALL: u8 = b'a';
+/// It says 1 if SIGCHLD has come, or 0.
+const HAS_COME: u8 = b'?';
 
 /// Where a process has its orders and its answers, and then the same for the child that it may have. An `execve` changes nothing there.
 const MINE: Pipe = Pipe(60, 61);
@@ -251,14 +269,14 @@ impl Child {
         };
         [child, its_child]
     }
-    /// How it went: 0, or an error.
+    /// What it answers: 0 if it went well, and an error is below 0.
     fn does(self, step: u8) -> i64 {
         self.orders.put(step);
         if step == ENDS {
             until(self.number, b'Z');
             0
         } else {
-            -i64::from(self.answers.take())
+            i64::from(self.answers.take() as i8)
         }
     }
     /// All of them go well.
@@ -290,8 +308,8 @@ fn obeys(code: u8) -> ! {
             GOES => moves(0, 0),
             COMES => moves(0, must(call(GETPGID, [1]))),
             BEGINS => call(SETSID, []).min(0),
-            FORKS => {
-                its_child = must(call(CLONE, [SIGCHLD]));
+            step @ (FORKS | CLONES) => {
+                its_child = must(call(CLONE, [if step == FORKS { SIGCHLD } else { 0 }]));
                 if its_child == 0 {
                     must(call(DUP3, [ITS_CHILDS.0, MINE.0]));
                     must(call(DUP3, [ITS_CHILDS.1, MINE.1]));
@@ -300,9 +318,26 @@ fn obeys(code: u8) -> ! {
                 0
             }
             MOVES => moves(its_child, its_child),
+            BLOCKS => call(
+                RT_SIGPROCMASK,
+                [SIG_BLOCK, (&raw const JUST_SIGCHLD) as u64, 0, 8],
+            ),
+            IGNORES => {
+                // Its handler comes first, and all the rest is 0 on both CPUs.
+                let ignores = [SIG_IGN, 0, 0, 0];
+                call(RT_SIGACTION, [SIGCHLD, ignores.as_ptr() as u64, 0, 8])
+            }
+            WAITS => waits(ANYBODY, WNOHANG),
+            WAITS_FOR_ALL => waits(ANYBODY, WNOHANG | WALL),
+            HAS_COME => {
+                let mut come = 0u64;
+                must(call(RT_SIGPENDING, [(&raw mut come) as u64, 8]));
+                (come & JUST_SIGCHLD != 0).into()
+            }
             _ => exit(1),
         };
-        MINE.put(said.unsigned_abs() as u8)
+        // All of these are small.
+        MINE.put(said as i8 as u8)
     }
 }
 const ENOENT: i64 = -2;
@@ -347,9 +382,15 @@ extern "C" fn main(stack: *const u64) -> ! {
         // SAFETY: `becomes` has put a byte there.
         obeys(unsafe { *second })
     }
+    // It moves orphans, and its group is the one that everybody comes to.
+    if call(GETPID, []) != 1 {
+        say(b"this has to be process ", 1);
+        exit(2)
+    }
     who_can_be_moved();
     what_it_sends_at_its_end();
     what_a_sleeper_hears();
+    what_its_own_execve_changes();
     exit(0)
 }
 
@@ -558,5 +599,65 @@ fn what_a_sleeper_hears() {
         true,
         WCLONE,
         b"Ax Ae",
+    );
+}
+
+/// The parent is a child of process 1 here, because that one can't become another program and go on with its list.
+fn what_its_own_execve_changes() {
+    let row = |words: &[u8], steps: &[u8], its: &[u8], then: &[u8]| {
+        let row = Child::new(10, SIGCHLD);
+        let [child, its_child] = row;
+        title(words);
+        child.can(&[BLOCKS]);
+        child.can(steps);
+        its_child.can(its);
+        child.can(then);
+        if !its.contains(&ENDS) {
+            say(b"    a plain wait, at once ", child.does(WAITS));
+            its_child.can(&[ENDS])
+        }
+        // This wait comes first: once it has looked, whoever ends has sent its signal too.
+        say(b"    a plain wait after its end ", child.does(WAITS));
+        say(b"    SIGCHLD has come ", child.does(HAS_COME));
+        say(b"    a wait for all children ", child.does(WAITS_FOR_ALL));
+        child.can(&[ENDS]);
+        is_over(&[row])
+    };
+    title(b"a process has a \"clone\" child, which ends\n");
+    row(b"  nobody becomes another program\n", b"k", b"", b"");
+    row(b"  the parent tries to\n", b"k", b"", b"f");
+    row(b"  the parent does\n", b"k", b"", b"x");
+    row(
+        b"  the parent has done so before it had the child\n",
+        b"xk",
+        b"",
+        b"",
+    );
+    row(
+        b"  the parent does so after the child has ended\n",
+        b"k",
+        b"e",
+        b"x",
+    );
+    row(
+        b"  the parent does, and then the child does too\n",
+        b"kx",
+        b"x",
+        b"",
+    );
+    title(b"the same, and the parent ignores SIGCHLD\n");
+    row(b"  nobody becomes another program\n", b"ik", b"", b"");
+    row(b"  the parent does\n", b"ik", b"", b"x");
+    row(
+        b"  the parent has done so before it had the child\n",
+        b"ixk",
+        b"",
+        b"",
+    );
+    row(
+        b"  the parent does so after the child has ended\n",
+        b"ik",
+        b"e",
+        b"x",
     );
 }
