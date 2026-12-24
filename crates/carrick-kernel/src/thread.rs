@@ -1,6 +1,8 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble,
+    drain::catch_up,
+    drain_here,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -281,12 +283,10 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn give_way(&mut self) {
         (self.kernel().sched.give_way)(&mut self.at)
     }
-    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
-    /// also not for anybody who has a turn that others wait for.
+    /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
+    /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        if !wrong!(LongLoopKeepsErrands) {
-            drain_here::<S>(&mut self.at.lend())
-        }
+        catch_up::<S>(&mut self.at);
         if !wrong!(LongLoopKeepsItsCpu) {
             self.give_way()
         }

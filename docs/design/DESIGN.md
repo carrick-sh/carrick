@@ -369,7 +369,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too. So one that nobody shows is missed silently only if another one is shown twice.
 
-**Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
+**Drain points:** before user mode, before every switch away, when idle, in `breathe()`, and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
 **What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order that the copy tries. A scenario with too many has a limit on forced switches beside it, from 2 to 5, and every mistake is caught within the limit. What the copy leaves out is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
