@@ -1,6 +1,6 @@
 //! Guest memory, and the image files beside it.
 use crate::{CreateError, Gpa, MapError};
-use carrick_wire::{REACH, Racy, wrong};
+use carrick_wire::{REACH, Racy, check, image, wrong};
 use std::{
     fs::File,
     io,
@@ -11,6 +11,10 @@ use std::{
 
 /// Hosts can back this much with one large page, if it is aligned.
 pub(crate) const BLOCK: usize = 2 << 20;
+const _: () = check(
+    BLOCK as u64 == image::BLOCK,
+    "a packed image is whole blocks",
+);
 fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
@@ -100,8 +104,9 @@ impl GuestRam {
     /// of the slot table and the rings, because no code is ever there.
     ///
     /// - Call it before anybody writes, or it misses something.
-    /// - Once the listener is back, a guest that does what its architecture asks for new code runs the new bytes. x86-64
-    ///   asks for nothing. So there no CPU finds an old translation any more, and each that was running one has left it.
+    /// - Once the listener is back, a guest that does what its architecture asks for new code runs the new bytes. On
+    ///   x86-64 nobody announces new code. So there no CPU finds an old translation any more, and each that was running
+    ///   one has left it.
     ///   arm64 asks for `IC IVAU`, `DSB` and `ISB`, and until then a CPU may go on with old instructions, as a real one
     ///   may. Our kernel does that for each page before a program may run it. So the listener has to know which pages have
     ///   code, and for x86-64 what each CPU does. [`write`](GuestRam::write) returns then, and whoever waits for the
@@ -312,7 +317,7 @@ pub struct Images {
 }
 impl Images {
     /// They never get more room than this.
-    pub const MOST: u64 = 16 << 30;
+    pub const MOST: u64 = image::MOST;
     /// Ask this before reserving `ram` bytes. `reach` is the first guest address that this host's
     /// hardware can't form. A Mac may stop at 36 bits. Nothing goes behind [`REACH`].
     pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {

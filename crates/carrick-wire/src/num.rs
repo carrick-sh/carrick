@@ -36,11 +36,11 @@ pub trait InARow: Copy + Ord {
 ///
 /// There is one list, so a case that can be sent can also be read.
 macro_rules! numbered {
-    ($(#[$about:meta])* pub enum $name:ident { $($(#[$what:meta])* $case:ident = $number:literal,)+ }) => {
+    ($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$what:meta])* $case:ident = $number:literal,)+ }) => {
         $(#[$about])*
         #[repr(u32)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($(#[$what])* $case = $number,)+ }
+        $see enum $name { $($(#[$what])* $case = $number,)+ }
         impl $name {
             /// The case with this number. `None` if there is none.
             pub const fn numbered(number: u32) -> Option<$name> {

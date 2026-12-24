@@ -33,14 +33,18 @@ fn a_big_space_is_written_again() {
          and shared with nobody any more {last}"
     );
 }
-/// Only an Arm CPU should refuse a page that its program has just heard of. So a Mac tries that far more often.
+/// How often a program hears of a page that was mapped just now. Only a real Arm CPU can refuse it that page, and seldom
+/// does, so a Mac tries far more often. Our own arm64 CPU looks at the tables no sooner than it comes to the read, and an
+/// x86-64 one shouldn't refuse it either. What each round has on every CPU is a page that comes after a refusal, and
+/// before the kernel looks.
+const PAGES_JUST_MAPPED: u32 = if cfg!(target_os = "macos") {
+    1_000_000
+} else {
+    5_000
+};
 #[test]
 fn a_page_mapped_just_now() {
-    let rounds = if cfg!(target_arch = "aarch64") {
-        1_000_000
-    } else {
-        5_000
-    };
+    let rounds = PAGES_JUST_MAPPED;
     let end = passes("a_page_mapped_just_now", rounds);
     let [refused, waited, ..] = end.out;
     println!(

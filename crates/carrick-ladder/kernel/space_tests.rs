@@ -38,6 +38,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
         "a_copy_into_another_space" => a_copy_into_another_space(cx),
         "a_copy_in_pieces_into_another_space" => a_copy_in_pieces_into_another_space(cx),
+        "bytes_that_nobody_may_change" => bytes_that_nobody_may_change(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
@@ -857,6 +858,61 @@ pub fn a_copy_in_pieces_into_another_space(cx: &mut Cx) {
     }
 }
 
+/// A text goes to a program from where nobody may write, as an image's bytes do. On its way are a page that a child shares, two
+/// that nobody has touched, and a hole. All that lies before the hole arrives, in one copy or in two, and the child keeps its
+/// own page.
+pub fn bytes_that_nobody_may_change(cx: &mut Cx) {
+    static TEXT: [u8; 4 * PAGE] = {
+        let mut text = [0; 4 * PAGE];
+        let mut n = 0;
+        while n < text.len() {
+            text[n] = (n % 251) as u8;
+            n += 1
+        }
+        text
+    };
+    /// As much as a kernel stack has room for.
+    const SOME: usize = PAGE / 8;
+    let start = va(1 << 21);
+    let first_page = (start.get()..start.get() + PAGE as u64).step_by(SOME);
+    for _ in 0..cx.rounds() {
+        let space = Active::own(cx);
+        map(cx, &space, Some(start), 3, WRITE).expect("room");
+        for at in first_page.clone() {
+            put(cx, &space, at, &mut [0xff; SOME]).expect("it may be written");
+        }
+        let child = shared_tests::fork(cx, &space);
+
+        let skip = cx.below(PAGE);
+        let (whole, past) = (3 * PAGE - skip, cx.below(100));
+        let (at, first) = (start.get() + skip as u64, cx.below(whole));
+        let user = range_of(at, whole + past).expect("in the user half");
+        let mut copy = Transfer::new(&*space, user);
+        let (one, two) = TEXT[..whole + past].split_at(first);
+        let end = copy.put_bytes(&mut cx.at, &cx.me, one);
+        assert_eq!(end.map_err(how_far), Ok(()));
+        let end = copy.put_bytes(&mut cx.at, &cx.me, two);
+        assert_eq!(
+            end.map_err(how_far),
+            if past > 0 { Err(whole) } else { Ok(()) }
+        );
+
+        let mut was = [0; SOME];
+        for (nr, want) in TEXT[..whole].chunks(SOME).enumerate() {
+            let was = &mut was[..want.len()];
+            get(cx, &space, at + (nr * SOME) as u64, was).expect("it's there");
+            assert_eq!(was, want, "other bytes");
+        }
+        for at in first_page.clone() {
+            get(cx, &child, at, &mut was).expect("it's there");
+            assert_eq!(was, [0xff; SOME], "the child's page");
+        }
+        drop((child, space));
+        cx.drain();
+        cx.round_done();
+    }
+}
+
 /// What a program may ask for by mistake is an answer, and changes nothing.
 pub fn what_a_space_refuses(cx: &mut Cx) {
     assert!(range_of(UserVa::END, 0).is_some());
@@ -1280,6 +1336,9 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
 }
 /// A shootdown has room for 64 pages. So more go in turns, and fewer go together, whatever mappings they are of.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
+    let frames_out = || out(Count::FrameOut, Count::FrameBack);
+    // The counters don't know the heap's own pages. To take every frame there is does, but it takes long.
+    let free = (cx.cpu.0 == 0).then(|| free_frames(cx));
     for _ in 0..cx.rounds() {
         // Only one CPU does anything, because the flushes of all are counted.
         if cx.cpu.0 == 0 {
@@ -1287,7 +1346,9 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 [(1, 64, 1), (1, 65, 2), (1, 150, 3), (6, 10, 1), (3, 30, 2)]
             {
                 let space = Active::own(cx);
-                let free = free_frames(cx);
+                // What the last space had comes back first.
+                cx.drain();
+                let had = frames_out();
                 for n in 0..mappings {
                     let at = va((1 << 21) + (n * pages * PAGE) as u64);
                     map(cx, &space, Some(at), pages, WRITE).expect("room");
@@ -1299,14 +1360,21 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 let flushes = OneEach::counts()[Count::Flush as usize] - before;
                 assert_eq!(flushes, turns, "{mappings} times {pages} pages");
                 cx.drain();
-                // Its page tables stay: one for each of the levels 0, 1 and 2. And what the heap has cut.
-                let kept = free - free_frames(cx);
+                // Its page tables stay: one for each of the levels 0, 1 and 2.
+                let kept = frames_out() - had;
                 assert!(kept < 10, "{kept} frames are still out");
                 drop(space);
             }
         }
         cx.drain();
         cx.round_done()
+    }
+    if let Some(free) = free {
+        let kept = free - free_frames(cx);
+        assert!(
+            kept < 10,
+            "{kept} frames are still out, and the heap may have cut some"
+        );
     }
 }
 /// Two spaces have other pages at the same place, and one after the other gets a new space's. On real CPUs all of

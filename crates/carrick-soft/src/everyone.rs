@@ -110,12 +110,14 @@ impl Everyone {
     /// Waits for something that another CPU changes, and then calls [`wake`](Self::wake) for. Whoever waits must
     /// be out.
     pub fn wait_until(&self, mut there: impl FnMut() -> bool) {
-        for _ in 0..LOOKS {
+        super::sync::WAITS.fetch_add(1, Relaxed);
+        for _ in 0..super::sync::looks() {
             if there() {
                 return;
             }
             look_again();
         }
+        super::sync::SLEEPS.fetch_add(1, Relaxed);
         self.asleep.fetch_add(1, Relaxed);
         if !wrong!(SleepWithoutFence) {
             fence(SeqCst);
