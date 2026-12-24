@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Two of slice 1, and then those of slice 2 that carrick can run so far.
-const TIMED: [&str; 3] = ["calls", "lines", "forks"];
+const TIMED: [&str; 4] = ["calls", "lines", "forks", "pingpong"];
 /// On each side.
 const CPUS: u32 = 2;
 /// Whoever hasn't come back by then hangs. Far longer than any step takes.
