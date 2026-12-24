@@ -10,21 +10,26 @@ carrick_wire::mistakes! {
     DescriptorsKeepTheFirstLimit => ["carrick-ladder a_limit_on_descriptors_holds"
         says "carrick's answers to"];
     /// A child gets the limits of a new program, and not those of its parent.
-    AChildHasTheFirstLimits => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
-        says "how the parent ended"];
+    AChildHasTheFirstLimits => [
+        "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "prlimit64: not as on Linux"];
     /// A child has its parent's robust list, as if it had set one itself.
-    AChildHasItsParentsRobustList => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
-        says "how the parent ended"];
+    AChildHasItsParentsRobustList => [
+        "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "robust_list: not as on Linux"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => [
         "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",
         "carrick-ladder no_thread_pointer_is_behind_the_user_half" says "carrick's answers to"]
         only_on "x86_64";
     /// A long `getrandom` gives the same bytes again and again.
-    EveryPieceIsTheSame => ["carrick-ladder on_carrick::a_buffer_full_of_random_bytes"
-        says "the same 16 bytes twice"];
+    EveryPieceIsTheSame => [
+        "carrick-ladder on_carrick::a_buffer_full_of_random_bytes" says "the same 16 bytes twice",
+        "carrick-ladder programs_from_the_manuals" says "getrandom: not as on Linux"];
     /// `getrandom` runs into a hole and says EFAULT, although the program has got the bytes before it.
-    AHoleLosesTheCount => ["carrick-ladder random_bytes_stop_at_a_hole" says "carrick's answers to"];
+    AHoleLosesTheCount => [
+        "carrick-ladder random_bytes_stop_at_a_hole" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "getrandom: not as on Linux"];
     /// A long `getrandom` keeps its CPU to the end. So others wait, and it hears of a kill only then.
     RandomNeverBreathes => ["carrick-ladder a_kill_ends_a_long_getrandom" says "it went on to the end"];
 }

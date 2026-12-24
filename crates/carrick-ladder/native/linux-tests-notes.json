@@ -152,6 +152,10 @@
     "category": "linux",
     "note": "Panics on File::create(\"/usr/lib/carrick_probe_file\") with ReadOnlyFilesystem (errno 30) on the read-only rootfs; as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
   },
+  "dirfdnotdir": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `newfstatat` in `crates/carrick-ladder/programs`."
+  },
   "dnotify": {
     "slice": "later",
     "note": "Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later)."
@@ -196,6 +200,10 @@
   "futexpilock": {
     "slice": "later",
     "note": "Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for."
+  },
+  "getrandomflags": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `getrandom` in `crates/carrick-ladder/programs`."
   },
   "getrandomvdso": {
     "slice": "later",
@@ -253,7 +261,8 @@
   },
   "linuxsysinfo": {
     "slice": "3",
-    "note": "Arm64 code read: aarch64 references are comments only; portable sysinfo(2) layout check (slice 3)."
+    "action": "leave",
+    "note": "Written anew from the manual pages: `sysinfo` in `crates/carrick-ladder/programs`."
   },
   "mailboxregs": {
     "slice": "2",
@@ -402,6 +411,10 @@
     "slice": "8",
     "note": "Highest call is AF_INET socket (slice 8); strace hit the 20 s limit tracing the bulk pipe and socket run."
   },
+  "ppid": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `getppid` in `crates/carrick-ladder/programs`."
+  },
   "ppollwaitset": {
     "slice": "8",
     "category": "linux",
@@ -409,7 +422,8 @@
   },
   "prctldumpable": {
     "slice": "3",
-    "note": "Only calls prctl(PR_SET_DUMPABLE/PR_GET_DUMPABLE); prctl enters in slice 3."
+    "action": "leave",
+    "note": "Written anew from the manual pages: `prctl` in `crates/carrick-ladder/programs`."
   },
   "prctlerrors": {
     "slice": "later",
@@ -450,9 +464,14 @@
     "action": "keep",
     "note": "Linux counts a user's processes on the whole machine, so two runs at the same time disturb each other: four at once gave five different answers in 20 runs. By itself it said the same 20 times out of 20. Never run it beside itself."
   },
+  "rlimitresource": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `prlimit64` in `crates/carrick-ladder/programs`."
+  },
   "robustlist": {
     "slice": "2",
-    "note": "Pairs get_robust_list with set_robust_list, which enters in slice 2."
+    "action": "leave",
+    "note": "Written anew from the manual pages: `robust_list` in `crates/carrick-ladder/programs`."
   },
   "seccompexec": {
     "slice": "later",
@@ -548,6 +567,10 @@
   "vdsosymbols": {
     "slice": "later",
     "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports."
+  },
+  "waitpgid": {
+    "action": "leave",
+    "note": "Written anew from the manual pages: `wait4` in `crates/carrick-ladder/programs`."
   },
   "windowcoherence": {
     "slice": "5",
