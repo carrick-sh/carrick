@@ -27,6 +27,7 @@ mod trace;
 pub use audit::*;
 pub use boot::*;
 pub use container::*;
+pub use control::ROOM as COMMAND_ROOM;
 pub use drain::*;
 pub use fork::*;
 pub use host::*;

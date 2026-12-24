@@ -597,9 +597,10 @@ fn run_inner<B: Backend>(
     );
     if end.entry_refusals > 0 {
         println!(
-            "{test} on {} CPUs: host refused entry {} time(s)",
+            "{test} on {} CPUs: host refused entry {} time(s), and threads went to another host CPU {} time(s)",
             cpus.get(),
-            end.entry_refusals
+            end.entry_refusals,
+            vm.entry_moves(),
         );
     }
     let details = end.details();
@@ -839,6 +840,9 @@ mod tests {
             self.told.kicked.store(true, SeqCst);
         }
         fn entry_refusals(&self) -> u64 {
+            0
+        }
+        fn entry_moves(&self) -> u64 {
             0
         }
         fn exits(&self) -> u64 {

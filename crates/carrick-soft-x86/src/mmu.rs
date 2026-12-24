@@ -124,6 +124,7 @@ impl SoftMemoryFault {
 }
 
 use crate::context::{HostAccess, SoftCpuContext};
+use crate::segment::Ring;
 use crate::span::{Place, Span};
 use carrick_wire::wrong;
 
@@ -376,7 +377,7 @@ pub(crate) fn write_idt_stack_frame<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
     va: u64,
-    target_cpl: u8,
+    target_cpl: Ring,
     src: &[u8],
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.stack_push_access_mode(target_cpl);
