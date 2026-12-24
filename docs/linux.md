@@ -48,7 +48,7 @@ x86-64:
   waits for its child, all as on Linux.
 - **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
   fails with ENOSYS.
-- **Rust's standard library with musl:** 30 programs of ours say the same on carrick as on
+- **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
   real Linux.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
@@ -87,7 +87,7 @@ These work:
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
-| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
+| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
 | `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
@@ -103,13 +103,19 @@ These work:
 | `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. There are no files yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
-| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
-| `clone` | both | Only what `fork` does, also with another stack for the child. ENOSYS unless the flags are exactly SIGCHLD. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
+| `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
-| `wait4` | both | For one child, or for any. ENOSYS with an option, for a group, or if the usage is wanted |
+| `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
+| `waitid` | both | The same |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
+| `setpgid` | both | All of it but for one error: once a child has done an `execve`, its parent can't move it any more on Linux (EACCES), and here it still can |
+| `getpgid` | both | All of it |
+| `getpgrp` | x86-64 | All of it |
+| `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |
+| `getsid` | both | All of it |
 | `sched_yield` | both | All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside |
 | `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
 | `exit` | both | All of it. A process has only one thread |
@@ -118,7 +124,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `kill`, `rseq`, `tkill`, `waitid`
+- On both CPUs: `kill`, `rseq`, `tkill`
 
 ## Features that you can switch off
 
@@ -191,6 +197,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |
+| **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
 | **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
 | **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then |

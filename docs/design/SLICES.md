@@ -1304,7 +1304,7 @@ pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};     
 // inside: link.rs
 pub(crate) struct Link;                     impl Bell for Link { fn ring(&self, cpu: CpuId); }
 pub(crate) struct ReplyTo;                  impl ReplyTo { pub(crate) fn send(self, reply: Reply); }   // dropped, it answers `Unanswered`
-pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, moves them, and calls `wrote`
+pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, and writes them with `GuestRam::write`
 pub(crate) struct Batch;                    // a `Send` from its first byte to its answer (#4570)
 // inside: question.rs
 pub(crate) struct Question;                 impl Question { fn kill(self, job: JobId) -> Killing;   fn stop(self) -> Ended; }
@@ -1650,6 +1650,7 @@ struct Alone<'m> { everyone: &'m Everyone }                     impl Everyone { 
 
 ```rust
 impl GuestRam { pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static); }  // once, from `Backend::create`. It must not own the memory
+impl GuestRam { pub fn write(&self, at: Gpa, parts: &[&[u8]]) -> Result<u64, OutsideRam>; }   // all or nothing, and then the listener hears of it
 impl Images { pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]>; }                      // no hypervisor looks into them for a soft CPU
 ```
 
@@ -1705,6 +1706,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
 | No test notices an `open_new` that fills file by file *(found in slice 2)* | **Done** in slice 2: `a_child_gets_both_files_or_none` goes through `open_new`, and another CPU forks as soon as it can |
 | No test notices a `pipe2` that calls `open_new` twice, once for each end *(found by the review of #4780)* | **Slice 4,** when `clone` makes threads: `pipe2` beside a fork. One thread calls `pipe2`, and another one forks meanwhile, also on a real CPU. Until then no program has two threads |
+| A sleeping wait for a group hears of a child that ended before, if it's moved into that group only now. On real Linux (7.0 and 6.12) it sleeps on until a signal comes *(found by the review of #4775)* | **Slice 4,** when `clone` makes threads. Only a parent may move its child, and while its one thread sleeps in a wait, nobody else can. Then a program with two threads asks that, and `ready` in `family.rs` follows it |
 | Nothing shows that a thread's saved registers reach the next CPU | Loom does, with the real `Word` (`ParkRelaxed`). The whole kernel would only in a short moment, because its one lock nearly always carries them over: 1.2 has the reasons |
 | No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
 | `stacks_2` read relaxed, `affinity` without a barrier | **Done:** 1.0d looked at both again, after #4414. `stacks_2` is written with `AcqRel` and read with `Acquire`. `affinity` is `SeqCst`, and there is a `dsb sy; isb` before the interrupt goes out |

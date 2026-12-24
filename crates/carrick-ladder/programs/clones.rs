@@ -214,7 +214,8 @@ fn numbers() {
     unsafe { here.write_volatile(0) }
     let child = clone(SIGCHLD | CHILD_SETTID, 0, here as u64);
     if child == 0 {
-        exit((seen() as i64 == must(call(GETPID, [])) as i64) as u64)
+        // Without a number, this isn't it.
+        exit((seen() as i64 == call(GETPID, [])) as u64)
     }
     say(
         b"its number for the child, seen by the parent ",

@@ -49,9 +49,15 @@ pub const WRITTEN: &[Call] = &[
     Call::Clone,
     Call::Fork,
     Call::Wait4,
+    Call::Waitid,
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
+    Call::Setpgid,
+    Call::Getpgid,
+    Call::Getpgrp,
+    Call::Setsid,
+    Call::Getsid,
     Call::SchedYield,
     Call::SetTidAddress,
     Call::Exit,
@@ -217,6 +223,8 @@ pub const ASKS: Spec = Spec {
     kind: ProgramKind::Linux,
 };
 
+/// Takes all the memory of its machine. Real Linux has more of that than anybody wants to lose, so there is no record.
+pub const TAKES: Spec = linux("takes");
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
@@ -242,6 +250,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("exitfork"),
     linux("subshell"),
     linux("inherits"),
+    linux("orphans"),
     linux("rewrite"),
     linux("untouched"),
     linux("pipes"),
@@ -254,9 +263,12 @@ pub const CHILDREN: &[Spec] = &[
     linux("orders"),
     linux("deepstack"),
     linux("waits"),
+    linux("groups"),
+    linux("regroup"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
+    linux("manyfiles"),
     linux("pages"),
     linux("sleepers"),
     linux("ends"),
@@ -342,7 +354,15 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 
 /// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
+    let others = [
+        &ASKS,
+        &TAKES,
+        &START,
+        &REFUSES,
+        &SURROUNDINGS,
+        &TIMES,
+        &NOTHING,
+    ];
     let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
     linux.chain(TOY).chain(others)
 }
@@ -468,6 +488,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("exitfork"),
     Case::plain("subshell"),
     Case::plain("inherits"),
+    Case::plain("orphans"),
+    Case {
+        name: "orphans-crowd",
+        args: &["crowd"],
+        ..Case::plain("orphans")
+    },
     Case::plain("rewrite"),
     Case::plain("untouched"),
     Case::plain("pipes"),
@@ -496,9 +522,17 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("deepstack"),
     Case::plain("waits"),
+    Case::plain("groups"),
+    Case::plain("regroup"),
+    Case {
+        name: "regroup-ignored",
+        args: &["ignored"],
+        ..Case::plain("regroup")
+    },
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
+    Case::plain("manyfiles"),
     Case::plain("pages"),
     Case::plain("sleepers"),
     Case {
@@ -888,10 +922,8 @@ mod tests {
 
     #[test]
     fn rustc_version_uses_pinned_channel_in_temp_dir() {
-        let dir = std::env::temp_dir().join(format!("carrick-rustc-dir-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = crate::folder::Folder::new("rustc").expect("a folder");
         let reported = rustc_version_in(OsStr::new("rustc"), &dir, None);
-        let _ = fs::remove_dir_all(&dir);
         let pinned = pinned_channel().expect("rust-toolchain.toml must pin a channel");
         assert!(
             reported.contains(&format!("rustc {pinned} ")) && !reported.contains("NOT pinned"),

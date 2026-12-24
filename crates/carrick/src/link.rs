@@ -843,7 +843,10 @@ mod tests {
         let all = both.concat();
         let news = std::mem::take(&mut *lock(&heard));
         assert_eq!(news.len(), 1, "it is filled, and nobody hears of it");
-        assert!(news == [(at, all.clone())], "it isn't there yet");
+        let (heard_at, bytes) = &news[0];
+        let place = (*heard_at, bytes.len());
+        assert_eq!(place, (at, all.len()), "it tells of another place");
+        assert!(*bytes == all, "it isn't there yet");
 
         // The first part would fit by itself.
         let (first, second) = (vec![3; 5000], vec![4; len as usize - 4999]);

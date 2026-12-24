@@ -1,0 +1,41 @@
+{
+  "program": "sharedanonfutexfork",
+  "arch": "aarch64",
+  "program_sha256": "d366778926d478aed302ff35385aee956a8a779d0a493ac9f3cdcc1ef9fdbf27",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 79,
+  "stdout_sha256": "1a55914d1690a59689898a825316332096ed518ec3b9fdfc0f522a2eecbb1710",
+  "stdout": "children_ended_well=true\nwakes_found=2\nwaits_returned_zero=2\nwaits_timed_out=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      98,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      124,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

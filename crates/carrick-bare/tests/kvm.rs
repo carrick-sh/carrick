@@ -111,6 +111,19 @@ fn stack_overflow_is_caught() {
 }
 
 #[test]
+fn a_stack_that_has_gone_is_named() {
+    let kernel = guest();
+    let end = run::<Kvm>(&kernel, opts(), "a_stack_that_has_gone_is_named", 1, 1);
+    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+    assert!(end.words.is_empty(), "unexpected panic words: {end}");
+    assert_eq!(end.crashes.len(), 1, "{end}");
+    let crash = &end.crashes[0];
+    let why = "a kernel stack was used that isn't there";
+    assert_eq!(crash.why, why, "{end}");
+    assert_eq!(crash.site[4], end.out[1], "{end}");
+}
+
+#[test]
 fn user_access_before_any_space_is_refused() {
     let kernel = guest();
     for cpus in [1, 2] {
@@ -146,6 +159,20 @@ fn concurrent_map_stack_loses_no_table() {
         8,
         200,
     );
+}
+
+#[test]
+fn a_stack_takes_anothers_place() {
+    let kernel = guest();
+    for (cpus, rounds) in [(2, 1000), (4, 1000), (20, 100)] {
+        passes::<Kvm>(
+            &kernel,
+            opts(),
+            "a_stack_takes_anothers_place",
+            cpus,
+            rounds,
+        );
+    }
 }
 
 #[test]
