@@ -190,6 +190,7 @@ fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
             stop("a write ends early only with its thread")
         }
         StreamEnd::Fault => Errno::EFAULT.into(),
+        StreamEnd::NoMemory if wrong!(NoMemoryIsABadPlace) => Errno::EFAULT.into(),
         // A page of the program itself has no memory, so it ends.
         StreamEnd::NoMemory => {
             cx.process().end(&mut cx.at, Kill::OutOfMemory);

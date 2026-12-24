@@ -10,6 +10,8 @@
 //! | `put:X,A`, `get:X` | puts the 8 bytes of A at X, or writes the 8 that are there as if a call had answered them |
 //! | `svc1:N,A,B,C` | the same with `svc #1`, on arm64 |
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
+//! | `children:N,M,W` | forks twice, and the two end at once, with N and M. Waits for the first, or if W isn't 0 for the second. Then for the other one. Says what each status was, or what else the wait has answered |
+//! | `fork`, `parent` | forks. The child does what is between the two, and ends. Then the parent does what is behind them, or ends with 3 if the child hasn't ended with 0 |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
 //! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
 //! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
@@ -51,10 +53,20 @@ core::arch::global_asm!(
 const WRITE: u64 = 1;
 #[cfg(target_arch = "x86_64")]
 const EXIT_GROUP: u64 = 231;
+#[cfg(target_arch = "x86_64")]
+const CLONE: u64 = 56;
+#[cfg(target_arch = "x86_64")]
+const WAIT4: u64 = 61;
 #[cfg(target_arch = "aarch64")]
 const WRITE: u64 = 64;
 #[cfg(target_arch = "aarch64")]
 const EXIT_GROUP: u64 = 94;
+#[cfg(target_arch = "aarch64")]
+const CLONE: u64 = 220;
+#[cfg(target_arch = "aarch64")]
+const WAIT4: u64 = 260;
+/// All that `fork` asks of `clone`: a signal when the child ends.
+const SIGCHLD: u64 = 17;
 
 const AT_RANDOM: u64 = 25;
 const PAGE: usize = 4096;
@@ -98,6 +110,33 @@ fn svc1([n, a, b, c, ..]: Numbers) -> u64 {
 fn exit(code: u64) -> ! {
     call([EXIT_GROUP, code, 0, 0, 0, 0, 0]);
     loop {}
+}
+fn children([first, second, turned, ..]: Numbers) {
+    let fork = |code| match call([CLONE, SIGCHLD, 0, 0, 0, 0, 0]) {
+        0 => exit(code),
+        child => child,
+    };
+    let both = [fork(first), fork(second)];
+    let order = if turned == 0 { [0, 1] } else { [1, 0] };
+    for which in order {
+        let mut status = 0u32;
+        let got = call([WAIT4, both[which], &raw mut status as u64, 0, 0, 0, 0]);
+        if got != both[which] {
+            return say(got);
+        }
+        say(status.into())
+    }
+}
+/// Whether this is the parent, whose child has ended.
+fn fork() -> bool {
+    let child = call([CLONE, SIGCHLD, 0, 0, 0, 0, 0]);
+    let mut status = 0u32;
+    if child != 0
+        && (call([WAIT4, child, &raw mut status as u64, 0, 0, 0, 0]) != child || status != 0)
+    {
+        exit(3)
+    }
+    child != 0
 }
 /// All of it, or the program ends with 1.
 fn write(fd: u64, mut bytes: &[u8]) {
@@ -178,7 +217,14 @@ extern "C" fn main(stack: *const u64) -> ! {
     unsafe {
         let args = stack.add(1);
         let env = strings(args, |_| ());
-        strings(args.add(1), |arg| ask(arg.to_bytes(), args, env));
+        let mut is_the_childs = false;
+        strings(args.add(1), |arg| match arg.to_bytes() {
+            b"fork" => is_the_childs = fork(),
+            b"parent" if is_the_childs => is_the_childs = false,
+            b"parent" => exit(0),
+            _ if is_the_childs => {}
+            what => ask(what, args, env),
+        });
     }
     exit(0)
 }
@@ -209,6 +255,7 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"svc1" => say(svc1(numbers)),
             b"put" => (x as *mut u64).write_volatile(numbers[1]),
             b"get" => say((x as *const u64).read_volatile()),
+            b"children" => children(numbers),
             b"args" => _ = strings(args, line),
             b"env" => _ = strings(env, line),
             b"random" => write(
@@ -233,10 +280,11 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
                     first.wrapping_sub(down).write_volatile(1)
                 }
             }
+            // Not any register: through RBP it would go by the stack's segment, whose faults are another signal.
             #[cfg(target_arch = "x86_64")]
-            b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
+            b"read" => asm!("mov al, [rax]", inout("rax") x => _),
             #[cfg(target_arch = "x86_64")]
-            b"write" => asm!("mov byte ptr [{}], 1", in(reg) x),
+            b"write" => asm!("mov byte ptr [rax], 1", in("rax") x),
             #[cfg(target_arch = "x86_64")]
             b"jump" => asm!("jmp {}", in(reg) x),
             #[cfg(target_arch = "x86_64")]

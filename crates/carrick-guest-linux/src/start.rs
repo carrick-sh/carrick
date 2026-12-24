@@ -7,6 +7,7 @@ use crate::{
     arguments,
     linux::{Early, LinuxThread},
     load::ROOM,
+    process,
     write::split,
 };
 use carrick_arch::Arch;
@@ -36,6 +37,12 @@ impl<S: Sys> OfProcess<S> {
             return first_limit(Resource::OpenFiles);
         }
         self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
+    }
+    /// For a child.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
+        let limits = self.limits.with(at, |all, _| all.0.clone());
+        let limits = Locked::new(AllLimits(limits));
+        OfProcess { limits }
     }
 }
 impl<S: Sys> Default for OfProcess<S> {
@@ -140,17 +147,19 @@ where
     }
 }
 arguments! {
-    pub(crate) unwritten struct SetTidAddressArgs {
-        at: Word,
-    }
+    pub(crate) struct SetTidAddressArgs { at: Word }
 }
 /// set_tid_address(2). It answers who the caller is, and it never fails.
+///
+/// The word there becomes 0 when the thread ends, but only if somebody else has the same memory. Nobody has that before
+/// slice 4, so nobody keeps the place yet.
 pub(crate) fn set_tid_address<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: SetTidAddressArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SetTidAddressArgs,
 ) -> Result<Tid, Early> {
-    Err(Early::Unwritten)
+    let Word { .. } = args.at.read();
+    process::gettid(cx, me)
 }
 arguments! {
     pub(crate) struct SetRobustListArgs {

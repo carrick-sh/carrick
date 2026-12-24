@@ -36,6 +36,19 @@ impl<S: Sys> OfProcess<S> {
         let actions = Locked::new(Actions(all));
         Ok(OfProcess { actions })
     }
+    /// For a child, before its fork is committed. The process has only one thread before slice 4, and that forks, so nobody
+    /// changes an action meanwhile.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let mut all = Array::new();
+        all.reserve(at, Signal::all().count())?;
+        self.actions.with(at, |ours, _| {
+            for action in ours.0.iter() {
+                must(all.push(*action).ok(), "there is room for all")
+            }
+        });
+        let actions = Locked::new(Actions(all));
+        Ok(OfProcess { actions })
+    }
 }
 impl<S: Sys> Actions<S> {
     fn of(&mut self, signal: Signal) -> &mut SigAction {
@@ -50,6 +63,7 @@ impl<S: Sys> Actions<S> {
 pub(crate) struct OfThread<S: Sys> {
     said: Locked<Said, SignalsL, S>,
 }
+#[derive(Clone, Copy)]
 struct Said {
     held_back: SignalSet,
     /// Another stack for its handlers.
@@ -65,6 +79,13 @@ impl<S: Sys> Default for OfThread<S> {
             held_back: SignalSet::EMPTY,
             stack: SigStack::NONE,
         });
+        OfThread { said }
+    }
+}
+impl<S: Sys> OfThread<S> {
+    /// For the first thread of a child.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
+        let said = Locked::new(self.said.with(at, |said, _| *said));
         OfThread { said }
     }
 }

@@ -9,12 +9,14 @@ use carrick_cpu_x86::Regs;
 use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
-use carrick_linux_abi::{Answer, Call, Feature, Features, Payload, SegmentBase, Word, X86_64};
+use carrick_linux_abi::{
+    Answer, Call, ChildStack, Errno, Feature, Features, Payload, SegmentBase, Word, X86_64,
+};
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
     BootRecord, Command, Count, End, HostError, How, JobId, MOST_BYTES, News, Offer,
-    PersonalityName, Reply, Request, StreamId, Verb, Writer, bytes_of, index,
+    PersonalityName, Reply, Request, StreamId, Verb, bytes_of, index,
 };
 use std::{collections::BTreeMap, ffi::CStr, mem};
 
@@ -27,6 +29,10 @@ pub const THERE: u64 = CODE + 2048;
 pub const WAIT: u64 = CODE + 3072;
 pub const EXITED: News = News::Ended(End {
     how: How::Exited,
+    code: 0,
+});
+pub const KILLED: News = News::Ended(End {
+    how: How::Killed,
     code: 0,
 });
 pub const DONE: Reply = Reply {
@@ -46,7 +52,8 @@ pub fn took(bytes: usize) -> Reply {
     }
 }
 
-/// The fake CPU's programs make Linux's calls as on x86-64, with two arguments.
+/// The fake CPU's programs make Linux's calls as on x86-64. A step has room for two arguments, and the upper half of the
+/// first one is the third: see [`with_a_third`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -72,19 +79,83 @@ impl LinuxRegs for FakeRegs {
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.sp = top
+        }
+        Ok(())
+    }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
     }
 }
+/// The first argument of a Linux call that has three. Neither of the two may need more than 32 bits.
+pub const fn with_a_third(first: u32, third: u32) -> u64 {
+    (third as u64) << 32 | first as u64
+}
 fn as_on_x86(regs: &FakeRegs) -> Regs {
-    let [rax, rdi, rsi] = regs.call;
+    let [rax, first, rsi] = regs.call;
     Regs {
         rax,
-        rdi,
+        rdi: first & u64::from(u32::MAX),
         rsi,
+        rdx: first >> 32,
         ..Regs::default()
     }
+}
+
+/// A part of a Linux program.
+pub struct Part<'a> {
+    pub at: u64,
+    /// What the program may do there, besides reading.
+    pub may: SegmentFlags,
+    pub bytes: &'a [u8],
+    /// At least as many. The rest are zeros, and the loader never comes there.
+    pub len: usize,
+}
+/// What Linux is launched with, for a program of these parts that begins at `entry`.
+pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<u8> {
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine: Machine::X86_64,
+        version: 1,
+        entry: Address(entry),
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: parts.len() as u16,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
+    };
+    let mut file = bytes_of(&header).to_vec();
+    let mut offset = PAGE;
+    for part in parts {
+        file.extend(bytes_of(&Segment {
+            kind: SegmentKind::LOAD,
+            flags: SegmentFlags(SegmentFlags::READ.0 | part.may.0),
+            offset: FileOffset(offset as u64),
+            address: Address(part.at),
+            physical: Address(part.at),
+            file_len: part.bytes.len() as u64,
+            memory_len: part.len as u64,
+            align: PAGE as u64,
+        }));
+        offset += part.bytes.len().next_multiple_of(PAGE)
+    }
+    for part in parts {
+        file.resize(file.len().next_multiple_of(PAGE), 0);
+        file.extend(part.bytes)
+    }
+    let args = [c"it"];
+    let len = Payload::len(&args, &[], &file).expect("it's short");
+    let mut payload = vec![0; len];
+    Payload::write(features, &args, &[], &file, &mut payload).expect("room");
+    payload
 }
 
 /// What a host answers that does as it's told.
@@ -178,50 +249,27 @@ pub fn code(steps: &[Step]) -> Vec<u8> {
 }
 /// Where a program of [`linux_payload`] has memory that it may write to.
 pub const MEMORY: u64 = CODE + PAGE as u64;
-/// What starts a program of these steps under Linux. It has `memory` bytes at [`MEMORY`], all zeros.
+/// What Linux is launched with, for a program of these steps. It has `memory` bytes at [`MEMORY`], all zeros.
 pub fn linux_payload(features: Features, steps: &[Step], memory: usize) -> Vec<u8> {
     let code = code(steps);
-    let part = |rights, at, bytes: &[u8], memory: usize| Segment {
-        kind: SegmentKind::LOAD,
-        flags: SegmentFlags(rights),
-        offset: FileOffset(PAGE as u64),
-        address: Address(at),
-        physical: Address(at),
-        file_len: bytes.len() as u64,
-        memory_len: memory as u64,
-        align: PAGE as u64,
+    let own = Part {
+        at: CODE,
+        may: SegmentFlags::EXECUTE,
+        bytes: &code,
+        len: code.len(),
     };
-    // Read and execute, and read and write.
-    let mut parts = vec![part(5, CODE, &code, code.len())];
-    if memory > 0 {
-        parts.push(part(6, MEMORY, &[], memory))
-    }
-    let header = FileHeader {
-        ident: Ident::ELF64,
-        kind: FileKind::FIXED,
-        machine: Machine::X86_64,
-        version: 1,
-        entry: Address(CODE),
-        segments: FileOffset(size_of::<FileHeader>() as u64),
-        sections: FileOffset(0),
-        flags: 0,
-        own_len: size_of::<FileHeader>() as u16,
-        segment_len: size_of::<Segment>() as u16,
-        segment_count: parts.len() as u16,
-        section_len: 0,
-        section_count: 0,
-        section_names: 0,
+    let zeros = Part {
+        at: MEMORY,
+        may: SegmentFlags::WRITE,
+        bytes: &[],
+        len: memory,
     };
-    let mut file = vec![0; PAGE];
-    let mut to = Writer::new(&mut file);
-    to.put(&header).expect("room");
-    for part in &parts {
-        to.put(part).expect("room")
-    }
-    file.extend(code);
-    let mut payload = vec![0; Payload::len(&[c"it"], &[], &file).expect("it's short")];
-    Payload::write(features, &[c"it"], &[], &file, &mut payload).expect("room");
-    payload
+    let parts = if memory > 0 {
+        &[own, zeros][..]
+    } else {
+        &[own]
+    };
+    linux_program(features, parts, CODE)
 }
 /// The page that a program finds itself in.
 pub fn page(code: &[u8]) -> Vec<u8> {

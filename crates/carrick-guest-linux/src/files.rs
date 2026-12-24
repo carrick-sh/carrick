@@ -58,8 +58,18 @@ impl<S: Sys> OfProcess<S> {
         let mask = Locked::new(Mask(Umask::USUAL));
         Ok(OfProcess { open, mask })
     }
+    /// For a child, before its fork is committed.
+    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let open = self.open.copy_for_a_child(at)?;
+        let mut mask = self.mask.with(at, |mask, _| mask.0);
+        if wrong!(AChildHasTheUsualMask) {
+            mask = Umask::USUAL
+        }
+        let mask = Locked::new(Mask(mask));
+        Ok(OfProcess { open, mask })
+    }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {

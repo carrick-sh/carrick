@@ -1,5 +1,8 @@
 //! What can go wrong in `files.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A program changes the mask for its new files, and its child has the usual one again.
+    AChildHasTheUsualMask => ["carrick-ladder a_child_starts_with_what_its_parent_said"
+        says "carrick's answers to"];
     /// A program without file locks still gets to them through `fcntl`.
     LocksStayReachable => ["carrick-guest-linux calls::locks_go_with_their_feature" says "without file locks"];
     /// `dup3` finds that a descriptor is bad before it looks at the flags.
