@@ -35,8 +35,9 @@ pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 /// - `mprotect_exec` says where an instruction is, and those of the two CPUs aren't equally long.
 /// - In `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division
 ///   by 0 is no mistake.
-/// - In `sigframe` a handler without `SA_RESTORER` ends the program on x86-64. On arm64 the kernel has a place that it can return to. And
-///   if `rt_sigreturn` finds nothing, SIGSEGV has another code.
+/// - In `sigframe`, `rt_sigreturn` finds nothing, and then SIGSEGV has another code on each.
+/// - In `sigframe-restorer` a handler without `SA_RESTORER` ends the program on x86-64. On arm64 the kernel has a place that it can
+///   return to.
 pub const CPUS_DIFFER: &[&str] = &[
     "epoll-old",
     "eventfd2-old",
@@ -47,6 +48,7 @@ pub const CPUS_DIFFER: &[&str] = &[
     "rt_sigsuspend-pause",
     "select-old",
     "sigframe",
+    "sigframe-restorer",
 ];
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
@@ -327,6 +329,11 @@ const SLICE_5: Early = Early {
     ],
     cases: &[
         Case::plain("abort"),
+        Case {
+            name: "abort-threads",
+            args: &["threads"],
+            ..Case::plain("abort")
+        },
         Case::plain("epoll"),
         Case {
             name: "epoll-old",
@@ -361,6 +368,11 @@ const SLICE_5: Early = Early {
             ..Case::plain("eventfd2")
         },
         Case::plain("fork_signals"),
+        Case {
+            name: "fork_signals-queued",
+            args: &["queued"],
+            ..Case::plain("fork_signals")
+        },
         Case::plain("getitimer"),
         Case {
             name: "getitimer-alarm",
@@ -396,6 +408,11 @@ const SLICE_5: Early = Early {
         Case {
             name: "kill_everyone-init",
             args: &["init"],
+            ..Case::plain("kill_everyone")
+        },
+        Case {
+            name: "kill_everyone-threads",
+            args: &["threads"],
             ..Case::plain("kill_everyone")
         },
         Case::plain("mprotect_exec"),
@@ -500,6 +517,16 @@ const SLICE_5: Early = Early {
             ..Case::plain("sigaltstack")
         },
         Case::plain("sigframe"),
+        Case {
+            name: "sigframe-faults",
+            args: &["faults"],
+            ..Case::plain("sigframe")
+        },
+        Case {
+            name: "sigframe-restorer",
+            args: &["restorer"],
+            ..Case::plain("sigframe")
+        },
         Case::plain("signalfd4"),
         Case {
             name: "signalfd4-others",
@@ -512,6 +539,11 @@ const SLICE_5: Early = Early {
             ..Case::plain("signalfd4")
         },
         Case::plain("sigpipe"),
+        Case {
+            name: "sigpipe-threads",
+            args: &["threads"],
+            ..Case::plain("sigpipe")
+        },
         Case::plain("timerfd_create"),
         Case {
             name: "timerfd_create-expires",

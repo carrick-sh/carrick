@@ -7,6 +7,8 @@
 //! - `epoll_sets` puts an eventfd, a timer, a signalfd, a process, a pipe and another set into one set.
 //! - `epoll_sets others` asks about children that have their parent's set, and about two of them that wait there.
 //!
+//! The first part needs every kind of descriptor that signals, timers and processes have. So it's for whoever brings the last of them.
+//!
 //! How late a timer is depends on the machine, so whoever waits for one here waits for ever.
 
 mod shared;

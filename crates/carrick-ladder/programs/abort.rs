@@ -4,6 +4,9 @@
 //! abort(3): how a process ends itself, whatever it has done with SIGABRT, and what its parent hears of that. The page says what the
 //! function does, step by step, and this program does it with system calls: it unblocks SIGABRT, sends it to the calling thread, and if
 //! that wasn't enough, it sets back what the signal does and sends it once more.
+//!
+//! - `abort` does it in processes with one thread.
+//! - `abort threads` does it in a second thread.
 
 mod shared;
 mod shared_signals;
@@ -78,7 +81,9 @@ fn ends() {
         }
         .set(SIGABRT)
     });
-    // Whoever waits at this pipe hears if the last thread of the child is gone.
+}
+/// Whoever waits at this pipe hears if the last thread of the child is gone.
+fn a_second_thread() {
     title(b"a second thread aborts, while the first one sleeps");
     let pipe = Pipe::new();
     let child = fork();
@@ -131,8 +136,14 @@ fn what_its_parent_hears() {
     say(b"  wait4 ", end_of(child).into());
 }
 
-fn main(_: Start) {
+fn main(start: Start) {
     no_core_dumps();
-    ends();
-    what_its_parent_hears();
+    match start.part {
+        b"" => {
+            ends();
+            what_its_parent_hears()
+        }
+        b"threads" => a_second_thread(),
+        _ => no_such_part(),
+    }
 }

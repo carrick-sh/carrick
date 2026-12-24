@@ -4,8 +4,9 @@
 //! kill(2), tkill(2) and pid_namespaces(7): whom a signal reaches that is for everybody, and what process 1 of a container hears. This
 //! program has to be process 1.
 //!
-//! - `kill_everyone` sends signals to -1, and to a thread of another process.
+//! - `kill_everyone` sends signals to -1.
 //! - `kill_everyone init` sends signals to process 1.
+//! - `kill_everyone threads` sends signals to a thread of another process.
 
 mod shared;
 mod shared_signals;
@@ -163,11 +164,6 @@ fn an_end_for_everybody() {
 
 /// "Only signals for which the init process has established a handler can be sent to it by other members of the namespace."
 fn init() {
-    let me = must(call(GETPID, []));
-    if me != 1 {
-        title(b"this program has to be process 1");
-        exit(2)
-    }
     const SIGQUIT: u64 = 3;
     const SIGTSTP: u64 = 20;
     block_only(NONE_AT_ALL);
@@ -212,13 +208,18 @@ fn init() {
 }
 
 fn main(start: Start) {
+    // Anywhere else, "everybody" would be each process of a user, or of a whole machine.
+    if must(call(GETPID, [])) != 1 {
+        title(b"this program has to be process 1");
+        exit(2)
+    }
     match start.part {
         b"" => {
             everybody();
-            anothers_thread();
             an_end_for_everybody()
         }
         b"init" => init(),
+        b"threads" => anothers_thread(),
         _ => no_such_part(),
     }
 }

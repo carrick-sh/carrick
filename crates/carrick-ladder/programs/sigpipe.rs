@@ -3,6 +3,9 @@
 
 //! write(2) and pipe(7): somebody writes into a pipe that nobody can read any more. EPIPE, and SIGPIPE. Real Linux says what the pages
 //! leave open: which mistake wins, and what becomes of a `write` that has written a part already.
+//!
+//! - `sigpipe` asks processes with one thread.
+//! - `sigpipe threads` asks which thread of a process the signal is for.
 
 mod shared;
 mod shared_signals;
@@ -177,15 +180,22 @@ fn while_one_waits() {
     title(b"two children wait");
     let (reader, writer) = Pipe::ends();
     fill(&writer);
+    let ready = Together::new();
     let children = [(); 2].map(|()| {
         let child = fork();
         if child == 0 {
             Action::plain(IGNORE).set(SIGPIPE);
             must(call(CLOSE, [reader.descriptor()]));
+            ready.add();
             exit((-eight(&writer)) as u64)
         }
         child
     });
+    // So the parent has the last reading end, and closes it when both are about to write. The answer is the same if one of them isn't
+    // asleep yet, but then the question is an easier one. So they get some time.
+    until(|| ready.get() == 2);
+    let some = [0u64, 2_000_000];
+    must(call(NANOSLEEP, [some.as_ptr() as u64]));
     reader.close();
     for child in children {
         say(b"  a write has the error ", (end_of(child) >> 8).into());
@@ -205,10 +215,18 @@ fn which_thread() {
     say(b"  signals that come to the first one ", how_many());
 }
 
-fn main(_: Start) {
+fn main(start: Start) {
     block_only(NONE_AT_ALL);
-    what_the_signal_does();
-    which_writes();
-    while_one_waits();
-    which_thread();
+    match start.part {
+        b"" => {
+            what_the_signal_does();
+            which_writes();
+            while_one_waits()
+        }
+        b"threads" => {
+            Action::heard(0).set(SIGPIPE);
+            which_thread()
+        }
+        _ => no_such_part(),
+    }
 }

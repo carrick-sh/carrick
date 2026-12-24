@@ -334,19 +334,13 @@ fn periods(one: u64) {
     set(one, &every(MILLISECOND));
     let after = time_by(MONOTONIC);
     let mut all = 0;
-    let mut reads = 0;
     while all < 20 {
         let some = count(one);
         if some < 1 {
             stop(b"  a read has answered ", some)
         }
-        all += some;
-        reads += 1;
+        all += some
     }
-    say(
-        b"  each read had some, until it was 20 ",
-        (reads <= 20).into(),
-    );
     must(call(NANOSLEEP, [[0u64, 20_000_000].as_ptr() as u64]));
     let least = time_by(MONOTONIC) - after;
     all += count(one);

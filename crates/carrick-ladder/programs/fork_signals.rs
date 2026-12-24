@@ -4,6 +4,9 @@
 //! fork(2) and signal(7): what a child has of its parent's signals. It has the same handlers and ignores the same signals, but each
 //! can change its own. What waits for the parent doesn't wait for the child. `rt_sigprocmask fork` asks about the blocked set, and
 //! `sigaltstack exec` about the stack for handlers.
+//!
+//! - `fork_signals` asks all of this.
+//! - `fork_signals queued` asks about a real-time signal, of which several can wait at once.
 
 mod shared;
 mod shared_signals;
@@ -75,17 +78,34 @@ fn what_it_has() {
 
 /// "The child's set of pending signals is initially empty."
 fn what_waits() {
-    title(b"signals wait: for the process, for its thread, and three of one real-time signal");
-    for signal in [SIGUSR1, SIGUSR2, 40] {
+    title(b"signals wait: one for the process, and one for its thread");
+    for signal in [SIGUSR1, SIGUSR2] {
         Action::heard(0).set(signal);
     }
     block_only(EVERY_ONE);
-    let me = must(call(GETPID, []));
     send(SIGUSR1);
     must(call(TKILL, [must(call(GETTID, [])), SIGUSR2]));
+    a_child_has_none();
+    say_heard(b"    it has heard ");
+}
+/// The same, and each of them has a value.
+fn what_is_queued() {
+    title(b"three of one real-time signal wait");
+    Action::heard(0).set(40);
+    block_only(EVERY_ONE);
+    let me = must(call(GETPID, []));
     for value in 1..=3 {
         must(queue(me, 40, value));
     }
+    a_child_has_none();
+    say(b"    it has heard ", how_many());
+    heard(|info, _| {
+        say(b"      ", info.signal.into());
+        say(b"        with the value ", info.value as i64);
+    });
+}
+/// Signals wait for this process. Afterwards it hears them.
+fn a_child_has_none() {
     say_set(b"  before ", waiting());
     let child = fork();
     if child == 0 {
@@ -97,16 +117,6 @@ fn what_waits() {
     ended(child, 0);
     say_set(b"  for its parent, afterwards ", waiting());
     block_only(NONE_AT_ALL);
-    let mut numbers = 0;
-    let mut values = 0;
-    heard(|info, _| {
-        numbers += 1;
-        if info.signal == 40 {
-            values = values * 10 + info.value as i64
-        }
-    });
-    say(b"    it has heard ", numbers);
-    say(b"    the values, in their order ", values);
 }
 
 /// Signals come to the parent all the time, while it forks. The child never hears one of them.
@@ -124,9 +134,15 @@ fn while_signals_come() {
     .set(SIGUSR1);
     let caller = Caller::new(SIGUSR1);
     until(|| ITS_OWN.load(Ordering::SeqCst) != 0);
-    let mut wrong = 0;
+    let (mut wrong, mut interrupted) = (0, 0);
     for _ in 0..50 {
-        let child = must(retried(|| call(CLONE, [SIGCHLD])));
+        // The page has no EINTR for it. A signal that comes meanwhile waits until the child is there.
+        let forks = || {
+            let answer = call(CLONE, [SIGCHLD]);
+            interrupted += i64::from(answer == EINTR);
+            answer
+        };
+        let child = must(retried(forks));
         if child == 0 {
             let some = [0u64, 100_000];
             must(call(NANOSLEEP, [some.as_ptr() as u64]));
@@ -140,16 +156,7 @@ fn while_signals_come() {
     }
     caller.enough();
     say(b"  children that have heard one of them ", wrong);
-}
-/// A handler may end a call without SA_RESTART. Then it's made again.
-fn retried(ask: impl Fn() -> i64) -> i64 {
-    const EINTR: i64 = -4;
-    loop {
-        let answer = ask();
-        if answer != EINTR {
-            return answer;
-        }
-    }
+    say(b"  a signal has ended a fork ", interrupted);
 }
 
 /// A handler forks. Both processes come back from it to where the signal has come.
@@ -217,10 +224,16 @@ fn has_ended_and_stays(child: u64) {
     must(call(WAITID, [P_PID, child, place, WEXITED | WNOWAIT]));
 }
 
-fn main(_: Start) {
-    what_it_has();
-    what_waits();
-    while_signals_come();
-    in_a_handler();
-    many_ends();
+fn main(start: Start) {
+    match start.part {
+        b"" => {
+            what_it_has();
+            what_waits();
+            while_signals_come();
+            in_a_handler();
+            many_ends()
+        }
+        b"queued" => what_is_queued(),
+        _ => no_such_part(),
+    }
 }

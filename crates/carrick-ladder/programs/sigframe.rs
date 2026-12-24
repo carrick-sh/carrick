@@ -6,6 +6,10 @@
 //! one ends. Real Linux says the rest.
 //!
 //! How much the kernel writes depends on the CPU. Here it has either enough room for every one, or too little for each.
+//!
+//! - `sigframe` sends signals with calls.
+//! - `sigframe faults` makes real faults, whose handler has no room or isn't there.
+//! - `sigframe restorer` has a handler that nobody told where to return to.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,6 +59,18 @@ impl Stack {
     }
     fn top(&self) -> u64 {
         self.at + self.size
+    }
+    /// mprotect(2) has ENOMEM for addresses where nothing is.
+    #[track_caller]
+    fn is_nowhere(&self) {
+        const ENOMEM: i64 = -12;
+        for page in 0..PAGES {
+            let at = self.at + page * PAGE as u64;
+            let answer = call(MPROTECT, [at, PAGE as u64, READ]);
+            if answer != ENOMEM {
+                stop(b"  something is where nothing should be: ", answer)
+            }
+        }
     }
     /// Handlers with SA_ONSTACK run there from now on.
     #[track_caller]
@@ -113,17 +129,20 @@ fn sends_itself_one() {
 
 /// The stack for handlers, in each way that is no good.
 fn stacks() -> [(&'static [u8], Stack); 4] {
-    let nothing = Stack::with(READ);
-    must(call(MUNMAP, [nothing.at, SIZE]));
-    [
-        (b"  nothing is there", nothing),
+    let all: [(&[u8], Stack); 4] = [
+        (b"  nothing is there", Stack::with(READ)),
         (b"  it may not be used", Stack::with(NONE)),
         (b"  it may only be read", Stack::with(READ)),
         (
             b"  only 256 bytes may be written",
             Stack::with_a_small_end(),
         ),
-    ]
+    ];
+    // Last of all, or the next one would get its place.
+    let (_, nothing) = all[0];
+    must(call(MUNMAP, [nothing.at, SIZE]));
+    nothing.is_nowhere();
+    all
 }
 fn no_room() {
     let stacks = stacks();
@@ -178,12 +197,18 @@ fn no_room() {
         stack.set();
         send(SIGSEGV)
     });
-    a_child(b"  it reads where nothing is", || {
-        Action::heard(SA_ONSTACK).set(SIGSEGV);
-        stack.set();
-        // SAFETY: this ends the child, as it should.
-        unsafe { core::ptr::with_exposed_provenance::<u8>(NOWHERE as usize).read_volatile() };
-    });
+}
+/// A fault, whose signal has a handler that has no room.
+fn a_fault_without_room() {
+    title(b"a child reads where nothing is, and SIGSEGV's handler has no room");
+    for (words, stack) in stacks() {
+        a_child(words, || {
+            Action::heard(SA_ONSTACK).set(SIGSEGV);
+            stack.set();
+            // SAFETY: this ends the child, as it should.
+            unsafe { core::ptr::with_exposed_provenance::<u8>(NOWHERE as usize).read_volatile() };
+        });
+    }
 }
 /// Two signals come at once. One has no room, and the other one has.
 fn another_comes_too() {
@@ -297,8 +322,8 @@ fn nothing_to_go_back_to() {
         },
     );
 }
-/// The handler itself is no good, or nobody has said where it returns to.
-fn handlers() {
+/// The handler itself is no good.
+fn a_handler_nowhere() {
     extern "C" fn says_where(_: i32, info: *const Info) {
         // SAFETY: the kernel has given it one.
         let info = unsafe { *info };
@@ -331,7 +356,9 @@ fn handlers() {
             send(SIGUSR1)
         },
     );
-    // On x86-64, a program has to say where a handler returns to. On arm64, the kernel has a place for that.
+}
+/// On x86-64, a program has to say where a handler returns to. On arm64, the kernel has a place for that.
+fn without_a_restorer() {
     a_child(b"a handler without SA_RESTORER", || {
         let mut action = Action::heard(0);
         action.flags &= !SA_RESTORER;
@@ -342,12 +369,21 @@ fn handlers() {
     });
 }
 
-fn main(_: Start) {
+fn main(start: Start) {
     no_core_dumps();
     block_only(NONE_AT_ALL);
-    no_room();
-    another_comes_too();
-    its_own_stack();
-    nothing_to_go_back_to();
-    handlers();
+    match start.part {
+        b"" => {
+            no_room();
+            another_comes_too();
+            its_own_stack();
+            nothing_to_go_back_to()
+        }
+        b"faults" => {
+            a_fault_without_room();
+            a_handler_nowhere()
+        }
+        b"restorer" => without_a_restorer(),
+        _ => no_such_part(),
+    }
 }

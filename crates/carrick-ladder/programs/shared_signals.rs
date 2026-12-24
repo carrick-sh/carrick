@@ -736,3 +736,14 @@ impl Epoll {
         must(call(CLOSE, [self.0]));
     }
 }
+
+pub const EINTR: i64 = -4;
+/// A handler may end a call. Then it's made again.
+pub fn retried(mut ask: impl FnMut() -> i64) -> i64 {
+    loop {
+        let answer = ask();
+        if answer != EINTR {
+            break answer;
+        }
+    }
+}

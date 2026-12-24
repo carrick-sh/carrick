@@ -47,7 +47,10 @@ fn wait_by(descriptor: u64, options: u64) -> (i64, Info) {
 /// A child that lives until somebody ends it.
 #[track_caller]
 fn lasting_child() -> u64 {
-    let silent = Pipe::silent();
+    let (silent, writer) = Pipe::ends();
+    // The child may end before it reads. So this process does it first, or nobody would notice that there is no `read`.
+    writer.give(1);
+    silent.take();
     let child = fork();
     if child == 0 {
         // Nothing ever comes. A signal ends it, or a handler's.
