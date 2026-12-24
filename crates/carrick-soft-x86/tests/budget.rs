@@ -10,54 +10,11 @@ use carrick_soft_x86::{
     SoftCpu, SoftCpuExit, SoftMachine, SoftMmuMemory, SoftVcpuSeat, reg,
 };
 use carrick_wire::Gpa;
-use std::alloc::{GlobalAlloc, Layout, System};
+use host_memory::{alone, resident, trim, used};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// The host's allocator, and how much of it is in use.
-struct Counting;
-#[global_allocator]
-static HEAP: Counting = Counting;
-static IN_USE: AtomicUsize = AtomicUsize::new(0);
-
-/// What a piece really takes. The allocator has a word before each.
-fn taken(piece: *mut u8) -> usize {
-    // SAFETY: the system's allocator has made this piece, and it is still there.
-    (unsafe { libc::malloc_usable_size(piece.cast()) }) + size_of::<usize>()
-}
-
-// SAFETY: all of it is the system's allocator, which only is asked for sizes besides.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's promise.
-        let piece = unsafe { System.alloc(layout) };
-        IN_USE.fetch_add(taken(piece), Relaxed);
-        piece
-    }
-    unsafe fn dealloc(&self, piece: *mut u8, layout: Layout) {
-        IN_USE.fetch_sub(taken(piece), Relaxed);
-        // SAFETY: the caller's promise.
-        unsafe { System.dealloc(piece, layout) }
-    }
-}
-
-/// Each test here holds this, so that it finds nothing of another one's in the numbers.
-fn alone() -> MutexGuard<'static, ()> {
-    static ALONE: Mutex<()> = Mutex::new(());
-    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// How much memory this process has that isn't in a file.
-fn resident() -> usize {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let kib = |name| {
-        let line = status.lines().find(|line| line.starts_with(name)).unwrap();
-        let kib = line.split_whitespace().nth(1).unwrap();
-        kib.parse::<usize>().unwrap()
-    };
-    (kib("RssAnon") + kib("RssShmem")) * 1024
-}
+#[path = "../../carrick-soft/tests/host_memory/mod.rs"]
+mod host_memory;
 
 /// Three kinds of blocks, and each fills the budget with something else.
 #[derive(Clone, Copy, Debug)]
@@ -190,17 +147,16 @@ fn translated_code_stays_within_its_budget() {
     let every = [(Short, 20_000), (Helped, 4_000), (Avx, 1_500)];
     let after = [Short, Avx, Helped, Short, Helped, Avx, Short].map(|kind| every[kind as usize]);
     for kinds in [&every[..1], &every[1..2], &every[2..], &after] {
-        // SAFETY: it only gives back what nobody uses.
-        unsafe { libc::malloc_trim(0) };
+        trim();
         let had = resident();
         let mut cpu = cpu(&mem, budget);
-        let heap = IN_USE.load(Relaxed);
+        let heap = used();
         println!("{kinds:?}, within {most} bytes:");
         for &(kind, pages) in kinds {
             let evicted = cpu.code_residency().evictions;
             let largest = run(&mut cpu, &mut mem, kind, 0..pages).get();
             let grown = resident().saturating_sub(had);
-            let heap = IN_USE.load(Relaxed).saturating_sub(heap);
+            let heap = used().saturating_sub(heap);
             let (census, arena) = (cpu.code_residency(), cpu.code_arena());
             println!(
                 "  {kind:?}: {} blocks. It counted {largest} at most. Now {} are for code, {} for what goes with it, and the \

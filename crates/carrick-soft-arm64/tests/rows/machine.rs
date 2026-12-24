@@ -1,6 +1,7 @@
 //! What a row needs around the engine: memory with the guest in it, a thread for each CPU, and somebody who watches them.
 use crate::{BLOB, at};
 use carrick_machine::GuestRam;
+use carrick_soft::budget::TranslationBudget;
 use carrick_soft_arm64::{
     Gpr, Immediate16, OperandRegister,
     cpu::Cpu,
@@ -16,6 +17,7 @@ use carrick_wire::{Gpa, Racy};
 use std::{
     fmt::Write as _,
     hint,
+    num::NonZeroUsize,
     ptr::NonNull,
     sync::{
         Barrier,
@@ -180,9 +182,15 @@ impl Machine {
         cpu
     }
 
+    /// What so many CPUs share.
+    fn shared(&self, cpus: usize) -> Shared<'_> {
+        let cpus = NonZeroUsize::new(cpus).unwrap();
+        Shared::new(&self.ram, cpus, TranslationBudget::DEFAULT).unwrap()
+    }
+
     /// Until every CPU is through, or one doesn't get on. Then it says why.
     pub fn run(&self, cpus: &[u64], rounds: u64) -> Result<Vec<Said>, String> {
-        let shared = Shared::new(&self.ram);
+        let shared = self.shared(cpus.len());
         let controls: Vec<RunControl> = cpus.iter().map(|_| RunControl::default()).collect();
         let places: Vec<[AtomicU64; 2]> = cpus.iter().map(|_| Default::default()).collect();
         let ready = Barrier::new(cpus.len());
@@ -209,7 +217,7 @@ impl Machine {
 
     /// Kicks a CPU and then enters it. How many blocks did it run, and did it move?
     pub fn enter_kicked(&self, entry: u64) -> (u64, bool) {
-        let (shared, control) = (Shared::new(&self.ram), RunControl::default());
+        let (shared, control) = (self.shared(1), RunControl::default());
         let mut cpu = Cpu::new(&shared, 0, &control, self.start(0, entry, 1000)).unwrap();
         control.kick();
         let (blocks, _) = cpu.run(PART);
@@ -218,7 +226,7 @@ impl Machine {
 
     /// Kicks a CPU that is in a loop without an end. It has to come back.
     pub fn kick_a_loop(&self, entry: u64) -> String {
-        let (shared, control) = (Shared::new(&self.ram), RunControl::default());
+        let (shared, control) = (self.shared(1), RunControl::default());
         let rounds = AtomicU64::new(0);
         thread::scope(|s| {
             let cpu = s.spawn(|| {
@@ -270,6 +278,7 @@ fn run_cpu(cpu: &mut Cpu<'_>, place: &[AtomicU64; 2]) -> Result<Said, String> {
             | Stop::Event { .. }
             | Stop::Translate(_)
             | Stop::Execute(_)
+            | Stop::NoRoom(_)
             | Stop::BadExit(_)) => {
                 let el1 = &cpu.state.el1;
                 return Err(format!(

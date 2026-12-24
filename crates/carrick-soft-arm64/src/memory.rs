@@ -19,10 +19,11 @@ use crate::handler::{
 use crate::state::VirtualAddress;
 use alloc::boxed::Box;
 use carrick_machine::GuestRam;
+use carrick_soft::budget::{CpuBudget, TranslationBudget};
 use carrick_soft::everyone::{Alone, Everyone};
 use carrick_soft::{Checked, FrameGpa, InlineRamPage, PAGE_SIZE_4K};
 use carrick_wire::{Gpa, wrong};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{
     AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
@@ -68,12 +69,21 @@ pub struct Shared<'m> {
     /// How many `TLBI` there were, from 1.
     flushes: AtomicU64,
     versions: Versions,
+    cpus: NonZeroUsize,
+    budget: CpuBudget,
 }
 
 impl<'m> Shared<'m> {
-    pub fn new(ram: &'m GuestRam) -> Shared<'m> {
+    /// For a machine with so many CPUs, which share `budget` evenly. `None` if one of them couldn't run with its share.
+    pub fn new(
+        ram: &'m GuestRam,
+        cpus: NonZeroUsize,
+        budget: TranslationBudget,
+    ) -> Option<Shared<'m>> {
         let pages = ram.len() / PAGE_SIZE_4K;
-        Shared {
+        Some(Shared {
+            budget: budget.share(cpus)?,
+            cpus,
             id: MachineId::new(),
             ram,
             everyone: Everyone::default(),
@@ -83,7 +93,11 @@ impl<'m> Shared<'m> {
                 pages: (0..pages).map(|_| AtomicU64::new(0)).collect(),
                 epoch: AtomicU64::new(1),
             },
-        }
+        })
+    }
+    /// What each CPU may take for translated code.
+    pub fn budget(&self) -> CpuBudget {
+        self.budget
     }
     /// The number of a page in RAM.
     fn page(&self, at: u64) -> Option<usize> {
@@ -109,8 +123,8 @@ pub struct Memory<'m> {
 impl<'m> Memory<'m> {
     pub fn new(shared: &'m Shared<'m>, cpu: usize) -> Memory<'m> {
         assert!(
-            cpu < carrick_soft::everyone::MOST_CPUS,
-            "no machine has a CPU {cpu}"
+            cpu < shared.cpus.get().min(carrick_soft::everyone::MOST_CPUS),
+            "this machine has no CPU {cpu}"
         );
         Memory {
             shared,

@@ -11,8 +11,10 @@
     clippy::little_endian_bytes,
     reason = "imported from spike/4398-arm at 49f34e65f8: 1.7c"
 )]
+use carrick_soft::arena::{ArenaError, CodeArena};
+use carrick_soft::budget::HostBytes;
 use carrick_soft_arm64::dispatch::{
-    AARCH64_RESIDENCY, DispatchCache, ExecuteBlock, Report, RunControl, Stop, run,
+    DispatchCache, ExecuteBlock, KeptBlock, Report, RunControl, Stop, run,
 };
 use carrick_soft_arm64::exception::Syndrome;
 use carrick_soft_arm64::handler::{
@@ -111,7 +113,7 @@ fn run_afresh<X: ExecuteBlock>(
     limits: BlockLimits,
     budget: u64,
 ) -> Report<X::Error> {
-    let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+    let mut cache = DispatchCache::default();
     run(
         cpu,
         monitor,
@@ -378,10 +380,15 @@ struct NoBlocks;
 impl ExecuteBlock for NoBlocks {
     type Error = ();
     type Code = ();
-    fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), ()> {
+    fn prepare(
+        &mut self,
+        _: &TranslatedBlock,
+        _: &CodeArena,
+        _: HostBytes,
+    ) -> Result<(), ArenaError> {
         panic!("no block may be prepared")
     }
-    fn execute(&mut self, _: &TranslatedBlock, _: &(), _: &mut CpuState) -> Result<usize, ()> {
+    fn execute(&mut self, _: &KeptBlock, _: &(), _: &mut CpuState) -> Result<usize, ()> {
         panic!("no block may run")
     }
 }
@@ -441,12 +448,17 @@ impl ExecuteBlock for SingleExit {
     type Error = ();
     type Code = ();
 
-    fn prepare(&mut self, block: &TranslatedBlock) -> Result<(), ()> {
+    fn prepare(
+        &mut self,
+        block: &TranslatedBlock,
+        _: &CodeArena,
+        _: HostBytes,
+    ) -> Result<(), ArenaError> {
         assert_eq!(block.exits().len(), 1);
         Ok(())
     }
 
-    fn execute(&mut self, _: &TranslatedBlock, _: &(), _: &mut CpuState) -> Result<usize, ()> {
+    fn execute(&mut self, _: &KeptBlock, _: &(), _: &mut CpuState) -> Result<usize, ()> {
         Ok(0)
     }
 }

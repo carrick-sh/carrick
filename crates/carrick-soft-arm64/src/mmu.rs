@@ -78,7 +78,7 @@ impl Stage1MemoryType {
 /// The raw stage-1 register set. Both TTBRs include their ASID fields,
 /// TCR selects the active ASID and address geometry, SCTLR carries M/A/DZE,
 /// and MAIR selects Normal vs Device memory types per `AttrIndx`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Stage1Registers {
     ttbrs: [u64; 2],
     tcr: u64,
