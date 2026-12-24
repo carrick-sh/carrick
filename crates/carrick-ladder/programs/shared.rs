@@ -65,7 +65,7 @@ pub fn no_such_part() -> ! {
 }
 
 /// The number of each call on x86-64 and on arm64, as the `libc` crate has them.
-const fn number(x86: u64, arm: u64) -> u64 {
+pub const fn number(x86: u64, arm: u64) -> u64 {
     if cfg!(target_arch = "x86_64") {
         x86
     } else {

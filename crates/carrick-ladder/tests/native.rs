@@ -6,6 +6,8 @@ use carrick_ladder::native::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "native/c_library_clocks.rs"]
+mod c_library_clocks;
 #[path = "native/early.rs"]
 mod early;
 
