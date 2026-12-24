@@ -1,7 +1,7 @@
 //! The tests of `kernel/memory.rs`. Each runs on every CPU at once. `tests/fake_memory.rs` runs them on
 //! the fake CPU too.
 use crate::cx::Cx;
-use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
+use carrick_arch::{Arch, CpuId, Frame, KernelStack, PAGE, UserVa};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
     Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Space, Sys, Vacant, as_dyn,
@@ -44,6 +44,13 @@ pub fn check(cx: &mut Cx) {
     if cx.cpu.0 == 0 {
         // SAFETY: all the others wait for this one.
         assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
+        for cpu in (0..cx.cpus).map(CpuId) {
+            let used = Cpu::own_stack_use(cpu);
+            assert!(
+                used.leaves_a_quarter(),
+                "STACK: {cpu:?} is too deep: {used:?}"
+            );
+        }
     }
     cx.meet()
 }
