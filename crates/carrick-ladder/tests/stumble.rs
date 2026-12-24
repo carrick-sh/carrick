@@ -1100,9 +1100,12 @@ fn memory_may_run_out_anywhere() {
 )]
 fn a_signal_may_come_before_the_end() {
     carrick_bare::alone(LIMIT, || {
-        let program = Program::new(&Case::plain("carries"));
+        let all = Program::all(|name| name == "carries");
+        let [program] = &all[..] else {
+            panic!("there is one `carries`")
+        };
         let mut test = Stumbles::new(2);
-        let mut all = BTreeMap::new();
+        let mut came_of_it = BTreeMap::new();
         // SIGTERM ends the even ones, and SIGKILL the odd ones. The first thing that any of them does is a write to its stack.
         for who in (300..=409).step_by(9) {
             let place = Spots::Late(Place {
@@ -1111,11 +1114,11 @@ fn a_signal_may_come_before_the_end() {
                 step: 0,
             });
             let budget = &mut Budget::of_one_in(1);
-            let came = test.stumble(&program, Stumble::NoMemory, place, budget);
+            let came = test.stumble(program, Stumble::NoMemory, place, budget);
             let came = came.unwrap_or_else(|why| panic!("thread {who}: {why}"));
-            *all.entry((came, who % 2)).or_insert(0) += 1
+            *came_of_it.entry((came, who % 2)).or_insert(0) += 1
         }
-        println!("{all:?}");
+        println!("{came_of_it:?}");
     })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
