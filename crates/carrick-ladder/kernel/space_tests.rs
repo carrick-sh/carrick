@@ -633,7 +633,8 @@ pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
     change_rights(cx, &[Away::Unmapped], false)
 }
 /// Many changes in a small place, against a plain list of what each page should be. Each cuts mappings wherever
-/// it begins and ends.
+/// it begins and ends. A page without any rights looks as if it were gone. So if one is lost, the space says so only
+/// when the next change needs a gap, or finds one.
 pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
     const PAGES: usize = 24;
     for _ in 0..cx.rounds() {
@@ -658,7 +659,11 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
                     let free = |at: &usize| want.iter().skip(*at).take(pages).all(Option::is_none);
                     let lowest = (0..).find(free).expect("behind all the others");
                     let at = map(cx, &space, None, pages, rights);
-                    assert_eq!(at, Ok(place(lowest)), "not the lowest gap");
+                    assert_eq!(
+                        at,
+                        Ok(place(lowest)),
+                        "what the space says of its lowest gap after step {step}"
+                    );
                     let inside = PAGES.min(lowest + pages);
                     want[lowest.min(inside)..inside].fill(new);
                     // What lies behind the place that this test looks at.
@@ -673,7 +678,11 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
                     let these = &mut want[first..first + pages];
                     let all = these.iter().all(Option::is_some);
                     let answer = if all { Ok(()) } else { Err(MapError::Refused) };
-                    assert_eq!(protect(cx, &space, here, to), answer);
+                    assert_eq!(
+                        protect(cx, &space, here, to),
+                        answer,
+                        "what the space says of a change of rights in step {step}"
+                    );
                     if all {
                         these
                             .iter_mut()
