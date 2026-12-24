@@ -210,6 +210,9 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// A copy finds no memory on its way. What it has copied by then doesn't count.
+    NoMemoryForgetsTheBytes => ["carrick-ladder a_copy_in_pieces_goes_on_after_no_memory"
+        says "after 0 bytes"];
     /// The kernel looks for a page in another program's space, lets go of the mappings, and moves the bytes after that.
     TheBytesComeTooLate => ["carrick-ladder rows::a_copy_beside_an_unmap"
         says "somebody wrote to memory after it was given back"];

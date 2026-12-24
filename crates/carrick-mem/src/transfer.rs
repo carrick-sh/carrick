@@ -205,7 +205,9 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             self.piece.start += copied as u64;
         }
         self.piece.len -= copied;
-        self.left -= copied;
+        if !(wrong!(NoMemoryForgetsTheBytes) && matches!(end, Err(AccessError::NoMemory))) {
+            self.left -= copied
+        }
         self.done += copied;
         end.map_err(|why| match why {
             AccessError::Fault { .. } if wrong!(OnlyTheLastPieceCounts) => {
