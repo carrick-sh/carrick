@@ -66,6 +66,9 @@ macro_rules! scenarios {
     };
 }
 
+#[path = "../../../carrick-guest-linux/src/about.rs"]
+#[expect(dead_code, reason = "no scenario asks about a process")]
+mod about;
 mod execs;
 mod exits;
 mod family;
@@ -85,6 +88,8 @@ mod platform;
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
 mod signal;
 use linux_family::Remains;
+/// How long a program's first stack is. No order depends on it.
+const STACK: usize = 8 << 20;
 
 /// Whoever is queued sees what was done before it.
 fn queues() -> Ordering {

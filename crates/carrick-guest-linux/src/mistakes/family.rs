@@ -199,4 +199,11 @@ carrick_wire::mistakes! {
             says "1 children, and so many made a step",
         "carrick-kernel model::forks::one::a_kill_of_everybody"
             says "1 children, and so many made a step"];
+    /// A program asks for its child's limits, or sets them, and it's its own that it reads and changes.
+    EverybodyIsTheCaller => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
+    /// A child has ended, and its parent hears that nobody has its number. It hasn't waited for it yet.
+    TheDeadHaveNoLimits => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
+    /// A child of process 1 sends SIGUSR1 at its end and leaves an orphan that had ended. Process 1 hears only of the first.
+    ItsOwnSignalHidesTheOrphans => ["carrick-ladder a_last_signal_waits_beside_the_orphans"
+        says "how the parent ended"];
 }

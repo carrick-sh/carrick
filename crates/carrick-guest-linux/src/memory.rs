@@ -273,7 +273,7 @@ where
         }
     };
     let MapRights(rights) = args.rights.read();
-    let most = me.process.start.locked_memory(&mut cx.at);
+    let most = me.about().locked_memory(&mut cx.at);
     let who = &cx.me;
     cx.space.change(&mut cx.at, who, |all, at| {
         let range = match wanted {

@@ -38,7 +38,7 @@ pub(crate) fn look<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
 /// `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
 fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    let may = me.process.start.may_leave_a_core(&mut cx.at);
+    let may = me.about().may_leave_a_core(&mut cx.at);
     if signal.does() == Does::EndsWithACore && may && !wrong!(NoCoreAndNobodyHears) {
         S::count(Count::UnknownCall)
     }

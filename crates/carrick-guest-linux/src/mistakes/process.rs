@@ -16,9 +16,6 @@ carrick_wire::mistakes! {
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4: not as on Linux"];
-    /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
-    AnyLastSignalWillDo => ["carrick-ladder a_child_with_another_last_signal_is_unwritten"
-        says "how the parent ended"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
         "carrick-ladder storm" says "not how this one ended: 1",

@@ -22,4 +22,8 @@ carrick_wire::mistakes! {
     /// Its files are closed, but what that leaves behind waits until its parent has heard.
     ClosesAfterTheStatus => ["carrick-ladder a_childs_output_closes_beside_its_parent"
         says "is still open for the host"];
+    /// A new program has a robust list, where the old one had it.
+    ARobustListStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A child has ended, and its parent still hears where its robust list was.
+    TheDeadKeepTheirList => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
 }
