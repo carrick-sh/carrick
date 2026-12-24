@@ -10,7 +10,11 @@ use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
 };
 use carrick_wire::{check, must, stop, wrong};
-use core::{iter, mem, ptr};
+use core::{
+    iter,
+    mem::{self, ManuallyDrop},
+    ptr,
+};
 
 /// Where a kernel keeps its families.
 pub(crate) struct Families<S: Sys> {
@@ -244,6 +248,11 @@ impl<'a, S: Sys> Leaving<'a, S> {
     fn goes(&mut self, known: &mut Known<S>, at: &mut At<'_, FamilyL>) -> Person<S> {
         let gone = known.loses(at, self.who.pid, self.how);
         if let Some((heir, _)) = self.heir.take() {
+            if let (Person::Lives { member, .. }, true) =
+                (&gone, wrong!(WhoeverLeavesAnOrphanStays))
+            {
+                let _for_ever = ManuallyDrop::new(member.clone());
+            }
             heir.children.with(at, |all, _| all.one_has_left())
         }
         gone
@@ -533,6 +542,10 @@ impl<S: Sys> Member<S> {
                 break gone;
             }
         };
+        if wrong!(WhoeverIsKilledStays) && matches!(how, Status::Signalled(_)) {
+            let _for_ever = ManuallyDrop::new(gone);
+            return;
+        }
         drop(gone)
     }
     /// Waits for a child, as `wants` has it. If one has ended, it is gone after this, unless somebody only looks.

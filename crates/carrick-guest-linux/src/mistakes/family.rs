@@ -27,6 +27,12 @@ carrick_wire::mistakes! {
     /// A parent ends before its child, and that one goes to the parent's own parent. If that is process 1, nobody can tell.
     OrphansGoToTheirGrandparent => ["carrick-ladder every_form_of_every_program::as_a_child"
         says "and then found each of its children: 1000"];
+    /// A process leaves an orphan to the first one, and a piece of the heap stays for each that has done so.
+    WhoeverLeavesAnOrphanStays => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "what a process has after 1000 children, on 1 CPUs (orphan)"];
+    /// A signal ends a process, and a piece of the heap stays for each that ends like that.
+    WhoeverIsKilledStays => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "what a process has after 1000 children, on 1 CPUs (kill)"];
     /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [

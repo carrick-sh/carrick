@@ -567,7 +567,7 @@ fn nothing_is_left_after_two_thousand_children() {
             let mut before = in_use(&machine);
             let mut parents = Vec::new();
             let mut childless = None;
-            for parent in way {
+            for parent @ [how, children] in way {
                 parents.push(Parent::of(&machine, parent));
                 let now = in_use(&machine);
                 // Less than before would be a process that has taken away what isn't its own.
@@ -585,7 +585,7 @@ fn nothing_is_left_after_two_thousand_children() {
                 assert_eq!(
                     its,
                     *childless.get_or_insert(its),
-                    "what a process has after {parent:?}, on {cpus} CPUs, and what one has without any"
+                    "what a process has after {children} children, on {cpus} CPUs ({how}), and what one has without any"
                 );
                 before = now
             }
