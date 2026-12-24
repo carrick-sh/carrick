@@ -305,15 +305,25 @@ impl Machine {
     /// A program calls the window's code, the kernel gives that page its other frame and flushes the space, and the program
     /// calls again. The answers.
     pub fn a_program_calls_its_own(&self) -> [u64; 2] {
-        self.give_pages_to_programs();
         self.two_answers();
-        let mut cpu = self.cpu(at!(program_calls));
+        self.a_program_sees_its_own(at!(program_calls))
+    }
+    /// The same for what the page has.
+    pub fn a_program_reads_its_own(&self) -> [u64; 2] {
+        for (number, frame) in (1..).zip(FRAMES) {
+            self.put(frame, number);
+        }
+        self.a_program_sees_its_own(at!(program_reads))
+    }
+    fn a_program_sees_its_own(&self, program: u64) -> [u64; 2] {
+        self.give_pages_to_programs();
+        let mut cpu = self.cpu(program);
         cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
         let mut answers = FRAMES.map(|_| 0);
         for (answer, frame) in answers.iter_mut().zip(FRAMES) {
             self.put(entry_of(WINDOW), leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
             go(&mut cpu, at!(flush_the_space), ExceptionLevel::El1);
-            go(&mut cpu, at!(program_calls), ExceptionLevel::El0);
+            go(&mut cpu, program, ExceptionLevel::El0);
             *answer = value(&cpu.state, 15);
         }
         answers
@@ -356,6 +366,21 @@ impl Machine {
         (cpu.state).write_operand(register(0), RegisterValue(flushes));
         assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
         cpu.work.dispatches
+    }
+    /// How often a CPU stops the others in so many turns of eight flushes.
+    pub fn stops_beside_flushes(&self, turns: u64) -> u64 {
+        let mut cpu = self.cpu(at!(flush_eight));
+        (cpu.state).write_operand(register(0), RegisterValue(turns));
+        (cpu.state).write_operand(register(10), RegisterValue(WINDOW >> 12));
+        assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
+        cpu.work.flush_stops
+    }
+    /// How often a CPU gives its core away in so many turns of a loop that waits.
+    pub fn gives_way(&self, turns: u64) -> u64 {
+        let mut cpu = self.cpu(at!(wait_loop));
+        (cpu.state).write_operand(register(0), RegisterValue(turns));
+        assert!(matches!(cpu.run(2 * turns).1, Stop::Event { .. }));
+        cpu.work.gave_way
     }
     /// How often a CPU walks the tables while it flushes another page so many times.
     pub fn walks_beside_flushes(&self, flushes: u64) -> u64 {
@@ -463,6 +488,7 @@ fn run_cpu(cpu: &mut Cpu, place: &[AtomicU64; 2]) -> Result<Said, String> {
             other @ (Stop::Reschedule
             | Stop::SgiSent
             | Stop::GoOut
+            | Stop::GiveWay
             | Stop::Fetch(_)
             | Stop::Tables(_)
             | Stop::Event { .. }

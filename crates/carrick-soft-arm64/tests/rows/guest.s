@@ -783,6 +783,32 @@ kernel_calls:
 program_calls:
         blr     x3
         svc     #0
+// A program reads the window's page three times. The CPU has to look for it once, and then its code reads by itself.
+        .globl  program_reads
+program_reads:
+        ldr     x15, [x3]
+        b       1f
+1:      ldr     x15, [x3]
+        b       1f
+1:      ldr     x15, [x3]
+        svc     #0
+// X0 turns: eight pages are flushed, and one barrier is for them all.
+        .globl  flush_eight
+flush_eight:
+        .rept   8
+        tlbi    vae1is, x10
+        .endr
+        dsb     ish
+        sub     x0, x0, #1
+        cbnz    x0, flush_eight
+        hvc     #2
+// X0 turns of a loop that waits for somebody.
+        .globl  wait_loop
+wait_loop:
+        isb
+        sub     x0, x0, #1
+        cbnz    x0, wait_loop
+        hvc     #2
 // A load that is fine, and gets the page. Then one that isn't aligned if x11 is odd.
         .globl  odd_look
 odd_look:

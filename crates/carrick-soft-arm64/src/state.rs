@@ -149,6 +149,10 @@ pub struct CpuState {
     x: [RegisterValue; 31],
     pub vectors: [u128; 32],
     local_event: bool,
+    /// It has run a `TLBI` for every CPU, and no `DSB` since.
+    pub(crate) owes_flush: bool,
+    /// How many `ISB`s translated code has run since the CPU last gave its core away.
+    pub(crate) spins: u64,
     pub(crate) undefined_el0_deliveries: u64,
     pub sp_el0: StackPointer,
     pub sp_el1: StackPointer,

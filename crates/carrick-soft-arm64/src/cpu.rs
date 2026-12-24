@@ -1,5 +1,6 @@
 //! One CPU of a machine. Each runs on a thread of the host, and all of them at the same moment.
 use crate::dispatch::{DispatchCache, ExecuteBlock, RunWork, Stop, run};
+use crate::handler::RunMemory as _;
 use crate::handler::{Event, ExclusiveMonitor};
 use crate::host::{HostBlockRunner, HostCode, HostError};
 use crate::memory::{Memory, Shared};
@@ -76,7 +77,15 @@ impl Cpu {
         let stop = loop {
             let left = blocks - ran;
             let turn = wrong!(CpusTakeTurns).then(|| TURN.lock());
-            memory.come_in();
+            {
+                use crate::trial::*;
+                is(id.0 as usize, COMES);
+                let since = std::time::Instant::now();
+                memory.come_in();
+                add(&COMING, since);
+                is(id.0 as usize, RUNS);
+                CPUS[id.0 as usize].ins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let report = run(
                 state,
                 monitor,
@@ -93,6 +102,8 @@ impl Cpu {
                 cache,
             );
             memory.go_out();
+            crate::trial::is(id.0 as usize, crate::trial::HOST);
+            crate::trial::BLOCKS.fetch_add(report.blocks, std::sync::atomic::Ordering::Relaxed);
             drop(turn);
             ran += report.blocks;
             work.accumulate(report.work);
@@ -103,21 +114,30 @@ impl Cpu {
                     memory.let_others_go();
                 }
             }
-            memory.pay();
+            work.flush_stops += u64::from(memory.pay());
             match report.stop {
                 Stop::GoOut => {}
+                Stop::GiveWay => {
+                    work.gave_way += 1;
+                    crate::trial::CPUS[id.0 as usize].gave.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::yield_now()
+                }
                 Stop::Event {
                     event: Event::NotAlone,
                     ..
                 } => {
                     memory.stop_others();
+                    crate::trial::STOPPED_FOR_WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     *window = Some(WINDOW_BLOCKS);
                 }
                 Stop::Budget if ran < blocks => {}
                 stop => break stop,
             }
         };
-        // Whoever called may take its time.
+        // Whoever called may take its time, and the next `DSB` may come much later.
+        state.owes_flush = false;
+        memory.complete_flushes();
+        work.flush_stops += u64::from(memory.pay());
         *window = None;
         memory.let_others_go();
         (ran, stop)

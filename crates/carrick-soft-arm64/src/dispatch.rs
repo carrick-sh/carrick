@@ -3,7 +3,6 @@
 //! arm64 host), map the exit index back to a guest exit, run its handler, and
 //! repeat under a block budget. Resident blocks are reused only after checking
 //! the current execute translation and the memory owner's code generation.
-use crate::AtomicRmwOp;
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
     self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveRefusal,
@@ -22,6 +21,7 @@ use crate::translate::{
     InstructionClass, Terminator, TranslateError, TranslatedBlock, emit_block_for_run,
     is_load_exclusive, is_store_exclusive, split_block_for_run,
 };
+use crate::{AtomicRmwOp, Barrier, BarrierKind};
 use alloc::vec::Vec;
 use carrick_soft::arena::{ArenaError, CodeArena, Held, Placed};
 use carrick_soft::block_cache::{
@@ -308,6 +308,8 @@ pub enum Stop<E> {
     SgiSent,
     /// The memory asks for it ([`RunMemory::must_go_out`]). Do what it owes, and go on.
     GoOut,
+    /// The CPU has waited for another one long enough ([`PATIENCE`]).
+    GiveWay,
     /// The block budget was spent; `cpu.pc` is the next block.
     Budget,
     /// The first word of a block could not be fetched.
@@ -353,6 +355,10 @@ pub struct RunWork {
     /// returned to the dispatcher for nothing else: no handler, table miss,
     /// request or run budget ended them (#4171).
     pub quantum_exits: u64,
+    /// How often the CPU has stopped all others to complete its `TLBI`s.
+    pub flush_stops: u64,
+    /// How often it has given its core away ([`PATIENCE`]).
+    pub gave_way: u64,
     /// Shared target-table and chaining counters (#3863).
     pub chain: ChainWorkCounters,
 }
@@ -372,6 +378,8 @@ impl RunWork {
             code_flushes,
             tlb_invalidations,
             quantum_exits,
+            flush_stops,
+            gave_way,
             chain,
         } = other;
         self.retired_instructions = self
@@ -387,6 +395,8 @@ impl RunWork {
         self.code_flushes = self.code_flushes.saturating_add(code_flushes);
         self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
         self.quantum_exits = self.quantum_exits.saturating_add(quantum_exits);
+        self.flush_stops = self.flush_stops.saturating_add(flush_stops);
+        self.gave_way = self.gave_way.saturating_add(gave_way);
         self.chain.accumulate(chain);
     }
 }
@@ -413,6 +423,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
             Stop::Kicked => write!(f, "stops at a host kick"),
             Stop::Reschedule => write!(f, "stops for a scheduler interrupt"),
             Stop::GoOut => write!(f, "stops because another CPU wants to be alone"),
+            Stop::GiveWay => write!(f, "stops because it waits for another CPU"),
             Stop::SgiSent => write!(f, "stops to route an SGI to another PE"),
             Stop::Budget => write!(f, "stops at the block budget"),
             Stop::Fetch(a) => write!(f, "fails at: instruction fetch from {:#x}", a.0),
@@ -803,6 +814,12 @@ fn record_broadcast_tlbi<X: ExecuteBlock>(
         *tlb_epoch = persist_domain.and_then(|d| (new_tlb_gen != 0).then_some((d, new_tlb_gen)));
     }
 }
+
+/// After so many `ISB`s in translated code, a CPU gives its core away once. A guest's loop runs one each time that it looks for
+/// what another CPU is to do, and that one may be waiting for a core.
+///
+/// Bare: a count of instructions.
+const PATIENCE: u64 = 1000;
 
 /// What a `TLBI` names, and whether it is for every CPU.
 fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> (Flush, bool) {
@@ -1391,6 +1408,10 @@ pub fn run<'ram, X: ExecuteBlock>(
         if memory.inner.must_go_out() {
             break Stop::GoOut;
         }
+        if cpu.spins >= PATIENCE && *crate::trial::SPIN && !wrong!(SpinsForEver) {
+            cpu.spins = 0;
+            break Stop::GiveWay;
+        }
         // An SGI to another PE is owed to it now (12.2.21), not when this
         // launch ends: the next block waits until the provider routes it.
         if !cpu.sgi_writes.is_empty() {
@@ -1724,6 +1745,21 @@ pub fn run<'ram, X: ExecuteBlock>(
                 cpu.pc = i.pc();
                 let prev_code_epoch = memory.inner.code_epoch();
                 let prev_tlb_gen = memory.inner.tlb_generation();
+                let completes_flushes = cpu.owes_flush
+                    && matches!(
+                        i.instruction(),
+                        crate::Instruction::Barrier(Barrier {
+                            kind: BarrierKind::Dsb,
+                            ..
+                        })
+                    );
+                if let crate::Instruction::ExceptionGeneration(e) = i.instruction()
+                    && e.kind == crate::ExceptionKind::Svc
+                    && cpu.read_operand(crate::OperandRegister::Gpr(crate::Gpr::new(8).unwrap())).0 == 2
+                {
+                    let me = crate::trial::ME.get();
+                    crate::trial::CPUS[me].ended.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
                 let outcome = handler::execute(cpu, monitor, memory, &i);
                 if native_atomics {
                     // A store-exclusive the handler met with no reservation
@@ -1757,6 +1793,10 @@ pub fn run<'ram, X: ExecuteBlock>(
                 match outcome {
                     Outcome::Continue => {
                         work.retired_instructions += 1;
+                        if completes_flushes && !wrong!(DsbCompletesNothing) {
+                            cpu.owes_flush = false;
+                            memory.inner.complete_flushes();
+                        }
                         // A flat access bypasses the TLB. Drop the previous
                         // regime now, even if the guest later restores its
                         // exact register values before re-enabling stage 1.
@@ -1797,10 +1837,12 @@ pub fn run<'ram, X: ExecuteBlock>(
                                 drop_translations(flush, memory.tlb, &mut linked, &mut work);
                                 match flush {
                                     Flush::Page { va, .. } => memory.evict_inline_va(va),
+                                    Flush::Space(_) if wrong!(SpaceFlushLeavesLoans) => {}
                                     Flush::Space(asid) => memory.flush_inline_asid(asid),
                                     Flush::All => memory.flush_inline(),
                                 }
                                 if everywhere {
+                                    cpu.owes_flush = true;
                                     record_broadcast_tlbi(
                                         flush,
                                         memory,
@@ -2118,6 +2160,8 @@ mod tests {
                 code_flushes: 0,
                 tlb_invalidations: 0,
                 quantum_exits: 0,
+                flush_stops: 0,
+                gave_way: 0,
                 chain: ChainWorkCounters::default(),
             }
         );

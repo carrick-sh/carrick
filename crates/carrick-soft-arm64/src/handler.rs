@@ -480,10 +480,13 @@ pub trait RunMemory<'ram>: GuestMemory {
     }
 
     /// Must the CPU stop before its next block? Because another one wants to be alone, or because this one has run a
-    /// `TLBI` or an `IC` that the others must hear of first.
+    /// `DSB` after a `TLBI`, and the others must hear of that first.
     fn must_go_out(&self) -> bool {
         false
     }
+
+    /// The CPU has run a `DSB`. The next instruction must find every other CPU without what its `TLBI`s have named.
+    fn complete_flushes(&mut self) {}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -814,6 +817,15 @@ pub fn execute(
             // The dispatcher asks for the code's version now, which is a load. What the guest loaded before it, such as
             // a flag that says "the code is new", has to come first.
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            next(cpu);
+            Outcome::Continue
+        }
+        Instruction::Barrier(Barrier {
+            kind: BarrierKind::Dsb,
+            ..
+        }) => {
+            // The dispatcher does what the `TLBI`s before it still owe, before the next instruction.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             next(cpu);
             Outcome::Continue
         }

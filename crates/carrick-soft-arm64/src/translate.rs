@@ -46,6 +46,8 @@ pub enum CopyKind {
     Clock,
     /// ISB. While no CPU has new code, no block is out of date. If one has, or nobody can say, the handler goes on.
     Synchronize,
+    /// `DSB`, which first completes the `TLBI`s before it.
+    CompleteFlushes,
 }
 impl CopyKind {
     /// What a system instruction does that changes neither translation nor what the CPU has to look at next.
@@ -66,6 +68,10 @@ impl CopyKind {
                 kind: BarrierKind::Isb,
                 ..
             }) => Some(Self::Synchronize),
+            Instruction::Barrier(Barrier {
+                kind: BarrierKind::Dsb,
+                ..
+            }) => Some(Self::CompleteFlushes),
             Instruction::SystemAccess(a) => {
                 SystemValueRegister::of(a, el).map(|register| Self::Value(register, a.direction))
             }
@@ -749,7 +755,10 @@ pub mod frame {
     /// Where the count of changes to code is, or 0, and what it was before the CPU looked for this block.
     pub const CODE_EPOCH: u32 = 0x200;
     pub const CODE_SEEN: u32 = 0x208;
-    pub const SLOTS: usize = 66;
+    /// Not 0 if a `DSB` has something to complete.
+    pub const OWES_FLUSH: u32 = 0x210;
+    pub const SPINS: u32 = 0x218;
+    pub const SLOTS: usize = 68;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
     /// changes it.
@@ -865,6 +874,8 @@ impl BlockFrame {
         self.slots[slot(frame::STACKS) + 1] = cpu.sp_el1.0;
         self.slots[slot(frame::DAIF)] = cpu.pstate.daif.0.into();
         self.slots[slot(frame::HOST_CLOCK)] = cpu.counter.is_the_hosts().into();
+        self.slots[slot(frame::OWES_FLUSH)] = cpu.owes_flush.into();
+        self.slots[slot(frame::SPINS)] = cpu.spins;
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
     }
@@ -903,6 +914,7 @@ impl BlockFrame {
             cpu.sp_el1 = StackPointer(self.slots[slot(frame::STACKS) + 1]);
             cpu.pstate.daif = InterruptMasks((self.slots[slot(frame::DAIF)] & 15) as u8);
         }
+        cpu.spins = self.slots[slot(frame::SPINS)];
         cpu.set_sp(StackPointer(self.slots[slot(frame::GUEST_SP)]));
         cpu.pstate.nzcv = ((self.slots[slot(frame::NZCV)] >> 28) & 15) as u8;
     }
@@ -1429,7 +1441,7 @@ impl Emitter {
     }
 
     fn synchronize(&mut self, i: &GuestInstruction) {
-        use encode::{DMB_ISHLD, ISB, b, cbz, eor, ldp, ldr, stp};
+        use encode::{DMB_ISHLD, ISB, add_imm, b, cbz, eor, ldp, ldr, stp, str};
         let words = &mut self.words;
         // What the guest loaded before, such as a flag that says "the code is new", comes before the look at the count.
         words.extend([
@@ -1445,7 +1457,15 @@ impl Emitter {
             eor(16, 16, 17),
         ]);
         let changed = words.len();
-        words.extend([0, ldp(16, 17, SP, frame::SCRATCH as i32), ISB]);
+        words.extend([
+            0,
+            // Whoever waits for another CPU in a loop runs one each time (see `PATIENCE`).
+            ldr(16, SP, frame::SPINS),
+            add_imm(16, 16, 1),
+            str(16, SP, frame::SPINS),
+            ldp(16, 17, SP, frame::SCRATCH as i32),
+            ISB,
+        ]);
         let done = words.len();
         words.push(0);
         words[unknown] = cbz(16, false, words.len() - unknown);
@@ -1455,6 +1475,20 @@ impl Emitter {
             cbz(16, true, words.len() - changed)
         };
         words.push(ldp(16, 17, SP, frame::SCRATCH as i32));
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
+    }
+
+    fn complete_flushes(&mut self, i: &GuestInstruction) {
+        use encode::{b, cbz, ldr, str};
+        let words = &mut self.words;
+        words.extend([str(16, SP, frame::SCRATCH), ldr(16, SP, frame::OWES_FLUSH)]);
+        let owes = words.len();
+        words.extend([0, ldr(16, SP, frame::SCRATCH), i.word]);
+        let done = words.len();
+        words.push(0);
+        words[owes] = cbz(16, true, words.len() - owes);
+        words.push(ldr(16, SP, frame::SCRATCH));
         self.exit(BlockExit::Handler(*i));
         self.words[done] = b(4 * (self.words.len() - done) as i64);
     }
@@ -2099,6 +2133,7 @@ pub(crate) fn emit_block_for_run(
                 // So that the frame has the count.
                 inline_memory = true;
             }
+            InstructionClass::Copy(CopyKind::CompleteFlushes) => e.complete_flushes(i),
             InstructionClass::Copy(CopyKind::MaskInterrupts(bits)) => e.words.extend([
                 encode::stp(16, 17, SP, frame::SCRATCH as i32),
                 encode::ldr(16, SP, frame::DAIF),

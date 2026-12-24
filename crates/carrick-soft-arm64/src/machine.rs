@@ -121,6 +121,7 @@ pub struct SoftCpu {
     cpu: Cpu,
     /// The version of the interrupt controller's settings that the CPU knows.
     settings: u64,
+    _report: crate::trial::Report,
 }
 impl SoftCpu {
     fn new(vm: Arc<Soft>, seat: Seat, entry: &EntryState) -> io::Result<SoftCpu> {
@@ -143,6 +144,7 @@ impl SoftCpu {
             seat: seat.sit(),
             cpu,
             settings: 0,
+            _report: crate::trial::begin(),
             vm,
         })
     }
@@ -158,6 +160,8 @@ impl SoftCpu {
             if state.irq_pending() || interrupts.door(id).control.requested() {
                 return;
             }
+            crate::trial::is(id.0 as usize, crate::trial::SLEEPS);
+            crate::trial::CPUS[id.0 as usize].sleeps.fetch_add(1, Relaxed);
             // Whoever brings something calls `unpark` after it. So if it came after our look, this returns at once.
             // A timer that is due and brings no interrupt is switched off at the interrupt controller. It won't wake us by itself.
             let now = state.named.cntvct.0;

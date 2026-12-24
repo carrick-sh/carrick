@@ -1,15 +1,12 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
-use carrick_ladder::soft_arm64::{NOT_YET, RUN, TestFile};
+use carrick_ladder::soft_arm64::{NO_MACHINE, NOT_YET, RUN, TestFile};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
 const PACKAGES: [&str; 3] = ["carrick", "carrick-bare", "carrick-ladder"];
 
-/// What only a Mac runs on arm64, if not we, says so: the whole file at its top, or a part of it further down.
-fn has_a_machine(text: &str) -> bool {
-    text.contains(r#"target_os = "macos""#) && text.contains(r#"target_arch = "aarch64""#)
-}
+/// Each file of tests, and its text with that of its modules.
 fn files() -> Vec<(TestFile, String)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut all = Vec::new();
@@ -18,15 +15,12 @@ fn files() -> Vec<(TestFile, String)> {
             let path = entry.expect("a file").path();
             if path.extension().is_some_and(|it| it == "rs") {
                 let name = path.file_stem().expect("a name").to_str().expect("UTF-8");
-                // This file only looks for the words.
-                if name == "soft_arm64" {
-                    continue;
-                }
                 let name = name.to_owned().leak();
-                all.push((
-                    TestFile { package, name },
-                    fs::read_to_string(&path).expect("text"),
-                ));
+                let mut text = fs::read_to_string(&path).expect("text");
+                for module in fs::read_dir(path.with_extension("")).into_iter().flatten() {
+                    text += &fs::read_to_string(module.expect("a file").path()).expect("text")
+                }
+                all.push((TestFile { package, name }, text));
             }
         }
     }
@@ -34,34 +28,130 @@ fn files() -> Vec<(TestFile, String)> {
 }
 
 #[test]
-fn each_file_with_a_machine_is_on_one_list() {
-    let listed: Vec<TestFile> = RUN
-        .into_iter()
-        .chain(NOT_YET.map(|(file, _)| file))
-        .collect();
+fn each_file_is_on_one_list() {
+    let not_yet = NOT_YET.map(|(file, _)| file);
+    let listed = [&RUN[..], &not_yet, &NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
-    let there = files().into_iter().filter(|(_, text)| has_a_machine(text));
-    let there: BTreeSet<TestFile> = there.map(|(file, _)| file).collect();
+    let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
     let missing: Vec<_> = there.difference(&once).collect();
     assert!(
         missing.is_empty(),
-        "on neither list of `src/soft_arm64.rs`: {missing:?}"
+        "on no list of `src/soft_arm64.rs`: {missing:?}"
     );
     let gone: Vec<_> = once.difference(&there).collect();
-    assert!(gone.is_empty(), "listed, and has no machine: {gone:?}");
+    assert!(gone.is_empty(), "listed, and not there: {gone:?}");
 }
 
-/// Each CPU but the soft arm64 one, in the words that `linux.rs` once had. A test that says so in a file that runs there is
-/// green without having started a machine.
+#[derive(Clone, Copy)]
+struct Target {
+    os: &'static str,
+    arch: &'static str,
+}
+const OURS: Target = Target {
+    os: "linux",
+    arch: "aarch64",
+};
+const KVM: Target = Target {
+    os: "linux",
+    arch: "x86_64",
+};
+const MAC: Target = Target {
+    os: "macos",
+    arch: "aarch64",
+};
+/// What stands between this and the parenthesis that belongs to the one before it.
+fn inside(text: &str) -> &str {
+    let mut open = 1;
+    let end = text.find(|c| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        open == 0
+    });
+    &text[..end.unwrap_or(text.len())]
+}
+/// Splits at the commas that are in no parenthesis.
+fn parts(text: &str) -> Vec<&str> {
+    let mut open = 0;
+    let parts = text.split(|c| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        c == ',' && open == 0
+    });
+    parts.map(str::trim).filter(|it| !it.is_empty()).collect()
+}
+/// Does the condition of a `cfg` hold there? What isn't about the target counts as no.
+fn holds(what: &str, on: Target) -> bool {
+    let within = |name: &str| {
+        Some(inside(
+            what.strip_prefix(name)?.trim_start().strip_prefix('(')?,
+        ))
+    };
+    if let Some(all) = within("all") {
+        return parts(all).into_iter().all(|it| holds(it, on));
+    }
+    if let Some(any) = within("any") {
+        return parts(any).into_iter().any(|it| holds(it, on));
+    }
+    if let Some(not) = within("not") {
+        return !holds(not.trim(), on);
+    }
+    match what
+        .split_once('=')
+        .map(|(key, value)| (key.trim(), value.trim()))
+    {
+        Some(("target_os", value)) => value.trim_matches('"') == on.os,
+        Some(("target_arch", value)) => value.trim_matches('"') == on.arch,
+        _ => what == "unix",
+    }
+}
+/// The conditions that leave something out on our CPU which both others have, or the other way round: in how many ways one can
+/// say so doesn't matter.
+fn only_ours_differs(text: &str) -> Vec<&str> {
+    let after = |start: &'static str| text.split(start).skip(1).map(inside);
+    let all = after("cfg(").chain(after("cfg!("));
+    let all = all.chain(after("cfg_attr(").filter_map(|it| parts(it).first().copied()));
+    all.filter(|it| {
+        let [ours, kvm, mac] = [OURS, KVM, MAC].map(|target| holds(it.trim(), target));
+        kvm == mac && ours != kvm
+    })
+    .collect()
+}
+
+/// A test that starts a machine on every CPU but this one would be green here without having done so. Three in `linux.rs` were.
 #[test]
 fn no_test_leaves_it_out() {
-    let but_ours = r#"cfg(any(target_os = "macos", target_arch = "x86_64"))"#;
     for (file, text) in files() {
-        let mut lines = text.lines().zip(1..);
-        let left_out = lines.find(|(line, _)| line.contains(but_ours));
+        // One test there asks which hypervisor a program links, and this CPU needs none.
+        let known = usize::from(file.name == "kernel");
+        let found = only_ours_differs(&text);
         if RUN.contains(&file) {
-            assert_eq!(left_out, None, "{file:?} doesn't run all of it");
+            assert_eq!(
+                found.len(),
+                known,
+                "{file:?} doesn't run all of it: {found:?}"
+            );
         }
+    }
+}
+
+#[test]
+fn every_way_to_say_it_is_found() {
+    for text in [
+        r#"#[cfg(any(target_os = "macos", target_arch = "x86_64"))]"#,
+        r#"#[cfg(any(target_arch="x86_64",target_os="macos"))]"#,
+        r#"#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]"#,
+        r#"#[cfg(any(not(target_os = "linux"), not(target_arch = "aarch64")))]"#,
+        "#[cfg(any(\n    all(target_os = \"macos\", target_arch = \"aarch64\"),\n    all(target_os = \"linux\", target_arch = \"x86_64\"),\n))]",
+        r#"#[cfg_attr(all(target_os = "linux", target_arch = "aarch64"), ignore)]"#,
+        r#"if cfg!(all(target_arch = "aarch64", target_os = "linux")) { return }"#,
+    ] {
+        assert_eq!(only_ours_differs(text).len(), 1, "{text}");
+    }
+    for text in [
+        r#"#[cfg(target_os = "linux")]"#,
+        r#"#[cfg(target_arch = "x86_64")]"#,
+        r#"#[cfg(all(target_os = "macos", target_arch = "aarch64"))]"#,
+        "#[cfg(test)]",
+    ] {
+        assert!(only_ours_differs(text).is_empty(), "{text}");
     }
 }
