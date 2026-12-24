@@ -96,7 +96,10 @@ fn at<S: Sys>(
         Last::Itself
     };
     match path {
-        Some(path) => Ok(info_of(&find(cx, me, to, path, last)?.there()?.attr)?),
+        Some(path) => {
+            let there = find(cx, me, to, path, last)?.there()?;
+            info_of(&there.attr).map_err(Early::from)
+        }
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
     }
@@ -127,7 +130,7 @@ fn now<S: Sys>(cx: &mut Cx<'_, S>, file: &Node<S>) -> Result<FileInfo, Early> {
     let attr = file.attr(&mut cx.at, &cx.me, Until::default());
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| early(cx, why, Errno::EIO))?;
-    Ok(info_of(&attr)?)
+    info_of(&attr).map_err(Early::from)
 }
 
 arguments! {
