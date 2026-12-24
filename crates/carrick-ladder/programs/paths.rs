@@ -19,6 +19,23 @@ const PATH_MAX: usize = 4096;
 /// No file has this number.
 const MISSING: u64 = 99;
 const RLIMIT_NOFILE: u64 = 7;
+const O_APPEND: u64 = 0o2000;
+/// The kernel sets it by itself on a machine with 64 bits.
+const O_LARGEFILE: u64 = number(0o100000, 0o400000);
+const O_CLOEXEC: u64 = 0o2000000;
+/// fcntl(2)
+const FCNTL: u64 = number(72, 25);
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+/// poll(2)
+const PPOLL: u64 = number(271, 73);
+const POLLIN: u64 = 1;
+const POLLOUT: u64 = 4;
+const POLLRDNORM: u64 = 0x40;
+const POLLWRNORM: u64 = 0x100;
 
 static mut MEMORY: Memory<{ 2 * PAGE }> = Memory([0; 2 * PAGE]);
 /// There is a hole behind it.
@@ -294,15 +311,15 @@ fn flags() {
             (b"  O_EXCL ", O_EXCL),
             (b"  O_NOCTTY ", 0o400),
             (b"  O_TRUNC ", O_TRUNC),
-            (b"  O_APPEND ", 0o2000),
+            (b"  O_APPEND ", O_APPEND),
             (b"  O_NONBLOCK ", 0o4000),
             (b"  O_DSYNC ", 0o10000),
             (b"  O_ASYNC ", 0o20000),
-            (b"  O_LARGEFILE ", number(0o100000, 0o400000)),
+            (b"  O_LARGEFILE ", O_LARGEFILE),
             (b"  O_DIRECTORY ", O_DIRECTORY),
             (b"  O_NOFOLLOW ", O_NOFOLLOW),
             (b"  O_NOATIME ", 0o1000000),
-            (b"  O_CLOEXEC ", 0o2000000),
+            (b"  O_CLOEXEC ", O_CLOEXEC),
             (b"  O_SYNC ", 0o4010000),
             (b"  O_PATH ", O_PATH),
             (b"  O_TMPFILE ", 0o20000000 | O_DIRECTORY),
@@ -368,6 +385,125 @@ fn flags() {
         ),
     ] {
         say(words, opens(open(path, flags)));
+    }
+}
+/// Nothing here can be made, because the root is read-only. So this is about which mistake it is.
+fn make() {
+    for (words, flags) in [
+        (&b"O_CREAT"[..], O_CREAT),
+        (b"O_CREAT and O_EXCL", O_CREAT | O_EXCL),
+        (b"O_CREAT and O_NOFOLLOW", O_CREAT | O_NOFOLLOW),
+    ] {
+        title(words);
+        for (words, path) in [
+            (&b"  the root "[..], c"/"),
+            (b"  a dot ", c"."),
+            (b"  two dots ", c".."),
+            (b"  a folder, and a dot ", c"/same/."),
+            (b"  a folder, and two dots ", c"/same/.."),
+            (b"  a folder ", c"/same"),
+            (b"  a folder, and a slash ", c"/same/"),
+            (b"  a file, and a slash ", c"/greeting/"),
+            (b"  a file, and a dot ", c"/greeting/."),
+            (b"  a link to a file, and a slash ", c"/links/file/"),
+            (b"  a link to a folder, and a slash ", c"/links/folder/"),
+            (b"  a link to nothing, and a slash ", c"/links/nothing/"),
+            (b"  a link to itself, and a slash ", c"/links/itself/"),
+            (
+                b"  a link to a file that ends with a slash itself ",
+                c"/links/file_with_a_slash",
+            ),
+            (b"  one to a folder ", c"/links/folder_with_a_slash"),
+            (b"  nothing, and a dot ", c"/there is nothing/."),
+        ] {
+            say(words, opens(open(path, flags)));
+        }
+    }
+}
+/// The flags that a descriptor still has: 1 for `O_PATH`, 2 for `O_DIRECTORY`, 4 for `O_NOFOLLOW`, 8 for `O_LARGEFILE`, 16 for `O_CLOEXEC`,
+/// 32 for `O_APPEND`, 64 for `O_WRONLY`, and 128 if there is any other.
+fn still_has(which: u64) -> i64 {
+    let mut flags = must(call(FCNTL, [which, F_GETFL]));
+    let mut has = 0;
+    for (at, flag) in [
+        O_PATH,
+        O_DIRECTORY,
+        O_NOFOLLOW,
+        O_LARGEFILE,
+        O_CLOEXEC,
+        O_APPEND,
+        O_WRONLY,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        has |= i64::from(flags & flag != 0) << at;
+        flags &= !flag;
+    }
+    has | i64::from(flags != 0) << 7
+}
+fn what_a_descriptor_remembers() {
+    title(b"the flags that a descriptor still has");
+    for (words, path, flags) in [
+        (&b"  a file "[..], c"/greeting", 0),
+        (b"  a file, O_NOFOLLOW ", c"/greeting", O_NOFOLLOW),
+        (b"  a file, O_APPEND ", c"/greeting", O_APPEND),
+        (b"  a file, O_CLOEXEC ", c"/greeting", O_CLOEXEC),
+        (b"  a folder ", c"/same", 0),
+        (b"  a folder, O_DIRECTORY ", c"/same", O_DIRECTORY),
+        (b"  a file, O_PATH ", c"/greeting", O_PATH),
+        (
+            b"  a file, O_PATH and O_WRONLY and O_APPEND ",
+            c"/greeting",
+            O_PATH | O_WRONLY | O_APPEND,
+        ),
+        (
+            b"  a file, O_PATH and O_CLOEXEC ",
+            c"/greeting",
+            O_PATH | O_CLOEXEC,
+        ),
+        (
+            b"  a folder, O_PATH and O_DIRECTORY ",
+            c"/same",
+            O_PATH | O_DIRECTORY,
+        ),
+        (
+            b"  a link, O_PATH and O_NOFOLLOW ",
+            c"/links/file",
+            O_PATH | O_NOFOLLOW,
+        ),
+    ] {
+        let which = must(open(path, flags));
+        say(words, still_has(which));
+        must(call(CLOSE, [which]));
+    }
+    title(b"`fcntl` on O_PATH");
+    let which = must(open(c"/greeting", O_PATH));
+    say(b"  F_GETFD ", call(FCNTL, [which, F_GETFD]));
+    say(b"  F_SETFD ", call(FCNTL, [which, F_SETFD, 1]));
+    say(b"  and now F_GETFD ", call(FCNTL, [which, F_GETFD]));
+    say(b"  F_SETFL ", call(FCNTL, [which, F_SETFL, O_APPEND]));
+    let twin = call(FCNTL, [which, F_DUPFD, 0]);
+    say(b"  F_DUPFD ", opens(twin));
+    say(b"  a command that nobody knows ", call(FCNTL, [which, 99]));
+    must(call(CLOSE, [which]));
+    title(b"`poll`: what there is of reading and writing");
+    for (words, path, flags) in [
+        (&b"  a file "[..], c"/greeting", 0),
+        (b"  a folder ", c"/same", 0),
+        (b"  a file, O_PATH ", c"/greeting", O_PATH),
+    ] {
+        let which = must(open(path, flags));
+        // poll(2), `struct pollfd`, from the lowest bit on: the descriptor, then what we ask for, and then what there is.
+        let ask = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
+        let mut asked = which | ask << 32;
+        let at_once = [0u64; 2];
+        let place = &raw mut asked as u64;
+        must(call(PPOLL, [place, 1, at_once.as_ptr() as u64, 0, 0]));
+        // SAFETY: it's this function's own, and the kernel is done with it.
+        let asked = unsafe { (&raw const asked).read_volatile() };
+        say(words, (asked >> 48) as i64);
+        must(call(CLOSE, [which]));
     }
 }
 fn only_a_path() {
@@ -659,6 +795,8 @@ fn main(start: Start) {
             from_a_descriptor();
             order();
             flags();
+            make();
+            what_a_descriptor_remembers();
             only_a_path();
             where_it_is();
         }
