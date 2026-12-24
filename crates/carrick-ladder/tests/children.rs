@@ -7,23 +7,30 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
+    meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, TargetArch},
+    programs::{self, Case, MANUALS, TargetArch},
     run::{launch, status},
 };
 use carrick_wire::{Count, Cursor, How, Out};
 use std::{
     array,
     io::{PipeReader, Read},
-    iter,
-    sync::LazyLock,
-    time::Duration,
+    iter, str,
+    sync::{
+        LazyLock,
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(120);
+/// Far longer than one program takes.
+const HANGS: Duration = Duration::from_secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
@@ -50,23 +57,54 @@ fn as_on_linux(cpus: u32, case: &Case) -> Counts {
     as_on_linux_with(cpus, 64 << 20, case)
 }
 fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
+    compared_with_linux(cpus, memory, case).unwrap_or_else(|why| panic!("{why}"))
+}
+/// The same, but if it does something else, this is what.
+fn compared_with_linux(cpus: u32, memory: u64, case: &Case) -> Result<Counts, String> {
     let machine = machine(cpus, memory);
+    let same = does_as_on_linux(&machine, case, &[], || ());
+    let counts = stop(machine);
+    same.map(|()| counts)
+}
+/// It does on this machine what it does on Linux, or this is what it does instead. Until it has ended, this calls `meanwhile` some thousand times a second. If it
+/// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
+fn does_as_on_linux(
+    machine: &Machine,
+    case: &Case,
+    places: &[Place],
+    mut meanwhile: impl FnMut(),
+) -> Result<(), String> {
     let running = machine
         .run(launch(case.spec(), case.args))
         .expect("a launch");
-    let output = running.wait_with_output().expect("it runs");
+    let (tell, ended) = channel();
+    let waits = thread::spawn(move || tell.send(running.wait_with_output()));
+    let since = Instant::now();
+    let output = loop {
+        match ended.recv_timeout(Duration::from_micros(200)) {
+            Ok(output) => break output.expect("it runs"),
+            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS => meanwhile(),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut latest = Meetings::default();
+                latest.look(machine);
+                let (last, cpus) = (latest.last_words(places), machine.give_up());
+                panic!("{} hasn't ended after {HANGS:?}\n{last}{cpus}", case.name)
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
+        }
+    };
+    waits.join().expect("it has told us").expect("we listen");
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let linux = record_of(case, host()).expect("its record");
     let here = RunDigest::of(status(output.end), out, err);
-    if let Err(why) = compare_run(&linux, &linux.kernel, &here) {
-        panic!(
+    compare_run(&linux, &linux.kernel, &here).map_err(|why| {
+        format!(
             "{}: not as on Linux: {why:?}\n{}{}",
             case.name,
             String::from_utf8_lossy(out),
             String::from_utf8_lossy(err)
         )
-    }
-    stop(machine)
+    })
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -202,22 +240,150 @@ fn programs_that_only_need_children() {
         }
     })
 }
-/// The first ones that talk to their children. In `pingpong` a byte goes to a child and back 120,000 times, and the child ends when
-/// its parent closes the pipe. In `thousand` as many children sleep in a `read` at once, until their parent lets them go.
-///
-/// On KVM (x86-64) `thousand` needs 84 MiB, with one CPU or two, and `pingpong` 20. With less, some children are killed, and on
-/// one CPU the parent of a thousand then waits for their byte for ever: it has a writing
-/// end of that pipe too.
+/// The first one that talks to its child: a byte goes there and back 120,000 times, and the child ends when its parent closes the
+/// pipe. On KVM (x86-64) it needs 20 MiB, with one CPU or two.
 #[test]
 fn programs_that_talk_through_pipes() {
     alone(|| {
-        for name in ["pingpong", "thousand"] {
+        for cpus in [1, 2] {
+            has_all_its_calls(&as_on_linux(cpus, case("pingpong")))
+        }
+    })
+}
+/// As many children sleep in a `read` at once, until their parent lets them go. It counts them first.
+///
+/// On KVM (x86-64) that needs 84 MiB, with one CPU or two. With less, some children are killed, and it says how many are left.
+#[test]
+fn thousand() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            has_all_its_calls(&as_on_linux_with(cpus, 128 << 20, case("thousand")))
+        }
+    })
+}
+fn has_all_its_calls(counts: &Counts) {
+    let unknown = counts.kernel[Count::UnknownCall as usize];
+    assert_eq!(unknown, 0, "it makes a call that nobody has written")
+}
+
+/// Where the program has its calls. It says so itself.
+fn places(machine: &Machine, program: &str) -> Vec<Place> {
+    let running = machine.run(launch(programs::named(program), &["places"]));
+    let output = running.expect("a launch").wait_with_output();
+    let said = output.expect("it runs").stdout.bytes;
+    let lines = str::from_utf8(&said).expect("text").lines();
+    lines
+        .map(|line| {
+            let (name, address) = line.split_once(' ').expect("a name and a number");
+            Place {
+                name: name.to_owned(),
+                address: address.parse().expect("an address"),
+            }
+        })
+        .collect()
+}
+/// These have to meet, and so often. Only the first process waits, so two waits never can.
+const HAVE_TO_MEET: [[&str; 2]; 5] = [
+    ["exit", "exit"],
+    ["exit", "fork"],
+    ["exit", "wait"],
+    ["fork", "fork"],
+    ["fork", "wait"],
+];
+const SO_OFTEN: u64 = 1_000;
+/// Far more storms than that takes.
+const MOST_STORMS: u32 = 200;
+/// 2,000 children, and half of them leave one of their own to process 1. Each says something, and every end is heard, as on Linux.
+///
+/// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts the calls of which one
+/// had what the other one wanted at that moment, and begins again until each of these pairs has met so often.
+#[test]
+fn storm() {
+    let cpus = thread::available_parallelism().expect("the host says so");
+    assert!(
+        cpus.get() > 1,
+        "this host has one CPU for us, and on that no two calls can meet"
+    );
+    alone(|| {
+        let case = case("storm-exit-orphan");
+        let begin = |cpus| {
+            let machine = machine(cpus, 128 << 20);
+            let places = places(&machine, "storm");
+            (machine, places)
+        };
+        let (single, its) = begin(1);
+        does_as_on_linux(&single, case, &its, || ()).unwrap_or_else(|why| panic!("{why}"));
+        has_all_its_calls(&stop(single));
+        let (machine, places) = begin(4);
+        let mut met = Met::default();
+        let short = |met: &Met| HAVE_TO_MEET.iter().any(|pair| met.times(*pair) < SO_OFTEN);
+        for storm in 1.. {
+            let mut meetings = Meetings::from_now_on(&machine);
+            does_as_on_linux(&machine, case, &places, || meetings.look(&machine))
+                .unwrap_or_else(|why| panic!("{why}"));
+            met.add(meetings.met(&places));
+            let lost = meetings.lost();
+            eprintln!("after {storm} storms: {met:?}. {lost} notes of the last one are lost");
+            if !short(&met) {
+                break;
+            }
+            assert!(
+                storm < MOST_STORMS,
+                "too few have met after {storm} storms: {met:?}"
+            )
+        }
+        assert_eq!(met.times(["wait", "wait"]), 0, "only one process waits");
+        has_all_its_calls(&stop(machine))
+    })
+}
+
+/// Cases that ask for something that carrick doesn't have yet, and what that is. It answers ENOSYS there, and `docs/linux.md` says
+/// so. The change that brings it takes the case from here.
+const NOT_YET: [(&str, &str); 8] = [
+    ("prlimit64-each", "four limits that nobody holds"),
+    ("prlimit64-others", "another process's limits, in 2.7"),
+    ("robust_list-others", "another process's list, in 2.7"),
+    (
+        "wait4-clones",
+        "the options, in 2.6, and a child that ends with another signal",
+    ),
+    ("wait4-groups", "process groups and the options, in 2.6"),
+    (
+        "wait4-ignored",
+        "`waitid`, and a parent that ignores SIGCHLD",
+    ),
+    ("wait4-options", "the options, in 2.6"),
+    ("wait4-usage", "the usage and the options, in 2.6"),
+];
+/// Each asks one call, or a family of them, what its manual page promises. Every case is run, so none has only a record.
+/// `getrandom` has a buffer of 32 MiB.
+#[test]
+fn programs_from_the_manuals() {
+    alone(|| {
+        const MEMORY: u64 = 128 << 20;
+        let ours = |case: &&Case| MANUALS.iter().any(|spec| spec.name == case.program);
+        let mut not_yet = 0;
+        for case in programs::slice_2(host()).filter(ours) {
+            if let Some((name, what)) = NOT_YET.iter().find(|(name, _)| *name == case.name) {
+                let here = compared_with_linux(1, MEMORY, case);
+                assert!(
+                    here.is_err(),
+                    "{name} is as on Linux, so NOT_YET is wrong: {what}"
+                );
+                not_yet += 1;
+                continue;
+            }
             for cpus in [1, 2] {
-                let counts = as_on_linux_with(cpus, 128 << 20, case(name));
+                let counts = as_on_linux_with(cpus, MEMORY, case);
                 let unknown = counts.kernel[Count::UnknownCall as usize];
-                assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
+                assert_eq!(
+                    unknown, 0,
+                    "{} makes a call that nobody has written",
+                    case.name
+                );
             }
         }
+        assert_eq!(not_yet, NOT_YET.len(), "a name in NOT_YET that no case has");
     })
 }
 
@@ -479,6 +645,36 @@ fn a_pipe_costs_exactly_this() {
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
             rounds.on(cpus, &name, &turns(cpus))
+        }
+    })
+}
+/// `sched_yield` lets another process go on if one is ready. So whoever asks for it again and again until something has happened
+/// doesn't keep its CPU from the one that would do it, and there are no time slices before slice 4 that would take it.
+#[test]
+fn a_yield_costs_exactly_this() {
+    let cost = [
+        // One each.
+        (Count::Call, 2),
+        // All else has been there since the first round.
+        (Count::Copy, 0),
+        (Count::Fault, 0),
+        (Count::Flush, 0),
+        (Count::FrameOut, 0),
+        (Count::FrameBack, 0),
+        (Count::StackOut, 0),
+        (Count::StackBack, 0),
+    ];
+    alone(move || {
+        for cpus in [1, 2] {
+            // The one fork: both write to their stack after it.
+            let rounds = Rounds::of(cpus, "yield", &[], |_| (1, 1));
+            let name = format!("yield on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.each_cost(&name, &NEVER[..4]);
+            // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
+            if cpus == 1 {
+                rounds.each_cost(&name, &[(Count::Switch, 2), (Count::Wake, 0)])
+            }
         }
     })
 }
