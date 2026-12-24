@@ -1,0 +1,580 @@
+//! The protocol of [`super`] as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
+//! can use it.
+//!
+//! One step is one lock hold, or one copy. What happens inside a hold nobody sees, so this needs no model of memory,
+//! and a search through all states is complete. (The gates themselves have their models in `carrick-sync`, under loom.)
+//!
+//! **What must hold:** each end that programs can come to here is one that they can come to with [`Shape::Whole`].
+//! There a turn is one step, as if copying took no time. That is what Linux promises, and what the records say.
+//! [`Shape::HandedOver`] is what this pipe did first, and the review of #4697 found two mistakes in it. The model has
+//! to find them too.
+extern crate std;
+use std::{
+    collections::BTreeSet,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+const PAGE: usize = 4;
+const PAGES: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Whoever has a turn does all of it, and nobody comes in between.
+    Whole,
+    /// Ours. One program at a time has the pipe's turn, reader or writer. A turn has many steps, and meanwhile the
+    /// others come, sleep, wake, or die.
+    OneTurn,
+    /// Readers have a turn, and writers have another. So a page can be read empty while somebody copies behind its
+    /// bytes.
+    TwoTurns,
+    /// A free page is given to whoever sleeps, and is filled without a turn. A read that mustn't wait doesn't wait for
+    /// a turn either.
+    HandedOver,
+}
+/// One call. `waits` is false with `O_NONBLOCK`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Does {
+    /// Only so many bytes of its buffer are `good`, and then comes a hole.
+    Write {
+        n: usize,
+        good: usize,
+        waits: bool,
+    },
+    Read {
+        most: usize,
+        waits: bool,
+    },
+}
+use Does::{Read, Write};
+fn write(n: usize) -> Does {
+    let (good, waits) = (n, true);
+    Write { n, good, waits }
+}
+fn read(most: usize) -> Does {
+    Read { most, waits: true }
+}
+impl Does {
+    fn now(mut self) -> Does {
+        let (Write { waits, .. } | Read { waits, .. }) = &mut self;
+        *waits = false;
+        self
+    }
+    fn side(self) -> usize {
+        usize::from(matches!(self, Read { .. }))
+    }
+}
+const WRITERS: usize = 0;
+const READERS: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum No {
+    Again,
+    Fault,
+    NobodyReads,
+}
+type Said = Result<usize, No>;
+
+/// Where a call is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Step {
+    /// It wants its side's turn.
+    Begins,
+    /// It has the turn, and looks.
+    Looks,
+    /// It copies so many bytes, a writer into a new page or behind the last one.
+    Copies { n: usize, new: bool },
+    /// It wants to come to the front of its line.
+    Lines,
+    /// It is at the front, and sleeps until there is something.
+    Sleeps,
+    /// Only in the old shape: it has been given a page.
+    Given,
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Program {
+    /// Which ends it has.
+    ends: [bool; 2],
+    todo: Vec<Does>,
+    step: Step,
+    /// Of this call: bytes, and pages that it has emptied.
+    done: usize,
+    emptied: usize,
+    /// It has the front of its line.
+    front: bool,
+    said: Vec<Said>,
+    /// Whose bytes it has read, in their order.
+    got: String,
+    dead: bool,
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Page {
+    bytes: String,
+    /// So many have been put there, also those that have been read since.
+    end: usize,
+    grows: bool,
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Pipe {
+    pages: Vec<Page>,
+    free: usize,
+    /// With one turn, only the first is used.
+    turn: [Option<usize>; 2],
+    /// What a sleeper sees: is there room for writers, and are there bytes for readers? It's set as a turn ends.
+    there: [bool; 2],
+    programs: Vec<Program>,
+    /// Whoever is done closes its ends. Otherwise somebody else has them too, and does nothing.
+    closes: bool,
+    /// In the old shape: the writers that sleep, longest first.
+    asleep: Vec<usize>,
+    /// Somebody kills this one at any time, or never.
+    may_kill: Option<usize>,
+}
+/// What programs can tell of an end: what each has heard and read, who sleeps for ever, and what is left.
+type End = (Vec<(Vec<Said>, String, &'static str)>, String);
+
+impl Pipe {
+    fn new(before: usize, programs: &[&[Does]]) -> Pipe {
+        let mut pages = vec![];
+        let mut left = before;
+        while left > 0 {
+            let end = left.min(PAGE);
+            let bytes = "-".repeat(end);
+            let grows = false;
+            pages.push(Page { bytes, end, grows });
+            left -= end
+        }
+        let programs = programs.iter().map(|todo| Program {
+            ends: [WRITERS, READERS].map(|side| todo.iter().any(|does| does.side() == side)),
+            todo: todo.to_vec(),
+            step: Step::Begins,
+            done: 0,
+            emptied: 0,
+            front: false,
+            said: vec![],
+            got: String::new(),
+            dead: false,
+        });
+        Pipe {
+            there: [pages.len() < PAGES, !pages.is_empty()],
+            free: PAGES - pages.len(),
+            pages,
+            turn: [None; 2],
+            programs: programs.collect(),
+            closes: false,
+            asleep: vec![],
+            may_kill: None,
+        }
+    }
+    fn closes(mut self) -> Pipe {
+        self.closes = true;
+        self
+    }
+    fn kills(mut self, who: usize) -> Pipe {
+        self.may_kill = Some(who);
+        self
+    }
+
+    fn gone(&self, side: usize) -> bool {
+        let has = |p: &Program| p.ends[side] && !p.dead && !p.todo.is_empty();
+        self.closes && !self.programs.iter().any(has)
+    }
+    fn fits(&self, n: usize) -> bool {
+        self.pages.last().is_some_and(|last| last.end + n <= PAGE)
+    }
+    fn readable(&self) -> bool {
+        self.pages
+            .first()
+            .is_some_and(|page| !page.bytes.is_empty())
+    }
+    fn gives_back_the_turn(&mut self, who: usize) {
+        if self.turn.contains(&Some(who)) {
+            self.turn = self.turn.map(|turn| turn.filter(|&other| other != who));
+            self.there = [self.free > 0, self.readable()]
+        }
+    }
+    /// A call ends. If something has gone, that is what it says.
+    fn ends(&mut self, who: usize, what: Result<(), No>) {
+        self.free += std::mem::take(&mut self.programs[who].emptied);
+        self.gives_back_the_turn(who);
+        let program = &mut self.programs[who];
+        let done = program.done;
+        program.said.push(
+            what.map(|()| done)
+                .or_else(|no| if done > 0 { Ok(done) } else { Err(no) }),
+        );
+        program.todo.remove(0);
+        (program.step, program.done, program.emptied, program.front) = (Step::Begins, 0, 0, false)
+    }
+    fn found_nothing(&mut self, who: usize, waits: bool) {
+        if !waits {
+            return self.ends(who, Err(No::Again));
+        }
+        self.gives_back_the_turn(who);
+        let program = &mut self.programs[who];
+        program.step = if program.front {
+            Step::Sleeps
+        } else {
+            Step::Lines
+        }
+    }
+    /// In the old shape, whoever frees a page gives it away in the same hold.
+    fn hand_over(&mut self, shape: Shape) {
+        while shape == Shape::HandedOver && self.free > 0 && !self.asleep.is_empty() {
+            let who = self.asleep.remove(0);
+            self.free -= 1;
+            self.programs[who].step = Step::Given
+        }
+    }
+
+    /// The next step of this program, unless it has to wait.
+    fn step(&self, who: usize, shape: Shape) -> Option<Pipe> {
+        let program = &self.programs[who];
+        let does = *program.todo.first().filter(|_| !program.dead)?;
+        let side = does.side();
+        let two = matches!(shape, Shape::TwoTurns | Shape::HandedOver);
+        let turn = if two { side } else { 0 };
+        let mut next = self.clone();
+        match program.step {
+            Step::Begins if self.turn[turn].is_some() => {
+                let old = shape == Shape::HandedOver && matches!(does, Read { waits: false, .. });
+                if !old {
+                    return None;
+                }
+                next.ends(who, Err(No::Again))
+            }
+            Step::Begins => {
+                next.turn[turn] = Some(who);
+                next.programs[who].step = Step::Looks
+            }
+            Step::Lines => {
+                let first =
+                    |p: &Program| p.front && p.todo.first().is_some_and(|does| does.side() == side);
+                if self.programs.iter().any(first) {
+                    return None;
+                }
+                next.programs[who].front = true;
+                // It looks again before it sleeps.
+                next.programs[who].step = Step::Begins
+            }
+            Step::Sleeps => {
+                let there = if two {
+                    [self.free > 0, self.readable()]
+                } else {
+                    self.there
+                };
+                if !there[side] && !self.gone(1 - side) {
+                    return None;
+                }
+                next.programs[who].step = Step::Begins
+            }
+            Step::Looks | Step::Given | Step::Copies { .. } => match does {
+                Read { most, waits } => next.reads(who, most, waits),
+                Write { n, good, waits } => next.writes(who, n, good, waits, shape),
+            },
+        }
+        next.hand_over(shape);
+        let pages = next.pages.len() + next.free;
+        assert!(pages <= PAGES, "more pages than a pipe has: {next:?}");
+        Some(next)
+    }
+    fn reads(&mut self, who: usize, most: usize, waits: bool) {
+        let left = most - self.programs[who].done;
+        if let Step::Copies { n, .. } = self.programs[who].step {
+            let page = &mut self.pages[0];
+            let bytes: String = page.bytes.drain(..n).collect();
+            let (empty, grows) = (page.bytes.is_empty(), page.grows);
+            let program = &mut self.programs[who];
+            program.got += &bytes;
+            program.done += n;
+            program.step = Step::Looks;
+            if empty && !grows {
+                self.pages.remove(0);
+                program.emptied += 1
+            } else if empty {
+                // Only in the old shape can there be a page behind it.
+                let page = self.pages.remove(0);
+                self.pages.push(page)
+            }
+            if n == left {
+                self.ends(who, Ok(()))
+            }
+            return;
+        }
+        if self.readable() {
+            let n = self.pages[0].bytes.len().min(left);
+            self.programs[who].step = Step::Copies { n, new: false }
+        } else if self.gone(WRITERS) || self.programs[who].done > 0 {
+            self.ends(who, Ok(()))
+        } else {
+            self.found_nothing(who, waits)
+        }
+    }
+    fn writes(&mut self, who: usize, n: usize, good: usize, waits: bool, shape: Shape) {
+        let old = shape == Shape::HandedOver;
+        let done = self.programs[who].done;
+        let left = n - done;
+        match self.programs[who].step {
+            Step::Copies { n, new } => {
+                let copied = done + n <= good;
+                if !copied || !new {
+                    self.stops_growing(new, if copied { n } else { 0 }, who)
+                } else if new {
+                    self.puts(who, n)
+                }
+                if new && (copied != old) {
+                    // The old shape had counted it already, and ours counts it only now.
+                    self.free = if old { self.free + 1 } else { self.free - 1 }
+                }
+                self.programs[who].step = Step::Looks;
+                if !copied {
+                    return self.ends(who, Err(No::Fault));
+                }
+                self.programs[who].done += n;
+                if old {
+                    self.gives_back_the_turn(who)
+                }
+                if n == left {
+                    self.ends(who, Ok(()))
+                }
+            }
+            Step::Given => {
+                let (n, new) = (left.min(PAGE), true);
+                self.programs[who].step = Step::Copies { n, new }
+            }
+            _ if self.gone(READERS) => self.ends(who, Err(No::NobodyReads)),
+            Step::Begins | Step::Looks | Step::Lines | Step::Sleeps => {
+                let first = if done == 0 { left % PAGE } else { 0 };
+                let has_turn = self.turn[WRITERS] == Some(who);
+                if first > 0 && has_turn && self.fits(first) {
+                    self.pages.last_mut().unwrap().grows = true;
+                    self.programs[who].step = Step::Copies {
+                        n: first,
+                        new: false,
+                    }
+                } else if old {
+                    self.gives_back_the_turn(who);
+                    if self.free > 0 {
+                        self.free -= 1;
+                        self.programs[who].step = Step::Given
+                    } else if waits {
+                        self.asleep.push(who);
+                        self.programs[who].step = Step::Sleeps
+                    } else {
+                        self.found_nothing(who, false)
+                    }
+                } else if self.free > 0 {
+                    let (n, new) = (left.min(PAGE), true);
+                    self.programs[who].step = Step::Copies { n, new }
+                } else {
+                    self.found_nothing(who, waits)
+                }
+            }
+        }
+    }
+    fn letters(who: usize, n: usize) -> String {
+        char::from(b'A' + who as u8).to_string().repeat(n)
+    }
+    fn puts(&mut self, who: usize, n: usize) {
+        let page = Page {
+            bytes: Self::letters(who, n),
+            end: n,
+            grows: false,
+        };
+        let behind = self.pages.last().is_some_and(|last| last.bytes.is_empty());
+        self.pages
+            .insert(self.pages.len() - usize::from(behind), page)
+    }
+    fn stops_growing(&mut self, new: bool, n: usize, who: usize) {
+        if new {
+            return;
+        }
+        let at = self.pages.iter().position(|page| page.grows).unwrap();
+        let page = &mut self.pages[at];
+        page.bytes += &Self::letters(who, n);
+        page.end += n;
+        page.grows = false;
+        if page.bytes.is_empty() {
+            self.pages.remove(at);
+            self.free += 1
+        }
+    }
+    /// It gives back what it has, and does nothing more.
+    fn kill(&mut self, who: usize, shape: Shape) {
+        let Program { step, todo, .. } = self.programs[who].clone();
+        let Some(does) = todo.first() else { return };
+        if does.side() == WRITERS {
+            if let Step::Copies { new, .. } = step {
+                self.stops_growing(new, 0, who)
+            }
+            let has_page = matches!(step, Step::Given | Step::Copies { new: true, .. });
+            self.free += usize::from(shape == Shape::HandedOver && has_page)
+        }
+        self.free += std::mem::take(&mut self.programs[who].emptied);
+        self.asleep.retain(|&other| other != who);
+        self.gives_back_the_turn(who);
+        let program = &mut self.programs[who];
+        (program.dead, program.front) = (true, false);
+        self.hand_over(shape)
+    }
+    fn end(&self) -> End {
+        let one = |p: &Program| {
+            let how = match (p.dead, p.todo.is_empty()) {
+                (true, _) => "is dead",
+                (_, true) => "is done",
+                _ => "sleeps for ever",
+            };
+            (p.said.clone(), p.got.clone(), how)
+        };
+        let left = self.pages.iter().map(|page| page.bytes.as_str());
+        let left = if self.gone(READERS) {
+            String::new()
+        } else {
+            left.collect()
+        };
+        (self.programs.iter().map(one).collect(), left)
+    }
+}
+
+/// Every end that these programs can come to, in every order.
+fn ends(shape: Shape, start: &Pipe) -> BTreeSet<End> {
+    let (mut seen, mut ends) = (BTreeSet::from([start.clone()]), BTreeSet::new());
+    let mut open = vec![start.clone()];
+    while let Some(pipe) = open.pop() {
+        let alone = pipe.turn.iter().flatten().next();
+        let alone = alone.copied().filter(|_| shape == Shape::Whole);
+        let who = (0..pipe.programs.len()).filter(|who| alone.is_none_or(|other| other == *who));
+        let mut all: Vec<Pipe> = who.filter_map(|who| pipe.step(who, shape)).collect();
+        if all.is_empty() {
+            ends.insert(pipe.end());
+        }
+        if let Some(who) = pipe.may_kill {
+            let mut next = pipe.clone();
+            next.may_kill = None;
+            next.kill(who, shape);
+            all.push(next)
+        }
+        open.extend(all.into_iter().filter(|next| seen.insert(next.clone())))
+    }
+    ends
+}
+/// Ends that nobody can come to on Linux.
+fn wrong(shape: Shape, start: &Pipe) -> Vec<End> {
+    let right = ends(Shape::Whole, start);
+    ends(shape, start).difference(&right).cloned().collect()
+}
+
+/// All of the starts that the model tries, each with a name.
+fn starts() -> Vec<(String, Pipe)> {
+    let mut all = vec![];
+    let mut add = |name: &str, pipe: Pipe| {
+        for (kills, who) in (0..pipe.programs.len()).map(|who| (" and one is killed", who)) {
+            all.push((
+                std::format!("{name}{kills}: {who}"),
+                pipe.clone().kills(who),
+            ))
+        }
+        all.push((name.to_string(), pipe.clone()));
+        all.push((std::format!("{name}, and they close"), pipe.closes()));
+    };
+    for before in 0..=PAGES * PAGE {
+        let (a, b, long) = (&[write(1)][..], &[write(2)][..], &[write(2 * PAGE + 1)][..]);
+        // Two short writers, a long one, and a reader. These have by far the most orders.
+        if [0, 3, 5, 8].contains(&before) {
+            for reads in [
+                &[read(4)][..],
+                &[read(3), read(6)],
+                &[read(8), read(8), read(8)],
+            ] {
+                add(
+                    &std::format!("two short, one long, behind {before}, {reads:?}"),
+                    Pipe::new(before, &[a, b, long, reads]),
+                )
+            }
+            let now = [write(1).now()];
+            for reads in [&[read(4)][..], &[read(8), read(2).now()]] {
+                add(
+                    &std::format!("some don't wait, behind {before}, {reads:?}"),
+                    Pipe::new(before, &[a, &now, long, reads]),
+                )
+            }
+        }
+        // #4662, with a short sleeper, a whole page, and a long one.
+        for n in [1, PAGE, PAGE + 1] {
+            for last in [write(1), write(1).now(), write(3)] {
+                let name = std::format!(
+                    "the only reader writes too: {last:?} beside {n}, behind {before}"
+                );
+                add(
+                    &name,
+                    Pipe::new(before, &[&[write(n)], &[read(PAGE), last]]),
+                );
+                let name = std::format!(
+                    "the same with two sleepers: {last:?} beside {n}, behind {before}"
+                );
+                add(
+                    &name,
+                    Pipe::new(before, &[&[write(n)], b, &[read(PAGE), last]]),
+                )
+            }
+        }
+        // Two readers.
+        for waits in [read(3), read(3).now()] {
+            let name = std::format!("two readers, {waits:?}, behind {before}");
+            add(
+                &name,
+                Pipe::new(before, &[a, &[read(5), read(5)], &[waits, waits]]),
+            )
+        }
+        // A buffer with a hole.
+        for good in 0..=PAGE + 2 {
+            let hole = Write {
+                n: PAGE + 3,
+                good,
+                waits: true,
+            };
+            let name = std::format!("{good} good bytes, behind {before}");
+            add(&name, Pipe::new(before, &[&[hole], b, &[read(4), read(4)]]))
+        }
+    }
+    all
+}
+
+#[test]
+fn one_turn_is_as_good_as_linux() {
+    let mut tried = 0;
+    let all = starts();
+    std::eprintln!("{} starts", all.len());
+    for (name, start) in all {
+        let wrong = wrong(Shape::OneTurn, &start);
+        assert!(
+            wrong.is_empty(),
+            "{name}: nobody can come to this on Linux:\n{wrong:#?}"
+        );
+        tried += 1
+    }
+    assert!(tried > 800, "only {tried} starts")
+}
+/// The two mistakes that the review found (#4697), and one that this model found in the first mend.
+#[test]
+fn other_shapes_are_found_out() {
+    let sleeps = |end: &End, who: usize| end.0[who].2 == "sleeps for ever";
+    // The only reader takes a page, and then writes one byte beside a short sleeper.
+    let start = Pipe::new(PAGES * PAGE, &[&[write(1)], &[read(PAGE), write(1)]]);
+    let hangs = wrong(Shape::HandedOver, &start);
+    assert!(hangs.iter().any(|end| sleeps(end, 1)), "{hangs:#?}");
+    // Two short writes, and one page is free.
+    let start = Pipe::new(PAGE, &[&[write(1)], &[write(1).now()]]);
+    let again = wrong(Shape::HandedOver, &start);
+    let refused = |end: &End| end.0[1].0 == [Err(No::Again)];
+    assert!(again.iter().any(refused), "{again:#?}");
+    // A reader takes a page's only bytes while somebody copies behind them. That page isn't free then, and has lost
+    // room.
+    let start = Pipe::new(1, &[&[write(2 * PAGE + 1)], &[read(PAGE)]]);
+    assert!(!wrong(Shape::TwoTurns, &start).is_empty());
+    // Two readers, and the last writer has gone.
+    let start = Pipe::new(3, &[&[read(3)], &[read(3).now()]]).closes();
+    let again = wrong(Shape::HandedOver, &start);
+    assert!(again.iter().any(refused), "{again:#?}");
+}

@@ -4,39 +4,32 @@
 //! follows from that is what programs see of Linux, and `pages` and `sleepers` in `carrick-ladder/native` have its
 //! answers:
 //!
-//! - **A short write goes into the last page if it fits there,** whoever else waits. It goes past them, but only into
-//!   what is left of one page.
-//! - **Everything else needs a page that is free,** and those go to whoever has waited longest. Here Linux differs: it
-//!   wakes that one, and whoever comes before it is awake takes the page. `docs/design/SLICE2.md`, 2.5, says why nobody
-//!   can count on that.
-//! - **A page goes in whole or not at all,** and comes out so too. If the program's memory ends in the middle, what
-//!   went before counts.
+//! - **A short write goes into the last page if it fits there,** whoever sleeps. It goes past them, but only into what
+//!   is left of one page. Everything else needs a page that is free.
+//! - **A page's piece goes in whole or not at all,** and comes out so too. If the program's memory ends in the middle,
+//!   what went before counts.
 //!
-//! **Nobody holds the kernel's lock while bytes move,** and nobody waits while holding anything that others need:
+//! **One program at a time has the pipe's turn,** reader or writer. In its turn it looks, copies, and looks again until
+//! it is done or finds nothing more. It never sleeps for the other side meanwhile. So a turn is over soon, and
+//! everybody waits for it, also with `O_NONBLOCK`. Nobody else ever sees a page that is half done.
 //!
-//! - **A writer with a free page** fills a frame that nobody else knows, and then puts it into the pipe. So long
-//!   writers don't wait for each other, and a writer's own pages are in its order.
-//! - **A writer into the last page** has a turn, which it takes only when there is room, and gives back after the copy.
-//!   Meanwhile the page says that it grows, so no reader frees it.
-//! - **A reader** has a turn from when it is granted something until its last copy is over. Bytes leave the pipe only
-//!   then.
+//! **Whoever has found nothing sleeps without the turn,** and in a line: one line for readers, and one for writers.
+//! Only the first in line is woken, and it owns nothing by that. It takes a turn and looks, like anybody else, and
+//! somebody may have been faster. Whoever comes to the front looks before it sleeps. So nobody has to pass a wake on,
+//! however it leaves the line, and each lock hold wakes one.
 //!
-//! **Whoever is granted something owns it, also if it's killed at that moment.** So there is no way out of
-//! [`Writing::write`] or [`Reading::read`] between the grant and giving back what is left of it.
-//!
-//! **Each lock hold wakes a bounded number,** at most one for each page that comes free. News for everybody, such as
-//! that nobody reads any more, goes from one to the next.
+//! `model.rs` tries this in every order. `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
     CpuOf, LinuxRegs, Place, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::{Arch, PAGE, Pages};
+use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, StreamEnd};
 use carrick_linux_abi::{Cpu, Errno, FdWord, PipeFlags, PollEvent, PollEvents};
 use carrick_mem::{AccessError, Counted, NoMemory, Pool, Pooled, Ref, Sys, Transfer};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, SizeL,
-    State, Top, Until,
+    At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, PositionL,
+    SizeL, State, Top, Until,
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::ops::Range;
@@ -77,18 +70,9 @@ impl<S: Sys> Pipes<S> {
         });
         let pipe = Pipe {
             id,
-            filled: Gate::new(Filled {
-                pages: Ring::new(),
-                reading: false,
-                writers_gone: false,
-                readers_gone: false,
-            }),
-            free: Gate::new(Free {
-                pages: Pages(PAGES),
-                readers_gone: false,
-                telling: false,
-            }),
-            last_page: Mutex::new(()),
+            turn: Mutex::new(Ring::new()),
+            readers: Side::new(There::Nothing),
+            writers: Side::new(There::Something),
         };
         let pipe = Ref::new(at, &self.all, pipe)?;
         Ok((Reading(pipe.clone()), Writing(pipe)))
@@ -97,27 +81,137 @@ impl<S: Sys> Pipes<S> {
 
 struct Pipe<S: Sys> {
     id: PipeId,
-    /// What is in it. Readers wait here.
-    filled: Gate<Filled<S>, ObjectL, S>,
-    /// What isn't. Writers wait here.
-    free: Gate<Free, ObjectL, S>,
-    /// For whoever writes into the last page. It's held only while bytes are copied.
-    last_page: Mutex<(), SizeL, S>,
+    /// Whoever has it only looks and copies. It never waits for a reader or a writer.
+    turn: Mutex<Ring<S>, SizeL, S>,
+    readers: Side<S>,
+    writers: Side<S>,
 }
 impl<S: Sys> Pooled for Pipe<S> {
-    /// It has no page any more: the last reader has freed them all.
+    /// Its pages go with it.
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+/// Those who read, or those who write.
+struct Side<S: Sys> {
+    /// Whoever has it is the first in line, and the only one who sleeps at `seen`.
+    line: Mutex<(), PositionL, S>,
+    seen: Gate<Seen, ObjectL, S>,
+}
+/// Is there something for this side: bytes, or a free page?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum There {
+    Nothing,
+    Something,
+}
+/// What this side can see without a turn.
+struct Seen {
+    /// As the last turn left it.
+    there: There,
+    /// The other side's last end is closed.
+    others_gone: bool,
+}
+/// Until something is there, or nothing can come any more. It may be gone again by the time of the turn.
+#[derive(Clone, Copy, Debug)]
+struct Something;
+impl State for Seen {
+    type Want = Something;
+    type Got = ();
+    const NAME: &'static str = "a pipe's other side";
+    fn ready(&self, _: &Something) -> bool {
+        self.there == There::Something || self.others_gone
+    }
+    fn take(&mut self, _: &Something) {}
+}
+impl<S: Sys> Side<S> {
+    fn new(there: There) -> Side<S> {
+        let others_gone = false;
+        Side {
+            line: Mutex::new(()),
+            seen: Gate::new(Seen { there, others_gone }),
+        }
+    }
+    fn others_gone<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.seen.with(at, |seen, _| seen.others_gone)
+    }
+    fn others_go(&self, at: &mut At<'_, Drain>) {
+        self.seen.with(at, |seen, _| seen.others_gone = true)
+    }
+    /// What poll(2) finds.
+    fn look<H: Level>(&self, at: &mut At<'_, H>, there: PollEvents, gone: PollEvent) -> PollEvents {
+        self.seen.with(at, |seen, _| {
+            let found = match seen.there {
+                There::Something => there,
+                There::Nothing => PollEvents::NONE,
+            };
+            if seen.others_gone {
+                found.with(gone)
+            } else {
+                found
+            }
+        })
+    }
+}
 
-/// One page of a pipe.
+/// How a turn ended.
+enum Turn {
+    Over,
+    /// The call isn't done, and there is nothing more for it.
+    FoundNothing,
+}
+impl<S: Sys> Pipe<S> {
+    /// Takes turns until the call is done, and sleeps in between, first come, first served. Without an `until` it takes
+    /// one, and if that finds nothing it is EAGAIN.
+    fn call<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        side: &Side<S>,
+        until: Option<Until>,
+        mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, PipeEnd>,
+    ) -> Result<(), PipeEnd> {
+        let looks = !wrong!(NobodyGoesPast) || side.seen.with(at, |seen, _| seen.ready(&Something));
+        if looks && let Turn::Over = self.turn(at, me, &mut turn)? {
+            return Ok(());
+        }
+        let until = until.ok_or(Errno::EAGAIN)?;
+        side.line.with(at, me, until, |(), at| {
+            if wrong!(TheNextOneDoesntLook) {
+                side.seen.wait(at, me, Something, until)?
+            }
+            while let Turn::FoundNothing = self.turn(at, me, &mut turn)? {
+                side.seen.wait(at, me, Something, until)?
+            }
+            Ok(())
+        })?
+    }
+    /// One turn. Whatever comes of it, both sides see what it leaves behind.
+    ///
+    /// Only a kill ends the wait for it, because whoever has it isn't waiting for anybody.
+    fn turn<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        turn: impl FnOnce(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, PipeEnd>,
+    ) -> Result<Turn, PipeEnd> {
+        self.turn.with(at, me, Until::default(), |ring, at| {
+            let end = turn(ring, at);
+            if wrong!(AFaultTellsNobody) && end.is_err() {
+                return end;
+            }
+            let there = |is| if is { There::Something } else { There::Nothing };
+            let (bytes, room) = (there(ring.len > 0), there(ring.len < PAGES));
+            self.readers.seen.with(at, |seen, _| seen.there = bytes);
+            self.writers.seen.with(at, |seen, _| seen.there = room);
+            end
+        })?
+    }
+}
+
+/// One page of a pipe. It has bytes, or it isn't there.
 struct Page<S: Sys> {
     frame: Counted<S>,
     bytes: InPage,
-    /// Somebody copies behind these bytes. So the page stays, even without any.
-    grows: bool,
 }
 /// Which bytes of a page.
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct InPage(Range<usize>);
 impl InPage {
     /// Bare: a count of bytes.
@@ -125,15 +219,25 @@ impl InPage {
         let end = self.0.start.saturating_add(most).min(self.0.end);
         InPage(self.0.start..end)
     }
+    /// Where `n` more bytes would go. What has been read is no room.
+    ///
+    /// Bare: a count of bytes.
+    fn behind(&self, n: usize) -> Option<InPage> {
+        let start = self.0.end;
+        let mut end = start.saturating_add(n);
+        if wrong!(SmallWritesSplit) && start < PAGE {
+            end = end.min(PAGE)
+        }
+        (end <= PAGE).then_some(InPage(start..end))
+    }
+    /// Bare: a count of bytes.
+    fn len(&self) -> usize {
+        self.0.len()
+    }
     fn of<'a, S: Sys>(&self, frame: &'a Counted<S>) -> Racy<'a> {
-        let part = frame.bytes().part(self.0.start, self.0.len());
+        let part = frame.bytes().part(self.0.start, self.len());
         must(part, "inside a page")
     }
-}
-/// A piece of a page, and the frame stays as long as somebody copies.
-struct Piece<S: Sys> {
-    frame: Counted<S>,
-    bytes: InPage,
 }
 
 /// The pages in the order in which they are read.
@@ -157,12 +261,6 @@ impl<S: Sys> Ring<S> {
         let n = self.first.wrapping_add(n) % PAGES;
         must(self.slots.get_mut(n), "below the number of slots")
     }
-    fn first(&self) -> Option<&Page<S>> {
-        self.slots.get(self.first)?.as_ref()
-    }
-    fn first_mut(&mut self) -> Option<&mut Page<S>> {
-        self.slot(0).as_mut()
-    }
     fn last(&mut self) -> Option<&mut Page<S>> {
         let last = self.len.checked_sub(1)?;
         self.slot(last).as_mut()
@@ -171,194 +269,73 @@ impl<S: Sys> Ring<S> {
         let end = self.len;
         let before = self.slot(end).replace(page);
         check(before.is_none(), "PIPE: more pages than a pipe has");
-        self.len = end.saturating_add(1);
+        self.len = end.saturating_add(1)
     }
-    fn pop_first(&mut self) -> Option<Page<S>> {
+    fn pop(&mut self) -> Option<Page<S>> {
         let page = self.slot(0).take()?;
         self.first = self.first.wrapping_add(1) % PAGES;
         self.len = self.len.saturating_sub(1);
         Some(page)
     }
-    fn pop_last(&mut self) -> Option<Page<S>> {
-        let last = self.len.checked_sub(1)?;
-        self.len = last;
-        self.slot(last).take()
-    }
-    fn growing(&mut self) -> Option<&mut Page<S>> {
-        self.slots.iter_mut().flatten().find(|page| page.grows)
-    }
-}
 
-/// What a pipe has for its readers.
-///
-/// Every page has bytes, but for one that grows. If that one has none, it's the last.
-struct Filled<S: Sys> {
-    pages: Ring<S>,
-    /// Some reader has its turn.
-    reading: bool,
-    writers_gone: bool,
-    readers_gone: bool,
-}
-/// A reader's turn, with something to read or the end of it. Whoever gets it gives it back.
-#[derive(Clone, Copy, Debug)]
-struct Turn;
-enum Got<S: Sys> {
-    Bytes(Piece<S>),
-    End,
-}
-impl<S: Sys> State for Filled<S> {
-    type Want = Turn;
-    type Got = Got<S>;
-    const NAME: &'static str = "bytes in a pipe";
-    const FIFO: bool = true;
-    fn ready(&self, _: &Turn) -> bool {
-        !self.reading && (self.has_bytes() || self.has_ended())
-    }
-    fn take(&mut self, _: &Turn) -> Got<S> {
-        self.reading = true;
-        if wrong!(EndBeforeTheBytes) && self.writers_gone {
-            return Got::End;
-        }
-        self.next().map_or(Got::End, Got::Bytes)
-    }
-}
-impl<S: Sys> Filled<S> {
-    fn has_bytes(&self) -> bool {
-        let first = self.pages.first();
-        first.is_some_and(|page| !page.bytes.0.is_empty())
-    }
-    fn has_ended(&self) -> bool {
-        self.writers_gone && !self.has_bytes()
-    }
-    fn next(&self) -> Option<Piece<S>> {
-        let page = self.pages.first().filter(|_| self.has_bytes())?;
-        Some(Piece {
-            frame: page.frame.clone(),
-            bytes: page.bytes.clone(),
-        })
-    }
-    /// Whoever has the turn has read `n` bytes of the first page. If nothing is left there, that page comes out.
+    /// Copies out as much as there is room for. Bytes leave the pipe only once the program has them.
     ///
-    /// Bare: a count of bytes.
-    fn read(&mut self, n: usize) -> Option<Page<S>> {
-        let several = self.pages.len > 1;
-        let page = must(self.pages.first_mut(), "whoever reads has a page");
-        page.bytes.0.start = page.bytes.0.start.saturating_add(n);
-        if !page.bytes.0.is_empty() {
-            return None;
+    /// Bare: `done` counts bytes.
+    fn read(
+        &mut self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        to: &mut Transfer<'_, S>,
+        done: &mut usize,
+    ) -> Result<(), PipeEnd> {
+        while to.left() > 0
+            && let Some(page) = self.slot(0)
+        {
+            let some = page.bytes.first(to.left());
+            let copied = to.put(at, me, &some.of(&page.frame));
+            if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
+                page.bytes.0.start = some.0.end
+            }
+            if page.bytes.len() == 0 {
+                drop(self.pop())
+            }
+            copied?;
+            *done = done.saturating_add(some.len())
         }
-        if !page.grows || wrong!(ReaderFreesAPageThatGrows) {
-            return self.pages.pop_first();
-        }
-        // What will be there comes behind what is there now.
-        if several && let Some(page) = self.pages.pop_first() {
-            self.pages.push(page)
-        }
-        None
+        Ok(())
     }
-    /// A page that nobody else knew until now.
-    fn put(&mut self, page: Page<S>) {
-        let last = self.pages.last();
-        // Its bytes are there, and those of a page that grows aren't yet.
-        let behind = last.is_some_and(|last| last.bytes.0.is_empty());
-        let grows = if behind { self.pages.pop_last() } else { None };
-        self.pages.push(page);
-        if let Some(grows) = grows {
-            self.pages.push(grows)
-        }
-    }
-    /// Is there room for these in the last page? Somebody else may still take it.
+    /// Copies in as much as there is room for. A piece is in the pipe once all of it has come.
     ///
-    /// Bare: a count of bytes.
-    fn may_fit(&mut self, n: usize) -> bool {
-        let last = self.pages.last();
-        last.is_some_and(|page| room_behind(page, n).is_some()) && !wrong!(NobodyGoesPast)
-    }
-    /// A place for these in the last page. It grows from now on.
-    ///
-    /// Bare: a count of bytes.
-    fn grow(&mut self, n: usize) -> Option<Piece<S>> {
-        let page = self.pages.last()?;
-        check(!page.grows, "PIPE: two write into the last page");
-        let bytes = room_behind(page, n)?;
-        page.grows = true;
-        let frame = page.frame.clone();
-        Some(Piece { frame, bytes })
-    }
-    /// The copy is over, and so many bytes have come. If the page has none at all, it comes out.
-    ///
-    /// Bare: a count of bytes.
-    fn grown(&mut self, n: usize) -> Option<Page<S>> {
-        // It has gone with the last reader.
-        let page = self.pages.growing()?;
-        page.grows = false;
-        page.bytes.0.end = page.bytes.0.end.saturating_add(n);
-        if page.bytes.0.is_empty() {
-            self.pages.pop_last()
-        } else {
-            None
+    /// Bare: `done` counts bytes.
+    fn write(
+        &mut self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        from: &mut Transfer<'_, S>,
+        done: &mut usize,
+    ) -> Result<(), PipeEnd> {
+        // What is no whole page goes first, if it can go into the last one.
+        let odd = from.left() % PAGE;
+        if *done == 0
+            && odd > 0
+            && let Some(page) = self.last()
+            && let Some(to) = page.bytes.behind(odd)
+        {
+            let copied = from.get(at, me, &to.of(&page.frame));
+            if copied.is_ok() || wrong!(HalfAWriteShows) {
+                page.bytes.0.end = to.0.end
+            }
+            copied?;
+            *done = to.len()
         }
-    }
-}
-/// Where `n` more bytes would go in this page. What has been read is no room.
-///
-/// Bare: a count of bytes.
-fn room_behind<S: Sys>(page: &Page<S>, n: usize) -> Option<InPage> {
-    let start = page.bytes.0.end;
-    let mut end = start.saturating_add(n);
-    if wrong!(SmallWritesSplit) && start < PAGE {
-        end = end.min(PAGE)
-    }
-    (end <= PAGE).then_some(InPage(start..end))
-}
-
-/// What a pipe has for its writers.
-struct Free {
-    /// Those that no writer has been given.
-    pages: Pages,
-    readers_gone: bool,
-    /// One writer has just been told that, and tells the next one.
-    telling: bool,
-}
-/// Up to so many pages.
-#[derive(Clone, Copy, Debug)]
-struct UpTo(Pages);
-enum Given {
-    Some(Pages),
-    /// Whoever hears this says so, and then the next one hears it.
-    NobodyReads,
-}
-impl State for Free {
-    type Want = UpTo;
-    type Got = Given;
-    const NAME: &'static str = "a free page in a pipe";
-    const FIFO: bool = true;
-    fn ready(&self, _: &UpTo) -> bool {
-        if self.readers_gone {
-            !self.telling
-        } else {
-            self.pages.0 > 0
+        while from.left() > 0 && self.len < PAGES {
+            let frame = S::memory().frames.take(at)?;
+            let bytes = InPage(0..from.left().min(PAGE));
+            from.get(at, me, &bytes.of(&frame))?;
+            *done = done.saturating_add(bytes.len());
+            self.push(Page { frame, bytes })
         }
-    }
-    fn take(&mut self, UpTo(Pages(most)): &UpTo) -> Given {
-        if self.readers_gone {
-            self.telling = true;
-            return Given::NobodyReads;
-        }
-        let pages = self.pages.0.min(*most);
-        if !wrong!(APromisedPageIsFree) {
-            self.pages.0 = self.pages.0.saturating_sub(pages)
-        }
-        Given::Some(Pages(pages))
-    }
-}
-impl Free {
-    fn give_back(&mut self, Pages(pages): Pages) {
-        self.pages.0 = self.pages.0.saturating_add(pages);
-        check(
-            self.pages.0 <= PAGES,
-            "PIPE: more free pages than a pipe has",
-        );
+        Ok(())
     }
 }
 
@@ -405,8 +382,7 @@ impl<S: Sys> Reading<S> {
         self.0.id
     }
     /// Waits for bytes, and takes all that there are, if there's room for them. 0 is the end. Without an `until` it
-    /// mustn't wait, and if it would have to, that is EAGAIN. That goes for another reader's copy too: it takes what is
-    /// there.
+    /// mustn't wait for a writer, and if it would have to, that is EAGAIN.
     ///
     /// Bare: a count of bytes.
     pub(crate) fn read<H: MayWaitForever>(
@@ -416,65 +392,35 @@ impl<S: Sys> Reading<S> {
         to: &mut Transfer<'_, S>,
         until: Option<Until>,
     ) -> Result<usize, PipeEnd> {
-        let Pipe { filled, free, .. } = &*self.0;
+        let (pipe, mut done) = (&*self.0, 0);
         if to.left() == 0 {
             return Ok(0);
         }
-        let mut got = match until {
-            Some(until) => filled.wait(at, me, Turn, until)?,
-            None => filled.try_now(at, &Turn).ok_or(Errno::EAGAIN)?,
-        };
-        let (mut done, mut emptied, mut all) = (0usize, 0usize, Ok(()));
-        while let Got::Bytes(piece) = got {
-            let bytes = piece.bytes.first(to.left());
-            all = to.put(at, me, &bytes.of(&piece.frame));
-            if wrong!(KilledReaderKeepsItsTurn) {
-                me.word().alive().map_err(Ended::Killed)?
+        let all = pipe.call(at, me, &pipe.readers, until, |ring, at| {
+            // Before the look at the bytes: whoever wrote the last ones did so before it went.
+            let end = pipe.readers.others_gone(at);
+            if wrong!(EndBeforeTheBytes) && end {
+                return Ok(Turn::Over);
             }
-            let n = if all.is_ok() { bytes.0.len() } else { 0 };
-            let more = all.is_ok() && to.left() > 0;
-            let (page, next) = filled.with(at, |filled, _| {
-                let gone = if wrong!(BytesGoBeforeTheCopy) {
-                    bytes.0.len()
-                } else {
-                    n
-                };
-                let page = filled.read(gone);
-                (page, filled.next().filter(|_| more))
-            });
-            done = done.saturating_add(n);
-            emptied = emptied.saturating_add(page.iter().len());
-            got = next.map_or(Got::End, Got::Bytes);
-        }
-        filled.with(at, |filled, _| filled.reading = false);
-        if emptied > 0 {
-            free.with(at, |free, _| free.give_back(Pages(emptied)))
-        }
-        so_far(done, all.map_err(PipeEnd::from))
+            ring.read(at, me, to, &mut done)?;
+            Ok(if done > 0 || end {
+                Turn::Over
+            } else {
+                Turn::FoundNothing
+            })
+        });
+        so_far(done, all)
     }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        self.0.filled.with(at, |filled, _| {
-            let mut found = PollEvents::NONE;
-            if filled.has_bytes() {
-                found = PollEvent::IN.with(PollEvent::RDNORM)
-            }
-            if filled.writers_gone {
-                found = found.with(PollEvent::HUP)
-            }
-            found
-        })
+        let there = PollEvent::IN.with(PollEvent::RDNORM);
+        self.0.readers.look(at, there, PollEvent::HUP)
     }
-    /// Nobody reads any more, so nobody needs what is there. The pages stay taken, because Linux says so in poll(2).
+    /// Nobody reads any more. What is there stays until the writing end closes too, and so does what poll(2) says of
+    /// it.
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
-        let Pipe { filled, free, .. } = &*self.0;
-        let pages = filled.with(at, |filled, _| {
-            filled.readers_gone = true;
-            core::mem::replace(&mut filled.pages, Ring::new())
-        });
-        drop(pages);
         if !wrong!(HangUpTellsNoWriter) {
-            free.with(at, |free, _| free.readers_gone = true)
+            self.0.writers.others_go(at)
         }
     }
 }
@@ -486,8 +432,8 @@ impl<S: Sys> Writing<S> {
         self.0.id
     }
     /// Waits until all of it is in the pipe. Up to [`PAGE`] bytes go in as one or not at all, and nobody else's come in
-    /// between. If they fail, `from` may be used up all the same. Without an `until` it mustn't wait for a reader. It
-    /// writes what there is room for, and if there is none, that is EAGAIN.
+    /// between. Without an `until` it mustn't wait for a reader. It writes what there is room for, and if there is
+    /// none, that is EAGAIN.
     ///
     /// Bare: a count of bytes.
     pub(crate) fn write<H: MayWaitForever>(
@@ -497,154 +443,32 @@ impl<S: Sys> Writing<S> {
         from: &mut Transfer<'_, S>,
         until: Option<Until>,
     ) -> Result<usize, PipeEnd> {
-        let Pipe {
-            filled, last_page, ..
-        } = &*self.0;
-        let all = from.left();
-        // What is no whole page goes first, if it can go into the last one.
-        let first = all % PAGE;
-        if all == 0 {
+        let (pipe, mut done) = (&*self.0, 0);
+        if from.left() == 0 {
             return Ok(0);
         }
-        let (nobody_reads, may_fit) = filled.with(at, |filled, _| {
-            (filled.readers_gone, first > 0 && filled.may_fit(first))
+        let all = pipe.call(at, me, &pipe.writers, until, |ring, at| {
+            if pipe.writers.others_gone(at) {
+                return Err(Errno::EPIPE.into());
+            }
+            ring.write(at, me, from, &mut done)?;
+            Ok(if from.left() == 0 {
+                Turn::Over
+            } else {
+                Turn::FoundNothing
+            })
         });
-        if nobody_reads {
-            return Err(Errno::EPIPE.into());
-        }
-        let mut done = 0;
-        if may_fit {
-            // Whoever has the turn only copies, so this isn't what O_NONBLOCK is about.
-            let turn = until.unwrap_or_default();
-            done = last_page.with(at, me, turn, |(), at| self.append(at, me, from, first))??
-        }
-        let mut all = Ok(());
-        while all.is_ok() && from.left() > 0 {
-            all = self.write_pages(at, me, from, until, &mut done)
-        }
         so_far(done, all)
     }
-    /// Writes the next `n` bytes into the last page, if they fit there. How many have gone: all or none.
-    ///
-    /// Bare: counts of bytes.
-    fn append<H: MayWaitForever>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
-        from: &mut Transfer<'_, S>,
-        n: usize,
-    ) -> Result<usize, PipeEnd> {
-        let Pipe { filled, free, .. } = &*self.0;
-        // It may have changed since the first look.
-        let Some(to) = filled.with(at, |filled, _| filled.grow(n)) else {
-            return Ok(0);
-        };
-        let copied = from.get(at, me, &to.bytes.of(&to.frame));
-        if wrong!(FaultLeavesThePageGrowing)
-            && let Err(why) = copied
-        {
-            return Err(why.into());
-        }
-        let n = if copied.is_ok() || wrong!(HalfAWriteShows) {
-            to.bytes.0.len()
-        } else {
-            0
-        };
-        // A reader may have read all that was there before.
-        if filled.with(at, |filled, _| filled.grown(n)).is_some() {
-            free.with(at, |free, _| free.give_back(Pages(1)))
-        }
-        copied?;
-        Ok(n)
-    }
-    /// Waits for free pages, and fills as many of them as it gets.
-    ///
-    /// Bare: a count of bytes.
-    fn write_pages<H: MayWaitForever>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
-        from: &mut Transfer<'_, S>,
-        until: Option<Until>,
-        done: &mut usize,
-    ) -> Result<(), PipeEnd> {
-        let free = &self.0.free;
-        let most = UpTo(Pages(from.left().div_ceil(PAGE)));
-        let given = match until {
-            Some(until) => free.wait(at, me, most, until)?,
-            None => free.try_now(at, &most).ok_or(Errno::EAGAIN)?,
-        };
-        let Given::Some(Pages(mut pages)) = given else {
-            free.with(at, |free, _| free.telling = false);
-            return Err(Errno::EPIPE.into());
-        };
-        if wrong!(KilledWriterKeepsThePages) {
-            me.word().alive().map_err(Ended::Killed)?
-        }
-        let mut all = Ok(());
-        while pages > 0 && from.left() > 0 {
-            match self.fill(at, me, from) {
-                Ok(n) => *done = done.saturating_add(n),
-                Err(why) => {
-                    all = Err(why);
-                    break;
-                }
-            }
-            pages = pages.saturating_sub(1)
-        }
-        if pages > 0 && !wrong!(FaultKeepsThePages) {
-            free.with(at, |free, _| free.give_back(Pages(pages)))
-        }
-        all
-    }
-    /// Fills a new page, and puts it into the pipe. Whoever calls this has been given one.
-    ///
-    /// Bare: a count of bytes.
-    fn fill<H: MayWaitForever>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
-        from: &mut Transfer<'_, S>,
-    ) -> Result<usize, PipeEnd> {
-        let frame = S::memory().frames.take(at)?;
-        let n = from.left().min(PAGE);
-        let bytes = InPage(0..n);
-        from.get(at, me, &bytes.of(&frame))?;
-        let page = Page {
-            frame,
-            bytes,
-            grows: false,
-        };
-        let left_over = self.0.filled.with(at, |filled, _| {
-            if filled.readers_gone {
-                return Some(page);
-            }
-            filled.put(page);
-            None
-        });
-        match left_over {
-            Some(_) => Err(Errno::EPIPE.into()),
-            None => Ok(n),
-        }
-    }
-    /// What poll(2) finds. A page that somebody has been given isn't free.
+    /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        self.0.free.with(at, |free, _| {
-            let mut found = PollEvents::NONE;
-            if free.pages.0 > 0 {
-                found = PollEvent::OUT.with(PollEvent::WRNORM)
-            }
-            if free.readers_gone {
-                found = found.with(PollEvent::ERR)
-            }
-            found
-        })
+        let there = PollEvent::OUT.with(PollEvent::WRNORM);
+        self.0.writers.look(at, there, PollEvent::ERR)
     }
     /// Nobody writes any more. What is there can still be read.
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         if !wrong!(HangUpTellsNoReader) {
-            let filled = &self.0.filled;
-            filled.with(at, |filled, _| filled.writers_gone = true)
+            self.0.readers.others_go(at)
         }
     }
 }
@@ -685,5 +509,7 @@ where
     Err(Early::Unwritten)
 }
 
+#[cfg(test)]
+mod model;
 #[cfg(test)]
 mod tests;

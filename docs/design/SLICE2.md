@@ -525,38 +525,68 @@ impl<S: Sys> Files<S> {
 | How do long writers mix? | In whole pages | `sleepers` |
 | Where does a write of 5,000 split? | 904 bytes go into the last page if they fit there, and then come whole pages. If they don't fit, the pages count from the buffer's start | `pages` |
 | What does a copy leave behind that runs into a hole? | Each piece of a page goes in whole or not at all, and comes out so. With 4,999 good bytes of 5,000 that is 4,096, or 904 behind 10 others, and with 903 it is EFAULT and nothing | `pages` |
-| Who goes first among sleepers? | Whoever has slept longest, one for each page that is read | by hand only |
-| A page comes free. Does the sleeper get it, or somebody who comes before that one is awake? | Whoever is first. The reader itself, writing at once, got it 300 times of 300 | by hand only |
+| A sleeper has 10 bytes. The only reader takes a page, and writes a byte before it reads on | Its byte always goes in. If it was faster than the sleeper, that one sleeps on until somebody reads, although its bytes would fit behind the new one | `sleepers`, and the second half by hand |
+| Who goes first among sleepers? | Whoever has slept longest | by hand only |
+| A page comes free. Does the sleeper get it, or somebody who comes before that one is awake? | Whoever is first. The reader itself, writing at once, got it 300 times of 300. Later it was 23 of 25, and in the other 2 the reader slept for ever, behind the sleeper's 4,096 bytes | by hand only |
+| Two sleep with 10 bytes each, and one page comes free | Only the first is woken. The other sleeps on, although it fits (25 of 25) | by hand only |
+| The first in line doesn't fit, and a shorter one behind it does | The shorter one sleeps on too (23 of 23) | by hand only |
+| Two writes of 32,768 at once into an empty pipe | They never mix (20,000 rounds, by the review of #4697) | by hand only |
 | And a stopped writer? | It holds up nobody, neither before nor in the middle of its write | by hand only |
 
-**So a pipe is 16 pages, and nobody has a turn while it sleeps:**
+**So a pipe is 16 pages and one turn:**
 
-- **A short write goes into the last page if it fits there,** whoever else waits. That is Linux's order, and the first answer to #4662. It can't starve a longer write, because less than a page ever goes past.
-- **All else needs a free page.** Whoever frees one gives it to whoever has slept longest, in the same lock hold. A page that somebody has been given isn't free for `poll`, nor for a write with `O_NONBLOCK`.
-- **Two gates, both first come first served:** one for bytes and one for free pages. So a lock hold wakes at most one writer for each page that it frees, and never looks at all who wait. News for everybody goes from one to the next.
-- **A long write fills its pages before anybody sees them,** and puts them into the pipe one by one. So writers don't wait for each other's copies, and each one's bytes stay in its order.
-- **A write into the last page has a turn,** only while it copies. The page says meanwhile that it grows. A reader that has read all of it leaves it there, and sees none of the new bytes before they have all come. If the copy fails, none ever come. Pages that others write in the meantime go before one that is empty and grows, because their writes are over first.
-- **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none.
+- **One program at a time has the turn, reader or writer.** In it, it looks, copies, and looks again until it's done or finds nothing more. It never sleeps for the other side meanwhile. So everybody waits for the turn, with `O_NONBLOCK` too, and nobody ever sees half a copy.
+- **A short write goes into the last page if it fits there,** whoever sleeps. All else needs a free page.
+- **Whoever finds nothing gives the turn back, and sleeps in a line:** one for readers, one for writers. Only the first in line is woken, and it's given nothing. It takes a turn and looks, as everybody does, and somebody may have been faster. Then it sleeps again, and is still the first.
+- **Whoever comes to the front looks before it sleeps.** So nobody passes a wake on, and none can get lost: not if the one that was woken is killed before it looks, nor if it leaves the line in any other way.
+- **What a sleeper and `poll` see** is whether there are bytes and whether a page is free, as the last turn left it. That is one short lock hold for each side at the end of a turn, and each wakes one at most.
+- **A copy that breaks off** leaves in the pipe what counts, as on Linux. Then its turn ends like any other, so the other side hears of it. The same goes for a kill and for no memory, which is ENOMEM, or a count if something has gone in already.
+- **Bytes leave the pipe only after they have been copied out.** So no fault and no kill loses any.
 - **A pipe that nobody reads** answers EPIPE before anybody looks at the bytes. The signal that goes with it comes with 2.7. That one also has to come when the answer is a count: a writer in the middle hears how much it has written.
-- **No memory for a page of the pipe** is ENOMEM, or a count if something has gone in already.
 
-**Nothing that a writer has been given gets lost.** From the grant on there is no way out of `write` that doesn't give back the pages it hasn't filled: not a kill, nor a fault, nor the end of memory. If it's killed before the grant, the page goes to the next one.
+**What a page can be, and what each one does with it:**
 
-**Where that differs from Linux, and why no program hangs by it that couldn't hang there.** On Linux a newcomer can take the free page before the sleeper is awake. Here it can't. What the newcomer sees here is what it sees on Linux if the sleeper wakes up at once: a full pipe. A program that needs the page for itself depends on being faster than another CPU, and on Linux it sleeps for ever too if it isn't. I tried that as well: once the sleeper has had time to fill the page, the reader's own write finds no room *(record: `sleepers`, "now a write would wait")*. That holds as long as the sleeper does wake up. So:
+| The page is | Short write | Long write | Read |
+|---|---|---|---|
+| free | takes it, if its bytes don't fit into the last one | takes it, and the next | |
+| in the pipe, the last, with room | goes in if it fits | its odd bytes go in if they fit | takes the bytes, and the empty page is free |
+| in the pipe, and full | passes it by | passes it by | the same |
 
-- **For slice 5: a writer that is stopped must give back a page that it has been given and hasn't filled,** as when it's killed. Otherwise a stopped program holds up others, which it doesn't do on Linux. That is the rest of #4662.
+There is no "given to a sleeper", no "being filled" and no "growing". Whoever has the turn is the only one who could see those. **We had them at first,** with a free page given to whoever had slept longest, and copies outside of any turn. The review of #4697 found that a short write then sleeps for ever, or hears EAGAIN, beside a page that is about to have room for it, and a reader hears EAGAIN at the end of the data. Two turns, one for each side, were wrong too: a page that is read empty while somebody copies behind its bytes isn't free, so the pipe holds less than Linux's.
 
-**One more thing differs.** While one reader copies, another one with `O_NONBLOCK` hears EAGAIN, although bytes may be left behind those. `poll` still says that there are some, so a program that asks again gets them. Before `epoll` tells of changes only, this has to be looked at again.
+**`pipe/model.rs` tries this in every order,** with a pipe of 2 pages, about a thousand starts, a hole in a buffer, and a kill at any step. Whatever programs can come to must be possible on Linux too, where a turn is one step. It finds all three mistakes in the two older shapes.
+
+**Where this differs from Linux:**
+
+- **Whoever comes to the front looks,** so of two short sleepers both go, where Linux leaves the second one asleep. And a sleeper that was woken for a page goes behind the bytes of whoever was faster, if it fits there. On Linux it sleeps on. So some programs go on here that would sleep there.
+- **While the first in line doesn't fit, shorter ones behind it sleep too.** Linux does the same. But whoever comes new looks first, and goes past them all if it fits. So many short writes can starve a long one, here as there.
+- **Each pipe holds up to 16 frames,** and only the number of descriptors limits that. Linux also has a limit for each user: `pipe-user-pages-soft` in pipe(7). We need something like it before we run programs that nobody trusts.
+- **When the last reader goes, its pages stay until the last writer goes too.** No program can see that.
+
+**A copy that takes long keeps everybody at this pipe waiting,** with `O_NONBLOCK` too, as on Linux.
+
+- **Today it can't take long.** The worst is a page fault for each page that it touches. That needs a frame and a page table, and waits for no program and no host. At most 16 pages are written in one turn, and a reader takes no more than 16.
+- **A kill ends the wait for the turn at once.** So whatever a copy does, everybody who waits for it can be ended.
+- **Slice 9 has to change this,** when a page may come from a folder on the host, and the host may hang. Then a call must have its program's pages before it takes the turn. If one has gone again by the time of the copy, it gives the turn back, brings the page in, and looks again.
+
+**For slice 5: a stop must end the wait in the line,** as a signal does, and the program lines up again when it goes on. Otherwise a stopped program would be the first in line, and hold up those behind it. On Linux it holds up nobody. That is the rest of #4662.
 
 - **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
 - `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. They come with the calls. Until then every pipe has 16 pages.
 - `O_DIRECT` is an unwritten case.
 
-*Tests:* `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`. Where CPUs meet: `a_short_write_goes_past_a_sleeper`, `a_page_that_is_promised_isnt_free`, `a_writer_killed_with_a_page_loses_none`, `a_page_goes_to_the_next_one_alive`, `a_reader_beside_a_page_that_grows`, `a_reader_killed_in_the_middle`, `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_writer_ends_in_a_child`, `the_last_reader_goes_as_the_writers_fall_asleep`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`. *Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `APromisedPageIsFree`, `KilledWriterKeepsThePages`, `FaultKeepsThePages`, `FaultLeavesThePageGrowing`, `HalfAWriteShows`, `ReaderFreesAPageThatGrows`, `BytesGoBeforeTheCopy`, `KilledReaderKeepsItsTurn`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+*Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`. Where CPUs meet:
 
-Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_page_that_grows` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
+- *Beside a sleeper:* `a_short_write_goes_past_a_sleeper`, `a_newcomer_may_be_faster_than_a_sleeper`, `whoever_comes_to_the_front_looks`, `a_killed_sleeper_lets_the_next_one_go`, `a_sleeper_killed_as_it_wakes_lets_the_next_one_go`, and `the_only_reader_…` in four ways.
+- *In the middle of a turn:* `two_short_writes_share_the_last_page`, `a_reader_beside_a_copy_into_the_last_page`, `two_readers_at_the_end`, `a_reader_killed_in_the_middle`, `a_kill_ends_the_wait_for_the_turn`, `a_fault_in_the_middle_wakes_the_reader`.
+- *The last end closes:* `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_reader_goes_as_the_writers_fall_asleep`, `the_last_writer_ends_in_a_child`.
+- *Nothing arranged:* `many_short_writes_all_fit`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`, `long_writes_that_fit_dont_mix`.
 
-*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request.
+*Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `TheNextOneDoesntLook`, `AFaultTellsNobody`, `HalfAWriteShows`, `BytesGoBeforeTheCopy`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+
+Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_copy_into_the_last_page` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
+
+*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request. That has no test yet: the fake CPU doesn't count wakes.
 
 `the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does. A whole program that forks with a pipe comes with F4.
 

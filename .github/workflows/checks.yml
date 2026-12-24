@@ -283,7 +283,7 @@ jobs:
           - >-
             lib:carrick-guest-linux
             pipe::tests::small_writes_stay_whole
-            pipe::tests::a_reader_beside_a_page_that_grows
+            pipe::tests::a_reader_beside_a_copy_into_the_last_page
             pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
