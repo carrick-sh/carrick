@@ -147,7 +147,7 @@ pub const EXCEPTIONS: &[Exception] = &[
         name: "fstat",
         call: both(5, 80),
         why: "fstat: the standard library asks how long a file is, only to have enough room",
-        whose: Cases(&["epollforkeventfd", "etchostnamefile"]),
+        whose: Cases(&["etchostnamefile"]),
     },
     Exception {
         name: "futex",
@@ -237,6 +237,7 @@ pub const EXCEPTIONS: &[Exception] = &[
         whose: Cases(&[
             "epolletchildhup",
             "epolletmanyhup",
+            "epollforkeventfd",
             "epollstopcont",
             "epollzoneeintr",
             "forkcowwaitoutput",
