@@ -805,7 +805,7 @@ fn leave_kernel(cx: &mut Cx) {
 - **`sched_yield`** goes behind everyone ready in its band (#4002).
 - **Placement:** the last CPU if idle, else any idle CPU the affinity allows, else the last CPU.
 - **Stealing:** a CPU about to go idle looks through the other queues once. At the end of a slice, a CPU with threads waiting wakes an idle one. So a wrong guess about which CPU was idle costs at most one slice.
-- **Idle:** the CPU drops the user mappings, so nobody interrupts it for a flush. It then watches its pending word for up to 5 µs before sleeping, about what a sleep adds to the next wake (measured at 4 to 8 µs on an M4). The number is a guess for risk 2 to set.
+- **Idle:** the CPU drops the user mappings, so no program's flush interrupts it. It then watches its pending word for up to 5 µs before sleeping, about what a sleep adds to the next wake (measured at 4 to 8 µs on an M4). The number is a guess for risk 2 to set.
 
 *Rejected:* one global run queue, a lock every CPU would fight over; and strict round-robin, which can't express `nice`.
 
@@ -1037,7 +1037,7 @@ I read `machine.md` (16:15), `host.md` (16:11), `reuse.md` (16:09) and `lessons.
 | K5 | A faulting user copy returns to the core, which repairs and tries again | **Refused.** Rule, reason and deciding measurement in 6.4 |
 | K6 | A space is destroyed only when no CPU has it active | **Met.** The CPU holds a `Ref` |
 | K7 | System-call registers, signal frames and vDSO live in a personality-and-CPU crate | **Met,** one such crate per personality and CPU |
-| K8 | Kernel mappings fixed after boot, except added stack slots | **Met** |
+| K8 | Kernel mappings fixed after boot, except stack slots | **Met** |
 | §2 | Move the alarm only to make it earlier; hand out frames densely; the core picks the idle poll | **Met:** 5 µs to start |
 | §3 | A thread that faults in the copy-on-write gap waits for the space's lock | **Changed.** It waits on the page's slot, so other pages aren't held up |
 | §3 | Out of address-space ids is "try again" from fork | **Changed.** Fork waits while dead spaces are being cleared. EAGAIN only if 65,535 are alive |

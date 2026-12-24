@@ -520,7 +520,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
         // So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
-        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 | Call::Pipe | Call::Pipe2 => {
+        Call::Fstat
+        | Call::Poll
+        | Call::Ppoll
+        | Call::Wait4
+        | Call::Waitid
+        | Call::Pipe
+        | Call::Pipe2 => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -529,13 +535,14 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It came without a path, so it can't become anything.
         Call::Execve => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
+        // Its own children are in its group too, and it waits for each of them by its number or for all.
+        Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
         Call::SchedYield => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
         // Nobody has written these.
-        Call::Waitid
-        | Call::Umask
+        Call::Umask
         | Call::Brk
         | Call::Mmap
         | Call::Munmap
