@@ -41,6 +41,8 @@ pub struct Kvm {
     features: u32,
     /// Transient `KVM_EXIT_FAIL_ENTRY` (reason 7) refusals seen across all CPUs of this machine.
     pub(crate) entry_refusals: AtomicU64,
+    /// How often a CPU's thread went to another host CPU because of them.
+    pub(crate) entry_moves: AtomicU64,
     /// Every other return of `KVM_RUN`, on all of them.
     pub(crate) exits: AtomicU64,
 }
@@ -150,6 +152,7 @@ impl Backend for Kvm {
             model,
             features,
             entry_refusals: AtomicU64::new(0),
+            entry_moves: AtomicU64::new(0),
             exits: AtomicU64::new(0),
         };
         // SAFETY: `Kvm` keeps the RAM as long as the machine.
@@ -197,6 +200,9 @@ impl Backend for Kvm {
     }
     fn entry_refusals(&self) -> u64 {
         self.entry_refusals.load(Relaxed)
+    }
+    fn entry_moves(&self) -> u64 {
+        self.entry_moves.load(Relaxed)
     }
     fn exits(&self) -> u64 {
         self.exits.load(Relaxed)

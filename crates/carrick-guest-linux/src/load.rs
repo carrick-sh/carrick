@@ -16,7 +16,7 @@ pub struct Start {
 
 /// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
 /// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
-const ROOM: usize = 32 * PAGE;
+pub const ROOM: usize = 32 * PAGE;
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;

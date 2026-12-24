@@ -28,6 +28,7 @@ pub struct System {
     file: Vec<u8>,
 }
 impl System {
+    /// `bytes` is the whole file. Nobody looks at it before a machine starts, and a bad one is [`Error::BadKernel`] then.
     pub fn from_kernel_file(bytes: Vec<u8>) -> System {
         System { file: bytes }
     }
@@ -54,6 +55,7 @@ impl Machine {
     pub fn new(system: System, within: Duration) -> Result<Machine, Error> {
         Machine::builder(system).start(within)
     }
+    /// The same machine, to be changed before it starts.
     pub fn builder(system: System) -> Builder {
         Builder {
             system,
@@ -273,7 +275,9 @@ pub struct LaunchSpec {
     pub personality: PersonalityName,
     /// Only the personality can read it.
     pub payload: Vec<u8>,
+    /// Its descriptor 1, if it is a Linux program.
     pub stdout: Stdio,
+    /// Its descriptor 2.
     pub stderr: Stdio,
 }
 impl LaunchSpec {
@@ -294,7 +298,10 @@ pub enum Stdio {
     Null,
     /// Into [`Output`]. The first `most` bytes stay in this process's memory until somebody asks. If the
     /// program goes on, it finds that nobody reads any more, as from a pipe that was closed.
-    Captured { most: usize },
+    Captured {
+        /// In bytes. The output and the errors of a program each have so much for themselves.
+        most: usize,
+    },
     /// Into a pipe, for [`Running::take_stdout`] and [`Running::take_stderr`]. While it is full, the program waits
     /// for whoever reads it. So read it before you [`wait`](Running::wait) for the program, or let
     /// [`Running::wait_with_output`] do both.
@@ -410,13 +417,17 @@ impl Drop for Running {
 /// no bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
+    /// Whether it ended by itself, and with which code.
     pub end: End,
+    /// Empty, and not `cut`, if it went to [`Stdio::Null`] or [`Stdio::Inherit`].
     pub stdout: Kept,
+    /// The same for its standard error.
     pub stderr: Kept,
 }
 /// What a program wrote, from its first byte on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Kept {
+    /// As the program wrote them. Nobody has looked whether they are text.
     pub bytes: Vec<u8>,
     /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this process had
     /// no memory left, or a [`Stdio::Piped`] was full when the program was killed or the machine stopped. If you have
@@ -437,6 +448,8 @@ pub struct Counts {
     pub exits: u64,
 }
 
+/// Why something couldn't be done. After [`Error::Kernel`] and [`Error::Stopped`] the machine is gone for good. With the
+/// others that come from a running machine, it goes on.
 #[derive(Debug)]
 pub enum Error {
     /// This host has none that we know, or it is switched off.
@@ -451,15 +464,24 @@ pub enum Error {
     /// Somebody in this process handles the signal that KVM needs to stop a CPU.
     SignalInUse(i32),
     /// No machine can have so much memory here. This is the most.
-    TooMuchMemory { most: u64 },
+    TooMuchMemory {
+        /// In bytes, for [`Builder::memory`].
+        most: u64,
+    },
     /// This kernel can't start in so little memory, with so many CPUs. This is the least.
-    TooLittleMemory { least: u64 },
+    TooLittleMemory {
+        /// In bytes, for [`Builder::memory`].
+        least: u64,
+    },
     /// Its hypervisor can't do something that we need.
     HostLacks(&'static str),
     /// This isn't a kernel file, or not one for us.
     BadKernel(BadKernel),
     /// The kernel takes no payload that is longer than this.
-    TooBig { most: usize },
+    TooBig {
+        /// In bytes. For a Linux program, that is its file, its arguments and its environment together.
+        most: usize,
+    },
     /// The program never ran.
     NotStarted(StartError),
     /// The machine is broken, and everything in it is gone. This is all that is left of it.

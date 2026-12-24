@@ -135,6 +135,10 @@ impl Backend for FakeVm {
         0
     }
 
+    fn entry_moves(&self) -> u64 {
+        0
+    }
+
     fn exits(&self) -> u64 {
         0
     }

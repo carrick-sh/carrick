@@ -19,6 +19,7 @@
 //! From `crates/carrick-image` and `crates/carrick-spec` of the old carrick, at 0dca8939e7.
 #![deny(clippy::todo)]
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod digest;
 mod error;
@@ -76,11 +77,19 @@ impl Default for Limits {
 #[non_exhaustive]
 pub enum Step<'a> {
     /// There is a file for this, and nothing in it yet.
-    Begins { what: What<'a>, size: u64 },
+    Begins {
+        /// What is on its way.
+        what: What<'a>,
+        /// How many bytes it will have.
+        size: u64,
+    },
     /// So many of its bytes are there. It may come more than once with the same number.
     Has {
+        /// What is on its way.
         what: What<'a>,
+        /// How many bytes are there, from its beginning.
         bytes: u64,
+        /// How many it will have.
         size: u64,
     },
     /// All of it is there, on the disk, and it is what it should be. Nobody can find it yet.

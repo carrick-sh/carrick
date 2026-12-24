@@ -3,10 +3,14 @@
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Host, Step},
-    hosted::{EXITED, PAGE, Slow, boot_linux, launch_as, linux_payload, stop},
+    hosted::{EXITED, PAGE, Slow, boot_linux, launch_as, linux_payload, stop, with_a_third},
+    programs::WRITTEN,
 };
-use carrick_linux_abi::{Answer, Errno, Feature, Features, LINUX, x86_64};
+use carrick_linux_abi::{Answer, Call, Errno, Feature, Features, LINUX, x86_64};
 use carrick_wire::{Count, News, StartError, Writer};
+
+/// All that `fork` asks of `clone`: a signal when the child ends.
+const SIGCHLD: u64 = 17;
 
 fn payload(features: Features, steps: &[Step]) -> Vec<u8> {
     linux_payload(features, steps, 0)
@@ -69,12 +73,40 @@ fn a_call_that_is_off_is_no_gap() {
         stop(host)
     })
 }
+/// Whatever is on the list of calls that work does something. Without this, a name on that list and in `docs/linux.md`
+/// would be enough. Most of them get a senseless first argument, and only find that out.
+#[test]
+fn a_call_that_works_is_no_gap() {
+    alone("a_call_that_works_is_no_gap", || {
+        let mut host = boot_linux(2);
+        let end = Step::Call([x86_64::SYS_EXIT_GROUP.into(), 0, 0]);
+        // `exit_group` is in every program anyway.
+        for (job, call) in (1..).zip(WRITTEN.iter().filter(|call| **call != Call::ExitGroup)) {
+            let (n, _) = x86_64::CALLS
+                .iter()
+                .find(|(_, one)| one == call)
+                .expect("x86-64 has all of them");
+            let first = if *call == Call::Exit {
+                0
+            } else if *call == Call::Clone {
+                SIGCHLD
+            } else if *call == Call::Ppoll {
+                // A bad place for the time, or it would have to wait, and nobody has written that.
+                with_a_third(u32::MAX, 1)
+            } else {
+                u32::MAX.into()
+            };
+            let steps = [Step::Call([(*n).into(), first, 0]), end];
+            let gaps = missing(&mut host, job, Features::default(), &steps);
+            assert_eq!(gaps, 0, "nobody has written {call:?}");
+        }
+        stop(host)
+    })
+}
 /// It asks for the same calls as its parent, which waits for it. If it had a feature that its parent hasn't, its calls would
 /// be gaps.
 #[test]
 fn a_child_has_its_parents_features() {
-    /// All that `fork` asks of `clone`: a signal when the child ends.
-    const SIGCHLD: u64 = 17;
     alone("a_child_has_its_parents_features", || {
         let mut host = boot_linux(2);
         let mut steps = asks_for(all_calls());

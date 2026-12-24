@@ -27,6 +27,7 @@
 //! # }
 //! ```
 #![deny(clippy::todo)]
+#![deny(missing_docs)]
 
 mod api;
 mod backend;

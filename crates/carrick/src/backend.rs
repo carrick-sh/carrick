@@ -98,6 +98,9 @@ mod here {
         fn entry_refusals(&self) -> u64 {
             match *self {}
         }
+        fn entry_moves(&self) -> u64 {
+            match *self {}
+        }
         fn exits(&self) -> u64 {
             match *self {}
         }
