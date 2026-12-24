@@ -799,3 +799,37 @@ impl Writer {
         self.0
     }
 }
+
+/// Counts what a handler hears, for this process and its children.
+#[derive(Clone, Copy)]
+pub struct Counts(Together);
+static COUNTS: AtomicUsize = AtomicUsize::new(0);
+impl Counts {
+    #[track_caller]
+    pub fn new() -> Counts {
+        let counts = Together::new();
+        COUNTS.store(&raw const *counts.0 as usize, Ordering::SeqCst);
+        Counts(counts)
+    }
+    /// The handler that counts.
+    pub fn action(self, flags: u64) -> Action {
+        extern "C" fn count(_: i32) {
+            // SAFETY: `new` has put it there, and its page never goes away.
+            unsafe { &*(COUNTS.load(Ordering::SeqCst) as *const AtomicUsize) }
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Action {
+            handler: count as *const () as u64,
+            flags: flags | SA_RESTORER,
+            ..Action::heard(0)
+        }
+    }
+    /// Comes back when the handler has run so often since now.
+    #[track_caller]
+    pub fn wait_for_more(self, more: usize) {
+        let enough = self.0.get() + more;
+        while self.0.get() < enough {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+}
