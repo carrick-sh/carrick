@@ -291,7 +291,8 @@ fn no_memory_for_a_child() {
                     assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }
             }
-            assert_eq!(failed, 4, "places where a family needs memory");
+            // Its actions for signals, two pieces for its place with its parent, one for its number, and itself.
+            assert_eq!(failed, 5, "places where a family needs memory");
         })
     })
 }

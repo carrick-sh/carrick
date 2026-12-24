@@ -94,6 +94,7 @@ impl Work {
     }
 }
 /// It forks, and both write to a page that they had together. As the first process of its container, and in a child of that.
+/// There nobody has touched the page before the first fork, so the child gets a new one, and nothing is copied for it.
 ///
 /// Each time that costs exactly the same. If a change makes it cost something else, the numbers here change with it, and
 /// whoever reads that change sees it.
@@ -102,13 +103,13 @@ fn the_first_child() {
     let first = |alone| Work {
         calls: 7,
         pages_copied: 2,
-        frames: 106,
+        frames: 65,
         alone,
     };
     let second = |alone| Work {
         calls: 10,
-        pages_copied: 4,
-        frames: 120,
+        pages_copied: 3,
+        frames: 77,
         alone,
     };
     let hosts = |faults, flushes| Alone {
@@ -122,7 +123,7 @@ fn the_first_child() {
             let cpus = 1 + round % 2;
             let alone = |faults, flushes| (cpus == 1).then(|| hosts(faults, flushes));
             for (name, work) in [
-                ("first_child", first(alone(5, 4))),
+                ("first_child", first(alone(6, 4))),
                 ("first_child-child", second(alone(10, 6))),
             ] {
                 let counts = as_on_linux(cpus, case(name));

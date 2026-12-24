@@ -78,8 +78,8 @@ static FILE: LazyLock<Vec<u8>> = LazyLock::new(|| {
 const X86: bool = cfg!(target_arch = "x86_64");
 const WRITE: u64 = if X86 { 1 } else { 64 };
 const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
-const GETRANDOM: u64 = if X86 { 318 } else { 278 };
 const WAIT4: u64 = if X86 { 61 } else { 260 };
+const GETRANDOM: u64 = if X86 { 318 } else { 278 };
 /// How long the program's own buffer is, and where it ends. Behind it there is a hole. No stream holds as much, so
 /// whoever writes all of it waits for the host in between.
 const LEN: u64 = 20 * PAGE as u64;
@@ -561,22 +561,28 @@ fn random_bytes_of_any_kind() {
     });
     everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
 }
-/// arch_prctl(2), which arm64 hasn't got. What a program has set it reads back, and writes it out. And the CPU goes by it,
-/// each segment by its own.
-#[test]
 #[cfg(target_arch = "x86_64")]
-fn a_program_sets_its_thread_pointers() {
-    const SET_GS: u64 = 0x1001;
-    const SET_FS: u64 = 0x1002;
-    const GET_FS: u64 = 0x1003;
-    const GET_GS: u64 = 0x1004;
-    let here = *END - 8;
-    let ask = |code, at| Call {
+const SET_GS: u64 = 0x1001;
+#[cfg(target_arch = "x86_64")]
+const SET_FS: u64 = 0x1002;
+/// arch_prctl(2), which arm64 hasn't got.
+#[cfg(target_arch = "x86_64")]
+fn arch_prctl(code: u64, at: u64) -> Call {
+    Call {
         n: 158,
         fd: code,
         at,
         len: 0,
-    };
+    }
+}
+/// What a program has set it reads back, and writes it out. And the CPU goes by it, each segment by its own.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_program_sets_its_thread_pointers() {
+    const GET_FS: u64 = 0x1003;
+    const GET_GS: u64 = 0x1004;
+    let here = *END - 8;
+    let ask = arch_prctl;
     let top = carrick_arch::UserVa::END;
     let mut calls = Vec::new();
     let mut said = Vec::new();
@@ -598,7 +604,7 @@ fn a_program_sets_its_thread_pointers() {
         calls.push((ask(1 << 32 | set, 0x5000 + set), 0));
         now[which] = 0x5000 + set;
         // Nothing of the kernel's, and then it stays as it was.
-        calls.extend([top, 1 << 47, 1 << 63, u64::MAX].map(|to| (ask(set, to), EPERM)));
+        calls.extend([1 << 63, u64::MAX].map(|to| (ask(set, to), EPERM)));
         look(&mut calls, &now);
     }
     for code in [0, 1, 0x1000, 0x1005, 0x1_0000_0000, u64::MAX] {
@@ -622,6 +628,26 @@ fn a_program_sets_its_thread_pointers() {
             ..Case::asks(through)
         },
     ]);
+}
+/// Our user half ends a page below 2^47. Linux's ends there too, unless the CPU has five levels of page tables: then it's
+/// much larger, and a thread pointer may be there. A program of ours has nothing to put one there for.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn no_thread_pointer_is_behind_the_user_half() {
+    let top = carrick_arch::UserVa::END;
+    let all = |answer| {
+        let places = [SET_FS, SET_GS].map(|set| [top, 1 << 47].map(|to| arch_prctl(set, to)));
+        let calls = places.into_iter().flatten().map(|call| (call, answer));
+        Case::into_nothing(&calls.collect::<Vec<_>>())
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let got = natively::command(&all(0)).output().expect("Linux runs it");
+        let got = String::from_utf8(got.stderr).expect("numbers");
+        let either = [EPERM, 0].map(|answer| all(answer).err);
+        assert!(either.contains(&got), "Linux's answers: {got:?}");
+    }
+    carrick::check(vec![all(EPERM)]);
 }
 /// It asks for so many random bytes in front of others, and then writes all of them out.
 const RANDOM: usize = 5000;
@@ -1276,9 +1302,9 @@ mod on_carrick {
         Named::Fcntl,
         Named::Poll,
         Named::Ppoll,
+        Named::Exit,
         Named::Getrandom,
         Named::ArchPrctl,
-        Named::Exit,
         Named::ExitGroup,
         Named::Clone,
         Named::Fork,

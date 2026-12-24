@@ -28,13 +28,13 @@ pub trait LinuxRegs: UserRegs {
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
-    /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
-    fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
     /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
     /// clone(2).
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
     /// Where the program's stack is now. It can be any number.
     fn sp(&self) -> Word;
+    /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
+    fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
 }
 /// One of a program's segment bases, in its CPU's own state.
 pub struct Base<'a>(&'a mut u64);
@@ -75,6 +75,12 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.rsp = top
+        }
+        Ok(())
+    }
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
         let swapped = carrick_wire::wrong!(FsAndGsAreSwapped);
         Some(Base(match which {
@@ -82,12 +88,6 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
             SegmentBase::Gs if swapped => &mut extra.fs_base,
             SegmentBase::Fs | SegmentBase::Gs => &mut extra.gs_base,
         }))
-    }
-    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
-        if let Some(top) = stack.top() {
-            self.rsp = top
-        }
-        Ok(())
     }
     fn sp(&self) -> Word {
         Word::from(self.rsp)
@@ -118,9 +118,6 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
     }
-    fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
-        None
-    }
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
         if let Some(top) = stack.top() {
             if !top.is_multiple_of(16) {
@@ -129,6 +126,9 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
             self.sp = top
         }
         Ok(())
+    }
+    fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
+        None
     }
     fn sp(&self) -> Word {
         Word::from(self.sp)

@@ -56,12 +56,12 @@ impl LinuxRegs for FakeRegs {
     fn sp(&self) -> Word {
         Word::from(self.sp)
     }
+    fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
+        unreachable!("no program here forks")
+    }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
-    }
-    fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
-        unreachable!("no program here forks")
     }
 }
 fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {

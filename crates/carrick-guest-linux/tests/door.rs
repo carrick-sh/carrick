@@ -104,7 +104,7 @@ const SLICE: [&str; 3] = [
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
      rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
-    "fork pipe tkill get_robust_list close_range rseq",
+    "fork pipe tkill tgkill rt_sigpending get_robust_list close_range rseq",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];

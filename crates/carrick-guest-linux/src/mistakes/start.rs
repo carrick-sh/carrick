@@ -1,8 +1,10 @@
 //! What can go wrong in `start.rs`, and who notices.
 carrick_wire::mistakes! {
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
-    ABadPointerIsForgotten => ["carrick-ladder a_program_sets_its_thread_pointers"
-        says "carrick's answers to"] only_on "x86_64";
+    ABadPointerIsForgotten => [
+        "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",
+        "carrick-ladder no_thread_pointer_is_behind_the_user_half" says "carrick's answers to"]
+        only_on "x86_64";
     /// A long `getrandom` gives the same bytes again and again.
     EveryPieceIsTheSame => ["carrick-ladder on_carrick::a_buffer_full_of_random_bytes"
         says "the same 16 bytes twice"];
@@ -11,4 +13,6 @@ carrick_wire::mistakes! {
     /// A program sets a limit, nobody holds it, and nobody hears of that.
     ALimitThatNobodyHolds => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "carrick's answers to"];
+    /// A long `getrandom` keeps its CPU to the end. So others wait, and it hears of a kill only then.
+    RandomNeverBreathes => ["carrick-ladder a_kill_ends_a_long_getrandom" says "it went on to the end"];
 }
