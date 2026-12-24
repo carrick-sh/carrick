@@ -316,7 +316,6 @@ impl Drop for SoftCpu {
     fn drop(&mut self) {
         let id = self.seat.id();
         self.vm.kicks[id.0 as usize].stop_listening();
-        eprintln!("TRIAL {}", carrick_soft::sync::said());
         self.vm.shared.interrupts.door(id).leave();
     }
 }

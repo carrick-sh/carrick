@@ -34,7 +34,7 @@ fn the_last_one_keeps_the_page() {
 }
 #[test]
 fn a_right_never_opens_a_shared_page() {
-    passes("a_right_never_opens_a_shared_page", 1_000);
+    passes("a_right_never_opens_a_shared_page", 5_000);
 }
 #[test]
 fn a_child_opens_what_it_never_touched() {
@@ -46,7 +46,7 @@ fn a_cut_mapping_forks_its_pages_once() {
 }
 #[test]
 fn a_fork_gives_back_every_frame() {
-    passes("a_fork_gives_back_every_frame", 200);
+    passes("a_fork_gives_back_every_frame", 1_000);
 }
 #[test]
 fn a_child_writes_from_a_page_it_never_touched() {
