@@ -373,8 +373,11 @@ fn goes_through_on(
     places: &[u64],
 ) -> (Vec<(u32, News)>, u64) {
     let mut one = OneByOne::on(host);
-    let (_, unwritten) = one.goes_through(&family, begins, places);
-    stop(one.host);
+    let (last, unwritten) = one.goes_through(&family, begins, places);
+    // With a program that never ends the machine wouldn't stop. Whoever gets the news says what is wrong.
+    if let News::Ended(_) = last {
+        stop(one.host)
+    }
     (one.slow.news, unwritten)
 }
 /// Two children have ended before their parent waits for any. It gets the one that it made first, though that one ended last:

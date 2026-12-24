@@ -56,7 +56,7 @@ carrick_wire::mistakes! {
     /// Somebody writes where nobody reads, and gets EPIPE but no SIGPIPE.
     NobodyHearsOfABrokenPipe => [
         "carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended",
-        "carrick-ladder a_writer_hears_how_much_went_in" says "by default"];
+        "carrick-ladder a_writer_hears_how_much_went_in" says "it holds SIGPIPE back"];
     /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
     AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
         says "handlers were counted"];
