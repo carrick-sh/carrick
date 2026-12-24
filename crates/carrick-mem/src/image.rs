@@ -27,10 +27,12 @@ pub struct ImageBytes {
 impl ImageBytes {
     /// `None` unless it is whole blocks of 2 MiB in the area that the boot record keeps for images.
     ///
-    /// Only the control thread calls it, with what the host has sent. The host maps an image before it says where.
-    ///
     /// Bare: a count of bytes, as the host has sent it.
-    pub fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes> {
+    ///
+    /// # Safety
+    /// If all of it is in that area, the host has mapped an image there. A [`Command`](carrick_wire::Command) that names an
+    /// image says so, and nobody else knows.
+    pub unsafe fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes> {
         let Range { start, end } = &S::memory().images;
         let inside = *start <= at && at.0.checked_add(len)? <= end.0;
         let whole = at.0.is_multiple_of(BLOCK) && len.is_multiple_of(BLOCK) && len > 0;
@@ -43,7 +45,7 @@ impl ImageBytes {
             clippy::disallowed_methods,
             reason = "an image is bytes, and nothing else says how many"
         )]
-        // SAFETY: the host has mapped a file there, and neighbours are neighbours in the window too. Nobody writes to it:
+        // SAFETY: the caller says that the host has mapped a file there, and neighbours are neighbours in the window too. Nobody writes to it:
         // the machine can't, and on the host nobody may (`ImageFile` in `carrick-machine`). It stays for as long as the
         // machine.
         let all = unsafe { slice::from_raw_parts(all, index(len)) };

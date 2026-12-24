@@ -534,7 +534,7 @@ fn first_file(image: &ImageBytes) -> Option<&'static [u8]> {
     (0..root.len()).find_map(|place| {
         let name: PackedName = record(image, tables.name(root.name(place)?)?)?;
         match what(name.node())? {
-            What::File(bytes) => image.piece(bytes),
+            What::File(bytes) => image.piece(bytes.piece()),
             What::Folder(_) | What::Link(_) | What::Special => None,
         }
     })

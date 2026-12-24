@@ -176,7 +176,11 @@ fn try_to_launch<S: Sys>(
 ) -> Result<Ref<Process<S>>, StartError> {
     let image = match (command.image, command.image_len) {
         (0, 0) => None,
-        (first, len) => Some(must(ImageBytes::new::<S>(Gpa(first), len), SENSELESS)),
+        (first, len) => {
+            // SAFETY: the host maps an image before it sends a command that names it.
+            let image = unsafe { ImageBytes::new::<S>(Gpa(first), len) };
+            Some(must(image, SENSELESS))
+        }
     };
     let payload = payload?.share(at)?;
     open(at, kernel, command.stdio, stdio)?;

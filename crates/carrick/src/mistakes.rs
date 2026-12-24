@@ -171,6 +171,8 @@ carrick_wire::mistakes! {
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"] only_waits 0;
     /// Each launch maps its image once more. With enough programs, the machine has no room for images any more.
     AnImageIsMappedTwice => ["carrick api::tests::one_image_is_mapped_once" says "the same image is there twice"];
+    /// Somebody has changed a file that the machine has mapped, and the next program starts from it all the same.
+    ALongerFileIsTheSame => ["carrick api::tests::a_file_that_has_changed_is_an_error" says "it has another length, and is taken"];
     /// The kernel hears of an image that isn't there yet, and a program looks into it.
     TheCommandGoesFirst => ["carrick-ladder a_program_reads_its_image" says "where there is nothing"] only_on "x86_64";
     /// Half of a machine's seed is always zero.
