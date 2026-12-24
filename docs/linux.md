@@ -118,7 +118,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `kill`, `rseq`, `sched_yield`, `tkill`, `waitid`
+- On both CPUs: `rseq`
 
 ## Features that you can switch off
 

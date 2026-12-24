@@ -90,6 +90,9 @@ fn a_call_that_works_is_no_gap() {
                 0
             } else if *call == Call::Clone {
                 SIGCHLD
+            } else if *call == Call::Prctl {
+                // `PR_GET_DUMPABLE`. Most of the other options are gaps.
+                3
             } else if *call == Call::Ppoll {
                 // A bad place for the time, or it would have to wait, and nobody has written that.
                 with_a_third(u32::MAX, 1)
