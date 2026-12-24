@@ -6,13 +6,14 @@ use crate::{
     RoomForNames,
     args::not_copied,
     arguments,
+    attributes::kind_of,
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     paths::early,
 };
-use carrick_files::{FileEnd, Kind, Listed, Mark, Node};
+use carrick_files::{FileEnd, Listed, Mark, Node};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, EntryHead, EntryKind, Errno, Fd, Inode, Position};
+use carrick_linux_abi::{ByteCount, EntryHead, Errno, Fd, FileKind, Inode, Position};
 use carrick_mem::{AccessError, Space, Sys, Transfer};
 use carrick_sync::{At, Current, Locked, ObjectL, Top, Until};
 use carrick_wire::{sent, wrong};
@@ -42,10 +43,21 @@ pub(crate) fn getdents64<S: Sys>(
             return Err(Errno::ENOTDIR.into());
         }
     };
-    let (to, mut done) = (args.to.read(), 0);
+    let (to, mut done, mut last) = (args.to.read(), 0, None);
     loop {
-        let Stretch { bytes, end } = stretch(cx, folder, next, &to, done)?;
-        done = done.saturating_add(bytes);
+        let behind = if wrong!(EachStretchIsWrittenOverTheLast) {
+            0
+        } else {
+            done
+        };
+        let stretch = stretch(cx, folder, next, &to, behind, last)?;
+        let Stretch { bytes, end, behind } = stretch;
+        last = Some(behind);
+        done = if wrong!(OnlyTheLastStretchCounts) {
+            bytes
+        } else {
+            done.saturating_add(bytes)
+        };
         let why = match end {
             End::GoesOn if wrong!(AListNeverBreathes) => continue,
             End::GoesOn => {
@@ -71,6 +83,8 @@ struct Stretch {
     /// Bare: a count of bytes.
     bytes: usize,
     end: End,
+    /// Where the call's next one begins.
+    behind: Position,
 }
 /// Why it has no more names.
 enum End {
@@ -88,6 +102,9 @@ enum End {
 /// else has listed them meanwhile, or has gone elsewhere, and what is there now is written over them. So two processes that share
 /// a descriptor get each name once, and nobody holds anything while he copies.
 ///
+/// `last` is where the stretch before this one ended, if the call has had one. If the folder is somewhere else by now, the list ends
+/// there: whatever comes next, one answer of Linux has no name twice, and leaves none out.
+///
 /// Bare: a count of bytes.
 fn stretch<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -95,9 +112,18 @@ fn stretch<S: Sys>(
     next: &Locked<Next, ObjectL, S>,
     to: &RoomForNames,
     done: usize,
+    last: Option<Position>,
 ) -> Result<Stretch, Early> {
     loop {
         let from = next.with(&mut cx.at, |next, _| next.0);
+        if last.is_some_and(|last| last != from) && !wrong!(AListGoesOnElsewhere) {
+            let (bytes, end) = (0, End::NoMore);
+            return Ok(Stretch {
+                bytes,
+                end,
+                behind: from,
+            });
+        }
         let mut copy = Copy {
             space: &cx.space,
             to,
@@ -122,7 +148,7 @@ fn stretch<S: Sys>(
             still_there
         });
         if ours {
-            return Ok(Stretch { bytes, end });
+            return Ok(Stretch { bytes, end, behind });
         }
         if cx.breathe().is_err() {
             return Err(Early::Dying);
@@ -188,14 +214,7 @@ impl<'a> Entry<'a> {
     /// `None` if it's too long, or too far behind. Nothing that a folder has is.
     ///
     /// Bare: a file's number, and a name.
-    fn new(nr: u64, kind: Kind, name: &'a [u8], behind: Option<Position>) -> Option<Entry<'a>> {
-        let kind = match kind {
-            Kind::File => EntryKind::File,
-            Kind::Folder => EntryKind::Folder,
-            Kind::Link => EntryKind::Link,
-            // Which one, only its attributes say.
-            Kind::Special => EntryKind::Unknown,
-        };
+    fn new(nr: u64, kind: FileKind, name: &'a [u8], behind: Option<Position>) -> Option<Entry<'a>> {
         let head = EntryHead::new(Inode(nr), behind?, name.len(), kind)?;
         let behind = behind?;
         Some(Entry { head, name, behind })
@@ -213,14 +232,14 @@ fn entries<S: Sys>(
 ) -> Result<ControlFlow<End>, FileEnd> {
     const OWN: u64 = 2;
     if from == Position::START {
-        let own = Entry::new(folder.id().nr, Kind::Folder, b".", Position::new(1));
+        let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
         if let Break(end) = each(at, me, own.ok_or(FileEnd::Damaged)?) {
             return Ok(Break(end));
         }
     }
     if from.get() < OWN {
         let above = folder.parent(at, me, Until::default())?;
-        let above = Entry::new(above.id().nr, Kind::Folder, b"..", Position::new(OWN));
+        let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         if let Break(end) = each(at, me, above.ok_or(FileEnd::Damaged)?) {
             return Ok(Break(end));
         }
@@ -231,10 +250,13 @@ fn entries<S: Sys>(
             name,
             nr,
             kind,
+            owner,
             mark: Mark(mark),
         } = one;
         let behind = Position::new(OWN).and_then(|own| own.behind(mark));
-        match Entry::new(nr, kind, name.bytes(), behind) {
+        let entry =
+            kind_of(kind, &owner).and_then(|kind| Entry::new(nr, kind, name.bytes(), behind));
+        match entry {
             Some(entry) => each(at, me, entry),
             None => Break(End::File(FileEnd::Damaged)),
         }

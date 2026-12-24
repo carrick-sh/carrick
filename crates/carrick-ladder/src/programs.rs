@@ -810,7 +810,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("maps", Lacks::Everywhere),
     ("waits", Lacks::Everywhere),
     // In a child it says that it has to be process 1, and ends.
-    ("regroup", Lacks::As(Form::First)),
     ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
     ("pages", Lacks::Everywhere),

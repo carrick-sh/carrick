@@ -2,21 +2,29 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, PAGE, Texts, boot_on, call, file_with, no, program, runs_in},
+    calls::{
+        ANSWERS, DATA, ENDED, PAGE, Texts, boot_on, call, file_with, forks, no, program, runs_in,
+    },
     exec::tests::{KILLED, both_are_at, killed_at},
 };
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Step,
-    hosted::{ROOM, Slow, launch_in, linux_files, stop},
+    hosted::{self, ROOM, Slow, launch_in, linux_files, stop},
 };
 use carrick_linux::{About, Contents, Device, Image, Packer, Special, TreePath};
 use carrick_linux_abi::{
     EntryHead, Errno, Features, File, Gid, Inode, LINUX, Mode, StatX86, Uid, x86_64::*,
 };
 use carrick_wire::{Cursor, News, WallTime};
-use core::iter;
-use std::{collections::BTreeMap, format, string::String, vec, vec::Vec};
+use core::{iter, mem};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 const SET: u32 = 0;
 /// The first descriptor that a program opens.
@@ -25,6 +33,8 @@ const HEAD: usize = size_of::<EntryHead>();
 /// As the record of `whatfiles lists` has it.
 const NO_MORE: i64 = 0;
 
+/// What is in `/all` beside its files.
+const OTHERS: [&str; 7] = [".", "..", "a disk", "a folder", "a link", "a pipe", "null"];
 /// `/empty`, and `/all` with these files and one thing of each other kind.
 fn tree(files: impl Iterator<Item = String>) -> Image {
     let mut packer = Packer::new();
@@ -39,10 +49,16 @@ fn tree(files: impl Iterator<Item = String>) -> Image {
         packer.folder(&path(folder), about).expect("it's new")
     }
     let link = packer.link(&path("/all/a link"), about, b"a folder");
-    let null = Special::Characters(Device::NULL);
-    let null = packer.device(&path("/all/null"), about, null);
-    let fifo = packer.device(&path("/all/a pipe"), about, Special::Pipe);
-    link.and(null).and(fifo).expect("they are new");
+    link.expect("it's new");
+    let devices = [
+        ("/all/a disk", Special::Blocks(Device(0x800))),
+        ("/all/a pipe", Special::Pipe),
+        ("/all/null", Special::Characters(Device::NULL)),
+    ];
+    for (name, what) in devices {
+        let done = packer.device(&path(name), about, what);
+        done.expect("it's new")
+    }
     for name in files {
         let bytes = Contents::Here(Vec::new());
         let done = packer.file(&path(&format!("/all/{name}")), about, bytes);
@@ -86,7 +102,8 @@ fn entries(mut list: &[u8]) -> Vec<Entry> {
         let (one, rest) = list.split_at(len);
         let (_, name) = one.split_at(HEAD);
         let name = name.split(|byte| *byte == 0).next().expect("a name");
-        assert_eq!(len, (HEAD + name.len() + 1).next_multiple_of(8));
+        let needs = (HEAD + name.len() + 1).next_multiple_of(8);
+        assert_eq!(len, needs, "an entry is as long as its name needs");
         all.push(Entry {
             nr: field(0).take().expect("a number"),
             behind: field(8).take().expect("a place"),
@@ -143,7 +160,7 @@ fn a_list_with_each_size_of_buffer() {
         };
         assert!(nothing.is_empty(), "it goes on and on");
         let mut want: Vec<_> = of_any_length().collect();
-        want.extend([".", "..", "a folder", "a link", "a pipe", "null"].map(String::from));
+        want.extend(OTHERS.map(String::from));
         want.sort();
         let mut sorted = names(all);
         assert_eq!(sorted[..2], [".", ".."], "Linux begins with them");
@@ -176,8 +193,7 @@ fn a_list_with_each_size_of_buffer() {
     })
 }
 
-/// Its number is the one that `lstat` says, and its kind too, but for a device: Linux's file systems may leave that open, and the
-/// program then asks. Behind it a list goes on with the next one.
+/// Its number is the one that `lstat` says, and its kind too. Behind it a list goes on with the next one.
 #[test]
 fn an_entry_says_what_the_file_is() {
     alone("folders::tests::an_entry_says_what_the_file_is", || {
@@ -193,15 +209,16 @@ fn an_entry_says_what_the_file_is() {
             unreachable!("one list")
         };
         let kinds: BTreeMap<_, _> = all.iter().map(|one| (&*one.name, one.kind)).collect();
-        // `DT_UNKNOWN` and three others.
-        let [unknown, a_folder, a_file, a_link] = [0, 4, 8, 10];
+        // Such as `DT_FIFO`: the four bits of `st_mode` that say it.
+        let [a_pipe, characters, a_folder, blocks, a_file, a_link] = [1, 2, 4, 6, 8, 10];
         let want = [
             (".", a_folder),
             ("..", a_folder),
+            ("a disk", blocks),
             ("a folder", a_folder),
             ("a link", a_link),
-            ("a pipe", unknown),
-            ("null", unknown),
+            ("a pipe", a_pipe),
+            ("null", characters),
             ("one", a_file),
             ("three", a_file),
             ("two", a_file),
@@ -233,6 +250,9 @@ fn an_entry_says_what_the_file_is() {
             let mut stat = Cursor::new(stat);
             let _: Option<Device> = stat.take();
             assert_eq!(stat.take(), Some(one.nr), "the number of {}", one.name);
+            let _: Option<u64> = stat.take();
+            let Mode(mode) = stat.take().expect("its mode");
+            assert_eq!(mode >> 12, u32::from(one.kind), "the kind of {}", one.name);
             let list = entries(&list[..usize::try_from(answers[3]).expect("no error")]);
             let next: Vec<_> = next.map(|next| &*next.name).into_iter().collect();
             assert_eq!(names(&list), next, "behind {}", one.name)
@@ -291,7 +311,7 @@ fn two_processes_list_one_folder() {
         both_are_at(&host, [to, to]);
         host.let_go(to.into());
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, crate::calls::ENDED)));
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
         let lists = slow.closed[0].chunks(LEN as usize).map(entries);
         let mut all: Vec<_> = lists.flatten().map(|one| one.name).collect();
         all.sort();
@@ -300,6 +320,107 @@ fn two_processes_list_one_folder() {
         want.extend(own);
         want.sort();
         assert_eq!(all, want, "each name once");
+        stop(host)
+    })
+}
+
+/// Others get a turn after each 256 names, and the program sees nothing of it: if it has room for 3,000, or for 700 and a hole
+/// behind them, one answer has as many.
+#[test]
+fn a_long_list_is_one_answer() {
+    alone("folders::tests::a_long_list_is_one_answer", || {
+        const FILES: usize = 3000;
+        let mut host = boot_on(1);
+        let image = tree((0..FILES).map(|n| format!("{n}")));
+        let there = host.map_image(image.file());
+        let mut want: Vec<_> = (0..FILES).map(|n| format!("{n}")).collect();
+        want.extend(OTHERS.map(String::from));
+        // The order of an image, and `.` and `..` come first in that too.
+        want.sort();
+        let room = 32 * want.len() as u32;
+        let all = lists("/all", room, 2);
+        let all = runs_in(&mut host, Some(&there), 1, &all);
+        let long = want.iter().map(|name| EntryHead::whole(name.len()));
+        assert_eq!(all.1[1], long.sum::<usize>() as i64, "in one answer");
+        let all = listed(room, all);
+        assert_eq!(names(&all[0]), want);
+        assert!(all[1].is_empty(), "and then no more");
+
+        // A short name takes 24 bytes.
+        const SOME: usize = 700;
+        const LEN: usize = SOME * 24;
+        const IN_MEMORY: usize = 8 * PAGE;
+        let mut texts = Texts::default();
+        let (path, to) = (texts.at("/all"), DATA + (IN_MEMORY - LEN) as u32);
+        let times = want.len().div_ceil(SOME);
+        let steps = [
+            call(SYS_OPEN, [path, 0]),
+            call(SYS_GETDENTS64, [FOLDER, to, 1 << 20]),
+            call(SYS_WRITE, [1, to, LEN as u32]),
+            Step::Repeat {
+                back: 2,
+                times: times as u64 - 1,
+            },
+        ];
+        let program = file_with(&steps, &texts.0, IN_MEMORY);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let some = runs_in(&mut host, Some(&there), 2, &program);
+        let some = listed(LEN as u32, some);
+        let some: Vec<_> = some.iter().map(|list| names(list)).collect();
+        let want: Vec<_> = want.chunks(SOME).collect();
+        assert_eq!(some, want, "up to the hole");
+        stop(host)
+    })
+}
+
+/// A child seeks back to the beginning while its parent has 256 names and copies the next ones. So the parent's list ends there,
+/// and no answer has a name twice. The next list begins where the child went.
+#[test]
+fn a_seek_in_the_middle_ends_a_list() {
+    alone("folders::tests::a_seek_in_the_middle_ends_a_list", || {
+        const ROOM: u32 = 15 * PAGE as u32;
+        let mut host = boot_on(2);
+        let image = tree((0..600).map(|n| format!("{n}")));
+        let there = host.map_image(image.file());
+        let mut texts = Texts::default();
+        let (path, gate) = (texts.at("/all"), DATA + 1024);
+        let to = DATA + PAGE as u32;
+        let list = call(SYS_GETDENTS64, [FOLDER, to, ROOM]);
+        let mut steps = vec![call(SYS_OPEN, [path, 0])];
+        steps.extend(forks(
+            &[Step::Load(gate.into()), call(SYS_LSEEK, [FOLDER, 0, SET])],
+            &[
+                list,
+                call(SYS_WRITE, [1, to, ROOM]),
+                call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+                call(SYS_GETDENTS64, [FOLDER, to, 24]),
+                call(SYS_WRITE, [1, to, 24]),
+            ],
+        ));
+        let program = file_with(&steps, &texts.0, 17 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        // 256 names take 6 KiB.
+        let second = to + 2 * PAGE as u32;
+        host.hold(gate.into());
+        host.hold(second.into());
+        let mut slow = Slow::new(hosted::ROOM);
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [gate, second]);
+        host.let_go(gate.into());
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(second.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        let answers = mem::take(&mut *ANSWERS.lock().expect("nobody has failed"));
+        let first = answers.iter().max_by_key(|n| **n % i64::from(ROOM));
+        let first = usize::try_from(*first.expect("a list")).expect("no error");
+        let (list, next) = slow.closed[0].split_at(ROOM as usize);
+        let list = entries(&list[..first]);
+        let once: BTreeSet<_> = names(&list).into_iter().collect();
+        assert_eq!(once.len(), list.len(), "a name twice in one answer");
+        assert_eq!(list.len(), 256, "what it had before the seek");
+        assert_eq!(names(&entries(next)), ["."]);
         stop(host)
     })
 }
@@ -323,7 +444,7 @@ fn a_long_list_is_killed() {
 }
 
 /// What Linux 6.12.115 said to `whatfiles lists`: a program with too little room, or a hole where the names go, or something that
-/// isn't a folder.
+/// isn't a folder. The lengths of 2^31 and more are beside Linux in `tests/linux.rs`.
 #[test]
 fn linux_said_it_of_each_mistake() {
     alone("folders::tests::linux_said_it_of_each_mistake", || {
@@ -358,6 +479,9 @@ fn linux_said_it_of_each_mistake() {
             ("room for 0", list(to, 0), invalid),
             ("room for 1", list(to, 1), invalid),
             ("room for 23", list(to, 23), invalid),
+            // Its length is an `int`.
+            ("room for 2^31", list(to, 1 << 31), invalid),
+            ("room for less than 0", list(to, u32::MAX), invalid),
             ("no place", list(hole, 1000), fault),
             ("no place and no room", list(hole, 23), invalid),
             ("one may only read there", list(CODE, 1000), fault),
@@ -365,6 +489,7 @@ fn linux_said_it_of_each_mistake() {
             ("and it goes on", list(to, 1000), 24),
             ("at the end", list(to, 1000), NO_MORE),
             ("without room", list(to, 0), NO_MORE),
+            ("with less than that", list(to, u32::MAX), NO_MORE),
             ("without a place", list(hole, 1000), NO_MORE),
             ("back again", begin, 0),
             ("a hole behind both", list(hole - 48, 1000), 48),
