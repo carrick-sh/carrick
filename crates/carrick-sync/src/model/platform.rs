@@ -1,6 +1,8 @@
 //! A machine for the model. Each loom thread is a CPU with one kernel thread on it: when that sleeps,
 //! its CPU is idle.
-use crate::{At, Clock, Drain, DrainList, Errand, Keep, MaySleep, Platform, State, Ticks, *};
+//!
+//! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
+use super::{queues, sync::*};
 use carrick_wire::CpuId;
 use loom::{
     cell::UnsafeCell,
@@ -93,8 +95,8 @@ pub fn no_lock_is_held(what: &str) {
 /// `saved` stands for the registers. Whoever queues the thread reads them. The flags are loom's,
 /// because `queue` and `nudge` promise more than that somebody comes: he sees what we did before.
 pub struct Seat {
-    saved: UnsafeCell<Option<Thread>>,
-    queued: AtomicBool,
+    pub(super) saved: UnsafeCell<Option<Thread>>,
+    pub(super) queued: AtomicBool,
     /// Another thread may run between the gate's lock opening and `queue`.
     run_queue: AtomicUsize,
     /// Each CPU, for this thread's sake. An interrupt that comes to another than the thread's helps nobody.
@@ -226,8 +228,7 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         let thread = seat.saved.with(|s| unsafe { (*s).clone() });
         let thread = thread.expect("I5: queued before its registers were saved");
         // From here on it may run, and save them again.
-        let before = order!(SeqCst, QueueCarriesNothing);
-        assert!(!seat.queued.swap(true, before), "I5: queued twice");
+        assert!(!seat.queued.swap(true, queues()), "I5: queued twice");
         thread.unpark();
         // It may run, and wait again, before we go on.
         seat.run_queue.fetch_add(1, AcqRel);

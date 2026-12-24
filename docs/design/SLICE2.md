@@ -829,7 +829,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
 | **25** | Process 1 ends as another parent leaves it an orphan | The orphan goes to process 1 while that one can still give it on, or it belongs to nobody. Its number comes back either way | In every order of the holds: `two_that_leave_at_once`. Planted: `LeavesAfterItsLastLook`, which leaves in a hold of its own after the last look. Fake: `a_crowd_that_forks_is_killed` meets it only now and then |
 
-**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
+**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit` and `end` over loom's platform, and later the family code too, with small numbers: three processes, one fork, one exit, one kill. It is `carrick-kernel/src/model/`, and has 9 and 10. The shipped code needed no trait for that: the model gives it a small CPU and a scheduler, and `carrick-mem`'s own memory. *14 needs Linux's family,* which is in a crate that the model can't use, because that one builds on the kernel. Until 14 is there, the model has a small family of its own, `model/family.rs`, and what that notices says nothing about Linux's. With 14 comes the shipped `family.rs`, compiled into the model by its path, as `carrick-sync`'s loom machine is already.
 
 ### 5.1 Which locks are held together
 
@@ -866,7 +866,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 2. **2.4 may be too large.** It has a loader, a first stack and a dozen calls. If it doesn't stay whole and small in review, the calls split from the loading.
 3. **Whether a fork can meet the target of twice Docker's time.** Nothing has been measured. `rewrite` pays a fault, a flush, a copy and four short holds of the kernel lock for each page *(inferred)*.
 4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. None of the listed programs does that, but `storm` mustn't either.
-5. **`families` as a model.** I haven't checked how many orders three processes have, or whether that ends within a pull request's time limit.
+5. **`families` as a model of an exit.** A fork beside a kill or a container's end has a few dozen orders, or some thousands with three CPUs, and all of 9 and 10 takes seconds. A whole exit takes the one kernel lock dozens of times, mostly to give memory back. So two exits side by side, as in 14, have far too many orders to try each. They need a limit on forced switches, and that should be a small one.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.
 8. **What Linux does with process 1** had the most open points: its own SIGPIPE, SIGABRT, a fault, and whether Docker waits for its children. 2.0's table has the answers.
