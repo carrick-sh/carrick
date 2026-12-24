@@ -10,10 +10,12 @@ struct Link {
     seal: usize,
 }
 impl Link {
+    /// Memory that is all poison has no whole link. So a piece that has left its list isn't taken for one that is there.
+    ///
     /// Bare: a sum over the two links, only to compare with another.
     fn seal(&self) -> usize {
         let at = |link: Option<NonNull<Link>>| link.map_or(0, |link| link.addr().get());
-        at(self.next) ^ at(self.before).rotate_left(32) ^ POISON
+        at(self.next) ^ at(self.before).rotate_left(32) ^ !POISON
     }
     fn is_whole(&self) -> bool {
         self.seal == self.seal()

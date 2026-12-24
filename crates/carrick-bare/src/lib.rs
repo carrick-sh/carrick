@@ -105,6 +105,10 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Fatal,
     },
     TestSpec {
+        name: "a_stack_that_has_gone_is_named",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
         name: "user_access_before_any_space_is_refused",
         rule: TestRule::Done(CountRule::EachCpu),
     },
@@ -114,6 +118,10 @@ pub const TESTS: &[TestSpec] = &[
     },
     TestSpec {
         name: "concurrent_map_stack_loses_no_table",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "a_stack_takes_anothers_place",
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {

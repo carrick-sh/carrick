@@ -71,6 +71,21 @@ impl<S: Sys> OfProcess<S> {
         let mask = Locked::new(Mask(mask));
         Ok(OfProcess { open, mask })
     }
+    /// Only for a mistake.
+    pub(crate) fn opens_its_own_input(
+        &self,
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<OpenFile<S>>,
+    ) -> Result<(), NoMemory> {
+        let input = Ref::new(at, pool, OpenFile::new(What::Null, Access::Read))?;
+        let any = Numbers {
+            from: Fd::STDIN,
+            below: Limit::INFINITY,
+        };
+        self.open.close(at, Fd::STDIN).or(Err(NoMemory))?;
+        self.open.open(at, input, any, STAYS).or(Err(NoMemory))?;
+        Ok(())
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct OfThread {}
