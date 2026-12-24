@@ -71,6 +71,7 @@ pub const NOT_YET: [(TestFile, &str); 8] = [
         ladder("space"),
         "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
     ),
+    // The list got longer by this one, because the file is new: nothing that ran there has stopped.
     (
         ladder("stumble"),
         "it isn't built for arm64 Linux, so no test in it got to run there. Three of them need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
