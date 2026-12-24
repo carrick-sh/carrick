@@ -434,6 +434,13 @@ pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = SLICE_2.iter().filter(move |case| !forgotten(case));
     cases.filter(move |case| case.spec().is_for(arch))
 }
+/// Every case that must pass and has a record.
+pub fn recorded(arch: TargetArch) -> impl Iterator<Item = Case> {
+    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+    let depends_on_the_cpu = move |case: &Case| arch == TargetArch::X86_64 && case.name == "limits";
+    let first = first.filter(move |case| !depends_on_the_cpu(case));
+    first.chain(slice_2(arch).copied())
+}
 const SLICE_2: &[Case] = &[
     Case::plain("first_child"),
     Case {

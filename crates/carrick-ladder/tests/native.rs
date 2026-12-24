@@ -4,6 +4,7 @@ use carrick_ladder::native::{
     NativeRecord, RecordError, RecordStatus, compare_run, first_diff_line,
     parse_and_verify_program, sha256_hex,
 };
+use carrick_ladder::programs::recorded;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/early.rs"]
@@ -113,16 +114,6 @@ fn the_programs_are_built_from_their_source() {
     }
 }
 
-/// Every case of the lists that has a record.
-fn recorded(
-    arch: carrick_ladder::programs::TargetArch,
-) -> impl Iterator<Item = carrick_ladder::programs::Case> {
-    use carrick_ladder::programs::{Case, LINUX, TargetArch, slice_2};
-    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-    let depends_on_the_cpu = move |case: &Case| arch == TargetArch::X86_64 && case.name == "limits";
-    let first = first.filter(move |case| !depends_on_the_cpu(case));
-    first.chain(slice_2(arch).copied())
-}
 #[test]
 fn every_record_is_for_the_program_beside_it() {
     use carrick_ladder::{native::record_of, programs::TargetArch};
@@ -202,6 +193,7 @@ fn native_linux_agrees_with_the_record() {
             },
             programs::{Case, TargetArch},
             refused::NOT_ASKED_YET,
+            take,
         };
         use std::sync::Mutex;
 
@@ -229,13 +221,12 @@ fn native_linux_agrees_with_the_record() {
                 .refuse_each(case, arch, &observed)
                 .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
             let refused = Some(refused);
-            let json = serde_json::to_string(&NativeRecord {
+            let record = NativeRecord {
                 refused,
                 ..observed
-            });
-            let json = json.expect("serialize record");
+            };
             // One line, because other tests write to the same log.
-            native::say_now(&format!("MISSING RECORD {path} {json}"));
+            native::say_now(&take::line(case.name, &record));
             missing.lock().expect("nobody panics with it").push(path);
         };
         let check = |case: &Case| {

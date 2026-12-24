@@ -35,6 +35,8 @@ pub mod run;
 #[cfg(not(target_os = "none"))]
 pub mod soft_arm64;
 #[cfg(not(target_os = "none"))]
+pub mod take;
+#[cfg(not(target_os = "none"))]
 pub mod times;
 pub mod toy;
 

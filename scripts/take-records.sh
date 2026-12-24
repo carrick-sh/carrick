@@ -1,0 +1,32 @@
+#!/bin/sh
+# Takes the new records of real Linux out of a run on GitHub and puts them into this tree: `take-records.sh RUN`.
+#
+# Whoever adds or changes a program has no record of it yet. So `native-arm64` and `checks` ask Linux on GitHub's machines,
+# print each new record, and fail. Then this fetches them. Look at what they say, and commit them.
+#
+# It writes nothing at all if
+# - Linux says something else than a record that is here. If you mean that, delete the old record first.
+# - the run had another program than this tree, or ran it in another way. Then the run is too old, or this is the wrong branch.
+# - a record isn't whole, or no list of ours has its case.
+#
+# It takes from each of the two jobs that is over, and says so if one isn't. Then call it again later. It needs `gh`.
+set -eu
+cd "$(dirname "$0")/.."
+run=${1:?which run? Its number is in the address of its page}
+repo=repos/${GITHUB_REPOSITORY:-carrick-sh/carrick}
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+jobs=$(gh api --paginate "$repo/actions/runs/$run/jobs?per_page=100" \
+    --jq '.jobs[] | select(.name == "native-arm64" or .name == "checks") | "\(.id) \(.status) \(.name)"')
+[ -n "$jobs" ] || { echo "run $run has no job that asks Linux" >&2; exit 1; }
+while read -r id status name; do
+    if [ "$status" = completed ]; then
+        # It has colours, and `gh` wants to be told that nobody shows them.
+        gh api --allow-escape-sequences "$repo/actions/jobs/$id/logs" >>"$log"
+    else
+        echo "$name isn't over yet, so none of its records are here" >&2
+    fi
+done <<END
+$jobs
+END
+cargo run --quiet --locked -p carrick-ladder --bin take_records <"$log"
