@@ -1698,7 +1698,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | `carrick` picks a backend and its options | T5, `backend.rs` |
 | The fork check with a mapped image | **Slice 3,** when this API gets images. 1.4 checks it without one |
 | Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
-| No test notices an `open_new` that fills file by file *(found in slice 2)* | **Slice 4,** before `clone` makes threads: a fork in between gets one end of a pipe |
+| No test notices an `open_new` that fills file by file *(found in slice 2)* | **Done** in slice 2: `a_child_gets_both_files_or_none` goes through `open_new`, and another CPU forks as soon as it can |
 | Nothing shows that a thread's saved registers reach the next CPU | Loom does, with the real `Word` (`ParkRelaxed`). The whole kernel would only in a short moment, because its one lock nearly always carries them over: 1.2 has the reasons |
 | No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
 | `stacks_2` read relaxed, `affinity` without a barrier | **Done:** 1.0d looked at both again, after #4414. `stacks_2` is written with `AcqRel` and read with `Acquire`. `affinity` is `SeqCst`, and there is a `dsb sy; isb` before the interrupt goes out |

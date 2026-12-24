@@ -71,6 +71,9 @@ carrick_wire::mistakes! {
     /// `execve`.
     NobodyMarksAReservedNumber => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
         says "marked before its file was there"];
+    /// A call makes its files although there are too few numbers for them, and says EMFILE only then.
+    NoNumberIsHeardOfLate => ["carrick-guest-linux descriptors::tests::two_numbers_or_none"
+        says "each has been reserved"];
     /// The files are made, and only then is there memory for their numbers, or not.
     FillNeedsMemory => ["carrick-guest-linux descriptors::tests::a_reserved_number_needs_no_more_memory"
         says "there is memory for a file"];

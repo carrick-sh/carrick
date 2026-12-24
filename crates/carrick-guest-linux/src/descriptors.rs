@@ -269,13 +269,22 @@ impl<S: Sys> Files<S> {
                 }
             }
         }
+        if wrong!(NoNumberIsHeardOfLate) {
+            all = Ok(())
+        }
         let made = all.and_then(|()| {
             let numbers = reserved.map(|fd| must(fd, "each has been reserved"));
             make(cx, numbers)
         });
         match made {
             Ok(files) => {
-                self.fill(at(cx), reserved.into_iter().flatten().zip(files));
+                let mut all = reserved.into_iter().flatten().zip(files);
+                if wrong!(FillsOneByOne) {
+                    for one in all.by_ref() {
+                        self.fill(at(cx), iter::once(one))
+                    }
+                }
+                self.fill(at(cx), all);
                 Ok(())
             }
             Err(why) => {
@@ -291,14 +300,8 @@ impl<S: Sys> Files<S> {
     }
     /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
     fn fill(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = (Fd, Descriptor<S>)>) {
-        let mut all = all;
         if wrong!(FillNeedsMemory) {
             drop(must(Room::<S>::new(at).ok(), "there is memory for a file"))
-        }
-        if wrong!(FillsOneByOne) {
-            for one in all.by_ref() {
-                self.table.with(at, |table, _| table.fill(one))
-            }
         }
         self.table
             .with(at, |table, _| all.for_each(|one| table.fill(one)))
