@@ -750,7 +750,8 @@ impl<S: Sys> Space<S> {
         self.layout
             .write(at, me, |layout, _| layout.heap = Some(heap))
     }
-    /// Moves the end of the heap, if that can be, and says where it is then. `None` if there is no heap.
+    /// Moves the end of the heap, if that can be, and says where it is then. `None` only asks for that. The answer is `None`
+    /// if there is no heap.
     ///
     /// New pages are zeros and may be written. They need as many free places and one more, so that nobody runs from the
     /// heap into another mapping. Whatever is mapped behind a new end is gone, whoever mapped it. But if nothing is there,
@@ -759,14 +760,12 @@ impl<S: Sys> Space<S> {
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
-        to: UserVa,
+        to: Option<UserVa>,
     ) -> Option<UserVa> {
         self.layout.write(at, me, |layout, at| {
             let heap = layout.heap?;
-            let end = match self.fit_heap(at, layout, heap, to) {
-                Ok(()) => to,
-                Err(_) => heap.end,
-            };
+            let moved = to.filter(|to| self.fit_heap(at, layout, heap, *to).is_ok());
+            let end = moved.unwrap_or(heap.end);
             layout.heap = Some(Heap { end, ..heap });
             Some(end)
         })

@@ -71,7 +71,7 @@ const NOT_HERE: [(&str, &str); 2] = [
 ];
 
 /// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
-const SLICE_2: [&str; 2] = ["null", "descriptors"];
+const SLICE_2: [&str; 4] = ["null", "descriptors", "maps", "mappings"];
 
 #[test]
 fn every_listed_program_ran() {

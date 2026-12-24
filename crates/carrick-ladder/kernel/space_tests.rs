@@ -1085,7 +1085,7 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
 }
 /// How many bytes the heap has once its end has been asked to be there.
 fn move_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
-    let end = space.move_heap(&mut cx.at, &cx.me, to);
+    let end = space.move_heap(&mut cx.at, &cx.me, Some(to));
     end.expect("it has a heap").get() - start.get()
 }
 /// The end goes anywhere, and the program takes pages of its heap away, maps others there and changes their rights.
@@ -1182,7 +1182,7 @@ fn a_long_heap(cx: &mut Cx) {
     let place = |page: usize| va(start.get() + bytes(page));
     let Pages(all) = OneEach::memory().frames.all();
     let space = Active::own(cx);
-    let none = space.move_heap(&mut cx.at, &cx.me, start);
+    let none = space.move_heap(&mut cx.at, &cx.me, None);
     assert_eq!(none, None, "nobody has begun it");
     space.begin_heap(&mut cx.at, &cx.me, start);
     map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");

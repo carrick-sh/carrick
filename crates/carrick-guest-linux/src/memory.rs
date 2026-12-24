@@ -1,14 +1,19 @@
 //! A program's memory.
 //!
-//! None of it is written yet. Each declaration has its call's arguments in the order of its man page.
+//! The space has all of it, the heap too, so nothing about it is kept here. What real Linux answers is in the records of
+//! `maps`, which makes every mistake it can, and of `mappings`. Each declaration has its call's arguments in the order of
+//! its man page.
 use crate::{
-    Undecided, arguments,
+    CpuOf, LinuxRegs, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::UserVa;
+use carrick_arch::{Arch, PAGE, Pages, UserVa, VaRange};
 use carrick_kernel::Cx;
-use carrick_linux_abi::Fd;
-use carrick_mem::Sys;
+use carrick_linux_abi::{
+    Cpu, Errno, Fd, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights,
+};
+use carrick_mem::{MapError, Mapped, NewMapping, Promise, Sys, Where};
+use carrick_wire::{must, stop, wrong};
 
 #[derive(Default)]
 pub(crate) struct OfProcess {}
@@ -16,64 +21,169 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    pub(crate) unwritten struct BrkArgs {
+    pub(crate) struct BrkArgs {
         end: Option<UserVa>,
     }
 }
 /// brk(2), "C library/kernel differences": it answers where the heap ends now, whether or not that has changed.
 pub(crate) fn brk<S: Sys>(
-    _: &mut Cx<'_, S>,
+    cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: BrkArgs,
+    args: BrkArgs,
 ) -> Result<UserVa, Early> {
-    Err(Early::Unwritten)
+    let end = cx.space.move_heap(&mut cx.at, &cx.me, args.end.read());
+    Ok(must(
+        end,
+        "a program's heap begins when the program is loaded",
+    ))
 }
 arguments! {
-    pub(crate) unwritten struct MmapArgs {
+    pub(crate) struct MmapArgs<C: Cpu> {
         at: Option<UserVa>,
-        len: Undecided,
-        rights: Undecided,
-        flags: Undecided,
+        len: Length,
+        rights: MapRights,
+        flags: MapFlags<C>,
         fd: Fd | EBADF,
-        offset: Undecided,
+        offset: MapOffset | EINVAL,
     }
 }
-/// mmap(2). Linux's order: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags say that there is none,
-/// and then the length and the flags (EINVAL).
+/// mmap(2), for memory of the program's own. Files and shared memory come in slice 3.
+///
+/// Linux's order: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags say that there is none, then the
+/// length (EINVAL if it's 0, ENOMEM if it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page,
+/// and EPERM if it's too low. Then come neither private nor shared (EINVAL), and last whether there is room.
 pub(crate) fn mmap<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: MmapArgs,
-) -> Result<UserVa, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: MmapArgs<CpuOf<S>>,
+) -> Result<UserVa, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    args.offset.read()?;
+    let flags = args.flags.read();
+    if !flags.is_anonymous() {
+        me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    }
+    let pages = match args.len.read() {
+        Length::None => return Err(Errno::EINVAL.into()),
+        Length::Pages(pages) => pages,
+        Length::TooLong => return Err(Errno::ENOMEM.into()),
+    };
+    let at = args.at.read();
+    let at = match flags.place() {
+        MapPlace::Hint => near::<CpuOf<S>>(at, pages),
+        MapPlace::Fixed => Where::Over(fixed::<CpuOf<S>>(at, pages)?),
+        MapPlace::FixedIfFree => Where::IfFree(fixed::<CpuOf<S>>(at, pages)?),
+    };
+    match flags.kind().ok_or(Errno::EINVAL)? {
+        MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
+        MapKind::Private | MapKind::Shared | MapKind::Droppable => return Err(Early::Unwritten),
+    }
+    if flags.is_from_the_pool() {
+        // Nobody has put any large page there. On Linux that is so too, until an administrator does it.
+        return Err(Errno::ENOMEM.into());
+    }
+    let MapRights(rights) = args.rights.read();
+    let new = NewMapping {
+        at,
+        pages,
+        rights,
+        promise: if flags.is_unreserved() {
+            Promise::Waived
+        } else {
+            Promise::Wanted
+        },
+        what: Mapped::Private(None),
+    };
+    let got = cx.space.map(&mut cx.at, &cx.me, new);
+    got.map_err(|why| match why {
+        MapError::NoMemory | MapError::NoRoom => Errno::ENOMEM.into(),
+        MapError::Taken => Errno::EEXIST.into(),
+        MapError::Refused => stop("mmap has looked at the place"),
+    })
+}
+/// The page that it's in, and not below the lowest that a program may have. If that is outside or doesn't fit, it's as if
+/// there were no hint. Zero is none at all.
+fn near<C: Cpu>(hint: Option<UserVa>, pages: Pages) -> Where {
+    let page = |at: UserVa| UserVa::new(at.get() - at.get() % PAGE as u64);
+    let hint = hint.and_then(page).filter(|at| at.get() > 0);
+    let start = hint.map(|at| at.max(C::LOWEST));
+    let fits = |start: &UserVa| ends_inside(*start, pages);
+    start.filter(fits).map_or(Where::Anywhere, Where::Near)
+}
+fn fixed<C: Cpu>(at: Option<UserVa>, pages: Pages) -> Result<UserVa, Errno> {
+    let start = at.filter(|start| ends_inside(*start, pages));
+    let start = start.ok_or(Errno::ENOMEM)?;
+    if !is_whole(start) {
+        return Err(Errno::EINVAL);
+    }
+    if start < C::LOWEST && !wrong!(ANullPointerIsAPlace) {
+        return Err(Errno::EPERM);
+    }
+    Ok(start)
+}
+fn ends_inside(start: UserVa, pages: Pages) -> bool {
+    VaRange { start, pages }.end() <= UserVa::END
+}
+fn is_whole(at: UserVa) -> bool {
+    at.get().is_multiple_of(PAGE as u64)
 }
 arguments! {
-    pub(crate) unwritten struct MunmapArgs {
-        at: Option<UserVa>,
-        len: Undecided,
+    pub(crate) struct MunmapArgs<C: Cpu> {
+        at: MarkedVa<C>,
+        len: Length,
     }
 }
-/// munmap(2)
+/// munmap(2). All its mistakes are EINVAL, and it's none if nothing is there.
 pub(crate) fn munmap<S: Sys>(
-    _: &mut Cx<'_, S>,
+    cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: MunmapArgs,
-) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    args: MunmapArgs<CpuOf<S>>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let start = args.at.read().address().ok_or(Errno::EINVAL)?;
+    let Length::Pages(pages) = args.len.read() else {
+        return Err(Errno::EINVAL.into());
+    };
+    let gone = cx.space.unmap(&mut cx.at, &cx.me, VaRange { start, pages });
+    gone.map_err(|why| match why {
+        MapError::NoMemory => Errno::ENOMEM.into(),
+        MapError::Refused | MapError::NoRoom | MapError::Taken => Errno::EINVAL.into(),
+    })
 }
 arguments! {
-    pub(crate) unwritten struct MprotectArgs {
-        at: Option<UserVa>,
-        len: Undecided,
-        rights: Undecided,
+    pub(crate) struct MprotectArgs<C: Cpu> {
+        at: MarkedVa<C>,
+        len: Length,
+        rights: NewRights | EINVAL,
     }
 }
-/// mprotect(2). Linux's order: an address inside a page (EINVAL), a length of 0, which is no error whatever the rights are,
-/// one that goes beyond the last address (ENOMEM), bad rights (EINVAL), and then a hole (ENOMEM).
+/// mprotect(2). Linux's order: an address inside a page (EINVAL), nothing to do (0), the rights (EINVAL), then all that is
+/// ENOMEM: a hole, or more to write to than there is memory. What came before that has its new rights.
 pub(crate) fn mprotect<S: Sys>(
-    _: &mut Cx<'_, S>,
+    cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: MprotectArgs,
-) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    args: MprotectArgs<CpuOf<S>>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let start = args.at.read().address();
+    if start.is_some_and(|start| !is_whole(start)) {
+        return Err(Errno::EINVAL.into());
+    }
+    let len = args.len.read();
+    if len == Length::None {
+        return Ok(());
+    }
+    let NewRights(rights) = args.rights.read()?;
+    let (Some(start), Length::Pages(pages)) = (start, len) else {
+        return Err(Errno::ENOMEM.into());
+    };
+    let range = VaRange { start, pages };
+    let done = cx.space.protect(&mut cx.at, &cx.me, range, rights);
+    Ok(done.or(Err(Errno::ENOMEM))?)
 }
