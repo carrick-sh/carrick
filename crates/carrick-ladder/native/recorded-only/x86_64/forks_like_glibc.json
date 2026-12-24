@@ -1,7 +1,7 @@
 {
   "program": "forks_like_glibc",
   "arch": "x86_64",
-  "program_sha256": "66bc0527900012932e6c566d8e4b95e102259aa4e3ce788d2ff56339e055636f",
+  "program_sha256": "1aead20a608cadb2ac96472b880d5f42f56b9cdcefe9f932f2d106f31bf37667",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
@@ -11,9 +11,9 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 915,
-  "stdout_sha256": "8461d38d103c47a472d51ff2505c66c383a6b97a61c2dd172771943b98f93269",
-  "stdout": "below, 1 is one's own number, 2 is as before, 3 is 0, and 4 is something else\nlike glibc: the child finds 1\n  and its parent 2\nin a page that nobody has touched 1\n  and its parent 3\nten children at once, and right are 10\na child of a child finds 1\n  and the child's own word has stayed 1\nno flag at all 2\nonly to be told 1\nonly to be cleared 2\nshared, only to be told 1\n  the child's number is left 1\n  it is 0 0\nshared, like glibc 1\n  the child's number is left 1\n  it is 0 0\nshared, only to be cleared 2\n  the child's number is left 0\n  it is 0 0\nthe parent is told too: the child finds there 2\n  and in its own word 1\n  the parent finds the child's number 1\n  and in the child's word 2\nthe child ends with 7, and its word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\nand its parent's word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\n    written there 0\n",
+  "stdout_bytes": 956,
+  "stdout_sha256": "2ae43cfe2b6bea603ee213dd4d08b0819af240b12ddbfe20d37822661c7b553c",
+  "stdout": "below, 1 is one's own number, 2 is as before, 3 is 0, and 4 is something else\nlike glibc: the child finds 1\n  and its parent 2\nin a page that nobody has touched 1\n  and its parent 3\nten children at once, and right are 10\na child of a child finds 1\n  and the child's own word has stayed 1\nno flag at all 2\nonly to be told 1\nonly to be cleared 2\nshared, only to be told 1\n  and once it has gone, its parent 1\nshared, like glibc 1\n  and once it has gone, its parent 1\nshared, only to be cleared 2\n  and once it has gone, its parent 2\nthe parent is told too: the child finds there 2\n  and in its own word 1\n  the parent finds the child's number 1\n  and in the child's word 2\nthe child ends with 7, or with 8 if somebody has written where one may only read, and its word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\nand its parent's word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\n    written there 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",

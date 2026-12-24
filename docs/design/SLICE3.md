@@ -1074,10 +1074,10 @@ impl Room {
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
-- **The two coarse clocks** answer like the fine ones. Their resolution was 1 ms here, and depends on how a Linux is built *(asked)*.
+- **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
 - **`rseq` would be counted in each start of a glibc program,** and the rule says that no program of the list may cause a count. glibc goes on without it *(asked)*. *My choice:* its feature is off by default until slice 4. The feature exists (`Feature::Rseq`), the door answers ENOSYS for one that is off, and doesn't count that *(code: `door.rs`)*. `docs/linux.md` says so.
 
-*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
+*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 

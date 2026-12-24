@@ -1,7 +1,7 @@
 {
   "program": "clocks",
   "arch": "x86_64",
-  "program_sha256": "fce39e0ba018ac11ef0e50d7f70972b993cf6dc8ac4e37d0b78ff050182ab4c8",
+  "program_sha256": "148f590dc40a9602c0be0b16d2954c8fd2bdb74e48661f0d79956b53bd47e64d",
   "args": [
     "older"
   ],
@@ -14,9 +14,9 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 497,
-  "stdout_sha256": "6a098eb619b297f379a63393deb9209a7b3a4fb65017df52163d34f8098516e5",
-  "stdout": "gettimeofday 0\n  microseconds 1\n  the realtime clock's seconds 1\n  minutes west 0\n  daylight saving 0\ngettimeofday to\n  0 0\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nits time zone to\n  nowhere -14\n  nowhere, and a good time -14\n    which is written 1\ntime is the realtime clock's seconds 1\n  it tells the same twice 1\n  nowhere to tell -14\n  the kernel's half -14\n",
+  "stdout_bytes": 511,
+  "stdout_sha256": "37a54c1dfb36fa6876dfd09a54cfb7604bed0d3daf7aa89dc605b3f4afd752c3",
+  "stdout": "gettimeofday 0\n  microseconds 1\n  the realtime clock's seconds 1\n  minutes west, and daylight saving, are written 1\ngettimeofday to\n  0 0\n  nowhere -14\n  the kernel's half -14\n  only for reading -14\n    written there 0\n  room for 8 of 16 bytes -14\n  room for 16 bytes 0\n  an odd address 0\n    written beside it 0\nits time zone to\n  nowhere -14\n  nowhere, and a good time -14\n    which is written 1\ntime is the realtime clock's seconds 1\n  it tells the same twice 1\n  nowhere to tell -14\n  the kernel's half -14\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
