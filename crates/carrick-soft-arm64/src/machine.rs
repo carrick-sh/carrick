@@ -107,6 +107,9 @@ impl Backend for Soft {
     fn entry_refusals(&self) -> u64 {
         0
     }
+    fn entry_moves(&self) -> u64 {
+        0
+    }
     fn exits(&self) -> u64 {
         self.exits.load(Relaxed)
     }
