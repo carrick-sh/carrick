@@ -1,7 +1,7 @@
 //! Segments: what a selector names, and the instructions that load one or ask about it. `LLDT`, `LTR`, `MOV` to and from a
 //! segment register, `LAR`, `LSL`, `VERR` and `VERW`.
 use crate::{
-    cflow::compute_effective_va,
+    address::Linear,
     context::{SoftCpuContext, SoftSegment, X86Exception, write_reg_sized},
     decode::{SensitiveOp, gpr_index},
     mmu::{
@@ -298,10 +298,7 @@ fn selector_in_memory<M: SoftMmuMemory>(
     raw: &Instruction,
     access: SoftAccessKind,
 ) -> Result<u64, X86Exception> {
-    let ea = compute_effective_va(raw, ctx);
-    if !is_canonical_va(ea) || !is_canonical_va(ea.wrapping_add(1)) {
-        return Err(X86Exception::general_protection(va, 0));
-    }
+    let ea = Linear::of(raw, ctx).checked(2, va)?;
     check_guest_alignment(ctx, mem, ea, 2, 2, access, va)?;
     Ok(ea)
 }
