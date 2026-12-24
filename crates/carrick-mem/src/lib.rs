@@ -26,7 +26,7 @@ pub use transfer::*;
 
 use carrick_arch::Arch;
 use carrick_sync::Platform;
-use carrick_wire::Count;
+use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -36,10 +36,16 @@ pub trait Sys: Platform {
     fn memory() -> &'static Memory<Self>;
     /// One more of these on this CPU. For tests that want exact numbers, so it's one addition.
     fn count(what: Count);
-    /// Asked whenever somebody wants frames. If not, it's as if none were free. Only a test ever says no.
+    /// Asked whenever somebody wants frames. If not, it's as if none were free. Only a test without a machine ever says
+    /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {
         true
     }
+    /// What the running thread is about from now on, for tests that try each place of that:
+    /// [`stumbles`](Platform::stumbles).
+    fn is_about(_: Doing) {}
+    /// For the same tests: this has happened to the running thread.
+    fn notes(_: Noted) {}
     /// Called for each entry of a [`Map`] that somebody looks at. Only a test's machine counts them, to see how long a lock
     /// is held.
     fn step() {}

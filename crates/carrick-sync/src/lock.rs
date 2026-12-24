@@ -1,9 +1,11 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, drain::queue_woken, level::spins, order, wrong,
+    Prompt, RawLock, Slot, Spin, State, Until, drain::queue_woken, gate::Goes, level::spins, order,
+    wrong,
 };
 use core::{
+    convert::Infallible,
     marker::PhantomData,
     ptr,
     sync::atomic::Ordering::{Acquire, Relaxed, Release},
@@ -180,7 +182,8 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
         until: Until,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> Result<R, Ended> {
-        if self.turn.try_briefly(at, &Share::Write).is_none() {
+        let goes = Goes::here::<P>();
+        if goes == Goes::Late || self.turn.try_briefly(at, &Share::Write).is_none() {
             let until = Until {
                 deadline: if wrong!(MutexForgetsTheDeadline) {
                     None
@@ -193,7 +196,9 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
                     until.accept
                 },
             };
-            self.turn.wait(at, me, Share::Write, until)?;
+            let veto = |_: &mut Turn, _: &mut At<'_, ObjectL>| Ok::<_, Infallible>(());
+            let Ok(turn) = (self.turn).wait_until(at, me, Share::Write, until, goes, veto);
+            turn?;
         }
         let mut inner = at.take::<L>();
         // SAFETY: the turn is ours alone.
@@ -252,8 +257,9 @@ impl<T, P: Platform> RwMutex<T, LayoutL, P> {
         share: Share,
         f: impl FnOnce(&mut At<'_, LayoutL>) -> R,
     ) -> R {
-        if self.turn.try_briefly(at, &share).is_none() {
-            self.turn.wait_prompt(at, me, share);
+        let goes = Goes::here::<P>();
+        if goes == Goes::Late || self.turn.try_briefly(at, &share).is_none() {
+            self.turn.wait_promptly(at, me, share, goes);
         }
         let r = f(&mut at.take::<LayoutL>());
         self.turn.with(at, |t, _| t.give_back(share));

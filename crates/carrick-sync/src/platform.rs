@@ -1,5 +1,6 @@
 //! What the wait code needs from the machine under it.
 use crate::{At, Drain, DrainList, MaySleep, Timers};
+use carrick_wire::Stumble;
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicPtr, AtomicU64, Ordering},
@@ -72,6 +73,14 @@ pub unsafe trait Platform: Sized + 'static {
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.
     fn try_again(tries: u32) -> bool;
+    /// Does this happen here, because a test wants it? Every call is one of the places that the test tries. Only a machine
+    /// with planted mistakes ever says yes.
+    fn stumbles(_: Stumble) -> bool {
+        false
+    }
+    /// Everybody who is ready runs before the caller goes on, whatever the caller is. For [`Stumble::WaitOnce`].
+    #[cfg(carrick_planted)]
+    fn others_run<H: MaySleep>(_: &mut At<'_, H>) {}
 }
 
 /// After somebody has begun to wait for a time.

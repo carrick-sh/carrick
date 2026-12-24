@@ -264,6 +264,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("manyfiles"),
     linux("pages"),
     linux("sleepers"),
+    linux("again"),
     linux("ends"),
     linux("costs"),
 ];
@@ -520,6 +521,8 @@ const SLICE_2: &[Case] = &[
     Case::plain("manyfiles"),
     Case::plain("pages"),
     Case::plain("sleepers"),
+    // It goes on when there is no memory, for `tests/stumble.rs`.
+    Case::plain("again"),
     Case {
         name: "ends-exit",
         args: &["exit", "2000"],
