@@ -1,7 +1,7 @@
 {
   "program": "getitimer",
   "arch": "x86_64",
-  "program_sha256": "62714bf541c351982180a208cac3d8484072682291a08955e718ef8d92ee9617",
+  "program_sha256": "dd8c00fd35e76393ae4971631ae19458e0df8d44e5bf1a10ff8b39d595b520c0",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",

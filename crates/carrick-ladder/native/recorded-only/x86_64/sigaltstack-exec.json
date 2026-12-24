@@ -1,7 +1,7 @@
 {
   "program": "sigaltstack",
   "arch": "x86_64",
-  "program_sha256": "c07663340124e17864f3853bf0ae5a51e1601bbc5b44a36e9d042e8a4767e4f0",
+  "program_sha256": "5f8e2de57c384e18fdf6101fa0d1977778b33885c84d3f3737fc410344a74434",
   "args": [
     "exec"
   ],

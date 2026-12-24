@@ -8,9 +8,9 @@
 //! - `rt_sigtimedwait sleeps` asks about signals that come later, and about those that others hear.
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const SA_RESTART: u64 = 0x1000_0000;
 /// `struct timespec`: seconds and nanoseconds.

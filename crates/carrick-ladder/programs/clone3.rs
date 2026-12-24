@@ -11,9 +11,9 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const CLONE3: u64 = 435;
 const CLONE_PIDFD: u64 = 0x1000;

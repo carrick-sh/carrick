@@ -9,7 +9,7 @@ use carrick_ladder::{
 use std::{collections::BTreeSet, fs};
 
 /// Slices of which we only have programs from the manual pages so far. The old carrick's come when somebody has looked through them.
-const ONLY_OURS: [u8; 1] = [5];
+const ONLY_OURS: [u8; 2] = [4, 5];
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]

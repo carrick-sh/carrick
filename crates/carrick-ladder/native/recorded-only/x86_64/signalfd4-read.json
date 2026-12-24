@@ -1,7 +1,7 @@
 {
   "program": "signalfd4",
   "arch": "x86_64",
-  "program_sha256": "00480cf91f2db56b956d11a08aa721d8ca3c3097349206e06635a670e93fae13",
+  "program_sha256": "39178d78cea6988d5a93103bd4dfa57837ef5ec00d6c88b6c8e1669a8a3b2bf4",
   "args": [
     "read"
   ],

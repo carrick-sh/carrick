@@ -1,7 +1,7 @@
 {
   "program": "rt_sigtimedwait",
   "arch": "x86_64",
-  "program_sha256": "2f99fbdb37a3b2d337f868019da933442f160b6f55d4aa1cdf5be812c8334fe4",
+  "program_sha256": "9c02cb051780f25d39252da8598d71681fd9677d3eff5023e57d41aff4627604",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",

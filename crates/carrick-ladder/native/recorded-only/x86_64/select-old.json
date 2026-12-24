@@ -1,7 +1,7 @@
 {
   "program": "select",
   "arch": "x86_64",
-  "program_sha256": "e4bb72c01d8e8727f19bf27c8360d9d43ab610a2a4cbc2e08d95905ffc25d732",
+  "program_sha256": "ed3dc3be30f8e007261cfba806c0c0d11212b71bc8074602a0941a919996f62a",
   "args": [
     "old"
   ],

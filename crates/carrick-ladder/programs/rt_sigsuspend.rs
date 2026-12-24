@@ -11,9 +11,9 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const SA_RESTART: u64 = 0x1000_0000;
 const WUNTRACED: u64 = 2;

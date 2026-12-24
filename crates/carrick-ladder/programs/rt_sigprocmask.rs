@@ -10,9 +10,9 @@
 //! - `rt_sigprocmask threads` asks whether each thread has a set of its own.
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const THREE: u64 = only(SIGUSR1) | only(SIGUSR2) | only(LAST_SIGNAL);
 

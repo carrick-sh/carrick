@@ -1,7 +1,7 @@
 {
   "program": "clone3",
   "arch": "x86_64",
-  "program_sha256": "796e06baf907448050fd37cd4c69a40a0a9d75854bb03a4ee26fd2052716747b",
+  "program_sha256": "b7499476483d3295b20ba792ea42d082be6a3474cda7f732b630bce8bb7ff0ab",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",

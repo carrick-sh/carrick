@@ -1,7 +1,7 @@
 {
   "program": "rt_sigaction",
   "arch": "x86_64",
-  "program_sha256": "80dd32e11cbd5e996993b02af281837507040bc297f778c0cb88e3a3c12be33c",
+  "program_sha256": "3fb0ff38c5706ba76aa84f3a5745b004e6de3247d023434a296176eb9af37d44",
   "args": [
     "fault"
   ],

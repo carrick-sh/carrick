@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "460784c52e738d4d29d96a5c0860efa2a59ba009d0a56ab766e322ac4386e8c5",
+  "program_sha256": "49f9e2dc01b0067013edd4fa1723eca125a02a5475f189cd3a470065d20cc23e",
   "args": [
     "shares"
   ],

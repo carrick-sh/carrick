@@ -1,7 +1,7 @@
 {
   "program": "rt_sigqueueinfo",
   "arch": "x86_64",
-  "program_sha256": "d5839e744bff4b8c9fd6572e038d6254f79b28a7e2c7f410030ffd9829c80cdf",
+  "program_sha256": "f45c773b2c0d99683c55865339a75dc12e58472e695ab4b252034a3bb0a7c9e1",
   "args": [
     "queue"
   ],

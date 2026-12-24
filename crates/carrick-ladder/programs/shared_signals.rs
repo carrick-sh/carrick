@@ -1,5 +1,5 @@
 //! What the programs about signals, threads and limits need beside `shared.rs`. The build puts it beside each program too, and
-//! `mod signals;` takes it in. It's a file of its own so that the other programs don't change with it.
+//! `mod shared_signals;` takes it in. It's a file of its own so that the other programs don't change with it.
 #![allow(dead_code)]
 
 use crate::shared::*;

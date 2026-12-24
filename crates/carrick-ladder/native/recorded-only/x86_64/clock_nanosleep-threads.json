@@ -1,7 +1,7 @@
 {
   "program": "clock_nanosleep",
   "arch": "x86_64",
-  "program_sha256": "12720804967bbcda8c924f87a632cd080ddd217f0ae34d29906ba9bf2666c596",
+  "program_sha256": "c4fbff788624083bbb0d29af5a14999041d37e7e7541c45d2ccba8f279ff1472",
   "args": [
     "threads"
   ],

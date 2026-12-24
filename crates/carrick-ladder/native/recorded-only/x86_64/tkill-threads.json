@@ -1,7 +1,7 @@
 {
   "program": "tkill",
   "arch": "x86_64",
-  "program_sha256": "dcf0d363a5695bd3d69072c56b107bf412656013e7de668f8f9bf32cbebcf834",
+  "program_sha256": "8eaf824b7e5c534b8e89aec884ad4c7c36c5664fd3f580465780826f0b6dce15",
   "args": [
     "threads"
   ],

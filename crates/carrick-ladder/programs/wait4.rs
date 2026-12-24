@@ -12,9 +12,9 @@
 //! SIGCHLD, and `signals` for children that stop, go on or are killed, and for a wait that a handler interrupts.
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
