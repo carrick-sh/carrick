@@ -1,0 +1,16 @@
+{
+  "program": "orphans",
+  "arch": "x86_64",
+  "program_sha256": "27b37f4c3f963eb137faa4457ae2bcee18470f0e6f2ffc488a7cd86205902fd2",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 1
+  },
+  "stdout_bytes": 38,
+  "stdout_sha256": "2020b471ae4b54e5eb15e3b60b18eb21f80b978e9e4db61507fabd0d00d44e71",
+  "stdout": "nobody is there, and it waits for: -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

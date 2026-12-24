@@ -1,5 +1,5 @@
 // The kernel's own page tables, finished before the first instruction runs. After that only
-// `map_stack` adds to them, and nothing is ever taken away.
+// stacks change in them: `map_stack` adds one, and `unmap_stack` takes it away. A table stays.
 
 .macro table_at name
     .quad \name - {DIRECT} + {TABLE}

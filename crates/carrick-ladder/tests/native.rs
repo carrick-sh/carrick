@@ -253,7 +253,7 @@ fn a_child_does_what_process_1_does() {
     }
 }
 /// Runs them all, and compares each with its record. A program that runs as process 1 is refused each of its calls too, unless its
-/// record says already what it does then.
+/// record says already what it does then, or it is on `NOT_ASKED_YET`.
 ///
 /// In a child nobody is refused anything. It's the same program with the same calls. And what comes before it, `in_a_child`, needs
 /// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program.
@@ -326,10 +326,10 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
         if !path.exists() {
             let observed = record_from_run(case, arch, kernel.clone(), &run);
             let observed = observed.expect("its programs are committed");
-            return match form {
-                Form::First => new_record(case, observed),
-                Form::Child => says(path.display().to_string(), &observed),
-            };
+            if form == Form::First && !NOT_ASKED_YET.contains(&case.name) {
+                return new_record(case, observed);
+            }
+            return says(path.display().to_string(), &observed);
         }
         let record = record_of(case, arch)
             .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));

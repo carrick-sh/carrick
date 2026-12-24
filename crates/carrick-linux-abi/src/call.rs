@@ -3,14 +3,37 @@
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
-use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86, Tid};
+use crate::{Errno, Fd, FileInfo, Group, Pid, Session, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
-use core::fmt::Debug;
+use core::fmt::{self, Debug, Formatter};
 
-/// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Call {
+/// Declares [`Call`], and how `{:?}` writes each: from a table. With a derived `Debug` there is a `match` with an arm for each
+/// call, and `clippy::large_stack_frames` adds up what all of them have on the stack.
+macro_rules! calls {
+    ($($(#[$says:meta])* $name:ident,)+) => {
+        /// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Call {
+            $($(#[$says])* $name,)+
+            Unknown(
+                /// Bare: the call's number, which is no call of ours.
+                u32,
+            ),
+        }
+        impl Debug for Call {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                const NAMES: &[(Call, &str)] = &[$((Call::$name, stringify!($name)),)+];
+                match (self, NAMES.iter().find(|(call, _)| call == self)) {
+                    (_, Some((_, name))) => f.write_str(name),
+                    (Call::Unknown(number), None) => write!(f, "Unknown({number})"),
+                    (_, None) => f.write_str("a call without a name"),
+                }
+            }
+        }
+    };
+}
+calls! {
     // Processes and threads.
     Clone,
     /// Only x86-64 has it.
@@ -23,6 +46,12 @@ pub enum Call {
     Getpid,
     Getppid,
     Gettid,
+    Setpgid,
+    Getpgid,
+    /// Only x86-64 has it.
+    Getpgrp,
+    Setsid,
+    Getsid,
     SchedYield,
     // Descriptors.
     Read,
@@ -65,10 +94,6 @@ pub enum Call {
     Prlimit64,
     Getrandom,
     Uname,
-    Unknown(
-        /// Bare: the call's number, which is no call of ours.
-        u32,
-    ),
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.
@@ -120,7 +145,12 @@ pub mod x86_64 {
         SYS_UNAME = 63 => Uname,
         SYS_FCNTL = 72 => Fcntl,
         SYS_UMASK = 95 => Umask,
+        SYS_SETPGID = 109 => Setpgid,
         SYS_GETPPID = 110 => Getppid,
+        SYS_GETPGRP = 111 => Getpgrp,
+        SYS_SETSID = 112 => Setsid,
+        SYS_GETPGID = 121 => Getpgid,
+        SYS_GETSID = 124 => Getsid,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
@@ -193,6 +223,10 @@ pub mod aarch64 {
         SYS_SIGALTSTACK = 132 => Sigaltstack,
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
+        SYS_SETPGID = 154 => Setpgid,
+        SYS_GETPGID = 155 => Getpgid,
+        SYS_GETSID = 156 => Getsid,
+        SYS_SETSID = 157 => Setsid,
         SYS_UNAME = 160 => Uname,
         SYS_UMASK = 166 => Umask,
         SYS_GETPID = 172 => Getpid,
@@ -425,6 +459,16 @@ impl From<Pid> for Answer {
 impl From<Tid> for Answer {
     fn from(who: Tid) -> Self {
         Answer::number(who.get())
+    }
+}
+impl From<Group> for Answer {
+    fn from(group: Group) -> Self {
+        group.maker().into()
+    }
+}
+impl From<Session> for Answer {
+    fn from(session: Session) -> Self {
+        session.maker().into()
     }
 }
 /// 0 is nobody: a parent outside the container (getppid(2)), or no child that has ended (`WNOHANG` in wait(2)).

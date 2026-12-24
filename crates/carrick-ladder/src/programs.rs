@@ -45,9 +45,15 @@ pub const WRITTEN: &[Call] = &[
     Call::Clone,
     Call::Fork,
     Call::Wait4,
+    Call::Waitid,
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
+    Call::Setpgid,
+    Call::Getpgid,
+    Call::Getpgrp,
+    Call::Setsid,
+    Call::Getsid,
     Call::SchedYield,
     Call::SetTidAddress,
     Call::Exit,
@@ -215,6 +221,8 @@ pub const ASKS: Spec = Spec {
     kind: ProgramKind::Linux,
 };
 
+/// Takes all the memory of its machine. Real Linux has more of that than anybody wants to lose, so there is no record.
+pub const TAKES: Spec = linux("takes");
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
@@ -245,6 +253,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("exitfork"),
     linux("subshell"),
     linux("inherits"),
+    linux("orphans"),
     linux("rewrite"),
     linux("untouched"),
     linux("pipes"),
@@ -254,6 +263,8 @@ pub const CHILDREN: &[Spec] = &[
     linux("pingpong"),
     linux("maps"),
     linux("waits"),
+    linux("groups"),
+    linux("regroup"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -345,6 +356,7 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     let others = [
         &ASKS,
+        &TAKES,
         &START,
         &REFUSES,
         &SURROUNDINGS,
@@ -517,6 +529,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("exitfork"),
     Case::plain("subshell"),
     Case::plain("inherits"),
+    Case::plain("orphans"),
+    Case {
+        name: "orphans-crowd",
+        args: &["crowd"],
+        ..Case::plain("orphans")
+    },
     Case::plain("rewrite"),
     Case::plain("untouched"),
     Case::plain("pipes"),
@@ -537,6 +555,13 @@ const SLICE_2: &[Case] = &[
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("waits"),
+    Case::plain("groups"),
+    Case::plain("regroup"),
+    Case {
+        name: "regroup-ignored",
+        args: &["ignored"],
+        ..Case::plain("regroup")
+    },
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
@@ -692,6 +717,9 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("storm", Lacks::Everywhere),
     ("maps", Lacks::Everywhere),
     ("waits", Lacks::Everywhere),
+    // In a child it says that it has to be process 1, and ends.
+    ("regroup", Lacks::As(Form::First)),
+    ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
     ("pages", Lacks::Everywhere),
     ("sleepers", Lacks::Everywhere),
@@ -699,7 +727,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
     ("wait4-clones", Lacks::Everywhere),
-    ("wait4-groups", Lacks::Everywhere),
     ("wait4-ignored", Lacks::Everywhere),
     ("wait4-options", Lacks::Everywhere),
     ("wait4-usage", Lacks::Everywhere),
@@ -739,7 +766,7 @@ const UNFINISHED: &[(&str, Lacks)] = &[
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that.
+/// its own for that. `groups` and `regroup` do nothing there but say that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -758,6 +785,23 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         name: "kills-abort-in-a-child",
         args: &["abort"],
         ..Case::plain("kills").in_a_child()
+    },
+    Case {
+        name: "groups-in-a-child",
+        ..Case::plain("groups").in_a_child()
+    },
+    Case {
+        name: "regroup-in-a-child",
+        ..Case::plain("regroup").in_a_child()
+    },
+    Case {
+        name: "regroup-ignored-in-a-child",
+        args: &["ignored"],
+        ..Case::plain("regroup").in_a_child()
+    },
+    Case {
+        name: "orphans-in-a-child",
+        ..Case::plain("orphans").in_a_child()
     },
     Case {
         name: "subshell-in-a-child",

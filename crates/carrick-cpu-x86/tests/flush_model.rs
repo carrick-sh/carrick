@@ -2,7 +2,7 @@
 //!
 //! Because both `cpu::spaces` and this test execute the exact functions in `flush_protocol`,
 //! changing any step order in production code breaks this test directly.
-use carrick_cpu_x86::flush_protocol::{self, FlushOps};
+use carrick_cpu_x86::flush_protocol::{self, FlushOps, Whose};
 use carrick_wire::MAX_CPUS;
 use std::{
     cell::RefCell,
@@ -71,7 +71,7 @@ struct Reader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Asker {
     id: usize,
-    space: u64,
+    whose: Whose,
     op: AskerOp,
     trace: Trace,
 }
@@ -208,10 +208,15 @@ impl<const N: usize> FlushOps for Replay<'_, N> {
     }
 }
 
-fn check_model<const N: usize>(spaces: [u64; N]) -> Result<usize, String> {
+fn check_model<const N: usize>(all: [Whose; N]) -> Result<usize, String> {
     // Note: `load_seen` / `load_next` / `load_active` inside `wait_flush` can spin; keep `Copy`
     // traces compact and use `max_space` so symmetric unused spaces are not duplicated.
-    let max_space = spaces.iter().copied().max().unwrap_or(1);
+    let space = |whose: &Whose| match whose {
+        Whose::Space(space) => *space,
+        // The kernel's own table is one too.
+        Whose::Kernel => 1,
+    };
+    let max_space = all.iter().map(space).max().unwrap_or(1);
     let init = State {
         asked: 0,
         reader: Reader {
@@ -229,7 +234,7 @@ fn check_model<const N: usize>(spaces: [u64; N]) -> Result<usize, String> {
         },
         askers: core::array::from_fn(|i| Asker {
             id: i + 1,
-            space: spaces[i],
+            whose: all[i],
             op: AskerOp::Unmap,
             trace: Trace::EMPTY,
         }),
@@ -256,8 +261,8 @@ fn check_model<const N: usize>(spaces: [u64; N]) -> Result<usize, String> {
                 && s.reader.tlb_stale & (1 << a) != 0
             {
                 return Err(format!(
-                    "safety violation for asker {a} (space {}): {s:?}",
-                    asker.space
+                    "safety violation for asker {a} ({:?}): {s:?}",
+                    asker.whose
                 ));
             }
         }
@@ -412,12 +417,17 @@ fn push_reader_steps<const N: usize>(
 }
 
 fn push_asker_steps<const N: usize>(s: &State<N>, a: usize, out: &mut Vec<State<N>>) {
-    let space = s.askers[a].space;
+    let whose = s.askers[a].whose;
     let asker_id = s.askers[a].id;
     match s.askers[a].op {
         AskerOp::Unmap => {
             let mut ns = *s;
-            if ns.reader.cr3 == space {
+            let may = match whose {
+                Whose::Space(space) => ns.reader.cr3 == space,
+                // Not before its first arrival, because until then it has been on none of these stacks.
+                Whose::Kernel => ns.reader.cr3 != 0,
+            };
+            if may {
                 ns.reader.tlb_stale |= 1 << a;
             }
             ns.askers[a].op = AskerOp::Start;
@@ -429,7 +439,7 @@ fn push_asker_steps<const N: usize>(s: &State<N>, a: usize, out: &mut Vec<State<
             let mut trace = ns.askers[a].trace;
             let res = {
                 let ops = Replay::new(&mut ns, &mut trace);
-                flush_protocol::start_flush(&ops, asker_id, space, 1)
+                flush_protocol::start_flush(&ops, asker_id, whose, 1)
             };
             match res {
                 Err(Paused) => ns.askers[a].trace = trace,
@@ -445,7 +455,7 @@ fn push_asker_steps<const N: usize>(s: &State<N>, a: usize, out: &mut Vec<State<
             let mut trace = ns.askers[a].trace;
             let (res, reset) = {
                 let ops = Replay::new(&mut ns, &mut trace);
-                let res = flush_protocol::wait_flush(&ops, space, asked, number, 1);
+                let res = flush_protocol::wait_flush(&ops, whose, asked, number, 1);
                 (res, *ops.reset_trace.borrow())
             };
             match res {
@@ -466,11 +476,20 @@ fn push_asker_steps<const N: usize>(s: &State<N>, a: usize, out: &mut Vec<State<
 
 #[test]
 fn flush_protocol_holds_for_one_and_two_askers() {
-    let one = check_model([1]).expect("one asker must hold");
-    let same = check_model([1, 1]).expect("two askers on one space must hold");
-    let diff = check_model([1, 2]).expect("two askers on two spaces must hold");
+    let [first, second] = [1, 2].map(Whose::Space);
+    let one = check_model([first]).expect("one asker must hold");
+    let same = check_model([first, first]).expect("two askers on one space must hold");
+    let diff = check_model([first, second]).expect("two askers on two spaces must hold");
     println!("flush_model states (direct flush_protocol): one={one} same={same} diff={diff}");
     assert!(one > 0 && same > 0 && diff > 0);
+}
+
+/// The same for the kernel's stacks, which every CPU has after its first arrival.
+#[test]
+fn a_flush_of_the_stacks_leaves_nobody_out() {
+    let one = check_model([Whose::Kernel]).expect("one asker must hold");
+    let both = check_model([Whose::Kernel, Whose::Space(2)]).expect("a program's beside it");
+    println!("flush_model states: stacks={one}, beside a program's={both}");
 }
 
 /// The model above has one reader. Here every other CPU has the space, and there are as many as there may be. All
@@ -537,21 +556,25 @@ fn a_flush_waits_for_every_reader() {
             Ok(())
         }
     }
-    for last in 1..MAX_CPUS {
+    let both = [Whose::Space(SPACE), Whose::Kernel];
+    for (whose, last) in both
+        .into_iter()
+        .flat_map(|w| (1..MAX_CPUS).map(move |n| (w, n)))
+    {
         let readers = Readers {
             seen: [const { Cell::new(0) }; MAX_CPUS],
             told: Cell::new(0),
             last,
             others_have_answered: Cell::new(false),
         };
-        let Ok((asked, number)) = flush_protocol::start_flush(&readers, 0, SPACE, MAX_CPUS);
+        let Ok((asked, number)) = flush_protocol::start_flush(&readers, 0, whose, MAX_CPUS);
         let all = (!1, !1, 1);
         assert_eq!(
             (readers.told.get(), asked, number),
             all,
             "it didn't ask every CPU"
         );
-        let Ok(()) = flush_protocol::wait_flush(&readers, SPACE, asked, number, MAX_CPUS);
+        let Ok(()) = flush_protocol::wait_flush(&readers, whose, asked, number, MAX_CPUS);
         let seen = readers.seen[last].get();
         assert_eq!(
             seen, 1,
