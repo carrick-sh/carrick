@@ -29,4 +29,7 @@ carrick_wire::mistakes! {
     /// An x87 store that raises a page fault has already emptied the registers.
     PopsBeforeItFaults => ["carrick-soft-x86 an_x87_number_goes_nowhere_or_all_the_way"
         says "are not as on"] only_on "x86_64";
+    /// A new block gets its exits only after others have gone to make room. So it may get those of the block that has just run,
+    /// and the link that this one waits for leads the new block to itself.
+    ExitsComeAfterTheRoom => ["carrick-soft-x86 a_block_may_go_while_the_next_one_comes" says "it went another way"] only_on "x86_64";
 }

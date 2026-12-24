@@ -271,7 +271,7 @@ pub struct HostPort<S: Sys> {
     /// Bare: a count of replies.
     out: Cell<u32>,
     /// The host may have looked for the last time before it saw what was started last.
-    must_ring: Cell<bool>,
+    pub(crate) must_ring: Cell<bool>,
     /// It stays on its CPU.
     here: PhantomData<*mut ()>,
 }

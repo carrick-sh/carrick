@@ -7,4 +7,7 @@ carrick_wire::mistakes! {
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];
+    /// A process has ended, and its parent hears of that while the outputs are still open.
+    AnEndLeavesFilesOpen => ["carrick-guest-linux calls::an_output_closes_with_its_last_descriptor"
+        says "what the host hears"];
 }

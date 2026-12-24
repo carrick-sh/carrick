@@ -3,7 +3,7 @@
 //! reuse that allocator state after the child exits. A copied frame with stale
 //! or wrong bytes makes this tiny post-fork allocation return null or abort.
 
-use conformance_probes::{reap, report};
+use conformance_probes::{Child, report};
 
 fn main() {
     let tiny = String::from("seed");
@@ -19,11 +19,11 @@ fn main() {
     if pid == 0 {
         unsafe { libc::_exit(17) };
     }
-    let (reaped, status) = unsafe { reap(pid) };
+    let status = unsafe { Child::of(pid).ended() };
     let result = format!("exit:{}", libc::WEXITSTATUS(status));
     report!(
         seed_ok = (seed_ok && tiny_ok),
-        child_reaped = (reaped == pid && libc::WIFEXITED(status)),
+        child_reaped = libc::WIFEXITED(status),
         post_fork_heap_alloc = (result == "exit:17"),
     );
 }

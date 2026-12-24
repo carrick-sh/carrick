@@ -1,7 +1,7 @@
 {
   "program": "forkheapalloc",
   "arch": "x86_64",
-  "program_sha256": "59238ed6a497d9345af3fe0a4f51b329894b0a2c971006e5ec81ed4aff434352",
+  "program_sha256": "c9fef1fc4f2c00016786637b70b9d1437d211e7caeab65bdfd1989e99512e377",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

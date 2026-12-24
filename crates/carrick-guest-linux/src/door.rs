@@ -17,7 +17,7 @@ use carrick_wire::{Count, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     // As on a Linux that was built without it: unimplemented(2). It's no gap in carrick, so nobody counts it.
     if cx.regs().feature().is_some_and(|its| is_off(me, its)) {
@@ -41,8 +41,9 @@ where
         Call::SchedYield => answer(family::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
-        Call::Writev => passed.to(|args| files::writev(cx, me, args)),
+        Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
+        Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
         Call::Fstat => passed.to(|args| files::fstat(cx, me, args)),
         Call::Dup => passed.to(|args| files::dup(cx, me, args)),
         Call::Dup2 => passed.to(|args| files::dup2(cx, me, args)),

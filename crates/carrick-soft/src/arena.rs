@@ -9,6 +9,11 @@
 //! back to the host; at most one empty region is kept, so a working set that
 //! sits on a region boundary does not map and unmap on every block.
 //!
+//! **What a block has besides its code** lies in regions too ([`CodeArena::place`]), in others that can be written and never
+//! run. It could be on the heap. But the heap keeps what it once got from the host, so a guest that fills it with small blocks
+//! and then comes with long code would have both (#4592). Here everything counts, by whole regions, and goes back by whole
+//! regions. The caller says with each piece how much all of it may be ([`CodeArena::bytes`]).
+//!
 //! **W^X.** Code bytes reach a region through `pwrite` on its backing
 //! descriptor, never through a store. The arena therefore holds no writable
 //! mapping of code at all, at any time: not a second alias, and not a
@@ -40,10 +45,13 @@ mod buffer;
 mod publish;
 mod sys;
 
+use crate::budget::HostBytes;
 pub use buffer::{JitCodeBuffer, PublicationWork};
+use carrick_wire::wrong;
 pub use publish::PublishError;
 use publish::publish_instructions;
-use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,6 +60,8 @@ pub use sys::MappingCalls;
 /// Bytes in one shared region. A block larger than this gets a region of
 /// its own, rounded up to [`REGION_GRAIN`].
 pub const REGION_BYTES: usize = 2 << 20;
+/// The same for what isn't code. There is less of it.
+pub const DATA_REGION_BYTES: usize = 512 << 10;
 /// Slot size and alignment: a host cache line, so two blocks never share one.
 pub const SLOT_QUANTUM: usize = 64;
 /// Size grain of an oversized block's own region: a multiple of every host
@@ -69,6 +79,8 @@ pub enum ArenaError {
     /// The host refused a region (no anonymous executable shared memory on
     /// this host, or it is out of memory or address space).
     Allocate,
+    /// The caller allows no more memory. There will be room when other blocks have gone.
+    Full,
     /// The bytes could not be written, or this host has no instruction
     /// publication (`PublishError::UnsupportedHost`).
     Publish,
@@ -80,10 +92,12 @@ pub struct ArenaCensus {
     /// Regions mapped, the kept empty one included.
     pub regions: usize,
     /// Bytes mapped executable: what the arena holds of the host's address
-    /// space, and the bound on what it holds of its memory.
+    /// space for code, and the bound on what it holds of its memory.
     pub mapped_bytes: usize,
     /// High-water mark of `mapped_bytes`.
     pub peak_mapped_bytes: usize,
+    /// Bytes mapped for what isn't code. Those regions aren't in the other numbers.
+    pub data_bytes: usize,
     /// Bytes in live slots.
     pub live_bytes: usize,
     /// Live blocks.
@@ -94,114 +108,141 @@ pub struct ArenaCensus {
     pub regions_released: u64,
 }
 
+/// What a region is for. No region is for both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum For {
+    /// It can run, and nobody can write it but through `Region::backing`.
+    Code,
+    /// It can be written, and never runs.
+    Data,
+}
+
+impl For {
+    /// How large a region is, if nothing larger has to fit in.
+    const fn region(self) -> usize {
+        match self {
+            For::Code => REGION_BYTES,
+            For::Data => DATA_REGION_BYTES,
+        }
+    }
+}
+
 struct Region {
-    exec: NonNull<u8>,
-    backing: OwnedFd,
+    start: NonNull<u8>,
     size: usize,
-    /// Everything at or above this offset has never been handed out since
-    /// the region was last empty.
-    bump: usize,
+    /// Only code has this.
+    backing: Option<OwnedFd>,
     live: usize,
-    /// Free slots below `bump`, by offset; neighbours are merged.
-    free: BTreeMap<usize, usize>,
-    free_bytes: usize,
+    /// A bit for each quantum: somebody has it.
+    taken: Box<[u64]>,
+    /// No hole is longer than so many quanta. So nobody looks again where nothing was found.
+    longest: usize,
     calls: Arc<sys::Counter>,
 }
 
 impl Region {
-    fn new(size: usize, calls: &Arc<sys::Counter>) -> Option<Self> {
-        let backing = backing::create(size)?;
-        let exec = backing::map_executable(calls, &backing, size)?;
+    fn new(kind: For, size: usize, calls: &Arc<sys::Counter>) -> Option<Self> {
+        let backing = match kind {
+            For::Code => Some(backing::create(size)?),
+            For::Data => None,
+        };
+        let start = match &backing {
+            Some(backing) => backing::map_executable(calls, backing, size)?,
+            None => backing::map_writable(calls, size)?,
+        };
         Some(Self {
-            exec,
-            backing,
+            start,
             size,
-            bump: 0,
+            backing,
             live: 0,
-            free: BTreeMap::new(),
-            free_bytes: 0,
+            taken: vec![0; Self::words(size)].into_boxed_slice(),
+            longest: size / SLOT_QUANTUM,
             calls: Arc::clone(calls),
         })
     }
-
-    fn take_fresh(&mut self, need: usize) -> Option<usize> {
-        let end = self.bump.checked_add(need)?;
-        if end > self.size {
-            return None;
-        }
-        let offset = self.bump;
-        self.bump = end;
-        self.live += 1;
-        Some(offset)
+    fn is_for(&self, kind: For) -> bool {
+        self.backing.is_some() == (kind == For::Code)
+    }
+    const fn words(size: usize) -> usize {
+        (size / SLOT_QUANTUM).div_ceil(64)
+    }
+    /// What a region of `size` bytes takes of the host's memory, with what the arena knows about it.
+    const fn bytes(size: usize) -> HostBytes {
+        HostBytes::new(size).plus(HostBytes::piece(Self::words(size) * size_of::<u64>()))
     }
 
-    fn take_freed(&mut self, need: usize) -> Option<usize> {
-        if self.free_bytes < need {
-            return None;
-        }
-        let (&offset, &len) = self.free.iter().find(|&(_, &len)| len >= need)?;
-        self.free.remove(&offset);
-        if len > need {
-            self.free.insert(offset + need, len - need);
-        }
-        self.free_bytes -= need;
-        self.live += 1;
-        Some(offset)
-    }
-
-    /// Return a slot. The region is not empty afterwards.
-    fn give_back(&mut self, offset: usize, len: usize) {
-        if offset + len == self.bump {
-            self.bump = offset;
-            while let Some((&last, &last_len)) = self.free.last_key_value()
-                && last + last_len == self.bump
-            {
-                self.free.remove(&last);
-                self.free_bytes -= last_len;
-                self.bump = last;
+    /// The first quantum from `from` on that somebody has, or that nobody has. The end, if there is none.
+    fn next(&self, from: usize, somebody: bool) -> usize {
+        let end = self.size / SLOT_QUANTUM;
+        let mut word = from / 64;
+        let mut wanted = u64::MAX << (from % 64);
+        while let Some(&taken) = self.taken.get(word) {
+            wanted &= if somebody { taken } else { !taken };
+            if wanted != 0 {
+                return end.min(word * 64 + wanted.trailing_zeros() as usize);
             }
-            return;
+            (word, wanted) = (word + 1, u64::MAX);
         }
-        let (mut start, mut merged) = (offset, len);
-        if let Some((&before, &before_len)) = self.free.range(..offset).next_back()
-            && before + before_len == offset
-        {
-            self.free.remove(&before);
-            start = before;
-            merged += before_len;
+        end
+    }
+    fn turn(&mut self, first: usize, quanta: usize) {
+        for at in first..first + quanta {
+            self.taken[at / 64] ^= 1 << (at % 64);
         }
-        if let Some(after_len) = self.free.remove(&(offset + len)) {
-            merged += after_len;
+    }
+    /// The first hole that is long enough.
+    fn take(&mut self, quanta: usize) -> Option<usize> {
+        if quanta > self.longest {
+            return None;
         }
-        self.free.insert(start, merged);
-        self.free_bytes += len;
+        let (mut from, mut longest) = (0, 0);
+        loop {
+            let first = self.next(from, false);
+            let end = self.next(first, true);
+            if end - first >= quanta {
+                self.turn(first, quanta);
+                self.live += 1;
+                return Some(first * SLOT_QUANTUM);
+            }
+            if first == end {
+                self.longest = longest;
+                return None;
+            }
+            longest = longest.max(end - first);
+            from = end;
+        }
+    }
+    fn give_back(&mut self, offset: usize, len: usize) {
+        self.turn(offset / SLOT_QUANTUM, len / SLOT_QUANTUM);
+        self.live -= 1;
+        self.longest = self.size / SLOT_QUANTUM;
     }
 }
 
 impl Drop for Region {
     fn drop(&mut self) {
-        // SAFETY: `exec` and `size` are this region's own mapping, and no
+        // SAFETY: `start` and `size` are this region's own mapping, and no
         // `ArenaCode` points into it: a region is dropped only with no live
         // slot.
-        unsafe { sys::munmap(&self.calls, self.exec.as_ptr(), self.size) };
+        unsafe { sys::munmap(&self.calls, self.start.as_ptr(), self.size) };
     }
 }
 
 #[derive(Default)]
 struct Inner {
     regions: Vec<Option<Region>>,
-    /// The region fresh slots come from.
-    current: Option<usize>,
+    /// What all of them take.
+    bytes: HostBytes,
     census: ArenaCensus,
-    calls: Arc<sys::Counter>,
+    /// For code, and for everything else.
+    calls: [Arc<sys::Counter>; 2],
     /// What a test wants to fail next.
     #[cfg(test)]
     refuse: Option<ArenaError>,
 }
 
-// SAFETY: a region's pointer is to its own shared mapping, which is never
-// written through and lives until the region drops; all bookkeeping is
-// behind the arena's mutex.
+// SAFETY: a region's pointer is to its own mapping, which lives until the region drops. Code is never written through it, and
+// a piece of data belongs to its `Placed`. All bookkeeping is behind the arena's mutex.
 unsafe impl Send for Inner {}
 
 impl Inner {
@@ -209,76 +250,114 @@ impl Inner {
         self.regions.get_mut(id)?.as_mut()
     }
 
-    fn allocate(&mut self, need: usize) -> Result<(usize, usize), ArenaError> {
-        if let Some(id) = self.current
-            && let Some(offset) = self.region(id).and_then(|region| region.take_fresh(need))
-        {
-            return Ok((id, offset));
-        }
+    /// All that the arena takes of the host's memory, with a new region of so many bytes.
+    fn bytes(&self, new: Option<usize>) -> HostBytes {
+        let another = new.is_some() && self.regions.iter().all(Option::is_some);
+        let places = self.regions.len() + usize::from(another);
+        self.bytes
+            .plus(new.map_or(HostBytes::default(), Region::bytes))
+            .plus(HostBytes::piece(places * size_of::<Option<Region>>()))
+    }
+
+    /// Takes a slot for so many bytes: the region, and where in it. The arena takes no more than `most` then.
+    fn allocate(
+        &mut self,
+        kind: For,
+        need: usize,
+        most: HostBytes,
+    ) -> Result<(usize, usize), ArenaError> {
+        // The caller may have less room than the last time.
+        self.make_room(None, most)?;
+        let quanta = need / SLOT_QUANTUM;
         for (id, region) in self.regions.iter_mut().enumerate() {
-            if let Some(offset) = region.as_mut().and_then(|region| region.take_freed(need)) {
-                return Ok((id, offset));
-            }
-        }
-        for (id, region) in self.regions.iter_mut().enumerate() {
-            if let Some(offset) = region.as_mut().and_then(|region| region.take_fresh(need)) {
-                self.current = Some(id);
+            if let Some(region) = region.as_mut().filter(|region| region.is_for(kind))
+                && let Some(offset) = region.take(quanta)
+            {
                 return Ok((id, offset));
             }
         }
         let size = need
             .checked_next_multiple_of(REGION_GRAIN)
             .ok_or(ArenaError::Size)?
-            .max(REGION_BYTES);
+            .max(kind.region());
+        self.make_room(Some(size), most)?;
         #[cfg(test)]
         if self.refuse == Some(ArenaError::Allocate) {
             return Err(ArenaError::Allocate);
         }
-        let mut region = Region::new(size, &self.calls).ok_or(ArenaError::Allocate)?;
-        let offset = region.take_fresh(need).ok_or(ArenaError::Size)?;
+        let mut region =
+            Region::new(kind, size, &self.calls[kind as usize]).ok_or(ArenaError::Allocate)?;
+        let offset = region.take(quanta).ok_or(ArenaError::Size)?;
         let id = match self.regions.iter().position(Option::is_none) {
             Some(id) => id,
             None => {
+                self.regions.reserve_exact(1);
                 self.regions.push(None);
                 self.regions.len() - 1
             }
         };
         self.regions[id] = Some(region);
-        self.current = Some(id);
-        self.census.regions += 1;
-        self.census.regions_created += 1;
-        self.census.mapped_bytes += size;
-        self.census.peak_mapped_bytes = self.census.peak_mapped_bytes.max(self.census.mapped_bytes);
+        if !(wrong!(DataCountsNothing) && kind == For::Data) {
+            self.bytes = self.bytes.plus(Region::bytes(size));
+        }
+        let census = &mut self.census;
+        match kind {
+            For::Code => {
+                census.regions += 1;
+                census.regions_created += 1;
+                census.mapped_bytes += size;
+                census.peak_mapped_bytes = census.peak_mapped_bytes.max(census.mapped_bytes);
+            }
+            For::Data => census.data_bytes += size,
+        }
         Ok((id, offset))
     }
 
-    fn release(&mut self, id: usize, offset: usize, len: usize) {
-        let another_is_empty = self
-            .regions
-            .iter()
-            .enumerate()
-            .any(|(other, region)| other != id && region.as_ref().is_some_and(|r| r.live == 0));
+    /// Room for a new region. Those that are kept empty for later go first.
+    fn make_room(&mut self, new: Option<usize>, most: HostBytes) -> Result<(), ArenaError> {
+        while self.bytes(new) > most {
+            let empty = |region: &Option<Region>| region.as_ref().is_some_and(|r| r.live == 0);
+            let id = self.regions.iter().position(empty);
+            self.unmap(id.ok_or(ArenaError::Full)?);
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, id: usize, start: NonNull<u8>, len: usize) {
         let Some(region) = self.region(id) else {
             return;
         };
-        region.live -= 1;
+        region.give_back(start.addr().get() - region.start.addr().get(), len);
         if region.live > 0 {
-            region.give_back(offset, len);
             return;
         }
-        region.bump = 0;
-        region.free.clear();
-        region.free_bytes = 0;
-        // Keep one ordinary empty region; hand every other one back.
-        if another_is_empty || region.size != REGION_BYTES {
-            let size = region.size;
-            self.regions[id] = None;
-            if self.current == Some(id) {
-                self.current = None;
+        let kind = if region.is_for(For::Code) {
+            For::Code
+        } else {
+            For::Data
+        };
+        let ordinary = region.size == kind.region();
+        let another_is_empty = self.regions.iter().enumerate().any(|(other, region)| {
+            let empty = |r: &Region| r.is_for(kind) && r.live == 0;
+            other != id && region.as_ref().is_some_and(empty)
+        });
+        // Keep one ordinary empty region of each kind; hand every other one back.
+        if another_is_empty || !ordinary {
+            self.unmap(id);
+        }
+    }
+
+    fn unmap(&mut self, id: usize) {
+        if let Some(region) = self.regions[id].take() {
+            self.bytes = self.bytes.less(Region::bytes(region.size));
+            let census = &mut self.census;
+            if region.is_for(For::Code) {
+                census.regions -= 1;
+                census.regions_released += 1;
+                census.mapped_bytes -= region.size;
+            } else {
+                census.data_bytes -= region.size;
             }
-            self.census.regions -= 1;
-            self.census.regions_released += 1;
-            self.census.mapped_bytes -= size;
         }
     }
 }
@@ -306,36 +385,66 @@ impl CodeArena {
     /// [`entry`](ArenaCode::entry) is executable and stays unchanged until
     /// the owner drops. On an error no slot is taken.
     pub fn publish(&self, bytes: &[u8]) -> Result<ArenaCode, ArenaError> {
-        if bytes.is_empty() || bytes.len() > MAX_BLOCK_BYTES {
-            return Err(ArenaError::Size);
-        }
-        let slot = bytes.len().next_multiple_of(SLOT_QUANTUM);
+        self.publish_within(bytes, HostBytes::UNBOUNDED)
+    }
+
+    /// As [`publish`](Self::publish), but only if [`bytes`](Self::bytes) isn't more than `most` then.
+    pub fn publish_within(&self, bytes: &[u8], most: HostBytes) -> Result<ArenaCode, ArenaError> {
+        let code = self.slot(For::Code, bytes.len(), most)?;
         let mut inner = bookkeeping(&self.inner);
-        let (region_id, offset) = inner.allocate(slot)?;
         #[cfg(test)]
         if inner.refuse == Some(ArenaError::Publish) {
-            inner.release(region_id, offset, slot);
             return Err(ArenaError::Publish);
         }
-        let entry = inner.region(region_id).and_then(|region| {
-            backing::put(&region.backing, bytes, offset)?;
-            // SAFETY: the slot lies inside the region's mapping.
-            let entry = unsafe { region.exec.add(offset) };
-            publish_instructions(entry.as_ptr(), bytes.len()).ok()?;
-            Some(entry)
+        let written = inner.region(code.region).and_then(|region| {
+            let offset = code.start.addr().get() - region.start.addr().get();
+            backing::put(region.backing.as_ref()?, bytes, offset)?;
+            publish_instructions(code.start.as_ptr(), bytes.len()).ok()
         });
-        let Some(entry) = entry else {
-            inner.release(region_id, offset, slot);
-            return Err(ArenaError::Publish);
-        };
-        inner.census.live_blocks += 1;
-        inner.census.live_bytes += slot;
+        drop(inner);
+        written.map(|()| code).ok_or(ArenaError::Publish)
+    }
+
+    /// Room for a `T` that isn't code, under the same condition.
+    pub fn room<T>(&self, most: HostBytes) -> Result<Room<T>, ArenaError> {
+        const { assert!(align_of::<T>() <= SLOT_QUANTUM) };
+        let slot = self.slot(For::Data, size_of::<T>(), most)?;
+        Ok(Room(slot, PhantomData))
+    }
+
+    /// A copy of `values` in the arena's memory for what isn't code, under the same condition.
+    pub fn place<T: Copy>(&self, values: &[T], most: HostBytes) -> Result<Placed<[T]>, ArenaError> {
+        const { assert!(align_of::<T>() <= SLOT_QUANTUM) };
+        // Even no values at all get a slot, so that there is something to own.
+        let slot = self.slot(For::Data, size_of_val(values).max(1), most)?;
+        let start = slot.start.cast::<T>();
+        // SAFETY: the slot is new, so nobody else has it. It's as large as the values, and starts at a quantum, which is
+        // enough for a `T`.
+        unsafe { start.copy_from_nonoverlapping(NonNull::from(values).cast(), values.len()) };
+        Ok(Placed {
+            value: NonNull::slice_from_raw_parts(start, values.len()),
+            slot,
+        })
+    }
+
+    fn slot(&self, kind: For, bytes: usize, most: HostBytes) -> Result<ArenaCode, ArenaError> {
+        if bytes == 0 || bytes > MAX_BLOCK_BYTES {
+            return Err(ArenaError::Size);
+        }
+        let len = bytes.next_multiple_of(SLOT_QUANTUM);
+        let mut inner = bookkeeping(&self.inner);
+        let (region, offset) = inner.allocate(kind, len, most)?;
+        let start = inner.region(region).ok_or(ArenaError::Allocate)?.start;
+        if kind == For::Code {
+            inner.census.live_blocks += 1;
+            inner.census.live_bytes += len;
+        }
         Ok(ArenaCode {
             arena: Arc::clone(&self.inner),
-            region: region_id,
-            offset,
-            slot,
-            entry,
+            // SAFETY: the slot lies inside the region's mapping.
+            start: unsafe { start.add(offset) },
+            region,
+            len,
         })
     }
 
@@ -343,19 +452,30 @@ impl CodeArena {
         bookkeeping(&self.inner).census
     }
 
-    /// What this arena has asked the host to map and unmap.
-    pub fn mapping_calls(&self) -> MappingCalls {
-        bookkeeping(&self.inner).calls.now()
+    /// All that the arena takes of the host's memory now: its regions, and what it knows about them.
+    pub fn bytes(&self) -> HostBytes {
+        bookkeeping(&self.inner).bytes(None)
     }
 
-    /// The `[start, end)` host address range of every mapped region.
+    /// What this arena has asked the host to map and unmap for code.
+    pub fn mapping_calls(&self) -> MappingCalls {
+        bookkeeping(&self.inner).calls[For::Code as usize].now()
+    }
+
+    /// The same for everything else.
+    pub fn data_mapping_calls(&self) -> MappingCalls {
+        bookkeeping(&self.inner).calls[For::Data as usize].now()
+    }
+
+    /// The `[start, end)` host address range of every region with code.
     pub fn region_spans(&self) -> Vec<(usize, usize)> {
         bookkeeping(&self.inner)
             .regions
             .iter()
             .flatten()
+            .filter(|region| region.is_for(For::Code))
             .map(|region| {
-                let start = region.exec.as_ptr() as usize;
+                let start = region.start.as_ptr() as usize;
                 (start, start + region.size)
             })
             .collect()
@@ -369,7 +489,7 @@ impl CodeArena {
 /// second owner could free a slot that is still running.
 /// ```compile_fail,E0509
 /// fn forge(code: carrick_soft::arena::ArenaCode, arena: carrick_soft::arena::CodeArena) {
-///     let _ = carrick_soft::arena::ArenaCode { entry: std::ptr::NonNull::dangling(), ..code };
+///     let _ = carrick_soft::arena::ArenaCode { start: std::ptr::NonNull::dangling(), ..code };
 /// }
 /// ```
 /// ```compile_fail,E0308
@@ -379,10 +499,9 @@ impl CodeArena {
 /// ```
 pub struct ArenaCode {
     arena: Arc<Mutex<Inner>>,
+    start: NonNull<u8>,
     region: usize,
-    offset: usize,
-    slot: usize,
-    entry: NonNull<u8>,
+    len: usize,
 }
 
 // SAFETY: the block's bytes are immutable for the owner's life and the
@@ -394,24 +513,86 @@ unsafe impl Sync for ArenaCode {}
 impl ArenaCode {
     /// The block's executable host address.
     pub fn entry(&self) -> u64 {
-        self.entry.as_ptr() as u64
+        self.start.as_ptr() as u64
     }
 
     /// Bytes of the arena this block holds: its length rounded up to
     /// [`SLOT_QUANTUM`]. This is its residency footprint.
     pub fn slot_bytes(&self) -> usize {
-        self.slot
+        self.len
     }
 }
 
 impl Drop for ArenaCode {
     fn drop(&mut self) {
         let mut inner = bookkeeping(&self.arena);
-        inner.census.live_blocks -= 1;
-        inner.census.live_bytes -= self.slot;
-        inner.release(self.region, self.offset, self.slot);
+        if inner
+            .region(self.region)
+            .is_some_and(|r| r.is_for(For::Code))
+        {
+            inner.census.live_blocks -= 1;
+            inner.census.live_bytes -= self.len;
+        }
+        inner.release(self.region, self.start, self.len);
     }
 }
+
+/// Room for a `T` in an arena.
+pub struct Room<T>(ArenaCode, PhantomData<T>);
+
+impl<T> Room<T> {
+    pub fn put(self, value: T) -> Placed<T> {
+        let place = self.0.start.cast::<T>();
+        // SAFETY: the slot is new, so nobody else has it. `CodeArena::room` has made it large enough, and it starts at a
+        // quantum, which is enough for a `T`.
+        unsafe { place.write(value) };
+        Placed {
+            value: place,
+            slot: self.0,
+        }
+    }
+}
+
+/// Something that isn't code, in an arena. It's the only owner, as a `Box` is.
+pub struct Placed<T: ?Sized> {
+    value: NonNull<T>,
+    /// It goes back after the value has gone.
+    slot: ArenaCode,
+}
+
+impl<T: ?Sized> Placed<T> {
+    /// Bytes of the arena that it holds.
+    pub fn slot_bytes(this: &Placed<T>) -> usize {
+        this.slot.len
+    }
+}
+
+impl<T: ?Sized> Deref for Placed<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: the value is there until `self` drops, and only `self` leads to it.
+        unsafe { self.value.as_ref() }
+    }
+}
+
+impl<T: ?Sized> DerefMut for Placed<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as above, and nobody else has `self` now.
+        unsafe { self.value.as_mut() }
+    }
+}
+
+impl<T: ?Sized> Drop for Placed<T> {
+    fn drop(&mut self) {
+        // SAFETY: as above, and nobody will ask for the value again.
+        unsafe { self.value.drop_in_place() };
+    }
+}
+
+// SAFETY: it owns its value, as a `Box` does, and the slot may go anywhere.
+unsafe impl<T: ?Sized + Send> Send for Placed<T> {}
+// SAFETY: as above.
+unsafe impl<T: ?Sized + Sync> Sync for Placed<T> {}
 
 /// The host leaf: anonymous shared memory that can be mapped executable and
 /// written through its descriptor.
@@ -462,6 +643,20 @@ mod backing {
                 libc::PROT_READ | libc::PROT_EXEC,
                 libc::MAP_SHARED,
                 backing.as_raw_fd(),
+            )
+        }
+    }
+
+    /// Memory of this process alone, for what isn't code.
+    pub(super) fn map_writable(calls: &sys::Counter, size: usize) -> Option<NonNull<u8>> {
+        // SAFETY: a new private mapping at a kernel-chosen address.
+        unsafe {
+            sys::mmap(
+                calls,
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
             )
         }
     }
@@ -536,7 +731,8 @@ mod tests {
                 // SAFETY: an all-zero `stat` is a valid value to overwrite.
                 let mut stat: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: a live descriptor and a writable `stat`.
-                let said = unsafe { libc::fstat(region.backing.as_raw_fd(), &mut stat) };
+                let said =
+                    unsafe { libc::fstat(region.backing.as_ref().unwrap().as_raw_fd(), &mut stat) };
                 assert_eq!(said, 0);
                 stat.st_ino
             })
@@ -722,6 +918,133 @@ mod tests {
         let code = arena.publish(&returning(0x77)).unwrap();
         drop(arena);
         assert_eq!(call(&code), 0x77);
+    }
+
+    /// With a limit, the arena takes no more of the host's memory than that. If there is no room, it says so, and has taken
+    /// nothing. A block that goes makes room for another one as large.
+    #[test]
+    fn a_limit_holds() {
+        let arena = CodeArena::new();
+        let block = vec![0xcc; REGION_BYTES / 8];
+        // As much as two regions of blocks take, and not a byte more.
+        let most = {
+            let arena = CodeArena::new();
+            let _blocks: Vec<_> = (0..16).map(|_| arena.publish(&block).unwrap()).collect();
+            arena.bytes()
+        };
+        let mut blocks: Vec<_> = (0..16)
+            .map(|_| arena.publish_within(&block, most).unwrap())
+            .collect();
+        let full = arena.census();
+        assert_eq!((full.regions, full.live_blocks), (2, 16));
+        assert_eq!(arena.bytes(), most);
+        let another = arena.publish_within(&block, most).err();
+        assert_eq!(another, Some(ArenaError::Full));
+        assert_eq!(arena.place(&[1_u8], most).err(), Some(ArenaError::Full));
+        assert_eq!(arena.census(), full);
+        blocks.swap_remove(5);
+        blocks.push(arena.publish_within(&block, most).unwrap());
+        assert_eq!(arena.census(), full);
+
+        // The limit may come down. Then even a hole is no room, until a region has gone. The arena doesn't keep an empty one
+        // then, and it makes no difference whether it was for code.
+        let less = most.less(HostBytes::new(REGION_BYTES));
+        blocks.sort_by_key(ArenaCode::entry);
+        blocks.pop();
+        let another = arena.publish_within(&block, less).err();
+        assert_eq!(another, Some(ArenaError::Full));
+        blocks.truncate(8);
+        assert_eq!(arena.census().regions, 2);
+        let number = arena.place(&[1_u8], most).unwrap();
+        assert_eq!(arena.census().regions, 1);
+        drop(number);
+        blocks.pop();
+        assert!(arena.census().data_bytes > 0);
+        blocks.push(arena.publish_within(&block, less).unwrap());
+        assert_eq!((arena.census().regions, arena.census().data_bytes), (1, 0));
+        assert!(arena.bytes() <= less);
+    }
+
+    /// Slots of all lengths come and go. No two of them may overlap, and one that fits into a hole must find it. The arena is
+    /// compared with a plain list of who has which quantum.
+    #[test]
+    fn no_two_slots_overlap() {
+        let arena = CodeArena::new();
+        let quanta = DATA_REGION_BYTES / SLOT_QUANTUM;
+        let first = arena.place(&[0_u8], HostBytes::UNBOUNDED).unwrap();
+        let start = first.as_ptr().addr();
+        // One region, and nothing more.
+        let most = arena.bytes();
+        let mut who = vec![0_u32; quanta];
+        who[0] = u32::MAX;
+        let mut slots: Vec<(u32, Placed<[u32]>)> = Vec::new();
+        let mut random = 1_u64;
+        let (mut found, mut full) = (0, 0);
+        for name in 1..20_000 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let some = (random >> 33) as usize;
+            if some % 5 < 2 && !slots.is_empty() {
+                let (name, slot) = slots.swap_remove(some / 5 % slots.len());
+                assert!(slot.iter().all(|&word| word == name));
+                who.iter_mut()
+                    .filter(|who| **who == name)
+                    .for_each(|who| *who = 0);
+                continue;
+            }
+            // Mostly short ones, and now and then up to 256 quanta.
+            let words = 1 + some / 5 % (16 << (some / 64 % 9));
+            let need = (words * 4).div_ceil(SLOT_QUANTUM);
+            let hole = who
+                .windows(need)
+                .position(|hole| hole.iter().all(|&who| who == 0));
+            match arena.place(&vec![name; words], most) {
+                Ok(slot) => {
+                    let at = (slot.as_ptr().addr() - start) / SLOT_QUANTUM;
+                    assert_eq!(Some(at), hole, "slot {name}, of {need} quanta");
+                    who[at..at + need].fill(name);
+                    slots.push((name, slot));
+                    found += 1;
+                }
+                Err(refused) => {
+                    assert_eq!((refused, hole), (ArenaError::Full, None));
+                    full += 1;
+                }
+            }
+        }
+        assert!(
+            found > 5_000 && full > 100,
+            "{found} found room, {full} didn't"
+        );
+    }
+
+    /// What isn't code can't run, and what is code can't be written. A value in the arena ends when its owner does.
+    #[test]
+    fn data_has_its_own_regions() {
+        let arena = CodeArena::new();
+        let code = arena.publish(&returning(0x99)).unwrap();
+        let owner = Arc::new(5);
+        let room = arena.room::<(Arc<i32>, u8)>(HostBytes::UNBOUNDED).unwrap();
+        let mut value = room.put((Arc::clone(&owner), 6));
+        value.1 += 1;
+        assert_eq!((*value.0, value.1), (5, 7));
+        assert_eq!(call(&code), 0x99);
+        let at = std::ptr::from_ref(&*value).addr();
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let line = maps
+            .lines()
+            .find(|line| {
+                let (start, rest) = line.split_once('-').unwrap();
+                let (end, _) = rest.split_once(' ').unwrap();
+                let [start, end] = [start, end].map(|n| usize::from_str_radix(n, 16).unwrap());
+                (start..end).contains(&at)
+            })
+            .unwrap();
+        assert!(line.contains(" rw-p "), "{line}");
+        drop(value);
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert_eq!(arena.census().live_blocks, 1);
     }
 
     /// Refusals leave the arena as it was: a bad size, a host that refuses a

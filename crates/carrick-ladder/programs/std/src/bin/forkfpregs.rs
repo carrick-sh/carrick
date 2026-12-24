@@ -10,7 +10,7 @@
 //!
 //! Linux: all true. Deterministic booleans.
 
-use conformance_probes::{reap, report};
+use conformance_probes::{Child, report};
 use core::arch::asm;
 
 const LOW: u64 = 0xDEAD_BEEF;
@@ -117,18 +117,19 @@ fn main() {
         }
         let (r, w) = (fds[0], fds[1]);
         let (child, parent_low, parent_high) = fork_with_both(w);
+        let child = Child::of(child);
 
         libc::close(w);
         let mut found = [0u64; 2];
         let read = libc::read(r, found.as_mut_ptr().cast(), 16);
-        let end = reap(child);
+        let status = child.ended();
 
         report!(
             parent_low_ok = parent_low == LOW,
             parent_high_ok = parent_high == HIGH,
             child_low_preserved = read == 16 && found[0] == LOW,
             child_high_preserved = read == 16 && found[1] == HIGH,
-            child_ended_well = end == (child, 0),
+            child_ended_well = status == 0,
         );
     }
 }

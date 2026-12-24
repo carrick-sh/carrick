@@ -1,7 +1,7 @@
 {
   "program": "forkfpregs",
   "arch": "aarch64",
-  "program_sha256": "6fe07ea0a36719d4d8ae70c9f8aea4791dc07b5da4716a7b15cc94818ec94af1",
+  "program_sha256": "6ad1e723181bcd852694331c2a1d39667cde918456a117d1910d349254b592b2",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

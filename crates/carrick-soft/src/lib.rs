@@ -31,6 +31,8 @@ pub mod arena;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod block_cache;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod budget;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod code;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod domains;

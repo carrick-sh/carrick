@@ -1,0 +1,40 @@
+{
+  "program": "mmaptrimprotect",
+  "arch": "x86_64",
+  "program_sha256": "7ae2abc90986b990ba4d6628d5a4c76f0b39cee1d4789b1ef07b52b92362a79a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 304,
+  "stdout_sha256": "087786373d9a23b7da9a7cb361a76c83dd01ac48fcc12d72842d38fd51035c5e",
+  "stdout": "hinted_high_result=0\nhinted_high2_result=0\nhinted_high_shared_mprotect=ok\nhinted_high_shared_parent_seeded=ok\nhinted_high_shared_fork_visibility=0\nv8_readonly_page_errno=0\ntail_trim_only_errno=0\nlarge_reserve_errno=0\nuntrimmed_control_errno=0\nhinted_high_live_mprotect_errno=0\nhinted_high_rw_roundtrip=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      13,
+      28,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

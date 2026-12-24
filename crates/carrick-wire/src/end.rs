@@ -14,6 +14,8 @@ numbered! {
         Exited = 1,
         Faulted = 2,
         Killed = 3,
+        /// It needed memory, and there was none. A program gets a page when it first touches it, so this can come at
+        /// any time, and also if it has begun with too little.
         OutOfMemory = 4,
     }
 }
@@ -21,6 +23,8 @@ numbered! {
 numbered! {
     /// Why a program never ran.
     pub enum StartError {
+        /// There was no room for what the program brings along. Whatever else it has is only addresses at first. So a
+        /// program that needs more than there is may start, and end as [`How::OutOfMemory`].
         NoMemory = 1,
         /// This kernel has no such personality.
         NoPersonality = 2,
