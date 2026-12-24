@@ -1,0 +1,42 @@
+{
+  "program": "schedaffinitythreads",
+  "arch": "aarch64",
+  "program_sha256": "a68d59ea05033e870e58ff77b59285462069aa17c262592598e7eeaa8cb989a8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 321,
+  "stdout_sha256": "84f1210cf1087096f6e1f86dfe15882ac6bf1f75b651f233641ef350e3a20145",
+  "stdout": "main_setaffinity_res=0\nmain_setaffinity_errno=0\nmain_getaffinity_size_rule=true\nmain_getaffinity_errno=0\nmain_mask_reflected=true\nthread_setaffinity_res=0\nthread_setaffinity_errno=0\nthread_getaffinity_size_rule=true\nthread_getaffinity_errno=0\nthread_mask_reflected=true\nthreads_independent=true\nclone_mask_inherited=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      122,
+      123,
+      134,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}
