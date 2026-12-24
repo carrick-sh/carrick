@@ -17,16 +17,18 @@
 //! }
 //! ```
 use crate::linux::Early;
-use carrick_arch::UserVa;
+use carrick_arch::{PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     ByteCount, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal,
     Rlimit, WaitKind, WaitsFor, Word,
 };
-use carrick_mem::{AccessError, Array, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
-use carrick_wire::{Cursor, Record, bytes_of, check, index, low_half, must, received, sent, wrong};
-use core::{marker::PhantomData, mem::offset_of};
+use carrick_wire::{
+    Cursor, Racy, Record, bytes_of, check, index, low_half, must, received, sent, wrong,
+};
+use core::{marker::PhantomData, mem::offset_of, ops::Range};
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
 pub trait Arguments {
@@ -240,6 +242,141 @@ impl Argument<1> for Undecided {
     fn read(_: [Arg; 1]) -> Undecided {
         Undecided(())
     }
+}
+
+/// Where a string is that ends with a zero, such as a path. How long it is, nobody knows before that zero has come.
+///
+/// So it's read piece by piece, and no piece goes on into the next page: behind the zero there may be nothing any more.
+/// A string that runs into a hole before its zero is EFAULT, and so is one that isn't in the user half at all.
+pub struct Text {
+    /// Its next byte. `None` is outside the user half.
+    at: Option<UserVa>,
+}
+impl Text {
+    /// Its next bytes: as many as `into` holds or fewer, but one at least. Its zero may be among them, and what follows
+    /// that isn't part of the string.
+    ///
+    /// Bare: a piece of a string, and room for it.
+    pub(crate) fn piece<'b, S: Sys>(
+        &mut self,
+        space: &Space<S>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        into: &'b mut [u8],
+    ) -> Result<&'b [u8], AccessError> {
+        let here = self.at.ok_or(NOT_THERE)?.get();
+        let most = into.len().min(left_in_its_page(here));
+        let into = must(into.get_mut(..most), "at most all of it");
+        let from = range(here, most).ok_or(NOT_THERE)?;
+        Transfer::new(space, from).get(at, me, &Racy::of(into))?;
+        self.at = here.checked_add(most as u64).and_then(UserVa::new);
+        Ok(into)
+    }
+}
+impl Argument<1> for Text {
+    type Read = Text;
+    fn read([at]: [Arg; 1]) -> Text {
+        Text { at: at.address() }
+    }
+}
+/// Where a list of strings is, with a null pointer at its end: what execve(2) gives to a new program.
+pub struct TextList {
+    /// `None` is a null pointer. That is a list with nothing in it, as on Linux: execve(2) says so, and that other
+    /// systems don't do it.
+    first: Option<Arg>,
+}
+impl TextList {
+    /// Some of its pointers. Of more than [`Texts::AT_ONCE`] only the first.
+    ///
+    /// Bare: which of them, counted from the list's first.
+    pub(crate) fn some<S: Sys>(
+        &self,
+        space: &Space<S>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        which: Range<usize>,
+    ) -> Result<Texts, AccessError> {
+        let n = which.len().min(Texts::AT_ONCE);
+        let Some(first) = &self.first else {
+            let all = [Word::ZERO; Texts::AT_ONCE];
+            return Ok(Texts { all, n });
+        };
+        let from = pointers(first, which.start, n).ok_or(NOT_THERE)?;
+        let mut from = Transfer::new(space, from);
+        let all = received(|to| {
+            let to = to.part(0, from.left());
+            from.get(at, me, &must(to, "no more than there is room for"))
+        })?;
+        Ok(Texts { all, n })
+    }
+    /// The `from`-th pointer, and those behind it in the same page. Nobody knows yet where the list ends, and behind its
+    /// end there may be nothing any more.
+    ///
+    /// Bare: which of them, counted from the list's first.
+    pub(crate) fn in_one_page(&self, from: usize) -> Range<usize> {
+        let first = self.first.as_ref().map_or(0, |first| first.0);
+        let before = (from as u64).saturating_mul(size_of::<Word>() as u64);
+        let left = left_in_its_page(first.saturating_add(before));
+        let n = left.checked_div(size_of::<Word>()).unwrap_or(1);
+        let n = n.clamp(1, Texts::AT_ONCE);
+        from..from.saturating_add(n)
+    }
+}
+impl Argument<1> for TextList {
+    type Read = TextList;
+    fn read([at]: [Arg; 1]) -> TextList {
+        let first = (at.0 != 0).then_some(at);
+        TextList { first }
+    }
+}
+/// A few pointers of a [`TextList`].
+pub(crate) struct Texts {
+    all: [Word; Texts::AT_ONCE],
+    /// Bare: how many of `all` there are.
+    n: usize,
+}
+impl Texts {
+    /// So many cross the kernel's own stack at once.
+    pub(crate) const AT_ONCE: usize = 16;
+    fn all(&self) -> &[Word] {
+        must(self.all.get(..self.n), "at most all of them")
+    }
+    /// How many come before the null pointer. `None` if that isn't among these.
+    ///
+    /// Bare: a count of pointers.
+    pub(crate) fn before_the_end(&self) -> Option<usize> {
+        self.all().iter().position(|one| *one == Word::ZERO)
+    }
+    /// Where each string is. A null pointer is a bad address here, like any other.
+    pub(crate) fn each(&self) -> impl DoubleEndedIterator<Item = Text> + '_ {
+        let text = |one: &Word| Text::read([left_in_memory(*one)]);
+        self.all().iter().map(text)
+    }
+}
+/// A string or a list isn't in the user half, so nobody has to look.
+const NOT_THERE: AccessError = AccessError::Fault { done: 0 };
+/// Bare: an address as a program passed it, and a count of bytes.
+fn left_in_its_page(at: u64) -> usize {
+    let into = at.checked_rem(PAGE as u64).map_or(0, index);
+    PAGE.saturating_sub(into)
+}
+/// Where so many pointers of a list are, from the `start`-th on. `None` if they aren't all in the user half.
+///
+/// Bare: two counts of pointers.
+fn pointers(first: &Arg, start: usize, n: usize) -> Option<UserRange> {
+    let bytes = |n: usize| n.checked_mul(size_of::<Word>());
+    let from = first.0.checked_add(bytes(start)? as u64)?;
+    range(from, bytes(n)?)
+}
+/// `None` if it isn't all in the user half.
+///
+/// Bare: an address as a program passed it, and how many bytes somebody reads there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a string's length comes with no call, and neither does a list's"
+)]
+fn range(at: u64, len: usize) -> Option<UserRange> {
+    UserRange::new(at, len)
 }
 
 /// Where a record is in the program's memory, or where one goes.

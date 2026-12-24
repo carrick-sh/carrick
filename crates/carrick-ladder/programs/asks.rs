@@ -12,6 +12,7 @@
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
 //! | `children:N,M,W` | forks twice, and the two end at once, with N and M. Waits for the first, or if W isn't 0 for the second. Then for the other one. Says what each status was, or what else the wait has answered |
 //! | `child:N` | forks. The child does what the next N arguments ask for, and ends with 0. The parent waits for it, says what its status was, and goes on behind them |
+//! | `again` | becomes itself with execve(2). The arguments behind this word are the new program's, and the environment stays. If it's still there afterwards, it says what the call has answered |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
 //! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
 //! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
@@ -243,6 +244,8 @@ const EXIT_GROUP: u64 = 231;
 #[cfg(target_arch = "x86_64")]
 const CLONE: u64 = 56;
 #[cfg(target_arch = "x86_64")]
+const EXECVE: u64 = 59;
+#[cfg(target_arch = "x86_64")]
 const WAIT4: u64 = 61;
 #[cfg(target_arch = "aarch64")]
 const WRITE: u64 = 64;
@@ -251,11 +254,14 @@ const EXIT_GROUP: u64 = 94;
 #[cfg(target_arch = "aarch64")]
 const CLONE: u64 = 220;
 #[cfg(target_arch = "aarch64")]
+const EXECVE: u64 = 221;
+#[cfg(target_arch = "aarch64")]
 const WAIT4: u64 = 260;
 /// All that `fork` asks of `clone`: a signal when the child ends.
 const SIGCHLD: u64 = 17;
 
 const AT_RANDOM: u64 = 25;
+const AT_EXECFN: u64 = 31;
 const PAGE: usize = 4096;
 /// More than a pipe of Linux holds, or a stream of ours.
 const LEN: usize = 20 * PAGE;
@@ -327,6 +333,8 @@ fn children([first, second, turned, ..]: Numbers) {
 }
 /// Whose the next arguments are.
 struct Row {
+    /// Behind the one that is being done.
+    next: *const u64,
     /// So many are this process's own. Then it ends.
     own: u64,
     /// So many are its child's, and it leaves them out.
@@ -343,6 +351,7 @@ impl Row {
         }
     }
     fn next_is_own(&mut self) -> bool {
+        self.next = self.next.wrapping_add(1);
         if self.own == 0 {
             exit(0)
         }
@@ -432,6 +441,7 @@ extern "C" fn main(stack: *const u64) -> ! {
         let args = stack.add(1);
         let env = strings(args, |_| ());
         let mut row = Row {
+            next: args.add(1),
             own: u64::MAX,
             childs: 0,
         };
@@ -470,6 +480,11 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64, row: &mut Row) {
             b"svc1" => say(svc1(numbers)),
             b"children" => children(numbers),
             b"child" => row.child(x),
+            b"again" => {
+                // This word is the new program's name.
+                let (path, args) = (entry(env, AT_EXECFN), row.next.sub(1) as u64);
+                say(call([EXECVE, path, args, env as u64, 0, 0, 0]))
+            }
             b"put" => (x as *mut u64).write_volatile(numbers[1]),
             b"get" => say((x as *const u64).read_volatile()),
             b"args" => _ = strings(args, line),

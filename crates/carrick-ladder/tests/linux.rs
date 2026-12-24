@@ -314,10 +314,13 @@ mod carrick {
             },
             stderr: ALL,
             ..Program {
+                // It can become itself.
+                path: c"/asks".into(),
                 file: file.to_vec(),
                 args: text(&case.args),
                 env: text(&case.env),
                 features,
+                ..Program::default()
             }
             .into()
         }
@@ -584,6 +587,10 @@ impl Steps {
         self.words.extend(its.words);
         self.hears.extend(its.hears);
         self.hears.push(status)
+    }
+    /// It becomes itself, and the new program does the rest.
+    fn again(&mut self) {
+        self.words.push("again".to_owned())
     }
     fn case(self) -> Case {
         Case {
@@ -1073,6 +1080,89 @@ fn a_child_begins_as_its_parent_is() {
     let mut after = holds(new);
     all.words.append(&mut after.words);
     all.hears.append(&mut after.hears);
+    everywhere([all.case()]);
+}
+/// execve(2), sigaltstack(2) and get_robust_list(2): what goes with the old program, and what stays. A handler goes, because it
+/// was in the old one's memory. The man pages don't say that an ignored signal loses its flags and its mask, but Linux does it.
+///
+/// The new program has as many descriptors as its limit allows.
+#[test]
+fn a_new_program_keeps_what_linux_lets_it_keep() {
+    const FLAGS: u64 = 0x5c00_0007;
+    let (new, old) = (*TAKES, *GIVES);
+    let actions = [
+        (Signal::SIGTERM, HANDLER, 0),
+        (Signal::SIGUSR1, 1, 1),
+        (Signal::SIGUSR2, 0, 0),
+    ];
+    let stack = [new, 0, 1 << 16];
+    let limits = [(4, [5, 6]), (7, [4, 9]), (3, [1 << 20, 2 << 20])];
+    let mut all = Steps::default();
+    for (signal, handler, _) in actions {
+        all.put(new, &[handler, FLAGS, 0x2222, 4]);
+        let number = signal.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new, 0, 8], 0);
+    }
+    all.put(new, &[1 << 9]);
+    all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+    all.put(new, &stack);
+    all.call(host::SYS_SIGALTSTACK, [new, 0], 0);
+    for (what, limit) in limits {
+        all.put(new, &limit);
+        all.call(host::SYS_PRLIMIT64, [0, what, new, 0], 0);
+    }
+    all.call(host::SYS_SET_ROBUST_LIST, [new, 24], 0);
+    all.call(host::SYS_UMASK, [0o77], 0o22);
+    all.call(host::SYS_DUP, [0], 3);
+
+    all.again();
+    for (signal, _, handler) in actions {
+        let number = signal.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, 0, old, 8], 0);
+        all.finds(old, &[handler, 0, 0, 0]);
+    }
+    all.call(host::SYS_RT_SIGPROCMASK, [0, 0, old, 8], 0);
+    all.finds(old, &[1 << 9]);
+    all.call(host::SYS_SIGALTSTACK, [0, old], 0);
+    // SS_DISABLE
+    all.finds(old, &[0, 2, 0]);
+    for (what, limit) in limits {
+        all.call(host::SYS_PRLIMIT64, [0, what, 0, old], 0);
+        all.finds(old, &limit);
+    }
+    all.call(host::SYS_GET_ROBUST_LIST, [0, old, old + 8], 0);
+    all.finds(old, &[0, 24]);
+    all.call(host::SYS_UMASK, [0], 0o77);
+    all.call(host::SYS_DUP, [0], EMFILE);
+    everywhere([all.case()]);
+}
+/// A new program reads what the old one has written into a pipe: execve(2), pipe(7). The end that is there still has no
+/// close-on-exec, and the other one has. So nobody can write any more, and the reader comes to the end.
+#[test]
+fn a_new_program_has_the_pipe_of_the_old_one() {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const SET_MARK: u64 = 2;
+    const GET_MARK: u64 = 1;
+    let (new, old) = (*TAKES, *GIVES);
+    let mut all = Steps::default();
+    let pipe = |all: &mut Steps, flags, out: u64, into: u64| {
+        all.call(host::SYS_PIPE2, [new, flags], 0);
+        all.finds(new, &[into << 32 | out])
+    };
+    pipe(&mut all, 0, 3, 4);
+    pipe(&mut all, CLOSES_ON_EXEC, 5, 6);
+    all.put(new, &[JUNK]);
+    all.call(host::SYS_WRITE, [4, new, 8], 8);
+    all.call(host::SYS_FCNTL, [4, SET_MARK, 1], 0);
+
+    all.again();
+    all.call(host::SYS_FCNTL, [3, GET_MARK], 0);
+    for closed in [4, 5, 6] {
+        all.call(host::SYS_FCNTL, [closed, GET_MARK], EBADF);
+    }
+    all.call(host::SYS_READ, [3, old, 100], 8);
+    all.finds(old, &[JUNK]);
+    all.call(host::SYS_READ, [3, old, 100], 0);
     everywhere([all.case()]);
 }
 /// A child has the handlers of its parent, and what it says about its signals doesn't save it either.
