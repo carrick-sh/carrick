@@ -9,4 +9,6 @@ carrick_wire::mistakes! {
     /// A child asks for its parent's number, and hears that this is outside its container.
     NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
         says "what two processes hear"];
+    /// A program lets others go first, and none of them does.
+    AYieldKeepsTheCpu => ["carrick-ladder a_yield_costs_exactly_this" says "100 rounds of yield on 1 CPUs"];
 }

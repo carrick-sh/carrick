@@ -482,3 +482,33 @@ fn a_pipe_costs_exactly_this() {
         }
     })
 }
+/// `sched_yield` lets another process go on if one is ready. So whoever asks for it again and again until something has happened
+/// doesn't keep its CPU from the one that would do it, and there are no time slices before slice 4 that would take it.
+#[test]
+fn a_yield_costs_exactly_this() {
+    let cost = [
+        // One each.
+        (Count::Call, 2),
+        // All else has been there since the first round.
+        (Count::Copy, 0),
+        (Count::Fault, 0),
+        (Count::Flush, 0),
+        (Count::FrameOut, 0),
+        (Count::FrameBack, 0),
+        (Count::StackOut, 0),
+        (Count::StackBack, 0),
+    ];
+    alone(move || {
+        for cpus in [1, 2] {
+            // The one fork: both write to their stack after it.
+            let rounds = Rounds::of(cpus, "yield", &[], |_| (1, 1));
+            let name = format!("yield on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.each_cost(&name, &NEVER[..4]);
+            // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
+            if cpus == 1 {
+                rounds.each_cost(&name, &[(Count::Switch, 2), (Count::Wake, 0)])
+            }
+        }
+    })
+}
