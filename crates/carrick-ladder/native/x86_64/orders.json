@@ -1,0 +1,16 @@
+{
+  "program": "orders",
+  "arch": "x86_64",
+  "program_sha256": "bca284b25fc32479a55c1ab12b0708edc6e78b1e84c1016e041738f32a8aa550",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1162,
+  "stdout_sha256": "a122ecac49c340ada2b90119b3319083f4b056bd9125620cbe088f16ed63f99c",
+  "stdout": "taken, and more than there is -17\ntaken, and neither private nor shared -17\ntaken, and of an unknown size -22\nmore than there is, neither private nor shared -22\nlonger than any gap -12\n  and neither private nor shared -12\n  and without a promise -12\nshared, but not a known flag -22\nshared or private, and both -22\n  what was there 0\na large page of an unknown size -22\n  neither private nor shared -22\na large page, fixed inside one -22\n  neither private nor shared -22\n  where another is -22\n  what was there 0\noutside, inside a page -22\n  and length 0 -22\noutside, length 0 0\noutside, an unknown right -22\na length that wraps around -12\n  an unknown right -12\n  inside a page -22\n  what was there 0\ngrowing down, over a hole -12\ngrowing up, over a hole -12\ngrowing down, before a hole -22\n  length 0 0\n  an unknown right -22\nboth ways -22\n  length 0 -22\n  a length that wraps around -22\n  what was there 0\nhalf of all addresses -12\n  the first page -14\n  the second page -14\nmore than a program has -12\n  the first page -14\n  the second page -14\nover a hole -12\n  the first page -14\n  the second page -14\n  behind it 0\nthe last page 0\n  and one behind it -12\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
