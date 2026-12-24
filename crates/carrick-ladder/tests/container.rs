@@ -1,17 +1,17 @@
-//! How a container ends that has many processes. The kernel is the one that ships, on the fake CPU, because only
-//! there a CPU can be held between two portions of the kills.
+//! How a container ends that has many processes, and what the host hears of one that goes on. The kernel is the one that
+//! ships, on the fake CPU, because only there a CPU can be held between two portions of the kills.
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Host, Step},
-    hosted::{HERE, PAGE, Slow, THERE, boot_with, code, launch_as, stop},
+    hosted::{HERE, PAGE, Slow, THERE, boot_with, code, kill, launch_as, only_one_is_at, stop},
     toy::load_code,
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
-use carrick_wire::{End, How, News, PersonalityName, StartError};
+use carrick_wire::{End, How, News, PersonalityName, Request, StartError};
 use std::{
     mem::take,
     sync::{Mutex, MutexGuard},
@@ -29,11 +29,20 @@ fn ends() -> MutexGuard<'static, Vec<How>> {
 
 /// Its first program makes a crowd in its own container, starts two others beside it, and sleeps. Each of those has a
 /// container of its own, and ends the crowd's.
+///
+/// If the first one is launched with a standard output, it only hands that to a child, and sleeps.
 struct Crowded<S: Sys> {
     threads: Pool<Member<S>>,
-    processes: Pool<Does>,
+    processes: Pool<Whole<S>>,
     crowd: Locked<Crowd<S>, FamilyL, S>,
+    /// The first program's, until it hands it on.
+    output: Locked<Output<S>, ObjectL, S>,
     never: Gate<Never, ObjectL, S>,
+}
+struct Output<S: Sys>(Option<Ref<Stream<S>>>);
+impl<S: Sys> Law for Output<S> {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// Its first process, until that ends. A child is there before anybody else gets this lock.
 struct Crowd<S: Sys>(Option<Ref<Process<S>>>);
@@ -55,6 +64,10 @@ impl State for Never {
 enum Does {
     /// The first one.
     Gathers,
+    /// Or this one.
+    HandsOver,
+    /// Its child, which has the output.
+    Leaves,
     Sleeps,
     Ends(Kill),
 }
@@ -64,31 +77,64 @@ struct Member<S: Sys> {
     all: &'static Crowded<S>,
     does: Does,
 }
+/// A process, and the output that it closes at its end.
+struct Whole<S: Sys> {
+    does: Does,
+    output: Locked<Output<S>, ObjectL, S>,
+}
 impl<S: Sys> Crowded<S> {
     fn new() -> Self {
         Crowded {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             crowd: Locked::new(Crowd(None)),
+            output: Locked::new(Output(None)),
             never: Gate::new(Never),
         }
     }
-    fn roles(&'static self, at: &mut At<'_, Top>, does: Does) -> Result<Roles<S>, NoMemory> {
-        let process = Ref::new(at, &self.processes, does)?;
+    fn roles(
+        &'static self,
+        at: &mut At<'_, Top>,
+        does: Does,
+        output: Option<Ref<Stream<S>>>,
+    ) -> Result<Roles<S>, NoMemory> {
+        let process = Ref::new(
+            at,
+            &self.processes,
+            Whole {
+                does,
+                output: Locked::new(Output(output)),
+            },
+        )?;
         let thread = Ref::new(at, &self.threads, Member { all: self, does })?;
         Ok(Roles {
             process: as_dyn!(process, dyn ProcessRole<S>),
             thread: as_dyn!(thread, dyn ThreadRole<S>),
         })
     }
+    fn has_a_child(
+        &'static self,
+        cx: &mut Cx<'_, S>,
+        does: Does,
+        output: Option<Ref<Stream<S>>>,
+    ) -> Result<(), NoMemory> {
+        let child = self.roles(&mut cx.at, does, output)?;
+        let child = cx.fork(child, |_| ()).expect("there is memory");
+        let child = self.crowd.with(&mut cx.at, |_, at| {
+            child.commit(at, |_| Ok::<_, Killed>(()))
+        });
+        drop(child.expect("nobody kills it yet"));
+        Ok(())
+    }
+    fn hands_over(&'static self, cx: &mut Cx<'_, S>) -> Result<(), NoMemory> {
+        let output = self.output.with(&mut cx.at, |output, _| output.0.take());
+        self.has_a_child(cx, Does::Leaves, output)?;
+        self.sleeps(cx);
+        Ok(())
+    }
     fn gathers(&'static self, cx: &mut Cx<'_, S>) -> Result<(), StartError> {
         for _ in 0..OTHERS {
-            let child = self.roles(&mut cx.at, Does::Sleeps)?;
-            let child = cx.fork(child, |_| ()).expect("there is memory");
-            let child = self.crowd.with(&mut cx.at, |_, at| {
-                child.commit(at, |_| Ok::<_, Killed>(()))
-            });
-            drop(child.expect("nobody kills it yet"))
+            self.has_a_child(cx, Does::Sleeps, None)?
         }
         let us = cx.process().clone();
         self.crowd.with(&mut cx.at, |crowd, _| crowd.0 = Some(us));
@@ -119,12 +165,25 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
         let ender = what.payload.first().map(|n| ENDERS[usize::from(*n)].0);
-        Ok(self.roles(at, ender.map_or(Does::Gathers, Does::Ends))?)
+        let [_, output, _] = &what.stdio;
+        let first = match output {
+            Some(_) => Does::HandsOver,
+            None => Does::Gathers,
+        };
+        let roles = self.roles(at, ender.map_or(first, Does::Ends), None)?;
+        if let Some(output) = output {
+            self.output
+                .with(at, |ours, _| ours.0 = Some(output.clone()))
+        }
+        Ok(roles)
     }
-    /// Only the enders have code.
+    /// Only the enders have code that makes a call. Whoever has an output stops once, and is in trouble after that.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let Some(n) = what.payload.first() else {
-            return Ok(());
+            return match what.stdio {
+                [_, Some(_), _] => load_code(cx, &code(&[Step::Load(HERE)])),
+                _ => Ok(()),
+            };
         };
         let (_, at) = ENDERS[usize::from(*n)];
         load_code(cx, &code(&[Step::Load(at), Step::Call([0; 3])]))
@@ -154,6 +213,11 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
     fn trouble(&self, cx: &mut Cx<'_, S>, _: Trouble) {
         match self.does {
             Does::Gathers => self.all.gathers(cx).expect("there is memory"),
+            Does::HandsOver => self.all.hands_over(cx).expect("there is memory"),
+            Does::Leaves => cx.end_process(End {
+                how: How::Exited,
+                code: 0,
+            }),
             Does::Sleeps => self.all.sleeps(cx),
             Does::Ends(_) => unreachable!("its code makes no mistake"),
         }
@@ -163,12 +227,16 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
-impl Pooled for Does {
+impl<S: Sys> Pooled for Whole<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl<S: Sys> ProcessRole<S> for Does {
-    fn ending(&self, _: &mut LastOut<'_, S>, end: End) {
-        if !matches!(self, Does::Ends(_)) {
+impl<S: Sys> ProcessRole<S> for Whole<S> {
+    fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
+        drop(
+            self.output
+                .with(&mut last.at(), |output, _| output.0.take()),
+        );
+        if !matches!(self.does, Does::Ends(_)) {
             ends().push(end.how)
         }
     }
@@ -220,6 +288,40 @@ fn a_container_ends_for_one_reason() {
             code: 0,
         };
         assert_eq!(slow.news, [(1, News::Loaded), (1, News::Ended(end))]);
+        stop(host)
+    })
+}
+
+/// A child has the only output of its container, and leaves. Its parent sleeps, so the container goes on, and nothing else is
+/// to be told. The host hears at once that the output is closed.
+#[test]
+fn a_childs_output_closes_beside_its_parent() {
+    alone("a_childs_output_closes_beside_its_parent", || {
+        let mut host = boot_with(1, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
+        });
+        let mut slow = Slow::new(PAGE);
+        host.hold(HERE);
+        launch_as(&mut host, CROWDED, 1, [0, 1, 0], &[]);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, HERE);
+
+        host.let_go(HERE);
+        let next = host.next_request();
+        assert_eq!(*ends(), [How::Exited], "the child has ended, and only that");
+        let next = next.expect("a child's output is closed, and nobody rings");
+        assert!(matches!(next.request, Request::Close { .. }));
+        slow.take(&mut host, next);
+        assert!(host.next_request().is_none(), "nothing follows it");
+        assert_eq!(slow.news, [(1, News::Loaded)], "the container goes on");
+
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        let killed = News::Ended(End {
+            how: How::Killed,
+            code: 0,
+        });
+        assert_eq!(slow.news, [(1, News::Loaded), (1, killed)]);
         stop(host)
     })
 }
