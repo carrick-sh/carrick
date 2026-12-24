@@ -209,7 +209,10 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"get" => say((x as *const u64).read_volatile()),
             b"args" => _ = strings(args, line),
             b"env" => _ = strings(env, line),
-            b"random" => write(1, slice::from_raw_parts(entry(env, AT_RANDOM) as *const u8, 16)),
+            b"random" => write(
+                1,
+                slice::from_raw_parts(entry(env, AT_RANDOM) as *const u8, 16),
+            ),
             b"vector" => {
                 let mut at = strings(env, |_| ());
                 while *at != 0 {
