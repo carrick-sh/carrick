@@ -132,8 +132,12 @@ const LOW: u64 = 1 << 32;
 const OUTSIDE: u64 = number(1 << 62, 1 << 54);
 
 fn map(place: u64, length: u64, flags: u64) -> i64 {
+    map_from(place, length, flags, 0)
+}
+/// No file is there, and still the kernel looks at where in it the mapping should begin.
+fn map_from(place: u64, length: u64, flags: u64, offset: u64) -> i64 {
     let flags = ANONYMOUS | flags;
-    call(MMAP, [place, length, READ_WRITE, flags, u64::MAX, 0])
+    call(MMAP, [place, length, READ_WRITE, flags, u64::MAX, offset])
 }
 fn ask(words: &[u8], answer: i64) {
     say(words, answer.min(0))
@@ -190,6 +194,76 @@ fn large() {
     ours(b"  neither private nor shared ", inside, FIXED);
     ours(b"  where another is ", inside, PRIVATE | FIXED_NOREPLACE);
     say(b"  what was there ", write_to(place));
+    from_inside(place);
+    round_up(place);
+    too_many();
+}
+/// An offset has to be a whole page of the size that the mapping has. `place` is taken.
+fn from_inside(place: u64) {
+    let ours = |words: &[u8], place, length, flags| {
+        let flags = PRIVATE | HUGETLB | flags;
+        ask(words, map_from(place, length, flags, PAGE))
+    };
+    ours(b"a large page, from inside one ", 0, LARGE, 0);
+    ours(b"  without a promise ", 0, LARGE, NORESERVE);
+    ours(b"  longer than all addresses ", 0, 1 << 62, 0);
+    ours(b"  longer than any gap ", 0, NO_GAP, 0);
+    ours(b"  taken ", place, LARGE, FIXED_NOREPLACE);
+    ours(b"  outside ", OUTSIDE, LARGE, FIXED);
+    ours(b"  too low ", 0, LARGE, FIXED);
+    may_lock(0);
+    ours(b"  locked, and nothing may be ", 0, LARGE, LOCKED);
+    may_lock(MOST);
+    ours(b"  fixed ", place, LARGE, FIXED);
+    say(b"  what was there ", write_to(place));
+}
+/// A length goes up to whole pages, and these are large. `place` is taken.
+fn round_up(place: u64) {
+    let ours = |words: &[u8], place, length, flags| {
+        ask(words, map(place, length, PRIVATE | HUGETLB | flags))
+    };
+    let all_but = |bytes: u64| 0_u64.wrapping_sub(bytes);
+    ours(b"large pages, all but one byte ", 0, all_but(1), 0);
+    ours(b"  all but a page ", 0, all_but(PAGE), 0);
+    ours(
+        b"  one byte more than all but a large page ",
+        0,
+        all_but(LARGE - 1),
+        0,
+    );
+    ours(b"  all but a large page ", 0, all_but(LARGE), 0);
+    ours(
+        b"  all but a page, taken ",
+        place,
+        all_but(PAGE),
+        FIXED_NOREPLACE,
+    );
+    ours(b"  all but a page, outside ", OUTSIDE, all_but(PAGE), FIXED);
+}
+/// No administrator has set so many aside. The kernel finds that out when it has already made room for them.
+fn too_many() {
+    let place = LOW;
+    let last = LOW + MUCH - PAGE;
+    let behind = LOW + MUCH;
+    let anew = || {
+        for place in [place, last, behind] {
+            must(map(place, PAGE, PRIVATE | FIXED));
+        }
+    };
+    let ours = |words: &[u8], flags| {
+        anew();
+        ask(words, map(place, MUCH, HUGETLB | flags));
+        say(b"    the first page ", write_to(place));
+        say(b"    the last page ", write_to(last));
+        say(b"    the page behind it ", write_to(behind));
+    };
+    ours(b"too many large pages ", PRIVATE);
+    ours(b"  if it's free ", PRIVATE | FIXED_NOREPLACE);
+    ours(b"  fixed ", PRIVATE | FIXED);
+    ours(b"  neither private nor shared ", FIXED);
+    may_lock(PAGE);
+    ours(b"  locked, and more than may be ", PRIVATE | FIXED | LOCKED);
+    may_lock(MOST);
 }
 fn protect(place: u64, length: u64, rights: u64) -> i64 {
     call(MPROTECT, [place, length, rights])

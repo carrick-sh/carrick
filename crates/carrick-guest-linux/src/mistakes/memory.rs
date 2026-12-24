@@ -7,7 +7,7 @@ carrick_wire::mistakes! {
     /// A program says where it would like a mapping, and gets the highest place all the same.
     AHintIsNoMatter => ["carrick-ladder every_listed_program_ran" says "mappings: "];
     /// Whoever wants a place only if it's free gets it anyway, and what was there is gone.
-    IfFreeGoesOver => ["carrick-ladder every_listed_program_ran" says "orders: "];
+    IfFreeGoesOver => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
     TheHeapTouchesOthers => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it touches the other one",
         "carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
@@ -31,7 +31,11 @@ carrick_wire::mistakes! {
     AForkPromisesNothing => ["carrick-ladder a_promise_is_for_one_mapping"
         says "how a program that asks for much memory ended"];
     /// A program locks more pages than it may.
-    LocksWithoutALimit => ["carrick-ladder every_listed_program_ran" says "orders: "];
+    LocksWithoutALimit => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A large page may begin inside of one in its file.
+    ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
+    /// There is no large page, and what was at that place is still there. On Linux it's gone.
+    LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
-    OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: "];
+    OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
 }

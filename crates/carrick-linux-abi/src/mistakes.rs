@@ -65,6 +65,9 @@ carrick_wire::mistakes! {
     MprotectTakesAnyRight => ["carrick-linux-abi rights_as_mmap_and_mprotect_take_them" says "mprotect takes 0x10"];
     /// The last bytes of a mapping that aren't a whole page aren't there.
     AByteMoreIsNoPage => ["carrick-linux-abi a_length_is_in_whole_pages" says "1 bytes"];
+    /// A length that wraps around once it's in large pages is only too long.
+    ALargeLengthNeverWraps => ["carrick-linux-abi a_length_in_large_pages" says "0xffffffffffe00001 bytes",
+        "carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// A file is mapped from another place than the program has said.
     AnyOffsetWillDo => ["carrick-linux-abi an_offset_is_a_whole_page" says "offset 0x1"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.

@@ -71,6 +71,13 @@ impl Length {
     pub const fn is_none(self) -> bool {
         self.0.0 == 0
     }
+    /// Up to whole large pages of this size. Nothing is left if that is more than an address can say *(record of `orders`)*.
+    pub fn in_large(self, its_pages: Pages) -> Length {
+        let Length(Pages(pages)) = self;
+        let up = pages.next_multiple_of(its_pages.0);
+        let wraps = up >= ALL_PAGES && !wrong!(ALargeLengthNeverWraps);
+        Length(Pages(if wraps { 0 } else { up }))
+    }
     /// `None` if the user half hasn't that many.
     pub const fn pages(self) -> Option<Pages> {
         if self.0.0 <= USERS_PAGES {
@@ -81,6 +88,8 @@ impl Length {
     }
 }
 const USERS_PAGES: usize = index(UserVa::END.div_ceil(PAGE as u64));
+/// The last address is the last byte of the last of them.
+const ALL_PAGES: usize = index(u64::MAX.div_ceil(PAGE as u64));
 impl OnlyHere for Length {}
 impl FromAnyArg for Length {
     fn from_any_arg(raw: u64) -> Length {
@@ -130,8 +139,7 @@ impl<C: Cpu> MarkedVa<C> {
     pub fn stretch(self, Length(pages): Length) -> Stretch {
         let first = index(self.0.div_ceil(PAGE as u64));
         let end = first.saturating_add(pages.0);
-        // The last address is the last byte of the last page.
-        if end >= index(u64::MAX.div_ceil(PAGE as u64)) {
+        if end >= ALL_PAGES {
             return Stretch::Wraps;
         }
         let Some(start) = UserVa::new(self.0) else {
