@@ -480,28 +480,55 @@ fn a_status_without_a_place() {
 }
 /// Somebody kills a process that is in the middle of a fork: it has all but its child's kernel stack. So its commit refuses, and
 /// there never was a child.
+///
+/// Only the CPU that has asked for a command hears the kill, and while it is held it hears nothing. So the control thread is held
+/// too at first, on its way to start another job. It has just asked, on the CPU where it is. Then the program is on the other one.
 #[test]
 fn a_kill_beside_a_fork() {
+    /// Its load is stuck, so it keeps its kernel stack, and the fork needs a new one.
+    const BESIDE: u32 = 2;
     let mut all = Family::new();
     all.comes_to(FIRST);
+    all.comes_to(SECOND);
     all.forks(WRONG, 2);
     all.ends();
     alone("a_kill_beside_a_fork", || {
-        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let mut host = boot_with(2, RAM, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(at, Toy::new(|| ()))?;
+                kinds.add(at, Linux::default())
+            })
+        });
+        let mut slow = Slow::new(PAGE);
         host.hold(FIRST);
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, 1));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
         host.hold(Host::NEW_STACK);
+        host.hold(SECOND);
+        launch(&mut host, BESIDE, [0; 3], &[]);
         host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        assert_eq!(places, [SECOND, Host::NEW_STACK], "one CPU at each");
+        host.let_go(Host::NEW_STACK);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        // Now the fork.
+        host.hold(Host::NEW_STACK);
+        host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, Host::NEW_STACK);
         kill(&mut host, 1);
+        assert!(host.wants_command(), "the kernel has read the kill");
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, Host::NEW_STACK);
         host.let_go(Host::NEW_STACK);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        kill(&mut host, BESIDE);
+        slow.serve(&mut host, |_, _| ());
         stop(host)
     })
 }
