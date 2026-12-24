@@ -300,9 +300,16 @@ fn a_cpu_never_runs_what_was_replaced() {
         let (met, stale) = (&met, &stale);
         let writers = [0, 1].map(|w| {
             s.spawn(move || {
-                let (mut n, start) = (0, Instant::now());
-                while met.load(SeqCst) < MEETINGS {
-                    assert!(start.elapsed() < NEVER, "they don't meet any more");
+                let (mut n, mut last) = (0, (0, Instant::now()));
+                loop {
+                    let now = met.load(SeqCst);
+                    if now >= MEETINGS {
+                        break n;
+                    }
+                    if now != last.0 {
+                        last = (now, Instant::now());
+                    }
+                    assert!(last.1.elapsed() < NEVER, "they don't meet any more");
                     toy.waits_for_a_cpu();
                     n += 1;
                     let version = toy.version.load(SeqCst);
@@ -314,7 +321,6 @@ fn a_cpu_never_runs_what_was_replaced() {
                     // A host with one CPU lets the others go on here, and below.
                     thread::yield_now();
                 }
-                n
             })
         });
         for cpu in [0, 1] {
