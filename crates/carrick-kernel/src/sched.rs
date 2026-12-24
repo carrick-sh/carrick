@@ -5,7 +5,7 @@
 )]
 use crate::{
     AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit, drain_here, last_words,
-    trace::{count, trace},
+    trace::{count, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
@@ -13,7 +13,7 @@ use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
-use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
+use carrick_wire::{Count, CrashRecord, Event, Out, check, must, stop, wrong};
 use core::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
@@ -376,7 +376,7 @@ enum Joins {
     AtTheFront,
 }
 /// Bare until #4616: a set of CPUs, a bit for each.
-fn each(cpus: u64) -> impl Iterator<Item = CpuId> {
+fn each(cpus: u64) -> impl Iterator<Item = CpuId> + Clone {
     let all = (0..u64::BITS).map(CpuId);
     all.filter(move |cpu| cpus & bit(*cpu) != 0)
 }
@@ -543,6 +543,12 @@ impl RunQueue {
         self.life = Life::Quiet;
         Rest::ForEver(self.waiting)
     }
+    /// Every other CPU sleeps, and no thread waits for one.
+    fn has_only(&self, cpu: CpuId) -> bool {
+        let another_runs = self.asleep | bit(cpu) != self.all && !wrong!(CountsBesideAnother);
+        let one_waits = self.first.is_some() && !wrong!(CountsBeforeAnother);
+        !another_runs && !one_waits
+    }
     fn awake(&mut self, cpu: CpuId) {
         self.asleep &= !bit(cpu);
         self.expecting &= !bit(cpu);
@@ -626,6 +632,18 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
     }
     // SAFETY: it's the running thread's, which has its own token and no lock.
     unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
+}
+/// See [`Cx::out_if_alone`](crate::Cx::out_if_alone).
+///
+/// A CPU goes to sleep only once its drain list is empty, and it needs this lock before it does anything again. So while
+/// we have that, what the others have counted stays as it is.
+pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
+    drain_here::<Real<A>>(&mut at.lend());
+    let desk = Desk::<A>::here();
+    let me = desk.cpu.id();
+    desk.queue.with(at, |queue, _| {
+        (queue.has_only(me)).then(|| out::<Real<A>>(each(queue.all)))
+    })
 }
 /// [`leave`], for a thread that comes back. It finds its program's registers as they were.
 ///
@@ -967,12 +985,14 @@ impl<A: Arch> Desk<A> {
         kernel: &'static Kernel<Real<A>>,
         waiting: isize,
     ) {
+        // Known when the kernel is built. So the one that ships has nothing of what comes now.
         if !cfg!(debug_assertions) {
             return;
         }
+        let checks = must(kernel.sched.checks.as_ref(), "only a checked build looks");
         let all = self.queue.with(at, |queue, _| queue.all);
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
-        if let Err(Finding(what)) = audit(&mut idle, each(all)) {
+        if let Err(Finding(what)) = audit(&mut idle, checks, each(all)) {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
         }
@@ -1078,6 +1098,30 @@ mod tests {
         assert_eq!(put(&mut queue, &thread), None);
         let rest = queue.sleep(CpuId(0), Wakes::IfAnotherWants, 0);
         assert_eq!(rest, Rest::No, "a CPU sleeps beside a thread");
+    }
+    /// Nobody is in the middle of anything then: no other CPU, and no thread that has given way or has just been woken.
+    #[test]
+    fn a_cpu_is_alone_once_all_others_sleep() {
+        const ME: CpuId = CpuId(0);
+        let mut queue = RunQueue::new(3);
+        let thread = seat(LAST_ON_1);
+        for other in [1, 2] {
+            assert!(!queue.has_only(ME), "CPU {other} is awake");
+            let rest = queue.sleep(CpuId(other), Wakes::IfAnotherWants, 0);
+            assert_eq!(rest, Rest::Sleep);
+        }
+        assert!(queue.has_only(ME));
+        assert_eq!(put(&mut queue, &thread), Some(LAST_ON_1));
+        assert!(!queue.has_only(ME), "a CPU comes for a thread");
+        assert!(queue.take(ME).is_some());
+        assert!(!queue.has_only(ME), "it comes, and there's nothing for it");
+        queue.sleep(LAST_ON_1, Wakes::IfAnotherWants, 0);
+        assert!(queue.has_only(ME));
+        // With one CPU nobody else is ever awake.
+        let mut queue = RunQueue::new(1);
+        assert!(queue.has_only(ME));
+        put(&mut queue, &thread);
+        assert!(!queue.has_only(ME), "a thread waits for the only CPU");
     }
     #[test]
     fn it_is_over_once_and_only_when_nobody_wakes_by_himself() {
