@@ -495,7 +495,7 @@ const fn exits(code: u32) -> End {
     }
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 21] = [
+const AFTER: [(&str, &[End]); 23] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -510,7 +510,9 @@ const AFTER: [(&str, &[End]); 21] = [
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
+    ("wait4-clones", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
+    ("wait4-options", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
