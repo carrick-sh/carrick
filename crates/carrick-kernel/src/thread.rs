@@ -282,6 +282,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Says whether the new program may run.
     fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {
+        self.program.role.begins(self);
         let loaded = kind.load(self, &what);
         let Launch { payload, stdio, .. } = what;
         drop(stdio);

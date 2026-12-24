@@ -173,7 +173,7 @@ fn has_a_child_that_sends(
     } = child;
     parent.family.known.with(at, |known, at| {
         (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end));
-        known.begins(member.clone(), Some(parent.pid))
+        known.begins(member.clone(), Some(parent.pid), None)
     });
     member
 }
@@ -367,7 +367,7 @@ fn whom_a_call_means() {
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
                 let (mut lives, mut left) = (Vec::new(), Vec::new());
                 let anybody = me.means(at, whom, |_, pid, found| match found {
-                    Found::Lives(member) => {
+                    Found::Lives { member, .. } => {
                         assert_eq!(member.pid, pid);
                         lives.push(pid.get())
                     }
@@ -623,7 +623,7 @@ fn ignored_children_leave_nothing() {
             // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
             let parent = has_a_child(at, first);
             assert!(
-                parent.children.with(at, |all, _| all.remains) == Remains::Nothing,
+                parent.what_remains(at) == Remains::Nothing,
                 "what a child has of its parent"
             );
             parent.leaves_behind(at, Remains::Status);
