@@ -150,7 +150,7 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::a_child_sees_what_was_there" says "what the child has in page 0",
         "carrick-ladder rows::a_child_touches_what_its_parent_never_had"
             says "a page that nobody had"];
-    /// Whoever writes to a page never looks whether others have it too.
+    /// Whoever writes to a page never looks whether others have it too, or its list.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
