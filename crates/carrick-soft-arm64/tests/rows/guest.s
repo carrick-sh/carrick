@@ -168,7 +168,7 @@ add_casp:
         again   1b
 
 // Exclusives that nobody finishes, in front of the adds: a store with no load before it, the same and then a way out of
-// it, and a load with no store behind it.
+// it, and a load with no store behind it, of the same word and of another one.
         .globl  stray_then_casp
 stray_then_casp:
         stxr    w9, x10, [x0]
@@ -189,6 +189,11 @@ stray_and_back:
         .globl  open_then_casp
 open_then_casp:
         ldxr    x9, [x0]
+        b       add_casp
+        .globl  open_elsewhere_then_casp
+open_elsewhere_then_casp:
+        add     x22, x0, #64
+        ldxr    x9, [x22]
         b       add_casp
 
 // As `add_casp`, but a load-exclusive of something else is open each time. So the engine runs it in Rust.

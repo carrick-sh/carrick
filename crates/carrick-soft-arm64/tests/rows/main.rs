@@ -524,6 +524,11 @@ fn an_exclusive_that_is_left_over_stops_no_atomic() {
             2,
         ),
         ("a load and CASP", at!(open_then_casp), 2 + WINDOW_BLOCKS),
+        (
+            "a load elsewhere and CASP",
+            at!(open_elsewhere_then_casp),
+            2 + WINDOW_BLOCKS,
+        ),
     ] {
         let (sum, times) = adds_alone(entry, |_| {});
         assert_eq!(sum, 1000, "{name}: it never finished");

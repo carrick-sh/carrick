@@ -85,7 +85,6 @@ carrick_wire::mistakes! {
         "carrick-ladder arm64_cpu::what_a_program_is_told_of_works" says "how: Faulted, code: 4"] only_on "aarch64-linux";
     /// A page counts as lent, though translated code won't find it. So the instruction never comes to its end.
     LentInVain => [
-        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a load and CASP: it never finished",
         "carrick-soft-arm64 atomics_finish_without_the_mmu" says "it never finished"] only_on "aarch64-linux";
     /// After a store-exclusive without its load, translated code gets no page to write at all.
     StrayStoresTakeThePages => [
@@ -93,7 +92,7 @@ carrick_wire::mistakes! {
         only_on "aarch64-linux";
     /// A load-exclusive that nobody stores behind stays open when its window is over.
     LoadsStayOpen => [
-        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a load and CASP: it left translated code"]
+        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a load elsewhere and CASP: it left translated code"]
         only_on "aarch64-linux";
     /// The kernel doesn't hear which ID register a program wanted to read.
     NobodyAsksTheKernel => [
