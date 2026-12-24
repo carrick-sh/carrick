@@ -133,6 +133,8 @@ carrick_wire::mistakes! {
     /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
     ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
         says "renamed"];
+    /// A job on GitHub lets each crash start a program, and the machine runs out of memory.
+    ACrashMayStartAProgram => ["carrick-ladder crash::tests::a_job_stops_it_first" says "nobody stops it"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];

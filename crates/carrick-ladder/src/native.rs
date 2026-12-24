@@ -1,6 +1,7 @@
 //! Native Linux records and runner helpers for verifying the committed ladder programs.
 
 use crate::{
+    crash,
     early::{self, Early},
     folder::Folder,
     programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
@@ -641,6 +642,7 @@ impl Linux {
         more: Vec<String>,
         files: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<Linux> {
+        crash::say_once()?;
         let root = Folder::new("root")?;
         for spec in ours.filter(|spec| spec.is_for(arch)) {
             put(&root, spec.name, spec, arch)?
@@ -721,6 +723,7 @@ impl Linux {
     ) -> Result<Refused, RecordError> {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
+        crash::refuse()?;
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
         let (run, heard) = self.run_heard(case)?;
         let calls = all_calls(case.name, arch, record, &run, heard)?;

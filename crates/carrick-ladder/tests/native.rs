@@ -786,6 +786,32 @@ fn no_program_takes_all_the_memory() {
     }
 }
 
+/// With the limit for core dumps that our containers have. Nobody can write to a container's files, so this is outside of one. The
+/// kernel is the same, and `core_pattern` belongs to the kernel.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_crash_leaves_nothing() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{crash, folder::Folder};
+        use std::{fs, os::unix::process::ExitStatusExt, process::Command};
+
+        let pattern = fs::read_to_string("/proc/sys/kernel/core_pattern").expect("core(5)");
+        if pattern.starts_with('|') {
+            let stops_it = crash::STOPS_IT;
+            return eprintln!("each crash starts a program here. This ends it: {stops_it}");
+        }
+        let folder = Folder::new("crash").expect("a folder");
+        let mut crashes = Command::new("sh");
+        crashes.args(["-c", "ulimit -S -c 0; kill -s SEGV $$"]);
+        let ended = crashes.current_dir(&*folder).status().expect("a shell");
+        assert_eq!(ended.signal(), Some(11), "{ended}");
+        assert!(!ended.core_dumped(), "{ended}");
+        let left = fs::read_dir(&*folder).expect("the folder").count();
+        assert_eq!(left, 0, "a crash has left a file");
+    }
+}
+
 /// `(line, 4-level (2^47), 5-level (2^56, DERIVED))`.
 ///
 /// DERIVED: the 5-level column is derived from run 51201729112 and `docs.kernel.org` and has not
