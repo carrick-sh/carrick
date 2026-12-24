@@ -1,0 +1,42 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a2c08e0f5d6c6cd4405ec2c041a0cf160949513b1464370380e0f3d7b512f269",
+  "args": [
+    "pidfd"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 709,
+  "stdout_sha256": "c14140f4612e11106d46887d60a678f2429b7480b5334b4a8702b8b2afe2461d",
+  "stdout": "CLONE_PIDFD\n  the child sees nothing there 1\n  it has no such descriptor -9\n  it's the first number that is free 1\n  it goes with an `execve` 1\n  while the child runs, one can read there 0\n  a wait for it, and it stays there 0\n    one can read there now 1\n  another wait 0\n    it was this child 1\n  one more -10\n  a thread has one too 1\n    it goes with an `execve` 1\n    while the thread runs, one can read there 0\n    and after its end 17\n    a wait for it -10\n  nowhere -14\n    a wait for any child -10\n  in the kernel -14\n    a wait for any child -10\n  no descriptor has come of it 1\n  nowhere, and with CLONE_PARENT_SETTID -22\n  this process may have no more descriptors -24\n    a wait for any child -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      32,
+      56,
+      61,
+      72,
+      247,
+      271,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

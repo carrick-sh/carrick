@@ -673,12 +673,12 @@ fn image(word: u64) -> (ImageFile, File) {
     let mut bytes = vec![0; BLOCK as usize];
     bytes[..6].copy_from_slice(&[0xb8, 0x34, 0x12, 0, 0, 0xc3]);
     bytes[0x1000..0x1008].copy_from_slice(bytes_of(&word));
-    let mut file = File::create_new(&path).unwrap();
+    let mut open = File::options();
+    let open = open.read(true).write(true).create_new(true);
+    let mut file = open.open(&path).unwrap();
     file.write_all(&bytes).unwrap();
-    let files = [(); 2].map(|_| File::open(&path).unwrap());
     std::fs::remove_file(&path).unwrap();
-    let [mapped, kept] = files;
-    (ImageFile::open(mapped).unwrap(), kept)
+    (ImageFile::open(&file).unwrap(), file)
 }
 
 #[test]
@@ -696,7 +696,8 @@ fn an_image_can_be_read_and_run_but_not_written() {
         panic!("the write was let through")
     };
     let place = format!("{:#x}", at.0 + 0x1000);
-    assert!(why.contains("wrote") && why.contains(&place), "{why}");
+    let says = why.contains("wrote") && why.contains(&place);
+    assert!(says, "nobody says that it was a write: {why}");
     assert_eq!(m.get(DATA + 8), 0x5555_6666_7777_8888, "read");
     assert_eq!(m.get(DATA + 16), 0x1234, "run");
     assert_eq!(m.get(DATA + 24), 0, "it went on after the write");
@@ -704,6 +705,24 @@ fn an_image_can_be_read_and_run_but_not_written() {
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut now, 0x1000).unwrap();
     let now: Option<u64> = Cursor::new(&now).take();
     assert_eq!(now, Some(0x5555_6666_7777_8888), "the file");
+}
+
+/// Nobody may do that. If somebody does, the machine ends, and says what may be the reason. This process goes on, though a
+/// read of its own there would end it.
+#[test]
+fn an_image_that_was_cut_short_breaks_only_its_machine() {
+    let m = Machine::new(1);
+    let (image, file) = image(1);
+    m.set(DATA, m.kvm.map_image(image).unwrap().0);
+    file.set_len(0).unwrap();
+    let (mut cpu, all) = m.bind(at!(use_image));
+    let Stop::Broken(BackendFault(why)) = cpu.run(&all) else {
+        panic!("it goes on")
+    };
+    assert!(
+        why.contains("an image was cut short"),
+        "nobody says why: {why}"
+    );
 }
 
 #[test]

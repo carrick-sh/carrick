@@ -5,14 +5,16 @@ use crate::{
     door, exec,
     family::{Families, Member},
     files,
-    load::{Steps, first_stack, parse, place},
+    load::{Start, Steps, first_stack, parse, place},
     memory,
     pipe::{self, Pipes},
-    process, signal, start,
+    process,
+    regs::Heard,
+    signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, File, LINUX, Payload, Signal, Status};
+use carrick_linux_abi::{Errno, Features, LINUX, Payload, Program, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -134,12 +136,12 @@ impl<S: Sys> LinuxThread<S> {
             features: _,
             exec: _,
             family: process::OfProcess { member },
-            files,
+            // There may be very many, so `execve` closes them once a kill may come in between.
+            files: _,
             pipe: _,
             memory: _,
             start,
         } = &**process;
-        files.open.close_for_exec(at);
         member.signals.begin_again(at);
         start.begin_again(at);
         its_signals.begin_again(at);
@@ -162,7 +164,7 @@ where
         let features = if wrong!(TheSetGetsLost) {
             Features::default()
         } else {
-            payload.features
+            payload.first().features
         };
         let process = LinuxProcess {
             linux: self,
@@ -192,12 +194,8 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let File { path, bytes, .. } = payload.program;
-        let program = parse::<S>(bytes)?;
-        let stack = first_stack(cx, payload.told(), path, &program)?;
-        let mut strings = Brought(payload.strings());
-        let space = cx.space.share();
-        let start = place(&space, &mut Steps::new(cx), &stack, &mut strings)?;
+        let program = parse::<S>(payload.program.bytes)?;
+        let start = first_program(cx, &payload, &program)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
@@ -205,6 +203,22 @@ where
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
+}
+
+/// Puts a launch's program and its first stack into the space that the thread already has. What describes that stack is
+/// large, so it's in a frame of its own here.
+fn first_program<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    payload: &Payload<'_>,
+    program: &Program<'_>,
+) -> Result<Start, StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let stack = first_stack(cx, payload.told(), payload.program.path, program)?;
+    let mut strings = Brought(payload.strings());
+    let space = cx.space.share();
+    place(&space, &mut Steps::new(cx), &stack, &mut strings)
 }
 
 /// Why a call returned early.
@@ -249,8 +263,13 @@ where
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program.
+    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
+        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+            && cx.regs().hears(asks) == Heard::Answer
+        {
+            return;
+        }
         signal::by_mistake(cx, self, signal(t))
     }
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
@@ -263,7 +282,7 @@ fn signal(t: Trouble) -> Signal {
     match t {
         Trouble::Memory { .. } => Signal::SIGSEGV,
         Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined => Signal::SIGILL,
+            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
             UserFault::Divide | UserFault::Float => Signal::SIGFPE,
             UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,

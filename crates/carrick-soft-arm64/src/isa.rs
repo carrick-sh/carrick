@@ -759,7 +759,10 @@ pub fn classify(w: u32) -> A64Class {
         return Exclusive;
     }
     // Atomic memory operations: LDADD..LDUMIN, SWP, and CAS/CASB/CASH, excluding reserved opcodes.
-    if (w & 0x3f200c00 == 0x38200000 && (w >> 12) & 15 <= 8) || w & 0x3fa07c00 == 0x08a07c00 {
+    if (w & 0x3f200c00 == 0x38200000 && (w >> 12) & 15 <= 8)
+        || w & 0x3fa07c00 == 0x08a07c00
+        || loader::is_pair_cas(w)
+    {
         return LseAtomic;
     }
     if instruction::crc32(w).is_some() {
@@ -811,7 +814,9 @@ mod tests {
             0x48a07800, // halfword CAS neighbour with rt2 == 30 != 31
             0x88a07800, // word CAS neighbour with rt2 == 30 != 31
             0xc8a07800, // doubleword CAS neighbour with rt2 == 30 != 31
-            0x48207c20, // CASP (128-bit pair CAS, outside classify()'s single-register CAS mask)
+            0x48217c20, // CASP whose first pair begins with an odd register
+            0x48207c21, // and whose second does
+            0xc8207c20, // CASP with bit 31, which its size doesn't have
         ] {
             assert_eq!(classify(word), A64Class::Unknown, "{word:08x}");
         }
@@ -854,9 +859,8 @@ mod tests {
                 }
             }
         }
-        // CASP encodings (o2=0, o1=1) must not be swallowed by the single-register CAS mask.
         for casp in [0x0820_7c20u32, 0x4820_7c20, 0x0860_fc20, 0x4860_fc20] {
-            assert_eq!(classify(casp), A64Class::Unknown, "{casp:08x}");
+            assert_eq!(classify(casp), A64Class::LseAtomic, "{casp:08x}");
         }
     }
     #[test]
@@ -976,6 +980,23 @@ mod loader {
         pub base: OperandRegister,
     }
 
+    /// `CASP`, `CASPA`, `CASPL` and `CASPAL`: the same for two registers at once, words or doublewords. The first of each
+    /// pair has an even number and is for the lower address.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AtomicPairCas {
+        /// Of one half.
+        pub size: MemorySize,
+        pub acquire: bool,
+        pub release: bool,
+        pub compare: [OperandRegister; 2],
+        pub value: [OperandRegister; 2],
+        pub base: OperandRegister,
+    }
+    /// With an odd register in either place there is no such instruction.
+    pub(super) fn is_pair_cas(word: u32) -> bool {
+        word & 0xbfa0_7c00 == 0x0820_7c00 && word & (1 << 16 | 1) == 0
+    }
+
     pub(crate) fn decode(word: u32) -> Option<Instruction> {
         match word {
             0xd508_711f => return Some(Instruction::InstructionCache(IcOperation::Ialluis)),
@@ -1052,6 +1073,21 @@ mod loader {
                 release: word & (1 << 15) != 0,
                 compare: OperandRegister::field(word >> 16, false),
                 value: OperandRegister::field(word, false),
+                base: OperandRegister::field(word >> 5, true),
+            }));
+        }
+        if is_pair_cas(word) {
+            let pair = |first| [first, first + 1].map(|r| OperandRegister::field(r, false));
+            return Some(Instruction::AtomicPairCas(AtomicPairCas {
+                size: if word & (1 << 30) == 0 {
+                    MemorySize::Word
+                } else {
+                    MemorySize::Double
+                },
+                acquire: word & (1 << 22) != 0,
+                release: word & (1 << 15) != 0,
+                compare: pair(word >> 16 & 31),
+                value: pair(word & 31),
                 base: OperandRegister::field(word >> 5, true),
             }));
         }
@@ -1254,7 +1290,9 @@ mod loader {
         }
     }
 }
-pub use loader::{AtomicCas, AtomicRmw, AtomicRmwOp, IcOperation, SystemOperation, TlbiOperation};
+pub use loader::{
+    AtomicCas, AtomicPairCas, AtomicRmw, AtomicRmwOp, IcOperation, SystemOperation, TlbiOperation,
+};
 
 mod instruction {
     //! Typed decoding entry point. Unimplemented and reserved leaves fail shut.
@@ -1267,6 +1305,7 @@ mod instruction {
         Eret,
         AtomicRmw(crate::AtomicRmw),
         AtomicCas(crate::AtomicCas),
+        AtomicPairCas(crate::AtomicPairCas),
         InstructionCache(crate::IcOperation),
         DataCacheZero(OperandRegister),
         /// C5.3 `DC CVAC`, `DC CVAU` and `DC CIVAC`, by address.
@@ -2328,7 +2367,7 @@ mod instruction {
     /// C6.2.174–177 LDXP/LDXR/B/H; C6.2.266–268 STLR/B/H;
     /// C6.2.272–275 STLXP/STLXR/B/H; C6.2.305–308 STXP/STXR/B/H.
     /// C4.1.4 Load/store exclusive, C4-306–308.
-    /// LSE CAS/CASP and limited-ordering extensions remain unsupported.
+    /// LSE is elsewhere, and limited-ordering extensions remain unsupported.
     fn atomic_transfer(w: u32) -> Option<AtomicTransfer> {
         if w & 0x3f000000 != 0x08000000 {
             return None;

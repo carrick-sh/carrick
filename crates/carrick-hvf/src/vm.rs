@@ -49,6 +49,7 @@ impl Backend for Hvf {
             return Err(CreateError::Lacks("room for that many CPUs"));
         }
         check_gic(cfg.cpus.get())?;
+        check_features()?;
         let reach = 1u64.checked_shl(bits);
         let reach = reach.ok_or(CreateError::Lacks("a size of guest addresses that we know"))?;
         let images = Images::after(cfg.ram, reach)?;
@@ -209,6 +210,31 @@ fn create_error(answer: hv_return_t) -> Result<(), CreateError> {
         UNSUPPORTED => Err(CreateError::Absent),
         other => check(other).map_err(CreateError::Host),
     }
+}
+/// Every CPU of a guest must have what a program is told of, and what the kernel needs to answer it.
+fn check_features() -> Result<(), CreateError> {
+    // SAFETY: a new object, which we give back.
+    let config = unsafe { hv_vcpu_config_create() };
+    let read = |register| {
+        let mut value = 0;
+        // SAFETY: it writes one number.
+        create_error(unsafe { hv_vcpu_config_get_feature_reg(config, register, &mut value) })?;
+        Ok(value)
+    };
+    let features = read(hv_feature_reg_t::ID_AA64PFR0_EL1);
+    let instructions = read(hv_feature_reg_t::ID_AA64ISAR0_EL1);
+    let memory = read(hv_feature_reg_t::ID_AA64MMFR2_EL1);
+    // SAFETY: nobody uses it any more.
+    unsafe { os_release(config) };
+    let (features, instructions, memory) = (features?, instructions?, memory?);
+    let read = |register| match register {
+        arm64::ID_AA64PFR0_EL1 => features,
+        arm64::ID_AA64ISAR0_EL1 => instructions,
+        arm64::ID_AA64MMFR2_EL1 => memory,
+        other => unreachable!("nobody has asked the hypervisor for {other:#x}"),
+    };
+    let needed = arm64::SHOWN.iter().chain([&arm64::SAYS_WHICH]);
+    arm64::lacks(needed, read).map_or(Ok(()), |what| Err(CreateError::Lacks(what)))
 }
 fn check_gic(cpus: u32) -> Result<(), CreateError> {
     let (mut spi_base, mut spi_count) = (0u32, 0u32);
