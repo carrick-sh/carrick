@@ -1,4 +1,5 @@
-//! A second personality, with fourteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
+//! A second personality, with sixteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
+//! from the input to the output, or only if something is there, exit,
 //! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
 //! has in use, and read a file of its image. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
@@ -60,6 +61,11 @@ pub const COUNT: u64 = 13;
 /// Reads the first file that lies in the root folder of the program's image, from its beginning, until the range is full or
 /// the file ends. Answers with how long the file is.
 pub const READ_FIRST: u64 = 14;
+/// Reads from standard input into the range, writes just that to standard output, and answers with how many bytes it was. 0 is
+/// the end.
+pub const COPY: u64 = 15;
+/// As `COPY`, but it doesn't wait for bytes.
+pub const COPY_NOW: u64 = 16;
 carrick_wire::record! {
     /// What [`COUNT`] finds.
     ///
@@ -120,6 +126,10 @@ pub enum Refusal {
     NoRoom = u64::MAX - 5,
     /// The program has no image, or there is no file in the root folder, or the image is damaged.
     NoFile = u64::MAX - 6,
+    /// The program has no input, or the host can't say what comes next.
+    NoInput = u64::MAX - 7,
+    /// `COPY_NOW` found nothing.
+    NotYet = u64::MAX - 8,
 }
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
 enum Early {
@@ -403,6 +413,29 @@ impl<S: Sys> ToyThread<S> {
         let sent = out.write_at_once(&mut cx.at, &cx.me, &mut from)?;
         Ok(sent.ok_or(Refusal::NoRoom)? as u64)
     }
+    fn copy(
+        &self,
+        cx: &mut Cx<'_, S>,
+        [input, out]: [&Option<Ref<Stream<S>>>; 2],
+        by: UserRange,
+        waits: bool,
+    ) -> Result<u64, Early> {
+        let input = input.as_ref().ok_or(Refusal::NoInput)?;
+        let mut to = Transfer::new(&cx.space, by);
+        let read = if waits {
+            let read = input.read(&mut cx.at, &cx.me, &mut to, Until::default());
+            read.map(Some)
+        } else {
+            input.read_at_once(&mut cx.at, &cx.me, &mut to)
+        };
+        let n = match read {
+            Ok(n) => n.ok_or(Refusal::NotYet)?,
+            Err(StreamEnd::Host(_)) => return Err(Refusal::NoInput.into()),
+            Err(why) => return Err(why.into()),
+        };
+        let some = by.split_at(n).ok_or(Refusal::BadAddress)?.0;
+        self.write_line(cx, out, some, 1)
+    }
     /// Whoever else is about to go to sleep needs no word from us, and nobody tells us once all of them do. So this looks
     /// again and again, as `meet` does.
     fn count(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
@@ -551,12 +584,14 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         let range = range_of(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
-        let [_, out, error] = &self.process.stdio;
+        let [input, out, error] = &self.process.stdio;
         let answer = match call {
             WRITE_LINE => range.and_then(|line| self.write_line(cx, out, line, 1)),
             WRITE_AGAIN => range.and_then(|line| self.write_line(cx, out, line, AGAIN)),
             WRITE_ERROR => range.and_then(|line| self.write_line(cx, error, line, 1)),
             WRITE_NOW => range.and_then(|line| self.write_now(cx, out, line)),
+            COPY => range.and_then(|by| self.copy(cx, [input, out], by, true)),
+            COPY_NOW => range.and_then(|by| self.copy(cx, [input, out], by, false)),
             EXIT => {
                 return cx.end_process(End {
                     how: How::Exited,

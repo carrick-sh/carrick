@@ -19,7 +19,12 @@ use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
     PersonalityName, Reply, Request, StreamId, Verb, bytes_of, index,
 };
-use std::{collections::BTreeMap, ffi::CStr, mem, ops::Range};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::CStr,
+    mem,
+    ops::Range,
+};
 
 pub const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
@@ -428,6 +433,8 @@ pub struct Slow {
     pub closed: Vec<Vec<u8>>,
     /// Of which job.
     pub news: Vec<(u32, News)>,
+    /// What each `Recv` gets, one after the other. A stream's end comes once there is nothing left.
+    pub input: VecDeque<Vec<u8>>,
     /// What it hasn't answered.
     sends: Vec<(StreamId, Asked)>,
     /// How many there ever were.
@@ -442,6 +449,7 @@ impl Slow {
             open: BTreeMap::new(),
             closed: Vec::new(),
             news: Vec::new(),
+            input: VecDeque::new(),
             sends: Vec::new(),
             sent: 0,
             longest: 0,
@@ -508,7 +516,15 @@ impl Slow {
                 return self.sends.push((stream, asked));
             }
             Request::Report { job, news } => self.news.push((job.0, news)),
-            Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
+            Request::Recv { room, .. } => {
+                let mut some = self.input.pop_front().unwrap_or_default();
+                let rest = some.split_off(some.len().min(room as usize));
+                if !rest.is_empty() {
+                    self.input.push_front(rest)
+                }
+                return host.brings(asked, &some);
+            }
+            Request::NextCommand { .. } => unreachable!("only the host's own part sees that"),
         }
         host.answer(asked, DONE)
     }

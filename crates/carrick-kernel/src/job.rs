@@ -11,8 +11,8 @@
 //! before it hears that the job is over.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Census, Channel, Finding, Flow, InFlight, Kernel, Kill, OutGot, OutWant, OwnedSlot,
-    Process, Requests, Stream, ThisCpu,
+    AllIdle, Census, Channel, Finding, Flow, FlowGot, FlowWant, InFlight, Kernel, Kill, OutGot,
+    OutWant, OwnedSlot, Process, Requests, Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
@@ -181,7 +181,12 @@ impl<S: Sys> Job<S> {
                 };
                 let all = all.saturating_sub(wrong!(OneByteLess).into());
                 let bytes = &stream.gate;
-                bytes.enrol(at, this, |job: &Self| &job.bytes, OutWant::Taken(all))
+                bytes.enrol(
+                    at,
+                    this,
+                    |job: &Self| &job.bytes,
+                    FlowWant::Out(OutWant::Taken(all)),
+                )
             }
             None => Job::report(this, at, must(news, "a job is over, and nobody said how")),
         }
@@ -226,15 +231,12 @@ impl<S: Sys> Observer<Census<S>> for Job<S> {
 }
 impl<S: Sys> Observer<Flow<S>> for Job<S> {
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: FlowGot) {
         match got {
-            OutGot::Taken => Job::empty_the_next(this, at),
-            OutGot::Turn
-            | OutGot::Full
-            | OutGot::Room(_)
-            | OutGot::Broken(_)
-            | OutGot::ToSend(..)
-            | OutGot::Over(..) => stop("a job only waits until its bytes are gone"),
+            FlowGot::Out(OutGot::Taken) => Job::empty_the_next(this, at),
+            FlowGot::Out(_) | FlowGot::ToAsk(_) | FlowGot::In(_) => {
+                stop("a job only waits until its bytes are gone")
+            }
         }
     }
 }

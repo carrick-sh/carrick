@@ -2,7 +2,7 @@
 carrick_wire::mistakes! {
     /// A stream sends the first bytes, and nobody waits for the next ones.
     StreamSendsOnce => ["carrick-ladder a_full_stream_makes_the_writer_wait"
-        says "nobody sends what a stream may have"];
+        says "nobody tells the host about a stream"];
     /// The last program has let go of a stream, and nobody tells the host.
     CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// `Open` or `Close` has been answered, and its slot isn't back.
@@ -91,4 +91,45 @@ carrick_wire::mistakes! {
     /// A program is killed while it copies, and leaves without a word. Nobody else can write to that stream.
     KilledWriterKeepsTheRoom => ["carrick-ladder a_killed_writer_leaves_its_room"
         says "the child never got its turn"];
+    /// A channel asks for bytes before anybody has wanted some. The host may take them from a terminal, and nobody here reads
+    /// them.
+    AsksBeforeAnybodyReads => ["carrick-kernel stream::inbox::tests::nobody_asks_before_somebody_wants"
+        says "nobody has wanted anything",
+        "carrick-ladder nobody_asks_before_somebody_reads" says "nobody has read since"];
+    /// Somebody wants bytes while the host already looks for some, and that counts as another wish.
+    WantsMoreThanItsAnswer => ["carrick-kernel stream::inbox::tests::nobody_asks_before_somebody_wants"
+        says "nobody has read those"];
+    /// A program reads a byte at a time, and the host brings as few each time.
+    AsksForAByteOfRoom => ["carrick-kernel stream::inbox::tests::half_the_ring_is_free_or_nobody_asks"
+        says "there is room for 3 of 8"];
+    /// The program can't tell a broken input from one that is over, and takes half a file for all of it.
+    AnErrorLooksLikeTheEnd => ["carrick-kernel stream::inbox::tests::an_error_never_looks_like_the_end"
+        says "left: Over"];
+    /// The host says that it's over, and the last bytes are still in the ring.
+    TheEndBeforeTheBytes => ["carrick-kernel stream::inbox::tests::the_bytes_come_before_the_end"
+        says "left: Over"];
+    /// Somebody hears that the input is over, and the next one asks the host again.
+    TheEndComesOnce => ["carrick-ladder the_end_stays" says "it asks for what comes behind the end"];
+    /// A program reads before the host has opened its input.
+    AsksBeforeItIsOpen => ["carrick-ladder nobody_asks_before_somebody_reads"
+        says "the host knows no such stream"];
+    /// Nobody tells the host that a program waits for bytes.
+    AReaderWantsNothing => ["carrick-ladder a_million_bytes_in_few_requests" says "how often it asks for bytes"];
+    /// It is killed while it waits for bytes, and nobody else ever reads.
+    AKilledReaderKeepsItsTurn => ["carrick-ladder a_reader_is_killed_and_the_next_gets_its_bytes"
+        says "it never got its turn"];
+    /// It is killed while it copies, and nobody else ever reads.
+    AKilledCopyKeepsTheTurn => ["carrick-ladder only_one_copies_at_a_time" says "it"];
+    /// Two readers copy the same bytes.
+    NoTurnForReaders => ["carrick-ladder only_one_copies_at_a_time" says "more was read than there is"];
+    /// A program's buffer is bad, and the bytes are gone.
+    AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:"];
+    /// A read that mustn't wait stands behind one that waits for the host.
+    WaitsForAnotherReader => ["carrick-ladder a_read_that_mustnt_wait_beside_one_that_waits"
+        says "one CPU should be at"];
+    /// A `Close` says how many requests came before it, and leaves out those for bytes.
+    ACloseForgetsTheRecv => ["carrick-ladder a_close_overtakes_a_recv"
+        says "requests about it have come before its `Close`"];
+    /// Nobody closes an input before the host has brought bytes, which may be never.
+    ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
 }

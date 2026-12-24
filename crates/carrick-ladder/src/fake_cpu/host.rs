@@ -127,6 +127,32 @@ impl Host {
             }
         }
     }
+    /// These bytes have come for a `Recv`. They go where it says, and on from where the ring begins.
+    pub fn brings(&mut self, asked: Asked, bytes: &[u8]) {
+        self.brings_and_says(asked, bytes, None)
+    }
+    /// And why there will be no more.
+    pub fn brings_and_says(&mut self, asked: Asked, bytes: &[u8], error: Option<HostError>) {
+        let Request::Recv {
+            ring, first, room, ..
+        } = asked.request
+        else {
+            panic!("it wants no bytes: {asked:?}")
+        };
+        assert!(bytes.len() <= room as usize, "there is no room for these");
+        let start = ring.piece(first, bytes.len() as u64);
+        let (one, two) = bytes.split_at(start.len as usize);
+        let rest = Span {
+            at: ring.at,
+            len: two.len() as u32,
+        };
+        for (to, some) in [(start, one), (rest, two)] {
+            let to = self.machine.ram.bytes(to.at, to.len.into());
+            to.expect("bytes in RAM").copy_from(some)
+        }
+        let count = bytes.len() as u64;
+        self.answer(asked, Reply { count, error })
+    }
     /// The kernel takes the answer by itself just before the host looks whether it has. So there's no interrupt, as
     /// `carrick`'s host sends none then. The test sees to it that the CPU is about to look.
     pub fn answer_without_interrupt(&mut self, asked: Asked, reply: Reply) {

@@ -964,7 +964,8 @@ pub enum Found { Bytes { first: u64, count: u32 }, Nothing, Over, Broken(HostErr
 pub(crate) struct Channel<S: Sys> {
     id: StreamId, requests: &'static Requests<S>,
     pub(crate) gate: Gate<Flow<S>, ObjectL, S>,
-    sending: Node<Flow<S>, ObjectL, S>, receiving: Node<Flow<S>, ObjectL, S>,
+    /// Waits until there is something to ask the host: to take bytes, to bring some, or to close.
+    asking: Node<Flow<S>, ObjectL, S>,
 }
 pub(crate) struct Flow<S: Sys> {
     /// For both directions. `asked` is how many requests have gone out, for `Close`.
@@ -974,9 +975,10 @@ pub(crate) struct Flow<S: Sys> {
     out: Option<Outgoing<S>>, incoming: Option<Incoming<S>>,
 }
 struct Incoming<S: Sys> { ring: Buffer<S>, inbox: Inbox, turn: Turn }
-pub(crate) enum Want { Out(OutWant), In(InWant) }
-/// `Turn`, `Now` and the third are as in `OutWant`.
-pub(crate) enum InWant { Turn, Now, Bytes, ToReceive }
+/// The channel itself, a writer or a job, and a reader.
+pub(crate) enum FlowWant { ToAsk, Out(OutWant), In(InWant) }
+/// As in `OutWant`.
+pub(crate) enum InWant { Turn, Now, Bytes }
 impl<S: Sys> Stream<S> {
     pub(crate) fn open(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, offer: Offer, way: Way) -> Result<Ref<Stream<S>>, NoMemory>;
     /// 0 is the end.
@@ -990,6 +992,8 @@ pub enum Way { In, Out }
 ```
 
 *This is the first commit of the piece:* the output moves behind the one gate, nothing else changes, and all tests of slice 1's output pass as they are.
+
+*One node for both directions, and not two* (2026-12-24). Whatever the channel may ask for, it does the same with the answer, so one wait is enough. It also keeps a stream small. With a second node a channel had 584 bytes and took a piece of 1,024 from the heap, twice as much as before. `no_stream_left_is_no_memory` noticed: the memory came to an end before the numbers did.
 
 **A read** goes as a write does today:
 
@@ -1051,11 +1055,11 @@ impl Room {
 - **A program that waits for an input which nobody writes** waits for ever, as on Linux. `wait` and `wait_with_output` first drop a `PipeWriter` that nobody has taken, as `std::process::Child` does. `wait` has only `&self`, so `Running` keeps it in a `Mutex<Option<PipeWriter>>`.
 - **`Running::kill`** needs nothing new: the program's last descriptor goes, and that is the `Close`.
 
-*Tests in an ordinary process:* `Inbox` against a queue, with random reads and answers of every length; `an_error_never_looks_like_the_end`; each of `Stdin`'s kinds with `link::fake::Kernel`. *On the fake CPU:* in the ladder's `tests/streams.rs`, where the output's tests are. The host there is played by the test and gives each answer in each order; rows 14 to 16 and 19 to 21 of section 5, each arranged and counted; `every_byte_once` with two processes at one stream; `a_reader_is_killed_and_the_next_gets_its_bytes`, at each point; `nobody_asks_before_somebody_reads`; `a_close_overtakes_a_recv`, with the two on different CPUs, and the meeting counted; the exact count of requests for 1,000,000 bytes. *On KVM and a Mac:* `reads_input`; `a_container_ends_while_a_recv_is_out`; `shutdown_with_an_input_that_never_comes`; `a_lent_input_that_hangs`.
+*Tests in an ordinary process:* `Inbox` against a queue, with random reads and answers of every length; `an_error_never_looks_like_the_end`; each of `Stdin`'s kinds with `link::fake::Kernel`. *On the fake CPU:* in the ladder's `tests/inputs.rs`, beside the output's `tests/streams.rs`. The host there is played by the test and gives each answer in each order; rows 14 to 16 and 19 to 21 of section 5, each arranged and counted; `every_byte_once` with two processes at one stream; `a_reader_is_killed_and_the_next_gets_its_bytes`, at each point; `nobody_asks_before_somebody_reads`; `a_close_overtakes_a_recv`, with the two on different CPUs, and the meeting counted; the exact count of requests for 1,000,000 bytes. *On KVM and a Mac:* `reads_input`; `a_container_ends_while_a_recv_is_out`; `shutdown_with_an_input_that_never_comes`; `a_lent_input_that_hangs`.
 
 *There's no loom model of a stream* *(code)*. An output has done without one, because its tests hold a CPU at each point that matters. I'd do the same here, and build a model only if a meeting turns up that no test can arrange.
 
-*Planted:* `TwoRecvsAtOnce`, `AsksBeforeItIsOpen`, `AsksBeforeAnybodyReads`, `AsksForAByteOfRoom`, `AKilledReaderKeepsItsTurn`, `AKillTakesTheBytes`, `TheEndComesOnce`, `TheEndBeforeTheBytes`, `AnErrorLooksLikeTheEnd`, `ACloseForgetsTheRecv` (its number leaves out what is still out), `ACloseWaitsForAnAnswerOnItsWay` (the host waits although it has seen all), `TheCloseIsAnsweredFirst`, `ReadTellsNobody` (no `wrote`; only a soft CPU can notice), `PollBeforeTheCall`, `AHangingReadHoldsTheMachine`.
+*Planted:* `AsksBeforeItIsOpen`, `AsksBeforeAnybodyReads`, `AsksForAByteOfRoom`, `AKilledReaderKeepsItsTurn`, `AKillTakesTheBytes`, `TheEndComesOnce`, `TheEndBeforeTheBytes`, `AnErrorLooksLikeTheEnd`, `WantsMoreThanItsAnswer` (a wish while the host already looks counts as another), `ACloseForgetsTheRecv` (its number leaves out what is still out), `ACloseWaitsForAnAnswerOnItsWay` (the host waits although it has seen all), `TheCloseIsAnsweredFirst`, `ReadTellsNobody` (no `wrote`; only a soft CPU can notice), `PollBeforeTheCall`, `AHangingReadHoldsTheMachine`.
 
 **What stays for later,** and what it finds here:
 

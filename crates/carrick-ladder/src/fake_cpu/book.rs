@@ -1,8 +1,9 @@
 //! What the [`Host`](super::Host) remembers, as `carrick`'s own does: which jobs run, what they were offered, and
 //! which streams are open. So every test looks whether the kernel keeps its side of `carrick-wire`'s protocol.
 //!
-//! And it looks after three rules of the kernel's own, which `carrick` doesn't ask for: a stream has one `Send` out
-//! at a time, no `Close` beside it, and no other one after an error.
+//! And it looks after some rules of the kernel's own, which `carrick` doesn't ask for: a stream has one `Send` out
+//! at a time, no `Close` beside it, and no other one after an error. It has one `Recv` out at a time, and no other one
+//! after the end.
 use carrick_wire::{Command, JobId, News, Offer, Reply, Request, StreamId, Verb};
 use std::collections::BTreeMap;
 
@@ -27,6 +28,10 @@ struct Stream {
     state: End,
     /// The host has bytes of it, and hasn't said yet how many it takes.
     sending: bool,
+    /// The host is to bring bytes, and hasn't yet.
+    receiving: bool,
+    /// The host has said that there will be no more bytes.
+    has_ended: bool,
     /// How many requests about it have come.
     asked: u32,
 }
@@ -63,6 +68,8 @@ impl Book {
                     job: job.unwrap_or_else(|| panic!("it opens {offer:?}, which nobody offers")),
                     state: End::Asked,
                     sending: false,
+                    receiving: false,
+                    has_ended: false,
                     asked: 1,
                 };
                 let again = self.streams.insert(stream.0, new).is_some();
@@ -78,7 +85,16 @@ impl Book {
                 its.sending = true;
                 its.asked += 1
             }
-            Request::Recv { stream, .. } => self.stream(stream).asked += 1,
+            Request::Recv { stream, .. } => {
+                let its = self.stream(stream);
+                assert!(
+                    !its.receiving,
+                    "it asks twice at once for {stream:?}'s bytes"
+                );
+                assert!(!its.has_ended, "it asks for what comes behind the end");
+                its.receiving = true;
+                its.asked += 1
+            }
             Request::Close { stream, after } => {
                 let its = self.stream(stream);
                 let come = its.asked;
@@ -144,11 +160,20 @@ impl Book {
                     its.state = End::Closed
                 }
             }
+            // Its `Close` may be out already.
+            Request::Recv { stream, .. } => {
+                let its = self.streams.get_mut(&stream.0);
+                let its = its.expect("the host answers a `Close` before the `Recv`");
+                its.receiving = false;
+                its.has_ended = reply.count == 0 || reply.error.is_some()
+            }
             Request::Close { stream, .. } => {
-                self.streams.remove(&stream.0);
+                let its = self.streams.remove(&stream.0);
+                let receiving = its.is_some_and(|its| its.receiving);
+                assert!(!receiving, "the host answers a `Close` before the `Recv`")
             }
             Request::NextCommand { .. } => self.asking = false,
-            Request::Recv { .. } | Request::Report { .. } => {}
+            Request::Report { .. } => {}
         }
     }
     /// Once the machine is over.
