@@ -7,6 +7,7 @@ use carrick_arch::{Arch, UserRegs, UserVa};
 use carrick_elf::Machine;
 use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, Errno, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
+use carrick_wire::low_half;
 use core::ffi::CStr;
 
 pub trait LinuxRegs: UserRegs {
@@ -25,6 +26,10 @@ pub trait LinuxRegs: UserRegs {
     /// Only for the door, once for each call, and `clippy.toml` sees to that. Each time gives six arguments that nobody
     /// has read yet.
     fn call(&self) -> (Call, [Arg; 6]);
+    /// For a test that wants to know what a thread is about.
+    ///
+    /// Bare: the call's number.
+    fn number(&self) -> u32;
     /// Whose that call is. `None` if every program has it, or if nobody knows it.
     fn feature(&self) -> Option<Feature>;
     fn answer(&mut self, a: Answer);
@@ -69,6 +74,10 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
         carrick_linux_abi::x86_64::call(self.rax, args.map(Arg::new))
     }
     #[inline]
+    fn number(&self) -> u32 {
+        low_half(self.rax)
+    }
+    #[inline]
     fn feature(&self) -> Option<Feature> {
         carrick_linux_abi::x86_64::feature(self.rax)
     }
@@ -108,6 +117,11 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
         let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
         let args = [x0, x1, x2, x3, x4, x5];
         carrick_linux_abi::aarch64::call(x8, args.map(Arg::new))
+    }
+    #[inline]
+    fn number(&self) -> u32 {
+        let [_, _, _, _, _, _, _, _, x8, ..] = self.general;
+        low_half(x8)
     }
     #[inline]
     fn feature(&self) -> Option<Feature> {

@@ -1384,7 +1384,7 @@ fn a_kill_ends_a_change_within_a_turn() {
     /// For each page four page tables, and three times its place in the set.
     const EACH: u32 = 7;
     /// Before the first page it takes as many places in the list at most. Each is a piece of the heap, which looks once at that
-    /// piece's page.
+    /// piece's page. If no piece were free, the heap would cut a new page, and that's two looks more. Here one always is.
     const ROOMS: u32 = 3;
     #[derive(Clone, Copy, Debug)]
     enum How {

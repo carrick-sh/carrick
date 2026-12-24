@@ -9,7 +9,7 @@ use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Gate, Killed, LayoutL, Locked, MaySleep, MayWaitForever,
     Mutex, PagesL, RwMutex, State, TablesL, Top, Until,
 };
-use carrick_wire::{Count, Racy, StartError, check, index, must, stop, wrong};
+use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{iter, marker::PhantomData, mem, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -1124,7 +1124,10 @@ impl<S: Sys> Space<S> {
             match done {
                 Ok(done) => return Ok(done),
                 Err(NotYet::Never(why)) => return Err(why),
-                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+                Err(NotYet::Lacks(needs)) => {
+                    let took = has.take(at, needs);
+                    took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
+                }
             }
         }
     }
