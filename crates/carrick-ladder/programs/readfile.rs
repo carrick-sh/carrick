@@ -191,6 +191,7 @@ fn reads() {
         );
     }
     must(call(CLOSE, [folder]));
+    // Whether `lseek` goes there depends on the file system that Docker has, so nobody asks that.
     title(b"near the last place that there is");
     let last = i64::MAX as u64;
     let far = |at: u64, len: u64| call(PREAD64, [file, room, len, at]);
@@ -199,11 +200,6 @@ fn reads() {
     say(b"  one before it, a byte ", far(last - 1, 1));
     say(b"  one before it, two bytes ", far(last - 1, 2));
     say(b"  at half of it ", far(1 << 62, 1));
-    let there = seek(file, i64::MAX, 0);
-    say(b"  lseek to the last one fails ", there.min(0));
-    if there >= 0 {
-        say(b"  and read there ", call(READ, [file, room, 1]));
-    }
 
     title(b"pread64");
     must(seek(file, 5, 0));
