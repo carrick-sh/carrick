@@ -283,15 +283,20 @@ unsafe impl Send for ImageFile {}
 // SAFETY: as above.
 unsafe impl Sync for ImageFile {}
 impl ImageFile {
-    pub fn open(file: File) -> Result<ImageFile, MapError> {
+    pub fn open(file: &File) -> Result<ImageFile, MapError> {
         let len = file.metadata().map_err(MapError::Host)?.len();
         if len == 0 || !whole_blocks(len) {
-            return Err(MapError::Host(io::ErrorKind::InvalidData.into()));
+            return Err(MapError::NotWhole);
         }
         // Private, because HVF refuses memory that could never be written, and a shared mapping of
         // a read-only file is that on macOS (#4400). Nobody writes it, so it stays the host's one
         // copy of the file.
-        let (protection, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
+        let protection = if wrong!(AnImageTakesWrites) {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        let flags = libc::MAP_PRIVATE;
         let len = usize::try_from(len).map_err(|e| MapError::Host(io::Error::other(e)))?;
         let host = map(len, protection, flags, file.as_raw_fd()).map_err(MapError::Host)?;
         Ok(ImageFile { host, len })
@@ -353,20 +358,25 @@ impl Images {
         map: impl FnOnce(Gpa, &ImageFile, usize) -> io::Result<()>,
     ) -> Result<Gpa, MapError> {
         let mut mapped = (self.mapped.write()).expect("a hypervisor call doesn't panic");
+        let full = || MapError::NoRoom { most: self.room };
         let mut lens = mapped.iter().map(|image| image.len as u64);
         let used = lens.try_fold(0u64, |sum, len| sum.checked_add(len));
-        let used = used.ok_or(MapError::NoRoom)?;
+        let used = used.ok_or_else(full)?;
         let end = used.checked_add(image.len as u64);
         if end.is_none_or(|end| end > self.room) {
-            return Err(MapError::NoRoom);
+            return Err(full());
         }
-        let at = Gpa(self.base.0.checked_add(used).ok_or(MapError::NoRoom)?);
+        let at = Gpa(self.base.0.checked_add(used).ok_or_else(full)?);
         map(at, &image, mapped.len()).map_err(MapError::Host)?;
         mapped.push(image);
         Ok(at)
     }
     /// For a soft CPU, which has nobody else to look into the images for it. `None` unless all of it is in one image.
     pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]> {
+        self.rest(at)?.get(..usize::try_from(len).ok()?)
+    }
+    /// The image that is there, from that byte to its end.
+    pub fn rest(&self, at: Gpa) -> Option<&[u8]> {
         let mapped = (self.mapped.read()).expect("a hypervisor call doesn't panic");
         let mut skip = at.0.checked_sub(self.base.0)?;
         let first = if wrong!(OnlyTheFirstImage) {
@@ -377,7 +387,6 @@ impl Images {
         for image in mapped.iter().take(first) {
             let size = image.len as u64;
             if skip < size {
-                let len = usize::try_from(len).ok()?;
                 let skip = usize::try_from(skip).ok()?;
                 let left = image.len.checked_sub(skip)?;
                 #[expect(
@@ -386,8 +395,8 @@ impl Images {
                 )]
                 // SAFETY: inside the image. It stays mapped as long as `self`, and nobody writes it: this process can't,
                 // and nobody else may (see `ImageFile`).
-                return (len <= left).then(|| unsafe {
-                    std::slice::from_raw_parts(image.host.add(skip).as_ptr(), len)
+                return Some(unsafe {
+                    std::slice::from_raw_parts(image.host.add(skip).as_ptr(), left)
                 });
             }
             skip = skip.checked_sub(size)?;

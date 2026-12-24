@@ -879,6 +879,42 @@ fn threads() -> Threads {
     info.pti_threadnum as usize
 }
 
+/// Other programs are started while images come and programs run. None of them gets a descriptor of ours, and each image is
+/// there when its program begins.
+#[test]
+fn an_embedder_starts_children_while_an_image_is_mapped() {
+    let Some(mut child) = again("an_embedder_starts_children_while_an_image_is_mapped") else {
+        here(|| {
+            let to_others = left_to_others();
+            let machine = machine();
+            let others = thread::spawn(move || {
+                for n in 0..1000 {
+                    assert_eq!(left_to_others(), to_others, "child {n}");
+                }
+            });
+            // So many that a new one comes most of the time, and that all of them fit in.
+            let mut images = Vec::new();
+            for n in 1.. {
+                if others.is_finished() {
+                    break;
+                }
+                if images.len() < 500 {
+                    let [new, _] = carrick_bare::zeros(2 << 20);
+                    images.push(Arc::new(new));
+                }
+                let program = machine.run(LaunchSpec {
+                    image: Some(images[n as usize % images.len()].clone()),
+                    ..script().loaded(n).ended(n).end()
+                });
+                assert_eq!(program.unwrap().wait().unwrap(), DONE);
+            }
+            others.join().unwrap();
+            machine.shutdown(Duration::ZERO).unwrap();
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
+}
+
 /// Not while a machine is there, and not after it.
 #[test]
 fn the_library_changes_nothing() {

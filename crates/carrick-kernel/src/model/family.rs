@@ -86,6 +86,7 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
             .and_then(|payload| payload.share(at))
             .expect("there is memory"),
         stdio: [None, None, None],
+        image: None,
     };
     kernel.launch(at, what).expect("nobody stops it")
 }

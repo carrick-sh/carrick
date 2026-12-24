@@ -1,0 +1,78 @@
+//! The packed images that the host has mapped.
+use crate::Sys;
+use carrick_arch::{Arch, Frame, PAGE};
+use carrick_wire::{
+    Gpa,
+    image::{BLOCK, Piece},
+    index, wrong,
+};
+use core::{ops::Range, slice};
+
+/// A page of a file or of an object, counted from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PageNr(pub u64);
+
+/// The bytes of one image, which a launch names. All programs of that image use the same ones, so nobody in the machine can
+/// write there, and this kernel can't either. They stay for as long as the machine.
+///
+/// The file may be damaged. So whoever reads a number in it checks that before it's used:
+/// [`Tables`](carrick_wire::image::Tables) does.
+#[derive(Clone, Copy)]
+pub struct ImageBytes {
+    first: Frame,
+    all: &'static [u8],
+}
+impl ImageBytes {
+    /// `None` unless it is whole blocks of 2 MiB in the area that the boot record keeps for images.
+    ///
+    /// Only the control thread calls it, with what the host has sent. The host maps an image before it says where.
+    ///
+    /// Bare: a count of bytes, as the host has sent it.
+    pub fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes> {
+        let Range { start, end } = &S::memory().images;
+        let inside = *start <= at && at.0.checked_add(len)? <= end.0;
+        let whole = at.0.is_multiple_of(BLOCK) && len.is_multiple_of(BLOCK) && len > 0;
+        if !(inside && whole || wrong!(AnImageLiesAnywhere)) {
+            return None;
+        }
+        let first = Frame(at.0 / PAGE as u64);
+        let all = S::A::window(first).as_ptr();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an image is bytes, and nothing else says how many"
+        )]
+        // SAFETY: the host has mapped a file there, and neighbours are neighbours in the window too. Nobody writes to it:
+        // the machine can't, and on the host nobody may (`ImageFile` in `carrick-machine`). It stays for as long as the
+        // machine.
+        let all = unsafe { slice::from_raw_parts(all, index(len)) };
+        Some(ImageBytes { first, all })
+    }
+    /// For [`PackedHead::tables`](carrick_wire::image::PackedHead::tables).
+    ///
+    /// Bare: a count of bytes, as the packed file has it.
+    pub fn file_len(&self) -> u64 {
+        self.all.len() as u64
+    }
+    /// `None` if any of it is behind the end of this image, because a [`Piece`] doesn't say which image it's from.
+    ///
+    /// Only `carrick-files` calls it. Everybody else asks that crate for a file.
+    pub fn piece(&self, what: Piece) -> Option<&'static [u8]> {
+        let end = what.at().checked_add(what.len())?;
+        if wrong!(APieceEndsAnywhere) {
+            return self.all.get(index(what.at())..);
+        }
+        self.all.get(index(what.at())..index(end))
+    }
+    /// A page of a file in the image, for a mapping. `None` behind the file's last page, and if the file isn't in this
+    /// image or doesn't begin with a page.
+    pub fn frame(&self, file: Piece, page: PageNr) -> Option<Frame> {
+        let pages = file.len().div_ceil(PAGE as u64);
+        if page >= PageNr(pages) && !wrong!(AFileGoesOnForEver) {
+            return None;
+        }
+        let at = (page.0.checked_mul(PAGE as u64)?).checked_add(file.at())?;
+        let inside = at.checked_add(PAGE as u64)? <= self.file_len();
+        let whole = file.at().is_multiple_of(PAGE as u64);
+        (inside && whole).then(|| Frame(self.first.0 + at / PAGE as u64))
+    }
+}

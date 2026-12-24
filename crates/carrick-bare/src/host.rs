@@ -97,6 +97,20 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 
+/// A file of so many bytes, all of them zero, opened twice, and nobody can write to it. It has no name any more, so nothing
+/// of it is left after the test.
+pub fn zeros(len: u64) -> [File; 2] {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let nth = MADE.fetch_add(1, Relaxed);
+    let name = format!("carrick-zeros-{}-{nth}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let new = File::create_new(&path).and_then(|file| file.set_len(len));
+    new.expect("a file with a hole");
+    let both = [(); 2].map(|()| File::open(&path).expect("the file"));
+    std::fs::remove_file(path).expect("its name");
+    both
+}
+
 /// Runs one test at a time, because a Mac's process has one machine at a time. If the test never ends, this
 /// panics after `limit`.
 pub fn alone(limit: Duration, test: impl FnOnce() + Send + 'static) {

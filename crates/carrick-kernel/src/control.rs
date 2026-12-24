@@ -9,11 +9,11 @@ use crate::{
     job::{Job, Stdio, report},
 };
 use carrick_arch::PAGE;
-use carrick_mem::{Bytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Command, Doing, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError, Verb,
-    bytes_of, check, index, low_half, must, stumbling, wrong,
+    Command, Doing, Gpa, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError,
+    Verb, bytes_of, check, index, low_half, must, stumbling, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
@@ -98,7 +98,10 @@ fn wait<S: Sys, T: State>(
     must(got.ok(), "something ended a wait of the control thread")
 }
 
-/// Only a broken host sends what makes no sense, and then nothing that it says is worth anything.
+/// Only a broken host sends one, and then nothing that it says is worth anything.
+const SENSELESS: &str = "the host sent a command that makes no sense";
+
+/// The verb, the command, and what came with it.
 ///
 /// Bare: a count of bytes, as the host has sent it.
 fn read<S: Sys>(
@@ -106,7 +109,6 @@ fn read<S: Sys>(
     buffer: &Racy<'_>,
     len: u64,
 ) -> (Verb, Command, Result<Bytes<S>, NoMemory>) {
-    const SENSELESS: &str = "the host sent a command that makes no sense";
     let command: Command = must(buffer.read(0), "there's room for a command");
     let verb = must(Verb::numbered(command.verb), SENSELESS);
     let payload = buffer.part(size_of::<Command>(), index(command.payload.into()));
@@ -127,6 +129,8 @@ fn read<S: Sys>(
         personality: PersonalityName::of(b""),
         stdio: [Offer::NONE; 3],
         payload: 0,
+        image: 0,
+        image_len: 0,
     };
     let says_more = bytes_of(&command) != bytes_of(&needed);
     check(!says_more || wrong!(SaysTooMuchAndPasses), SENSELESS);
@@ -170,12 +174,17 @@ fn try_to_launch<S: Sys>(
     payload: Result<Bytes<S>, NoMemory>,
     stdio: &mut Stdio<S>,
 ) -> Result<Ref<Process<S>>, StartError> {
+    let image = match (command.image, command.image_len) {
+        (0, 0) => None,
+        (first, len) => Some(must(ImageBytes::new::<S>(Gpa(first), len), SENSELESS)),
+    };
     let payload = payload?.share(at)?;
     open(at, kernel, command.stdio, stdio)?;
     let what = Launch {
         personality: command.personality,
         payload,
         stdio: stdio.clone(),
+        image,
     };
     kernel.launch(at, what)
 }

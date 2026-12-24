@@ -12,14 +12,16 @@ use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     toy::{AGAIN, TOY},
 };
+use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
 use std::{
+    fs::File,
     io::{self, PipeReader, Read},
     num::NonZeroU64,
     os::fd::AsRawFd,
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicU32, Ordering::Relaxed},
         mpsc,
     },
@@ -152,6 +154,70 @@ fn a_second_program_leaves_no_more_than_the_first() {
             after(2),
             "frames, pieces of the heap and kernel stacks"
         );
+    })
+}
+/// A packed image with one file in its root folder.
+fn image(bytes: &[u8]) -> Arc<File> {
+    let about = About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(0o644),
+        modified: WallTime(0),
+    };
+    let mut packer = Packer::new();
+    let at = TreePath::new("/greeting").expect("a path");
+    let file = packer.file(&at, about, Contents::Here(bytes.into()));
+    file.expect("nobody has that name");
+    let image = Image::of(packer).expect("room for a small file");
+    Arc::new(image.file().try_clone().expect("a descriptor"))
+}
+/// It writes the first file of its image.
+fn reads(image: &Arc<File>) -> LaunchSpec {
+    LaunchSpec {
+        image: Some(image.clone()),
+        ..program("toy_image")
+    }
+}
+/// The embedder's file is what the program reads, and each program has its own. One without an image finds nothing.
+#[test]
+fn a_program_reads_its_image() {
+    alone(|| {
+        let machine = machine();
+        let says = |spec, wanted: &[u8], code| {
+            let running = machine.run(spec).expect("a launch");
+            let output = running.wait_with_output().expect("it ends");
+            is(&output.stdout.bytes, wanted);
+            assert_eq!((output.end.how, output.end.code), (How::Exited, code));
+        };
+        let (first, second) = (b"from the first image\n", b"and from another one\n");
+        let images = [first, second].map(|bytes| image(bytes));
+        for _ in 0..50 {
+            says(reads(&images[0]), first, 0);
+            says(reads(&images[1]), second, 0);
+            says(program("toy_image"), b"", 1);
+        }
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// The CPUs are in the middle of programs that never call the kernel, and none of them has to leave the guest for it. Each
+/// image is there before its program can look.
+#[test]
+fn an_image_comes_while_programs_run() {
+    alone(|| {
+        let machine = machine();
+        let all = busy(&machine);
+        for n in 0..20 {
+            let text = format!("image number {n}\n");
+            let running = machine.run(reads(&image(text.as_bytes())));
+            let output = running.expect("a launch").wait_with_output();
+            is(&output.expect("it ends").stdout.bytes, text.as_bytes());
+        }
+        for running in all {
+            running.kill().expect("the kernel hears it");
+            let output = running.wait_with_output().expect("it was running");
+            assert_eq!(output.end, KILLED);
+        }
+        assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
 /// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.

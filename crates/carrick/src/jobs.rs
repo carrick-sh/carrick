@@ -4,6 +4,7 @@
 //! program writes has a lock of its own.
 use crate::{
     Error, Kept, LaunchSpec, Lent, Stdio,
+    images::Place,
     link::{Bad, Batch, GuestBuf, ReplyTo},
     lock,
     question::{Ended, Question},
@@ -348,7 +349,7 @@ impl Board {
         }
     }
     /// It waits for the kernel to ask, which it does again as soon as it has read a command.
-    pub fn launch(&self, spec: &LaunchSpec) -> Result<Launched, Error> {
+    pub fn launch(&self, spec: &LaunchSpec, image: Option<Place>) -> Result<Launched, Error> {
         let mut fresh = Some(Fresh::both(spec).map_err(Error::Host)?);
         let (launched, command, question) = self.wait(|now| {
             if now.stopping {
@@ -358,7 +359,7 @@ impl Board {
             if spec.payload.len() > most {
                 return Some(Err(Error::TooBig { most }));
             }
-            let (launched, command) = match now.launch(spec, fresh.take()?, &self.alarm) {
+            let (launched, command) = match now.launch(spec, image, fresh.take()?, &self.alarm) {
                 Ok(new) => new,
                 // The kernel goes on asking.
                 Err(why) => return Some(Err(why)),
@@ -524,6 +525,7 @@ impl Now {
     fn launch(
         &mut self,
         spec: &LaunchSpec,
+        image: Option<Place>,
         fresh: [Fresh; 2],
         alarm: &Alarm,
     ) -> Result<(Launched, Command), Error> {
@@ -582,6 +584,8 @@ impl Now {
             stdio: [Offer::NONE, offers[0], offers[1]],
             // It fits, so it isn't longer than this.
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
+            image: image.map_or(0, |image| image.at.0),
+            image_len: image.map_or(0, |image| image.len),
         };
         let new = Job {
             state: State::Launched,
@@ -938,7 +942,7 @@ mod tests {
     }
     fn launch(board: &Board) -> Result<Launched, Error> {
         let nobody = PersonalityName::of(b"nobody");
-        board.launch(&LaunchSpec::new(nobody, Vec::new()))
+        board.launch(&LaunchSpec::new(nobody, Vec::new()), None)
     }
 
     #[test]

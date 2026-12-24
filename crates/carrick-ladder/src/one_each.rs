@@ -89,15 +89,20 @@ impl OneEach {
     /// CPU 0 makes the memory. The others wait until it's there.
     ///
     /// # Safety
-    /// Every CPU calls it once, before anything else, and holds nothing. `free` is as [`Memory::new`]
-    /// wants it.
-    pub unsafe fn enter<'x>(cpu: CpuId, free: Range<Gpa>, drain: Errands) -> At<'x, Top> {
+    /// Every CPU calls it once, before anything else, and holds nothing. `free` and `images` are as [`Memory::new`]
+    /// wants them.
+    pub unsafe fn enter<'x>(
+        cpu: CpuId,
+        free: Range<Gpa>,
+        images: Range<Gpa>,
+        drain: Errands,
+    ) -> At<'x, Top> {
         // SAFETY: the clock is this CPU's, and CPU 0 is alone until `ready`.
         unsafe {
             (*here().clock.get()).write(Timers::new(Clock::new(Cpu::now())));
             if cpu == CpuId(0) {
                 *ALL.drain.get() = drain;
-                (*ALL.memory.get()).write(Memory::new(free));
+                (*ALL.memory.get()).write(Memory::new(free, images));
                 ALL.ready.store(true, Release);
             }
             while !ALL.ready.load(Acquire) {

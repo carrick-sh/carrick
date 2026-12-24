@@ -169,6 +169,10 @@ carrick_wire::mistakes! {
     SecondDoesntWait => ["carrick api::tests::the_second_to_give_up_waits_too" says "a thread is left"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"] only_waits 0;
+    /// Each launch maps its image once more. With enough programs, the machine has no room for images any more.
+    AnImageIsMappedTwice => ["carrick api::tests::one_image_is_mapped_once" says "the same image is there twice"];
+    /// The kernel hears of an image that isn't there yet, and a program looks into it.
+    TheCommandGoesFirst => ["carrick-ladder a_program_reads_its_image" says "where there is nothing"] only_on "x86_64";
     /// Half of a machine's seed is always zero.
     HalfASeed => ["carrick api::tests::every_byte_of_a_seed_is_random" says "of a seed is always 0"];
 }

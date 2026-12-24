@@ -230,6 +230,7 @@ impl Row<'_, '_, '_> {
             personality,
             payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
+            image: None,
         };
         self.kernel.launch(self.at, what)
     }
