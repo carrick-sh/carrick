@@ -136,7 +136,8 @@ const SIGKILL: u64 = 9;
 /// A child writes from a page that it has with its parent, and there is no memory for its page tables. That is nobody's
 /// mistake, so it can't be EFAULT: the child is killed, and its parent hears of it.
 ///
-/// Only a child has page tables that are still empty. In any other program whatever a call reads is there already.
+/// Any program can come to this at the first touch of a page. A child can even at a page that has its bytes, because its page
+/// tables are still empty.
 #[test]
 fn no_memory_for_a_childs_write() {
     alone("no_memory_for_a_childs_write", || {
@@ -575,8 +576,9 @@ struct Short {
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// So often does a fork of this program need memory: four times for its family, five times for its three descriptors, twice for
-/// what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows with the program.
-const PLACES: u32 = 37;
+/// what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows with what the program has
+/// touched. Nobody has touched [`OWN`] yet: with that page there would be two more.
+const PLACES: u32 = 35;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

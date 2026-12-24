@@ -6,10 +6,8 @@ use crate::{
 };
 use carrick_arch::CpuId;
 use carrick_cpu_x86::Regs;
-use carrick_elf::{
-    Address, FileHeader, FileKind, FileOffset, Ident, Segment, SegmentFlags, SegmentKind,
-};
-use carrick_guest_linux::{Arg, Base, LinuxRegs};
+use carrick_elf::*;
+use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{
     Answer, Call, ChildStack, Errno, Feature, Features, Payload, SegmentBase, X86_64,
@@ -59,7 +57,7 @@ pub fn took(bytes: usize) -> Reply {
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
-    const MACHINE: carrick_elf::Machine = Regs::MACHINE;
+    const MACHINE: Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
     #[expect(
         clippy::disallowed_methods,
@@ -114,7 +112,7 @@ pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<
     let header = FileHeader {
         ident: Ident::ELF64,
         kind: FileKind::FIXED,
-        machine: Regs::MACHINE,
+        machine: Machine::X86_64,
         version: 1,
         entry: Address(entry),
         segments: FileOffset(size_of::<FileHeader>() as u64),
@@ -176,6 +174,12 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
     };
     Host::boot(setup, main)
 }
+/// With Linux as its only personality.
+pub fn boot_linux(cpus: u32) -> Host {
+    boot_with(cpus, 64 << 20, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
+    })
+}
 /// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,
 /// which is a power of two, because nobody ever gets the next `RUN` of them. So a stream has as many pages. The only
 /// longer run is where the list of all frames was: 1 MiB. The control thread needs all of that in one piece, before it
@@ -235,6 +239,30 @@ pub const LEAVE: Step = Step::Call([EXIT, 0, 0]);
 pub fn code(steps: &[Step]) -> Vec<u8> {
     let words = steps.iter().map(|step| step.words());
     words.flat_map(|words| bytes_of(&words).to_vec()).collect()
+}
+/// Where a program of [`linux_payload`] has memory that it may write to.
+pub const MEMORY: u64 = CODE + PAGE as u64;
+/// What Linux is launched with, for a program of these steps. It has `memory` bytes at [`MEMORY`], all zeros.
+pub fn linux_payload(features: Features, steps: &[Step], memory: usize) -> Vec<u8> {
+    let code = code(steps);
+    let own = Part {
+        at: CODE,
+        may: SegmentFlags::EXECUTE,
+        bytes: &code,
+        len: code.len(),
+    };
+    let zeros = Part {
+        at: MEMORY,
+        may: SegmentFlags::WRITE,
+        bytes: &[],
+        len: memory,
+    };
+    let parts = if memory > 0 {
+        &[own, zeros][..]
+    } else {
+        &[own]
+    };
+    linux_program(features, parts, CODE)
 }
 /// The page that a program finds itself in.
 pub fn page(code: &[u8]) -> Vec<u8> {

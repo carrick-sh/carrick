@@ -1,26 +1,15 @@
 //! Linux's features, on and off: what the kernel makes of a call that belongs to one. The kernel is whole, on the fake CPU,
 //! and its programs make x86-64's calls. `tests/linux.rs` has the same with real programs, and on arm64 too.
-use carrick_elf::SegmentFlags;
-use carrick_guest_linux::Linux;
-use carrick_kernel::run;
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Host, Step},
-    hosted::{CODE, EXITED, PAGE, Part, Slow, boot_with, code, launch_as, linux_program, stop},
+    fake_cpu::{Host, Step},
+    hosted::{EXITED, PAGE, Slow, boot_linux, launch_as, linux_payload, stop},
 };
 use carrick_linux_abi::{Answer, Errno, Feature, Features, LINUX, x86_64};
 use carrick_wire::{Count, News, StartError, Writer};
 
-/// A program of these steps, as Linux wants it.
 fn payload(features: Features, steps: &[Step]) -> Vec<u8> {
-    let code = code(steps);
-    let part = Part {
-        at: CODE,
-        may: SegmentFlags::EXECUTE,
-        bytes: &code,
-        len: code.len(),
-    };
-    linux_program(features, &[part], CODE)
+    linux_payload(features, steps, 0)
 }
 /// Makes each of these calls, and goes on once it has heard ENOSYS. Then it ends well.
 fn asks_for(calls: impl IntoIterator<Item = u32>) -> Vec<Step> {
@@ -50,18 +39,12 @@ fn missing(host: &mut Host, job: u32, features: Features, steps: &[Step]) -> u64
     assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
     missing(host) - before
 }
-fn linux() -> Host {
-    boot_with(2, 64 << 20, |record, cpu| {
-        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
-    })
-}
-
 /// Nobody has written any of them. While its feature is on, such a call is a gap in carrick. If it's off, that is how the
 /// program was meant to find it. The program hears the same.
 #[test]
 fn a_call_that_is_off_is_no_gap() {
     alone("a_call_that_is_off_is_no_gap", || {
-        let mut host = linux();
+        let mut host = boot_linux(2);
         let all = asks_for(all_calls());
         let every = all_calls().count() as u64;
         let mut jobs = 1..;
@@ -93,7 +76,7 @@ fn a_child_has_its_parents_features() {
     /// All that `fork` asks of `clone`: a signal when the child ends.
     const SIGCHLD: u64 = 17;
     alone("a_child_has_its_parents_features", || {
-        let mut host = linux();
+        let mut host = boot_linux(2);
         let mut steps = asks_for(all_calls());
         let end = steps.pop().expect("the last one");
         let wait = Step::Call([x86_64::SYS_WAIT4.into(), u32::MAX.into(), 0]);
@@ -115,7 +98,7 @@ fn a_child_has_its_parents_features() {
 #[test]
 fn a_senseless_set_starts_nothing() {
     alone("a_senseless_set_starts_nothing", || {
-        let mut host = linux();
+        let mut host = boot_linux(2);
         let never = News::NotStarted(StartError::BadProgram);
         let steps = asks_for([]);
         // The head begins with two counts, and then comes a word with a bit for each that is off.
