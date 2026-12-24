@@ -4,7 +4,7 @@
   "program_sha256": "607e2dc6ae7599d738fa05db14618f9028334bd9f116356e395e4a693c4fdf13",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
     "runs": 20
   },
   "status": {
@@ -16,5 +16,23 @@
   "stdout": "sysinfo_rc_zero=true\nmem_unit_is_one=true\nmem_unit_not_65536=true\ntotalhigh_zero=true\nfreehigh_zero=true\ntotalram_nonzero=true\nprocs_at_least_one=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      99,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }

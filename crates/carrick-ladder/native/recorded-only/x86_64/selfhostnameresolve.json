@@ -1,20 +1,42 @@
 {
   "program": "selfhostnameresolve",
   "arch": "x86_64",
-  "program_sha256": "d097aa41e612a2124b09be2701cbe9d35745b5363aacd0ef76bd97b3cb072c5e",
+  "program_sha256": "b9bf7d73774f7a0b00410b2fbfc22cab3001ea7b5f639feba485ec34bf41851b",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
     "runs": 20
   },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 70,
-  "stdout_sha256": "f6a7d74bb8cfe659cd42a4ff1b9220e779a29039cf87fda0a50bd1f0f484d5eb",
-  "stdout": "gethostname_ok=true\nself_hostname_resolves=true\nresolves_to_ipv4=true\n",
+  "stdout_bytes": 75,
+  "stdout_sha256": "df6c0c72832b5a2b33d97dff765030311878f1f43a2d6136b1f2b50a86a319a7",
+  "stdout": "gethostname_ok=true\nself_hostname_resolves=true\nresolves_to_127_0_1_1=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      2,
+      7,
+      9,
+      10,
+      13,
+      63,
+      158
+    ],
+    "unnoticed": [
+      3,
+      11,
+      12,
+      14,
+      72,
+      131,
+      218
+    ]
+  }
 }

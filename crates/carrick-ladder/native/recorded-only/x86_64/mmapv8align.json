@@ -1,20 +1,38 @@
 {
   "program": "mmapv8align",
   "arch": "x86_64",
-  "program_sha256": "9d8876979d0989eba9e2a29dc96a9bcd6f029e475b8b7b00d25269ca47384c5f",
+  "program_sha256": "103ce73d237863c4bc558b527689440384fa4b2b51f75736de1514b1e7ccdaaf",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
     "runs": 20
   },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 91,
-  "stdout_sha256": "b553235be2af4be98887710c93c6d6533cfcefc82268890cdb63452a8d9925d7",
-  "stdout": "mmap_ok=true\nno_low32_success=true\nmadv_dontfork_accepted=true\nprefix_suffix_unmap_ok=true\n",
+  "stdout_bytes": 119,
+  "stdout_sha256": "bc97a5b7da9c3d84aaf001349713f16c373b4d41c6e2bbb694b45aaf4e072dfe",
+  "stdout": "mmap_ok=true\nno_low32_success=true\nmadv_dontfork_accepted=true\nprefix_suffix_unmap_ok=true\naligned_part_is_memory=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      13,
+      28,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }

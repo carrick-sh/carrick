@@ -4,7 +4,7 @@
   "program_sha256": "4c687a1e7e2663e60b1465da05644313cb6166e61031e4d5a41e2552230df131",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
     "runs": 20
   },
   "status": {
@@ -16,5 +16,25 @@
   "stdout": "forked=true\nchild_reaped=true\nexecve_nonutf8_ok=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      59,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
 }

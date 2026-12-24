@@ -4,7 +4,7 @@
   "program_sha256": "23f22ffc4e0a26855b1f8a26dff16afd5922e0fd4f502a46476383858a52eab2",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
     "runs": 20
   },
   "status": {
@@ -16,5 +16,22 @@
   "stdout": "fstatat_nondir_dirfd_enotdir=true\nfstatat_badfd_ebadf=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }

@@ -280,7 +280,7 @@
     "needs": [
       "aarch64"
     ],
-    "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64."
+    "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. The one in crates/carrick-ladder calls through libc, and runs on both."
   },
   "mtidlesleep": {
     "slice": "4",

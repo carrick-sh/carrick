@@ -395,7 +395,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `mmaprecl` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmapreuse` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmaptrimprotect` | 3 | `fork`, `madvise`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `mmapv8align` | 3 | — | — | doesn't build | — | aarch64 | change | Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. |
+| `mmapv8align` | 3 | — | — | doesn't build | — | aarch64 | change | Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. The one in crates/carrick-ladder calls through libc, and runs on both. |
 | `mmapzerofill` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmsgmatrix` | 7 | `close`, `recvmmsg`, `sendmmsg`, `setitimer`, `socketpair` | — | yes, exit [0] | — | — | keep | — |
 | `mock_network_socket` | 8 | `close`, `dup`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `read`, `select`, `sendto`, `shutdown`, `socket`, `socketpair` | — | yes, exit [0] | — | network | keep | — |

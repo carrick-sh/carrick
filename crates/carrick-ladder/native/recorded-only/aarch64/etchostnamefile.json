@@ -4,7 +4,7 @@
   "program_sha256": "0ee53791ea7b0b91e6f693290b75306fabe19037fbac40bb293ee8a89164f934",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
     "runs": 20
   },
   "status": {
@@ -16,5 +16,27 @@
   "stdout": "etc_hostname_present=true\netc_hostname_matches_gethostname=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      56,
+      63,
+      64,
+      73,
+      134,
+      160,
+      222,
+      226
+    ],
+    "unnoticed": [
+      25,
+      57,
+      80,
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
 }
