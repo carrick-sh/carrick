@@ -437,10 +437,10 @@ arguments! {
 /// Linux's order *(records of `maps` and `orders`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
 /// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
 /// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
-/// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
-/// and last whether the process may have so much, and whether there is memory. For large pages it makes room between these two, and
-/// looks only then whether the offset is one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails, unless a
-/// limit has stopped it.
+/// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), large pages that would go past the end of any
+/// file (EOVERFLOW, also without a file: record of `far_offsets`), neither private nor shared (EINVAL), and last whether the process may
+/// have so much, and whether there is memory. For large pages it makes room between these two, and looks only then whether the offset is
+/// one of theirs (EINVAL). So what was at a fixed place is gone, although the call fails, unless a limit has stopped it.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -449,7 +449,7 @@ pub(crate) fn mmap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let MapOffset(offset) = args.offset.read()?;
+    let offset = args.offset.read()?;
     let flags = args.flags.read();
     if !flags.is_anonymous() {
         me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
@@ -491,6 +491,10 @@ where
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
+        let are_large = its_pages != Pages(1);
+        if are_large && offset.is_too_far(pages) {
+            return Err(Errno::EOVERFLOW.into());
+        }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         match kind {
             MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
@@ -502,15 +506,15 @@ where
             is_shared: kind == MapKind::Shared,
             ..promise.into()
         };
-        let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
+        let is_too_late = are_large && wrong!(LargePagesComeBeforeTheLimits);
         if !is_too_late && !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
             return Err(Errno::ENOMEM.into());
         }
-        if its_pages != Pages(1) {
+        if are_large {
             // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
             // all the same, and each touch is a SIGBUS.
             let is_theirs =
-                offset.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
+                offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
             if is_theirs && flags.is_unreserved() {
                 return Err(Early::Unwritten);
             }

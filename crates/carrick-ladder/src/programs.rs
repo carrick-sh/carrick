@@ -320,6 +320,7 @@ pub const MANUALS: &[Spec] = &[
     linux("after_echild"),
     linux("below_the_stack"),
     linux("dumpable"),
+    linux("far_offsets"),
     linux("getppid"),
     linux("getrandom"),
     linux("kill"),
@@ -878,6 +879,7 @@ const SLICE_2: &[Case] = &[
         brings: &["dumpable"],
         ..Case::plain("dumpable")
     },
+    Case::plain("far_offsets"),
     Case::plain("getppid"),
     Case::plain("getrandom"),
     Case::plain("kill"),
