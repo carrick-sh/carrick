@@ -3,7 +3,7 @@ use crate::{
     First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     trace::{count, trace},
 };
-use carrick_arch::{Arch, Trap, UserRegs, UserVa};
+use carrick_arch::{Arch, CpuId, Trap, UserRegs, UserVa};
 use carrick_mem::{NoMemory, Pooled, Ref, Space, Sys, TouchError, UserRange};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Keep, Killed, Law, Level, Locked,
@@ -436,7 +436,14 @@ impl<'a, S: Sys> Cx<'a, S> {
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // The study of #4821.
+                        let mut who = S::memory().frames.wants_help();
+                        while who != 0 {
+                            S::A::wake(CpuId(who.trailing_zeros()));
+                            who &= who - 1
+                        }
+                    }
                     Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
                         role.trouble(self, Trouble::PastTheEnd { va, access })
                     }

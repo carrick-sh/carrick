@@ -76,6 +76,18 @@ impl Backend for Hvf {
         let vm = Vm::new(bits)?;
         // SAFETY: `Hvf` keeps the RAM as long as the machine.
         unsafe { show(ram.base(), ram.mapping(), HV_MEMORY_WRITE) }.map_err(CreateError::Host)?;
+        // Only for the study of #4821.
+        let (memory, len) = ram.mapping();
+        match carrick_machine::study_how() {
+            3 => carrick_machine::study_lock(memory, len as usize).map_err(CreateError::Host)?,
+            6 => {
+                let may = HV_MEMORY_READ | HV_MEMORY_EXEC | HV_MEMORY_WRITE;
+                // SAFETY: the same range with the same rights.
+                check(unsafe { hv_vm_protect(ram.base().0, len as usize, may) })
+                    .map_err(CreateError::Host)?
+            }
+            _ => {}
+        }
         let hvf = Hvf {
             _vm: vm,
             ram,

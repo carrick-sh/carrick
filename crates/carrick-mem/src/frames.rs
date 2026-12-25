@@ -278,6 +278,92 @@ pub struct Frames<S: Sys> {
     first: Frame,
     /// Where the table itself is.
     start: Frame,
+    study: StudyWords<S>,
+}
+/// Only for the study of #4821. The tool finds the mark in the kernel file, and writes the four numbers behind it.
+#[repr(C)]
+pub struct Study {
+    mark: [u64; 2],
+    /// Frames that lie ready, frames for each step, frames between the program and the first step, and how many CPUs help.
+    numbers: [u64; 4],
+}
+#[used]
+pub static STUDY: Study = Study {
+    mark: [0x7374_756b_2d34_3821, 0x5374_6f63_6b21_2121],
+    numbers: [0; 4],
+};
+fn study() -> [u64; 4] {
+    // SAFETY: a static of our own. The compiler mustn't know that these are 0.
+    unsafe { (&raw const STUDY.numbers).read_volatile() }
+}
+struct StudyWords<S: Sys> {
+    /// What `untouched` is, for whoever doesn't have the lock.
+    given: S::U64,
+    /// Somebody has touched all frames before this one.
+    ahead: S::U64,
+    /// So many CPUs have been woken for that, and haven't slept since.
+    helps: S::U64,
+    /// A bit for each CPU that sleeps.
+    asleep: S::U64,
+}
+impl<S: Sys> Frames<S> {
+    /// An idle CPU touches a few frames that nobody has had yet. False if enough lie ready.
+    pub fn touches_ahead(&self) -> bool {
+        let [stock, step, lead, _] = study();
+        if stock == 0 {
+            return false;
+        }
+        let words = &self.study;
+        let end = self.first.0 + self.table.len() as u64;
+        let (given, ahead) = (words.given.load(Relaxed), words.ahead.load(Relaxed));
+        let from = if ahead <= given { given + lead } else { ahead };
+        let from = from.next_multiple_of(step);
+        if from + step > (given + stock).min(end) {
+            words.helps.store(0, Relaxed);
+            return false;
+        }
+        if words.ahead.cas(ahead, from + step, Relaxed, Relaxed).is_err() {
+            return true;
+        }
+        // Each page of a Mac.
+        for frame in (from..from + step).step_by(4) {
+            let word = S::A::window(Frame(frame)).cast::<core::sync::atomic::AtomicU64>();
+            // SAFETY: it's in RAM. Whoever has the frame by now keeps what it wrote, because nothing changes.
+            unsafe { word.as_ref() }.fetch_or(core::hint::black_box(0), Relaxed);
+        }
+        true
+    }
+    /// A bit for each sleeping CPU that should help now.
+    pub fn wants_help(&self) -> u64 {
+        let [stock, step, _, helpers] = study();
+        if stock == 0 {
+            return 0;
+        }
+        let words = &self.study;
+        let end = self.first.0 + self.table.len() as u64;
+        let (given, ahead) = (words.given.load(Relaxed), words.ahead.load(Relaxed));
+        let is_low = ahead < end - step && ahead.saturating_sub(given) < stock / 2;
+        if !is_low || words.helps.load(Relaxed) != 0 {
+            return 0;
+        }
+        let (mut asleep, mut who) = (words.asleep.load(Relaxed), 0);
+        for _ in 0..helpers {
+            let next = asleep & asleep.wrapping_neg();
+            asleep &= !next;
+            who |= next
+        }
+        if who != 0 {
+            words.helps.store(1, Relaxed)
+        }
+        who
+    }
+    pub fn sleeps(&self, cpu: u32, does: bool) {
+        if does {
+            self.study.asleep.set_bits(1 << cpu, Relaxed)
+        } else {
+            self.study.asleep.clear_bits(1 << cpu, Relaxed)
+        }
+    }
 }
 struct FreeFrames<S: Sys> {
     /// Runs of 2ⁿ neighbours, each aligned to its own size.
@@ -543,6 +629,12 @@ impl<S: Sys> Frames<S> {
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
             start: Frame(start),
+            study: StudyWords {
+                given: S::U64::new(first),
+                ahead: S::U64::new(first),
+                helps: S::U64::new(0),
+                asleep: S::U64::new(0),
+            },
         }
     }
     /// All that the machine has, whoever has them.
@@ -800,8 +892,10 @@ impl<S: Sys> Frames<S> {
                 unsafe { poison(S::A::window(frame), PAGE) };
                 self.give(free, frame, 0);
             }
+            self.study.given.store(free.untouched, Relaxed);
             if fits {
                 free.untouched = first + size;
+                self.study.given.store(free.untouched, Relaxed);
                 self.set(Frame(first), Now::Out);
                 return Some((Frame(first), false));
             }

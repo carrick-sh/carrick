@@ -19,6 +19,12 @@ fn whole_blocks(n: u64) -> bool {
     n.is_multiple_of(BLOCK as u64)
 }
 
+/// Only for the study of #4821, never for `main`: how this process makes a machine's RAM. The tool has the list.
+pub static STUDY_HOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn study_how() -> usize {
+    STUDY_HOW.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Where every machine's RAM starts. The interrupt controllers are below.
 pub const RAM_BASE: Gpa = Gpa(4 << 30);
 /// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
@@ -71,6 +77,9 @@ impl GuestRam {
             listener: OnceLock::new(),
         };
         keep_from_children(&ram).map_err(CreateError::Host)?;
+        if study_how() == 2 {
+            study_lock(ram.host, len).map_err(CreateError::Host)?
+        }
         Ok(ram)
     }
     /// For the hypervisor. Whoever hands it over keeps the `GuestRam` for as long.
@@ -205,10 +214,53 @@ unsafe fn give_back(host: NonNull<u8>, len: usize) {
 }
 /// `len` bytes of address space, aligned to a block and empty until touched.
 #[cfg(not(miri))]
+/// The host keeps these pages in memory from now on.
+pub fn study_lock(at: NonNull<u8>, len: usize) -> io::Result<()> {
+    // SAFETY: it changes no byte.
+    match unsafe { libc::mlock(at.as_ptr().cast(), len) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
 fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     let whole = len.checked_add(BLOCK).ok_or(io::ErrorKind::OutOfMemory)?;
-    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
-    let start = map(whole, libc::PROT_READ | libc::PROT_WRITE, flags, -1)?;
+    let rights = libc::PROT_READ | libc::PROT_WRITE;
+    let start = match study_how() {
+        // Memory that others could have, too.
+        1 => map(whole, rights, libc::MAP_SHARED | libc::MAP_ANON, -1)?,
+        // What the hypervisor has for this. It stays until the process ends.
+        #[cfg(target_os = "macos")]
+        4 => {
+            #[link(name = "Hypervisor", kind = "framework")]
+            unsafe extern "C" {
+                fn hv_vm_allocate(at: *mut *mut libc::c_void, size: usize, flags: u64) -> i32;
+            }
+            let mut at = null_mut();
+            // SAFETY: it writes one pointer.
+            let said = unsafe { hv_vm_allocate(&mut at, whole, 0) };
+            let at = NonNull::new(at.cast::<u8>()).filter(|_| said == 0);
+            let at = at.ok_or_else(|| io::Error::other(format!("hv_vm_allocate: {said:#x}")))?;
+            // SAFETY: the next whole block, and it is long enough.
+            return Ok(unsafe { at.add(at.align_offset(BLOCK)) });
+        }
+        // An object with a name.
+        5 => {
+            let name = std::ffi::CString::new(format!("/carrick-study-{}", std::process::id()))?;
+            // SAFETY: a name of our own, gone again at once.
+            let file = unsafe {
+                libc::shm_unlink(name.as_ptr());
+                let file = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600);
+                libc::shm_unlink(name.as_ptr());
+                file
+            };
+            // SAFETY: the file is ours.
+            if file < 0 || unsafe { libc::ftruncate(file, whole as libc::off_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            map(whole, rights, libc::MAP_SHARED, file)?
+        }
+        _ => map(whole, rights, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1)?,
+    };
     let before = start.align_offset(BLOCK);
     // `before` is less than a block.
     let after = BLOCK.saturating_sub(before);

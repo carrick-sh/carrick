@@ -1116,6 +1116,10 @@ impl<A: Arch> Desk<A> {
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
+            // The study of #4821. A thread that gets ready waits for one step at most.
+            if self.cpu.ground.memory.frames.touches_ahead() {
+                continue;
+            }
             // Nobody could name that later: whoever waits for a time waits rightly, until it comes.
             let rings_at = self.cpu.alarm.get();
             check(
@@ -1154,7 +1158,9 @@ impl<A: Arch> Desk<A> {
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
             trace::<Real<A>>(Event::Idle, 0, 0);
+            self.cpu.ground.memory.frames.sleeps(id.0, true);
             A::idle();
+            self.cpu.ground.memory.frames.sleeps(id.0, false);
             self.wake_up(at);
         }
     }
