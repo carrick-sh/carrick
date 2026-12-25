@@ -17,7 +17,8 @@
 //! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
 //! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. If a signal has ended it just before, the
 //! kernel says that too, and then the run is as on Linux. A call says ENOMEM, if it's one that may, and has done nothing. How the
-//! program goes on after that is in [`AFTER`].
+//! program goes on after that is in [`AFTER`]. A `read` that has some bytes already says how many. The rest has to come with the next
+//! one, so that run is as on Linux too.
 //!
 //! **More than once in one run.** Each program also runs with memory that is missing for good, from one place on. And with
 //! waits that take a while at every place, and at one of 8, of 64 or of 512. A long program has time for only one of these, by
@@ -438,8 +439,7 @@ fn broken(why: Error) -> String {
     }
 }
 
-/// What this call may do if there is no memory for one thing that it wants. If a page of its program is missing, the program
-/// ends, whichever call that is.
+/// What this call may do if there is no memory for one thing that it wants: [`facts::Works`].
 fn without_memory(call: Call) -> &'static [Came] {
     let its = facts::calls().find(|works| works.call == call);
     its.map_or(&[], |works| works.without_memory)
@@ -483,6 +483,7 @@ impl Ran {
                 let came = may.find(|may| match may {
                     Came::Refused => says_so,
                     Came::Nothing | Came::Part => answers,
+                    Came::Fewer => came == [same(Noted::NoPage), same(Noted::Answered)],
                     Came::NotStarted
                     | Came::Ended
                     | Came::EndedBefore
@@ -518,7 +519,8 @@ impl Ran {
         };
         let is_right = match came {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
-            Came::Nothing | Came::EndedBefore => return self.is_as_on_linux(program),
+            // With `Fewer`, all bytes have come in the end, and each of them once.
+            Came::Nothing | Came::Fewer | Came::EndedBefore => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);

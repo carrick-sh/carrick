@@ -11,8 +11,8 @@ use carrick_ladder::{
     fake_cpu::{Asked, FakeCpu, Host, Step, stops_at, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE,
-        boot_linux, boot_with, code, kill, launch, launch_as, linux_file, linux_files,
+        DONE, Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, ROOM, SLEEPER, Sleeper, Slow,
+        THERE, boot_linux, boot_with, code, kill, launch, launch_as, linux_file, linux_files,
         linux_program, only_one_is_at, refused, stop, with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
@@ -273,6 +273,37 @@ fn with_a_thief(cpus: u32) -> Host {
         })
     })
 }
+/// The program is held at [`FIRST`]. While it goes on to [`SECOND`], a thief takes all the memory. The thief is held at [`THERE`] then,
+/// and gives it back after that.
+fn a_thief_comes(host: &mut Host, slow: &mut Slow) {
+    // A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
+    // any other job until it goes on: there is one slot for all reports. So it stops here first, and takes the answer after that.
+    let thief = [
+        Step::Load(HERE),
+        Step::Call([TAKE, 0, 0]),
+        Step::Load(THERE),
+        Step::Call([GIVE, 0, 0]),
+    ];
+    launch(host, 2, [0; 3], &code(&thief));
+    // Only one CPU hears of that. If it's the other one, the thief is there after this.
+    slow.serve(host, |_, _| ());
+    // If it's the program's, it hears of it now, and before the program's next step.
+    host.let_go(FIRST);
+    slow.serve(host, |_, _| ());
+    let places = |host: &Host| {
+        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        places.sort();
+        places
+    };
+    assert_eq!(places(host), [HERE, SECOND], "both are about to call");
+    host.let_go(HERE);
+    slow.serve(host, |_, _| ());
+    assert_eq!(
+        places(host),
+        [THERE, SECOND],
+        "all the memory is gone, and the program makes its call"
+    );
+}
 /// It makes this call, which needs something that is on the far page.
 fn a_child_without_memory(call: [u64; 3]) {
     let mut host = with_a_thief(2);
@@ -305,33 +336,7 @@ fn a_child_without_memory(call: [u64; 3]) {
     // The child has its page.
     only_one_is_at(&host, FIRST);
 
-    // A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
-    // any other job until it goes on: there is one slot for all reports. So it stops here first, and takes the answer after that.
-    let thief = [
-        Step::Load(HERE),
-        Step::Call([TAKE, 0, 0]),
-        Step::Load(THERE),
-        Step::Call([GIVE, 0, 0]),
-    ];
-    launch(&mut host, 2, [0; 3], &code(&thief));
-    // Only one CPU hears of that. If it's the other one, the thief is there after this.
-    slow.serve(&mut host, |_, _| ());
-    // If it's the child's, it hears of it now, and before the child's next step.
-    host.let_go(FIRST);
-    slow.serve(&mut host, |_, _| ());
-    let places = |host: &Host| {
-        let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-        places.sort();
-        places
-    };
-    assert_eq!(places(&host), [HERE, SECOND], "both are about to call");
-    host.let_go(HERE);
-    slow.serve(&mut host, |_, _| ());
-    assert_eq!(
-        places(&host),
-        [THERE, SECOND],
-        "all the memory is gone, and the child makes its call"
-    );
+    a_thief_comes(&mut host, &mut slow);
     host.let_go(SECOND);
     slow.serve(&mut host, |_, _| ());
     assert!(
@@ -3894,6 +3899,51 @@ fn a_program_reads_its_input() {
         }
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)], "how it ended");
+        stop(host)
+    })
+}
+/// There is memory for the first page of its buffer, and none for the second. It gets the bytes that fit into the first one, and hears
+/// how many those are. Once there is memory again, the next read gets the rest.
+#[test]
+fn a_read_with_memory_for_one_page() {
+    const PAGES: usize = 2 * PAGE + 10;
+    const THIRD: u64 = SECOND + 8;
+    let mut all = Family::new();
+    let begins = all.here();
+    let passes_on = |all: &mut Family, len: usize| {
+        all.moves(READ, [0, PAGES as u32], FAR, bytes(len));
+        all.moves(WRITE, [1, len as u32], FAR, bytes(len))
+    };
+    // Its first page is there from now on.
+    all.moves(READ, [0, 1], FAR, bytes(1));
+    all.moves(WRITE, [1, 1], FAR, bytes(1));
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    passes_on(&mut all, PAGE);
+    all.comes_to(THIRD);
+    passes_on(&mut all, PAGE + 10);
+    all.moves(READ, [0, 1], FAR, bytes(0));
+    all.ends();
+    alone("a_read_with_memory_for_one_page", || {
+        let input: Vec<u8> = (0..=250).cycle().take(1 + PAGES).collect();
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(ROOM));
+        for at in [FIRST, SECOND, THIRD, HERE, THERE] {
+            host.hold(at)
+        }
+        slow.input.push_back(input.clone());
+        launch_as(&mut host, LINUX, 1, [1, 2, 0], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        a_thief_comes(&mut host, &mut slow);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        let ends = |job| slow.news.contains(&(job, EXITED));
+        assert!(ends(1) && ends(2), "how it ended: {:?}", slow.news);
+        assert!(slow.closed.concat() == input, "other bytes came");
         stop(host)
     })
 }
