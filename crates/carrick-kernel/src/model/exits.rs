@@ -64,6 +64,11 @@ fn only_looks() -> WaitOptions {
     let WaitidOptions(how) = WaitidOptions::from_arg(1 << 24 | 4).expect("good ones");
     how
 }
+/// So this signal waits from now on, and its children's do too.
+fn holds_back<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>, signal: Signal) {
+    let (change, thread) = ((MaskChange::Block, signal.into()), cx.thread().clone());
+    (its.member().signals).changes_mask(&mut cx.at, Some(change), &thread);
+}
 /// Process 1 waits for anybody, and hears of one that has ended with its own number.
 fn hears<const ONE: bool>(cx: Cpu<'_, '_, ONE>, its: &Its<Loom<ONE>>) -> u32 {
     let got = its.waits(cx, Whom::Everybody, usual());
@@ -181,8 +186,11 @@ fn two_parents<const ONE: bool>() {
 }
 /// Process 1 forks 4 while its child 2 ends and leaves it 3, which has ended already. If 2 is still there after the fork, 4 was
 /// process 1's child before 3 was. So a wait gets it before that one.
+///
+/// Process 1 doesn't ask for 2 to know that. Whoever asks helps it to its end. But if 2 had ended, there would be a signal.
 fn a_fork_beside_orphans<const ONE: bool>() {
     runs::<ONE>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         its.forks(cx, |cx, its| {
             its.forks(cx, |cx, _| leaves_with(cx, 3));
             leaves_with(cx, 2)
@@ -193,7 +201,11 @@ fn a_fork_beside_orphans<const ONE: bool>() {
         let rest: Vec<_> = (parent.into_iter()).map(leaves_beside::<ONE>).collect();
         its.commit(&mut cx.at, child)
             .expect("nobody ends process 1");
-        let still_there = its.sees(cx, pid(2)) == Got::NotYet;
+        let still_there = !its
+            .member()
+            .signals
+            .waiting(&mut cx.at)
+            .has(Signal::SIGCHLD);
         join_all::<ONE>();
         drop(rest);
         beside::<ONE>(run_all::<ONE>);
@@ -312,8 +324,7 @@ fn a_parent_and_its_living_child<const ONE: bool>(
 ) -> [Leaves; 2] {
     its.forks(cx, |cx, its| {
         its.forks(cx, |cx, its| {
-            let (hold_back, thread) = ((MaskChange::Block, IT.into()), cx.thread().clone());
-            (its.member().signals).changes_mask(&mut cx.at, Some(hold_back), &thread);
+            holds_back(cx, its, IT);
             leaves_with(cx, 3)
         });
         leaves_with(cx, 2)
