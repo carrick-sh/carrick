@@ -1117,8 +1117,7 @@ fn a_fork_without_memory_leaves_the_parent() {
                 unmap(cx, &space, pages(4, 1)).expect("room");
                 now(cx);
                 let flushes = Fake::counts()[Count::Flush as usize];
-                let (new, no) =
-                    refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ()));
+                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
                 if no {
                     assert!(matches!(new, Err(NoFork::NoMemory)));
                     for page in [0, 1, 2, 3, 5, 6, 7, 8, 9] {
@@ -1158,7 +1157,7 @@ fn a_new_page_after_a_fork_without_memory() {
                     shared_tests::write(cx, &space, old, 1).expect("it may be written");
                     now(cx);
                     let (child, no) =
-                        refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ()));
+                        refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
                     if !no {
                         assert!(child.is_ok());
                         return false;
@@ -1434,7 +1433,7 @@ fn a_kill_ends_a_fork_within_a_turn() {
                     cx,
                     at,
                     move || then.set(pieces()),
-                    |cx| space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ()),
+                    |cx| space.duplicate(&mut cx.at, &cx.me, |_| true),
                 );
                 // In its last turn it's as good as done.
                 let killed = matches!(new, Err(NoFork::Killed(_)));
@@ -1705,13 +1704,11 @@ impl WaitsForAChange {
             write_in_each(cx, space, 0..BLOCKS)
         };
         let change = |cx: &mut Cx, space: &Space, stays: &mut dyn FnMut()| {
-            let mut is_first = true;
-            let child = shared_tests::fork_beside(cx, space, || {
-                if mem::take(&mut is_first) {
-                    stays();
-                    stays()
-                }
-            });
+            let twice = || {
+                stays();
+                stays()
+            };
+            let child = Fake::during(Place::Pauses, twice, || shared_tests::fork(cx, space));
             assert_eq!(
                 byte(cx, &child, WRITES.0),
                 Some(0),
@@ -1958,7 +1955,7 @@ fn a_page_comes_as_a_fork_is_killed() {
         on(2, 64 << 20, 0, |cx| {
             let victim = (cx.cpu.0 == 0).then(|| MOMENT.victim(KILLS.len() as u32));
             let fails = |cx: &mut Cx, space: &Space, n: usize| {
-                let fork = |cx: &mut Cx| space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ());
+                let fork = |cx: &mut Cx| space.duplicate(&mut cx.at, &cx.me, |_| true);
                 let victim = victim.as_ref().expect("it forks");
                 victim.new_thread(cx);
                 // The space and its one mapping are a piece of the heap each. Then each list takes one, for its place in the child.
@@ -2008,7 +2005,7 @@ fn a_page_comes_as_a_fork_has_no_memory() {
             let fails = |cx: &mut Cx, space: &Space, n: usize| {
                 // Or the heap would have pieces enough for all lists, from the fork before.
                 hoard.leave(&mut cx.at, None);
-                let fork = || space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ());
+                let fork = || space.duplicate(&mut cx.at, &cx.me, |_| true);
                 let stays = stays.as_mut().expect("it forks");
                 let (new, _) = OneEach::during(
                     Place::Refused,
@@ -2153,6 +2150,8 @@ fn a_long_fork_goes_in_pieces() {
                 let mut steps = 2 * blocks + mappings + 3;
                 if !again {
                     drop(shared_tests::fork(cx, &space));
+                    // Or that child would go at the first pause, which counts too.
+                    cx.drain();
                     steps += blocks
                 } else {
                     steps += 9 * blocks
@@ -2168,7 +2167,12 @@ fn a_long_fork_goes_in_pieces() {
                     looks.borrow_mut().push(now - before);
                     before = now
                 };
-                let child = shared_tests::fork_beside(cx, &space, &mut piece);
+                let each = || {
+                    piece();
+                    false
+                };
+                let forks = || shared_tests::fork(cx, &space);
+                let child = Fake::during_if(Place::Pauses, each, forks);
                 piece();
                 let flushes = Fake::counts()[Count::Flush as usize] - flushes;
                 drop((child, space));
@@ -2748,6 +2752,239 @@ fn a_kill_ends_a_change_within_a_turn() {
                     "{how:?}: at most {most} looks of {looks} after a kill, and it ended at {ends:?}"
                 );
                 assert!(cfg!(miri) || ends.iter().any(|end| shorts(*end)))
+            }
+        })
+    })
+}
+/// What a thread does with a long range, or with very many mappings.
+#[derive(Clone, Copy, Debug)]
+enum Long {
+    Unmapped,
+    Replaced,
+    Closed,
+    /// It only looks for one that isn't there.
+    Searched,
+}
+impl Long {
+    const ALL: [Long; 4] = [Long::Unmapped, Long::Replaced, Long::Closed, Long::Searched];
+    /// It gives way after so many pages or mappings, if there are more.
+    fn in_one(self) -> usize {
+        match self {
+            Long::Unmapped | Long::Replaced | Long::Closed => 512,
+            Long::Searched => 256,
+        }
+    }
+    /// A space that has so many. Each page is there.
+    fn space(self, cx: &mut Cx, much: usize) -> Active {
+        let space = Active::own(cx);
+        if let Long::Searched = self {
+            // With a hole between any two, or they would be one.
+            for n in 0..much as u64 {
+                let at = pages(2 * n, 1).start;
+                reserve(cx, &space, Some(at), 1).expect("room");
+            }
+        } else {
+            let all = pages(0, much);
+            map(cx, &space, Some(all.start), much, WRITE).expect("room");
+            touch(cx, &space, all)
+        }
+        cx.drain();
+        space
+    }
+    fn does(self, cx: &mut Cx, space: &Space, much: usize) -> Result<(), MapError> {
+        let all = pages(0, much);
+        match self {
+            Long::Unmapped => unmap(cx, space, all),
+            Long::Replaced => map(cx, space, Some(all.start), much, READ).map(drop),
+            Long::Closed => protect(cx, space, all, None),
+            Long::Searched => space.change(&mut cx.at, &cx.me, |all, at| {
+                let found = all.find(at, &cx.me, |_| false)?;
+                assert!(found.is_none(), "nobody looks for any of them");
+                Ok(())
+            }),
+        }
+    }
+}
+/// Does `body`, and calls `then` each time that this CPU gives way in the middle of it.
+fn at_each_pause<R>(mut then: impl FnMut(), body: impl FnOnce() -> R) -> R {
+    let each = || {
+        then();
+        false
+    };
+    Fake::during_if(Place::Pauses, each, body)
+}
+/// In the middle of a long change the others have a turn, once for each 2 MiB. All pages before that are free by then, because whoever
+/// comes next may want them. And a shorter change costs nothing more: nobody looks at a queue for it.
+#[test]
+fn a_long_change_gives_way_after_each_two_mib() {
+    alone("a_long_change_gives_way_after_each_two_mib", || {
+        once(64 << 20, |cx| {
+            for how in Long::ALL {
+                let piece = how.in_one();
+                for much in [1, piece, piece + 1, 2 * piece, 2 * piece + 1] {
+                    let space = how.space(cx, much);
+                    let [had, ..] = left();
+                    let mut went = vec![];
+                    let then = || went.push(had - left()[0]);
+                    let done = at_each_pause(then, || how.does(cx, &space, much));
+                    assert_eq!(done, Ok(()));
+                    let what = format!("{how:?}, {much} in all: {went:?}");
+                    let pauses = much.div_ceil(piece) - 1;
+                    assert_eq!(went.len(), pauses, "how often it gives way: {what}");
+                    if let Long::Unmapped | Long::Replaced = how {
+                        let mut gone = (1..).map(|n: usize| (n * piece) as u64);
+                        let all = went.iter().all(|went| *went >= gone.next().expect("more"));
+                        assert!(all, "pages that are free at each pause: {what}")
+                    }
+                    drop(space);
+                    cx.drain()
+                }
+            }
+        })
+    })
+}
+/// The same for a block that goes whole. Another space had its pages too, and lets go of them while the CPUs flush. So this one is the
+/// last, and 512 pages come free at once. They do before anybody else has a turn, and not when the change goes on.
+#[test]
+fn a_blocks_pages_go_before_a_pause() {
+    static FLUSH: Meeting = Meeting::new("a child goes while its parent's CPU flushes");
+    const BLOCK: usize = 512;
+    alone("a_blocks_pages_go_before_a_pause", || {
+        on(2, 64 << 20, 0, |cx| {
+            let mut flushes = (cx.cpu.0 == 0).then(|| FLUSH.stays(1));
+            let mut leaves = (cx.cpu.0 == 1).then(|| FLUSH.comes(1));
+            let space = Active::shared(cx).leave();
+            static CHILD: Mutex<Option<Ref<Space>>> = Mutex::new(None);
+            if flushes.is_some() {
+                Active::with(cx, &space, |cx, space| {
+                    let all = pages(0, 2 * BLOCK);
+                    map(cx, space, Some(all.start), all.pages.0, WRITE).expect("room");
+                    touch(cx, space, all);
+                    *CHILD.lock().expect("nobody panics") = Some(shared_tests::fork(cx, space))
+                });
+                cx.drain()
+            }
+            cx.meet();
+            if let Some(flush) = &mut flushes {
+                let [had, ..] = left();
+                let mut went = vec![];
+                let then = || went.push(had - left()[0]);
+                let done = at_each_pause(then, || {
+                    let there = Place::Counts(Count::Flush);
+                    let goes = || flush.stay();
+                    Fake::during(there, goes, || unmap(cx, &space, pages(0, 2 * BLOCK)))
+                });
+                assert_eq!(done, Ok(()));
+                // The second one is only its own by then, so it goes in pieces.
+                let first = went.first().is_some_and(|went| *went >= BLOCK as u64);
+                assert!(
+                    first,
+                    "a block's pages, before anybody else has a turn: {went:?}"
+                )
+            } else if let Some(flush) = &mut leaves {
+                flush.wait();
+                drop(CHILD.lock().expect("nobody panics").take());
+                cx.drain();
+                flush.come()
+            }
+            cx.meet();
+            drop(space);
+            cx.drain();
+            cx.meet()
+        })
+    })
+}
+/// While one thread gives way in the middle of a change, another one of the same program comes. It may use what is still there, and
+/// finds what has changed already. A change of its own waits for all of the first one, and then nothing of that is still to come.
+#[test]
+fn a_second_change_waits_for_one_that_gives_way() {
+    static PAUSE: Meeting = Meeting::new("a second change waits while the first one gives way");
+    const PAGES: usize = 600;
+    alone("a_second_change_waits_for_one_that_gives_way", || {
+        on(2, 16 << 20, 0, |cx| {
+            let mut first = (cx.cpu.0 == 0).then(|| PAUSE.stays(1));
+            let mut second = (cx.cpu.0 == 1).then(|| PAUSE.comes(1));
+            let space = Active::shared(cx).leave();
+            let all = pages(0, PAGES);
+            if first.is_some() {
+                map(cx, &space, Some(all.start), PAGES, WRITE).expect("room");
+                let mut bytes = vec![7; PAGES * PAGE];
+                space_tests::put(cx, &space, all.start.get(), &mut bytes)
+                    .expect("it may be written")
+            }
+            cx.meet();
+            if let Some(first) = &mut first {
+                let stays = || first.stay();
+                let done = Fake::during(Place::Pauses, stays, || unmap(cx, &space, all));
+                assert_eq!(done, Ok(()))
+            } else if let Some(second) = &mut second {
+                second.wait();
+                let was = [0, 511, 512, PAGES as u64 - 1].map(|page| byte(cx, &space, page));
+                assert_eq!(
+                    was,
+                    [None, None, Some(7), Some(7)],
+                    "in the middle of a change"
+                );
+                let mut waited = false;
+                let come = || {
+                    waited = true;
+                    second.come()
+                };
+                let done = Fake::during(Place::FallsAsleep, come, || {
+                    map(cx, &space, Some(all.start), 100, WRITE)
+                });
+                assert!(done.is_ok() && waited, "the second one waits: {done:?}")
+            }
+            cx.meet();
+            let was = [0, 99, 100, PAGES as u64 - 1].map(|page| byte(cx, &space, page));
+            assert_eq!(was, [Some(0), Some(0), None, None], "after both changes");
+            cx.meet();
+            drop(space);
+            cx.drain();
+            cx.meet()
+        })
+    })
+}
+/// While it gives way, somebody kills it. It stops there, and what is behind that stays as it was.
+#[test]
+fn a_kill_in_a_pause_ends_a_long_change() {
+    alone("a_kill_in_a_pause_ends_a_long_change", || {
+        once(64 << 20, |cx| {
+            for how in Long::ALL {
+                let much = 5 * how.in_one();
+                let space = how.space(cx, much);
+                let word: &'static Word<Fake> = Box::leak(Box::new(Word::new(OwnSeat::default())));
+                // SAFETY: this thread's own. The one before is never used again.
+                cx.me = unsafe { Current::new(word) };
+                let mut pauses = 0;
+                let then = || {
+                    pauses += 1;
+                    if pauses == 2 {
+                        // SAFETY: it's as if another thread had this CPU meanwhile, and that has a token of its own.
+                        word.kill(&mut unsafe { At::enter() })
+                    }
+                };
+                let done = at_each_pause(then, || how.does(cx, &space, much));
+                assert!(
+                    matches!(done, Err(MapError::Killed(_))),
+                    "it was killed: {how:?}, {done:?}"
+                );
+                assert_eq!(pauses, 2, "it goes on after a kill: {how:?}");
+                let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+                // SAFETY: as above.
+                cx.me = unsafe { Current::new(word) };
+                let is_there = |cx: &mut Cx, page: usize| {
+                    let part = first_in(cx, &space, pages(page as u64, 1));
+                    part.is_some_and(|part| part.rights == Some(WRITE))
+                };
+                if !matches!(how, Long::Searched) {
+                    let end = 2 * how.in_one();
+                    let was = [end - 1, end, much - 1].map(|page| is_there(cx, page));
+                    assert_eq!(was, [false, true, true], "where it ended: {how:?}")
+                }
+                drop(space);
+                cx.drain();
+                nothing_is_out(cx, &format!("{how:?}"))
             }
         })
     })
@@ -3383,7 +3620,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                     assert_eq!(done, [true; 2], "a change of all rights cuts nothing");
                     of_write(shared_tests::write(cx, space, first(n), byte))
                 }
-                Forks => match space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ()) {
+                Forks => match space.duplicate(&mut cx.at, &cx.me, |_| true) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),

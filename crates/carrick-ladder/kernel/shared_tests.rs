@@ -95,11 +95,7 @@ fn place(page: usize) -> UserVa {
     va(HERE + (page * PAGE) as u64)
 }
 pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
-    fork_beside(cx, space, || ())
-}
-/// The same, and `in_between` is what happens between any two pieces of it.
-pub fn fork_beside(cx: &mut Cx, space: &Space, mut in_between: impl FnMut()) -> Ref<Space> {
-    match space.duplicate(&mut cx.at, &cx.me, |_| true, |_| in_between()) {
+    match space.duplicate(&mut cx.at, &cx.me, |_| true) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
@@ -147,7 +143,13 @@ fn see<const N: usize>(cx: &mut Cx, space: &Space, pages: [usize; N]) -> [u8; N]
 type Cost = [u64; 4];
 fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
     let before = OneEach::counts();
-    let faults = step(cx);
+    let mut pauses = 0;
+    let more = || {
+        pauses += 1;
+        false
+    };
+    let faults = OneEach::during_if(Place::Pauses, more, || step(cx));
+    assert_eq!(pauses, 0, "a small step gives its CPU away");
     let after = OneEach::counts();
     let more = |what: Count| after[what as usize] - before[what as usize];
     let copies = [Count::PageCopied, Count::ListCopied].map(more);
@@ -793,13 +795,13 @@ fn a_child_sees_one_moment(cx: &mut Cx) {
         }
         cx.meet();
         if let Some(middle) = &mut forks {
-            let mut is_first = true;
-            let child = fork_beside(cx, &space, || {
-                if core::mem::take(&mut is_first) {
-                    middle.stay()
-                }
-            });
-            assert!(!is_first, "a fork of so many pages is one piece");
+            let mut has_stayed = false;
+            let stays = || {
+                middle.stay();
+                has_stayed = true
+            };
+            let child = OneEach::during(Place::Pauses, stays, || fork(cx, &space));
+            assert!(has_stayed, "a fork of so many pages is one piece");
             let was = Active::with(cx, &child, |cx, space| see(cx, space, [first, second]));
             assert_ne!(
                 was,

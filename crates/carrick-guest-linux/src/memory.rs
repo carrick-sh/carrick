@@ -14,7 +14,7 @@ use carrick_linux_abi::{
     NewRights, PageSize, Resource, Rlimit, Stretch,
 };
 use carrick_mem::{Allowed, MapError, Mapped, Mappings, Mark, NewMapping, Part, Space, Sys};
-use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever, Top};
+use carrick_sync::{At, ChangeL, Current, Killed, Top};
 use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
@@ -177,8 +177,8 @@ impl Has {
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         range: VaRange,
-    ) -> Has {
-        let stack = begin_of_the_stack(all, at, me);
+    ) -> Result<Has, Killed> {
+        let stack = begin_of_the_stack(all, at, me)?;
         let mut has = Has {
             addresses: Pages(0),
             data: Pages(0),
@@ -202,8 +202,8 @@ impl Has {
             let there = VaRange::up_to(start, its.end().min(range.end()));
             add(&mut has.there, there.pages);
             false
-        });
-        has
+        })?;
+        Ok(has)
     }
     /// So many of them, which it has already, can be written from now on. Says whether they may.
     ///
@@ -221,7 +221,7 @@ fn begin_of_the_stack<S: Sys>(
     all: &Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
-) -> UserVa {
+) -> Result<UserVa, Killed> {
     let mut whole: Option<VaRange> = None;
     all.find(at, me, |part| {
         if Kept::of(part).grows_down {
@@ -229,13 +229,13 @@ fn begin_of_the_stack<S: Sys>(
             whole = Some(VaRange::up_to(start, part.range.end()))
         }
         false
-    });
+    })?;
     let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) else {
-        return UserVa::LOWEST;
+        return Ok(UserVa::LOWEST);
     };
     let touched = all.lowest_page(at, me, whole);
     let at_first = all.notes.map_or(whole.start, |[_, _, stack]| stack);
-    touched.map_or(at_first, |touched| touched.min(at_first))
+    Ok(touched.map_or(at_first, |touched| touched.min(at_first)))
 }
 /// Whether the process may have a new mapping there, or it's ENOMEM.
 ///
@@ -249,18 +249,18 @@ fn may_map<S: Sys>(
     range: VaRange,
     rights: Option<Rights>,
     kept: Kept,
-) -> bool {
+) -> Result<bool, Killed> {
     if most.is_anything() {
-        return true;
+        return Ok(true);
     }
-    let has = Has::of(all, at, me, range);
+    let has = Has::of(all, at, me, range)?;
     let mut more = range.pages;
     if !wrong!(WhatGivesWayStillCounts) {
         more.0 = more.0.saturating_sub(has.there.0)
     }
     let is_data = is_data(rights, kept);
-    is_within(has.addresses, more, most.addresses)
-        && (!is_data || is_within(has.data, more, most.data))
+    Ok(is_within(has.addresses, more, most.addresses)
+        && (!is_data || is_within(has.data, more, most.data)))
 }
 
 /// Whether a process may have all of a new program's memory, which nobody runs in yet.
@@ -278,7 +278,7 @@ pub(crate) fn fits<S: Sys>(
     }
     space.change(at, me, |all, at| {
         let nowhere = VaRange::up_to(UserVa::LOWEST, UserVa::LOWEST.get());
-        let has = Has::of(all, at, me, nowhere);
+        let has = Has::of(all, at, me, nowhere)?;
         let none = Pages(0);
         Ok(is_within(has.addresses, none, most.addresses) && is_within(has.data, none, most.data))
     })
@@ -294,9 +294,9 @@ const HEAP: Rights = Rights {
 /// It's two numbers that the space keeps for us, where it begins and where it ends, and no mapping: a program may take a page
 /// out of its heap, or map something else there, and the end stays where it is. A third number is `stack`: where its first stack
 /// would begin on Linux.
-pub fn begin_heap<S: Sys, H: MayWaitForever>(
+pub fn begin_heap<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, H>,
+    at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     start: UserVa,
     stack: UserVa,
@@ -314,9 +314,9 @@ pub fn begin_heap<S: Sys, H: MayWaitForever>(
 ///
 /// It also stays if the heap is longer than `most` allows, even if it wouldn't grow. Linux adds what the program's file has for
 /// its data to that: docs/linux.md.
-pub fn move_heap<S: Sys, H: MayWaitForever>(
+pub fn move_heap<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, H>,
+    at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     to: Option<UserVa>,
     most: Most,
@@ -368,7 +368,7 @@ fn fit_heap<S: Sys>(
         if free.end() > UserVa::END || all.first_in(at, me, free).is_some() {
             return Err(MapError::Refused);
         }
-        if !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into()) {
+        if !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())? {
             return Err(MapError::NoMemory);
         }
         let promise = Promise::NotYet.opens::<S>(range.pages);
@@ -380,7 +380,7 @@ fn fit_heap<S: Sys>(
         all.map(at, me, range, new)
     } else if new < old {
         if wrong!(ASmallerHeapIsNewData)
-            && !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())
+            && !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())?
         {
             return Err(MapError::NoMemory);
         }
@@ -488,7 +488,7 @@ where
             ..promise.into()
         };
         let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
-        if !is_too_late && !may_map(all, at, who, most, range, rights, kept(Promise::NotYet)) {
+        if !is_too_late && !may_map(all, at, who, most, range, rights, kept(Promise::NotYet))? {
             return Err(Errno::ENOMEM.into());
         }
         if its_pages != Pages(1) {
@@ -515,7 +515,7 @@ where
             Promise::NotYet
         };
         if rights.is_some_and(|rights| rights.write) {
-            let more = not_yet_promised(all, at, who, range);
+            let more = not_yet_promised(all, at, who, range)?;
             promise = promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
         }
         let new = NewMapping {
@@ -534,10 +534,10 @@ fn not_yet_promised<S: Sys>(
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
-) -> Pages {
+) -> Result<Pages, Killed> {
     let mut more = range.pages;
     if !is_too_much::<S>(more) || wrong!(WhatGoesIsPromisedToo) {
-        return more;
+        return Ok(more);
     }
     all.find(at, me, |part| {
         if Kept::of(part).promise == Promise::Given && part.range.meets(range) {
@@ -546,8 +546,8 @@ fn not_yet_promised<S: Sys>(
             more.0 = more.0.saturating_sub(had.pages.0)
         }
         false
-    });
-    more
+    })?;
+    Ok(more)
 }
 /// setrlimit(2), `RLIMIT_MEMLOCK`: how much a program without privileges may lock. Here each call is looked at by itself.
 fn may_lock(pages: Pages, most: Limit) -> Result<(), Errno> {
@@ -659,7 +659,11 @@ where
             }
             NewRights::Unknown | NewRights::BothWays => return Err(Errno::EINVAL.into()),
         };
-        let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
+        let mut has = if most.data == Limit::INFINITY {
+            None
+        } else {
+            Some(Has::of(all, at, who, range)?)
+        };
         let says = |part: &Part| {
             let mut kept = Kept::of(part);
             if let Some(has) = &mut has
@@ -696,16 +700,16 @@ fn and_all_below<S: Sys>(
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
-) -> Result<VaRange, Errno> {
+) -> Result<VaRange, Early> {
     let first = all.first_in(at, me, range).ok_or(Errno::ENOMEM)?;
     if !Kept::of(&first).grows_down {
-        return Err(Errno::EINVAL);
+        return Err(Errno::EINVAL.into());
     }
     if wrong!(OnlyTheseGrowDown) {
         return Ok(range);
     }
     let its = |part: &Part| part.range.end() > first.range.start.get();
-    let whole = must(all.find(at, me, its), "it was there just now");
+    let whole = must(all.find(at, me, its)?, "it was there just now");
     Ok(VaRange::up_to(whole.range.start, range.end()))
 }
 

@@ -10,7 +10,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
+    AlarmIs, At, ChangeL, Clock, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers,
+    Top,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -40,6 +41,8 @@ pub enum Place {
     Opens,
     /// It has just let somebody go on who slept. So that one has what it waited for, and this CPU holds no spinlock.
     LetsGo,
+    /// In the middle of something long. It has nothing left to do for others, and holds no lock but the `change` of a space.
+    Pauses,
     /// It has asked for a frame, and hears that there is none.
     #[cfg(not(target_os = "none"))]
     Refused,
@@ -227,6 +230,11 @@ impl Sys for OneEach {
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
+    }
+    /// Each CPU has one thread, so nobody waits for it.
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        errands(&mut at.lend());
+        OneEach::here_is(Place::Pauses)
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {

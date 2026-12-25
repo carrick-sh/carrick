@@ -131,6 +131,18 @@ carrick_wire::mistakes! {
         says "what the space says of its highest gap"];
     /// Somebody is killed while it changes a long range, and goes on to the last page.
     AChangeIsDeaf => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// It lets go of the list after each piece, and never gives its CPU away.
+    AChangeKeepsItsCpu => [
+        "carrick-ladder a_long_change_gives_way" says "a long change gives way",
+        "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way"];
+    /// Others have their turn between two pieces, and the pages of a block that has just gone still wait for this thread.
+    ThePagesWaitForTheOthers => ["carrick-ladder a_blocks_pages_go_before_a_pause"
+        says "a block's pages, before anybody else has a turn"];
+    /// Somebody looks for a mapping, is killed, and goes on to the last one.
+    ASearchIsDeaf => ["carrick-ladder a_kill_in_a_pause_ends_a_long_change" says "it was killed: Searched"];
+    /// Whoever looks for a mapping goes over all of them in one hold of the list.
+    ASearchIsOnePiece => ["carrick-ladder a_long_change_gives_way_after_each_two_mib"
+        says "how often it gives way: Searched"];
     /// Whoever changes a long range keeps the list from its first page to its last.
     NobodyComesInBetween => ["carrick-ladder rows::a_touch_comes_between_two_pieces"
         says "pieces that a touch has to wait for"];
@@ -364,6 +376,9 @@ carrick_wire::mistakes! {
     AForkIsOnePiece => [
         "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
         "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
+    /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
+    AForkKeepsItsCpu => ["carrick-ladder a_long_fork_gives_way"
+        says "a long fork gives way"];
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
     ATouchGoesOnBesideAFork => ["carrick-ladder rows::a_child_sees_one_moment"
         says "a child sees a write without the one before it"];

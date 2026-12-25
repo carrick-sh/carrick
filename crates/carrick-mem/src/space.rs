@@ -255,6 +255,23 @@ impl Turns {
 
 /// So many steps of a fork go in one hold of the list, which takes less than 100 µs.
 const IN_ONE_PIECE: usize = 64;
+/// How many pages a long change has done since the others last had a turn. It gives way after 512 of them (core.md, 4), which take less
+/// than 100 µs, and not after each piece. Whoever gets the CPU may keep it for a while. So the usual change of a few MiB gives it away
+/// no more than a few times.
+struct Since(Pages);
+impl Since {
+    /// One more piece is done, and there is more to come.
+    fn goes_on<S: Sys>(&mut self, at: &mut At<'_, ChangeL>, more: Pages) {
+        self.0.0 = self.0.0.saturating_add(more.0);
+        if self.0.0 >= SLOTS && !wrong!(AChangeKeepsItsCpu) {
+            self.0 = Pages(0);
+            S::pauses(at)
+        }
+    }
+}
+/// Whoever looks for a mapping goes over so many in one hold of the list, and then gives way. Among half a million of them each takes
+/// about 0.2 µs *(measured on KVM, x86-64)*.
+const IN_ONE_LOOK: usize = 256;
 /// A fork that isn't over.
 struct Half<S: Sys, F> {
     /// What the new space gets.
@@ -322,9 +339,9 @@ impl<S: Sys> Layout<S> {
     fn is_halfway(&self) -> bool {
         self.is_ahead || self.is_forking
     }
-    /// All of them, from the lowest on, and where each starts.
-    fn each(&self) -> impl Iterator<Item = (UserVa, &Mapping)> {
-        let mut next = UserVa::new(0);
+    /// All that start there or behind it, from the lowest on, and where each does.
+    fn each_from(&self, from: UserVa) -> impl Iterator<Item = (UserVa, &Mapping)> {
+        let mut next = Some(from);
         iter::from_fn(move || {
             let (at, mapping) = self.mappings.starting_at(&next?)?;
             next = UserVa::new(end_of(*at, mapping.pages));
@@ -979,7 +996,19 @@ impl<S: Sys> Space<S> {
     /// in between. But a thread that only touches a page has to wait no longer than for one piece of what `f` does.
     ///
     /// It waits for whoever is at it now, however long that takes. So a kill ends the wait.
-    pub fn change<H: MayWaitForever, R, E: From<Killed>>(
+    ///
+    /// Nobody comes here with something that others wait for, such as the turn at a pipe: a long change [gives way](Sys::pauses), and
+    /// whoever has the CPU then may compute for ever.
+    pub fn change<R, E: From<Killed>>(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        f: impl FnOnce(&mut Mappings<'_, S>, &mut At<'_, ChangeL>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.alone(at, me, f)
+    }
+    /// The same for whoever only waits until nobody changes anything, or touches one page meanwhile.
+    fn alone<H: MayWaitForever, R, E: From<Killed>>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -1044,7 +1073,7 @@ impl<S: Sys> Space<S> {
         to: &mut Becomes<'_>,
         old: &mut Shootdown<'_, S>,
     ) -> Result<(), MapError> {
-        let (mut left, mut rooms) = (Some(range), None);
+        let (mut left, mut rooms, mut since) = (Some(range), None, Since(Pages(0)));
         while let Some(range) = left {
             let done = self.layout.write(at, me, |layout, at| {
                 let alive = if wrong!(AChangeIsDeaf) {
@@ -1070,9 +1099,16 @@ impl<S: Sys> Space<S> {
                 layout.is_ahead = goes_on && old.has_changes();
                 left
             });
-            // Nobody waits for this but another change of what is mapped.
-            drop(old.flushed());
-            left = done?
+            // Nobody waits for this but another change of what is mapped. It goes before the others have a turn: whoever finds no
+            // memory waits for what the CPUs give back just then, and not for what a thread has that sleeps.
+            let gone = old.flushed();
+            if !wrong!(ThePagesWaitForTheOthers) {
+                drop(gone)
+            }
+            left = done?;
+            if let Some(left) = left {
+                since.goes_on::<S>(at, Pages(range.pages.0.saturating_sub(left.pages.0)))
+            }
         }
         Ok(())
     }
@@ -1304,9 +1340,9 @@ impl<S: Sys> Space<S> {
     /// has changed, so without memory this space stays as it was. A kill can come at any time, and is noticed within
     /// `AT_ONCE` pages. Then some pages have lost the right to write, and get it back at the next write.
     ///
-    /// Many mappings or pages take several pieces. In between it lets go of the list, and calls
-    /// `gives_way`. The child still sees what was there at one moment, as on Linux: whoever writes meanwhile either still may,
-    /// and then the child sees that too, or waits until the fork is over. So it never sees a write without those that came before.
+    /// Many mappings or pages take several pieces. In between it lets go of the list, and [gives way](Sys::pauses). The child still
+    /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
+    /// waits until the fork is over. So it never sees a write without those that came before.
     ///
     /// `promises` says for each mapping whether there may be memory for all of it once more. If not, there is no fork.
     pub fn duplicate(
@@ -1314,14 +1350,11 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         promises: impl FnMut(&Part) -> bool,
-        gives_way: impl FnMut(&mut At<'_, ChangeL>),
     ) -> Result<Ref<Space<S>>, NoFork> {
         if wrong!(ForksGoTogether) {
-            return self.copy(&mut at.lend(), me, None, promises, gives_way);
+            return self.copy(&mut at.lend(), me, None, promises);
         }
-        self.change(at, me, |ours, at| {
-            self.copy(at, me, *ours.notes, promises, gives_way)
-        })
+        self.change(at, me, |ours, at| self.copy(at, me, *ours.notes, promises))
     }
     fn copy(
         &self,
@@ -1329,11 +1362,10 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         notes: Notes,
         promises: impl FnMut(&Part) -> bool,
-        gives_way: impl FnMut(&mut At<'_, ChangeL>),
     ) -> Result<Ref<Space<S>>, NoFork> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes)?;
-        let theirs = self.share_all(at, me, promises, gives_way)?;
+        let theirs = self.share_all(at, me, promises)?;
         // Nobody else has it yet.
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)
@@ -1344,7 +1376,6 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         promises: impl FnMut(&Part) -> bool,
-        mut gives_way: impl FnMut(&mut At<'_, ChangeL>),
     ) -> Result<Layout<S>, NoFork> {
         let mut old = Shootdown::new(self);
         let mut half = Half {
@@ -1396,8 +1427,8 @@ impl<S: Sys> Space<S> {
                 break;
             }
             // Not if it has failed. Whoever is killed goes on until it has ended, and gives nobody else its CPU before that.
-            if failed.is_none() {
-                gives_way(at)
+            if failed.is_none() && !wrong!(AForkKeepsItsCpu) {
+                S::pauses(at)
             }
         }
         if flushes_alone {
@@ -1607,15 +1638,15 @@ impl<S: Sys> Space<S> {
         }
         #[cfg(carrick_planted)]
         while wrong!(AWaitForAChangeIsNoTurn) {
-            self.change(at, me, |_, _| Ok::<_, Killed>(()))?;
+            self.alone(at, me, |_, _| Ok::<_, Killed>(()))?;
             if let Some(done) = self.touch(at, me, va, access, &mut has, &f)? {
                 return Ok(done);
             }
         }
         if wrong!(AWaitForAChangeIsTwo) {
-            self.change(at, me, |_, _| Ok::<_, Killed>(()))?
+            self.alone(at, me, |_, _| Ok::<_, Killed>(()))?
         }
-        let done = self.change(at, me, |_, at| self.touch(at, me, va, access, &mut has, &f))?;
+        let done = self.alone(at, me, |_, at| self.touch(at, me, va, access, &mut has, &f))?;
         Ok(must(done, "nobody else changes or forks this space"))
     }
     /// `None` if it has to wait for whoever has `change`.
@@ -2125,17 +2156,43 @@ impl<S: Sys> Mappings<'_, S> {
         let space = self.space;
         space.layout.read(at, me, |layout, _| layout.gap(pages))
     }
-    /// The lowest mapping that is like that, and all of it.
+    /// The lowest mapping that is like that, and all of it. There may be very many, so it goes in pieces as a change does, and
+    /// hears a kill in between. Nobody else changes any meanwhile.
     pub fn find(
         &self,
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         mut like: impl FnMut(&Part) -> bool,
-    ) -> Option<Part> {
-        self.space.layout.read(at, me, |layout, _| {
-            let mut all = layout.each().map(|(start, mapping)| mapping.part(start));
-            all.find(|part| like(part))
-        })
+    ) -> Result<Option<Part>, Killed> {
+        let mut next = UserVa::new(0);
+        while let Some(from) = next {
+            if !wrong!(ASearchIsDeaf) {
+                me.word().alive()?
+            }
+            let found = self.space.layout.read(at, me, |layout, _| {
+                let mut looked = 0;
+                next = None;
+                for (start, mapping) in layout.each_from(from) {
+                    if looked == IN_ONE_LOOK && !wrong!(ASearchIsOnePiece) {
+                        next = Some(start);
+                        break;
+                    }
+                    looked += 1;
+                    let part = mapping.part(start);
+                    if like(&part) {
+                        return Some(part);
+                    }
+                }
+                None
+            });
+            if found.is_some() {
+                return Ok(found);
+            }
+            if next.is_some() {
+                S::pauses(at)
+            }
+        }
+        Ok(None)
     }
     /// The lowest page of `range` that the space has: somebody has touched it, or had before a fork. It looks at each page below
     /// that, but not where nobody has touched any of 2 MiB.

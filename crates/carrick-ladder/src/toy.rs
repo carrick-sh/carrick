@@ -8,8 +8,8 @@ use carrick_files::{FileEnd, Kind, Name, Node, ReadEnd};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{
-    Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, MayWaitForever,
-    ObjectL, State, Top, Until,
+    Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
+    Top, Until,
 };
 use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
 use core::{
@@ -305,9 +305,9 @@ where
     }
 }
 /// New pages, for a personality that keeps nothing with them.
-pub fn map_pages<S: Sys, H: MayWaitForever>(
+pub fn map_pages<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, H>,
+    at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     range: VaRange,
     rights: Rights,
@@ -320,9 +320,9 @@ pub fn map_pages<S: Sys, H: MayWaitForever>(
     space.change(at, me, |all, at| all.map(at, me, range, new))
 }
 /// Other rights for all of `range`.
-pub fn allow<S: Sys, H: MayWaitForever>(
+pub fn allow<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, H>,
+    at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     range: VaRange,
     rights: Option<Rights>,

@@ -11,7 +11,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Ref, Sys};
-use carrick_sync::{At, Keep, MembersL, SpinLock};
+use carrick_sync::{At, ChangeL, Keep, MembersL, SpinLock};
 use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
 use loom::{
     sync::atomic::AtomicU32,
@@ -302,6 +302,9 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn pauses(_: &mut At<'_, ChangeL>) {
+        unreachable!("nobody here has a turn to give")
     }
 }
 
