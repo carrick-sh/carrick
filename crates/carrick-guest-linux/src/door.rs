@@ -64,6 +64,7 @@ where
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
+        Call::Vfork => answer(process::vfork(cx, me)),
         Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
         Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
         Call::Waitid => passed.to(|args| process::waitid(cx, me, args)),

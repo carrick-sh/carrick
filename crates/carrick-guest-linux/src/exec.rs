@@ -33,6 +33,7 @@
 //! Others are ENOEXEC here and run on Linux. [`Program`](carrick_linux_abi::Program)'s file lists them.
 use crate::{
     LinuxRegs, Start, Strings, Text, TextList,
+    about::OfTheMemory,
     args::{Texts, not_copied},
     arguments,
     chain::{Chain, Given, NotRun, look_up},
@@ -69,6 +70,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let New { space, start, name } = all_that_can_fail(cx, me, args)?;
+    let memory = new_memory(cx, me)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -78,7 +80,7 @@ where
     })?;
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
-    me.begin_again(&mut cx.at, name);
+    me.begin_again(&mut cx.at, memory, name);
     if wrong!(AnExecForgetsItsAlert) {
         let _forgotten = cx.me.word().take_attention();
     }
@@ -92,6 +94,17 @@ where
     old.release(&mut cx.at);
     // The process is whole again. So this may take its time, and whoever is killed here ends as in any other call.
     close_for_exec(cx, me)
+}
+/// What Linux keeps with a memory, and here a personality does. It can fail too, and nothing after it can.
+fn new_memory<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+) -> Result<Ref<OfTheMemory<S>>, Early> {
+    let memory = me.process.family.member.new_memory(&mut cx.at);
+    if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
+        return Err(not_copied(cx, AccessError::NoMemory).into());
+    }
+    Ok(memory.or(Err(Errno::ENOMEM))?)
 }
 /// A program that nobody runs yet.
 struct New<S: Sys> {

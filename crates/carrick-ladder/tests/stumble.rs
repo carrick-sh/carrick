@@ -42,6 +42,7 @@ use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     facts::{self, ABORTS, Came, exits},
+    gets_on::{GetsOn, Limits, Work},
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{launch, launch_case, status, watched},
@@ -70,11 +71,14 @@ static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder
 const LIMIT: HangLimit = HangLimit::secs(240);
 /// Far longer than a kernel needs to clean up after a program.
 const CLEANS_UP: Duration = Duration::from_secs(10);
-/// Far longer than any run of a program takes.
-const HANGS: Duration = Duration::from_secs(30);
+/// Far longer than a program does nothing that anybody could see, and than any run of one takes, also on a busy host.
+const HANGS: Limits = Limits {
+    silent: Duration::from_secs(30),
+    at_all: Duration::from_secs(120),
+};
 
 /// Each of these takes so long that one is enough.
-const HANGS_ON: &str = "it still ran after";
+const HANGS_ON: &str = "it still ran";
 /// So many bytes of its stack may a thread use here. The kernel stops at 12 KiB, and how deep a chain of calls goes changes with
 /// everything that somebody adds to it. An interrupt at the deepest place takes some more, and that is luck. So this says it first.
 const DEEP: u64 = 10 << 10;
@@ -215,6 +219,10 @@ impl Stumbles {
         let counts = self.machine.counts();
         counts[Count::Call as usize] + counts[Count::Fault as usize]
     }
+    /// Whoever waits for this machine begins to do so now.
+    fn gets_on(&self) -> GetsOn {
+        GetsOn::new(HANGS, Instant::now(), Work(self.work()))
+    }
     /// All that this kernel has ever taken: how many frames, pieces of the heap and stacks.
     fn taken(&self) -> u64 {
         let counts = self.machine.counts();
@@ -259,10 +267,11 @@ impl Stumbles {
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
         let running = program.runs_in(&self.machine).map_err(broken)?;
-        let since = Instant::now();
+        let mut machine = self.gets_on();
         while !self.test().got_there() {
-            if since.elapsed() > HANGS {
-                return Err(format!("it hasn't got there after {HANGS:?}"));
+            if let Some(stuck) = machine.looks(Instant::now(), Work(self.work())) {
+                let why = self.gives_up();
+                return Err(format!("it hasn't got there, and still ran {stuck}. {why}"));
             }
             thread::yield_now()
         }
@@ -273,32 +282,33 @@ impl Stumbles {
             end => Err(format!("it was killed there, and its end is {end:?}")),
         }
     }
+    /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
+    /// needs this machine any more. Everybody who waits for something in it hears so now.
+    fn gives_up(&self) -> String {
+        broken(self.machine.give_up())
+    }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
         let (tell, hear) = channel();
-        let since = Instant::now();
+        let mut machine = self.gets_on();
         let was_killed = thread::scope(|scope| {
             let running = &running;
             scope.spawn(move || tell.send(running.wait().map(drop)));
-            let patience = if never_ends {
-                Duration::from_millis(1)
-            } else {
-                HANGS
-            };
-            while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(patience) {
-                let hangs = since.elapsed() > HANGS;
-                if hangs || self.lost_a_child() {
+            let now_and_then = Duration::from_millis(if never_ends { 1 } else { 1_000 });
+            while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(now_and_then) {
+                let stuck = machine.looks(Instant::now(), Work(self.work()));
+                if stuck.is_some() || never_ends && self.lost_a_child() {
                     let lost = if self.lost_a_child() {
                         ". A child of it is lost. If it waits for ever then on Linux too, `NEVER_END` has to say so"
                     } else {
                         ""
                     };
+                    if let Some(stuck) = stuck {
+                        let why = self.gives_up();
+                        return Err(format!("{HANGS_ON} {stuck}{lost}. {why}"));
+                    }
                     running.kill().map_err(broken)?;
-                    return if hangs {
-                        Err(format!("{HANGS_ON} {HANGS:?}{lost}"))
-                    } else {
-                        Ok(true)
-                    };
+                    return Ok(true);
                 }
             }
             Ok(false)
@@ -322,7 +332,7 @@ impl Stumbles {
             if since.elapsed() > CLEANS_UP {
                 let has = self.has();
                 // If the kernel has stopped the machine, this has its own words. If not, nobody needs this machine any more.
-                let why = broken(self.machine.give_up());
+                let why = self.gives_up();
                 return Err(format!(
                     "{why}; after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
                 ));
