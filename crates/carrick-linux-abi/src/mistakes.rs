@@ -57,6 +57,30 @@ carrick_wire::mistakes! {
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
     /// `arch_prctl` takes the thread pointer for the other one.
     FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
+    /// A process has said that no program gives it new rights, and takes that back.
+    ThereIsAWayBack => [
+        "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x0",
+        "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+    /// `prctl` takes anything where it wants a 0. A later Linux may mean something by it.
+    NobodyWantsAZero => [
+        "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x1 behind it",
+        "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+    /// `setuid(-1)` is for user 4294967295.
+    MinusOneIsSomebody => [
+        "carrick-linux-abi minus_1_is_nobody" says "user 0xffffffff",
+        "carrick-ladder programs_from_the_manuals" says "users: not as on Linux"];
+    /// A program has room for half a word, and gets a whole one.
+    HalfAWordWillDo => [
+        "carrick-linux-abi there_is_room_for_the_cpus_or_not" says "0x1",
+        "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
+    /// So much room that its bits don't fit in 32 bits is taken for enough.
+    NoBitIsTooMany => [
+        "carrick-linux-abi there_is_room_for_the_cpus_or_not" says "0x20000000",
+        "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
+    /// A C library asks for `rseq` at each start, and each time that counts as a gap in carrick.
+    RseqIsOnAtFirst => [
+        "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "at first",
+        "carrick-ladder a_call_that_is_off_is_no_gap" says "`rseq` is off at first"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
     GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.

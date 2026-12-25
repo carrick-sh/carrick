@@ -172,7 +172,7 @@ fn begin<S: Sys>(
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => return Err(Errno::ENOTDIR),
         // The walk says ENOTDIR if it's no folder.
         What::File(node, _) | What::Folder(node, _) | What::Place(node) => node.clone(),
-        What::Null | What::Stream(_) | What::Reading(_) | What::Writing(_) => {
+        What::Null | What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ENOTDIR);
         }
     };

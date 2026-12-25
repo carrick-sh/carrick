@@ -568,15 +568,18 @@ fn another_operation_of_prctl_is_counted() {
         let mut host = boot();
         const PDEATHSIG: u32 = 1;
         const NAME: u32 = 15;
-        const NO_NEW_PRIVS: u32 = 38;
+        const KEEPCAPS: u32 = 7;
         const SECCOMP: u32 = 21;
-        let others = [PDEATHSIG, NAME, NO_NEW_PRIVS, SECCOMP, 0, 1000, u32::MAX];
+        let others = [PDEATHSIG, NAME, KEEPCAPS, SECCOMP, 0, 1000, u32::MAX];
         let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
         let written = [
             (call(SYS_PRCTL, [3]), 1),
             (call(SYS_PRCTL, [4, 0]), 0),
             (call(SYS_PRCTL, [3]), 0),
             (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
+            // About new rights. They want a 0 as their fifth argument, and it's an 8 for every call here.
+            (call(SYS_PRCTL, [38, 1]), no(Errno::EINVAL)),
+            (call(SYS_PRCTL, [39]), no(Errno::EINVAL)),
         ];
         let steps = [&others[..], &written.map(|(step, _)| step)].concat();
         let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));

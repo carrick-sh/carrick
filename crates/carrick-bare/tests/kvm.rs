@@ -73,6 +73,22 @@ fn copy_stops_at_a_hole() {
 }
 
 #[test]
+fn bytes_go_as_one_by_one() {
+    let kernel = guest();
+    for cpus in [1, 4] {
+        passes::<Kvm>(&kernel, opts(), "bytes_go_as_one_by_one", cpus, 256);
+    }
+}
+
+#[test]
+fn cleared_frames_are_zeros() {
+    let kernel = guest();
+    for cpus in [1, 4] {
+        passes::<Kvm>(&kernel, opts(), "cleared_frames_are_zeros", cpus, 20);
+    }
+}
+
+#[test]
 fn a_forged_frame_cannot_raise_privilege() {
     let kernel = guest();
     for cpus in [1, 2, 4] {

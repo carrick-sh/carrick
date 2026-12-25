@@ -12,10 +12,11 @@ use carrick_ladder::{
 use carrick_linux_abi::{
     ExitCode, FromArg, Group, SigAction, SigActionFlag, SignalSet, WaitidOptions,
 };
-use carrick_mem::Bytes;
+use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD};
 use carrick_sync::{Node, Observer};
 use carrick_wire::Count;
 use std::{
+    collections::BTreeMap,
     iter,
     sync::{LazyLock, Mutex},
     vec::Vec,
@@ -331,6 +332,96 @@ fn after_the_highest_number() {
             let free = "the next ones that are free";
             assert_eq!(numbers(&all), [4_194_303, 301, 300, 302], "{free}");
             all.into_iter()
+                .for_each(|child| first.never_comes(at, child));
+            assert_eq!(taken(at, first), [])
+        })
+    })
+}
+/// Whoever takes the next number holds the lock of the family, and all of the kernel's spinlocks are one for now. So every CPU waits for
+/// this search (#4962). It takes four steps for each level of the map: 8 levels with 200 numbers in a row, and 16 with 32,768. When it
+/// went past each number, that was 458,818 steps.
+#[test]
+fn many_numbers_hold_nobody_up() {
+    const FEW: (u32, u64) = (200, 32);
+    const MANY: (u32, u64) = (32 << 10, 64);
+    let all = if cfg!(miri) { &[FEW][..] } else { &[MANY, FEW] };
+    alone("family::tests::many_numbers_hold_nobody_up", || {
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 1,
+            ram: 256 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |_, at, _| {
+            for &(many, exactly) in all {
+                let first = ALL.first(at).expect("memory");
+                Member::begins(&first, at);
+                let last_was = |at: &mut At<'_, Top>, n: u32| {
+                    (first.family.known).with(at, |known, _| known.last = pid(n))
+                };
+                let next = |at: &mut At<'_, Top>| first.expects(at, CHLD).ok().expect("a number");
+                last_was(at, AND_THEN - 1);
+                let mut taken: Vec<_> = (0..many).map(|_| next(at)).collect();
+                // The search has to go past all of them, from the first on.
+                last_was(at, HIGHEST);
+                let (child, steps) = Fake::longest_hold(|| next(at));
+                assert_eq!(child.member().pid(), pid(AND_THEN + many));
+                let limit = u64::from(STEPS_IN_ONE_HOLD);
+                assert!(steps <= limit, "too many steps in one hold: {steps} past {many} numbers");
+                assert_eq!(steps, exactly, "steps past {many} numbers");
+                taken.push(child);
+                taken.into_iter()
+                    .for_each(|child| first.never_comes(at, child));
+                Member::never_ran(&first, &mut at.lend());
+                drop(first);
+                own_errands(&mut at.lend());
+            }
+        });
+    })
+}
+/// Numbers are taken and given back in any order. Each time it's the next one that is free after the last, as a plain list says it, and
+/// after the highest the search begins again at 300.
+#[test]
+fn each_number_is_the_next_that_is_free() {
+    const STEPS: u32 = if cfg!(miri) { 200 } else { 20_000 };
+    /// So many are taken at the most.
+    const ROOM: u32 = 24;
+    alone("family::tests::each_number_is_the_next_that_is_free", || {
+        first_process(|at, first| {
+            let mut all: BTreeMap<u32, Unborn<Fake>> = BTreeMap::new();
+            let mut last = AND_THEN;
+            let mut seed = 1_u32;
+            let mut any = |below: u32| {
+                // From Knuth: a full period, and its high bits are good enough.
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) % below
+            };
+            for step in 0..STEPS {
+                match any(8) {
+                    // Near the end, or just behind the first ones.
+                    0 => {
+                        last = [HIGHEST - any(4), AND_THEN + any(ROOM)][any(2) as usize];
+                        (first.family.known).with(at, |known, _| known.last = pid(last))
+                    }
+                    1..5 if all.len() < ROOM as usize => {
+                        let mut numbers = (last + 1..=HIGHEST).chain(AND_THEN..=HIGHEST);
+                        let free = numbers.find(|n| !all.contains_key(n)).expect("a number");
+                        let child = first.expects(at, CHLD).ok().expect("a number");
+                        let got = child.member().pid().get();
+                        assert_eq!(got, free, "the next one after {last}, step {step}");
+                        all.insert(got, child);
+                        last = got
+                    }
+                    _ => {
+                        let at_least = any(ROOM) + AND_THEN;
+                        let one = all.range(at_least..).next().map(|(&n, _)| n);
+                        if let Some(child) = one.and_then(|n| all.remove(&n)) {
+                            first.never_comes(at, child)
+                        }
+                    }
+                }
+            }
+            all.into_values()
                 .for_each(|child| first.never_comes(at, child));
             assert_eq!(taken(at, first), [])
         })
@@ -986,6 +1077,9 @@ impl<'a> World<'a> {
                 let leaving = known.leaving.as_ref().filter(|leaving| leaving.has_left);
                 leaving.map(|leaving| leaving.who.clone())
             };
+            let told = self.plain.leaves(gone);
+            let sends = |one: &One| one.sends || one.parent != 1;
+            self.hears(at, &told, told.iter().any(sends));
             while let Some(its) = known.with(at, rest) {
                 // `who` may have lost its last child just now. Then it only goes, and helps nobody.
                 let helps = !who.children.with(at, |all, _| all.is_empty());
@@ -994,10 +1088,9 @@ impl<'a> World<'a> {
                 if same(by, who) {
                     is_done = done
                 }
+                // A wait may have said by now that nobody is left, and then SIGCHLD never comes again: see the program `after_echild`.
+                self.hears(at, &[], false)
             }
-            let told = self.plain.leaves(gone);
-            let sends = |one: &One| one.sends || one.parent != 1;
-            self.hears(at, &told, told.iter().any(sends));
             self.wakes(at, &told)
         } else {
             self.hears(at, &[], false)

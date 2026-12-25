@@ -8,11 +8,11 @@ use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{
     Group, Pid, Sees, Session, Signal, SignalSet, Status, Tid, ToGroup, WaitOptions, Whom,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
+use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
 };
-use carrick_wire::{check, must, stop};
+use carrick_wire::{InARow, check, must, stop};
 use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
@@ -92,7 +92,7 @@ impl<S: Sys> Pooled for Family<S> {
     }
 }
 struct Known<S: Sys> {
-    people: Map<Pid, Number<S>, S>,
+    people: Map<Pid, Number<S>, S, Row<Pid>>,
     /// The number that was given out last.
     last: Pid,
     /// Whoever is just leaving children behind.
@@ -249,19 +249,23 @@ const IS_A_NUMBER: &str = "a number is from 1 to the highest";
 
 impl<S: Sys> Known<S> {
     /// The next one that nobody has, and no group and no session either. `None` if all are taken.
-    fn takes_a_number(&mut self, place: Vacant<Pid, Number<S>, S>) -> Option<Pid> {
-        let mut next = self.last;
-        for _ in 0..HIGHEST {
-            let after = next.get().saturating_add(1);
-            let after = if after > HIGHEST { AND_THEN } else { after };
-            next = must(Pid::new(after), IS_A_NUMBER);
-            if self.people.get(&next).is_none() || wrong!(TwoHaveOneNumber) {
-                self.people.insert(place, next, Number::new());
-                self.last = next;
-                return Some(next);
-            }
-        }
-        None
+    ///
+    /// It's one way down the map, or two after the highest number, however many are taken. Every CPU may be waiting meanwhile.
+    fn takes_a_number(&mut self, place: Vacant<Pid, Number<S>, S, Row<Pid>>) -> Option<Pid> {
+        let free_from = |number: Pid| {
+            let free = if wrong!(TwoHaveOneNumber) {
+                Some(number)
+            } else {
+                self.people.lowest_free(number)
+            };
+            free.filter(|free| free.get() <= HIGHEST)
+        };
+        let and_then = must(Pid::new(AND_THEN), IS_A_NUMBER);
+        let next = self.last.after().and_then(free_from);
+        let next = next.or_else(|| free_from(and_then))?;
+        self.people.insert(place, next, Number::new());
+        self.last = next;
+        Some(next)
     }
     /// It belongs wherever its parent does at this moment, and this says where. The first process begins a session.
     fn begins(
@@ -405,13 +409,17 @@ impl<S: Sys> Known<S> {
     fn loses(&mut self, at: &mut At<'_, FamilyL>, pid: Pid, how: Status) -> Person<S> {
         self.stays_with_its_first_parent(at, pid);
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about) = match person {
+        let (parent, belongs, about, leaves_dead) = match person {
             Person::Lives {
                 parent,
                 belongs,
                 member,
                 ..
-            } => (*parent, *belongs, member.about.clone()),
+            } => {
+                // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
+                let leaves_dead = !(member.children).with(at, |all, _| all.is_empty());
+                (*parent, *belongs, member.about.clone(), leaves_dead)
+            }
             Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => {
                 stop("a process leaves that isn't there")
             }
@@ -423,7 +431,9 @@ impl<S: Sys> Known<S> {
         let its = |all: &mut Children<S>, _: &mut At<'_, _>| {
             all.coming.is_some_and(|orphans| orphans.from == pid)
         };
-        // Its new parent hears of a child too that ended before (#4694, fact 13), and not before it can wait for it.
+        // Its new parent hears of a child too that ended before (#4694, fact 13), and not before it can wait for it. With `SA_NOCLDWAIT`
+        // it hears of those for whom it can't wait. That has to be now: a wait may say after this hold that nobody is left, and then
+        // SIGCHLD never comes again *(record: `after_echild`)*.
         let its_dead = |first: &Member<S>, at: &mut At<'_, FamilyL>| {
             let dead =
                 |all: &mut Children<S>, _: &mut At<'_, _>| all.dead_one_of(all.coming?, None);
@@ -434,9 +444,13 @@ impl<S: Sys> Known<S> {
                 let its = first.children.with(at, its);
                 return its.map_or(SignalSet::EMPTY, SignalSet::from);
             }
-            dead.map_or(SignalSet::EMPTY, |_| Signal::SIGCHLD.into())
+            if dead.is_some() || leaves_dead && !wrong!(TheRestAreNeverHeard) {
+                Signal::SIGCHLD.into()
+            } else {
+                SignalSet::EMPTY
+            }
         };
-        let has_heirs = first.is_some_and(|first| first.children.with(at, its));
+        let has_heirs = first.is_some_and(|first| leaves_dead || first.children.with(at, its));
         #[cfg(carrick_planted)]
         if has_heirs && wrong!(WhoeverLeavesAnOrphanStays)
             || matches!(how, Status::Signalled(_)) && wrong!(WhoeverIsKilledStays)
@@ -568,7 +582,8 @@ impl<S: Sys> Known<S> {
 /// [`Children::coming`].
 ///
 /// If the first process ignores SIGCHLD in that last hold, nobody will wait for those that have ended already. They stay behind
-/// until their parent has left. Then they go, and each time the first process hears of it, because it may sleep in a wait for them.
+/// until their parent has left, and one SIGCHLD in that same hold is for all of them. Then they go. Each time whoever sleeps in a
+/// wait of the first process looks again, because it may mean one of them, but no signal comes any more.
 struct Leaving<S: Sys> {
     who: Ref<Member<S>>,
     how: Status,
@@ -662,17 +677,13 @@ impl<S: Sys> Leaving<S> {
             };
             drop(known.forgets(pid));
             if let Some(first) = first {
-                // With `SA_NOCLDWAIT` the signal comes all the same: #4694, fact 13.
-                let sent = if wrong!(NobodyHearsOfADeadOrphan) {
-                    SignalSet::EMPTY
-                } else {
-                    Signal::SIGCHLD.into()
-                };
-                let runs = known.runs(first.pid);
+                if wrong!(EachOfTheRestIsHeard) {
+                    let runs = known.runs(first.pid);
+                    let sent = Signal::SIGCHLD.into();
+                    first.signals.hears_of_a_child(at, runs, sent, |_, _| ())
+                }
                 let ended = Some(AnEnd { pid, group }).filter(|_| !wrong!(ADeadOrphanGoesUnheard));
-                first.signals.hears_of_a_child(at, runs, sent, |at, _| {
-                    (first.children).pulse(at, |all| all.ended = ended, Children::all_is_told)
-                })
+                (first.children).pulse(at, |all| all.ended = ended, Children::all_is_told)
             }
         }
     }
