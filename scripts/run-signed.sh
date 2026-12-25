@@ -12,4 +12,4 @@ said=$(codesign --sign - --force --entitlements "$hvf/hv.entitlements" "$1" 2>&1
     exit 1
 }
 [ "$sign_only" -eq 1 ] && exit 0
-exec "$@"
+exec "$(dirname "$0")/run-test.sh" "$@"
