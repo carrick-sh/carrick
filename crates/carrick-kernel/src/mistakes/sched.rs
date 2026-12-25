@@ -11,9 +11,6 @@ carrick_wire::mistakes! {
     /// A CPU is told twice of each thread that is ready. It comes at the first one, so only the count shows that.
     EachWakeTwice => ["carrick-ladder a_sleeping_cpu_is_woken_once"
         says "2 wakes for one thread, and its CPU was asleep"];
-    /// If there is more than one CPU, each thread is taken out of the queue three times before it runs. A fork takes at least two
-    /// turns there and at most five, so four more are the fewest that always show.
-    EachTurnTakesThree => ["carrick-ladder a_fork_costs_exactly_this" says "in the machine's whole life, and 1004 are the most"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];

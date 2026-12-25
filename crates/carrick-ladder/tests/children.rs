@@ -832,9 +832,11 @@ impl Rounds {
     /// One machine has to keep to this, over its whole life. Two can't be compared here: if one needs the most for each round,
     /// and the shorter one the least, they are further apart than the most for so many rounds, and neither did too much (#4950).
     ///
-    /// **What this can't notice:** a fork takes at least 2 turns, and at most 5. So up to 3 turns too many for each fork may look like
-    /// somebody who was faster, and only the fourth always shows. For a byte there and back it's 2 and 6, so the fifth. On one CPU
-    /// the number is exact, and there a single turn too many shows, for both.
+    /// **What this can't notice:** a fork takes at most 5 turns. It may take only 1, if its byte is there before the child looks, and the
+    /// child has ended before its parent waits. So up to 4 turns too many for each fork may look like somebody who was faster, and
+    /// only the fifth always shows. A byte there and back takes 6 at most, and none if each side always comes a little later than
+    /// the other. So there it's the seventh. Usually both take about 2. On one CPU the number is exact, and there a single turn too
+    /// many shows, for both.
     #[track_caller]
     fn cost_at_most(&self, name: &str, once: i64, most: i64) {
         let rounds = 2 * ROUNDS as i64;
@@ -999,8 +1001,8 @@ fn a_pipe_costs_exactly_this() {
     const TURNS: Turns = Turns {
         alone: 2,
         most: 2 * SLEEPS_FOR_A_BYTE,
-        // The child begins, and its parent waits for its end.
-        once: 2,
+        // The child begins, reads once more after the last byte and sleeps until the pipe is closed, and its parent waits for its end.
+        once: 3,
     };
     alone(move || {
         for cpus in [1, 2] {
