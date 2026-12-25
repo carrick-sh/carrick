@@ -87,9 +87,9 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | **3.2** | The packed file: its format, who writes it, and how it gets into the machine | 3.1 |
 | **3.3** | `carrick-files`: names, nodes and reading | 3.1 |
 | **3.4** | Pages that come from an object | 3.1, 2.2 |
-| **3.5** | Paths: the walk, `open`, the working folder | 3.3 |
+| **3.5** | Paths: the walk, `open`, `read`, the working folder, `readlink` | 3.3 |
 | **3.6** | `execve` from the image: interpreter, scripts, and the cost budget | 3.3, 3.4, the walk of 3.5, and F5 |
-| **3.7** | What a file is: the stat family, `access`, `readlink`, `getdents64`, `/dev/null` | 3.5 |
+| **3.7** | What a file is: the stat family, `access`, `getdents64`, `/dev/null` | 3.5 |
 | **3.8** | Layers: from a pulled image to a packed file, and from its settings to a program | the reading of layers: nothing. The rest: 3.2 |
 | **3.9** | `mremap`, `madvise`, and limits on memory | 3.4 |
 | **3.10** | Standard input, and the receiving half of every stream | 3.1, 2.7, #4769 |
@@ -731,7 +731,7 @@ pub(crate) struct Next(pub Position);
 
 *Leaves out:* `openat2`, `chroot`, `fchdir` (slice 6), mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 
-*Done when* `paths`, `escape`, `readonly`, `openempty`, `accessx`, `dirfdnotdir`, `closedstdio`, `rlimitnofile`, `devnullseek`, `etchostnamefile` and `selfhostnameresolve` pass.
+*Done when* `readfile`, `openempty`, `rlimitnofile`, `devnullseek` and `selfhostnameresolve` pass, and with 3.4 also `readonly`, which maps two files. **The other programs that ask about paths are on 3.7's list,** because each also makes a call that 3.7 brings *(their records)*. `readonly running` waits for slice 6: Linux says ETXTBSY there, and we say EROFS (`docs/linux.md`).
 
 ---
 
@@ -850,7 +850,7 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
-*Done when* `whatfiles` passes, and `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
+*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
 
 ---
 
