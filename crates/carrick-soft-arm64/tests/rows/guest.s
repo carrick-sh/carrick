@@ -146,6 +146,80 @@ add_pair:
         met_if_changed x9, x11
         again   1b
 
+// The same with one instruction, which begins with what it left the last time.
+        .globl  add_casp
+add_casp:
+        ldp     x14, x15, [x0]
+1:      mov     x10, x14
+        mov     x11, x15
+        add     x12, x14, #1
+        add     x13, x15, #1
+        casp    x10, x11, x12, x13, [x0]
+        cmp     x10, x14
+        ccmp    x11, x15, #0, eq
+        mov     x14, x10
+        mov     x15, x11
+        b.ne    1b
+        cmp     x10, x11
+        cinc    x21, x21, ne
+        met_if_changed x10, x12
+        mov     x14, x12
+        mov     x15, x13
+        again   1b
+
+// Exclusives that nobody finishes, in front of the adds: a store with no load before it, the same and then a way out of
+// it, and a load with no store behind it, of the same word and of another one.
+        .globl  stray_then_casp
+stray_then_casp:
+        stxr    w9, x10, [x0]
+        b       add_casp
+        .globl  stray_then_cas
+stray_then_cas:
+        stxr    w9, x10, [x0]
+        b       add_cas
+        .globl  stray_and_back
+stray_and_back:
+        stxr    w9, x10, [x0]
+        clrex
+        adr     x9, add_casp
+        msr     elr_el1, x9
+        mov     x9, #0x3c5
+        msr     spsr_el1, x9
+        eret
+        .globl  open_then_casp
+open_then_casp:
+        ldxr    x9, [x0]
+        b       add_casp
+        .globl  open_elsewhere_then_casp
+open_elsewhere_then_casp:
+        add     x22, x0, #64
+        ldxr    x9, [x22]
+        b       add_casp
+
+// As `add_casp`, but a load-exclusive of something else is open each time. So the engine runs it in Rust.
+        .globl  add_casp_slowly
+add_casp_slowly:
+        add     x22, x0, #64
+        ldp     x14, x15, [x0]
+1:      mov     x10, x14
+        mov     x11, x15
+        add     x12, x14, #1
+        add     x13, x15, #1
+        ldxr    x9, [x22]
+        casp    x10, x11, x12, x13, [x0]
+        clrex
+        cmp     x10, x14
+        ccmp    x11, x15, #0, eq
+        mov     x14, x10
+        mov     x15, x11
+        b.ne    1b
+        cmp     x10, x11
+        cinc    x21, x21, ne
+        met_if_changed x10, x12
+        mov     x14, x12
+        mov     x15, x13
+        again   1b
+
 // Adds until the other CPU says at 128 that it's through.
         .globl  add_until
 add_until:
@@ -569,7 +643,8 @@ read_only:
         ldadd   x9, x11, [x3]
         swp     x9, x11, [x3]
         cas     x10, x9, [x3]
-        add     x20, x20, #4
+        casp    x10, x11, x12, x13, [x3]
+        add     x20, x20, #5
         sub     x20, x20, x16
         mov     x16, #1
         ldr     x10, [x3]
@@ -644,6 +719,9 @@ spin:
         faulting odd_exclusive
         add     x9, x0, #12
         ldxr    x10, [x9]
+        through
+        faulting odd_pair
+        casp    x10, x11, x12, x13, [x1]
         through
         faulting odd_jump
         adr     x9, 1f + 2
@@ -794,6 +872,33 @@ program_reads:
         .endr
         svc     #0
         b       program_reads
+// A program uses X24 pages that are X10 apart, X19 times by turns. It adds up what it loads (X21) and what the code there
+// answers (X22), and stores X23 into a word for each of them. Then it calls the kernel, and does it all again. X27 and X28
+// are the sums of the time before.
+        .globl  program_goes_round
+program_goes_round:
+        mov     x26, x19
+1:      mov     x9, x3
+        mov     x20, x24
+        mov     x17, #16
+2:      ldr     x15, [x9, #8]
+        add     x21, x21, x15
+        str     x23, [x9, x17]
+        blr     x9
+        add     x22, x22, x15
+        add     x17, x17, #8
+        add     x9, x9, x10
+        sub     x20, x20, #1
+        cbnz    x20, 2b
+        sub     x26, x26, #1
+        cbnz    x26, 1b
+        svc     #0
+        mov     x27, x21
+        mov     x28, x22
+        mov     x21, #0
+        mov     x22, #0
+        add     x23, x23, #1
+        b       program_goes_round
 // X0 turns of a loop that waits for somebody.
         .globl  wait_loop
 wait_loop:
@@ -868,17 +973,47 @@ flush_the_page:
         dsb     nsh
         isb
         hvc     #2
-// At the program's first call, which has X14 = 0, the kernel puts X11 into the table at X12 and flushes the space. X13 is what
-// the program had read.
+// The kernel puts X11 into the table at X12, and flushes what X2 names. 1 is the X24 pages that are X10 apart, one by one, 2 is
+// the space, and 3 is everything. \cpus is `is` if the flush is for every CPU. A CPU stops for such a flush, and gives back all
+// the pages that its translated code uses by itself. If the flush is only its own, it has to find them.
+        .macro  change_and_flush, cpus
+        str     x11, [x12]
+        dsb     ishst
+        cmp     x2, #2
+        b.eq    3f
+        b.hi    4f
+        mov     x16, x3
+        mov     x18, x24
+2:      lsr     x25, x16, #12
+        tlbi    vae1\cpus, x25
+        add     x16, x16, x10
+        sub     x18, x18, #1
+        cbnz    x18, 2b
+        b       5f
+3:      tlbi    aside1\cpus, xzr
+        b       5f
+4:      tlbi    vmalle1\cpus
+5:      dsb     ish
+        isb
+        .endm
+        .globl  change_the_page
+change_the_page:
+        change_and_flush is
+        hvc     #2
+// At the program's first call, which has X14 = 0, the kernel puts X11 into the table at X12 and flushes this CPU's space, or
+// what X2 names if that isn't 0. X13 is what the program had read.
         .balign 1024
         cbnz    x14, 1f
         mov     x14, #1
         mov     x13, x15
+        cbnz    x2, 6f
         str     x11, [x12]
         dsb     ishst
         tlbi    aside1, xzr
         dsb     nsh
         isb
+        eret
+6:      change_and_flush
         eret
 1:      hvc     #2
         .balign 4096
