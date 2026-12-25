@@ -149,22 +149,25 @@ fn the_parts_run_everything_once() {
     }
 }
 
-/// Four tests, and what they said on GitHub's Arm machine. One of them runs only where somebody has planted a mistake.
-const FOUR: &str = "
-#[test]
-#[cfg_attr(not(carrick_planted), ignore = \"only a planted build has these places\")]
-fn memory_may_run_out() {}
-#[test]
-fn it_runs() {}
-mod within {
-    #[test]
-    #[ignore = \"it only measures\"]
-    fn how_long() {}
-}
-#[test]
-#[cfg_attr(target_arch = \"x86_64\", ignore = \"arm64 only\")]
-fn runs_there_too() {}
-";
+/// Four tests. One of them runs only where somebody has planted a mistake. Our own reader reads this file too, and shall take none
+/// of these for a test of ours, so each line stands in its own quotes.
+const FOUR: [&str; 14] = [
+    "#[test]",
+    "#[cfg_attr(not(carrick_planted), ignore = \"only a planted build has these places\")]",
+    "fn memory_may_run_out() {}",
+    "#[test]",
+    "fn it_runs() {}",
+    "mod within {",
+    "    #[test]",
+    "    #[ignore = \"it only measures\"]",
+    "    fn how_long() {}",
+    "}",
+    "#[test]",
+    "#[cfg_attr(target_arch = \"x86_64\", ignore = \"arm64 only\")]",
+    "fn runs_there_too() {}",
+    "",
+];
+/// What they said on GitHub's Arm machine.
 const SAID: &str = "
 running 4 tests
 test it_runs ... ok
@@ -185,7 +188,8 @@ fn tests_of(text: &str) -> Vec<Test> {
 #[test]
 fn only_those_that_say_why_may_be_ignored() {
     let four = Program::Tests("four".into());
-    let tests = tests_of(FOUR);
+    let four_tests = FOUR.join("\n");
+    let tests = tests_of(&four_tests);
     let may = ignored(&tests, "p", &four).expect("each has its reason");
     assert_eq!(
         may.iter().collect::<Vec<_>>(),
@@ -210,8 +214,8 @@ fn only_those_that_say_why_may_be_ignored() {
         ("#[ignore = \"it only measures\"]", "#[ignore]"),
         ("#[ignore = \"it only measures\"]", "#[ignore = \"\"]"),
     ] {
-        let text = FOUR.replace(reason, without);
-        assert_ne!(text, FOUR, "{reason:?} isn't there");
+        let text = four_tests.replace(reason, without);
+        assert_ne!(text, four_tests, "{reason:?} isn't there");
         let tests = tests_of(&text);
         let why = ignored(&tests, "p", &four).expect_err("nobody says why");
         assert!(why.contains("nobody says why"), "{why}");
