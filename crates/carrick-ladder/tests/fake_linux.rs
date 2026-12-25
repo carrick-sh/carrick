@@ -182,6 +182,9 @@ const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
+const SCHED_GETAFFINITY: u64 = 204;
+const SETUID: u64 = 105;
+const SETGID: u64 = 106;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -834,6 +837,59 @@ impl OneByOne {
         };
         (news, gaps)
     }
+}
+/// sched_getaffinity(2): one bit for each CPU of this machine, and never those of the host. `sched_getaffinity.rs` can't know how many
+/// there are, so it asks only what holds on every machine. A program with more room finds nothing behind the first word.
+fn hears_of(cpus: u32) {
+    const LEN: u64 = 8;
+    let mut all = Family::new();
+    let begins = all.here();
+    let answer = Answer::from(ByteCount::capped(LEN as usize));
+    for room in [LEN, 2 * LEN] {
+        let words = (GIVES.into()..).step_by(8).take(2);
+        all.0.extend(words.map(|at| Step::Store(at, u64::MAX)));
+        all.asks([SCHED_GETAFFINITY, with_a_third(0, GIVES), room], answer);
+        all.finds(&[(1 << cpus) - 1, u64::MAX])
+    }
+    all.ends();
+    let mut one = OneByOne::on(linux_with(cpus));
+    let gaps = one.gaps_of(&all, begins);
+    assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+    stop(one.host)
+}
+#[test]
+fn a_program_hears_of_the_only_cpu() {
+    alone("a_program_hears_of_the_only_cpu", || hears_of(1))
+}
+#[test]
+fn a_program_hears_of_each_cpu() {
+    alone("a_program_hears_of_each_cpu", || hears_of(5))
+}
+/// Every process is root's. One that wants to be somebody else has to hear that nobody has written that, and so do we: a server that
+/// believed it had given its rights away would go on with all of them.
+#[test]
+fn nobody_becomes_somebody_else() {
+    const NOBODY: u64 = 65_534;
+    let others = [1, NOBODY, u64::from(u32::MAX) - 1];
+    let mut all = Family::new();
+    let begins = all.here();
+    for call in [SETUID, SETGID] {
+        for other in others {
+            all.asks([call, other, 0], Errno::ENOSYS.into())
+        }
+        // These are no gaps.
+        all.asks([call, u32::MAX.into(), 0], Errno::EINVAL.into());
+        all.does([call, 0, 0])
+    }
+    all.ends();
+    alone("nobody_becomes_somebody_else", || {
+        let each = 2 * others.len() as u64;
+        assert_eq!(
+            gaps_of(&all, begins),
+            Gaps::unwritten(each),
+            "calls that nobody has written"
+        )
+    })
 }
 /// A child has its parent's handler, and makes a mistake. The handler doesn't run before slice 5, so that is counted, and the
 /// parent hears which signal it was. A child that holds the signal back, or has taken the handler back, ends in the same way on

@@ -150,6 +150,7 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
             may_run: may_run::<ONE>,
             unused_stack,
             give_way: |_| unreachable!("nobody here has a turn to give"),
+            cpus: |_| unreachable!("nobody here asks how many there are"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
