@@ -984,7 +984,9 @@ impl Family {
 /// for the number too, it has it once `clone` is back.
 #[test]
 fn the_child_knows_its_number_first() {
-    const CHILDREN: u32 = if cfg!(miri) { 3 } else { 50 };
+    // More steps don't fit into the program's one page.
+    const CHILDREN: u32 = if cfg!(miri) { 3 } else { 8 };
+    const ROUNDS: u32 = if cfg!(miri) { 1 } else { 6 };
     const WAS: u64 = 7 << 32 | 7;
     let (childs, parents) = (GIVES, GIVES + 8);
     let of = |number: u32| u64::from(number) | 7 << 32;
@@ -1014,7 +1016,9 @@ fn the_child_knows_its_number_first() {
     alone("the_child_knows_its_number_first", || {
         for cpus in [1, 2, 4] {
             let mut one = OneByOne::on(linux_with(cpus));
-            assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
+            for _ in 0..ROUNDS {
+                assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten")
+            }
             stop(one.host)
         }
     })
@@ -1025,7 +1029,9 @@ fn the_child_knows_its_number_first() {
 fn a_bad_place_is_no_error() {
     const HALF: u32 = (OWN + PAGE as u64 - 2) as u32;
     let mut all = Family::new();
+    // Whoever hears another answer than it wants comes here too, and that is no child.
     let child = all.here();
+    all.back(WRONG, 0);
     all.ends();
     let begins = all.here();
     let mut number = 2;
