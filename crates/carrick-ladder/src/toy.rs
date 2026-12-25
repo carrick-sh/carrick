@@ -1,9 +1,10 @@
-//! A second personality, with thirteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
-//! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, and count what the whole kernel
-//! has in use. It shows that nothing in the core belongs to Linux.
+//! A second personality, with fourteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, exit,
+//! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
+//! has in use, and read a file of its image. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
+use carrick_files::{FileEnd, Kind, Name, Node, ReadEnd};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{
@@ -15,6 +16,7 @@ use core::{
     convert::Infallible,
     fmt::Write,
     hint::spin_loop,
+    ops::ControlFlow,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
@@ -54,6 +56,9 @@ pub const WRITE_NOW: u64 = 12;
 /// thread waits for one. So a program that computes for ever makes it wait for ever, and so do two programs that ask at once.
 /// [What it can't see](Cx::out_if_alone).
 pub const COUNT: u64 = 13;
+/// Reads the first file that lies in the root folder of the program's image, from its beginning, until the range is full or
+/// the file ends. Answers with how long the file is.
+pub const READ_FIRST: u64 = 14;
 carrick_wire::record! {
     /// What [`COUNT`] finds.
     ///
@@ -112,6 +117,8 @@ pub enum Refusal {
     NoStart = u64::MAX - 4,
     /// `WRITE_NOW` found no room.
     NoRoom = u64::MAX - 5,
+    /// The program has no image, or there is no file in the root folder, or the image is damaged.
+    NoFile = u64::MAX - 6,
 }
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
 enum Early {
@@ -128,6 +135,15 @@ impl From<Refusal> for Early {
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Early::Refused(Refusal::NoMemory)
+    }
+}
+impl From<FileEnd> for Early {
+    fn from(why: FileEnd) -> Self {
+        match why {
+            FileEnd::Ended(why) => why.into(),
+            FileEnd::NoMemory => NoMemory.into(),
+            FileEnd::Damaged | FileEnd::OtherKind => Refusal::NoFile.into(),
+        }
     }
 }
 impl From<NoFork> for Early {
@@ -190,11 +206,12 @@ impl<S: Sys> Toy<S> {
         &'static self,
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
+        image: Option<ImageBytes>,
     ) -> Result<Roles<S>, NoMemory>
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
-        let process = Ref::new(at, &self.processes, ToyProcess { stdio })?;
+        let process = Ref::new(at, &self.processes, ToyProcess { stdio, image })?;
         let number = self.token.with(at, |token, _| {
             token.threads += 1;
             token.threads
@@ -275,7 +292,7 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        Ok(self.roles(at, what.stdio.clone())?)
+        Ok(self.roles(at, what.stdio.clone(), what.image)?)
     }
     /// Without any code it waits for ever, as a load does whose file never comes.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
@@ -437,6 +454,18 @@ impl<S: Sys> ToyThread<S> {
             .map_err(StreamEnd::from)?;
         Ok(0)
     }
+    fn read_first(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
+        let image = self.process.image.ok_or(Refusal::NoFile)?;
+        let file = first_file(cx, image)?.ok_or(Refusal::NoFile)?;
+        let mut to = Transfer::new(&cx.space, into);
+        let (at, me) = (&mut cx.at, &cx.me);
+        file.read(at, me, 0, &mut to, Until::default())
+            .map_err(|why| match why {
+                ReadEnd::File(why) => why.into(),
+                ReadEnd::Memory(why) => Early::from(StreamEnd::from(why)),
+            })?;
+        Ok(file.attr(at, me, Until::default())?.size)
+    }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
         let handed = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
@@ -496,6 +525,7 @@ impl<S: Sys> ToyThread<S> {
                     personality: TOY,
                     payload,
                     stdio,
+                    image: self.process.image,
                 },
             )
             .or(Err(Refusal::NoStart))?;
@@ -507,7 +537,8 @@ impl<S: Sys> ToyThread<S> {
     where
         <S::A as Arch>::Regs: ToyRegs,
     {
-        let roles = self.toy.roles(&mut cx.at, self.process.stdio.clone())?;
+        let ToyProcess { stdio, image } = &*self.process;
+        let roles = self.toy.roles(&mut cx.at, stdio.clone(), *image)?;
         let ready = cx.fork(roles, |regs| regs.answer(0))?;
         let family = &self.toy.family;
         let child = family.with(&mut cx.at, |_, at| {
@@ -522,6 +553,21 @@ impl<S: Sys> ToyThread<S> {
             child.end(&mut cx.at, Kill::Asked)
         }
     }
+}
+/// The toy has no paths. What it opens has a flat name, in the image's root folder.
+fn first_file<S: Sys>(cx: &mut Cx<'_, S>, image: ImageBytes) -> Result<Option<Node<S>>, FileEnd> {
+    let root = Node::root_of(image).map_err(|_| FileEnd::Damaged)?;
+    let (at, me, from) = (&mut cx.at, &cx.me, carrick_files::Mark::default());
+    let end = root.list(at, me, from, Until::default(), |at, one| match one.kind {
+        Kind::File => ControlFlow::Break(Bytes::<S>::new(at, one.name.bytes())),
+        Kind::Folder | Kind::Link | Kind::Special => ControlFlow::Continue(()),
+    })?;
+    let ControlFlow::Break(name) = end else {
+        return Ok(None);
+    };
+    let name = name?;
+    let name = Name::new(&name).map_err(|_| FileEnd::Damaged)?;
+    root.lookup(at, me, name, Until::default())
 }
 /// The toy's calls have numbers, and no declaration.
 #[expect(clippy::disallowed_methods, reason = "no call of Linux comes this way")]
@@ -561,6 +607,7 @@ where
             PASS => self.pass(cx),
             MEET => self.meet(cx),
             COUNT => range.and_then(|into| self.count(cx, into)),
+            READ_FIRST => range.and_then(|into| self.read_first(cx, into)),
             FORK => self.fork(cx),
             KILL => {
                 self.kill(cx);
@@ -589,6 +636,7 @@ where
 
 struct ToyProcess<S: Sys> {
     stdio: [Option<Ref<Stream<S>>>; 3],
+    image: Option<ImageBytes>,
 }
 impl<S: Sys> Pooled for ToyProcess<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

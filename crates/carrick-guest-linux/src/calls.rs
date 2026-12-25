@@ -12,8 +12,8 @@ use carrick_ladder::{
     hosted::{ROOM, Slow, boot_with, code, launch_as, linux_files, only_one_is_at, refused, stop},
 };
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase, Word,
-    X86_64, x86_64::*,
+    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase,
+    Word, X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -38,8 +38,11 @@ impl LinuxRegs for FakeRegs {
     type Extra = FakeExtra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
-    fn can() -> Option<Word> {
-        None
+    fn can() -> CpuCan {
+        CpuCan {
+            first: None,
+            second: None,
+        }
     }
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
@@ -519,6 +522,35 @@ fn an_unwritten_case_is_counted() {
         assert_eq!(answers, want, "what isn't written");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, unwritten.len() as u64);
+        stop(host)
+    })
+}
+
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
+/// those that nobody knows with them.
+#[test]
+fn another_operation_of_prctl_is_counted() {
+    alone("calls::another_operation_of_prctl_is_counted", || {
+        let mut host = boot();
+        const PDEATHSIG: u32 = 1;
+        const NAME: u32 = 15;
+        const NO_NEW_PRIVS: u32 = 38;
+        const SECCOMP: u32 = 21;
+        let others = [PDEATHSIG, NAME, NO_NEW_PRIVS, SECCOMP, 0, 1000, u32::MAX];
+        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        let written = [
+            (call(SYS_PRCTL, [3]), 1),
+            (call(SYS_PRCTL, [4, 0]), 0),
+            (call(SYS_PRCTL, [3]), 0),
+            (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
+        ];
+        let steps = [&others[..], &written.map(|(step, _)| step)].concat();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let mut want = vec![no(Errno::EINVAL); others.len()];
+        want.extend(written.map(|(_, answer)| answer));
+        assert_eq!(answers, want, "what `prctl` says");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, others.len() as u64, "gaps in carrick");
         stop(host)
     })
 }

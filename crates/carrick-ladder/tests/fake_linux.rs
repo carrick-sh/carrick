@@ -173,6 +173,8 @@ const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
 const PIPE2: u64 = 293;
 const PRLIMIT64: u64 = 302;
+const PRCTL: u64 = 157;
+const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
 /// The first two may write a core file, so they count when a thread takes them.
@@ -1000,7 +1002,8 @@ fn an_orphan_that_had_ended_is_heard() {
     })
 }
 /// SIGQUIT ends a process, and it may leave a core file: `RLIMIT_CORE`. Linux writes one and says so in the status, core(5), and
-/// we do neither. So that is counted. Nobody counts a process that may not leave one, or a signal that never does.
+/// we do neither. So that is counted. Nobody counts a process that may not leave one, by its limit or because it said so, or a
+/// signal that never does.
 #[test]
 fn a_core_that_nobody_writes_is_counted() {
     const NOWHERE: u64 = 8;
@@ -1009,11 +1012,12 @@ fn a_core_that_nobody_writes_is_counted() {
     let segv = Signal::SIGSEGV.get().into();
     alone("a_core_that_nobody_writes_is_counted", || {
         let mut one = OneByOne::new();
-        let got = [0, u64::MAX].map(|longest| {
+        let got = [(0, 1), (u64::MAX, 1), (u64::MAX, 0)].map(|(longest, may)| {
             let fault = (Step::Load(NOWHERE), segv);
             [sends(SIGQUIT), sends(SIGTERM), fault].map(|(ends, status)| {
                 let mut all = Family::new();
                 let child = all.here();
+                all.asks([PRCTL, 4, may], ().into());
                 all.0.push(ends);
                 all.ends();
                 let begins = all.here();
@@ -1025,7 +1029,7 @@ fn a_core_that_nobody_writes_is_counted() {
                 one.gaps_of(&all, begins)
             })
         });
-        assert_eq!(got, [[0, 0, 0], [1, 0, 1]], "cores were counted");
+        assert_eq!(got, [[0, 0, 0], [1, 0, 1], [0, 0, 0]], "cores were counted");
         stop(one.host)
     })
 }
@@ -1293,6 +1297,87 @@ fn a_pipe_says_that_a_child_is_another_program() {
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
     })
+}
+/// A process may have half a million descriptors, and `execve` and `close_range` can close them all. On the only CPU, everybody
+/// else has a turn in between, and a kill is heard. Here a child closes 304 of them. The first is one pipe's writing end, and
+/// that wakes its parent. The last is another's, and it's still open then.
+#[test]
+fn whoever_closes_many_gives_way() {
+    let ways = [[EXECVE, FAR, 0], [CLOSE_RANGE, 4, u32::MAX.into()]].map(closes_many);
+    alone("whoever_closes_many_gives_way", || {
+        let mut host = linux_with(1);
+        let each = ways.iter().flat_map(|way| [(way, false), (way, true)]);
+        for (job, (way, is_killed)) in (1..).zip(each) {
+            let mut slow = Slow::new(PAGE);
+            host.hold(FIRST);
+            launch_as(&mut host, LINUX, job, [0; 3], way);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            if is_killed {
+                kill(&mut host, job)
+            }
+            let turns = |host: &Host| host.counts()[Count::Switch as usize];
+            let before = turns(&host);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let end = if is_killed { KILLED } else { EXITED };
+            assert_eq!(slow.news.last(), Some(&(job, end)), "how the parent ended");
+            if is_killed {
+                // The kernel's own thread does the kill, then the child hears of it, and then the parent does. If the child
+                // went on, it would give way to its parent after the next stretch, and have one more.
+                assert_eq!(turns(&host) - before, 3, "turns after a kill")
+            }
+        }
+        stop(host)
+    })
+}
+/// The launch of a parent whose child makes this call, and has all of them. The parent comes to [`FIRST`] in the middle.
+/// Afterwards the child, or its new program, has none of them.
+fn closes_many(closes: [u64; 3]) -> Vec<u8> {
+    const CLOSES_ON_EXEC: u64 = 0o2_000_000;
+    const NEVER_WAITS: u64 = 0o4000;
+    const DUP_AND_MARK: u64 = 1030;
+    const GET_MARK: u64 = 1;
+    const LAST: u32 = 304;
+    let [reads, writes] = [LAST + 1, LAST + 2];
+    let (one, other, buffer) = (OWN + 16, OWN + 24, OWN + 32);
+    let has_none = |all: &mut Family| {
+        for fd in [4, LAST, writes] {
+            all.asks([FCNTL, fd.into(), GET_MARK], Errno::EBADF.into())
+        }
+        all.ends()
+    };
+    let mut second = Family::new();
+    let new = second.here();
+    has_none(&mut second);
+    let second = file(&[], &second.0, new.0);
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.asks(closes, ().into());
+    has_none(&mut all);
+    let begins = all.here();
+    all.pipes(one, CLOSES_ON_EXEC, [3, 4]);
+    let next = all.here();
+    let up = [FCNTL, with_a_third(0, 5), DUP_AND_MARK];
+    all.0.push(Step::Call(up));
+    all.back(next, LAST);
+    all.pipes(other, CLOSES_ON_EXEC | NEVER_WAITS, [reads, writes]);
+    all.forks(child, 2);
+    all.asks([CLOSE, 4, 0], ().into());
+    all.asks([CLOSE, writes.into(), 0], ().into());
+    all.moves(READ, [3, 100], buffer, bytes(0));
+    all.moves(READ, [reads, 100], buffer, Errno::EAGAIN.into());
+    all.comes_to(FIRST);
+    all.waits_for_a_good_one(2);
+    all.moves(READ, [reads, 100], buffer, bytes(0));
+    all.ends();
+    let first = file(b"/other\0", &all.0, begins.0);
+    let second = File {
+        path: c"/other",
+        ..File::unnamed(&second)
+    };
+    linux_files(Features::default(), &[File::unnamed(&first), second])
 }
 /// The end comes when nobody has a writing end any more, and a fork makes one more owner. The parent has closed its own, and
 /// reads what its child has left. Then it sleeps, because another child has that end too, and does nothing with it.
@@ -2553,6 +2638,16 @@ fn a_promise_is_for_one_mapping() {
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
+    // Reading is enough for that, as on a Linux that uses large pages by itself.
+    all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
+    all.maps(first, READ, 0, true);
+    all.maps(second, READ, 0, true);
+    opens_each(&mut all);
+    all.finds_at(PLACE.into(), 0);
+    all.allows(both, READ, true);
+    has_no_child(&mut all);
+    all.allows(both, WRITE, true);
+    has_no_child(&mut all);
     // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
     all.maps(both, WRITE, 0, true);
     has_no_child(&mut all);
@@ -2671,8 +2766,9 @@ fn a_new_program_has_its_own_heap() {
 /// Linux's rules for what may be promised to a program, as a plain list. Each entry is three eighths of all memory, so two of
 /// them fit and three don't.
 ///
-/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these. In 858,000 calls no answer was another
-/// one. A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
+/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these that only write. In 858,000 calls no
+/// answer was another one. Nor in 364,000 calls of 20,100 programs that also read, as long as Linux may use large pages by itself
+/// (`docs/linux.md`). A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
 #[derive(Default)]
 struct Promises([Option<Promised>; 8]);
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2773,7 +2869,7 @@ impl Promises {
     }
 }
 const MAY_WRITE: u32 = 3;
-/// Programs that map, unmap, protect and touch at random, and fork now and then. Each answer has to be the list's.
+/// Programs that map, unmap, protect, read and write at random, and fork now and then. Each answer has to be the list's.
 #[test]
 fn promises_are_kept_as_a_list_says() {
     const PROGRAMS: u32 = 150;
@@ -2790,7 +2886,7 @@ fn promises_are_kept_as_a_list_says() {
             let n = 1 + dice.below(4.min(8 - first));
             let may = [0, 1, MAY_WRITE][dice.below(3)];
             let here = Promises::place(first, n);
-            match dice.below(16) {
+            match dice.below(18) {
                 0..6 => {
                     let waived = dice.below(4) == 0;
                     let works = list.map(first, n, may, waived);
@@ -2812,7 +2908,12 @@ fn promises_are_kept_as_a_list_says() {
                 12 | 13 if list.0[first].is_some_and(|one| one.may == MAY_WRITE) => {
                     list.touch(first);
                     all.0.push(Step::Store(here[0].into(), 1));
-                    said.push(format!("touch {first}"))
+                    said.push(format!("write {first}"))
+                }
+                16 | 17 if list.0[first].is_some_and(|one| one.may != 0) => {
+                    list.touch(first);
+                    all.0.push(Step::Load(here[0].into()));
+                    said.push(format!("read {first}"))
                 }
                 14 | 15 if list.can_fork() => {
                     number += 1;

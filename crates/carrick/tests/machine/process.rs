@@ -1,7 +1,7 @@
 //! What the library does to the process that starts it. Each of these has a process of its own.
 use super::{output::*, *};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     env,
     io::{self, Read, Write},
     mem::MaybeUninit,
@@ -883,6 +883,52 @@ fn threads() -> Threads {
         info.assume_init()
     };
     info.pti_threadnum as usize
+}
+
+/// Other programs are started while images come and programs run. None of them gets a descriptor of ours, and each image is
+/// there when its program begins.
+#[test]
+fn an_embedder_starts_children_while_an_image_is_mapped() {
+    let Some(mut child) = again("an_embedder_starts_children_while_an_image_is_mapped") else {
+        here(|| {
+            let to_others = left_to_others();
+            let machine = machine();
+            let others = thread::spawn(move || {
+                for n in 0..1000 {
+                    assert_eq!(left_to_others(), to_others, "child {n}");
+                }
+            });
+            // So many that a new one comes most of the time, and that all of them fit in. Only the newest stay open here: the
+            // machine doesn't need the others' files any more, and a process on a Mac may have 256 files at first.
+            const IMAGES: usize = 500;
+            const OPEN: usize = 16;
+            let mut images = VecDeque::new();
+            for n in 1.. {
+                if others.is_finished() {
+                    break;
+                }
+                if n as usize <= IMAGES {
+                    let [new, _] = carrick_bare::zeros(2 << 20);
+                    images.push_front(Arc::new(new));
+                    images.truncate(OPEN);
+                }
+                // Every second program has the newest, so that its image isn't mapped yet. The others share those that are open.
+                let which = if n % 2 == 1 {
+                    0
+                } else {
+                    n as usize % images.len()
+                };
+                let program = machine.run(LaunchSpec {
+                    image: Some(images[which].clone()),
+                    ..script().loaded(n).ended(n).end()
+                });
+                assert_eq!(program.unwrap().wait().unwrap(), DONE);
+            }
+            others.join().unwrap();
+            machine.shutdown(Duration::ZERO).unwrap();
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
 }
 
 /// Not while a machine is there, and not after it.

@@ -133,9 +133,18 @@ carrick_wire::mistakes! {
     /// A case stands on the list of those that must pass, and on that of a slice that hasn't begun.
     ACaseIsOnBothLists => ["carrick-ladder early::what_must_pass_isnt_only_recorded"
         says "these must pass, and are only recorded"];
+    /// The parts in which GitHub asks Linux aren't all cases, so nobody asks about some.
+    ThePartsLeaveOneOut => ["carrick-ladder part::tests::the_parts_are_all_cases"
+        says "in 1 parts"];
+    /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
+    ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
+        says "renamed"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
+    /// A case waits for a later slice, and that one never hears of it.
+    NobodyAsksForItAgain => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
+        says "`openempty` waited for slice 4"];
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
@@ -211,7 +220,7 @@ carrick_wire::mistakes! {
     AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
         says "hello lacks nothing"];
     /// Whoever builds carrick into a program of their own gets a kernel with their flags. `build.rs` of `carrick-linux` makes
-    /// it, and has this mistake and the next five.
+    /// it, and has this mistake and the next seven.
     TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
     /// And one with the profile from their Cargo config file, where a number may wrap without a word.
     TheirProfileGetsIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
@@ -222,6 +231,10 @@ carrick_wire::mistakes! {
     NobodyWatchesTheKernelsFiles => ["carrick-ladder a_changed_kernel_is_built_again" says "an old kernel"];
     /// Cargo looks for every crate that our tests use before it builds the kernel, which needs none of them.
     TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
+    /// A `.DS_Store` beside our crates is taken for one of them, and then nothing can be built.
+    EveryNameIsACrate => ["carrick-ladder what_isnt_a_crate_is_left_alone" says "a stray file stops the build"];
+    /// Somebody's folder has an accent that follows its letter, and Rust's way to write that isn't TOML's.
+    RustWritesTheFolder => ["carrick-ladder somebody_elses_crate" says "TOML parse error"];
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];

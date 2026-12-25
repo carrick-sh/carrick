@@ -1,5 +1,7 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A container's program begins at the root, whatever the image says.
+    TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
     LeftOverPasses => ["carrick-linux-abi a_file_with_something_left_over_is_refused"
         says "`read` has looked at each"];
@@ -90,11 +92,11 @@ carrick_wire::mistakes! {
     ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
     /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
     AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
-    /// A program can hold SIGKILL back, or have it handled.
+    /// A program can hold SIGKILL back, or have it handled. The programs of the manual pages notice it too, but `kill` is the
+    /// first of them and never ends then. That says nothing about the reason, and takes a minute.
     AnySignalCanBeHeldBack => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
-        "carrick-ladder an_action_is_remembered" says "carrick's answers to",
-        "carrick-ladder programs_from_the_manuals" says "rt_sigaction: not as on Linux"];
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
     /// `SIG_BLOCK` forgets which signals were held back before.
     ABlockForgetsTheOthers => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
@@ -117,4 +119,11 @@ carrick_wire::mistakes! {
     NoProgramHeaders => [
         "carrick-linux-abi a_program_can_read_its_first_stack" says "where its headers are",
         "carrick-ladder the_first_stack_is_linuxs" says "what carrick says for AuxKey(3)"];
+    /// An arm64 program that looks for a register that Linux keeps to itself finds 0 there.
+    EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
+    /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
+    TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
+    /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
+    /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
+    TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
 }

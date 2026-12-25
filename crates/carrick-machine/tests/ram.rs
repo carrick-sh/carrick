@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io,
     io::Write,
+    os::fd::AsRawFd,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering::SeqCst},
 };
@@ -116,9 +117,10 @@ fn file_of(byte: u8, len: usize) -> File {
     static MADE: AtomicU32 = AtomicU32::new(0);
     let name = [std::process::id(), MADE.fetch_add(1, SeqCst)].map(|n| n.to_string());
     let path = std::env::temp_dir().join(format!("carrick-image-{}", name.join("-")));
-    let mut file = File::create_new(&path).unwrap();
+    let mut open = File::options();
+    let open = open.read(true).write(true).create_new(true);
+    let mut file = open.open(&path).unwrap();
     file.write_all(&vec![byte; len]).unwrap();
-    let file = File::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     file
 }
@@ -135,19 +137,22 @@ fn byte(host: NonNull<u8>, at: usize) -> u8 {
 
 #[test]
 fn an_image_is_mapped_whole() {
-    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     assert_eq!(len, BLOCK);
     assert_eq!(byte(host, len as usize - 1), 7);
     for len in [0, 4096] {
-        assert!(matches!(ImageFile::open(file(len)), Err(MapError::Host(_))));
+        assert!(matches!(
+            ImageFile::open(&file(len)),
+            Err(MapError::NotWhole)
+        ));
     }
 }
 
 /// HVF takes only memory that could be made writable, although nobody ever does.
 #[test]
 fn an_image_is_memory_that_hvf_accepts() {
-    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     let protect = |how| {
         // SAFETY: the mapping is ours, and nothing writes it meanwhile.
@@ -158,11 +163,106 @@ fn an_image_is_memory_that_hvf_accepts() {
     assert_eq!(protect(libc::PROT_READ), 0, "{}", why());
 }
 
+/// All programs of an image have the same pages. So nobody may write there, and this process can't by mistake either.
+#[test]
+fn an_image_takes_no_write() {
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
+    let (host, _) = image.mapping();
+    let zeros = File::open("/dev/zero").unwrap();
+    // SAFETY: the system writes there or refuses, and it's all ours.
+    let wrote = unsafe { libc::read(zeros.as_raw_fd(), host.as_ptr().cast(), 1) };
+    let why = io::Error::last_os_error();
+    assert_eq!((wrote, byte(host, 0)), (-1, 7), "somebody wrote into it");
+    assert_eq!(why.raw_os_error(), Some(libc::EFAULT));
+}
+
+/// Reads one byte of an image in a child. So if the system ends whoever reads there, that's only the child.
+fn read_in_a_child(host: NonNull<u8>, at: usize) -> libc::c_int {
+    // SAFETY: the child reads one byte and leaves, which is allowed after a fork from a process with several threads.
+    let child = unsafe {
+        match libc::fork() {
+            0 => libc::_exit(byte(host, at).into()),
+            child => child,
+        }
+    };
+    assert!(child > 0, "{}", io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    status
+}
+
+/// It's why nobody may shorten the file while it's mapped: the next one who reads what has gone is ended, whoever that is.
+/// Deleting it does nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn whoever_reads_an_image_that_was_cut_short_is_ended() {
+    let all = file(BLOCK as usize);
+    let image = ImageFile::open(&all).unwrap();
+    let (host, _) = image.mapping();
+    let status = read_in_a_child(host, 0);
+    assert!(libc::WIFEXITED(status), "the file has lost only its name");
+    assert_eq!(libc::WEXITSTATUS(status), 7);
+    all.set_len(0).unwrap();
+    let status = read_in_a_child(host, 0);
+    assert!(
+        libc::WIFSIGNALED(status),
+        "the image was a copy of the file"
+    );
+    assert_eq!(libc::WTERMSIG(status), libc::SIGBUS);
+}
+
+/// A Mac needn't end the reader. macOS 27.0.1 goes on giving out the old bytes, also of a page that wasn't in its memory when
+/// the file was cut. Nobody promises that, so SIGBUS is right here too, and an embedder can't rely on either. But nobody ever
+/// reads a byte that wasn't in the file.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_image_that_was_cut_short_has_its_old_bytes_or_ends_the_reader() {
+    let size = BLOCK as usize;
+    for (what, all, read_before) in [
+        ("in memory, and read before", file(size), true),
+        ("in memory", file(size), false),
+        ("on the disk", file_on_the_disk(size), false),
+    ] {
+        let image = ImageFile::open(&all).unwrap();
+        let (host, _) = image.mapping();
+        if read_before {
+            let status = read_in_a_child(host, 0);
+            assert!(libc::WIFEXITED(status), "the file has lost only its name");
+            assert_eq!(libc::WEXITSTATUS(status), 7);
+        }
+        all.set_len(0).unwrap();
+        for at in [0, size - 1] {
+            let status = read_in_a_child(host, at);
+            let old = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7;
+            let ended = libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGBUS;
+            assert!(old || ended, "{what}, byte {at}: status {status:#x}");
+        }
+    }
+}
+/// The same as `file`, but the system is asked to keep nothing of it in memory: `F_NOCACHE` in fcntl(2). Each write is one whole
+/// page, from the beginning of a page here, so that the system needs no copy of its own.
+#[cfg(target_os = "macos")]
+fn file_on_the_disk(len: usize) -> File {
+    const PAGE: usize = 16 << 10;
+    #[repr(align(16384))]
+    struct Page([u8; PAGE]);
+    let mut all = file(0);
+    // SAFETY: changes only how this file is written.
+    let asked = unsafe { libc::fcntl(all.as_raw_fd(), libc::F_NOCACHE, 1) };
+    assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+    let page = Page([7; PAGE]);
+    for _ in 0..len / PAGE {
+        all.write_all(&page.0).unwrap();
+    }
+    all
+}
+
 /// However many machines map an image, the host holds it once.
 #[cfg(target_os = "linux")]
 #[test]
 fn reading_an_image_copies_nothing() {
-    let image = ImageFile::open(file(BLOCK as usize)).unwrap();
+    let image = ImageFile::open(&file(BLOCK as usize)).unwrap();
     let (host, len) = image.mapping();
     for at in (0..len as usize).step_by(4096) {
         assert_eq!(byte(host, at), 7);
@@ -184,7 +284,7 @@ fn images_follow_ram_without_gaps() {
     let images = Images::after(3 * BLOCK, 1 << 48).unwrap();
     let end = BASE + 3 * BLOCK;
     assert_eq!((images.base(), images.room()), (Gpa(end), 16 << 30));
-    let open = |blocks: u64| ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+    let open = |blocks: u64| ImageFile::open(&file((blocks * BLOCK) as usize)).unwrap();
     let add = |blocks, want| {
         images.add(open(blocks), |at, image, before| {
             assert_eq!((at, before), want);
@@ -207,7 +307,7 @@ fn a_soft_cpu_looks_into_the_images() {
     let start = BASE + 2 * BLOCK;
     let look = |at, len| images.bytes(Gpa(at), len);
     let add = |byte, blocks: u64| {
-        let image = ImageFile::open(file_of(byte, (blocks * BLOCK) as usize)).unwrap();
+        let image = ImageFile::open(&file_of(byte, (blocks * BLOCK) as usize)).unwrap();
         images.add(image, |_, _, _| Ok(())).unwrap()
     };
     assert_eq!(look(start, 1), None, "nothing is mapped yet");
@@ -279,14 +379,14 @@ fn ram_and_images_stay_within_reach() {
 
     let images = Images::after(2 * BLOCK, end + 3 * BLOCK).unwrap();
     let add = |blocks: u64| {
-        let image = ImageFile::open(file((blocks * BLOCK) as usize)).unwrap();
+        let image = ImageFile::open(&file((blocks * BLOCK) as usize)).unwrap();
         images.add(image, |_, _, _| Ok(()))
     };
-    assert!(matches!(add(4), Err(MapError::NoRoom)));
+    assert!(matches!(add(4), Err(MapError::NoRoom { .. })));
     assert_eq!(add(2).unwrap(), Gpa(end));
-    assert!(matches!(add(2), Err(MapError::NoRoom)));
+    assert!(matches!(add(2), Err(MapError::NoRoom { .. })));
     assert_eq!(add(1).unwrap(), Gpa(end + 2 * BLOCK));
-    assert!(matches!(add(1), Err(MapError::NoRoom)));
+    assert!(matches!(add(1), Err(MapError::NoRoom { .. })));
 }
 
 #[cfg(unix)]
@@ -303,7 +403,7 @@ fn ram_and_image_are_unmapped_on_drop() {
                     libc::_exit(4);
                 };
                 let (ram_host, _) = ram.mapping();
-                let Ok(image) = ImageFile::open(image_file) else {
+                let Ok(image) = ImageFile::open(&image_file) else {
                     libc::_exit(5);
                 };
                 let (img_host, _) = image.mapping();

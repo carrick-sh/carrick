@@ -654,3 +654,36 @@ pub fn stop_and_go(child: u64) {
     let millisecond = [0u64, 1_000_000];
     must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
 }
+
+/// A child does this. It has no children itself, whatever this program has, so that a wait for any child asks about its own.
+#[track_caller]
+pub fn without_children(does: fn()) {
+    let child = fork();
+    if child == 0 {
+        does();
+        exit(0)
+    }
+    ended(child, 0)
+}
+
+pub const CLONE_VFORK: u64 = 0x4000;
+pub const CLONE_SETTLS: u64 = 0x8_0000;
+/// What this thread has in its thread register: which one that is depends on the CPU.
+#[track_caller]
+pub fn tls() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const ARCH_PRCTL: u64 = 158;
+        const ARCH_GET_FS: u64 = 0x1003;
+        let mut fs = 0u64;
+        must(call(ARCH_PRCTL, [ARCH_GET_FS, &raw mut fs as u64]));
+        fs
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let tls;
+        // SAFETY: that only reads the register.
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls) };
+        tls
+    }
+}

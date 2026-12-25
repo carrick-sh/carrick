@@ -2,6 +2,15 @@
 carrick_wire::mistakes! {
     /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
     WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
+    /// The host names a place where no image can be, and the kernel reads there. That may be another program's memory.
+    AnImageLiesAnywhere => ["carrick-ladder an_image_is_in_its_area" says "an image that is in RAM",
+        "carrick-ladder a_launch_with_an_image_in_ram_stops_the_kernel" says "passes, and should stop"];
+    /// Two files of two images have the same numbers, and a program that compares them takes them for one file.
+    AllImagesAreOne => ["carrick-ladder each_image_has_another_number" says "one for each block of 2 MiB"];
+    /// A damaged image says that a file is longer than it is, and a program reads what comes after that.
+    APieceEndsAnywhere => ["carrick-ladder a_piece_ends_with_its_image" says "the file's bytes"];
+    /// A program maps more pages than its file has, and gets those of the next file.
+    AFileGoesOnForEver => ["carrick-ladder a_piece_ends_with_its_image" says "page 514 of 514"];
     /// Whoever walks from object to object goes on after one of another pool, on that one's list.
     WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
         says "it went on from there"];
@@ -151,6 +160,10 @@ carrick_wire::mistakes! {
     /// Nobody can say of a mapping whether a page of it has ever been touched.
     ATouchLeavesNoTrace => ["carrick-ladder rows::alike_neighbours_are_one" says "one that is in use",
         "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
+    /// Only a write counts as a touch, and nobody hears of one behind a read.
+    AReadLeavesNoTrace => ["carrick-ladder rows::alike_neighbours_are_one" says "one that is in use",
+        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended",
+        "carrick-ladder promises_are_kept_as_a_list_says" says "one of these has another answer"];
     /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
     ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
             says "there was always a page here",
@@ -228,6 +241,19 @@ carrick_wire::mistakes! {
         says "a range is in the user half"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
+    /// A change of rights goes from the first page table down to the last for each page, and not once for 64 neighbours. A fork
+    /// does that for all that its program has.
+    EachPageGoesDownItself => ["carrick-ladder a_fork_goes_down_once_for_a_turn"
+        says "looks at frames for 2 MiB more"];
+    /// A page is where the name of a page table should be, and whoever comes by takes that for "no table here". So a fork leaves
+    /// what lies below as it was, and the look at every entry after it doesn't see that either. And a space that ends keeps the
+    /// table that was there.
+    APageAmongTablesIsPassedOver => [
+        "carrick-ladder a_change_of_rights_stops_at_a_page_among_tables" says "went past a page",
+        "carrick-ladder a_forks_own_check_stops_at_a_page_among_tables" says "went past a page",
+        "carrick-ladder a_touch_stops_at_a_page_among_tables"
+            says "a table takes the place of another",
+        "carrick-ladder the_end_of_a_space_stops_at_a_page_among_tables" says "went past a page"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
     /// A block has its frame, and only then there is no memory for its place in the list. So the frame goes back, and nobody

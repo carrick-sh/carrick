@@ -342,8 +342,22 @@ fn has_to_be_process_1() {
     }
 }
 
+/// Without one of these calls somebody here would never end, and process 1 would wait for ever. So it asks before anybody is there.
+fn tries_its_calls() {
+    const ENOSYS: i64 = -38;
+    // Process 1 leads a group, so it can't begin a session: setsid(2).
+    let answers = [(KILL, kill(1, 0)), (SETSID, call(SETSID, []))];
+    for (number, answer) in answers {
+        if answer == ENOSYS {
+            say(b"nobody here ends without call ", number as i64);
+            exit(1)
+        }
+    }
+}
+
 extern "C" fn main(_: *const u64) -> ! {
     has_to_be_process_1();
+    tries_its_calls();
     leaves_no_core();
     let quiet = &Quiet::new();
     two_groups(quiet);

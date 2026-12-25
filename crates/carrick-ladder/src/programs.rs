@@ -37,6 +37,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Mprotect,
     Call::Getrandom,
     Call::ArchPrctl,
+    Call::Prctl,
     Call::RtSigaction,
     Call::RtSigprocmask,
     Call::RtSigpending,
@@ -221,6 +222,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_counts",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_image",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
@@ -308,6 +313,7 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
     linux("kill"),
@@ -507,8 +513,7 @@ pub struct Timed {
     /// Its one argument. A program without one always does the same.
     pub rounds: Option<Rounds>,
 }
-/// Two of slice 1, and then those of slice 2 that carrick can run so far. In Docker each of them has to take a second at
-/// least, on every machine that we time.
+/// Two of slice 1, and three of slice 2. In Docker each of them has to take a second at least, on every machine that we time.
 pub const TIMED: &[Timed] = &[
     Timed {
         program: "calls",
@@ -531,8 +536,8 @@ pub const TIMED: &[Timed] = &[
         rounds: Some(Rounds(100)),
     },
 ];
-/// Slice 2 can't close before these are timed too, and here is what each still lacks. `tests/ladder.rs` notices once one lacks
-/// nothing any more: then it moves up to [`TIMED`].
+/// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are
+/// timed too. `tests/ladder.rs` notices once one lacks nothing any more: then it moves up to [`TIMED`]. Slice 2 has none left.
 pub const NOT_TIMED_YET: &[(&str, &str)] = &[];
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
@@ -688,6 +693,10 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case {
+        brings: &["dumpable"],
+        ..Case::plain("dumpable")
+    },
     Case::plain("getppid"),
     Case::plain("getrandom"),
     Case::plain("kill"),
@@ -807,10 +816,7 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
 }
 /// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
 /// takes the case off here.
-const DOES_WITHOUT: &[(&str, u64)] = &[
-    // `prctl`: `programs/mprotect.rs` has the reason.
-    ("mprotect", 1),
-];
+const DOES_WITHOUT: &[(&str, u64)] = &[];
 /// How many calls that nobody has written this case can make, and still say what it says on Linux.
 pub fn does_without(case: &Case) -> u64 {
     let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);
@@ -821,13 +827,6 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     list.iter().any(its)
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
-    // They ask `prctl` that no core file be written, and go on without an answer. That call comes next, still in slice 2. Until
-    // then `tests/children.rs` compares them with Linux.
-    ("signals", Lacks::Everywhere),
-    // In a child they say that they have to be process 1, and end.
-    ("packs", Lacks::As(Form::First)),
-    ("strikes", Lacks::As(Form::First)),
-    ("targets", Lacks::As(Form::First)),
     ("waits", Lacks::Everywhere),
     // In a child it says that it has to be process 1, and ends.
     ("regroup", Lacks::As(Form::First)),

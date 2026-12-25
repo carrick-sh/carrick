@@ -250,6 +250,71 @@ pub fn restricted_probes() -> &'static [Probe] {
     ]
 }
 
+/// How many bytes each of the [`odd_code`]s has for itself.
+pub const ODD_SLOT: usize = 8;
+/// What `MRS`, `MSR`, `SYS`, `SYSL`, the hints and the barriers have in common (Arm, "System instruction class encoding
+/// overview"). The other bits are the 17 that say which, and the register.
+const SYSTEM: u32 = 0xd500_0000;
+const SYSTEM_WHICH: usize = 1 << 17;
+/// Apple's own have these numbers, which are undefined in the architecture.
+const APPLE: u32 = 0x0020_0000;
+const APPLE_ALL: usize = 0x2000;
+/// `SVC`, `HVC`, `SMC`, `BRK`, `HLT`, `DCPS1` to `DCPS3`, and what is undefined between them.
+const EXCEPTIONS: u32 = 0xd400_0000;
+const EXCEPTIONS_ALL: usize = 8 * 32;
+/// `HVC` with the first two would be a call to the host, if a program could make it.
+const NUMBERS: [u32; 3] = [0, 1, 0xffff];
+/// `ERET`, `ERETAA`, `ERETAB` and `DRPS`, then `LD64B`, `ST64B`, `ST64BV` and `ST64BV0`.
+const OTHERS: [u32; 8] = [
+    0xd69f_03e0,
+    0xd69f_0bff,
+    0xd69f_0fff,
+    0xd6bf_03e0,
+    0xf83f_d020,
+    0xf83f_9020,
+    0xf820_b020,
+    0xf820_a020,
+];
+/// How many [`odd_code`]s there are.
+pub const ODD_COUNT: usize =
+    2 * SYSTEM_WHICH + APPLE_ALL + NUMBERS.len() * EXCEPTIONS_ALL + OTHERS.len();
+/// One instruction that asks for something of the kernel's or of the host's, or for something that few CPUs have. A call
+/// follows it. Says how long both are.
+///
+/// They are the whole group of system instructions, with `X0` and with `XZR`, all numbers that Apple has for its own, all
+/// that raise an exception, and [`OTHERS`].
+pub fn odd_code(n: usize, slot: &mut [u8; ODD_SLOT]) -> usize {
+    let word = odd_word(n);
+    let call = 0xd400_0001u32;
+    let code = u64::from(call) << 32 | u64::from(word);
+    slot.copy_from_slice(carrick_wire::bytes_of(&code));
+    ODD_SLOT
+}
+/// Whether an [`odd_code`] is `MRS` or `MSR` with a register that no program may use. The register's number says so: `op1`
+/// is 3 for all that EL0 may ever have (Arm, "op0==0b10" and "op0==0b11" in "System register encoding").
+pub fn odd_is_the_kernels(n: usize) -> bool {
+    let word = odd_word(n);
+    let names_a_register = word & 0xffd0_0000 == SYSTEM | 1 << 20;
+    let op1 = word >> 16 & 7;
+    names_a_register && op1 != 3
+}
+fn odd_word(mut n: usize) -> u32 {
+    if n < 2 * SYSTEM_WHICH {
+        let register = if n & 1 == 0 { 0 } else { 31 };
+        return SYSTEM | (n as u32 >> 1) << 5 | register;
+    }
+    n -= 2 * SYSTEM_WHICH;
+    if n < APPLE_ALL {
+        return APPLE + n as u32;
+    }
+    n -= APPLE_ALL;
+    if n < NUMBERS.len() * EXCEPTIONS_ALL {
+        let (which, number) = (n as u32 % 256, NUMBERS[n / EXCEPTIONS_ALL]);
+        return EXCEPTIONS | (which >> 5) << 21 | number << 5 | which & 31;
+    }
+    OTHERS[n - NUMBERS.len() * EXCEPTIONS_ALL]
+}
+
 /// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap.
 pub const PROBE_FLAGS_MASK: u64 = !0;
 
