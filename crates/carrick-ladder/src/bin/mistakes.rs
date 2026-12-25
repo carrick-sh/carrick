@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
         left_to_nobody, listed, run_built, test_uses_vm, watch,
     };
+    use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -71,8 +72,13 @@ fn main() -> ExitCode {
         .collect();
     let mut wrong = forgotten(&have_a_list, &all);
     wrong.append(&mut misplaced(LANES, &all));
+    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
+    let steps = steps.expect("what CI does");
+    wrong.append(&mut left_to_nobody(&all, &steps));
+    let tests = tests_in(&root).expect("our own tests");
+    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
+    wrong.append(&mut missing_somewhere(&tests, &all));
 
-    let everything = all.clone();
     let asked = env::args().nth(1);
     let lane = LANES
         .iter()
@@ -200,9 +206,6 @@ fn main() -> ExitCode {
     let wall = started.elapsed();
 
     report.errors.append(&mut wrong);
-    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
-    let steps = steps.expect("what CI does");
-    report.errors.extend(left_to_nobody(&everything, &steps));
 
     let mut slowest = report.took.clone();
     slowest.sort_by(|a, b| b.wall.cmp(&a.wall).then_with(|| a.name.cmp(b.name)));
