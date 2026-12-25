@@ -408,6 +408,9 @@ impl<S: Sys> ThreadRole<S> for Its<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
+    fn load(&self, cx: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+        load(cx, &self.process)
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         let answer = match call {

@@ -63,6 +63,8 @@ carrick_wire::mistakes! {
         "carrick-kernel model::execs::one::a_kill_at_any_time" says "what is out",
         "carrick-ladder a_program_changes_2000_times" says "frames, pieces and stacks that are out",
         "carrick-ladder an_old_space_waits_for_every_cpu" says "the old space never went",
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+            says "what a process has after 1000 children, on 1 CPUs (exec)",
         "carrick-ladder nothing_is_left_of_two_thousand_old_programs" says "often: not as on Linux"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"

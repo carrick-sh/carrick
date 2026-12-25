@@ -187,14 +187,6 @@ impl Personality<Machine> for Exec {
             thread: as_dyn!(thread, dyn ThreadRole<Machine>),
         })
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        if Execs::read(&what.payload).0 == Execs::KeepsItsCpu {
-            STEP.store(1, Release);
-            spin_until(|| STEP.load(Acquire) == 2);
-            return Err(StartError::BadProgram);
-        }
-        load_code(cx, toy!("toy_keeps"))
-    }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         Ok(())
     }
@@ -331,6 +323,14 @@ impl Pooled for ExecThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for ExecThread {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+        if self.does == Execs::KeepsItsCpu {
+            STEP.store(1, Release);
+            spin_until(|| STEP.load(Acquire) == 2);
+            return Err(StartError::BadProgram);
+        }
+        load_code(cx, toy!("toy_keeps"))
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         match cx.regs().call() {
             [PASS, ..] => {}
