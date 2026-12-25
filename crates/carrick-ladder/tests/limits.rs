@@ -152,7 +152,7 @@ fn our_own_workflow_lacks_nothing() {
 
 /// Here it has no machine, and says what it asks cargo for, one word on each line.
 fn asked_by(part: &str) -> Option<Vec<String>> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits/no-cargo");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
     let path = env::var("PATH").expect("where programs are");
     let mut sh = Command::new("sh");
     sh.arg(root().join("scripts/checks.sh")).arg(part);
