@@ -3,12 +3,18 @@
 #[expect(dead_code, reason = "the test of the memory uses the rest of it")]
 mod registry;
 
+/// Reads a packed file, as the tests of the packer do.
+#[path = "../../../carrick-linux/tests/reader/mod.rs"]
+#[expect(dead_code, reason = "the packer's tests use the rest of it")]
+mod reader;
+
 mod archive;
 mod docker;
 mod hostile;
 mod kill;
 mod locks;
 mod other;
+mod packed;
 mod pull;
 mod random;
 mod real;

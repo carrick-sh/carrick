@@ -42,6 +42,10 @@ impl TreePath {
             Err(PackError::BadPath(path.0))
         }
     }
+    /// All of it, as it was given.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
     pub(crate) fn root() -> TreePath {
         TreePath(b"/".into())
     }
@@ -277,6 +281,11 @@ impl<'a> Packer<'a> {
     pub fn write(self, into: &mut File) -> Result<(), PackError> {
         self.write_up_to(image::MOST, into)
     }
+    /// The same, but the file may only have so many bytes. No machine takes more than 16 GiB, whatever `most` says. If it
+    /// gets larger, that's [`PackError::TooLarge`]. So whoever packs an image of a stranger keeps some room on the disk.
+    pub fn write_up_to(self, most: u64, into: &mut File) -> Result<(), PackError> {
+        self.pack(most.min(image::MOST), into)
+    }
 
     fn node(&self, id: Id) -> Option<&Node> {
         self.nodes.get(id.0)
@@ -386,8 +395,8 @@ impl<'a> Packer<'a> {
         Ok(())
     }
 
-    /// `most` is how long the file may get, in whole blocks.
-    fn write_up_to(mut self, most: u64, into: &mut File) -> Result<(), PackError> {
+    /// `most` is how long the file may get. It always has whole blocks.
+    fn pack(mut self, most: u64, into: &mut File) -> Result<(), PackError> {
         self.add_ours()?;
         let mut contents = mem::take(&mut self.contents);
         if wrong!(ContentsComeByName) {
@@ -429,7 +438,8 @@ impl<'a> Packer<'a> {
             }
         }
         rows.sizes.data = next.saturating_sub(start);
-        let head = PackedHead::new(rows.sizes).ok_or_else(too_large)?;
+        let head = PackedHead::new(rows.sizes).filter(|head| head.file_len() <= most);
+        let head = head.ok_or_else(too_large)?;
         self.write_tables(&head, &rows, into)
             .map_err(PackError::Write)
     }
@@ -620,7 +630,8 @@ pub enum PackError {
     NotAFile(TreePath),
     /// This link has to lead somewhere: 1 to 4,095 bytes, none of them zero.
     BadLink(TreePath),
-    /// With this file, the image gets larger than any machine can map: 16 GiB. The root stands for the names alone.
+    /// With this file, the image gets larger than any machine can map, which is 16 GiB, or larger than you allow. The root
+    /// stands for the names alone.
     TooLarge(TreePath),
     /// The bytes of this file didn't come.
     Contents {
@@ -653,7 +664,7 @@ impl fmt::Display for PackError {
             PackError::AlreadyThere(at) => write!(f, "{at} is there already"),
             PackError::NotAFile(at) => write!(f, "{at} is no file that can have another name"),
             PackError::BadLink(at) => write!(f, "the link {at} can't lead anywhere"),
-            PackError::TooLarge(at) => write!(f, "with {at}, the image is too large to be mapped"),
+            PackError::TooLarge(at) => write!(f, "with {at}, the image is too large"),
             PackError::Contents { at, why } => write!(f, "couldn't get what is in {at}: {why}"),
             PackError::Unfit(path) => {
                 write!(f, "{} is no file, folder or link", path.display())
@@ -719,9 +730,6 @@ mod tests {
             assert!(which, "nobody saw that it is too large: {why}");
         }
         let why = write(1000, true).expect_err("there is no room");
-        assert_eq!(
-            why.to_string(),
-            "with /second, the image is too large to be mapped"
-        );
+        assert_eq!(why.to_string(), "with /second, the image is too large");
     }
 }

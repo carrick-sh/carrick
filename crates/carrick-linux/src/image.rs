@@ -1,5 +1,5 @@
 //! A packed image, ready for a machine.
-use crate::{About, Contents, PackError, Packer, TreePath};
+use crate::{About, Contents, PackError, Packer, Settings, TreePath};
 use carrick_linux_abi::{Gid, Mode, Uid};
 use carrick_wire::{
     Cursor, WallTime,
@@ -26,6 +26,8 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Image {
     file: Arc<File>,
+    /// Most have none, and those of a store have some.
+    settings: Option<Arc<Settings>>,
 }
 impl Image {
     /// Packs a folder of the host, and all that is in it.
@@ -88,7 +90,7 @@ impl Image {
     pub fn of(packer: Packer<'_>) -> Result<Image, PackError> {
         let mut file = nameless().map_err(PackError::Write)?;
         packer.write(&mut file)?;
-        Ok(Image { file: file.into() })
+        Ok(Image::without_settings(file))
     }
     /// A file that was [packed](Packer::write) before. Its head is looked at here. All else in it is checked as a program
     /// comes to it, which hears of an I/O error if something is wrong there.
@@ -110,7 +112,32 @@ impl Image {
         {
             return Err(PackError::BadImage(why));
         }
-        Ok(Image { file: file.into() })
+        Ok(Image::without_settings(file))
+    }
+    fn without_settings(file: File) -> Image {
+        Image {
+            file: file.into(),
+            settings: None,
+        }
+    }
+    /// The same files, and how to start their program. They aren't in the packed file.
+    #[must_use]
+    pub fn with_settings(self, settings: Settings) -> Image {
+        Image {
+            settings: Some(settings.into()),
+            ..self
+        }
+    }
+    /// How the image wants its own program to be started. [`Container::new`](crate::Container::new) does it that way.
+    pub fn settings(&self) -> &Settings {
+        const NOTHING: &Settings = &Settings {
+            entry_point: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            folder: Vec::new(),
+            user: Vec::new(),
+        };
+        self.settings.as_deref().unwrap_or(NOTHING)
     }
     /// The packed file. A copy of it can be [opened](Image::open) another time.
     pub fn file(&self) -> &File {

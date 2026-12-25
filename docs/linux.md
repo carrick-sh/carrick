@@ -146,8 +146,9 @@ code yet:
 
 ## Container images
 
-`carrick-oci` pulls an image from a registry, keeps it, and says which files are in it. **Carrick
-can't start a program from an image yet.**
+`carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
+can map. It also takes along what the image says about how to start its program. **Carrick can't start
+a program from an image yet.**
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -207,7 +208,25 @@ What else is refused, with an error that names the layer:
 - **Sparse files,** which leave out their holes. Docker refuses them too.
 - **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
   than 1 GiB, is refused, unless you say otherwise in `TreeLimits`. The work with the names
-  counts there, and not only their memory.
+  counts there, and not only their memory. These limits are for whoever packs. If an image is
+  packed already, only the size of its packed file counts: 16 GiB, or less if you say so.
+
+### How an image's program is started
+
+`Container::new(image)` takes this from the image, and you can change each field before
+`launch()`:
+
+| What | With carrick | With `docker run` |
+|---|---|---|
+| The program and its arguments | The image's entry point, and behind it the image's command. `command(...)` replaces only the second | The same |
+| Its variables | `PATH`, `HOSTNAME`, then those of the image, then `HOME`. The image's own win over the first two, and `HOME` is only added if the image has none. What you add wins over all of them, and a name without a `=` takes a variable away | The same order, by the code of Docker 28.0.4 and runc 1.3.0. Debian 13 and Alpine 3.22 bring only `PATH`, and show it for the first two and the last. What you add with `-e` comes before what only the image has. `HOME` is always there |
+| `HOSTNAME` | Always `carrick`, as `uname` says | The container's own name |
+| `HOME` if nobody says another | Always `/root`, because only root can run a program. An empty `HOME=` counts as none | What `/etc/passwd` says of the user. An empty one counts as none too, by runc's code |
+| The folder that it begins in | The image's, or `/`. If the image has no such folder, the program won't start | The same, but Docker makes a folder that is missing |
+| Its user | **Only root.** If the image names another one, `launch()` refuses it, and says so. `as_root()` says that root is fine: then the program may do more in its container than the image's author had in mind | The image's |
+
+An image can also name the signal that ends its program, folders that outlive the container, and ports.
+Carrick doesn't look at these.
 
 ## Features that you can switch off
 
@@ -248,7 +267,7 @@ the table above.
 ## Files that carrick puts into each image
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
-will map. **No program can start from one yet.** Docker mounts some files over each image, and carrick
+will map, and `carrick-oci` does the same with the images that it has pulled. **No program can start from one yet.** Docker mounts some files over each image, and carrick
 has no mounts yet. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
@@ -274,8 +293,9 @@ the machine it can only be read. But whoever may write to the file on the host c
 program of that image may find the new ones, at any moment. If it gets shorter, the machine may break when somebody
 reads what is gone, or the process that runs the machine may end with SIGBUS, with all its other machines. A Mac may
 also go on with the old bytes, so that nobody notices at first. `Image::pack` and `Image::of` write a file that has no
-name, so nobody else can open it. For one that you keep, see to it that only you can write to it. You may delete it at
-any time.
+name, so nobody else can open it. The store of `carrick-oci` keeps its packed files, and nobody may write to them, but
+their owner can change that. For one that you keep yourself, see to it that only you can write to it. You may delete it
+at any time, and so may the store's `clean_up`: a machine that has the file keeps it until it ends.
 
 ## Different on purpose
 
