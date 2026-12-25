@@ -1,0 +1,37 @@
+{
+  "program": "onememory",
+  "arch": "aarch64",
+  "program_sha256": "f2d25a60e3f537876fb71043b6d241a205e909c98da13026bbec558d63462edf",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2079,
+  "stdout_sha256": "1e52ec06ebc897f54e04d0806743c7902cfc704a984ba0980417a71356837732",
+  "stdout": "writes there\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nhas the kernel write there\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nmaps new pages over them\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nunmaps them, and maps new ones\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nchanges their rights\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nmoves its heap\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nforks\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\nlends the memory to one more\n  beside writes there\n  beside has the kernel write there\n  beside maps new pages over them\n  beside unmaps them, and maps new ones\n  beside changes their rights\n  beside moves its heap\n  beside forks\n  beside lends the memory to one more\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "35c5ccbfcb55f8853301dcf0b2d1334419d16fb50d074f1fbacee8c0de7f16a1",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      129,
+      172,
+      215,
+      220,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": [
+      214,
+      226,
+      278
+    ]
+  }
+}
