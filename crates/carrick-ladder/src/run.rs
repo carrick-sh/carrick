@@ -162,7 +162,8 @@ fn kept(name: &str, form: Form, files: impl FnOnce() -> Vec<InRoot>) -> Image {
     let image = all.entry((name.into(), form));
     image.or_insert_with(|| image_of(files())).clone()
 }
-/// Starts what `first` says. A [`Container`] starts each program by the first of its arguments, and a test may want another.
+/// Starts what `first` says, with these variables and no others. A [`Container`] starts each program by the first of its arguments, and
+/// gives it Docker's variables too.
 pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString]) -> LaunchSpec {
     fn texts(all: &[CString]) -> Vec<&CStr> {
         all.iter().map(CString::as_c_str).collect()
@@ -171,10 +172,20 @@ pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString])
     let len = Payload::len(first, &args, &env).expect("they are all in memory");
     let mut payload = vec![0; len];
     Payload::write(first, &args, &env, &mut payload).expect("room for all of it");
+    let any = Container::new(image).command(["any"]);
     LaunchSpec {
         payload,
-        ..Container::new(image).into()
+        ..any.launch().expect("a command")
     }
+}
+/// The first argument says which file it is too.
+fn by_its_name(features: Features, image: Image, args: &[CString], env: &[CString]) -> LaunchSpec {
+    let first = First {
+        path: args.first().expect("a name"),
+        folder: c"/",
+        features,
+    };
+    start(image, &first, args, env)
 }
 
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
@@ -186,13 +197,15 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
+    let (image, args) = started(case);
+    let env: Vec<_> = case.env.iter().map(|one| text(one)).collect();
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
-        ..started(case).into()
+        ..by_its_name(Features::default(), image, &args, &env)
     })
 }
-/// What process 1 is then, and all that its image has.
-fn started(case: &Case) -> Container {
+/// All that its image has then, and what process 1 is.
+fn started(case: &Case) -> (Image, Vec<CString>) {
     let mut runs = *case;
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
@@ -201,11 +214,8 @@ fn started(case: &Case) -> Container {
         runs.form = Form::Child;
     }
     let image = kept(case.name, runs.form, || files(&runs));
-    let env = case.env.iter().map(|one| text(one)).collect();
-    Container {
-        env,
-        ..Container::new(image).command(runs.started())
-    }
+    let args = runs.started();
+    (image, args.iter().map(|arg| text(arg)).collect())
 }
 /// What lies at `/` then. Its own file comes first.
 fn files(case: &Case) -> Vec<InRoot> {
@@ -239,12 +249,8 @@ pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
     linux(Features::default(), image, name, args)
 }
 fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchSpec {
-    let args = iter::once(format!("/{name}")).chain(args.iter().map(|arg| arg.to_string()));
-    with_output(LaunchSpec::from(Container {
-        env: Vec::new(),
-        features,
-        ..Container::new(image).command(args)
-    }))
+    let args = iter::once(text(&format!("/{name}"))).chain(args.iter().map(|arg| text(arg)));
+    with_output(by_its_name(features, image, &args.collect::<Vec<_>>(), &[]))
 }
 fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
@@ -284,9 +290,9 @@ mod tests {
         let runs_it = file(named("runs_it"));
         for case in slice_2(host()) {
             let case = case.as_a(Form::Execed);
-            let begins = started(&case);
+            let (_, begins) = started(&case);
             let text = |text: &CString| text.to_str().expect("our own names").to_owned();
-            let args: Vec<_> = begins.args.iter().map(text).collect();
+            let args: Vec<_> = begins.iter().map(text).collect();
             let program = format!("/{}", case.program);
             let want = [&["/runs_it", &program], case.args].concat();
             assert_eq!(args, want, "{} begins as itself", case.name);

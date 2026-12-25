@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let hello = Container::new(image).command(["/hello"]);
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Captured { most: 1 << 20 },
-        ..hello.into()
+        ..hello.launch()?
     })?;
     std::io::stdout().write_all(&running.wait_with_output()?.stdout.bytes)?;
     Ok(())

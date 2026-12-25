@@ -540,7 +540,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Pipe
         | Call::Pipe2
         | Call::Prctl
-        | Call::SchedGetaffinity => {
+        | Call::ArchPrctl
+        | Call::GetRobustList
+        | Call::Getrandom
+        | Call::Uname
+        | Call::ClockGettime
+        | Call::ClockGetres
+        | Call::Gettimeofday
+        | Call::Time
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -599,21 +608,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // It can only wake somebody so far, and nobody waits.
         Call::Futex => false,
+        // It makes no files and has one thread. Nor does it open anything, and only the fourth argument of `prlimit64` is a place to write
+        // to. It passes three.
+        Call::Umask | Call::SetRobustList | Call::Prlimit64 => false,
         // Nobody has written these.
-        Call::Umask
-        | Call::ArchPrctl
-        | Call::SetRobustList
-        | Call::GetRobustList
-        | Call::Rseq
-        | Call::Prlimit64
-        | Call::Getrandom
-        | Call::Uname
-        | Call::Mremap
-        | Call::Madvise
-        | Call::ClockGettime
-        | Call::ClockGetres
-        | Call::Sysinfo
-        | Call::Unknown(_) => false,
+        Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before

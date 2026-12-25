@@ -78,7 +78,8 @@ impl Often {
         });
         let mut launch = launch_case(case);
         if let Often::AsAnInterpreter = self {
-            launch.image = LaunchSpec::from(Container::new(LOADS.clone())).image
+            let other = Container::new(LOADS.clone()).command(["any"]);
+            launch.image = other.launch().expect("a command").image
         }
         launch
     }

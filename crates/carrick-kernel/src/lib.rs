@@ -27,6 +27,7 @@ mod role;
 mod sched;
 mod stream;
 mod thread;
+mod time;
 mod trace;
 
 pub use audit::*;
@@ -43,3 +44,4 @@ pub use role::*;
 pub use sched::*;
 pub use stream::*;
 pub use thread::*;
+pub use time::Now;

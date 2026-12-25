@@ -7,7 +7,12 @@ carrick_wire::mistakes! {
     /// The host writes new code, and the CPU runs the old one.
     HostWritesTellNobody => ["carrick-soft-arm64 adapter::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
     /// The boot record says that the counter began in 1970.
-    TheWallClockIsLeftOut => ["carrick-soft-arm64 adapter::guest_and_host_read_one_clock" says "the guest's clock is late by"] only_on "aarch64-linux";
+    TheWallClockIsLeftOut => ["carrick-soft-arm64 adapter::a_counter_begins_with_its_machine" says "the wall clock said"] only_on "aarch64-linux";
+    /// Translated code reads the host's counter as it is, and the handler takes off what that said when the machine began.
+    TranslatedCodeReadsTheHostsClock => [
+        "carrick-soft-arm64 translate::inline_pair_tests::a_read_of_the_clock_takes_off_what_was_before" says "what it reads"] only_on "x86_64";
+    /// The counters of all other CPUs begin with the host's.
+    OnlyTheFirstSoftCpuBegins => ["carrick-soft-arm64 adapter::two_cpus_never_see_time_go_back" says "time went back"] only_on "aarch64-linux";
     /// An interrupt reaches its CPU, and doesn't wake it.
     WakeWakesNobody => ["carrick-soft-arm64 adapter::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
     /// An atomic instruction looks for its page among those that may be read.
