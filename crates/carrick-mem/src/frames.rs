@@ -535,12 +535,11 @@ impl<S: Sys> Frames<S> {
             return other.map(Got::Instead).ok_or(NoMemory);
         };
         if used {
-            let place = S::A::window(run.first);
             // SAFETY: it was free, and now it's ours.
             unsafe {
-                check_poison(place, run.bytes());
+                check_poison(S::A::window(run.first), run.bytes());
                 if !wrong!(FrameNotZeroed) {
-                    place.write_bytes(0, run.bytes())
+                    S::A::clear(run.first, Pages(run.frames()))
                 }
             }
         }

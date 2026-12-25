@@ -4479,23 +4479,26 @@ impl Needs {
             answer: AtomicU32::new(0),
         }
     }
-    /// All that CPU 1 does: so many tries. It has the tables for its page already, so it needs one frame.
+    /// All that CPU 1 does: so many tries, each with a page of its own. It has the tables for them already, so it needs one frame.
     fn touches(&self, cx: &mut Cx, tries: u32) {
         let space = Active::own(cx);
-        map(cx, &space, Some(va(SOMEWHERE)), 2, WRITE).expect("room");
+        let (first, all) = (va(SOMEWHERE), 1 + tries as usize);
+        map(cx, &space, Some(first), all, WRITE).expect("room");
         touch(cx, &space, pages(0, 1));
         cx.drain();
         cx.meet();
-        for _ in 0..tries {
+        for page in 1..=u64::from(tries) {
             while self.begins.swap(0, Acquire) == 0 {
                 thread::yield_now()
             }
-            let done = space.resolve(&mut cx.at, &cx.me, pages(1, 1).start, Access::Write);
+            let done = space.resolve(&mut cx.at, &cx.me, pages(page, 1).start, Access::Write);
             let answer = match done {
                 Ok(()) => 1,
                 Err(TouchError::NoMemory) => 2,
                 Err(why) => panic!("{why:?}"),
             };
+            // As before it goes back to its program.
+            cx.drain();
             self.answer.store(answer, Release)
         }
         cx.meet();
@@ -4632,11 +4635,13 @@ fn a_piece_waits_for_its_own_cpu() {
     })
 }
 /// CPU 0 has all memory and CPU 2 nothing, and CPU 1 finds none. Whoever is there brings about the steps of a test in their order.
+/// The space of CPU 0 has so many pages that an unmap of them gives way twice.
 struct Three {
     needs: Needs,
     step: Steps,
 }
 impl Three {
+    const PAGES: usize = 2 * 512 + 1;
     /// `first` is what CPU 0 does, and `third` what CPU 2 does. Each gets a small object, whose end brings no frame.
     fn run(
         &'static self,
@@ -4654,7 +4659,7 @@ impl Three {
                 let [small, stays] =
                     [(); 2].map(|()| Bytes::new(&mut cx.at, &[0; 64]).expect("room"));
                 if cx.cpu.0 == 0 {
-                    let space = large(cx, 300);
+                    let space = large(cx, Three::PAGES);
                     cx.meet();
                     let all = all_frames(cx);
                     self.step.does(0, || ());
@@ -4746,6 +4751,51 @@ fn a_touch_waits_for_who_came_after_the_last_one() {
     };
     let name = "a_touch_waits_for_who_came_after_the_last_one";
     THREE.run(name, 2, first, third)
+}
+/// An unmap gives way in the middle, and somebody stands in line for memory. That one has a page at the next pause, and doesn't wait for
+/// the end of the unmap. It comes when pages have just been taken out, and none of them is on the CPU's list yet: once before the first
+/// pause and once before the second. In between CPU 2 takes all that has come back, and the CPU of the unmap has nothing on its way.
+#[test]
+fn whoever_is_in_line_has_a_page_at_the_next_pause() {
+    static THREE: Three = Three {
+        needs: Needs::new(),
+        step: Steps::new(),
+    };
+    const PAUSES: u32 = 2;
+    let first = |cx: &mut Cx, space: Ref<Space>, _small| {
+        let (pauses, begun) = (Cell::new(0), Cell::new(0));
+        let middle = || {
+            if begun.get() == pauses.get() && begun.get() < PAUSES {
+                begun.set(begun.get() + 1);
+                THREE.needs.begin()
+            }
+            false
+        };
+        let pause = || {
+            let nth = pauses.get() + 1;
+            pauses.set(nth);
+            let answer = THREE.needs.answer();
+            assert_eq!(
+                answer, 1,
+                "no memory at pause {nth}, and some was on its way back"
+            );
+            THREE.step.does(2 * nth - 1, || ());
+            THREE.step.after(2 * nth + 1)
+        };
+        let done = at_each_pause(pause, || {
+            let unmaps = || unmap(cx, &space, pages(0, Three::PAGES));
+            Fake::during_if(Place::Counts(Count::Flush), middle, unmaps)
+        });
+        assert_eq!((done, pauses.get()), (Ok(()), PAUSES))
+    };
+    let third = |cx: &mut Cx, _small| {
+        let mut has = vec![];
+        for nth in 1..=PAUSES {
+            THREE.step.does(2 * nth, || has.extend(all_frames(cx)));
+        }
+    };
+    let name = "whoever_is_in_line_has_a_page_at_the_next_pause";
+    THREE.run(name, PAUSES, first, third)
 }
 /// The steps of a test that several CPUs do, in their order.
 struct Steps(AtomicU32);
