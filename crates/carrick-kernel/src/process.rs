@@ -96,7 +96,11 @@ impl<S: Sys> Process<S> {
     pub(crate) fn gets(&self, at: &mut At<'_, ContainerL>, thread: &Ref<Thread<S>>) {
         self.space.with(at, |now, at| {
             let space = must(now.space.as_ref(), HAS_A_SPACE);
-            if now.loan.is_none() || !wrong!(ABorrowerIsntCounted) {
+            let not_here = [
+                wrong!(ABorrowerIsntCounted),
+                wrong!(ABorrowerCountsTooEarly),
+            ];
+            if now.loan.is_none() || !not_here.contains(&true) {
                 space.is_for_one_more(at)
             }
         });
@@ -204,7 +208,8 @@ impl<S: Sys> Process<S> {
             let (space, loan) =
                 (self.space).with(&mut at, |now, _| (now.space.take(), now.loan.take()));
             if let Some(space) = space {
-                space.lets_go(&mut at, Some(&thread.note));
+                let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
+                space.lets_go(&mut at, note);
                 if wrong!(TheNoteGoesWithTheSpace) {
                     thread.note.goes()
                 }

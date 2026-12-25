@@ -91,6 +91,10 @@ carrick_wire::mistakes! {
     /// The same, but with all that the program had, and only its stack comes back later.
     TheNoteGoesBeforeTheStack => ["carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next"
         says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
+    /// A program was refused a page, and ends as the last one in its space, but a CPU still has that. Whoever wants a page next is refused,
+    /// and all the program's pages come back a moment later.
+    TheSpaceGetsNoNote => ["carrick-ladder an_end_waits_for_a_cpu_that_has_the_space"
+        says "nobody waits for a CPU that has the space"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
         says "LEAVE: a space goes, and a program still has it"];

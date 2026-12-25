@@ -897,6 +897,9 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
 /// 2. If nobody else has the program's space, that has it next: [`Space::lets_go`](crate::Space::lets_go).
 ///
 /// If its owner goes, and the list of the CPU that it goes on is empty, the note is struck out.
+///
+/// The program's stack comes back with its thread. So in the first case it's back before the note goes. **In the second one it may not
+/// be yet:** the space goes first, and somebody else may be refused although a stack's frames are about to come back (#5023).
 pub struct Note<S: Sys> {
     /// 1 if this one has it.
     is_here: S::U64,

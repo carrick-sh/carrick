@@ -90,6 +90,9 @@ impl<'a, S: Sys> Cx<'a, S> {
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
         let space = if gets == Gets::ItsParents && !wrong!(ALentSpaceIsACopy) {
+            if wrong!(ABorrowerCountsTooEarly) {
+                self.space.is_for_one_more(&mut self.at)
+            }
             self.space.share()
         } else {
             self.space.duplicate(&mut self.at, &self.me, promises)?
