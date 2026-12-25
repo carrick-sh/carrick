@@ -28,6 +28,7 @@ sha2 = "0.10"
 ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider"] }
 
 [dev-dependencies]
+carrick-linux-abi.workspace = true
 # A certificate for the tests' own server, new each time.
 graviola = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["pem"] }

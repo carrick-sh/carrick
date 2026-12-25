@@ -163,6 +163,32 @@ pub(crate) fn write<'a>(
     Ok(Checked { partial, to })
 }
 
+/// A file that nobody knows anything about before it's there. Nobody may write to it once it has its name.
+///
+/// `fill` gets it empty, and hears where it is.
+pub(crate) fn make<'a>(
+    folder: &Path,
+    digest: &Digest,
+    to: &'a Path,
+    fill: impl FnOnce(&mut File, &Path) -> Result<(), Error>,
+) -> Result<Checked<'a>, Error> {
+    let (partial, mut file) = if wrong!(HalfAPackHasAName) {
+        let file = File::create(to).map_err(disk("make", to))?;
+        (Partial(Some(to.into())), file)
+    } else {
+        Partial::new(folder, digest)?
+    };
+    fill(&mut file, partial.path())?;
+    let done = file.metadata().and_then(|it| {
+        let mut rights = it.permissions();
+        rights.set_readonly(true);
+        file.set_permissions(rights)
+    });
+    let done = done.and_then(|()| file.sync_all());
+    done.map_err(disk("write", partial.path()))?;
+    Ok(Checked { partial, to })
+}
+
 /// The names in a folder are on the disk after this.
 pub(crate) fn sync(folder: &Path) -> Result<(), Error> {
     let open = File::open(folder).and_then(|folder| folder.sync_all());

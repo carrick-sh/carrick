@@ -9,7 +9,7 @@ use carrick_linux::{Device, WallTime};
 use carrick_oci::{Attributes, Digest, FileId, Kind, Packed, Tree, TreeLimits};
 use std::{collections::BTreeMap, fs, io::BufRead, path::Path};
 
-const SECOND: i64 = 1_000_000_000;
+pub const SECOND: i64 = 1_000_000_000;
 
 /// Every name but the root, as `docker/list.py` writes them.
 pub fn list(tree: &Tree<'_>) -> Vec<String> {
@@ -74,10 +74,10 @@ pub fn list(tree: &Tree<'_>) -> Vec<String> {
     assert_eq!(digests, BTreeMap::new(), "each of these has a name");
     list
 }
-fn numbers(device: Device) -> String {
+pub fn numbers(device: Device) -> String {
     device.numbers().map(|it| it.to_string()).join(",")
 }
-fn plain(text: &[u8]) -> String {
+pub fn plain(text: &[u8]) -> String {
     let one = |&byte: &u8| match byte {
         b'\\' | 0..=0x20 | 0x7f.. => format!("\\x{byte:02x}"),
         _ => char::from(byte).to_string(),

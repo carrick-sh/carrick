@@ -1,14 +1,15 @@
 //! The images on disk.
 //!
 //! `blobs` has manifests, settings and layers, and each is called what its digest is. `names` has a small file for each
-//! name. `partial` has what isn't whole yet. All three are flat: no name of an image ever becomes a folder. `lock.rs`
-//! says what the two locks are for.
+//! name. `packed` has the files of an image in one, for machines. `partial` has what isn't whole yet. All four are flat: no
+//! name of an image ever becomes a folder. `lock.rs` says what the locks are for.
 use crate::{
     Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, What,
     digest::Hash,
     go_on,
     lock::{How, Lock},
     manifest::{Blob, Document, Manifest, choose},
+    packed,
     partial::{self, Whole},
     registry::Registry,
     settings,
@@ -20,7 +21,6 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read},
-    marker::PhantomData,
     ops::ControlFlow,
     path::{Path, PathBuf},
 };
@@ -32,15 +32,15 @@ pub struct Store {
 }
 
 /// An image that is there, with all that it needs. As long as somebody has one of these, every clean-up waits, also in
-/// another process. So drop it once its layers are unpacked.
+/// another process. So drop it once it's [packed](Image::packed).
 #[derive(Debug)]
 pub struct Image<'store> {
-    id: Digest,
+    pub(crate) id: Digest,
     settings: Settings,
     layers: Vec<Layer>,
     _blobs_stay: Lock,
     /// Whoever has it open can't ask the same store for a clean-up, and then wait for themselves.
-    _store: PhantomData<&'store Store>,
+    pub(crate) store: &'store Store,
 }
 
 /// One layer of an image: a tar, packed as it came.
@@ -162,7 +162,12 @@ impl Store {
     /// The store in this folder. If there is none, it makes an empty one.
     pub fn open(root: &Path) -> Result<Store, Error> {
         let store = Store { root: root.into() };
-        for dir in [store.blobs(), store.names(), store.partial()] {
+        for dir in [
+            store.blobs(),
+            store.names(),
+            store.partial(),
+            store.packed(),
+        ] {
             partial::make_folder(&dir)?;
             // Else a clean-up would delete what is there, and that may be another store's.
             let it = fs::symlink_metadata(&dir).map_err(disk("look at", &dir))?;
@@ -318,8 +323,10 @@ impl Store {
         Ok(names)
     }
 
-    /// Deletes every blob that no image needs, and what killed pulls have left. If one image can't be read, it deletes
-    /// nothing.
+    /// Deletes every blob that no image needs, the packed files of images that have no name any more, and what killed
+    /// processes have left. If one image can't be read, it deletes nothing.
+    ///
+    /// A machine may still have a packed file that goes. It keeps it until it ends, and the room on the disk is free only then.
     ///
     /// It waits until every pull is over and nobody has an [`Image`] of this store open, in any process.
     /// [`Step::Waits`] says so. Within one [`Store`] the compiler sees to that:
@@ -373,6 +380,16 @@ impl Store {
                 freed.delete(&file, watch)?;
             }
         }
+        for (file, name) in files(&self.packed())? {
+            let Some((id, is_used)) = packed::whose(&name) else {
+                continue;
+            };
+            // Whoever wants a lock is packing, and nobody is now.
+            let stays = is_used && (used.contains(&id) || wrong!(PackedFilesStay));
+            if !stays {
+                freed.delete(&file, watch)?;
+            }
+        }
         Ok(freed)
     }
 
@@ -408,7 +425,7 @@ impl Store {
             settings,
             layers: layers.collect::<Result<_, _>>()?,
             _blobs_stay: blobs_stay,
-            _store: PhantomData,
+            store: self,
         })
     }
 
@@ -524,9 +541,13 @@ impl Store {
     fn blob(&self, digest: &Digest) -> PathBuf {
         self.blobs().join(digest.hex())
     }
-    /// What a pull is still writing.
-    fn partial(&self) -> PathBuf {
+    /// What somebody is still writing.
+    pub(crate) fn partial(&self) -> PathBuf {
         self.root.join("partial")
+    }
+    /// Images that a machine can use. `packed.rs` says what they are called.
+    pub(crate) fn packed(&self) -> PathBuf {
+        self.root.join("packed")
     }
     fn names(&self) -> PathBuf {
         self.root.join("names")

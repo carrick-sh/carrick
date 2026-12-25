@@ -1,14 +1,14 @@
-//! Pulls container images from a registry, keeps them on disk, and says which files are in them.
+//! Pulls container images from a registry, keeps them on disk, and packs the files of each into one that a machine can map.
 //!
 //! ```no_run
-//! # use carrick_oci::{Limits, Platform, Store};
+//! # use carrick_oci::{Limits, Platform, Store, TreeLimits};
 //! # use std::{ops::ControlFlow, path::Path};
 //! let store = Store::open(Path::new("images"))?;
 //! let name = "debian:12".parse()?;
-//! let image = store.pull(&name, Platform::Arm64, &Limits::default(), &mut |_| ControlFlow::Continue(()))?;
-//! for layer in image.layers() {
-//!     let _file = layer.open()?;
-//! }
+//! let mut watch = |_: carrick_oci::Step<'_>| ControlFlow::Continue(());
+//! let image = store.pull(&name, Platform::Arm64, &Limits::default(), &mut watch)?;
+//! let packed = image.packed(&TreeLimits::default(), &mut watch)?;
+//! # let _: carrick_linux::Image = packed;
 //! # Ok::<_, carrick_oci::Error>(())
 //! ```
 //!
@@ -17,7 +17,7 @@
 //! packed with zstd is refused for now. `docs/linux.md` says what else is missing, and where Docker makes something
 //! else of a layer.
 //!
-//! This crate knows nothing of a machine. Each call blocks until it's done, and none needs an async runtime. Whoever
+//! This crate starts no machine. Each call blocks until it's done, and none needs an async runtime. Whoever
 //! doesn't pull images doesn't need this crate, and none of carrick's libraries depends on it.
 //!
 //! What pulls and keeps images is from `crates/carrick-image` and `crates/carrick-spec` of the old carrick, at 0dca8939e7.
@@ -31,6 +31,7 @@ mod lock;
 mod manifest;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod packed;
 mod partial;
 mod patience;
 mod platform;
@@ -130,6 +131,8 @@ pub enum What<'a> {
     Blob(&'a Digest),
     /// The image's name.
     Name(&'a Name),
+    /// All files of the image with this ID, in one.
+    Packed(&'a Digest),
 }
 
 /// Whoever wants to know how far it is.

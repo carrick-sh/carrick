@@ -6,12 +6,12 @@
 //!
 //! This makes no file on the host, and no name from an archive ever gets to the host's file system.
 use crate::{
-    Error, Image, Layer, Watch,
+    Digest, Error, Image, Layer, Watch,
     tar::{Archive, Head, LONGEST_PATH, What},
     unpack::{Allowed, Unpacked},
 };
 use carrick_linux::{Device, Gid, Mode, Uid, WallTime};
-use carrick_wire::wrong;
+use carrick_wire::{image::MOST, wrong};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     io::{self, BufRead, Read},
@@ -30,7 +30,13 @@ pub struct TreeLimits {
     ///
     /// It's the limit for the work with the names too. So an extended head counts like a name, and so does each link on the
     /// way to a file, every time that somebody follows it.
+    ///
+    /// Whoever [packs](Image::packed) the image needs the whole path of each name as well. These may take as much again.
     pub names: u64,
+    /// The most bytes that the [packed file](Image::packed) may have. Each file begins at a page there, so many small ones
+    /// can take more room than they did in the layers. No machine takes more than 16 GiB, whatever this says.
+    /// [`Image::tree`] makes no file, and doesn't look at this.
+    pub packed: u64,
 }
 
 impl Default for TreeLimits {
@@ -40,6 +46,7 @@ impl Default for TreeLimits {
         TreeLimits {
             unpacked: 64 << 30,
             names: 1 << 30,
+            packed: MOST,
         }
     }
 }
@@ -136,6 +143,17 @@ impl<'t> Entry<'t> {
             Inside::Pipe => Kind::Pipe,
         }
     }
+    /// Where its bytes are, if it's a file.
+    pub(crate) fn place(&self) -> Option<Place> {
+        match &self.node.what {
+            Inside::File(place) => Some(*place),
+            Inside::Folder(_)
+            | Inside::Link(_)
+            | Inside::Characters(_)
+            | Inside::Blocks(_)
+            | Inside::Pipe => None,
+        }
+    }
     /// All else about it.
     pub fn attributes(&self) -> &'t Attributes {
         &self.node.attributes
@@ -162,10 +180,10 @@ enum Inside {
 
 /// Where the bytes of a file are: how far into the tar of which layer. They sort as somebody comes past them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
+pub(crate) struct Place {
     layer: usize,
     at: u64,
-    size: u64,
+    pub(crate) size: u64,
 }
 
 /// The files of an image, as its first program finds them.
@@ -253,7 +271,8 @@ impl Budget {
     pub(crate) fn take(&mut self, text: u64) -> Result<(), TooMany> {
         self.take_only(text.checked_add(512).ok_or(TooMany)?)
     }
-    fn take_only(&mut self, bytes: u64) -> Result<(), TooMany> {
+    /// For what takes no more memory than its text, or only time.
+    pub(crate) fn take_only(&mut self, bytes: u64) -> Result<(), TooMany> {
         match self.left.checked_sub(bytes) {
             Some(left) => self.left = left,
             None if wrong!(AnyNumberOfNames) => {}
@@ -263,7 +282,7 @@ impl Budget {
     }
     /// Was there so much work with the names that whoever waits should be asked again? That's several
     /// hundred files.
-    fn is_long(&mut self) -> bool {
+    pub(crate) fn is_long(&mut self) -> bool {
         let long = self.asked.saturating_sub(self.left) >= 1 << 20;
         if long {
             self.asked = self.left;
@@ -277,7 +296,7 @@ impl Budget {
         }
     }
 }
-fn len(text: &[u8]) -> u64 {
+pub(crate) fn len(text: &[u8]) -> u64 {
     u64::try_from(text.len()).unwrap_or(u64::MAX)
 }
 
@@ -360,6 +379,10 @@ impl<'image> Tree<'image> {
         Ok(tree)
     }
 
+    /// Whoever waits hears of this one if there is work that belongs to none. Without any there are no files.
+    pub(crate) fn first_layer(&self) -> Option<&Digest> {
+        self.layers.first().map(Layer::digest)
+    }
     /// Every name, folder by folder: first the folder, and then what is in it, sorted by its bytes. The root comes first.
     pub fn walk(&self) -> Walk<'_> {
         Walk {
