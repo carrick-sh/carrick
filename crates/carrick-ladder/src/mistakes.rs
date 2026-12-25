@@ -224,6 +224,15 @@ carrick_wire::mistakes! {
     /// What the first touch took is still in what is said to be the rounds alone.
     TheFirstTouchStaysIn => ["carrick-ladder times::tests::the_first_touch_is_said_by_itself"
         says "assertion `left == right` failed"];
+    /// Docker's Linux has no huge pages for `forks`, so its forks take 20 times as long, and carrick is good beside them.
+    SmallPagesAreFastEnough => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
+        says "assertion `left == right` failed: WhoeverAsks"];
+    /// The setting is right, and no huge page was left. Nobody notices.
+    NobodyCountsTheHugePages => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
+        says "hardly any were left"];
+    /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
+    TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
+        says "assertion `left == right` failed"];
     /// Carrick has all that a program asks for, and nobody hears that it should be timed now.
     AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
         says "hello lacks nothing"];
