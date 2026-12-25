@@ -391,7 +391,8 @@ impl Wire {
             );
             for note in notes.iter().rev().take(NOTES).rev() {
                 let before = latest.saturating_sub(note.time);
-                let us = u128::from(before) * 1_000_000 / u128::from(hz.max(1));
+                let us = u128::from(before).saturating_mul(1_000_000);
+                let us = us.checked_div(hz.into()).unwrap_or_default();
                 let (event, thread, about) = (note.event, note.thread, note.about);
                 line += &format!(" -{us}us {event:?}(thread {thread}, {about:#x})")
             }

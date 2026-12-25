@@ -483,6 +483,10 @@ fn a_dead_cpu_shows_its_interrupts() {
             thread::scope(|s| {
                 s.spawn(|| {
                     until("the CPU never came up", || m.get(DATA + 0x200) == 1);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a CPU that goes to sleep tells nobody, and only a kick lets us look"
+                    )]
                     thread::sleep(Duration::from_millis(1 << n));
                     m.kvm.kick(CpuId(0))
                 });

@@ -294,9 +294,8 @@ impl KvmCpu {
         const _: () = assert!(HOST_VECTOR / 32 == 2);
         let apic = self.cpu.get_lapic()?;
         let word = |at: usize| {
-            let bytes = apic.regs.get(at..at + 4).unwrap_or_default();
-            let bytes = bytes.iter().rev();
-            bytes.fold(0, |word, byte| word << 8 | u64::from(*byte as u8))
+            let bytes = apic.regs.iter().skip(at).take(4).rev();
+            bytes.fold(0, |word, byte| word << 8 | u64::from(byte.cast_unsigned()))
         };
         let state = self.cpu.get_mp_state()?.mp_state;
         let hidden = wrong!(WaitingInterruptsAreHidden);

@@ -87,6 +87,8 @@ carrick_wire::mistakes! {
         says "copies for a pipe that is full"];
     /// Somebody gives up on a machine, and nobody knows what everybody waited for.
     NobodySaysHowItStood => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says"];
+    /// A test that may hang watches its machine, and the machine lives for as long as the test.
+    AWatchKeepsTheMachine => ["carrick shutdown_joins_every_thread" says "after the last clone went"];
     /// The machine ends just when somebody has made room in a pipe, and the host doesn't look again.
     TheEndTrustsTheLastTry => ["carrick reactor::tests::the_end_tries_once_more" says "there was room, and it's lost"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.

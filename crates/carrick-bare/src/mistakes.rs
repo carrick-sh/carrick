@@ -16,4 +16,7 @@ carrick_wire::mistakes! {
     /// Nor what its machine was doing.
     NobodyAsksTheMachine => ["carrick-bare host::tests::whoever_never_ends_says_what_its_machine_does"
         says "nobody hears what it does"];
+    /// The machine hangs while somebody asks it, and what it had said until then goes with it.
+    WhatWasSaidIsLost => ["carrick-bare host::tests::whoever_is_asked_may_hang_too"
+        says "what was said before is lost"];
 }

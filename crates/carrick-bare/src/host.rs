@@ -211,6 +211,9 @@ fn all_in_time(asks: Asks, within: Duration) -> String {
             Ok(said) => all.push(said),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
+                if wrong!(WhatWasSaidIsLost) {
+                    all.clear()
+                }
                 all.push("and nobody has said more in time".into());
                 break;
             }
@@ -1249,7 +1252,7 @@ mod tests {
         let mut all = (0..8).map(|n| says(Duration::from_millis(50 << n)));
         let said = all.find(|said| said.starts_with("one CPU"));
         let want = "one CPU sleeps\nand nobody has said more in time";
-        assert_eq!(said.as_deref(), Some(want));
+        assert_eq!(said.as_deref(), Some(want), "what was said before is lost");
         drop(go);
     }
 

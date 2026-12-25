@@ -146,6 +146,10 @@ impl Machine {
     /// For a test that may hang. It doesn't keep the machine.
     #[doc(hidden)]
     pub fn watched(&self) -> Watched {
+        if wrong!(AWatchKeepsTheMachine) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            std::mem::forget(self.0.clone());
+        }
         Watched(Arc::downgrade(&self.0))
     }
     /// For exact tests.
