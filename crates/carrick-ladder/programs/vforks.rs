@@ -274,11 +274,11 @@ fn the_middle_is_killed() {
         exit(0)
     }
     // If anything here fails, this program ends, and with it its container and all who still wait in there.
-    let middle = number.reader().take() as u64;
-    line.here.reader().take();
-    // The first one waits until nobody can write there any more.
+    // The first one waits until nobody can write there any more, also if somebody is lost on the way.
     line.goes_on.close();
     line.lives.close();
+    let middle = number.reader().take() as u64;
+    line.here.reader().take();
     must(call(KILL, [middle, SIGKILL]));
     ended(first, 0)
 }
