@@ -7,7 +7,7 @@ use crate::{
     call::only_here::OnlyHere,
 };
 use carrick_arch::UserVa;
-use carrick_wire::{Record, Writer, check, low_half, must, record, wrong};
+use carrick_wire::{Record, WallTime, Writer, check, low_half, must, record, wrong};
 use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
@@ -303,7 +303,7 @@ impl TimeSpec {
         good.then(|| Duration::new(secs, nanos))
     }
 }
-/// For a time: since 1970. One before that has no [`Duration`], and nothing needs it yet.
+/// For a time: since 1970. One before that has no [`Duration`]. A [`WallTime`] can say it.
 impl From<Duration> for TimeSpec {
     fn from(since: Duration) -> TimeSpec {
         TimeSpec {
@@ -311,6 +311,71 @@ impl From<Duration> for TimeSpec {
             nanos: since.subsec_nanos().into(),
         }
     }
+}
+/// The nanoseconds always go forward from the second, before 1970 too.
+impl From<WallTime> for TimeSpec {
+    fn from(WallTime(at): WallTime) -> TimeSpec {
+        const SECOND: i64 = 1_000_000_000;
+        let (secs, nanos) = if wrong!(TimeRunsBackBefore1970) {
+            (at / SECOND, at % SECOND)
+        } else {
+            (at.div_euclid(SECOND), at.rem_euclid(SECOND))
+        };
+        TimeSpec {
+            secs: secs.cast_unsigned(),
+            nanos: nanos.cast_unsigned(),
+        }
+    }
+}
+/// Which clock a program means: clock_gettime(2) has the names. Linux looks only at the low half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockId {
+    Realtime,
+    Monotonic,
+    ProcessCpuTime,
+    ThreadCpuTime,
+    MonotonicRaw,
+    RealtimeCoarse,
+    MonotonicCoarse,
+    Boottime,
+    RealtimeAlarm,
+    BoottimeAlarm,
+    Tai,
+    /// How long a process or a thread has worked, which is named by its number: clock_getcpuclockid(3).
+    CpuTimeOfOne,
+}
+impl OnlyHere for ClockId {}
+impl FromArg for ClockId {
+    fn from_arg(raw: u64) -> Option<ClockId> {
+        Some(match low_half(raw) {
+            0 => ClockId::Realtime,
+            1 => ClockId::Monotonic,
+            2 => ClockId::ProcessCpuTime,
+            3 => ClockId::ThreadCpuTime,
+            4 => ClockId::MonotonicRaw,
+            5 => ClockId::RealtimeCoarse,
+            6 => ClockId::MonotonicCoarse,
+            7 => ClockId::Boottime,
+            8 => ClockId::RealtimeAlarm,
+            9 => ClockId::BoottimeAlarm,
+            11 => ClockId::Tai,
+            other if names_one(other) => ClockId::CpuTimeOfOne,
+            _ => return None,
+        })
+    }
+}
+/// Whether such a number may stand for a process or a thread. No manual page says how. The C library turns round each bit of its
+/// number, and puts three bits behind them that say what kind of clock it is: `native/c-library-clocks` in `carrick-ladder`.
+///
+/// Real Linux says EINVAL to two of the eight kinds, whoever it is, and to a number that nobody can have (asked on 7.0). One of the
+/// two is for a device: clock_gettime(2), "Dynamic clocks". There is none here.
+///
+/// Bare: the low half of a register.
+fn names_one(clock: u32) -> bool {
+    let (number, kind) = (!(clock.cast_signed() >> 3), clock & 7);
+    let may_be = u32::try_from(number).is_ok_and(|number| number <= Pid::HIGHEST.get());
+    let is_one = may_be && !matches!(kind, 3 | 7);
+    is_one || wrong!(AnyNegativeNumberIsAClock) && clock.cast_signed() < 0
 }
 
 record! {

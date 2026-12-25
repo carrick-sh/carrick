@@ -1,5 +1,6 @@
 //! What can go wrong in this crate, and who notices. There is a list for each file that has a hook, with its name.
 mod args;
+mod clock;
 mod descriptors;
 mod door;
 mod exec;
@@ -16,6 +17,7 @@ mod start;
 mod write;
 carrick_wire::mistakes_of!(
     args,
+    clock,
     descriptors,
     door,
     exec,

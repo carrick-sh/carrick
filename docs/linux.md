@@ -111,6 +111,8 @@ These work:
 | `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. There are no files yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
+| `clock_gettime` | both | Every clock but those that say how long a process or a thread has worked: ENOSYS. The clocks for a device are EINVAL, because there is none |
+| `clock_getres` | both | The same |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
 | `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
@@ -132,7 +134,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- On both CPUs: `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
 - Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
@@ -288,6 +290,9 @@ any time.
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
+| **The wall clock is as right as it was at the start** | It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices | Reading the time stays inside of the machine, and time never goes back. A page that corrects it is planned |
+| **Coarse clocks are as fine as the others** | `clock_getres` says 4 ms for them, as on Debian, and they show each nanosecond that the counter can tell. On Linux they are behind by up to such a step | Nothing here ticks every 4 ms |
+| **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's** | On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead | Nobody here can correct a clock. A Linux where nobody has says the same |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
@@ -342,7 +347,7 @@ Nobody has chosen these for good. Don't rely on them.
   thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch
   any.
-- **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be
-  read.
+- **Time.** A program can ask what time it is, but not how long it has worked, and it can't
+  sleep.
 - **The network, and terminals.**
 - **Shared libraries.**

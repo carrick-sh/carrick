@@ -1,5 +1,5 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
-use carrick_arch::{Arch, UserVa};
+use carrick_arch::{Arch, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
@@ -182,6 +182,8 @@ const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
+const CLOCK_GETTIME: u64 = 228;
+const CLOCK_GETRES: u64 = 229;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -1356,6 +1358,165 @@ fn linux_ends_the_highest_number_first() {
             let waited = unsafe { libc::waitpid(child, &mut status, 0) };
             assert_eq!((waited, status), (child, 0), "the child had all numbers");
         }
+    })
+}
+/// clock_gettime(2) has their names. The coarse ones are 5 and 6.
+const MONOTONIC: [u64; 5] = [1, 4, 6, 7, 9];
+const REALTIME: [u64; 4] = [0, 5, 8, 11];
+/// When the clock stands still: after a day and some hours, and a tick.
+const THEN: Ticks = Ticks(100_000 * FakeCpu::HZ + 1);
+/// The same as seconds and nanoseconds. The tick is 41 2/3 ns, and nobody has reached the 42nd yet.
+const SINCE_ZERO: [u64; 2] = [100_000, 41];
+/// The same since 1970: `FakeCpu::WALL` is 1,600,000,000 s and 123,456,789 ns.
+const SINCE_1970: [u64; 2] = [1_600_100_000, 123_456_830];
+impl Family {
+    /// This clock has to show that.
+    fn sees(&mut self, clock: u64, time: [u64; 2]) {
+        self.does([CLOCK_GETTIME, clock, GIVES.into()]);
+        self.finds(&time)
+    }
+}
+/// On this machine the clock stands at [`THEN`].
+fn linux_then(cpus: u32) -> Host {
+    let mut host = linux_with(cpus);
+    let Ticks(now) = host.stop_the_clock();
+    host.time_passes(Ticks(THEN.0 - now));
+    host
+}
+/// Runs it on such a machine. Returns what was counted.
+fn gaps_then(all: &Family, begins: Begin) -> Gaps {
+    let mut one = OneByOne::on(linux_then(2));
+    let gaps = one.gaps_of(all, begins);
+    stop(one.host);
+    gaps
+}
+/// There are two clocks, and all others are one of them. `clocks` compares them with each other on real Linux too, but it can't
+/// know what time it is.
+#[test]
+fn each_clock_shows_its_time() {
+    let mut all = Family::new();
+    let begins = all.here();
+    MONOTONIC
+        .iter()
+        .for_each(|&clock| all.sees(clock, SINCE_ZERO));
+    REALTIME
+        .iter()
+        .for_each(|&clock| all.sees(clock, SINCE_1970));
+    all.ends();
+    alone("each_clock_shows_its_time", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// A program can go on at another CPU at any time. So all of them show the same time, and here it stands still: a parent on one CPU
+/// and its child on the other one see the same.
+#[test]
+fn a_clock_never_goes_back() {
+    let look = |all: &mut Family| {
+        all.sees(MONOTONIC[0], SINCE_ZERO);
+        all.sees(REALTIME[0], SINCE_1970)
+    };
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(SECOND);
+    look(&mut all);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    look(&mut all);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_clock_never_goes_back", || {
+        let mut host = linux_then(2);
+        let mut slow = Slow::new(PAGE);
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let [(one, _), (other, _)] = held[..] else {
+            panic!("both are there: {held:?}")
+        };
+        assert_ne!(one, other, "each has a CPU of its own");
+        for at in [FIRST, SECOND] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// clock_getres(2). For the coarse ones it says what Debian's kernel says.
+#[test]
+fn a_clock_says_how_fine_it_is() {
+    let mut all = Family::new();
+    let begins = all.here();
+    for clock in MONOTONIC.into_iter().chain(REALTIME) {
+        let step = if matches!(clock, 5 | 6) { 4_000_000 } else { 1 };
+        all.does([CLOCK_GETRES, clock, GIVES.into()]);
+        all.finds(&[0, step])
+    }
+    all.ends();
+    alone("a_clock_says_how_fine_it_is", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// EINVAL for the clock, and EFAULT for the place only if there is such a clock. `clock_getres` needs no place.
+#[test]
+fn a_bad_clock_comes_before_a_bad_place() {
+    /// A user address, and nothing is there.
+    const NOWHERE: u64 = 0x1000;
+    let mut all = Family::new();
+    let begins = all.here();
+    for (call, without) in [
+        (CLOCK_GETTIME, Errno::EFAULT.into()),
+        (CLOCK_GETRES, ().into()),
+    ] {
+        for clock in [10, 12, 15, 1000] {
+            for at in [0, NOWHERE, GIVES.into()] {
+                all.asks([call, clock, at], Errno::EINVAL.into())
+            }
+        }
+        all.asks([call, MONOTONIC[0], NOWHERE], Errno::EFAULT.into());
+        all.asks([call, MONOTONIC[0], 0], without)
+    }
+    all.ends();
+    alone("a_bad_clock_comes_before_a_bad_place", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// Nobody counts yet how long a thread has worked. So a program that asks for that hears that nobody has written it, and we do
+/// too: for its own two clocks, and for that of process 1 by its number.
+#[test]
+fn a_clock_that_nobody_counts_is_unwritten() {
+    const OF_PROCESS_1: u64 = (-6i32 - 8).cast_unsigned() as u64;
+    let clocks = [2, 3, OF_PROCESS_1];
+    let mut all = Family::new();
+    let begins = all.here();
+    for clock in clocks {
+        for call in [CLOCK_GETTIME, CLOCK_GETRES] {
+            all.asks([call, clock, GIVES.into()], Errno::ENOSYS.into())
+        }
+    }
+    all.ends();
+    alone("a_clock_that_nobody_counts_is_unwritten", || {
+        let each = 2 * clocks.len() as u64;
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::unwritten(each),
+            "calls that nobody has written"
+        )
     })
 }
 /// One CPU, and no alarm rings. A sleeper's time has come when a child with 304 descriptors ends. One of the lowest is a pipe's, and

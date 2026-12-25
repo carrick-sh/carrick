@@ -50,6 +50,8 @@ pub const WRITTEN: &[Call] = &[
     Call::Prlimit64,
     Call::Umask,
     Call::Uname,
+    Call::ClockGettime,
+    Call::ClockGetres,
     Call::Execve,
     Call::Clone,
     Call::Fork,
@@ -313,6 +315,7 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("clocks"),
     linux("dumpable"),
     linux("getppid"),
     linux("getrandom"),
@@ -693,6 +696,7 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case::plain("clocks"),
     Case {
         brings: &["dumpable"],
         ..Case::plain("dumpable")

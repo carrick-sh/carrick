@@ -222,8 +222,7 @@ pub(crate) enum Found<'a, S: Sys> {
 /// So many children change their parent in one hold, because every other CPU may be waiting for the lock. [`Member::means`] is the
 /// exception.
 const AT_ONCE: usize = fewer_in_the_model!(16);
-/// The highest number: proc_sys_kernel(5), `pid_max`.
-const HIGHEST: u32 = 4_194_303;
+const HIGHEST: u32 = Pid::HIGHEST.get();
 /// The one that comes after it, as on real Linux (#4694). So the numbers below are given out only once.
 const AND_THEN: u32 = 300;
 const IS_A_NUMBER: &str = "a number is from 1 to the highest";

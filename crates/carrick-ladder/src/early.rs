@@ -155,7 +155,6 @@ const SLICE_3: Early = Early {
             args: &["rare"],
             ..Case::plain("advice")
         },
-        Case::plain("clocks"),
         Case {
             name: "clocks-cpu-time",
             args: &["cpu-time"],

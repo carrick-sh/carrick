@@ -142,10 +142,12 @@ impl Host {
         self.machine.rings(asked.cpu).replies.push(asked.slot)
     }
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
-    /// only goes on if the test does something.
-    pub fn stop_the_clock(&mut self) {
+    /// only goes on if the test does something. Says where it stands.
+    pub fn stop_the_clock(&mut self) -> Ticks {
         let Ticks(now) = self.machine.now();
-        self.machine.stands.store(now.max(1), Relaxed)
+        let stands = now.max(1);
+        self.machine.stands.store(stands, Relaxed);
+        Ticks(stands)
     }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
