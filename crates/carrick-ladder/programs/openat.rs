@@ -26,7 +26,8 @@ const EMFILE: i64 = -24;
 const ENAMETOOLONG: i64 = -36;
 const ENOENT: i64 = -2;
 
-const NOTHING: &[u8] = b"/nothing/there\0";
+/// Nobody has the first name. `/nothing` would be a program of the ladder.
+const ABSENT: &[u8] = b"/absent/file\0";
 /// One more than a path can have, and its zero isn't there yet.
 static TOO_LONG: [u8; PAGE] = [b'x'; PAGE];
 
@@ -55,15 +56,15 @@ fn texts() -> [(&'static [u8], u64, i64); 3] {
     ]
 }
 fn others() {
-    let nothing = NOTHING.as_ptr() as u64;
-    say(b"  flags ", open(FROM_HERE, nothing, CONTRADICTS));
+    let absent = ABSENT.as_ptr() as u64;
+    say(b"  flags ", open(FROM_HERE, absent, CONTRADICTS));
     say(
         b"  flags, and the path ",
         open(FROM_HERE, NOWHERE, CONTRADICTS),
     );
-    say(b"  nothing there ", open(FROM_HERE, nothing, 0));
+    say(b"  nothing there ", open(FROM_HERE, absent, 0));
     // Without its slash.
-    say(b"  no such beginning ", open(NOT_OPEN, nothing + 1, 0));
+    say(b"  no such beginning ", open(NOT_OPEN, absent + 1, 0));
 }
 
 fn main(_: Start) {
@@ -97,6 +98,6 @@ fn main(_: Start) {
     title(b"there is one again");
     say(
         b"  nothing there ",
-        open(FROM_HERE, NOTHING.as_ptr() as u64, 0),
+        open(FROM_HERE, ABSENT.as_ptr() as u64, 0),
     );
 }
