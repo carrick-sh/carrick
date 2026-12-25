@@ -583,7 +583,12 @@ fn shared<S: Sys>(
     let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
     let made = enough.then(|| MemObject::zeros(at, range.pages));
     let Some(Ok(object)) = made else {
-        if !wrong!(SharedMemoryTakesNothingAway) {
+        let stays = if enough {
+            wrong!(NoObjectTakesNothingAway)
+        } else {
+            wrong!(SharedMemoryTakesNothingAway)
+        };
+        if !stays {
             all.unmap(at, me, range).map_err(refused)?
         }
         return Err(Errno::ENOMEM.into());
