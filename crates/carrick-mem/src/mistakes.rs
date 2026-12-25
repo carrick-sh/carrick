@@ -323,7 +323,9 @@ carrick_wire::mistakes! {
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody forks a space that somebody else has",
         "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody forks a space that somebody else has"];
     /// Somebody is killed while it forks, and goes on to the last page.
-    AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
+    AForkIsDeaf => [
+        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on",
+        "carrick-ladder a_kill_stops_a_fork_of_very_many_mappings" says "a fork goes on after a kill"];
     /// A change of rights goes from the first page table down to the last for each page, and not once for 64 neighbours. A fork
     /// does that for all that its program has.
     EachPageGoesDownItself => ["carrick-ladder a_fork_goes_down_once_for_a_turn"

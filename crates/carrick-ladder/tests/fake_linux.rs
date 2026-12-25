@@ -1991,6 +1991,70 @@ fn a_kill_ends_a_long_fork() {
         stop(host)
     })
 }
+/// The same with very many mappings, and the count of what is still copied after the kill: hardly anything. If the fork went on
+/// to its end, a program with 524,288 mappings couldn't be stopped for most of a second.
+#[test]
+fn a_kill_stops_a_fork_of_very_many_mappings() {
+    const PAIRS: u64 = 2_000;
+    const THIRD: u64 = SECOND + 8;
+    /// A piece has 64 steps.
+    const MOST_BEFORE: u64 = 200;
+    /// What the kill itself may take.
+    const MOST_AFTER: u64 = 20;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    // Anywhere, and each with other rights than its neighbours, or they would be one.
+    for may in [1, 3] {
+        const PRIVATE_ANONYMOUS: u32 = 0x22;
+        let len = with_a_fourth(PAGE as u32, PRIVATE_ANONYMOUS);
+        all.0.push(Step::Call([MMAP, with_a_third(0, may), len]))
+    }
+    let times = PAIRS - 1;
+    all.0.push(Step::Repeat { back: 2, times });
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.comes_to(THIRD);
+    all.forks(child, 3);
+    all.ends();
+    alone("a_kill_stops_a_fork_of_very_many_mappings", || {
+        let (mut host, mut slow) = (linux_with(1), Slow::new(PAGE));
+        for at in [FIRST, SECOND, THIRD] {
+            host.hold(at)
+        }
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        let has = host.out().pieces;
+        assert!(
+            has > 2 * PAIRS,
+            "so many mappings: {has} pieces of the heap"
+        );
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        // The first child is there, and waits for the CPU that its parent has.
+        only_one_is_at(&host, THIRD);
+        let taken = |host: &Host| host.counts()[Count::PieceOut as usize];
+        let before = taken(&host);
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        let in_the_middle = taken(&host);
+        kill(&mut host, 1);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        let copied = [in_the_middle - before, taken(&host) - in_the_middle];
+        println!("{copied:?} pieces of the heap before the kill and after it, of {has}");
+        assert!(copied[0] < MOST_BEFORE, "the child came late: {copied:?}");
+        assert!(
+            copied[1] < MOST_AFTER,
+            "a fork goes on after a kill: {copied:?} pieces of the heap before it and after it"
+        );
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
 /// SIGQUIT may leave a core, so the process takes it itself. It comes from the first child, in the middle of a fork that copies
 /// very many files. The fork breaks off, and there never is a second child.
 #[test]
