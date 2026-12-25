@@ -44,8 +44,8 @@ carrick_wire::mistakes! {
     /// Two CPUs have something on their lists, and whoever waits goes on after the first one.
     TheFirstToGiveWillDo => ["carrick-ladder a_touch_waits_for_each_cpu"
         says "a second CPU still had some",
-        "carrick-kernel model::memory::many::three_cpus_and_a_frame_for_each"
-            says "no memory, and nobody had more than one frame"];
+        "carrick-kernel model::memory::many::a_frame_beside_a_piece"
+            says "no memory, and it had heard of a frame"];
     /// Whoever finds no frame notes who has something on the way, lets go of the lock, and then gets in line with that.
     NotesBeforeItsInLine => ["carrick-ladder whoever_gets_in_line_looks_again"
         says "no memory, and a frame was on its way"];

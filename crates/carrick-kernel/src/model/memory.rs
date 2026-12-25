@@ -6,7 +6,7 @@ use super::{
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
-use carrick_mem::{Counted, Sys};
+use carrick_mem::{Bytes, Counted, Sys};
 use std::iter;
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
@@ -16,6 +16,7 @@ scenarios! {
     two_cpus_and_a_frame_for_each = || enough::<ONE>(2, 2), Some(4);
     three_cpus_and_a_frame_for_each = || enough::<ONE>(3, 2), Some(3);
     a_frame_that_somebody_has_heard_of = heard_of::<ONE>, None;
+    a_frame_beside_a_piece = beside_a_piece::<ONE>, Some(3);
 }
 type Frame<const ONE: bool> = Counted<Loom<ONE>>;
 fn take<const ONE: bool>() -> Option<Frame<ONE>> {
@@ -61,6 +62,25 @@ fn enough<const ONE: bool>(cpus: usize, times: usize) {
 fn heard_of<const ONE: bool>() {
     let (_, mut all) = with_free::<ONE>(0);
     let last = all.pop();
+    beside::<ONE>(move || {
+        drop(last);
+        reach::<ONE>(1)
+    });
+    wait_for::<ONE>(1);
+    let frame = take::<ONE>();
+    assert!(frame.is_some(), "no memory, and it had heard of a frame");
+    drop(frame);
+    over(all)
+}
+/// The same, and a third CPU gives a piece of the heap, which is no frame. Whoever waits has to wait for the other one too.
+fn beside_a_piece<const ONE: bool>() {
+    let (_, mut all) = with_free::<ONE>(0);
+    drop(all.pop());
+    let piece = Bytes::<Loom<ONE>>::new(&mut top(), &[0; 64]).expect("a frame to cut");
+    // The heap may have had a piece already.
+    all.extend(iter::from_fn(take::<ONE>));
+    let last = all.pop();
+    beside::<ONE>(move || drop(piece));
     beside::<ONE>(move || {
         drop(last);
         reach::<ONE>(1)
