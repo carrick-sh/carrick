@@ -35,12 +35,12 @@ use crate::{
     arguments,
     files::close_for_exec,
     linux::{Early, LinuxThread},
-    load::{Loader, Steps, first_stack, parse, place},
-    memory::{self, Most},
+    load::{Loader, Steps, first_stack, parse, place, will_have},
+    memory::Most,
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BEHIND, Errno, File, Limit, Payload, Resource, Told};
+use carrick_linux_abi::{BEHIND, Errno, File, FirstStack, Limit, Payload, Resource, Told};
 use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
@@ -155,33 +155,49 @@ where
     if wrong!(ClosesTooEarly) {
         close_for_exec(by.cx, me)?
     }
-    let new = new_program(&mut by, &file, &lists, told)?;
-    fits(cx, me, &new.0)?;
-    Ok(new)
+    let most = Most::for_the_caller(by.cx, me);
+    new_program(&mut by, &file, &lists, told, most)
 }
-/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
-fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
-    let most = Most::for_the_caller(cx, me);
-    if memory::fits(new, &mut cx.at, &cx.me, most)? {
-        Ok(())
-    } else {
-        Err(Errno::ENOMEM.into())
-    }
-}
-/// All of the new program, in a space that nobody runs in yet.
+/// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
+/// all.
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     file: &File<'_>,
     lists: &Lists,
     told: Told,
+    most: Most,
 ) -> Result<(Ref<Space<S>>, Start), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let program = parse::<S>(file.bytes).map_err(not_started)?;
     let stack = first_stack(by.cx, told, file.path, &program).map_err(not_started)?;
+    let asked = fits(&stack, most);
+    if wrong!(ItIsBroughtAllTheSame) {
+        let _too_early = bring(by, &stack, &mut Again::new(lists, told))?;
+    }
+    asked?;
+    bring(by, &stack, &mut Again::new(lists, told))
+}
+/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
+fn fits(stack: &FirstStack<'_>, most: Most) -> Result<(), Early> {
+    let all = will_have(stack).map_err(not_started)?;
+    if all.may_begin(most) {
+        Ok(())
+    } else {
+        Err(Errno::ENOMEM.into())
+    }
+}
+fn bring<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    stack: &FirstStack<'_>,
+    strings: &mut Again<'_>,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
-    let start = place(&space, by, &stack, &mut Again::new(lists, told));
+    let start = place(&space, by, stack, strings);
     let start = start.map_err(|why| match why {
         Failed::New(_) if wrong!(TheNewOnesNeedEndsTheOld) => {
             not_copied(by.cx, AccessError::NoMemory).into()

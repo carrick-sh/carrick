@@ -1,6 +1,6 @@
-//! What this process lends to its programs: its own standard output and error.
+//! What this process lends to its programs: its own standard output and error, and its input ([`Tap`]).
 //!
-//! Others use them too, so we may not change them, and a write may block for as long as it likes. Each has a
+//! Others use the outputs too, so we may not change them, and a write may block for as long as it likes. Each has a
 //! thread of its own for that. A request waits in line, is written, or is cut short:
 //!
 //! ```text
@@ -11,14 +11,15 @@
 use crate::{
     link::{GuestBuf, ReplyTo},
     lock,
-    reactor::{refused, until_ready, went, write_some},
+    reactor::{Woken, refused, until_ready, went, write_some},
+    tap::Tap,
     threads::{self, Alarm},
 };
 use carrick_wire::{HostError, wrong};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, ErrorKind, stderr, stdout},
+    io::{self, ErrorKind, stderr, stdin, stdout},
     mem::take,
     os::{
         fd::{AsFd, AsRawFd},
@@ -31,20 +32,32 @@ use std::{
 /// Something of this process that its programs may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lent {
+    /// Its standard input, as it was when the first program borrowed it.
+    Stdin,
     /// Its standard output, as it was when the first program borrowed it.
     Stdout,
     /// Its standard error, likewise.
     Stderr,
 }
-impl Lent {
+/// One of its two outputs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OwnOutput {
+    Stdout,
+    Stderr,
+}
+impl OwnOutput {
     /// As it is now. If the embedder puts something else in its place, this program keeps the old one.
-    pub(crate) fn file(self) -> io::Result<File> {
+    pub fn file(self) -> io::Result<File> {
         let own = match self {
-            Lent::Stdout => stdout().as_fd().try_clone_to_owned(),
-            Lent::Stderr => stderr().as_fd().try_clone_to_owned(),
+            OwnOutput::Stdout => stdout().as_fd().try_clone_to_owned(),
+            OwnOutput::Stderr => stderr().as_fd().try_clone_to_owned(),
         };
         own.map(File::from)
     }
+}
+/// The same for its input.
+pub(crate) fn own_input() -> io::Result<File> {
+    stdin().as_fd().try_clone_to_owned().map(File::from)
 }
 /// Both lead to the same terminal, pipe or file. On a Mac each TCP socket has the number 0, so nobody can say it of
 /// two of those.
@@ -56,14 +69,28 @@ pub(crate) fn are_one(one: &File, other: &File) -> io::Result<bool> {
 /// One for each, from the first program on that borrows it.
 #[derive(Default)]
 pub(crate) struct Lenders {
+    stdin: Option<(Arc<Tap>, JoinHandle<()>)>,
     stdout: Option<Lender>,
     stderr: Option<Lender>,
 }
 impl Lenders {
-    pub fn desk(&mut self, which: Lent, alarm: &Alarm) -> io::Result<Arc<Desk>> {
+    pub fn tap(&mut self, alarm: &Alarm) -> io::Result<Arc<Tap>> {
+        if let Some((tap, _)) = &self.stdin {
+            return Ok(tap.clone());
+        }
+        let (tap, woken) = Tap::new()?;
+        let (life, last) = (
+            |(its, woken): &mut (Arc<Tap>, Woken)| its.run(woken),
+            |(its, _): (Arc<Tap>, Woken)| its.leave(),
+        );
+        let name = format!("carrick {:?}", Lent::Stdin);
+        let thread = threads::spawn(name, alarm, (tap.clone(), woken), life, last)?;
+        Ok(self.stdin.insert((tap, thread)).0.clone())
+    }
+    pub fn desk(&mut self, which: OwnOutput, alarm: &Alarm) -> io::Result<Arc<Desk>> {
         let its = match which {
-            Lent::Stdout => &mut self.stdout,
-            Lent::Stderr => &mut self.stderr,
+            OwnOutput::Stdout => &mut self.stdout,
+            OwnOutput::Stderr => &mut self.stderr,
         };
         if let Some(there) = its {
             return Ok(there.desk.clone());
@@ -74,14 +101,17 @@ impl Lenders {
         let there = [&self.stdout, &self.stderr].into_iter().flatten();
         there.map(|lender| lender.desk.clone()).collect()
     }
-    /// The machine is over. These are still in a write, and go as soon as that lets go of them.
+    /// The machine is over. These are still in a read or a write, and go as soon as that lets go of them.
     pub fn end(self) -> Vec<Lent> {
-        let all = [(Lent::Stdout, self.stdout), (Lent::Stderr, self.stderr)];
-        let hangs = |lender: Option<Lender>| lender.is_some_and(|lender| !lender.end());
-        let hang = all
-            .into_iter()
-            .filter_map(|(which, lender)| hangs(lender).then_some(which));
-        hang.collect()
+        let reads = (self.stdin).is_some_and(|(tap, thread)| !tap.end() || thread.join().is_err());
+        let writes = |lender: Option<Lender>| lender.is_some_and(|lender| !lender.end());
+        let all = [
+            (Lent::Stdin, reads),
+            (Lent::Stdout, writes(self.stdout)),
+            (Lent::Stderr, writes(self.stderr)),
+        ];
+        let hang = all.into_iter().filter(|(_, hangs)| *hangs);
+        hang.map(|(which, _)| which).collect()
     }
 }
 /// The thread for one of them.
@@ -221,7 +251,7 @@ fn write(to: &File, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 impl Lender {
-    fn start(which: Lent, alarm: &Alarm) -> io::Result<Lender> {
+    fn start(which: OwnOutput, alarm: &Alarm) -> io::Result<Lender> {
         let desk = Arc::<Desk>::default();
         let its = desk.clone();
         let (life, last) = (
@@ -272,7 +302,7 @@ mod tests {
         }
         fn with(alarm: Alarm) -> Lending {
             let kernel = Kernel::new();
-            let lender = Lender::start(Lent::Stdout, &alarm).unwrap();
+            let lender = Lender::start(OwnOutput::Stdout, &alarm).unwrap();
             Lending { kernel, lender }
         }
         fn send(&self, to: &Arc<File>, slot: u32, bytes: &[u8]) {
