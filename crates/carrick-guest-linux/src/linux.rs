@@ -86,7 +86,7 @@ impl<S: Sys> LinuxThread<S> {
             memory,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
-            Features::default()
+            Features::EVERYTHING
         } else {
             *features
         };
@@ -164,7 +164,7 @@ where
     ) -> Result<Roles<S>, StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
         let features = if wrong!(TheSetGetsLost) {
-            Features::default()
+            Features::EVERYTHING
         } else {
             payload.first().features
         };
