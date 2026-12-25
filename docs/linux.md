@@ -498,6 +498,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Carrick also runs on a host whose CPU doesn't promise that its counter is steady, and there a program may see time run at another speed, or go back when it comes to another CPU.
   *Why:* Many virtual machines don't show that promise, and work well. `CPUID` tells a program whether the host made it.
 
+- **On x86-64 the counter of one CPU may be a little ahead of another's.**
+  It is if the host's own are, and by as much: about 75 ticks, or 30 ns, on some virtual machines. A program that reads the counter itself (`rdtsc`) on two CPUs can then see it go back, as it can on that host without carrick. With `clock_gettime` nobody has seen that ([#5028](https://github.com/carrick-sh/carrick/issues/5028)).
+  *Why:* Each CPU gets the host's counter with the same number added to it. Going into the kernel and out again takes longer than they differ by.
+
 - **The wall clock is as right as it was at the start.**
   It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices.
   *Why:* Reading the time stays inside of the machine, and the host's clock can't make it go back. A page that corrects it is planned.
