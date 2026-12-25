@@ -2,9 +2,9 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
-    shared_tests::{Cost, alone, cost, dares, fork, read, write},
+    shared_tests::{Cost, ORDERS, alone, cost, dares, fork, read, write},
     space_tests::{
-        ALL, Active, READ, Space, WRITE, first_in, from_the_first, map, map_at, protect, put,
+        ALL, Active, READ, Space, WRITE, first_in, from_the_first, get, map, map_at, protect, put,
         range, unmap, va,
     },
 };
@@ -20,6 +20,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "both_find_the_same_new_page" => alone(cx, both_find_the_same_new_page),
         "a_fork_leaves_shared_memory_open" => alone(cx, a_fork_leaves_shared_memory_open),
+        "one_list_has_both" => alone(cx, one_list_has_both),
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
         "two_bring_one_page_at_once" => two_bring_one_page_at_once(cx),
@@ -43,7 +44,13 @@ pub fn share(cx: &mut Cx, space: &Space, to: VaRange, rights: Rights) {
     let object = MemObject::zeros(&mut cx.at, to.pages).expect("room for an object");
     show(cx, space, to, rights, object)
 }
-fn show(cx: &mut Cx, space: &Space, to: VaRange, rights: Rights, object: Ref<MemObject<OneEach>>) {
+pub fn show(
+    cx: &mut Cx,
+    space: &Space,
+    to: VaRange,
+    rights: Rights,
+    object: Ref<MemObject<OneEach>>,
+) {
     let source = Source {
         object,
         first: PageNr(0),
@@ -73,7 +80,8 @@ enum Writes {
     FromElsewhere,
 }
 /// Nobody has touched a page of shared memory when somebody forks. Whoever comes first brings it, and the other one finds
-/// that same page, whether anything near it was there or not. None is copied or flushed. A private page beside it becomes two.
+/// that same page, whether anything near it was there or not. None is copied or flushed. If both have one list for these 2 MiB,
+/// the first one needs a list of its own for its new page. A private page beside it becomes two.
 fn both_find_the_same_new_page(cx: &mut Cx) {
     const NEW: usize = 1;
     const PRIVATE: usize = 2;
@@ -93,7 +101,7 @@ fn both_find_the_same_new_page(cx: &mut Cx) {
                 if child_first {
                     both.reverse()
                 }
-                for (space, byte, at) in both {
+                for (n, (space, byte, at)) in both.into_iter().enumerate() {
                     let program = |cx: &mut Cx, space: &Space| {
                         write(cx, space, at, byte).expect("it may be written")
                     };
@@ -116,7 +124,9 @@ fn both_find_the_same_new_page(cx: &mut Cx) {
                         }
                         Writes::FromElsewhere => (cost(cx, |cx| kernel(cx, space)), 0),
                     };
-                    assert_eq!(cost, [faults, 0, 0], "a page of shared memory: {how:?}")
+                    let lists = u64::from(n == 0 && near.is_some());
+                    let want = [faults, 0, 0, lists];
+                    assert_eq!(cost, want, "a page of shared memory: {how:?}, {near:?}")
                 }
                 for (space, ..) in both {
                     let was = two(cx, space, NEW);
@@ -162,7 +172,7 @@ fn a_fork_leaves_shared_memory_open(cx: &mut Cx) {
             child = Some(fork(cx, &parent));
             0
         });
-        assert_eq!(forked, [0, u64::from(private), 0], "a fork");
+        assert_eq!(forked, [0, u64::from(private), 0, 0], "a fork");
         let child = child.expect("it was made just now");
         let writes = |cx: &mut Cx, space: &Space, pages: Range<usize>, byte| {
             cost(cx, |cx| {
@@ -171,17 +181,108 @@ fn a_fork_leaves_shared_memory_open(cx: &mut Cx) {
             })
         };
         let now: Cost = writes(cx, &parent, 0..PAGES, 2);
-        assert_eq!(now, [0, 0, 0], "the parent goes on writing");
+        assert_eq!(now, [0, 0, 0, 0], "the parent goes on writing");
         if private {
             let now = writes(cx, &parent, PAGES..PAGES + 1, 2);
-            assert_eq!(now, [1, 1, 1], "a private page after a fork")
+            assert_eq!(now, [1, 1, 1, 1], "a private page after a fork")
         }
         let parent = parent.leave();
         let now = Active::with(cx, &child, |cx, space| writes(cx, space, 0..PAGES, 3));
         let faults = PAGES as u64;
-        assert_eq!(now, [faults, 0, 0], "a new child has no entries");
+        assert_eq!(now, [faults, 0, 0, 0], "a new child has no entries");
         for page in 0..PAGES {
             assert_eq!(two(cx, &parent, page), [3, 0], "what the child wrote")
+        }
+    }
+}
+
+/// The same 2 MiB have shared memory and private pages side by side, and a fork shares the list of both. So a program, its child
+/// and that one's child have one list, and all three write to each page, in every order. Shared memory is the same for all,
+/// whether anybody had touched it before or not. Of a private page each has its own.
+///
+/// Each step costs exactly this: a write to shared memory that is there costs no more than the entry. For anything else that is
+/// new in the list, the first two need a list of their own, once. Then the last one has the old list alone, and the private page
+/// in it too.
+fn one_list_has_both(cx: &mut Cx) {
+    // Shared memory that somebody touches before the forks, and some that nobody does. Then the same for private pages.
+    const OLD_SHARED: usize = 0;
+    const NEW_SHARED: usize = 1;
+    const OLD: usize = 2;
+    const NEW: usize = 3;
+    /// What was there before the forks, behind a byte for each of the three.
+    const BEFORE: usize = 3;
+    let byte_of = |page: usize, n: usize| va(place(page).get() + n as u64);
+    cx.drain();
+    let before = out(Count::FrameOut, Count::FrameBack);
+    for order in ORDERS {
+        for pages in [
+            [OLD_SHARED, NEW_SHARED, OLD, NEW],
+            [NEW_SHARED, OLD, OLD_SHARED, NEW],
+            [NEW, OLD, NEW_SHARED, OLD_SHARED],
+        ] {
+            let forks = |cx: &mut Cx, space: &Space, flushes: u64| {
+                let mut child = None;
+                let cost = cost(cx, |cx| {
+                    child = Some(fork(cx, space));
+                    0
+                });
+                assert_eq!(cost, [0, flushes, 0, 0], "a fork");
+                child.expect("it was made just now")
+            };
+            let first = Active::own(cx).leave();
+            let second = Active::with(cx, &first, |cx, space| {
+                share(cx, space, range(place(OLD_SHARED), 2), WRITE);
+                map(cx, space, Some(place(OLD)), 2, WRITE).expect("room");
+                for page in [OLD_SHARED, OLD] {
+                    write(cx, space, byte_of(page, BEFORE), 1).expect("it may be written");
+                }
+                forks(cx, space, 1)
+            });
+            let third = Active::with(cx, &second, |cx, space| forks(cx, space, 0));
+            let all = [first, second, third];
+            for (n, who) in order.into_iter().enumerate() {
+                let is_last = n == 2;
+                let mut has_its_list = is_last;
+                for page in pages {
+                    // Only the first program has entries, and the one for its private page only lets it read.
+                    let had = who == 0;
+                    let lists = u64::from(page != OLD_SHARED && !has_its_list);
+                    has_its_list |= lists > 0;
+                    let want: Cost = match page {
+                        OLD_SHARED => [u64::from(!had), 0, 0, lists],
+                        OLD => [1, u64::from(had), u64::from(!is_last), lists],
+                        _ => [1, 0, 0, lists],
+                    };
+                    let was = Active::with(cx, &all[who], |cx, space| {
+                        cost(cx, |cx| {
+                            let wrote = write(cx, space, byte_of(page, who), who as u8 + 2);
+                            wrote.expect("it may be written")
+                        })
+                    });
+                    assert_eq!(
+                        was, want,
+                        "page {page} of {who}, in {order:?} and {pages:?}"
+                    )
+                }
+            }
+            for (who, space) in all.iter().enumerate() {
+                for page in pages {
+                    let mut was = [0; 4];
+                    get(cx, space, place(page).get(), &mut was).expect("it may be read");
+                    let old = u8::from(matches!(page, OLD_SHARED | OLD));
+                    let mut want = [0, 0, 0, old];
+                    if matches!(page, OLD_SHARED | NEW_SHARED) {
+                        want = [2, 3, 4, old]
+                    } else {
+                        want[who] = who as u8 + 2
+                    }
+                    assert_eq!(was, want, "what {who} has in page {page}, in {order:?}")
+                }
+            }
+            drop(all);
+            cx.drain();
+            let left = out(Count::FrameOut, Count::FrameBack) - before;
+            assert_eq!(left, 0, "frames, in {order:?}")
         }
     }
 }
@@ -301,7 +402,8 @@ fn two_bring_one_page_at_once(cx: &mut Cx) {
     let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
     let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
     for round in 0..cx.rounds() {
-        // The space's own place for the page is there, so the first frame is the page. The object's is there or not.
+        // The parent has a list of its own, and in it a place for the page. So the first frame is the page. The object's place is
+        // there or not.
         let has_block = round % 2 == 1;
         let space = Active::shared(cx).leave();
         let made = (cx.cpu.0 == 0).then(|| {
@@ -310,7 +412,9 @@ fn two_bring_one_page_at_once(cx: &mut Cx) {
                 map(cx, space, Some(place(PRIVATE)), 1, WRITE).expect("room");
                 let near = if has_block { 0 } else { PRIVATE };
                 write(cx, space, place(near), 1).expect("it may be written");
-                fork(cx, space)
+                let child = fork(cx, space);
+                write(cx, space, place(PRIVATE), 2).expect("it may be written");
+                child
             })
         });
         let child = from_the_first(cx, made);

@@ -266,8 +266,9 @@ fn a_write_copies_and_the_image_stays() {
     })
 }
 
-/// A fork shares what the parent has written, and of the image's pages there is nothing to share: it copies their places, and
-/// counts none. So the page that nobody has written to is the image's in both, and each gets its own copy when it writes.
+/// After a fork both have one list, with what the parent has written and with the image's pages. Whoever changes it, also by
+/// reading another page of the image, gets a list of its own. That counts what the parent has written once more, and nothing of
+/// the image's. So the page that nobody has written to is the image's in both, and each gets its own copy when it writes.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn a_child_shares_what_it_should() {
@@ -291,7 +292,7 @@ fn a_child_shares_what_it_should() {
             write(cx, &parent, va(place(WRITTEN)), 0xee).expect("it may be written");
             let mut child = None;
             let cost = costs(cx, |cx| child = Some(fork(cx, &parent)));
-            assert_eq!(cost, [2, 0, 1], "a root, a block and a flush");
+            assert_eq!(cost, [1, 0, 1], "a root and a flush");
             let (parent, child) = (parent.leave(), child.expect("it was made just now"));
             for (space, who) in [(&child, "child"), (&parent, "parent")] {
                 sees(cx, space, [its(0), 0xee, its(2)], who)
@@ -996,7 +997,8 @@ fn a_right_that_comes_and_goes() {
             );
             step(cx, Forks::OnceItMayNot, WRITE);
             let (parent, child) = (parent.leave(), child.expect("it forked"));
-            for (space, byte) in [(&child, 0xc0), (&parent, 0xa0)] {
+            // Both have one list, so the first one that writes needs a list of its own as well.
+            for (space, byte, lists) in [(&child, 0xc0, 1), (&parent, 0xa0, 0)] {
                 Active::with(cx, space, |cx, space| {
                     protect(cx, space, pages(0, 1), Some(WRITE)).expect("it's mapped");
                     assert_eq!(
@@ -1007,7 +1009,8 @@ fn a_right_that_comes_and_goes() {
                     let cost = costs(cx, |cx| {
                         write(cx, space, at, byte).expect("it may be written");
                     });
-                    assert_eq!(cost[..2], [1, 1], "a page of its own, and a copy: {when:?}");
+                    let want = [1 + lists, 1];
+                    assert_eq!(cost[..2], want, "a page of its own, and a copy: {when:?}");
                     protect(cx, space, pages(0, 1), Some(READ)).expect("it's mapped");
                     let end = write(cx, space, at, 1);
                     assert!(

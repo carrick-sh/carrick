@@ -8,6 +8,7 @@ mod frames;
 mod free_list;
 mod heap;
 mod image;
+mod list;
 mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;

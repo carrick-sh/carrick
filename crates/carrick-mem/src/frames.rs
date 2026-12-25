@@ -11,8 +11,7 @@ use crate::{
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
-    wrong,
+    Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, low_byte, must, order, wrong,
 };
 use core::{
     alloc::Layout,
@@ -652,6 +651,19 @@ impl<S: Sys> Counted<S> {
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
     }
+    /// One less has it. If that was the last one, the frame goes back, and `before` that somebody may see to what is in it.
+    pub(crate) fn let_go(self, before: impl FnOnce(Frame)) {
+        let frame = self.into_frame();
+        if S::memory().frames.let_go(frame) {
+            before(frame);
+            S::count(Count::FrameBack);
+            if wrong!(TheLastCountForgetsTheFrame) {
+                return;
+            }
+            // SAFETY: that was the last count.
+            unsafe { bury::<S>(frame, 0) }
+        }
+    }
     /// # Safety
     /// `frame` came from `into_frame`, and this is that count's only use.
     pub(crate) unsafe fn from_frame(frame: Frame) -> Counted<S> {
@@ -672,14 +684,9 @@ impl<S: Sys> Clone for Counted<S> {
 }
 impl<S: Sys> Drop for Counted<S> {
     fn drop(&mut self) {
-        if S::memory().frames.let_go(self.frame) {
-            S::count(Count::FrameBack);
-            if wrong!(TheLastCountForgetsTheFrame) {
-                return;
-            }
-            // SAFETY: that was the last count.
-            unsafe { bury::<S>(self.frame, 0) }
-        }
+        // SAFETY: the count goes with this, and nobody uses it again.
+        let count = unsafe { Counted::<S>::from_frame(self.frame) };
+        count.let_go(|_| ())
     }
 }
 
@@ -695,98 +702,6 @@ impl<S: Sys> PageRef<S> {
         match self {
             PageRef::Ram(page) | PageRef::Everybodys(page) => page.frame(),
             PageRef::Image(frame) => *frame,
-        }
-    }
-}
-/// Which [`PageRef`] a [`PageSlot`] has, in its lowest two bits.
-const RAM: u64 = 0;
-const IMAGE: u64 = 1;
-const EVERYBODYS: u64 = 2;
-/// An `Option<PageRef>` in 8 bytes, because every fork copies them all.
-#[repr(transparent)]
-pub(crate) struct PageSlot<S: Sys> {
-    /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
-    word: u64,
-    from: PhantomData<fn() -> S>,
-}
-impl<S: Sys> PageSlot<S> {
-    pub(crate) const fn empty() -> PageSlot<S> {
-        PageSlot {
-            word: 0,
-            from: PhantomData,
-        }
-    }
-    pub(crate) fn new(page: PageRef<S>) -> PageSlot<S> {
-        const { laid_out(size_of::<PageSlot<S>>() == 8) };
-        let (frame, kind) = match page {
-            PageRef::Ram(page) => (page.into_frame(), RAM),
-            PageRef::Everybodys(page) if wrong!(ASharedPageIsCopied) => (page.into_frame(), RAM),
-            PageRef::Everybodys(page) => (page.into_frame(), EVERYBODYS),
-            PageRef::Image(frame) => (frame, IMAGE),
-        };
-        let word = frame.0 << 2 | kind;
-        check(word != 0, "frame 0 isn't free memory");
-        PageSlot {
-            word,
-            from: PhantomData,
-        }
-    }
-    pub(crate) fn frame(&self) -> Option<Frame> {
-        (self.word != 0).then_some(Frame(self.word >> 2))
-    }
-    /// Its frame of RAM, which is counted.
-    pub(crate) fn counted(&self) -> Option<Frame> {
-        self.frame()
-            .filter(|_| self.word & 3 != IMAGE || wrong!(AnImagePageIsCounted))
-    }
-    /// Would a write there reach anybody who mustn't see it? An image's page is everybody's to read. A page that is everybody's to
-    /// write isn't meant.
-    pub(crate) fn is_shared(&self) -> bool {
-        if self.word & 3 == EVERYBODYS {
-            return false;
-        }
-        let shared = |frame| S::memory().frames.is_shared(frame);
-        let is_images = self.counted().is_none() && !wrong!(AnImagePageIsWritable);
-        self.word != 0 && (is_images || self.counted().is_some_and(shared)) && !wrong!(NobodyCounts)
-    }
-    /// A page that is everybody's, for one more space. `None` if there is none yet.
-    pub(crate) fn for_one_more(&self) -> Option<Counted<S>> {
-        let frame = self.frame()?;
-        if !wrong!(ASecondHolderIsntCounted) {
-            S::memory().frames.share(frame)
-        }
-        // SAFETY: it was counted for this one just now.
-        Some(unsafe { Counted::from_frame(frame) })
-    }
-    /// This place has the page from now on, and so has whoever gets the answer.
-    pub(crate) fn begins_with(&mut self, page: Counted<S>) -> PageRef<S> {
-        let is_new = self.word == 0 || wrong!(TheSecondBringsItsOwn);
-        check(is_new, "PAGE: an object has two pages for one place");
-        if wrong!(AnObjectKeepsItsPages) {
-            S::memory().frames.share(page.frame())
-        }
-        *self = PageSlot::new(PageRef::Everybodys(page));
-        PageRef::Everybodys(must(self.for_one_more(), "it's there now"))
-    }
-    /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
-    /// it could (PAGE).
-    ///
-    /// That's a change for this one as well, so whoever does it has the slot alone.
-    pub(crate) fn share(&mut self) -> PageSlot<S> {
-        if let Some(frame) = self.counted() {
-            S::memory().frames.share(frame)
-        }
-        PageSlot {
-            word: self.word,
-            from: PhantomData,
-        }
-    }
-}
-impl<S: Sys> Drop for PageSlot<S> {
-    fn drop(&mut self) {
-        if let Some(frame) = self.counted() {
-            // SAFETY: `new` got it from `into_frame`, and the slot goes with it.
-            drop(unsafe { Counted::<S>::from_frame(frame) })
         }
     }
 }

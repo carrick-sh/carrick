@@ -19,6 +19,7 @@ use core::{
     hint::spin_loop,
     mem::MaybeUninit,
     ops::Range,
+    ptr::from_ref,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -54,11 +55,16 @@ struct OneCpu {
     then: UnsafeCell<[Option<Then>; 2]>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
+    /// The spinlocks that it holds, by their addresses, and how many. What is behind those is old.
+    holds: [AtomicUsize; DEEPEST],
+    depth: AtomicUsize,
     /// Entries of maps that this CPU has looked at.
     steps: AtomicU64,
     /// The most of them in one hold of a spinlock.
     longest_hold: AtomicU64,
 }
+/// More spinlocks than anybody holds at once. Each has a level of its own.
+const DEEPEST: usize = 16;
 /// This machine. There is one in a guest, and one in a process.
 struct All {
     ready: AtomicBool,
@@ -77,6 +83,8 @@ static ALL: All = All {
             list: DrainList::new(),
             then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
+            holds: [const { AtomicUsize::new(0) }; DEEPEST],
+            depth: AtomicUsize::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
             steps: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
@@ -174,6 +182,20 @@ impl OneEach {
                 unsafe { (&mut *all)[mine] = Some(then) }
             }
         }
+    }
+    /// Whether this CPU holds one of the locks on the machine's memory. Then it may not wait for another CPU, because that one may
+    /// want some too.
+    pub fn has_the_memory() -> bool {
+        OneEach::holds_one_in(ALL.memory.get())
+    }
+    /// The same for any other thing that has a spinlock in it, and that both want. It's only asked where that is, so it need not
+    /// be there any more.
+    pub fn holds_one_in<T>(all: *const T) -> bool {
+        let all = all.addr()..all.wrapping_add(1).addr();
+        let holds = here().holds.iter().take(here().depth.load(Relaxed));
+        holds
+            .into_iter()
+            .any(|lock| all.contains(&lock.load(Relaxed)))
     }
     /// How long this CPU has held a spinlock at most while it did `body`: as many steps as it took, each to an entry of a
     /// [`Map`](carrick_mem::Map). Steps are the same on every machine, and time isn't.
@@ -327,7 +349,10 @@ impl RawLock for OwnLock {
                 |_| spin_loop(),
                 || {
                     let before = steps();
+                    let depth = here().depth.fetch_add(1, Relaxed);
+                    here().holds[depth].store(from_ref(self).addr(), Relaxed);
                     let done = f();
+                    here().depth.store(depth, Relaxed);
                     here().longest_hold.fetch_max(steps() - before, Relaxed);
                     done
                 },

@@ -1,11 +1,11 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys,
-    space::{Block, BlockNr, NewBlock},
+    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant, list::List,
+    space::BlockNr,
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
 use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
-use carrick_wire::{image::FileBytes, must, wrong};
+use carrick_wire::{check, image::FileBytes, must, wrong};
 use core::ptr;
 
 /// Pages that spaces can map: a file's, or shared memory.
@@ -30,8 +30,8 @@ enum Back<S: Sys> {
         touched: Locked<Touched<S>, PagesL, S>,
     },
 }
-/// The pages of an object that somebody has touched.
-struct Touched<S: Sys>(Map<BlockNr, Block<S>, S>);
+/// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
+struct Touched<S: Sys>(Map<BlockNr, List<S>, S>);
 impl<S: Sys> Law for Touched<S> {
     /// Nobody waits for a page: whoever finds none brings it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -182,6 +182,14 @@ pub(crate) struct Everybodys<'a, S: Sys> {
     touched: &'a Locked<Touched<S>, PagesL, S>,
     nr: PageNr,
 }
+/// An object's list for 2 MiB without pages, and its place among the others. Both are taken before the lock.
+pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
+impl<S: Sys> NewBlock<S> {
+    pub(crate) fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
+        let room = Vacant::new(at)?;
+        Ok(NewBlock(room, List::new(S::memory().frames.take(at)?)))
+    }
+}
 /// Memory for one, taken while nothing is held.
 pub(crate) struct Brings<'a, S: Sys> {
     pub page: &'a mut Option<Counted<S>>,
@@ -204,7 +212,7 @@ impl<S: Sys> Everybodys<'_, S> {
         let (block, place) = BlockNr::of_page(self.nr);
         self.touched.with(at, |Touched(all), _| {
             let there = all.get(&block);
-            let slot = there.and_then(|block| block.slots().get(place));
+            let slot = there.and_then(|list| list.slots().get(place));
             let page = slot.and_then(|slot| slot.for_one_more());
             let brings_another = wrong!(TheSecondBringsItsOwn) && brings.page.is_some();
             if let Some(page) = page.filter(|_| !brings_another) {
@@ -218,20 +226,18 @@ impl<S: Sys> Everybodys<'_, S> {
                 return Err(lacks);
             }
             if there.is_none() {
-                must(brings.block.take(), "it's there").goes_into(all, block)
+                let NewBlock(room, list) = must(brings.block.take(), "it's there");
+                let old = all.insert(room, block, list);
+                check(old.is_none(), "PAGE: a block takes the place of another")
             }
             let page = must(brings.page.take(), "it's there");
-            let slot = all.get_mut(&block);
-            let slot = slot.and_then(|block| block.slots_mut().get_mut(place));
+            let slots = all.get_mut(&block).and_then(List::slots_mut);
+            let slot = slots.and_then(|slots| slots.get_mut(place));
             Ok(must(slot, "a block has a place for it").begins_with(page))
         })
     }
 }
 impl<S: Sys> Mapped<S> {
-    /// All who have its pages may write there, if they may write at all. So a fork takes no right away.
-    pub(crate) fn is_shared(&self) -> bool {
-        matches!(self, Mapped::Shared(_))
-    }
     fn source(&self) -> Option<&Source<S>> {
         match self {
             Mapped::Reserved | Mapped::Private(None) => None,
