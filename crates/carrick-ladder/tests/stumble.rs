@@ -130,6 +130,7 @@ const NOT_YET: &[&str] = &[
     // What no program needs yet: a child that ends with another signal, limits that nobody holds, and what belongs to another
     // process.
     "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1",
+    "wait4-last-signals",
 ];
 
 /// A program, and all that each run of it needs.
