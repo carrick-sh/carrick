@@ -92,7 +92,9 @@ fn from_log(log: &str) -> Result<New, String> {
             if !changes(other, &record).is_empty() {
                 return Err(format!("the log has two answers for {}", path.display()));
             }
-            keep_what_was_heard(other, &mut record)
+            if !wrong!(TheSecondAnswerIsEnough) {
+                keep_what_was_heard(other, &mut record)
+            }
         }
         all.insert(path, record);
     }
@@ -453,6 +455,14 @@ mod tests {
             (&unnoticed, &sometimes),
         ] {
             assert_eq!(taken(old, new).expect("it is no change"), sometimes);
+        }
+        // One log may have it twice: two jobs asked Linux about the same case.
+        let both = |first, second| format!("{}{}", log(first, &early), log(second, &early));
+        for (first, second) in [(&sometimes, &noticed), (&noticed, &sometimes)] {
+            fs::remove_file(&there).expect("it's from before");
+            take(&both(first, second), &folder).expect("it is one answer");
+            let there = there_is(&there).expect("it can be read");
+            assert_eq!(there.as_ref(), Some(&sometimes), "the mark is lost");
         }
         // Nobody had heard it, or nobody hears it any more although it came each time.
         for new in [&noticed, &unnoticed, &sometimes] {

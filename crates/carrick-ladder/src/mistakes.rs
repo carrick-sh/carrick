@@ -266,6 +266,12 @@ carrick_wire::mistakes! {
     /// Somebody listens to a program only once, and what a thread did in that run is taken for what it always does.
     OneRunSaysAllCalls => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_marked"
         says "somebody listened once"] only_on "x86_64";
+    /// A log has two records of one case, and only the first one says that a call comes sometimes. That is lost.
+    TheSecondAnswerIsEnough => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
+        says "the mark is lost"];
+    /// A call that a program makes only sometimes isn't among its calls, and nobody waits for carrick to have it.
+    SometimesIsNever => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_marked"
+        says "all that it makes"] only_on "x86_64";
     /// A program didn't make the call this time that somebody wanted to refuse, and counts as one that ends without it.
     OneRefusalIsEnough => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_really_refused"
         says "it came late"] only_on "x86_64";

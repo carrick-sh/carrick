@@ -91,7 +91,12 @@ pub struct Refused {
 impl Refused {
     /// All that anybody has heard of the program.
     pub fn calls(&self) -> Vec<u32> {
-        [&self.noticed[..], &self.unnoticed, &self.sometimes].concat()
+        let sometimes = if wrong!(SometimesIsNever) {
+            &[]
+        } else {
+            &self.sometimes[..]
+        };
+        [&self.noticed[..], &self.unnoticed, sometimes].concat()
     }
     /// The same without these.
     pub fn without(&self, calls: &[u32]) -> Refused {
@@ -1419,6 +1424,14 @@ mod tests {
         });
         let heard = heard.expect("nothing went wrong");
         assert_eq!(heard, (vec![1], vec![56, 202]), "somebody listened once");
+        // Carrick has to have those too before the case can pass.
+        let refused = Refused {
+            by_sha256: String::new(),
+            noticed: vec![1],
+            unnoticed: vec![12],
+            sometimes: vec![56, 202],
+        };
+        assert_eq!(refused.calls(), [1, 12, 56, 202], "all that it makes");
         // What goes wrong in a later run counts too.
         let mut runs = 0;
         let why = listened(LISTENS, || {
