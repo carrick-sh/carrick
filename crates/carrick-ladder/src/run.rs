@@ -19,6 +19,7 @@ use std::{
     ffi::{CStr, CString},
     iter,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 /// More than any program of the list writes, but for the timed ones.
@@ -274,6 +275,30 @@ pub fn status(end: End) -> RecordStatus {
         Status::Signalled(signal) => RecordStatus::Signalled(signal.get().into()),
     }
 }
+/// Tells a program that is slow from one that hangs. It has a count that only grows, and hangs if that has stood still for so long.
+/// How long all of it takes says nothing: beside other work that may be any time.
+pub struct GetsOn {
+    limit: Duration,
+    count: u64,
+    /// Since when.
+    since: Instant,
+}
+impl GetsOn {
+    pub fn within(limit: Duration, now: Instant) -> GetsOn {
+        GetsOn {
+            limit,
+            count: 0,
+            since: now,
+        }
+    }
+    /// Whether it hangs, by what its count is now.
+    pub fn hangs(&mut self, count: u64, now: Instant) -> bool {
+        if count != self.count && !wrong!(OnlyTheWholeTimeCounts) {
+            (self.count, self.since) = (count, now)
+        }
+        now.duration_since(self.since) > self.limit
+    }
+}
 /// What it does on real Linux. `tests/native.rs` asks Linux again, whenever it runs on one.
 pub fn on_linux(spec: &Spec) -> NativeRecord {
     record_of(&Case::plain(spec.name), host()).expect("its record")
@@ -283,6 +308,22 @@ pub fn on_linux(spec: &Spec) -> NativeRecord {
 mod tests {
     use super::*;
     use crate::programs::slice_2;
+
+    /// It needs far more than the limit for all of its work, and less for each piece.
+    #[test]
+    fn a_slow_program_gets_on() {
+        let limit = Duration::from_secs(60);
+        let mut now = Instant::now();
+        let mut program = GetsOn::within(limit, now);
+        for done in 1..=10 {
+            now += limit;
+            assert!(!program.hangs(done, now), "{done} pieces are done")
+        }
+        assert!(!program.hangs(10, now + limit), "it may still be at one");
+        let later = now + limit + Duration::from_millis(1);
+        assert!(program.hangs(10, later), "nothing has come for so long");
+        assert!(!program.hangs(11, later), "now something has")
+    }
 
     /// In a child and after an `execve` a case says the same. So only this notices if there is no `execve`.
     #[test]

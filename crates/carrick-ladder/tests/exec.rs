@@ -5,18 +5,24 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, LaunchSpec, Machine, System};
+use carrick::{Counts, LaunchSpec, Machine, Output, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
-    run::{image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code},
+    run::{
+        GetsOn, image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code,
+    },
 };
 use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
 use std::{
     hint::spin_loop,
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -90,7 +96,33 @@ fn as_on_linux(machine: &Machine, case: &Case) {
 }
 fn launched_as_on_linux(machine: &Machine, case: &Case, launch: LaunchSpec) {
     let running = machine.run(launch).expect("a launch");
-    let output = running.wait_with_output().expect("it runs");
+    said_as_on_linux(case, &running.wait_with_output().expect("it runs"))
+}
+/// The same for one that has hundreds of children, one after the other. It takes a second or two, and beside other work it may take
+/// minutes. So it hangs only if there is no new child for so long. Each has a kernel stack.
+fn as_on_linux_child_by_child(machine: &Machine, case: &Case) {
+    let running = machine.run(launch_case(case)).expect("a launch");
+    let (tell, ended) = channel();
+    let waits = thread::spawn(move || tell.send(running.wait_with_output()));
+    let mut children = GetsOn::within(LIMIT.time(), Instant::now());
+    let output = loop {
+        match ended.recv_timeout(Duration::from_millis(20)) {
+            Ok(output) => break output.expect("it runs"),
+            Err(RecvTimeoutError::Timeout) => {
+                let so_far = machine.count_so_far(Count::StackOut);
+                if children.hangs(so_far, Instant::now()) {
+                    let (name, limit) = (case.name, LIMIT.time());
+                    let does = machine.give_up();
+                    panic!("{name} has had no new child for {limit:?}, after {so_far}\n{does}")
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
+        }
+    };
+    waits.join().expect("it has told us").expect("we listen");
+    said_as_on_linux(case, &output)
+}
+fn said_as_on_linux(case: &Case, output: &Output) {
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let linux = record_of(case, host()).expect("its record");
     let here = RunDigest::of(status(output.end), out, err);
@@ -183,10 +215,12 @@ fn what_a_new_program_finds() {
 /// ignores is still ignored. No handler is. And a signal ends a process at every moment of an `execve`, 400 times.
 #[test]
 fn a_new_program_has_the_signals_that_wait() {
-    alone(|| {
+    // Each program has its own limit.
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(HangLimit::secs(3_600), || {
         for cpus in [1, 2, 4] {
             let machine = machine(cpus);
-            as_on_linux(&machine, case("carries"));
+            as_on_linux_child_by_child(&machine, case("carries"));
             stop(machine);
         }
     })
