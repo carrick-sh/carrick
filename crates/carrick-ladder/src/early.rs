@@ -473,6 +473,9 @@ const fn somebodys(name: &'static str, path: &'static str) -> Case {
 }
 /// What slice 3 has to show at its end.
 const DEMONSTRATION: &[&str; 2] = &["-c", "seq 1000 | sort -rn | head -3"];
+/// One program after another, and the shell goes on when each has ended. Both shells ask for `vfork` for that, and for `fork` in a
+/// pipeline.
+const ONE_BY_ONE: &[&str; 2] = &["-c", "expr 6 \\* 7; expr 1 - 1 > /dev/null; echo $?"];
 /// These need a handler for a signal.
 const WAITS_BEHIND: &[&str; 2] = &["-c", "seq 3 & wait"];
 const TRAPS: &[&str; 2] = &["-c", "trap 'echo hi' INT; kill -INT $$"];
@@ -523,9 +526,17 @@ const SLICE_3_DEBIAN: Early = Early {
             "usr/bin/perl",
             &["-e", "print 6 * 7, \"\\n\""],
         ),
+        // It wants to know what time it is before it looks for anything, and ends itself if nobody says so. On x86-64 it asks `time`,
+        // because carrick has no vDSO.
+        theirs(
+            "debian-find",
+            "usr/bin/find",
+            &["/etc", "-maxdepth", "1", "-name", "passwd"],
+        ),
         // Two shells that start nobody else.
         shell("debian-sh", &["-c", "echo from dash; exit 3"]),
         theirs("debian-bash", "bin/bash", &["-c", "echo $((6 * 7))"]),
+        shell("debian-one_by_one", ONE_BY_ONE),
         shell("debian-demonstration", DEMONSTRATION),
         shell("debian-waits_behind", WAITS_BEHIND),
         shell("debian-traps", TRAPS),
@@ -543,6 +554,7 @@ const SLICE_3_ALPINE: Early = Early {
     programs: &[],
     cases: &[
         somebodys("alpine-true", "bin/true"),
+        shell("alpine-one_by_one", ONE_BY_ONE),
         shell("alpine-demonstration", DEMONSTRATION),
         shell("alpine-waits_behind", WAITS_BEHIND),
         shell("alpine-traps", TRAPS),
