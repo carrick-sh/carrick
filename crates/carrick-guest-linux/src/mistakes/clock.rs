@@ -10,4 +10,10 @@ carrick_wire::mistakes! {
     EveryClockIsFine => [
         "carrick-ladder a_clock_says_how_fine_it_is" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "clocks: not as on Linux"];
+    /// `gettimeofday` has no place for the time zone, and a program doesn't hear the time either.
+    TheZoneComesFirst => [
+        "carrick-ladder a_bad_place_for_the_zone_keeps_the_time" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "clocks-older: not as on Linux"];
+    /// `time` answers what time it is, and leaves the place that it was given as it was.
+    TheTimeIsOnlyAnswered => ["carrick-ladder the_older_calls_show_the_wall_clock" says "how the parent ended"];
 }

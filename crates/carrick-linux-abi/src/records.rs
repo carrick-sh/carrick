@@ -239,8 +239,8 @@ record! {
     ///
     /// Bare: `secs` and `nanos` are as the program wrote them, until somebody asks for the duration.
     pub struct TimeSpec {
-        secs: u64,
-        nanos: u64,
+        pub(crate) secs: u64,
+        pub(crate) nanos: u64,
     }
 }
 flags! {

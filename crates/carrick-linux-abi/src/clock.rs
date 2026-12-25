@@ -1,6 +1,6 @@
-//! What a program calls a clock.
-use crate::{FromArg, Pid, call::only_here::OnlyHere};
-use carrick_wire::{low_half, wrong};
+//! What a program calls a clock, and how the two older calls write what the wall clock shows: gettimeofday(2) and time(2).
+use crate::{FromArg, Pid, TimeSpec, call::only_here::OnlyHere};
+use carrick_wire::{WallTime, low_half, record, wrong};
 
 /// Which clock a program means: clock_gettime(2) has the names. Linux looks only at the low half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,4 +51,50 @@ fn names_one(clock: u32) -> bool {
     let may_be = u32::try_from(number).is_ok_and(|number| number <= Pid::HIGHEST.get());
     let is_one = may_be && !matches!(kind, 3 | 7);
     is_one || wrong!(AnyNegativeNumberIsAClock) && clock.cast_signed() < 0
+}
+
+record! {
+    /// The wall clock in microseconds, for gettimeofday(2): timeval(3type). Both numbers are signed in C.
+    ///
+    /// Bare: `secs` and `micros` are one's two numbers, and only a program reads them.
+    pub struct TimeVal {
+        secs: u64,
+        micros: u64,
+    }
+    /// `struct timezone` of gettimeofday(2). Nobody goes by it any more: the C library has a time zone of its own, from a file.
+    ///
+    /// Bare: `minutes_west` and `summer_time` are one's two numbers. Linux has never used the second.
+    pub struct TimeZone {
+        minutes_west: u32,
+        summer_time: u32,
+    }
+}
+impl TimeZone {
+    pub const UTC: TimeZone = TimeZone {
+        minutes_west: 0,
+        summer_time: 0,
+    };
+}
+record! {
+    /// The wall clock in whole seconds, for time(2): `time_t`, which is signed in C.
+    ///
+    /// It's the call's answer too. So just before 1970 it's the same number as an error, on Linux as well: time(2), "BUGS".
+    pub struct Seconds(pub(crate) u64);
+}
+/// Rounded down, as each of Linux's clocks is.
+impl From<WallTime> for TimeVal {
+    fn from(at: WallTime) -> TimeVal {
+        let TimeSpec { secs, nanos } = at.into();
+        let micros = if wrong!(MicrosecondsAreNanoseconds) {
+            nanos
+        } else {
+            nanos / 1_000
+        };
+        TimeVal { secs, micros }
+    }
+}
+impl From<WallTime> for Seconds {
+    fn from(at: WallTime) -> Seconds {
+        Seconds(TimeSpec::from(at).secs)
+    }
 }

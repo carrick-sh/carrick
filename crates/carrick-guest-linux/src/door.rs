@@ -117,6 +117,8 @@ where
 
         Call::ClockGettime => passed.to(|args| clock::clock_gettime(cx, me, args)),
         Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
+        Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
+        Call::Time => passed.to(|args| clock::time(cx, me, args)),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),

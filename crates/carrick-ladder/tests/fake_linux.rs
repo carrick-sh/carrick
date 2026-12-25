@@ -19,11 +19,13 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
-    OpenFlags, Pid, Signal, Umask, X86_64,
+    OpenFlags, Pid, Seconds, Signal, Umask, X86_64,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
+use carrick_wire::{
+    Count, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
+};
 use std::{
     hint::spin_loop,
     mem,
@@ -184,6 +186,8 @@ const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
 const CLOCK_GETTIME: u64 = 228;
 const CLOCK_GETRES: u64 = 229;
+const GETTIMEOFDAY: u64 = 96;
+const TIME: u64 = 201;
 /// The first two may write a core file, so they count when a thread takes them.
 const SIGQUIT: u64 = 3;
 const SIGKILL: u64 = 9;
@@ -1375,7 +1379,14 @@ impl Family {
         self.does([CLOCK_GETTIME, clock, GIVES.into()]);
         self.finds(&time)
     }
+    /// So many words get [`NOT_YET`], where a call will write its record.
+    fn empties(&mut self, words: usize) {
+        let places = (GIVES.into()..).step_by(8).take(words);
+        self.0.extend(places.map(|at| Step::Store(at, NOT_YET)))
+    }
 }
+/// No clock shows this.
+const NOT_YET: u64 = u64::MAX;
 /// On this machine the clock stands at [`THEN`].
 fn linux_then(cpus: u32) -> Host {
     let mut host = linux_with(cpus);
@@ -1489,6 +1500,58 @@ fn a_bad_clock_comes_before_a_bad_place() {
     }
     all.ends();
     alone("a_bad_clock_comes_before_a_bad_place", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// gettimeofday(2) and time(2) round down what the wall clock shows, and leave alone what is behind their records. Nobody is in any
+/// time zone here.
+#[test]
+fn the_older_calls_show_the_wall_clock() {
+    const ZONE: u64 = GIVES as u64 + 16;
+    let [seconds, nanoseconds] = SINCE_1970;
+    let answer = Seconds::from(WallTime(0).saturating_add(Duration::from_secs(seconds)));
+    let mut all = Family::new();
+    let begins = all.here();
+    all.empties(4);
+    all.does([GETTIMEOFDAY, GIVES.into(), ZONE]);
+    all.finds(&[seconds, nanoseconds / 1_000, 0, NOT_YET]);
+    all.empties(2);
+    all.asks([TIME, GIVES.into(), 0], answer.into());
+    all.finds(&[seconds, NOT_YET]);
+    // Without a place too.
+    all.asks([TIME, 0, 0], answer.into());
+    all.does([GETTIMEOFDAY, 0, 0]);
+    all.ends();
+    alone("the_older_calls_show_the_wall_clock", || {
+        assert_eq!(
+            gaps_then(&all, begins),
+            Gaps::NONE,
+            "nothing here is unwritten"
+        )
+    })
+}
+/// The time comes first. So a program has it even if the zone finds no place, and has no zone if the time finds none.
+#[test]
+fn a_bad_place_for_the_zone_keeps_the_time() {
+    /// A user address, and nothing is there.
+    const NOWHERE: u64 = 0x1000;
+    let [seconds, nanoseconds] = SINCE_1970;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.empties(2);
+    all.asks([GETTIMEOFDAY, GIVES.into(), NOWHERE], Errno::EFAULT.into());
+    all.finds(&[seconds, nanoseconds / 1_000]);
+    all.empties(2);
+    all.asks([GETTIMEOFDAY, NOWHERE, GIVES.into()], Errno::EFAULT.into());
+    all.finds(&[NOT_YET]);
+    all.asks([GETTIMEOFDAY, 0, NOWHERE], Errno::EFAULT.into());
+    all.asks([TIME, NOWHERE, 0], Errno::EFAULT.into());
+    all.ends();
+    alone("a_bad_place_for_the_zone_keeps_the_time", || {
         assert_eq!(
             gaps_then(&all, begins),
             Gaps::NONE,

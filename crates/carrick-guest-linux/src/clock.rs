@@ -6,7 +6,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ClockId, Errno, TimeSpec};
+use carrick_linux_abi::{ClockId, Errno, Seconds, TimeSpec, TimeVal, TimeZone};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 use core::time::Duration;
@@ -19,6 +19,13 @@ arguments! {
     pub(crate) struct ClockGetresArgs {
         clock: ClockId | EINVAL,
         to: PlaceOrNull<TimeSpec>,
+    }
+    pub(crate) struct GettimeofdayArgs {
+        to: PlaceOrNull<TimeVal>,
+        zone: PlaceOrNull<TimeZone>,
+    }
+    pub(crate) struct TimeArgs {
+        to: PlaceOrNull<Seconds>,
     }
 }
 /// clock_gettime(2). The clock (EINVAL) comes before the place (EFAULT).
@@ -84,4 +91,39 @@ pub(crate) fn clock_getres<S: Sys>(
         to.put(cx, step.into())?
     }
     Ok(())
+}
+/// gettimeofday(2). It writes the time first, so that is there even if the place for the zone is bad.
+pub(crate) fn gettimeofday<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    args: GettimeofdayArgs,
+) -> Result<(), Early> {
+    let mut zone = args.zone.read();
+    if wrong!(TheZoneComesFirst)
+        && let Some(zone) = zone.take()
+    {
+        zone.put(cx, TimeZone::UTC)?
+    }
+    if let Some(to) = args.to.read() {
+        let now = cx.kernel().now().wall;
+        to.put(cx, now.into())?
+    }
+    if let Some(zone) = zone {
+        zone.put(cx, TimeZone::UTC)?
+    }
+    Ok(())
+}
+/// time(2). Its answer goes to the place too, if there is one.
+pub(crate) fn time<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    args: TimeArgs,
+) -> Result<Seconds, Early> {
+    let now = Seconds::from(cx.kernel().now().wall);
+    if let Some(to) = args.to.read()
+        && !wrong!(TheTimeIsOnlyAnswered)
+    {
+        to.put(cx, now)?
+    }
+    Ok(now)
 }

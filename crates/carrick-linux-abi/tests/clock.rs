@@ -1,5 +1,6 @@
-//! Which numbers are a clock.
-use carrick_linux_abi::{ClockId, FromArg};
+//! Which numbers are a clock, and what the older calls say of the time.
+use carrick_linux_abi::{Answer, ClockId, FromArg, Seconds, TimeVal};
+use carrick_wire::{Cursor, WallTime, bytes_of};
 
 /// Which numbers are a clock. `clocks` in `carrick-ladder` asks real Linux for most of them, and `c_library_clocks` has how the C library
 /// makes one out of a process's number.
@@ -46,5 +47,30 @@ fn a_number_is_a_clock_or_isnt() {
             let clock = may_be && kind != 3 && kind != 7;
             is((!one << 3 | kind).into(), clock.then_some(CpuTimeOfOne));
         }
+    }
+}
+
+/// gettimeofday(2) has microseconds, and time(2) only seconds. Both round down, before 1970 too, so neither is ever ahead of the
+/// clock.
+#[test]
+fn an_older_call_says_less_of_the_same_time() {
+    for (at, secs, micros) in [
+        (0, 0, 0),
+        (999, 0, 0),
+        (1_000, 0, 1),
+        (1_999_999_999, 1, 999_999),
+        (-1, -1, 999_999),
+        (-1_000_000_000, -1, 0),
+        (-1_000_000_001, -2, 999_999),
+        (i64::MAX, 9_223_372_036, 854_775),
+    ] {
+        let secs = i64::cast_unsigned(secs);
+        let time = TimeVal::from(WallTime(at));
+        let both = Cursor::new(bytes_of(&time)).take::<[u64; 2]>();
+        assert_eq!(both, Some([secs, micros]), "{at} ns");
+        let time = Seconds::from(WallTime(at));
+        let one = Cursor::new(bytes_of(&time)).take::<u64>();
+        assert_eq!(one, Some(secs), "{at} ns");
+        assert_eq!(Answer::from(time).register(), secs, "{at} ns");
     }
 }

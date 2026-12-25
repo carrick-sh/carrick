@@ -52,6 +52,8 @@ pub const WRITTEN: &[Call] = &[
     Call::Uname,
     Call::ClockGettime,
     Call::ClockGetres,
+    Call::Gettimeofday,
+    Call::Time,
     Call::Execve,
     Call::Clone,
     Call::Fork,
@@ -855,6 +857,11 @@ const SLICE_2: &[Case] = &[
     },
     // What the manuals promise: `MANUALS`.
     Case::plain("clocks"),
+    Case {
+        name: "clocks-older",
+        args: &["older"],
+        ..Case::plain("clocks")
+    },
     Case {
         brings: &["dumpable"],
         ..Case::plain("dumpable")

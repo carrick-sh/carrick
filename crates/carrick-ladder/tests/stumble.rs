@@ -520,6 +520,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Setgid
         | Call::ClockGettime
         | Call::ClockGetres
+        | Call::Gettimeofday
+        | Call::Time
         | Call::SchedGetaffinity
         | Call::Sysinfo
         | Call::Unknown(_) => &[],
