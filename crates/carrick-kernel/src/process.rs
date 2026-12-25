@@ -389,6 +389,7 @@ impl<S: Sys> Members<S> {
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
+        if first && end.how == How::OutOfMemory { S::count(carrick_wire::Count::StackOut) }
         let Some(thread) = &self.thread else {
             return;
         };

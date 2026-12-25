@@ -1,0 +1,242 @@
+[target.x86_64-unknown-none]
+linker = "rust-lld"
+[build]
+build-dir = "/var/tmp/w4964/wt/ts/runner/target/debug/build/carrick-linux-84b85f5cb81dae06/out/build"
+dep-info-basedir = "/var/tmp/w4964/wt/ts/runner/target/debug/build/carrick-linux-84b85f5cb81dae06/out/build"
+[profile.release]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+lto = false
+panic = "unwind"
+incremental = false
+codegen-units = 16
+rpath = false
+[profile.release.package."carrick-kernel"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-cpu-x86"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-wire"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-sync"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-linux"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-hvf"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-linux-abi"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-files"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-machine"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-cpu-arm64"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-ladder"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-kernel-linux"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-kvm"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-soft"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-elf"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-arch"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-guest-linux"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-mem"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-cpu-model"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-bare"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-soft-arm64"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-oci"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-model"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
+[profile.release.package."carrick-soft-x86"]
+overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+incremental = false
+codegen-units = 16
