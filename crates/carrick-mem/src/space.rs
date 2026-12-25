@@ -1,6 +1,6 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
@@ -108,7 +108,7 @@ impl<S: Sys> Mapping<S> {
             Below::Everybodys(its) => {
                 let page = its.get(at, has.for_everybody()).map_err(|lacks| {
                     NotYet::Lacks(Needs {
-                        page: lacks.page,
+                        pages: Pages(usize::from(lacks.page)),
                         their_block: lacks.block,
                         ..*needs
                     })
@@ -161,6 +161,10 @@ fn end_of(at: UserVa, pages: Pages) -> u64 {
 
 /// So many entries change in one hold of the lock on the page tables.
 pub(crate) const AT_ONCE: usize = 64;
+
+/// The first touch of new memory brings at most so many pages ([`Layout::new_pages`]). A power of two, and 1 would bring only the one
+/// that somebody needs.
+const NEW_AT_ONCE: usize = 64;
 
 /// `None` if they aren't whole pages in the user half, or none at all.
 fn whole(start: UserVa, pages: Pages) -> Option<VaRange> {
@@ -295,6 +299,48 @@ impl<S: Sys> Layout<S> {
             range,
             ..mapping.part(start)
         })
+    }
+    /// How many pages the first touch of `page` brings, that one included, which is number `n` of `mapping`. They are as many as
+    /// already lie right before it, up to [`NEW_AT_ONCE`]. So whoever goes through new memory in order takes few faults, and whoever
+    /// touches a page here and there gets one for each.
+    ///
+    /// They end with the mapping and with the block, and before the first page that is there. Only memory that begins as zeros
+    /// comes like that, and only if nobody may run it: code is published page by page.
+    fn new_pages(&self, mapping: &Mapping<S>, Pages(n): Pages, page: UserVa) -> Pages {
+        const ALONE: Pages = Pages(1);
+        let is_code = mapping.rights.is_some_and(|rights| rights.execute);
+        let is_code = is_code && !wrong!(NewCodeComesInMany);
+        if !matches!(mapping.what, Mapped::Private(None)) || is_code {
+            return ALONE;
+        }
+        let Some(block) = self.front.blocks.get(&BlockNr::of(page)) else {
+            return ALONE;
+        };
+        let (before, from_here) = block.list.slots().split_at(place(page));
+        let is_there = |slot: &&PageSlot<S>| slot.frame().is_some();
+        let before = before.iter().rev().take(n.min(NEW_AT_ONCE));
+        let many = if wrong!(ATouchAlwaysBringsMany) {
+            NEW_AT_ONCE
+        } else {
+            before.take_while(is_there).count()
+        };
+        let many = if wrong!(ATouchBringsOnlyItself) {
+            ALONE.0
+        } else {
+            many
+        };
+        let many = if wrong!(NewPagesGoTooFar) {
+            many
+        } else {
+            many.min(mapping.pages.0 - n)
+        };
+        let from_here = from_here.iter().take(many);
+        let free = if wrong!(NewPagesCoverAnother) {
+            from_here.count()
+        } else {
+            from_here.take_while(|slot| !is_there(slot)).count()
+        };
+        Pages(free.max(ALONE.0))
     }
     /// The highest place with nothing in it. Each step goes one entry down.
     fn gap(&self, pages: Pages) -> Option<VaRange> {
@@ -1406,7 +1452,7 @@ impl<S: Sys> Space<S> {
     ) -> Result<R, TouchError> {
         let mut has = Supplies::none();
         if wrong!(AFrameJustInCase) {
-            has.page = Some(S::memory().frames.take(at)?)
+            has.pages = Singles::of(S::memory().frames.take(at)?)
         }
         #[cfg(carrick_planted)]
         if wrong!(TheBytesComeTooLate) && !self.is_active() {
@@ -1422,7 +1468,7 @@ impl<S: Sys> Space<S> {
                         copy_page(Copied::all_of(old), &new)
                     }
                 });
-                has.page = Some(new)
+                has.pages = Singles::of(new)
             }
             let done = self.layout.write(at, me, |layout, at| {
                 let frame = self.repair(at, me, layout, va, access, &mut has)?;
@@ -1487,7 +1533,7 @@ impl<S: Sys> Space<S> {
         let n = index((va.get() - start.get()) / PAGE as u64);
         let page = page_of(VaRange { start, pages }, n);
         let there = self.tables.with(at, |tables, _| tables.look(page));
-        let trusts = wrong!(ATouchLooksOnce) && has.page.is_some();
+        let trusts = wrong!(ATouchLooksOnce) && has.pages.left().0 > 0;
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
             // to it looks again (DESIGN.md D7).
@@ -1510,7 +1556,7 @@ impl<S: Sys> Space<S> {
         };
         let is_new = matches!(found, Found::NoBlock);
         let mut needs = Needs {
-            page: false,
+            pages: Pages(0),
             room: is_new,
             list: is_new || changes && layout.front.is_shared(nr),
             their_block: false,
@@ -1524,7 +1570,11 @@ impl<S: Sys> Space<S> {
                 mapping.begins_with(at, Pages(n), access, &needs, has)?
             }
         };
-        needs.page = matches!(does, Does::Fill(_));
+        needs.pages = match does {
+            Does::Fill(None) => layout.new_pages(mapping, Pages(n), page),
+            Does::Fill(Some(_)) => Pages(1),
+            Does::Keep | Does::Show(_) => Pages(0),
+        };
         if wrong!(OnlyAPageOfItsOwnChangesTheList) && matches!(does, Does::Show(_)) {
             needs.list = needs.room
         }
@@ -1564,7 +1614,7 @@ impl<S: Sys> Space<S> {
         };
         let was_there = matches!(does, Does::Keep);
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
-        let new = does.page(&mut has.page);
+        let new = does.page(&mut has.pages);
         if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(layout.front.slot_mut(page).share());
@@ -1579,6 +1629,16 @@ impl<S: Sys> Space<S> {
         if is_an_images {
             self.show_neighbours(at, me, layout, page, rights)
         }
+        let many = if wrong!(NobodyLooksAgain) {
+            Pages(1 + has.pages.left().0)
+        } else {
+            needs.pages
+        };
+        let new = VaRange {
+            start: page,
+            pages: many,
+        };
+        self.show_new(at, me, &mut layout.front, new, rights, has);
         // The page was there, and only its entry wasn't. So it is with the others, if this is a new child.
         if was_there && (!writes || wrong!(AWriteBringsToo)) {
             let mapped = VaRange { start, pages };
@@ -1635,6 +1695,38 @@ impl<S: Sys> Space<S> {
             *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its))
         }
         self.enter(at, me, &mut layout.front, around, rights)
+    }
+    /// The first of these pages has come just now, and the others come with it, as far as `has` brings them. Nobody has touched them,
+    /// and they are zeros. If more came than have a place here, the rest goes back with `has`.
+    fn show_new(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        front: &mut Front<S>,
+        new: VaRange,
+        rights: Rights,
+        has: &mut Supplies<S>,
+    ) {
+        let Some(others) = behind(new, Pages(1)) else {
+            return;
+        };
+        let mut came = Pages(0);
+        for (va, new) in each_page(others).zip(&mut has.pages) {
+            *front.slot_mut(va) = PageSlot::new(PageRef::Ram(new));
+            came.0 += 1
+        }
+        if came.0 > 0 {
+            self.enter(
+                at,
+                me,
+                front,
+                VaRange {
+                    pages: came,
+                    ..others
+                },
+                rights,
+            )
+        }
     }
     /// Somebody has read `page` or run it, and it was there without an entry. Now all others get one that are there too, in its
     /// block and in the same mapping. Otherwise a child that reads what its parent has would take a fault for each.
@@ -1740,13 +1832,13 @@ enum Does<S: Sys> {
     Fill(Option<Copied>),
 }
 impl<S: Sys> Does<S> {
-    /// The page that goes there, with its bytes. If it's one of the space's own, that is `own`.
-    fn page(self, own: &mut Option<Counted<S>>) -> Option<PageRef<S>> {
+    /// The page that goes there, with its bytes. If it's one of the space's own, that is the next one of `own`.
+    fn page(self, own: &mut Singles<S>) -> Option<PageRef<S>> {
         match self {
             Does::Keep => None,
             Does::Show(its) => Some(its),
             Does::Fill(old) => {
-                let new = must(own.take(), "it has all that it needs");
+                let new = must(own.next(), "it has all that it needs");
                 if let Some(old) = old
                     && !wrong!(BreaksBesideAnother)
                 {
@@ -1760,8 +1852,9 @@ impl<S: Sys> Does<S> {
 /// What it takes to make a page usable, besides what is there.
 #[derive(Clone, Copy)]
 struct Needs {
-    /// The page itself, or a copy of it.
-    page: bool,
+    /// The page itself, or a copy of it. If it's more than one, the others are those behind it, and nobody needs them: whoever finds
+    /// fewer goes on with what there is.
+    pages: Pages,
     /// A place for the block. Nobody has touched any page of it.
     room: bool,
     /// The block's list, or one of its own, because another space has that one too.
@@ -1775,7 +1868,7 @@ struct Needs {
 /// Something is left over if somebody else was faster: a thread of the same program has repaired the page, or the only
 /// other one who had it has made a copy and let go. Nobody can know that before, because each space has a lock of its own.
 struct Supplies<S: Sys> {
-    page: Option<Counted<S>>,
+    pages: Singles<S>,
     room: Option<BlockRoom<S>>,
     list: Option<List<S>>,
     their_block: Option<NewBlock<S>>,
@@ -1787,7 +1880,7 @@ impl<S: Sys> Drop for Supplies<S> {
             return;
         }
         let lists = self.list.iter().count() + self.their_block.iter().count();
-        for _ in 0..usize::from(self.page.is_some()) + lists + self.tables.left() {
+        for _ in 0..self.pages.left().0 + lists + self.tables.left() {
             S::count(Count::FrameUnused)
         }
     }
@@ -1795,7 +1888,7 @@ impl<S: Sys> Drop for Supplies<S> {
 impl<S: Sys> Supplies<S> {
     const fn none() -> Supplies<S> {
         Supplies {
-            page: None,
+            pages: Singles::none(),
             room: None,
             list: None,
             their_block: None,
@@ -1804,24 +1897,18 @@ impl<S: Sys> Supplies<S> {
     }
     fn for_everybody(&mut self) -> Brings<'_, S> {
         Brings {
-            page: &mut self.page,
+            pages: &mut self.pages,
             block: &mut self.their_block,
         }
     }
     fn enough(&self, needs: &Needs) -> bool {
-        (self.page.is_some() || !needs.page)
+        (self.pages.left().0 > 0 || needs.pages.0 == 0)
             && (self.room.is_some() || !needs.room)
             && (self.list.is_some() || !needs.list)
             && (self.their_block.is_some() || !needs.their_block)
             && self.tables.covers(needs.tables)
     }
     fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
-        if needs.page && self.page.is_none() {
-            if wrong!(TouchTakesTwoFrames) {
-                drop(S::memory().frames.take(at)?)
-            }
-            self.page = Some(S::memory().frames.take(at)?)
-        }
         if needs.room && self.room.is_none() {
             let room = Vacant::new(at);
             #[cfg(carrick_planted)]
@@ -1840,6 +1927,13 @@ impl<S: Sys> Supplies<S> {
         if !self.tables.covers(needs.tables) {
             self.tables.fill(at, needs.tables)?
         }
+        // The last, because all others are needed, and of these only one is.
+        if needs.pages.0 > 0 && self.pages.left().0 == 0 {
+            if wrong!(TouchTakesTwoFrames) {
+                drop(S::memory().frames.take(at)?)
+            }
+            self.pages = S::memory().frames.take_singles(at, needs.pages)?
+        }
         Ok(())
     }
 }
@@ -1849,7 +1943,7 @@ impl<S: Sys> Supplies<S> {
     fn may_lose_its_frame<T, E>(&mut self, got: &Result<T, E>) {
         if got.is_err() && wrong!(ATouchLosesItsFrame) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
-            mem::forget(self.page.take())
+            mem::forget(mem::replace(&mut self.pages, Singles::none()))
         }
     }
 }

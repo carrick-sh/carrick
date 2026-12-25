@@ -193,6 +193,28 @@ carrick_wire::mistakes! {
     TouchTakesTwoFrames => [
         "carrick-ladder rows::a_page_comes_at_the_first_touch" says "a page, a block and three tables",
         "carrick-ladder a_fork_costs_exactly_this" says "100 rounds of fork [0, 0, 0, 0] on 1 CPUs"];
+    /// Whoever goes through new memory in order takes a fault for each page.
+    ATouchBringsOnlyItself => ["carrick-ladder rows::new_pages_in_order_come_together" says "faults at page 3",
+        "carrick-ladder first_touch_makes_no_exit" says "what the 100 MiB cost"];
+    /// Whoever touches one page here and one there gets 64 pages each time.
+    ATouchAlwaysBringsMany => ["carrick-ladder rows::new_pages_here_and_there_come_alone" says "page 0"];
+    /// New pages come behind the end of their mapping, where another one is.
+    NewPagesGoTooFar => ["carrick-ladder rows::new_pages_stay_in_their_place" says "up to the end of the mapping"];
+    /// New pages come in a row, also where somebody has a page already.
+    NewPagesCoverAnother => ["carrick-ladder rows::new_pages_stay_in_their_place"
+        says "PAGE: an entry goes from one page to another"];
+    /// A touch would like 64 pages. There aren't so many side by side, and it ends as if there was no memory.
+    NewPagesAreNeeded => ["carrick-ladder new_pages_come_alone_without_neighbours" says "there is memory"];
+    /// Memory is short, and whoever touches a page takes 63 more that nobody has asked for.
+    NobodyLooksHowMuchIsLeft => ["carrick-ladder new_pages_leave_the_last_memory_alone" says "little is left"];
+    /// Pages that came together are counted as one that is out, and each comes back by itself.
+    ARunIsCountedOnce => ["carrick-ladder rows::new_pages_in_order_come_together"
+        says "PAGE: more frames came back than were out"];
+    /// Whoever has frames for 8 new pages puts them all there, and doesn't look what came meanwhile.
+    NobodyLooksAgain => ["carrick-ladder rows::somebody_is_there_before_new_pages"
+        says "PAGE: an entry goes from one page to another"];
+    /// Memory that may be run comes in rows too, and the CPUs hear only of the first page that there is code.
+    NewCodeComesInMany => ["carrick-ladder rows::new_code_comes_page_by_page" says "page 2 of code"];
     /// A mapping takes a little of the heap for each GB.
     AMappingPaysForItsLength => ["carrick-ladder rows::a_large_mapping_costs_nothing"
         says "a terabyte costs more than three pages"];

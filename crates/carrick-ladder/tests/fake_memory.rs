@@ -4,6 +4,8 @@
 mod cx;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "../kernel/new_pages_tests.rs"]
+mod new_pages_tests;
 #[path = "../kernel/object_tests.rs"]
 mod object_tests;
 mod objects;
@@ -103,6 +105,7 @@ mod rows {
             space_tests::row,
             shared_tests::row,
             object_tests::row,
+            new_pages_tests::row,
         ];
         let known = rows.iter().any(|row| row(cx, name));
         assert!(known, "{name} isn't in these files");
@@ -194,6 +197,13 @@ mod rows {
         a_read_stays_in_its_mapping: 20;
         a_read_leaves_what_has_an_entry: 20;
         a_read_beside_a_read: 50;
+        new_pages_in_order_come_together: 3;
+        new_pages_here_and_there_come_alone: 3;
+        new_pages_stay_in_their_place: 5;
+        new_code_comes_page_by_page: 5;
+        new_pages_go_back_one_by_one: 5;
+        a_child_has_new_pages_of_its_own: 20;
+        somebody_is_there_before_new_pages: 50;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
