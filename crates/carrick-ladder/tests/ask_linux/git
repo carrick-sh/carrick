@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for git in `tests/ask_linux.rs`: whoever runs that has changed something, or has it committed.
+case "$*" in
+"rev-parse HEAD") echo abcdefabcdefabcdefabcdefabcdefabcdefabcd ;;
+"status --porcelain "*) [ "${SAYS-}" != "not committed" ] || echo " M crates/carrick-ladder/programs/openat.rs" ;;
+*) echo "nobody expects: git $*" >&2; exit 9 ;;
+esac

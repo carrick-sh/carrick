@@ -5,10 +5,11 @@
 # starts a run there that asks about these programs and does nothing else (`ask-linux.yml`), waits for it, and takes the
 # records out of it (`take-records.sh`). Look at what they say, and commit them.
 #
-# The programs have to be committed and pushed, and to be on our lists. No pull request is needed, and none of its checks.
+# The programs have to be committed and pushed, and to be on our lists. No pull request is needed, and none of its checks. The run
+# is always one of `main`'s workflow, and is told which commit to ask about: the one that is here.
 #
 #   ask-linux.sh NAME...          a program, or one of its cases
-#   ask-linux.sh --run NUMBER     the same with a run that somebody else has started, of the commit that is here
+#   ask-linux.sh --run NUMBER     the same with a run that somebody else has started for the commit that is here
 #   ask-linux.sh --here NAME...   asks the Linux of this machine, and only prints what it says. GitHub's machines do this. It
 #                                 needs Docker
 #
@@ -32,16 +33,16 @@ case ${1:?which programs?} in
 -*) echo "what is $1?" >&2; exit 1 ;;
 *)
     known "$@"
-    branch=$(git symbolic-ref --quiet --short HEAD) || { echo "this is no branch, and GitHub needs its name" >&2; exit 1; }
     new=$(git status --porcelain -- crates/carrick-ladder/programs crates/carrick-ladder/src)
     [ -z "$new" ] || { printf 'GitHub asks about what is committed, and this is not:\n%s\n' "$new" >&2; exit 1; }
-    there=$(gh api "$repo/git/ref/heads/$branch" --jq .object.sha) || there=
-    [ "$there" = "$(git rev-parse HEAD)" ] || { echo "push $branch first: GitHub has another commit of it, or none" >&2; exit 1; }
+    here=$(git rev-parse HEAD)
+    gh api "$repo/commits/$here" --jq .sha >/dev/null || { echo "GitHub doesn't have $here. Push it first" >&2; exit 1; }
     # It answers with the address of the run.
-    page=$(gh workflow run ask-linux.yml --repo "${repo#repos/}" --ref "$branch" --raw-field "programs=$*") || {
+    page=$(gh workflow run ask-linux.yml --repo "${repo#repos/}" --ref main \
+        --raw-field "programs=$*" --raw-field "commit=$here") || {
         cat >&2 <<END
-No run was started, and above is why. If GitHub doesn't know ask-linux.yml, $branch is older than that: merge main. If you may
-not start one, ask somebody who may: ask-linux.yml, on $branch, with the programs "$*". Then: $0 --run NUMBER
+No run was started, and above is why. If you may not start one, ask somebody who may: ask-linux.yml on main, with the programs
+"$*" and the commit $here. Then: $0 --run NUMBER
 END
         exit 1
     }
@@ -53,18 +54,18 @@ case $run in
 '' | *[!0-9]*) echo "\"$run\" is no number of a run" >&2; exit 1 ;;
 esac
 
-# Of another commit its records may be of other programs, or of ours run in another way.
-of=$(gh api "$repo/actions/runs/$run" --jq .head_sha)
-[ "$of" = "$(git rev-parse HEAD)" ] || {
-    echo "run $run is of commit $of, and here is $(git rev-parse HEAD). Nothing is written" >&2
-    exit 1
-}
 echo "waiting for run $run" >&2
+here=$(git rev-parse HEAD)
 failed=0
 while :; do
-    if state=$(gh api "$repo/actions/runs/$run" --jq '"\(.status) \(.conclusion) \(.html_url)"'); then
+    # The run's name ends with the commit. `take-records.sh` looks at that too, before it writes anything.
+    if said=$(gh api "$repo/actions/runs/$run" --jq '"\(.status) \(.conclusion) \(.html_url) \(.display_title | split(" ") | last)"'); then
         failed=0
-        case $state in completed\ *) break ;; esac
+        read -r state conclusion page of <<END
+$said
+END
+        [ "$of" = "$here" ] || { echo "run $run is about commit $of, and here is $here. Nothing is written" >&2; exit 1; }
+        [ "$state" != completed ] || break
     else
         # The run goes on, whether GitHub answers or not.
         failed=$((failed + 1))
@@ -73,7 +74,4 @@ while :; do
     sleep 10
 done
 scripts/take-records.sh "$run"
-case $state in
-"completed success "*) ;;
-*) echo "but not all is well with it: ${state#completed }" >&2; exit 1 ;;
-esac
+[ "$conclusion" = success ] || { echo "but not all is well with it: $conclusion $page" >&2; exit 1; }
