@@ -599,7 +599,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::ClockGetres
         | Call::SchedGetaffinity
         | Call::Sysinfo
-        | Call::Prctl
         | Call::Unknown(_) => false,
     }
 }
