@@ -11,6 +11,7 @@ use carrick_ladder::{
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, launch_case, status},
+    times::MEMORY,
     toy::InUse,
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -269,6 +270,9 @@ fn programs_that_only_need_children() {
     alone(|| {
         for name in [
             "forks",
+            "forks-written",
+            "forks-written-beside",
+            "forks-read",
             "kills-fault",
             "subshell",
             "inherits",
@@ -277,6 +281,31 @@ fn programs_that_only_need_children() {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }
+        }
+    })
+}
+/// What `against-docker` times with memory in use fits into the machine that it has there, 512 MiB too. All of that is written to
+/// on carrick, the parent sees each of its own writes, and a child each page of its parent. Here it forks only a few times.
+#[test]
+fn each_timed_fork_fits() {
+    alone(|| {
+        for timed in programs::TIMED {
+            let Some(memory) = timed.memory else {
+                continue;
+            };
+            let few = programs::Timed {
+                rounds: Some(programs::Rounds(5)),
+                ..*timed
+            };
+            let args = few.args();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let machine = machine(2, MEMORY);
+            let running = machine.run(launch(programs::named(few.program), &args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(says, programs::forks_says(5, memory), "{}", few.name);
+            stop(machine);
         }
     })
 }
@@ -498,21 +527,32 @@ fn places(machine: &Machine, program: &str) -> Vec<Place> {
         })
         .collect()
 }
-/// These have to meet, and so often. Only the first process waits, so two waits never can.
-const HAVE_TO_MEET: [[&str; 2]; 5] = [
-    ["exit", "exit"],
-    ["exit", "fork"],
-    ["exit", "wait"],
-    ["fork", "fork"],
-    ["fork", "wait"],
+/// These have to meet, and so often. Only the first process waits, so two waits never can. It's also the only one that kills, and it
+/// does so 800 times in a storm and not thousands of times. So those two have to meet an end or a fork less often.
+const HAVE_TO_MEET: [([&str; 2], u64); 12] = [
+    (["exec", "exec"], 1_000),
+    (["exec", "exit"], 1_000),
+    (["exec", "fork"], 1_000),
+    (["exec", "kill"], 1_000),
+    (["exec", "wait"], 1_000),
+    (["exit", "exit"], 1_000),
+    (["exit", "fork"], 1_000),
+    (["exit", "kill"], 300),
+    (["exit", "wait"], 1_000),
+    (["fork", "fork"], 1_000),
+    (["fork", "kill"], 300),
+    (["fork", "wait"], 1_000),
 ];
-const SO_OFTEN: u64 = 1_000;
-/// Far more storms than that takes.
-const MOST_STORMS: u32 = 200;
-/// 2,000 children, and half of them leave one of their own to process 1. Each says something, and every end is heard, as on Linux.
+/// Far more rounds than that takes.
+const MOST_ROUNDS: u32 = 100;
+/// 2,000 children, and each comes to its end in one of five ways: `programs/storm.rs` has them. Each says something, and every end is
+/// heard, as on Linux.
 ///
 /// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts the calls of which one
 /// had what the other one wanted at that moment, and begins again until each of these pairs has met so often.
+///
+/// Each second storm has only children that end by themselves. In the whole one so many become other programs that the rest seldom
+/// meet each other.
 #[test]
 fn storm() {
     let cpus = thread::available_parallelism().expect("the host says so");
@@ -521,30 +561,37 @@ fn storm() {
         "this host has one CPU for us, and on that no two calls can meet"
     );
     alone(|| {
-        let case = case("storm-exit-orphan");
+        let storms = ["storm", "storm-exit-orphan"].map(case);
         let begin = |cpus| {
             let machine = machine(cpus, 128 << 20);
             let places = places(&machine, "storm");
             (machine, places)
         };
         let (single, its) = begin(1);
-        does_as_on_linux(&single, case, &its, || ());
+        for case in storms {
+            does_as_on_linux(&single, case, &its, || ())
+        }
         has_all_its_calls(&stop(single));
         let (machine, places) = begin(4);
         let mut met = Met::default();
-        let short = |met: &Met| HAVE_TO_MEET.iter().any(|pair| met.times(*pair) < SO_OFTEN);
-        for storm in 1.. {
-            let mut meetings = Meetings::from_now_on(&machine);
-            does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
-            met.add(meetings.met(&places));
-            let lost = meetings.lost();
-            eprintln!("after {storm} storms: {met:?}. {lost} notes of the last one are lost");
+        let short = |met: &Met| {
+            let mut all = HAVE_TO_MEET.iter();
+            all.any(|(pair, so_often)| met.times(*pair) < *so_often)
+        };
+        for round in 1.. {
+            for case in storms {
+                let mut meetings = Meetings::from_now_on(&machine);
+                does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
+                met.add(meetings.met(&places));
+                let (name, lost) = (case.name, meetings.lost());
+                eprintln!("round {round}, after {name}: {met:?}. {lost} notes of it are lost")
+            }
             if !short(&met) {
                 break;
             }
             assert!(
-                storm < MOST_STORMS,
-                "too few have met after {storm} storms: {met:?}"
+                round < MOST_ROUNDS,
+                "too few have met after {round} rounds: {met:?}"
             )
         }
         assert_eq!(met.times(["wait", "wait"]), 0, "only one process waits");
@@ -591,16 +638,24 @@ struct Parent {
     fills: PipeReader,
 }
 impl Parent {
-    /// So many children, and each ends in this way.
-    fn of(machine: &Machine, how: &str, children: u32) -> Parent {
-        let children = children.to_string();
+    /// `ends` with these arguments: how its children end, and how many it has.
+    fn of(machine: &Machine, args: &'static [&'static str; 2]) -> Parent {
+        let case = Case {
+            args,
+            brings: &["ends"],
+            ..Case::plain("ends")
+        };
         let launch = LaunchSpec {
             stdout: Stdio::Piped,
             stderr: Stdio::Piped,
-            ..launch(programs::named("ends"), &[how, &children])
+            ..launch_case(&case)
         };
         let mut running = machine.run(launch).expect("a launch");
-        let says = format!("children that ended as they should: {children}\n");
+        let [how, children] = args;
+        let children: u32 = children.parse().expect("a number");
+        // An orphan ends too, and process 1 waits for both.
+        let ends = if *how == "orphan" { 2 } else { 1 };
+        let says = format!("processes that ended as they should: {}\n", children * ends);
         let mut said = vec![0; says.len()];
         let mut out = running.take_stdout().expect("a pipe");
         out.read_exact(&mut said).expect("it says so");
@@ -614,6 +669,13 @@ impl Parent {
         assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
     }
 }
+/// Each way to end, for no children, for some, and for twice as many.
+const WAYS: [[[&str; 2]; 3]; 4] = [
+    [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
+    [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
+    [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
+    [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
+];
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.
 ///
@@ -622,13 +684,16 @@ impl Parent {
 #[test]
 fn nothing_is_left_after_two_thousand_children() {
     alone(|| {
-        for cpus in [1, 4] {
+        for (cpus, way) in [1, 4]
+            .into_iter()
+            .flat_map(|cpus| WAYS.iter().map(move |way| (cpus, way)))
+        {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);
             let mut parents = Vec::new();
             let mut childless = None;
-            for children in [0, 1_000, 2_000] {
-                parents.push(Parent::of(&machine, "exit", children));
+            for parent @ [how, children] in way {
+                parents.push(Parent::of(&machine, parent));
                 let now = in_use(&machine);
                 // Less than before would be a process that has taken away what isn't its own.
                 let more = |now: u64, before: u64| {
@@ -640,12 +705,12 @@ fn nothing_is_left_after_two_thousand_children() {
                     pieces: more(now.pieces, before.pieces),
                     stacks: more(now.stacks, before.stacks),
                 };
-                eprintln!("{children} children on {cpus} CPUs: {its:?}");
+                eprintln!("{parent:?} on {cpus} CPUs: {its:?}");
                 assert_eq!(its.stacks, 1, "a process has one stack");
                 assert_eq!(
                     its,
                     *childless.get_or_insert(its),
-                    "what a process has after {children} children, on {cpus} CPUs, and what one has without any"
+                    "what a process has after {children} children, on {cpus} CPUs ({how}), and what one has without any"
                 );
                 before = now
             }
