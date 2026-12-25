@@ -94,6 +94,9 @@ carrick_wire::mistakes! {
     SharedMemoryTakesNothingAway => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "what was there is gone",
         "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+    /// Whoever asks for more large pages than the machine has memory hears of that, although the offset is what is wrong.
+    LargePagesArePromised => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
+        says "too much of large pages, from inside one"];
     /// A program that has a place in the tree and no file maps it all the same.
     APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
     /// A program that has a file open for reading gets a shared mapping to write to.
