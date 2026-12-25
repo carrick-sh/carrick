@@ -249,6 +249,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("features"),
     ladder("files"),
     ladder("fits"),
+    ladder("frames"),
     ladder("habits"),
     ladder("images"),
     ladder("inputs"),
