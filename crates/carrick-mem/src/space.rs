@@ -14,6 +14,9 @@ use carrick_sync::{
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{iter, mem, ptr::null, sync::atomic};
 
+mod unused;
+pub(crate) use unused::Looked;
+
 pub struct Space<S: Sys> {
     /// Whoever changes what is mapped, or copies it, has this all the while. So nobody else changes it in between, though
     /// `layout` is let go now and then for those who only touch a page.
@@ -327,7 +330,7 @@ impl Since {
 /// In the middle of something long the others have a turn. But whoever has been killed ends first, and hears of that in its next step.
 fn gives_way<S: Sys>(at: &mut At<'_, ChangeL>, me: &Current<'_, S>) {
     if me.word().alive().is_ok() || wrong!(TheKilledGiveWay) {
-        S::pauses(at)
+        S::pauses(&mut at.lend())
     }
 }
 /// Whoever looks for a mapping goes over so many in one hold of the list, and then gives way. Among half a million of them each takes
@@ -341,6 +344,8 @@ struct Half<S: Sys, F> {
     next: Option<Next>,
     /// Whether there may be memory for all of a mapping once more.
     promises: F,
+    /// There was no memory for a place in a list.
+    lacks_place: bool,
 }
 /// What a fork does next. It goes over all of the space once in each stage, and each is there for the first of its kind that is
 /// not below this place.
@@ -431,6 +436,14 @@ impl<S: Sys> Layout<S> {
             range,
             ..mapping.part(start)
         })
+    }
+    /// Nobody has touched the mapping that begins there, until now.
+    fn first_touch(&mut self, start: UserVa, access: Access) {
+        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
+        if !unnoticed && !wrong!(ATouchLeavesNoTrace) {
+            let mapping = self.mappings.get_mut(&start);
+            must(mapping, "it was there just now").is_touched = true
+        }
     }
     /// How many pages the first touch of `page` brings, that one included, which is number `n` of `mapping`. They are as many as
     /// already lie right before it, up to [`NEW_AT_ONCE`]. So whoever goes through new memory in order takes few faults, and whoever
@@ -800,6 +813,10 @@ struct Block<S: Sys> {
     /// writes such an entry says so ([`Turn::notes`]), and only a fork that has gone over all of the block takes it back. Nobody
     /// has it open while others have the list.
     is_open: bool,
+    /// A bit for each turn in which a page may be [unused](PageSlot::unused).
+    ///
+    /// Bare: one bit for each turn.
+    unused: u8,
 }
 /// Which block, counted from address 0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -886,11 +903,7 @@ impl<S: Sys> Front<S> {
             .flat_map(each_page)
             .find(is_there)
     }
-    fn add(&mut self, nr: BlockNr, room: BlockRoom<S>, list: List<S>) {
-        let block = Block {
-            list,
-            is_open: false,
-        };
+    fn add(&mut self, nr: BlockNr, room: BlockRoom<S>, block: Block<S>) {
         let old = self.blocks.insert(room, nr, block);
         check(old.is_none(), "PAGE: a block takes the place of another")
     }
@@ -958,7 +971,7 @@ impl<S: Sys> Front<S> {
     /// For whoever writes entries for these pages.
     fn turn(&mut self, range: VaRange) -> Turn<'_, S> {
         let block = must(self.blocks.get_mut(&BlockNr::of(range.start)), NO_SLOT);
-        let Block { list, is_open } = block;
+        let Block { list, is_open, .. } = block;
         Turn {
             range,
             slots: slots_of(list, range),
@@ -1051,7 +1064,7 @@ impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
         Space::with_notes(at, None)
     }
-    fn with_notes<H: MaySleep>(
+    fn with_notes<H: MayWaitForever>(
         at: &mut At<'_, H>,
         notes: Notes,
     ) -> Result<Ref<Space<S>>, NoMemory> {
@@ -1518,6 +1531,7 @@ impl<S: Sys> Space<S> {
             theirs: Layout::new(),
             next: Some(Next::FIRST),
             promises,
+            lacks_place: false,
         };
         // The list is let go while the CPUs still flush.
         let flushes_alone = [wrong!(AForkFlushesAlone), wrong!(ForksGoTogether)].contains(&true);
@@ -1531,7 +1545,7 @@ impl<S: Sys> Space<S> {
                 layout.is_forking = true;
                 if failed.is_none() {
                     failed = self.copies_on(at, me, layout, &mut half, &mut old).err();
-                    if failed.is_none() && half.next.is_some() {
+                    if half.lacks_place || failed.is_none() && half.next.is_some() {
                         return false;
                     }
                     // It ends here, also after a kill. Not before every CPU knows of the entries that did change. A second fork
@@ -1561,6 +1575,13 @@ impl<S: Sys> Space<S> {
             });
             if is_over {
                 break;
+            }
+            // Somebody may have to look through this very space, so it's here and not in the hold. Then the fork goes on where it was.
+            if mem::take(&mut half.lacks_place)
+                && !wrong!(AForkIsRefusedAtOnce)
+                && matches!(S::memory().gives_back_unused(at), Looked::GaveBack)
+            {
+                failed = None
             }
             // Not if it has failed: then it ends first.
             if failed.is_none() && !wrong!(AForkKeepsItsCpu) {
@@ -1615,11 +1636,14 @@ impl<S: Sys> Space<S> {
                     let mapping = from.and_then(|from| ours.mappings.starting_at(&from));
                     match mapping {
                         Some((&start, mapping)) => {
+                            // Before the promise, because this step may come again.
+                            let place = Vacant::new(at);
+                            half.lacks_place = place.is_err();
+                            let place = place?;
                             if !(half.promises)(&mapping.part(start)) {
                                 return Err(NoFork::NoMemory);
                             }
                             let end = end_of(start, mapping.pages);
-                            let place = Vacant::new(at)?;
                             theirs.mappings.insert(place, start, mapping.clone());
                             Some(Next::Mapping(UserVa::new(end)))
                         }
@@ -1628,7 +1652,9 @@ impl<S: Sys> Space<S> {
                 }
                 Next::List(from) => match ours.front.blocks.starting_at(&from) {
                     Some((nr, block)) if !wrong!(ChildGetsEmptyPages) => {
-                        theirs.front.add(*nr, Vacant::new(at)?, block.list.share());
+                        let place = Vacant::new(at);
+                        half.lacks_place = place.is_err();
+                        theirs.front.add(*nr, place?, block.share());
                         let mut next = nr.next();
                         if wrong!(AChildMissesABlock) {
                             next = next.next()
@@ -1949,11 +1975,8 @@ impl<S: Sys> Space<S> {
             return Err(NotYet::Lacks(needs));
         }
         // Nothing can fail from here on.
-        let was_touched = mapping.is_touched;
-        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
-        if !was_touched && !unnoticed && !wrong!(ATouchLeavesNoTrace) {
-            let mapping = layout.mappings.get_mut(&start);
-            must(mapping, "it was there just now").is_touched = true
+        if !mapping.is_touched {
+            layout.first_touch(start, access)
         }
         self.put_list(at, layout, page, &needs, has);
         let was_there = matches!(does, Does::Keep);
@@ -2024,7 +2047,7 @@ impl<S: Sys> Space<S> {
         };
         let nr = BlockNr::of(page);
         if let Some(room) = has.room.take_if(|_| needs.room) {
-            return layout.front.add(nr, room, list);
+            return layout.front.add(nr, room, Block::new(list));
         }
         let leaves_out =
             wrong!(TheNewListLeavesOneOut) && matches!(layout.front.find(page), Found::Shared(_));
@@ -2099,7 +2122,10 @@ impl<S: Sys> Space<S> {
         };
         let mut came = Pages(0);
         for (va, new) in each_page(others).zip(&mut has.pages) {
-            *front.slot_mut(va) = PageSlot::new(PageRef::Ram(new));
+            *front.slot_mut(va) = PageSlot::unused(new);
+            if let Some(block) = front.blocks.get_mut(&BlockNr::of(va)) {
+                block.has_unused(place(va) / AT_ONCE)
+            }
             came.0 += 1
         }
         if came.0 > 0 {
@@ -2288,10 +2314,14 @@ impl<S: Sys> Supplies<S> {
     /// Nobody needs what is left. Pages are free again when this returns, because there may be up to 64 of them that nobody has asked
     /// for, and somebody else may need one just now. The rest goes back at the next drain point.
     fn give_back<H: MaySleep>(&mut self, at: &mut At<'_, H>) {
+        self.keep(at, Pages(0))
+    }
+    /// The same, but it needs so many of them itself.
+    fn keep<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Pages) {
         if wrong!(UnusedPagesTakeTheirTime) {
             return;
         }
-        let pages = mem::replace(&mut self.pages, Singles::none());
+        let pages = self.pages.all_but(needs);
         Self::are_unused(pages.left().0);
         S::memory().frames.give_back(at, pages)
     }
@@ -2309,6 +2339,18 @@ impl<S: Sys> Supplies<S> {
             && self.tables.covers(needs.tables)
     }
     fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
+        let more = [
+            needs.room && self.room.is_none(),
+            needs.list && self.list.is_none(),
+            needs.their_block && self.their_block.is_none(),
+            !self.tables.covers(needs.tables),
+        ];
+        let own = Pages(needs.pages.0.min(1));
+        if more.contains(&true) && self.pages.left() > own && !wrong!(ATouchKeepsWhatItMayNotNeed) {
+            // Somebody has changed something since the last look, so it needs more than a page now. It would only like all but one of
+            // these, and there may be no other memory.
+            self.keep(at, own)
+        }
         if needs.room && self.room.is_none() {
             let room = Vacant::new(at);
             #[cfg(carrick_planted)]

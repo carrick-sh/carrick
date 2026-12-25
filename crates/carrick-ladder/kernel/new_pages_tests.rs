@@ -2,12 +2,15 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
-    shared_tests::{alone, fork, glances, read, write},
-    space_tests::{ALL, Active, READ, Space, WRITE, from_the_first, get, map, range, unmap, va},
+    shared_tests::{alone, dares, fork, glances, read, write},
+    space_tests::{
+        ALL, Active, READ, Space, WRITE, from_the_first, get, map, put, range, unmap, va,
+    },
 };
 use carrick_arch::{PAGE, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
+use carrick_mem::{Sys, TouchError};
 use carrick_wire::Count;
 
 /// False if `test` isn't in this file.
@@ -20,7 +23,11 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "new_pages_go_back_one_by_one" => alone(cx, new_pages_go_back_one_by_one),
         "a_block_goes_in_one" => alone(cx, a_block_goes_in_one),
         "a_child_has_new_pages_of_its_own" => alone(cx, a_child_has_new_pages_of_its_own),
+        "whoever_needs_memory_gets_what_came_along" => {
+            alone(cx, whoever_needs_memory_gets_what_came_along)
+        }
         "somebody_is_there_before_new_pages" => somebody_is_there_before_new_pages(cx),
+        "somebody_writes_as_a_page_goes" => somebody_writes_as_a_page_goes(cx),
         _ => return false,
     }
     true
@@ -355,6 +362,86 @@ fn a_child_has_new_pages_of_its_own(cx: &mut Cx) {
     })
 }
 
+/// Which pages of its memory a program touches. In each of these orders, some bring others along that it never needs.
+#[derive(Clone, Copy, Debug)]
+enum Touches {
+    All,
+    EverySecond,
+    /// The first 65 of 130.
+    HalfOf130,
+    /// The first 33 of 64. The last of them brings all the others.
+    HalfOf64,
+    /// 14 in 2 MiB, and each brings as many as it can. So all are there after them.
+    Few,
+}
+impl Touches {
+    const ALL: [Touches; 5] = [
+        Touches::All,
+        Touches::EverySecond,
+        Touches::HalfOf130,
+        Touches::HalfOf64,
+        Touches::Few,
+    ];
+    fn has(self, page: usize) -> bool {
+        match self {
+            Touches::All => true,
+            Touches::EverySecond => page.is_multiple_of(2),
+            Touches::HalfOf130 => page % 130 < 65,
+            Touches::HalfOf64 => page % 64 < 33,
+            Touches::Few => {
+                let page = page % BLOCK;
+                page.is_multiple_of(64) || (page < 64 && page.is_power_of_two())
+            }
+        }
+    }
+    /// So many of its pages does a program get, in this order, until it's refused one. Each keeps what it has written there.
+    fn until_refused(self, cx: &mut Cx, order: impl Iterator<Item = usize> + Clone) -> usize {
+        let byte = |page: usize| (page % 251) as u8 | 1;
+        let space = Active::own(cx);
+        map(cx, &space, Some(place(0)), most(), WRITE).expect("room");
+        let order = order.filter(|page| self.has(*page));
+        let mut touched = 0;
+        for page in order.clone() {
+            match write(cx, &space, place(page), byte(page)) {
+                Ok(_) => touched += 1,
+                Err(TouchError::NoMemory) => break,
+                Err(why) => panic!("{why:?}"),
+            }
+            // As before each way back to a program. Otherwise small pieces would stay on their way, and take frames of their own.
+            cx.drain()
+        }
+        for page in order.take(touched) {
+            assert_eq!(
+                glances(place(page)),
+                Some(byte(page)),
+                "page {page}, {self:?}"
+            )
+        }
+        drop(space);
+        cx.drain();
+        touched
+    }
+}
+/// Whole blocks, with more pages than any of these orders gets.
+fn most() -> usize {
+    (OneEach::memory().frames.all().0 * 40).next_multiple_of(BLOCK)
+}
+/// A program gets as far as if nothing ever came along, in whichever order it touches its memory. If the same pages are touched from
+/// the last one of each 2 MiB to its first, each of them comes alone, and that's what it is compared with. The 2 MiB come in the same
+/// order both times: what the kernel itself needs for each of them depends on that.
+pub fn whoever_needs_memory_gets_what_came_along(cx: &mut Cx) {
+    let before = out(Count::FrameOut, Count::FrameBack);
+    for touches in Touches::ALL {
+        let from_the_last = |page| page / BLOCK * BLOCK + (BLOCK - 1 - page % BLOCK);
+        let alone = touches.until_refused(cx, (0..most()).map(from_the_last));
+        let along = touches.until_refused(cx, 0..most());
+        assert_eq!(along, alone, "{touches:?}: pages with others, and alone");
+        assert!(alone > 0, "there is memory");
+        let after = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(after, before, "frames are out after {touches:?}")
+    }
+}
+
 /// What another thread does in the middle of a touch that brings 8 pages, from page 8 on.
 #[derive(Clone, Copy, Debug)]
 enum Does {
@@ -441,4 +528,121 @@ fn somebody_is_there_before_new_pages(cx: &mut Cx) {
         }
         cx.round_done()
     }
+}
+
+/// How another thread writes to a page that nobody has used, just when that goes.
+#[derive(Clone, Copy, Debug)]
+enum Writes {
+    /// Its CPU remembers the entry that has just gone, and writes with that.
+    OldEntry,
+    /// Its CPU has never seen the entry. So the kernel brings it a page.
+    Touch,
+    /// The kernel writes there, for a call of another program.
+    Kernel,
+}
+/// There is no memory, and a space has 7 pages that came along with an 8th. The first CPU looks for them. All their entries are gone,
+/// and no CPU has flushed yet, when somebody writes to one of them. What it writes stays, and the other pages go.
+///
+/// Whoever writes by an old entry does that after the first look at the page, which was still empty then. Whoever needs the kernel for
+/// it waits until the look is over.
+pub fn somebody_writes_as_a_page_goes(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("somebody writes to an unused page as it goes");
+    const ALL: [Writes; 3] = [Writes::OldEntry, Writes::Touch, Writes::Kernel];
+    let turns = cx.rounds() * ALL.len() as u32;
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(turns));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(turns));
+    for _ in 0..cx.rounds() {
+        for writes in ALL {
+            let space = (cx.cpu.0 == 0).then(|| {
+                let space = Active::own(cx);
+                map(cx, &space, Some(place(0)), 32, WRITE).expect("room");
+                touch_all(cx, &space, 0..9);
+                space.leave()
+            });
+            let space = from_the_first(cx, space);
+            let mut stays_empty = false;
+            if let Some(both) = &mut stays {
+                cx.meet();
+                until_somebody_looks(cx, || both.stay())
+            } else if let Some(both) = &mut comes {
+                // The kernel writes there with nobody's entries.
+                let active = !matches!(writes, Writes::Kernel);
+                let active = active.then(|| Active::new(space.clone()));
+                if let Writes::OldEntry = writes {
+                    for page in 9..16 {
+                        assert_eq!(glances(place(page)), Some(0), "page {page} came along")
+                    }
+                }
+                cx.meet();
+                both.wait();
+                let mut has_come = false;
+                let mut come = || {
+                    if !has_come {
+                        has_come = true;
+                        both.come()
+                    }
+                };
+                let at = place(12);
+                match writes {
+                    Writes::OldEntry => {
+                        let remembers = dares(at, 77);
+                        // The fake CPU surely remembers the old entry. A real one may have forgotten it.
+                        assert!(
+                            remembers || cfg!(target_os = "none"),
+                            "the entry has gone for good"
+                        );
+                        stays_empty = !remembers
+                    }
+                    Writes::Touch => {
+                        let write = || write(cx, &space, at, 77).expect("it may be written");
+                        OneEach::during(Place::HasToWait, &mut come, write);
+                    }
+                    Writes::Kernel => {
+                        let write = || put(cx, &space, at.get(), &mut [77]);
+                        OneEach::during(Place::HasToWait, &mut come, write)
+                            .expect("it may be written")
+                    }
+                }
+                come();
+                drop(active)
+            }
+            cx.meet();
+            Active::with(cx, &space, |cx, space| {
+                let others = (9..16).filter(|page| *page != 12);
+                assert_eq!(
+                    there(others).count(),
+                    0,
+                    "a page is still there: {writes:?}"
+                );
+                if cx.cpu.0 == 1 {
+                    let (byte, _) = read(cx, space, place(12)).expect("it may be read");
+                    let want = if stays_empty { 0 } else { 77 };
+                    assert_eq!(byte, want, "a write got lost: {writes:?}")
+                }
+            });
+            cx.meet();
+            drop(space);
+            cx.drain();
+            cx.meet()
+        }
+        cx.round_done()
+    }
+}
+/// Others need all the memory there is, page by page, until somebody has looked for unused pages. Calls `then` in the middle of that:
+/// their entries are gone, and no CPU has flushed yet.
+fn until_somebody_looks(cx: &mut Cx, then: impl FnMut()) {
+    let flushes = || OneEach::counts()[Count::Flush as usize];
+    let others = Space::new(&mut cx.at).expect("room");
+    map(cx, &others, Some(place(0)), most(), WRITE).expect("room");
+    let before = flushes();
+    // From the last one to the first, so none comes along with another one.
+    let mut pages = (0..most()).rev();
+    OneEach::during(Place::Counts(Count::Flush), then, || {
+        while flushes() == before {
+            let page = pages.next().expect("more than there is memory");
+            put(cx, &others, place(page).get(), &mut [1]).expect("somebody has a page for it")
+        }
+    });
+    drop(others);
+    cx.drain()
 }

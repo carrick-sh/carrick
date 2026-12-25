@@ -167,6 +167,8 @@ impl<S: Sys> Others<'_, S> {
 const RAM: u64 = 0;
 const IMAGE: u64 = 1;
 const EVERYBODYS: u64 = 2;
+/// RAM too. It came with another page, and maybe nobody has used it. If there is no memory, somebody looks: [`unused`](crate::unused).
+const UNUSED: u64 = 3;
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
@@ -195,6 +197,23 @@ impl<S: Sys> PageSlot<S> {
             word,
             from: PhantomData,
         }
+    }
+    /// It's zeros, and it came with another page that somebody needed.
+    pub(crate) fn unused(page: Counted<S>) -> PageSlot<S> {
+        let mut slot = PageSlot::new(PageRef::Ram(page));
+        if !wrong!(NobodyMarksWhatCameAlong) {
+            slot.word |= UNUSED
+        }
+        slot
+    }
+    /// Has nobody looked yet whether it's used?
+    pub(crate) fn may_be_unused(&self) -> bool {
+        self.word & 3 == UNUSED
+    }
+    /// It is used, and nobody has to look again.
+    pub(crate) fn is_used(&mut self) {
+        check(self.may_be_unused(), "nobody knows it yet");
+        self.word &= !UNUSED
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
         (self.word != 0).then_some(Frame(self.word >> 2))

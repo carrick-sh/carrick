@@ -37,6 +37,8 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("new_pages_go_back_one_by_one"),
     each_cpu("a_block_goes_in_one"),
     each_cpu("a_child_has_new_pages_of_its_own"),
+    each_cpu("whoever_needs_memory_gets_what_came_along"),
     each_cpu("somebody_is_there_before_new_pages"),
+    each_cpu("somebody_writes_as_a_page_goes"),
     each_cpu("touches_in_time"),
 ];

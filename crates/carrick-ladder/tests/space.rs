@@ -154,6 +154,14 @@ fn a_child_has_new_pages_of_its_own() {
     passes("a_child_has_new_pages_of_its_own", 500);
 }
 #[test]
+fn whoever_needs_memory_gets_what_came_along() {
+    passes("whoever_needs_memory_gets_what_came_along", 1);
+}
+#[test]
+fn somebody_writes_as_a_page_goes() {
+    passes("somebody_writes_as_a_page_goes", 20);
+}
+#[test]
 fn somebody_is_there_before_new_pages() {
     passes("somebody_is_there_before_new_pages", 2000);
 }

@@ -4,7 +4,7 @@ use crate::{
     space::BlockNr,
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
+use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, MayWaitForever, PagesL};
 use carrick_wire::{check, image::FileBytes, must, wrong};
 use core::ptr;
 
@@ -43,7 +43,7 @@ impl<S: Sys> Pooled for MemObject<S> {
 }
 impl<S: Sys> MemObject<S> {
     /// A file of an image.
-    pub fn of_file<H: MaySleep>(
+    pub fn of_file<H: MayWaitForever>(
         at: &mut At<'_, H>,
         image: ImageBytes,
         file: FileBytes,
@@ -51,14 +51,17 @@ impl<S: Sys> MemObject<S> {
         MemObject::new(at, Back::Image { image, file })
     }
     /// Memory that begins as zeros, for all who will map it.
-    pub fn zeros<H: MaySleep>(
+    pub fn zeros<H: MayWaitForever>(
         at: &mut At<'_, H>,
         len: Pages,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
         let touched = Locked::new(Touched(Map::new()));
         MemObject::new(at, Back::Zeros { len, touched })
     }
-    fn new<H: MaySleep>(at: &mut At<'_, H>, back: Back<S>) -> Result<Ref<MemObject<S>>, NoMemory> {
+    fn new<H: MayWaitForever>(
+        at: &mut At<'_, H>,
+        back: Back<S>,
+    ) -> Result<Ref<MemObject<S>>, NoMemory> {
         Ref::new(at, &S::memory().objects, MemObject { back })
     }
     fn has_the_pages_of(&self, other: &MemObject<S>) -> bool {

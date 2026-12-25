@@ -13,6 +13,8 @@ mod objects;
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
+#[path = "fake_memory/unused.rs"]
+mod unused;
 
 use carrick_arch::{Access, Arch, CpuId, KernelStack, PAGE, Pages, Trap, UserVa, VaRange};
 use carrick_bare::{Meeting, Shared, Stays};
@@ -30,7 +32,7 @@ use carrick_mem::{
     Memory, NewMapping, NoFork, NoMemory, PageNr, Pool, Pooled, Ref, Source, Sys, TouchError,
     Transfer, Vacant,
 };
-use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
+use carrick_sync::{At, Current, Drain, Law, LayoutL, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
@@ -3609,7 +3611,7 @@ fn a_first_touch_without_memory_changes_nothing() {
 /// Takes all frames and gives back so many, which lie side by side. They come in the order of their numbers.
 fn all_but(cx: &mut Cx, free: usize) -> Vec<Counted<Fake>> {
     cx.drain();
-    let mut all: Vec<_> = iter::from_fn(|| memory().frames.take(&mut cx.at).ok()).collect();
+    let mut all = all_frames(cx);
     all.sort_by_key(|frame| frame.frame().0);
     drop(all.split_off(all.len() - free));
     cx.drain();
@@ -4742,16 +4744,21 @@ impl Needs {
         }
     }
 }
-/// All that is free, for as long as somebody has this.
+/// All that is free, for as long as somebody has this. It leaves the spaces alone: whoever has a space's list doesn't look for pages in
+/// others that came along.
 fn all_frames(cx: &mut Cx) -> Vec<Counted<Fake>> {
     cx.drain();
-    iter::from_fn(|| memory().frames.take(&mut cx.at).ok()).collect()
+    let mut at = cx.at.lend::<LayoutL>();
+    iter::from_fn(|| memory().frames.take(&mut at).ok()).collect()
 }
 /// A space with so many pages, on no CPU.
 fn large(cx: &mut Cx, n: usize) -> Ref<Space> {
     let space = Active::own(cx);
     map(cx, &space, Some(va(SOMEWHERE)), n, WRITE).expect("room");
-    touch(cx, &space, pages(0, n));
+    // Not only touched: what nobody has used goes back by itself.
+    for page in 0..n as u64 {
+        write(cx, &space, pages(page, 1).start, 1).expect("it may be written");
+    }
     space.leave()
 }
 /// CPU 0 has all memory, and gives a space of 300 pages back in this way.
