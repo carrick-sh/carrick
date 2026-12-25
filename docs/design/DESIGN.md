@@ -955,11 +955,11 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 |---|---|---|---|
 | **Save** | The lane's own tests on the fake CPU, and its loom models. For a soft engine, its harness | any laptop. An engine needs Linux on its own CPU | 1 min |
 | **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
-| **Pull request** | Every test, the exact counts among them, and the lane's planted mistakes. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
+| **Pull request** | Every test, the exact counts among them, and the planted mistakes that the change can reach. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
 | **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
 | **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
-**Not there yet.** The runner of the mistakes can't pick a lane's before L1, so until then every pull request plants all of them, which takes about 6 minutes. The job `miri` alone takes about 20, and L1 splits it.
+**Not there yet.** A pull request doesn't go by lanes. It plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.
 
 - **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
 - **`main` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
@@ -968,7 +968,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **One script for the lints,** `scripts/lint.sh`, the same here and in CI (3.1). The tree has no findings.
 - **The m4 answers with a status, `mac-m4`,** on every head of `main` and of a slice branch. It counts the tests that ran. No test ran is a failure.
 - **One mechanism per pull request,** with the program it makes pass.
-- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants its lane's: those in the code that it owns, and those that its tests must catch, because a test can lose what it caught when only the test changes. If it touches another lane's files, it plants that lane's too. Every landing plants all of them.
+- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants those in the files that it changes, and those that the tests in them must catch, because a test can lose what it caught when only the test changes. Every landing plants all of them.
 - **Code checks its own invariants in test builds,** when it lets go of its lock. Then a test only has to cause trouble.
 - **No speed-up without a count or a measurement that asks for it.** The plain version lands first.
 - **A reviewer's fix is code like any other,** and gets a test and a second look. Where others wait for a piece, review starts at its first draft.

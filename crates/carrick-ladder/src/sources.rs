@@ -121,6 +121,12 @@ impl Test {
         let is_ignored = self.ignored.iter().any(|it| holds(it, on));
         self.is_there(on) && (!is_ignored || wrong!(AnIgnoredTestRuns))
     }
+    /// Only a build with planted mistakes runs it.
+    pub fn needs_mistakes(&self) -> bool {
+        ALL.into_iter()
+            .flat_map(|on| [on, on.released()])
+            .any(|on| self.runs(on.with_mistakes()) && !self.runs(on))
+    }
     /// Without its package.
     fn path(&self) -> &str {
         self.name.split_once(' ').map_or("", |(_, path)| path)
@@ -376,14 +382,9 @@ pub fn run_by_nobody(tests: &[Test], all: &[Planted], steps: &str) -> Vec<String
                 && (wrong!(AnyStepWillDo) || its_build && ALL.into_iter().any(runs))
         })
     };
-    let needs_mistakes = |test: &&Test| {
-        ALL.into_iter()
-            .flat_map(|on| [on, on.released()])
-            .any(|on| test.runs(on.with_mistakes()) && !test.runs(on))
-    };
     tests
         .iter()
-        .filter(needs_mistakes)
+        .filter(|test| test.needs_mistakes())
         .filter(|test| !named.contains(&test.name[..]) && !has_a_step(test))
         .map(|Test { name, at, .. }| {
             format!("{at}: only a planted build runs `{name}`, and no mistake names it, so no pull request runs it")
