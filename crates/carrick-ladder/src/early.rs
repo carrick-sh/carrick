@@ -339,6 +339,33 @@ const SLICE_3: Early = Early {
             until: Until::ItsCalls,
             why: "it calls `gettimeofday` and `time`",
         },
+        Later {
+            case: "mprotect-kinds",
+            until: Until::AProgramNeedsIt,
+            why: "it maps memory with `MAP_GROWSDOWN`. We know of no program that does",
+        },
+        // Slice 3 writes the name, the core file and no new privileges, and refuses the rest. So a program goes on as on an older Linux.
+        // The census is `docs/design/census2.txt`: what programs asked of real Linux while Debian's packages came and went.
+        Later {
+            case: "prctl",
+            until: Until::AProgramNeedsIt,
+            why: "it asks for the timers' slack, how time is measured, and `PR_SET_KEEPCAPS`. The census has the last of these, 4 times",
+        },
+        Later {
+            case: "prctl-capabilities",
+            until: Until::AProgramNeedsIt,
+            why: "it asks which capabilities there are, and for the securebits. The census has both, 611 and 59 times",
+        },
+        Later {
+            case: "prctl-family",
+            until: Until::AProgramNeedsIt,
+            why: "it asks for a signal when its parent dies, and to get orphans. The census has the signal, 4 times",
+        },
+        Later {
+            case: "prctl-memory",
+            until: Until::AProgramNeedsIt,
+            why: "it asks for `PR_SET_MDWE` and `PR_SET_THP_DISABLE`. The census has neither",
+        },
     ],
 };
 
