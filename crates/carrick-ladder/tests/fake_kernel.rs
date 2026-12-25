@@ -11,13 +11,14 @@ use carrick_ladder::{
     hosted::code,
     toy::load_code,
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Space, as_dyn};
+use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Atomics, BootRecord, Count, CrashRecord, End, How, PersonalityName, StartError, TraceRing,
 };
 use std::{
     hint::spin_loop,
+    iter,
     sync::{
         Mutex, OnceLock,
         atomic::{
@@ -667,6 +668,44 @@ fn an_old_space_goes_beside_a_busy_cpu() {
         ..PLAIN
     };
     runs("an_old_space_goes_beside_a_busy_cpu", it)
+}
+
+/// One CPU, and another program is ready the whole time. Whoever waits for memory loses its CPU, and may have a turn that others wait
+/// for. So it goes on before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other
+/// one's turn.
+#[test]
+fn whoever_waited_for_memory_goes_on_first() {
+    const WANTS: u8 = 0;
+    const COMPUTES: u8 = 1;
+    static RAN: AtomicBool = AtomicBool::new(false);
+    let it = Test {
+        first: |row| {
+            let both = [WANTS, COMPUTES].map(|who| row.launch(who));
+            both.iter().for_each(|one| _ = row.end_of(one))
+        },
+        program: |cx, who| {
+            if who == COMPUTES {
+                RAN.store(true, Relaxed);
+                return Err(StartError::BadProgram);
+            }
+            let frames = &Machine::memory().frames;
+            let mut all: Vec<_> = iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
+            assert!(!RAN.load(Relaxed), "the other program came first");
+            drop(all.pop());
+            let frame = frames.take(&mut cx.at);
+            assert!(frame.is_ok(), "no memory, and some was on its own list");
+            let ran = RAN.load(Relaxed);
+            assert!(!ran, "a program ran before whoever had its memory");
+            drop((frame, all));
+            cx.give_way();
+            let ran = RAN.load(Relaxed);
+            assert!(ran, "it gives way, and no other program runs");
+            Err(StartError::BadProgram)
+        },
+        cpus: 1,
+        ..PLAIN
+    };
+    runs("whoever_waited_for_memory_goes_on_first", it)
 }
 
 /// Returns when both threads are here, so each has a CPU.

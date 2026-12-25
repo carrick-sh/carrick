@@ -9,7 +9,7 @@ use crate::{
     heap::{Heap, Room},
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
-use carrick_sync::{At, Drain, Errand, Gate, HeapL, MaySleep, Prompt, State};
+use carrick_sync::{At, AtomU64, Drain, Errand, Gate, HeapL, MaySleep, Prompt, State};
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, low_byte, must, order, wrong,
 };
@@ -23,7 +23,7 @@ use core::{
     ptr::NonNull,
     slice,
     sync::atomic::{
-        AtomicU32, AtomicU64,
+        AtomicU32,
         Ordering::{Acquire, Relaxed, Release},
         fence,
     },
@@ -197,9 +197,9 @@ struct Table {
 /// Only the table says whether a frame is free. What is written in a frame may be a program's.
 pub struct Frames<S: Sys> {
     free: Gate<FreeFrames<S>, HeapL, S>,
-    /// A bit for each CPU that has memory on its drain list, and hasn't given all of it back yet. A CPU sets its own as the first
-    /// comes there, under whatever lock that is, and takes it back under the lock of `free`.
-    gives: AtomicU64,
+    /// A bit for each CPU that has memory on its way back: [`Line`]. A CPU sets its own under whatever lock it has, and takes it back
+    /// under the lock of `free`.
+    gives: S::U64,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
     first: Frame,
@@ -221,30 +221,67 @@ struct FreeFrames<S: Sys> {
     out: u64,
     /// Bare: a count of runs.
     runs_out: u64,
-    /// Memory comes back in turns, for whoever waits for it. A turn is for some CPUs, and is over once each of them has given back
-    /// all that was on its list. The next one begins at once, with those that have something there by then. So many are over.
-    ///
-    /// Bare: a count of turns.
-    turns: u64,
-    /// A bit for each CPU that this turn still waits for. 0 if there is no turn, and then nobody waits.
-    ///
-    /// Bare: one bit for each CPU.
-    turn: u64,
+    line: Line,
     from: PhantomData<fn() -> S>,
 }
-/// Somebody wants frames, and there were none. But some CPUs had memory on their lists just then, so it waits for those.
+/// Everybody who has found no frame stands in line, and this is all that decides when there is no memory (#4964):
 ///
-/// **Only for those.** On a busy machine some CPU has something there at any moment, and whoever waited for a moment without any
-/// might wait for ever. And each of these is done soon: a CPU neither sleeps nor goes back to a program before its list is empty, and
-/// a thread that has to wait leaves its CPU, which then sees to the list. So this is a [`Prompt`] wait, whatever lock its thread
-/// holds, and a kill needn't end it.
-#[derive(Clone, Copy, Debug)]
-struct Lack {
-    lengths: Lengths,
-    /// So many turns have to be over.
+/// 1. **What is on its way.** A frame has an owner, is free, or is on its way on a CPU whose bit in `gives` is set. The bit is there
+///    before the frame leaves its owner ([`on_its_way`], [`gives_soon`]), and goes once that CPU's list is empty. A CPU neither
+///    sleeps, nor changes to another thread, nor goes back to a program before that.
+/// 2. **Who gets what comes back.** Whoever finds no frame gets in line in the same hold of the lock. What comes back goes to the
+///    line in the hold that brings it, in order. So a giver that wants a frame again finds none, and gets in line at the back.
+/// 3. **What decides.** Only the first in line can hear that there is no memory. As it becomes the first, it notes whose bits are
+///    set, and it is refused once each of those CPUs has emptied its list. If one of them had had a frame that fits, the first in
+///    line would have it. So when it became the first, each such frame had an owner.
+/// 4. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU, times its place in line. That goes for
+///    the taker's own CPU too: it empties its list as the taker goes to sleep. An emptying needs nothing that a sleeper can hold,
+///    so this is a [`Prompt`] wait.
+///
+/// The note is made and struck out under the lock of `free`, and so are the bits taken back. Only a CPU that sets its bit doesn't have
+/// the lock. Whoever has heard of anything that it did after that sees the bit too, however weak the order is. Whoever
+/// hasn't can't tell that the frame had left its owner.
+///
+/// A kill takes nobody out of the line, because the wait is short. Whatever the killed one gets, it gives back as it ends.
+///
+/// Whoever wants a long run may be refused while single frames are free. Those behind it wait for that, and then have the frames.
+struct Line {
+    /// Bare: a count of those who stand here.
+    long: u32,
+    /// A bit for each CPU that the first in line still waits for.
     ///
-    /// Bare: a count of turns.
-    turns: u64,
+    /// Bare: one bit for each CPU.
+    waits_for: u64,
+}
+impl Line {
+    /// One more. If it's the first, it notes whose bits are set.
+    ///
+    /// Bare: a bit for each CPU.
+    fn join(&mut self, gives: u64) {
+        if self.long == 0 {
+            self.waits_for = gives
+        }
+        self.long += 1
+    }
+    /// The first has its answer, and now the next one is the first.
+    ///
+    /// Bare: a bit for each CPU.
+    fn next(&mut self, gives: u64) {
+        self.long = must(self.long.checked_sub(1), "somebody left the line twice");
+        if !wrong!(TheNextOneIsRefusedToo) {
+            self.waits_for = gives
+        }
+    }
+    /// This CPU's list is empty.
+    ///
+    /// Bare: one bit for each CPU.
+    fn gave_all(&mut self, cpu: u64) {
+        self.waits_for &= if wrong!(TheFirstToGiveWillDo) {
+            0
+        } else {
+            !cpu
+        }
+    }
 }
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
@@ -252,56 +289,30 @@ struct Lengths([u8; 2]);
 /// It's out from now on. True if somebody may have had it before.
 type Found<S> = (Run<S>, bool);
 impl<S: Sys> State for FreeFrames<S> {
-    type Want = Lack;
+    type Want = Lengths;
     type Got = Option<Found<S>>;
     const NAME: &'static str = "memory that is on its way back";
-    /// Frames are there, or whoever had any on its list has given them back, and others have them.
+    const FIFO: bool = true;
+    /// For the first in line. A frame is there, or none was on its way: [`Line`].
     ///
     /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
-    fn ready(&self, want: &Lack) -> bool {
-        let Lengths([least, _]) = want.lengths;
+    fn ready(&self, &Lengths([least, _]): &Lengths) -> bool {
         let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
-        let mut over = self.turns >= want.turns;
+        let mut waits_for = self.line.waits_for;
         if wrong!(WaitsUntilNobodyGives) {
-            over = S::memory().frames.gives.load(Relaxed) == 0
+            waits_for = S::memory().frames.gives.load(Relaxed)
         }
-        is_there || over
+        is_there || waits_for == 0
     }
-    fn take(&mut self, want: &Lack) -> Option<Found<S>> {
-        self.longest(want.lengths)
+    fn take(&mut self, lengths: &Lengths) -> Option<Found<S>> {
+        let found = self.longest(*lengths);
+        self.line.next(S::memory().frames.gives.load(Relaxed));
+        found
     }
 }
 impl<S: Sys> Prompt for FreeFrames<S> {}
 impl<S: Sys> FreeFrames<S> {
-    /// After so many turns, each CPU that has memory on its list now has given that back. `None` if there is no such CPU.
-    ///
-    /// Bare: a bit for each CPU, and a count of turns.
-    fn turns_for(&mut self, gives: u64) -> Option<u64> {
-        if gives == 0 {
-            return None;
-        }
-        if self.turn == 0 {
-            self.turn = gives;
-            return Some(self.turns + 1);
-        }
-        // This one may have begun before some of them had anything.
-        Some(self.turns + if wrong!(AnyTurnWillDo) { 1 } else { 2 })
-    }
-    /// This CPU has given all back, and these still have something.
-    ///
-    /// Bare: one bit for each CPU.
-    fn gave_all(&mut self, cpu: u64, gives: u64) {
-        if self.turn == 0 {
-            return;
-        }
-        self.turn &= !cpu;
-        if self.turn == 0 || wrong!(TheFirstToGiveWillDo) {
-            // If nobody has anything, the next turn is over too.
-            self.turns += if gives == 0 { 2 } else { 1 };
-            self.turn = gives
-        }
-    }
     /// The longest of these that there is, which is out from now on.
     fn longest(&mut self, Lengths([least, most]): Lengths) -> Option<Found<S>> {
         let frames = &S::memory().frames;
@@ -347,11 +358,13 @@ impl<S: Sys> Frames<S> {
                 end,
                 out: 0,
                 runs_out: 0,
-                turns: 0,
-                turn: 0,
+                line: Line {
+                    long: 0,
+                    waits_for: 0,
+                },
                 from: PhantomData,
             }),
-            gives: AtomicU64::new(0),
+            gives: S::U64::new(0),
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
@@ -366,6 +379,17 @@ impl<S: Sys> Frames<S> {
     pub fn free(&self, at: &mut At<'_, Drain>) -> Pages {
         let out = self.free.with(at, |free, _| index(free.out));
         Pages(self.table.len() - out)
+    }
+    /// For a test build, wherever this CPU goes on to another thread, to a program, or to sleep: others may wait for all that it
+    /// has on its way, so it has nothing there.
+    pub fn check_all_is_back(&self) {
+        if cfg!(debug_assertions) {
+            let gives = self.gives.load(Relaxed) & 1 << S::A::cpu().id.0;
+            check(
+                gives == 0,
+                "PAGE: a CPU goes on, and memory is still on its way there",
+            )
+        }
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
@@ -390,8 +414,8 @@ impl<S: Sys> Frames<S> {
     }
     /// The same, for the greatest of these `n` that there is.
     ///
-    /// All memory comes from here, so this is the one place where it runs out. That's only so if none is on its way back either:
-    /// if a CPU has some on its list, this waits for it ([`Lack`]).
+    /// All memory comes from here, so this is the one place where it runs out: [`Line`]. Whoever finds a frame, and nobody in line,
+    /// is done after one hold.
     fn take_longest<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
@@ -400,23 +424,32 @@ impl<S: Sys> Frames<S> {
         if lengths.0[1] > LARGEST {
             return Err(NoMemory);
         }
-        let found = self.free.with(at, |free, _| {
+        let gives = || self.gives.load(Relaxed);
+        let mut may_wait = !wrong!(NobodyWaitsForMemory);
+        let mut before = 0;
+        let mut found = self.free.with(at, |free, _| {
             if !S::may_allocate() {
-                return Err(None);
+                may_wait = false;
+                return None;
             }
-            free.longest(lengths).ok_or_else(|| {
-                if wrong!(NobodyWaitsForMemory) {
-                    return None;
-                }
-                let turns = free.turns_for(self.gives.load(Relaxed))?;
-                Some(Lack { lengths, turns })
-            })
+            if wrong!(NotesBeforeItsInLine) {
+                before = gives()
+            }
+            (free.line.long == 0 || wrong!(PassesTheLine))
+                .then(|| free.longest(lengths))
+                .flatten()
         });
-        let found = match found {
-            Ok(found) => Some(found),
-            Err(None) => None,
-            Err(Some(lack)) => S::with_me(|me| self.free.wait_prompt(at, me, lack)).flatten(),
-        };
+        if found.is_none() && may_wait {
+            // From here on it's one hold in which it looks again, notes who gives, and stands in line.
+            let joins = |free: &mut FreeFrames<S>| {
+                let mut gives = gives();
+                if wrong!(NotesBeforeItsInLine) {
+                    gives &= before
+                }
+                free.line.join(gives)
+            };
+            found = S::with_me(|me| self.free.wait_prompt_after(at, me, lengths, joins)).flatten()
+        }
         let (run, used) = found.ok_or(NoMemory)?;
         if used {
             let place = S::A::window(run.first);
@@ -730,21 +763,20 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
 /// All memory that comes back goes on this CPU's drain list here: a run, a piece of the heap, or an object, with all that ends
 /// with it. A space has nearly all that its program had.
 ///
-/// Whoever finds no memory before the list is empty waits for that. Whoever hears of anything that this CPU does later sees the bit
-/// in `gives` too. If one doesn't, it's as if it had come before.
-///
 /// # Safety
 /// As for [`DrainList::push`](carrick_sync::DrainList::push).
 pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
+    gives_soon::<S>();
     // SAFETY: the caller's. Nothing here sleeps.
-    unsafe {
-        S::drain_list(|list| {
-            if list.at_the_end(all_is_back::<S>) {
-                let gives = &S::memory().frames.gives;
-                gives.fetch_or(1 << S::A::cpu().id.0, Relaxed);
-            }
-            list.push(errand)
-        })
+    unsafe { S::drain_list(|list| list.push(errand)) }
+}
+/// This CPU is about to take frames from their owner, and they come on its list later: after a flush, for one. Whoever finds no memory
+/// before the list is empty waits for that: [`Line`]. The caller neither sleeps nor drains until they are on the list.
+pub(crate) fn gives_soon<S: Sys>() {
+    // SAFETY: nothing here sleeps.
+    let first = unsafe { S::drain_list(|list| list.at_the_end(all_is_back::<S>)) };
+    if first {
+        (S::memory().frames.gives).set_bits(1 << S::A::cpu().id.0, Relaxed);
     }
 }
 /// This CPU's list is empty.
@@ -752,9 +784,11 @@ fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
     let frames = &S::memory().frames;
     frames.free.with(at, |free, _| {
         let cpu = 1 << S::A::cpu().id.0;
-        let gives = frames.gives.fetch_and(!cpu, Relaxed) & !cpu;
+        if !wrong!(ACpuGivesForEver) {
+            frames.gives.clear_bits(cpu, Relaxed);
+        }
         if !wrong!(NobodySaysThatAllIsBack) {
-            free.gave_all(cpu, gives)
+            free.line.gave_all(cpu)
         }
     })
 }

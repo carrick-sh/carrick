@@ -174,8 +174,13 @@ impl<A: Arch> Sys for Real<A> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+        thread.wants_memory.store(true, Relaxed);
         // SAFETY: its own word.
-        Some(f(&unsafe { Current::new(thread.word()) }))
+        let done = f(&unsafe { Current::new(thread.word()) });
+        if !wrong!(MemoryStaysInFront) {
+            thread.wants_memory.store(false, Relaxed);
+        }
+        Some(done)
     }
     fn is_about(what: Doing) {
         if cfg!(carrick_planted)
@@ -1012,6 +1017,7 @@ impl<A: Arch> Desk<A> {
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
             let first = self.cpu.catch_up(at);
+            self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.
                 if wrong!(WhoGoesOnForgetsTheOthers) {

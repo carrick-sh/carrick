@@ -90,4 +90,10 @@ carrick_wire::mistakes! {
     /// The same, for a program that slept when it was killed.
     KilledSleeperWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "a command waits for programs that compute"];
+    /// Whoever has waited for memory goes behind the programs that are ready, and perhaps others wait for it.
+    MemoryComesBehindPrograms => ["carrick-ladder whoever_waited_for_memory_goes_on_first"
+        says "a program ran before whoever had its memory"];
+    /// Whoever has waited for memory once goes before all programs for ever.
+    MemoryStaysInFront => ["carrick-ladder whoever_waited_for_memory_goes_on_first"
+        says "it gives way, and no other program runs"];
 }
