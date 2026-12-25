@@ -326,6 +326,19 @@ carrick_wire::mistakes! {
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody forks a space that somebody else has",
         "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody forks a space that somebody else has"];
+    /// Whoever needs a change in the middle of a fork waits until it's over, lets go, and gets in line once more for its page.
+    AWaitForAForkIsTwo => ["carrick-ladder whoever_waits_for_a_fork_is_next"
+        says "a second fork came before the write"];
+    /// Its unfinished child still has some of the lists when somebody else may have the space's list again.
+    AFailedForkKeepsTheLists => [
+        "carrick-ladder a_page_comes_as_a_fork_is_killed" says "PAGE: a shared list has a page that may be written",
+        "carrick-ladder a_page_comes_as_a_fork_has_no_memory" says "PAGE: a shared list has a page that may be written"];
+    /// All of them go in one hold, however many there are.
+    AFailedForkGoesInOneHold => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
+        says "waits for a killed fork's"];
+    /// They go in several pieces, and after the first one the fork says that it's over.
+    AFailedForkIsOverEarly => ["carrick-ladder a_page_comes_as_a_fork_is_killed"
+        says "PAGE: a shared list has a page that may be written"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => [
         "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on",

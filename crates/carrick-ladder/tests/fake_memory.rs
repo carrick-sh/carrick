@@ -29,14 +29,15 @@ use carrick_wire::{Count, Racy, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
 use space_tests::{
-    Active, READ, RUN, Space, WRITE, end_of_heap, first_in, map, protect, range, reserve, touch,
-    unmap, va,
+    Active, READ, RUN, Space, WRITE, end_of_heap, first_in, map, protect, range, range_of, reserve,
+    touch, unmap, va,
 };
 use std::{
     array,
     cell::{Cell, RefCell},
     collections::BTreeSet,
     hint, iter, mem,
+    ops::Range,
     ptr::null_mut,
     rc::Rc,
     sync::{
@@ -1346,6 +1347,13 @@ struct Victim {
     stays: Rc<RefCell<Stays<'static>>>,
 }
 impl Victim {
+    /// A new thread on this CPU, and the next one that dies.
+    fn new_thread(&self, cx: &mut Cx) {
+        let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+        self.killer.who.store(word, Release);
+        // SAFETY: this thread's own. The one before is never used again.
+        cx.me = unsafe { Current::new(word) }
+    }
     /// Does `f` as a thread that is killed right after `then`, before the kernel's look number `n` at a frame. Says how
     /// often it looked after that.
     fn dies<R>(
@@ -1355,20 +1363,14 @@ impl Victim {
         then: impl FnOnce() + 'static,
         f: impl FnOnce(&mut Cx) -> R,
     ) -> (R, u32) {
-        let new_thread = |cx: &mut Cx| {
-            let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-            self.killer.who.store(word, Release);
-            // SAFETY: this thread's own. The one before is never used again.
-            cx.me = unsafe { Current::new(word) }
-        };
-        new_thread(cx);
+        self.new_thread(cx);
         let stays = self.stays.clone();
         let stay = move || {
             then();
             stays.borrow_mut().stay()
         };
         let (done, all) = at_look(n, stay, || f(cx));
-        new_thread(cx);
+        self.new_thread(cx);
         (done, all - n)
     }
 }
@@ -1471,6 +1473,288 @@ fn a_kill_ends_a_fork_within_a_turn() {
             assert!(
                 looks > KILLS,
                 "a fork of {looks} looks, and {KILLS} places in it"
+            )
+        })
+    })
+}
+/// The first page of each 2 MiB is written, so the next fork finds an entry there that allows it.
+fn write_in_each(cx: &mut Cx, space: &Space, blocks: Range<u64>) {
+    for block in blocks {
+        let first = pages(block * 512, 1).start;
+        shared_tests::write(cx, space, first, 1).expect("it may be written");
+    }
+}
+/// So many times 2 MiB, which is more than a fork goes over in two pieces.
+const MANY_BLOCKS: u64 = 200;
+/// A fork fails when the child already has some of the lists. Another thread of the program waits for the space's list at that moment,
+/// and wants a new page, in 2 MiB where the parent may still write to an old one. It gets its page, as if nobody had forked. If the
+/// child's lists were still there, that block would be shared and open, and the kernel would stop.
+///
+/// This goes on once for each of `blocks`, which says where the page is. `fails` forks, and stays in the hold in which that fails. The
+/// other thread does `first`, and then it comes. As soon as it has the space's list, the fork stops until that thread has its page,
+/// or waits for the rest of the fork. Says to that thread how often it slept for each page: once for the space's list, and once more if
+/// the fork wasn't over then.
+fn a_page_comes_as_a_fork_fails(
+    cx: &mut Cx,
+    [moment, next]: [&'static Meeting; 2],
+    blocks: &[u64],
+    mut fails: impl FnMut(&mut Cx, &Space, usize),
+    first: impl Fn(&mut Cx),
+) -> Vec<u32> {
+    let times = blocks.len() as u32;
+    let mut slept = vec![];
+    let space = Active::shared(cx);
+    let mut forks = (cx.cpu.0 == 0).then(|| next.stays(times));
+    let mut comes = (cx.cpu.0 == 1).then(|| (moment.comes(times), next.comes(times)));
+    if forks.is_some() {
+        let all = 512 * MANY_BLOCKS as usize;
+        map(cx, &space, Some(pages(0, 1).start), all, WRITE).expect("room");
+        write_in_each(cx, &space, 0..MANY_BLOCKS)
+    }
+    for (n, &block) in blocks.iter().enumerate() {
+        cx.meet();
+        if let Some(next) = &mut forks {
+            // A fork before this one may have taken that right.
+            write_in_each(cx, &space, block..block + 1);
+            OneEach::during(Place::LetsGo, || next.stay(), || fails(cx, &space, n))
+        }
+        if let Some((comes, next)) = &mut comes {
+            comes.wait();
+            first(cx);
+            let new = pages(block * 512 + 1 + n as u64, 1).start;
+            let mut sleeps = 0;
+            let falls_asleep = || {
+                sleeps += 1;
+                match sleeps {
+                    1 => comes.come(),
+                    _ => next.come(),
+                }
+                sleeps == 2
+            };
+            let done = OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
+                space.resolve(&mut cx.at, &cx.me, new, Access::Write)
+            });
+            done.expect("a new page beside a fork that fails");
+            assert!(sleeps > 0, "nobody had the list");
+            if sleeps == 1 {
+                next.come()
+            }
+            slept.push(sleeps)
+        }
+        cx.meet()
+    }
+    slept
+}
+#[test]
+fn a_page_comes_as_a_fork_is_killed() {
+    static MOMENT: Killer = Killer::new("a page comes as a fork is killed");
+    static NEXT: Meeting = Meeting::new("the fork goes on once somebody else had the list");
+    /// Which list the child is just getting when its parent is killed, counted from 1, and in which 2 MiB the new page is. That list
+    /// it still gets. In one piece go 64.
+    const KILLS: [(u64, u64); 7] = [
+        (1, 0),
+        (60, 59),
+        (64, 0),
+        (65, 64),
+        (130, 0),
+        (130, 129),
+        (MANY_BLOCKS, 150),
+    ];
+    alone("a_page_comes_as_a_fork_is_killed", || {
+        on(2, 64 << 20, 0, |cx| {
+            let victim = (cx.cpu.0 == 0).then(|| MOMENT.victim(KILLS.len() as u32));
+            let fails = |cx: &mut Cx, space: &Space, n: usize| {
+                let fork = |cx: &mut Cx| space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ());
+                let victim = victim.as_ref().expect("it forks");
+                victim.new_thread(cx);
+                // The space and its one mapping are a piece of the heap each. Then each list takes one, for its place in the child.
+                let mut pieces = 0;
+                let killed = || {
+                    pieces += 1;
+                    let is_now = pieces == 2 + KILLS[n].0;
+                    if is_now {
+                        victim.stays.borrow_mut().stay()
+                    }
+                    is_now
+                };
+                let new = OneEach::during_if(Place::Counts(Count::PieceOut), killed, || fork(cx));
+                victim.new_thread(cx);
+                assert!(matches!(new, Err(NoFork::Killed(_))), "kill {n}")
+            };
+            let slept = a_page_comes_as_a_fork_fails(
+                cx,
+                [&MOMENT.comes, &NEXT],
+                &KILLS.map(|(_, block)| block),
+                fails,
+                |cx| {
+                    // SAFETY: a leaked one, stored before the other CPU came there.
+                    let who = unsafe { &*MOMENT.who.load(Acquire) };
+                    who.kill(&mut cx.at)
+                },
+            );
+            // As many go in one hold as a piece of the fork has steps, or everybody else would wait for all of them.
+            for (slept, (lists, _)) in slept.into_iter().zip(KILLS) {
+                let want = if lists > 64 { 2 } else { 1 };
+                assert_eq!(slept, want, "waits for a killed fork's {lists} lists")
+            }
+        })
+    })
+}
+#[test]
+fn a_page_comes_as_a_fork_has_no_memory() {
+    static MOMENT: Meeting = Meeting::new("a page comes as a fork has no memory");
+    static NEXT: Meeting = Meeting::new("the fork goes on once somebody else had the list");
+    /// Which of its requests for a frame is refused, and where the new page is. The very first one is for the new space, and these are
+    /// for the lists.
+    const REFUSED: [(u32, u64); 2] = [(1, 0), (2, 100)];
+    alone("a_page_comes_as_a_fork_has_no_memory", || {
+        on(2, 64 << 20, 0, |cx| {
+            let mut stays = (cx.cpu.0 == 0).then(|| MOMENT.stays(REFUSED.len() as u32));
+            let mut hoard = Hoard(Default::default());
+            let fails = |cx: &mut Cx, space: &Space, n: usize| {
+                // Or the heap would have pieces enough for all lists, from the fork before.
+                hoard.leave(&mut cx.at, None);
+                let fork = || space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ());
+                let stays = stays.as_mut().expect("it forks");
+                let (new, _) = OneEach::during(
+                    Place::Refused,
+                    || stays.stay(),
+                    || Refuse::From(REFUSED[n].0).during(fork),
+                );
+                assert!(matches!(new, Err(NoFork::NoMemory)), "request {n}")
+            };
+            a_page_comes_as_a_fork_fails(
+                cx,
+                [&MOMENT, &NEXT],
+                &REFUSED.map(|(_, block)| block),
+                fails,
+                |_| (),
+            );
+        })
+    })
+}
+/// One thread forks its program, in many pieces. In between another one writes to a new page. That's a change of what the child gets,
+/// so it sleeps until the fork is over.
+struct WaitsForAFork {
+    in_the_middle: Meeting,
+    until_somebody_came: Meeting,
+    /// Whoever comes once the writer sleeps, and can kill it.
+    comes: Killer,
+}
+impl WaitsForAFork {
+    const fn new() -> WaitsForAFork {
+        WaitsForAFork {
+            in_the_middle: Meeting::new("a write comes in the middle of a fork"),
+            until_somebody_came: Meeting::new("something else has come before the fork is over"),
+            comes: Killer::new("somebody comes while a write waits for a fork"),
+        }
+    }
+    /// All of that, on two CPUs. The third one does `meanwhile` once the writer sleeps. The fork goes on when that calls what it gets.
+    /// Says to the writer what became of its write.
+    fn with(
+        &'static self,
+        cx: &mut Cx,
+        meanwhile: impl FnOnce(&mut Cx, &Space, &mut dyn FnMut()),
+    ) -> Option<Result<(), AccessError>> {
+        const BLOCKS: u64 = 70;
+        let space = Active::shared(cx).leave();
+        let done = match cx.cpu.0 {
+            0 => {
+                let mut middle = self.in_the_middle.stays(1);
+                let mut somebody = self.until_somebody_came.stays(1);
+                Active::with(cx, &space, |cx, space| {
+                    let all = 512 * BLOCKS as usize;
+                    map(cx, space, Some(pages(0, 1).start), all, WRITE).expect("room");
+                    write_in_each(cx, space, 0..BLOCKS)
+                });
+                cx.meet();
+                let mut is_first = true;
+                let child = shared_tests::fork_beside(cx, &space, || {
+                    if mem::take(&mut is_first) {
+                        middle.stay();
+                        somebody.stay()
+                    }
+                });
+                assert_eq!(
+                    byte(cx, &child, 1),
+                    Some(0),
+                    "a write waited for a fork, and its child sees it"
+                );
+                None
+            }
+            1 => {
+                let mut middle = self.in_the_middle.comes(1);
+                let writer = self.comes.victim(1);
+                writer.new_thread(cx);
+                cx.meet();
+                middle.wait();
+                let falls_asleep = || {
+                    middle.come();
+                    writer.stays.borrow_mut().stay()
+                };
+                let done = OneEach::during(Place::FallsAsleep, falls_asleep, || {
+                    let at = range_of(pages(1, 1).start.get(), 1).expect("a page");
+                    Transfer::new(&space, at).put_bytes(&mut cx.at, &cx.me, &[2])
+                });
+                writer.new_thread(cx);
+                Some(done)
+            }
+            _ => {
+                let mut fork = self.until_somebody_came.comes(1);
+                let mut writer = self.comes.comes.comes(1);
+                cx.meet();
+                writer.wait();
+                meanwhile(cx, &space, &mut || {
+                    writer.come();
+                    fork.wait();
+                    fork.come()
+                });
+                None
+            }
+        };
+        cx.meet();
+        done
+    }
+}
+/// Somebody is killed there. It goes at once, and doesn't wait for the rest of the fork.
+#[test]
+fn a_kill_ends_the_wait_for_a_fork() {
+    static WAITS: WaitsForAFork = WaitsForAFork::new();
+    alone("a_kill_ends_the_wait_for_a_fork", || {
+        on(3, 16 << 20, 0, |cx| {
+            let done = WAITS.with(cx, |cx, _, goes_on| {
+                // SAFETY: a leaked one, stored before the other CPU slept.
+                let who = unsafe { &*WAITS.comes.who.load(Acquire) };
+                who.kill(&mut cx.at);
+                goes_on()
+            });
+            let killed = |done: &_| matches!(done, Err(AccessError::Killed(_)));
+            assert!(
+                done.as_ref().is_none_or(killed),
+                "a write waited for all of a fork, and had been killed: {done:?}"
+            )
+        })
+    })
+}
+/// A second fork stands in line behind the writer. The write comes first, so the second child sees it. If the writer only waited, let
+/// go and looked again, forks that come one after the other could keep it from its page for ever.
+#[test]
+fn whoever_waits_for_a_fork_is_next() {
+    static WAITS: WaitsForAFork = WaitsForAFork::new();
+    alone("whoever_waits_for_a_fork_is_next", || {
+        on(3, 16 << 20, 0, |cx| {
+            let done = WAITS.with(cx, |cx, space, goes_on| {
+                let fork = || shared_tests::fork(cx, space);
+                let child = OneEach::during(Place::FallsAsleep, goes_on, fork);
+                assert_eq!(
+                    byte(cx, &child, 1),
+                    Some(2),
+                    "a second fork came before the write that had waited for the first"
+                )
+            });
+            assert!(
+                done.as_ref().is_none_or(Result::is_ok),
+                "a write after a fork: {done:?}"
             )
         })
     })

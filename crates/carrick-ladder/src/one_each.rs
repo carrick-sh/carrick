@@ -38,6 +38,11 @@ pub enum Place {
     FallsAsleep,
     /// This CPU has just opened a spinlock. It may still hold another one.
     Opens,
+    /// It has just let somebody go on who slept. So that one has what it waited for, and this CPU holds no spinlock.
+    LetsGo,
+    /// It has asked for a frame, and hears that there is none.
+    #[cfg(not(target_os = "none"))]
+    Refused,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -225,7 +230,11 @@ impl Sys for OneEach {
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
-        crate::fake_cpu::may_allocate()
+        let may = crate::fake_cpu::may_allocate();
+        if !may {
+            OneEach::here_is(Place::Refused)
+        }
+        may
     }
     fn step() {
         // Nobody else writes it. An atomic addition would take longer than what it counts.
@@ -271,7 +280,8 @@ unsafe impl Platform for OneEach {
             (*seat).queued.store(true, Release);
             cpu
         };
-        Cpu::wake(cpu)
+        Cpu::wake(cpu);
+        OneEach::here_is(Place::LetsGo)
     }
     fn nudge(seat: &OwnSeat) {
         Cpu::wake(CpuId(seat.cpu.load(Relaxed)))

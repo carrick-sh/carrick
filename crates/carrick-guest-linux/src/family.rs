@@ -337,7 +337,8 @@ impl<S: Sys> Known<S> {
         self.frees(pid);
         Some(gone)
     }
-    /// There was no memory for this child, and it never came. The next one gets its number, if nobody has got a later one since.
+    /// This child never came: there was no memory for it, or its parent was killed or got a signal in the middle of the fork. The next
+    /// one gets its number, if nobody has got a later one since.
     /// Linux takes the number last of all, so there a fork without memory leaves no gap. A program can tell by the next child.
     #[must_use]
     fn never_came(&mut self, pid: Pid) -> Option<Person<S>> {

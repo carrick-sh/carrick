@@ -681,6 +681,17 @@ impl<S: Sys> Front<S> {
     fn is_empty(&self, nr: BlockNr) -> bool {
         must(self.blocks.get(&nr), NO_SLOT).list.is_empty()
     }
+    /// So many of the lists go, the lowest first. Says whether that was all.
+    ///
+    /// Bare: a count of lists.
+    fn lets_go(&mut self, lists: usize) -> bool {
+        let lowest = |front: &Front<S>| front.block_from(BlockNr(0));
+        for _ in 0..lists {
+            let Some(nr) = lowest(self) else { break };
+            drop(self.blocks.remove(&nr))
+        }
+        lowest(self).is_none()
+    }
     /// No mapping reaches into it any more, or it has no page. Returns its list, which may still have pages, and says how many page
     /// tables nobody needs now that it's gone: its own, and one for each 1 GiB and each 512 GiB around it in which no other block is.
     fn remove(&mut self, nr: BlockNr) -> (List<S>, Missing) {
@@ -1246,33 +1257,53 @@ impl<S: Sys> Space<S> {
         if wrong!(ForkLowersFirst) {
             self.lowers_first(at, me, &mut old)?
         }
+        let mut failed = None;
         loop {
-            self.layout.write(at, me, |layout, at| {
+            let is_over = self.layout.write(at, me, |layout, at| {
                 layout.is_forking = true;
-                let done = self.copies_on(at, me, layout, &mut half, &mut old);
-                if done.is_ok() && half.next.is_some() {
-                    return Ok(());
+                if failed.is_none() {
+                    failed = self.copies_on(at, me, layout, &mut half, &mut old).err();
+                    if failed.is_none() && half.next.is_some() {
+                        return false;
+                    }
+                    // It ends here, also after a kill. Not before every CPU knows of the entries that did change. A second fork
+                    // would find nothing to flush, and share pages that a CPU may still write to. And whoever touched a new page
+                    // would bring a block that the child hasn't got.
+                    if wrong!(ForkDoesntFlush) {
+                        old.pretend()
+                    } else if !flushes_alone {
+                        old.release(at)
+                    }
                 }
-                // It ends here, also after a kill. Not before every CPU knows of the entries that did change. A second fork
-                // would find nothing to flush, and share pages that a CPU may still write to. And whoever touched a new page
-                // would bring a block that the child hasn't got.
-                if wrong!(ForkDoesntFlush) {
-                    old.pretend()
-                } else if !flushes_alone {
-                    old.release(at)
-                }
-                layout.is_forking = done.is_err() && wrong!(AFailedForkIsNeverOver);
-                done
-            })?;
-            if half.next.is_none() {
+                // If there is no child, nobody else has our lists any more once it's over. Some of our entries may still allow a
+                // write, and whoever has the list next may bring a page beside them.
+                let is_over = failed.is_none()
+                    || wrong!(AFailedForkKeepsTheLists)
+                    || half
+                        .theirs
+                        .front
+                        .lets_go(if wrong!(AFailedForkGoesInOneHold) {
+                            usize::MAX
+                        } else {
+                            IN_ONE_PIECE
+                        });
+                let never = failed.is_some() && wrong!(AFailedForkIsNeverOver);
+                layout.is_forking = never || !(is_over || wrong!(AFailedForkIsOverEarly));
+                is_over
+            });
+            if is_over {
                 break;
             }
-            gives_way(at)
+            // Not if it has failed. Whoever is killed goes on until it has ended, and gives nobody else its CPU before that.
+            if failed.is_none() {
+                gives_way(at)
+            }
         }
         if flushes_alone {
             old.release(at)
         }
-        Ok(half.theirs)
+        // What is left of a child that doesn't come is its mappings, and nobody waits for the list any more while those go.
+        failed.map_or(Ok(half.theirs), Err)
     }
     /// No entry allows a write any more, and nobody has any memory for a child yet.
     #[cfg(carrick_planted)]
@@ -1468,6 +1499,9 @@ impl<S: Sys> Space<S> {
         }
         if let Some(done) = self.touch(at, me, va, access, &mut has, &f)? {
             return Ok(done);
+        }
+        if wrong!(AWaitForAForkIsTwo) {
+            self.change(at, me, |_, _| Ok::<_, Killed>(()))?
         }
         let done = self.change(at, me, |_, at| self.touch(at, me, va, access, &mut has, &f))?;
         Ok(must(done, "nobody forks a space that somebody else has"))
