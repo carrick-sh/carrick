@@ -8,7 +8,7 @@ use crate::{
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
-    Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Keep, Killed, Law, Level, Locked,
+    Alert, Alerts, At, AtomPtr, AtomU64, ChangeL, Current, Drain, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
@@ -254,6 +254,20 @@ pub struct Cx<'a, S: Sys> {
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
+impl<S: Sys> Kernel<S> {
+    /// The running thread is in the middle of something long: a drain point, a look at the clock, and then others have a turn.
+    ///
+    /// A fork may do that although it has its space's `change`. Only somebody else in the same space can wait for that, and nobody
+    /// has a space together with another yet. Once there is `vfork`, or a program with two threads, one of them may wait there in the
+    /// middle of a pipe's turn, and then another program waits for that one. Nothing hangs for good, but programs that compute on
+    /// every CPU hold up all three until there are time slices (SLICES.md, "The builders' gap list").
+    pub(crate) fn pauses(&self, at: &mut At<'_, ChangeL>) {
+        catch_up::<S>(at);
+        if !wrong!(LongLoopKeepsItsCpu) {
+            (self.sched.give_way)(at)
+        }
+    }
+}
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
         self.thread.kernel
@@ -293,7 +307,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
     /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
-        (self.kernel().sched.give_way)(&mut self.at)
+        (self.kernel().sched.give_way)(&mut self.at.lend())
     }
     /// For a mistake. If the machine has more than one CPU, the thread is queued and gets a CPU again, so many times.
     #[cfg(carrick_planted)]
@@ -303,10 +317,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// For long loops. A drain point and a look at the clock, then [`give_way`](Cx::give_way), and then a look for a kill.
     /// So it's also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        catch_up::<S>(&mut self.at);
-        if !wrong!(LongLoopKeepsItsCpu) {
-            self.give_way()
-        }
+        self.kernel().pauses(&mut self.at.lend());
         if wrong!(LongLoopIsDeaf) {
             return Ok(());
         }
@@ -414,7 +425,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at)
+            self.give_way()
         }
     }
     fn see_to(&mut self, trap: Trap) {

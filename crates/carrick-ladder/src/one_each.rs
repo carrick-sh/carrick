@@ -35,10 +35,18 @@ pub enum Place {
     Counts(Count),
     /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
-    /// The same, and it goes to sleep now. It is in its queue already.
+    /// The same, and it goes to sleep now. It is in its queue already. But who lets it go on from here may be so fast that nobody
+    /// has to wake it, and then that one never comes to [`LetsGo`](Place::LetsGo).
     FallsAsleep,
+    /// It sleeps. Whoever lets it go on has to wake it, and does come to [`LetsGo`](Place::LetsGo).
+    Sleeps,
     /// This CPU has just opened a spinlock. It may still hold another one.
     Opens,
+    /// It has just let somebody go on who slept. So that one has what it waited for, and this CPU holds no spinlock.
+    LetsGo,
+    /// It has asked for a frame, and hears that there is none.
+    #[cfg(not(target_os = "none"))]
+    Refused,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -241,7 +249,11 @@ impl Sys for OneEach {
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
-        crate::fake_cpu::may_allocate()
+        let may = crate::fake_cpu::may_allocate();
+        if !may {
+            OneEach::here_is(Place::Refused)
+        }
+        may
     }
     fn step() {
         // Nobody else writes it. An atomic addition would take longer than what it counts.
@@ -266,6 +278,7 @@ unsafe impl Platform for OneEach {
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
+            OneEach::here_is(Place::Sleeps);
             while !seat.queued.swap(false, Acquire) {
                 Cpu::idle();
                 Cpu::cpu().pending.swap(0, SeqCst);
@@ -287,7 +300,8 @@ unsafe impl Platform for OneEach {
             (*seat).queued.store(true, Release);
             cpu
         };
-        Cpu::wake(cpu)
+        Cpu::wake(cpu);
+        OneEach::here_is(Place::LetsGo)
     }
     fn nudge(seat: &OwnSeat) {
         Cpu::wake(CpuId(seat.cpu.load(Relaxed)))

@@ -48,12 +48,8 @@ use std::{
 
 /// On each side.
 const CPUS: u32 = 2;
-/// Whoever hasn't come back by then hangs. All steps but one need far less than ten minutes. In one turn of `forks-64-mib-read`,
-/// children read 131 million pages that they have no entry for, and each of these is a fault that brings in one page. At 3 us for
-/// each, that's over six minutes, and a busy machine may take several times as long. So it is half an hour.
-///
-/// Once #4821 is mended, and a fault brings in more than one page, this goes back to 600 seconds.
-const LIMIT: Duration = Duration::from_secs(1_800);
+/// Whoever hasn't come back by then hangs. Every step needs far less.
+const LIMIT: Duration = Duration::from_secs(600);
 
 fn main() -> ExitCode {
     let answer = times_them().unwrap_or_else(|why| {

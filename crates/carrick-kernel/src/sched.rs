@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked, MaySleep,
-    MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
@@ -746,7 +746,7 @@ pub(crate) fn turns_for_nothing<A: Arch>(at: &mut At<'_, Top>, turns: u32) {
 ///
 /// There is one queue for all CPUs. So whoever this CPU has just made ready is in it, and if a CPU sleeps, that
 /// one has been woken for it. Then both look there, and each finds a thread.
-pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
+pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
     let desk = Desk::<A>::here();
     let somebody_waits = desk.queue.with(at, |queue, _| queue.first.is_some());
     let gives_way = somebody_waits || wrong!(GivesWayToNobody);
@@ -758,7 +758,7 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
         // SAFETY: as below. That's the mistake.
         return unsafe { leave::<A>(seat.as_ptr(), Left::GivesWay) };
     }
-    // SAFETY: it's the running thread's, which has its own token and no lock.
+    // SAFETY: it's the running thread's, which has its own token and no spinlock.
     unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
 }
 /// See [`Kernel::cpus`](crate::Kernel::cpus).

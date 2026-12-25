@@ -367,6 +367,19 @@ impl<S: Sys> Known<S> {
         self.frees(pid);
         Some(gone)
     }
+    /// This child never came: there was no memory for it, or its parent was killed or got a signal in the middle of the fork. The next
+    /// one gets its number, if nobody has got a later one since.
+    /// Linux takes the number last of all, so there a fork without memory leaves no gap. A program can tell by the next child.
+    #[must_use]
+    fn never_came(&mut self, pid: Pid) -> Option<Person<S>> {
+        let before = pid.get().checked_sub(1).and_then(Pid::new);
+        if let Some(before) = before.filter(|_| self.last == pid)
+            && !wrong!(AFailedForkUsesUpItsNumber)
+        {
+            self.last = before
+        }
+        self.forgets(pid)
+    }
     /// Its parent waits by groups, and a wait knows only what is in its own gate. So that one hears of it in this same hold.
     fn moves(&mut self, at: &mut At<'_, FamilyL>, who: Pid, parent: Option<Pid>, to: Belongs) {
         let person = self.people.get_mut(&who).map(|number| &mut number.person);
@@ -533,7 +546,8 @@ struct AHold<S: Sys> {
     gone: (Option<Person<S>>, Option<Leaving<S>>),
 }
 impl<S: Sys> Known<S> {
-    /// `who` has ended, and leaves its family. It takes one hold of the lock after the other for this, until it is done.
+    /// One step for `who`, which has ended and leaves its family. It says whether that was the last one. Each step is a hold of the
+    /// lock, and between two of them the caller does what others want of its CPU.
     ///
     /// Only one process at a time leaves the first one its children ([`Leaving`]). Whoever has some while another one is at it does
     /// the next step for that one, and the next, until it's its own turn. All of that needs the family's lock anyway, so it costs
@@ -978,7 +992,7 @@ impl<S: Sys> Member<S> {
             }),
             Err(why) => {
                 if !wrong!(NoMemoryKeepsTheNumber) {
-                    self.forgets(at, pid)
+                    self.never_came(at, pid)
                 }
                 Err(why.into())
             }
@@ -986,7 +1000,10 @@ impl<S: Sys> Member<S> {
     }
     /// The rest of its fork has failed.
     pub(crate) fn never_comes(&self, at: &mut At<'_, Top>, child: Unborn<S>) {
-        self.forgets(at, child.member.pid)
+        self.never_came(at, child.member.pid)
+    }
+    fn never_came(&self, at: &mut At<'_, Top>, pid: Pid) {
+        drop((self.family.known).with(at, |known, _| known.never_came(pid)))
     }
     /// The child is there from now on, and the whole family knows it before it runs. If this process has been killed, there never was
     /// one. The same goes if a signal has come meanwhile that was sent to many: what it does to this process it should do to the child
@@ -1034,13 +1051,14 @@ impl<S: Sys> Member<S> {
         done.map(|_| pid)
     }
     /// The process has ended, and all its files are closed. Its children get another parent, and its own parent hears of it.
-    pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) {
-        loop {
-            let hold = (self.family.known).with(at, |known, at| known.leaves(at, self, how));
-            if hold.is_done {
-                break;
-            }
-        }
+    ///
+    /// This is one hold of the family's lock, which moves only so many children. Returns whether it has left. If not, the caller
+    /// has to [pause](carrick_kernel::LastOut::pauses) before the next one.
+    #[must_use = "until this says so, it hasn't left"]
+    pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) -> bool {
+        let known = &self.family.known;
+        let hold = known.with(at, |known, at| known.leaves(at, self, how));
+        hold.is_done
     }
     /// Waits for a child, as `wants` has it. If one has ended, it is gone after this, unless somebody only looks.
     ///

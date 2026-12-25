@@ -227,7 +227,9 @@ carrick_wire::mistakes! {
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
             says "a thread sleeps for ever",
         "carrick-ladder a_kill_ends_the_wait_for_a_new_right"
-            says "a write waited for all of a change, and had been killed"];
+            says "a write waited for all of a change, and had been killed",
+        "carrick-ladder a_kill_ends_the_wait_for_a_fork"
+            says "a write waited for all of a fork, and had been killed"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
     /// Whoever finds a lock left to somebody else takes it.

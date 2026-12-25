@@ -105,20 +105,9 @@ fn is_too_much<S: Sys>(pages: Pages) -> bool {
 }
 /// A fork promises all of it once more, for each mapping by itself. Two of them may have become one since, and then that one can
 /// be too long. Linux says ENOMEM.
-///
-/// Another thread may change something between this and the fork. That does no harm: a child then has what this program had.
-pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Early> {
-    let me = &cx.me;
-    let too_long = |part: &Part| {
-        Kept::of(part).promise == Promise::Given && is_too_much::<S>(part.range.pages)
-    };
-    let refused = cx.space.change(&mut cx.at, me, |all, at| {
-        Ok::<_, Early>(all.find(at, me, too_long))
-    })?;
-    if refused.is_some() && !wrong!(AForkPromisesNothing) {
-        return Err(Errno::ENOMEM.into());
-    }
-    Ok(())
+pub(crate) fn can_be_promised_twice<S: Sys>(part: &Part) -> bool {
+    let is_promised = Kept::of(part).promise == Promise::Given;
+    !(is_promised && is_too_much::<S>(part.range.pages)) || wrong!(AForkPromisesNothing)
 }
 fn refused(why: MapError) -> Early {
     match why {

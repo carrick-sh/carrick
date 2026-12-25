@@ -1,0 +1,28 @@
+{
+  "program": "refusedforks",
+  "arch": "x86_64",
+  "program_sha256": "d6b5f6607ca91b508892f9bc2b02a585773e83eda932926028c099f3ef546014",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 81,
+  "stdout_sha256": "92e5c26b91917a442170e9ffa8d4c0aa2ae395f6d4cfd56c52aaed61cf864df1",
+  "stdout": "a fork is refused -12\n  and once more -12\nthe next child's number is higher by 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ba20b3a0439189fa7a4643c61f8ccb8d586b65570e0a87f1a233d5daa71b8114",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
+}

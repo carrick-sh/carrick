@@ -30,6 +30,9 @@ carrick_wire::mistakes! {
             says "a process was ended, and its thread hasn't heard of it",
         "carrick-kernel model::forks::one::the_first_one_leaves"
             says "a process was ended, and its thread hasn't heard of it"];
+    /// A program has very many mappings or pages, and nobody else gets its CPU until it has forked.
+    AForkKeepsItsCpu => ["carrick-ladder a_long_fork_gives_way"
+        says "a long fork gives way"];
     /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
     CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];
