@@ -690,8 +690,10 @@ where
         if flags.is_locked() {
             may_lock(pages, locked)?
         }
-        let is_too_early = wrong!(TheLimitsComeBeforeTheFile)
-            || its_pages != Pages(1) && wrong!(TheLimitsComeBeforeTheOffset);
+        let is_too_early = match its_pages {
+            Pages(1) => wrong!(TheLimitsComeBeforeTheFile),
+            _ => wrong!(TheLimitsComeBeforeTheOffset),
+        };
         let nothing_is_promised = Promise::NotYet.into();
         if is_too_early && !may_map(all, at, who, most, range, rights, nothing_is_promised) {
             return Err(Errno::ENOMEM.into());
