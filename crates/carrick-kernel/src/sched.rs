@@ -1006,6 +1006,9 @@ impl<A: Arch> Desk<A> {
             self.cpu.came.set(false);
             if let Some(seat) = self.queue.with(at, |queue, _| queue.take(id)) {
                 count::<Real<A>>(Count::Switch);
+                if wrong!(EachTurnTakesThree) {
+                    self.puts_it_back_twice(at, seat)
+                }
                 return Ok(seat);
             }
             // No program's flush interrupts a CPU that has no space. And its last one may end now.
@@ -1053,6 +1056,25 @@ impl<A: Arch> Desk<A> {
             A::idle();
             self.wake_up(at);
         }
+    }
+    /// For a mistake: with more than one CPU, this one takes the same thread out of the queue again, and once more.
+    fn puts_it_back_twice(&self, at: &mut At<'_, Drain>, seat: NonNull<Seat>) {
+        let id = self.cpu.id();
+        let wakes = self.queue.with(at, |queue, _| {
+            let mut wakes = 0;
+            if queue.all.count_ones() > 1 {
+                for _ in 0..2 {
+                    // SAFETY: it has just come out of there, and no CPU is on its stack.
+                    let wake = unsafe { queue.put(seat, Joins::AtTheFront) };
+                    wakes |= wake.map_or(0, bit);
+                    let same = queue.take(id);
+                    check(same == Some(seat), "another thread has come before it");
+                    count::<Real<A>>(Count::Switch)
+                }
+            }
+            wakes
+        });
+        each(wakes).for_each(A::wake)
     }
     /// Returns once this CPU may go on, and nobody thinks any more that it sleeps.
     fn wake_up(&self, at: &mut At<'_, Drain>) {
