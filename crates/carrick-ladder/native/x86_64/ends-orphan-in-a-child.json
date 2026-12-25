@@ -1,0 +1,20 @@
+{
+  "program": "ends",
+  "arch": "x86_64",
+  "program_sha256": "c3ec755903f5ca74f1b338f4f96a85f3382b70d2d87d78a36f8defc88d6273c4",
+  "args": [
+    "orphan",
+    "2000"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 1
+  },
+  "stdout_bytes": 0,
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout": "",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
