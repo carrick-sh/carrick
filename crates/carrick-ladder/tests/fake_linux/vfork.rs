@@ -29,7 +29,7 @@ fn a_vfork_has_its_parents_memory() {
     }
     all.waits_for_nobody();
     all.ends();
-    alone("a_vfork_has_its_parents_memory", || {
+    alone("vfork::a_vfork_has_its_parents_memory", || {
         for cpus in [1, 2, 4] {
             let mut one = OneByOne::on(linux_with(cpus));
             assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
@@ -51,9 +51,10 @@ fn a_parent_sleeps_while_its_child_has_its_memory() {
     all.0.push(Step::Store(WORD, 2));
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_parent_sleeps_while_its_child_has_its_memory", || {
-        in_this_order(all, begins, &[FIRST])
-    })
+    alone(
+        "vfork::a_parent_sleeps_while_its_child_has_its_memory",
+        || in_this_order(all, begins, &[FIRST]),
+    )
 }
 /// The child wants to become a program that isn't there, and its parent sleeps on. Then it becomes one that is, and the parent goes on
 /// beside that, in a memory that is its own again. The child has written there where the name is that it wants next.
@@ -84,7 +85,7 @@ fn an_execve_gives_the_memory_back() {
         ..File::unnamed(&other)
     };
     let payload = linux_files(Features::default(), &[File::unnamed(&first), other]);
-    alone("an_execve_gives_the_memory_back", || {
+    alone("vfork::an_execve_gives_the_memory_back", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         [FIRST, SECOND, THIRD]
             .into_iter()
@@ -143,7 +144,7 @@ fn a_killed_parent_leaves_its_memory() {
         };
         (all, begins, places)
     };
-    alone("a_killed_parent_leaves_its_memory", || {
+    alone("vfork::a_killed_parent_leaves_its_memory", || {
         let mut one = OneByOne::new();
         for signal in [SIGKILL, SIGTERM, SIGQUIT] {
             let (all, begins, places) = killed(signal);
@@ -182,7 +183,7 @@ fn two_go_on_in_one_memory() {
     all.waits_for_a_good_one(4);
     all.waits_for_nobody();
     all.ends();
-    alone("two_go_on_in_one_memory", || {
+    alone("vfork::two_go_on_in_one_memory", || {
         in_this_order(all, begins, &[SECOND, FIRST, THIRD, FOURTH])
     })
 }
@@ -202,7 +203,7 @@ fn a_container_ends_while_its_memory_is_lent() {
     let begins = all.here();
     all.lends(VFORK, middle, 2);
     all.ends();
-    alone("a_container_ends_while_its_memory_is_lent", || {
+    alone("vfork::a_container_ends_while_its_memory_is_lent", || {
         for cpus in [1, 2] {
             let (mut host, mut slow) = (linux_with(cpus), Slow::new(PAGE));
             host.hold(FIRST);
@@ -229,7 +230,7 @@ fn a_vfork_without_memory_is_refused() {
     all.waits(ANY, 2);
     all.waits_for_nobody();
     all.ends();
-    alone("a_vfork_without_memory_is_refused", || {
+    alone("vfork::a_vfork_without_memory_is_refused", || {
         let mut host = short::<false>();
         let mut slow = Slow::new(PAGE);
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
@@ -370,32 +371,37 @@ fn two_programs_do_what_they_want_in_one_memory() {
         all.ends();
         (all, begins)
     };
-    alone("two_programs_do_what_they_want_in_one_memory", move || {
-        let (mut host, mut slow, mut job) = (linux(), Slow::new(PAGE), 0);
-        for one in first_ones.clone() {
-            for other in last_ones {
-                if one == Touches && other.takes_pages() || other == Touches && one.takes_pages() {
-                    continue;
+    alone(
+        "vfork::two_programs_do_what_they_want_in_one_memory",
+        move || {
+            let (mut host, mut slow, mut job) = (linux(), Slow::new(PAGE), 0);
+            for one in first_ones.clone() {
+                for other in last_ones {
+                    if one == Touches && other.takes_pages()
+                        || other == Touches && one.takes_pages()
+                    {
+                        continue;
+                    }
+                    let (all, begins) = both(one, other);
+                    [FIRST, SECOND, THIRD]
+                        .into_iter()
+                        .for_each(|at| host.hold(at));
+                    job += 1;
+                    launch_as(&mut host, LINUX, job, [0; 3], &program(&all.0, begins.0));
+                    slow.serve(&mut host, |_, _| ());
+                    host.let_go(SECOND);
+                    slow.serve(&mut host, |_, _| ());
+                    let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                    places.sort();
+                    assert_eq!(places, [FIRST, THIRD], "{one:?} beside {other:?}");
+                    host.let_go(FIRST);
+                    host.let_go(THIRD);
+                    slow.serve(&mut host, |_, _| ());
+                    let last = slow.news.last();
+                    assert_eq!(last, Some(&(job, EXITED)), "{one:?} beside {other:?}")
                 }
-                let (all, begins) = both(one, other);
-                [FIRST, SECOND, THIRD]
-                    .into_iter()
-                    .for_each(|at| host.hold(at));
-                job += 1;
-                launch_as(&mut host, LINUX, job, [0; 3], &program(&all.0, begins.0));
-                slow.serve(&mut host, |_, _| ());
-                host.let_go(SECOND);
-                slow.serve(&mut host, |_, _| ());
-                let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-                places.sort();
-                assert_eq!(places, [FIRST, THIRD], "{one:?} beside {other:?}");
-                host.let_go(FIRST);
-                host.let_go(THIRD);
-                slow.serve(&mut host, |_, _| ());
-                let last = slow.news.last();
-                assert_eq!(last, Some(&(job, EXITED)), "{one:?} beside {other:?}")
             }
-        }
-        stop(host)
-    })
+            stop(host)
+        },
+    )
 }

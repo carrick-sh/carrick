@@ -30,8 +30,14 @@ pub struct ForkReady<'a, S: Sys> {
     child: Ref<Thread<S>>,
     /// Its place in the container.
     place: Vacant<ThreadId, Ref<Process<S>>, S>,
-    /// It has its parent's space, and no copy.
-    borrows: bool,
+    gets: Gets,
+}
+/// Which space a child has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gets {
+    ACopy,
+    /// Its parent's own, until it lets go of that.
+    ItsParents,
 }
 /// Both halves of a child that is in its container and will run, for the family that it belongs to.
 ///
@@ -52,7 +58,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, change, false)
+        self.child_with(child, change, Gets::ACopy)
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space.
@@ -64,17 +70,17 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        self.child_with(child, change, true)
+        self.child_with(child, change, Gets::ItsParents)
     }
     fn child_with(
         &mut self,
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
-        borrows: bool,
+        gets: Gets,
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
-        let space = if borrows && !wrong!(ALentSpaceIsACopy) {
+        let space = if gets == Gets::ItsParents && !wrong!(ALentSpaceIsACopy) {
             self.space.share()
         } else {
             self.space.duplicate(&mut self.at, &self.me)?
@@ -103,7 +109,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             parent: self.thread(),
             child,
             place,
-            borrows,
+            gets,
         })
     }
 }
@@ -131,7 +137,7 @@ impl<S: Sys> ForkReady<'_, S> {
             parent,
             child,
             place,
-            borrows,
+            gets,
         } = self;
         match look(at) {
             Err(_) if wrong!(RefusalIsIgnored) => {}
@@ -150,7 +156,7 @@ impl<S: Sys> ForkReady<'_, S> {
             if wrong!(OnlyTheFirstForks) && !census.is_the_first(parent) {
                 return Err(Killed::for_nothing());
             }
-            if borrows {
+            if gets == Gets::ItsParents {
                 process.borrows(at, parent)
             }
             census.add(at, place, &child);
