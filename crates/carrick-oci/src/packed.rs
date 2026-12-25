@@ -32,14 +32,33 @@ fn lock_name(id: &Digest) -> String {
     format!("{}.{LOCK}", name(id))
 }
 const LOCK: &str = "lock";
-/// Did we make a file with this name? `None` if not. Else whose it is, and if anybody would open it now.
-pub(crate) fn whose(file: &str) -> Option<(Digest, bool)> {
+/// And the file itself, in the folder for what isn't whole yet. Only whoever has the lock uses this name. So whatever
+/// has it when the next one comes has been left by somebody who was killed, and can be deleted.
+fn half_name(id: &Digest) -> String {
+    format!("{}.{HALF}", name(id))
+}
+const HALF: &str = "half";
+
+/// The parts of a name that we have made: whose it is, and what comes behind the version.
+fn parts(file: &str) -> Option<(Digest, Option<&str>)> {
     let (hex, rest) = file.split_once('.')?;
     let id = Digest::from_hex(hex)?;
-    let version = rest.strip_suffix(LOCK).and_then(|it| it.strip_suffix('.'));
-    version.unwrap_or(rest).parse::<u32>().ok()?;
+    let (version, end) = match rest.split_once('.') {
+        Some((version, end)) => (version, Some(end)),
+        None => (rest, None),
+    };
+    version.parse::<u32>().ok()?;
+    Some((id, end))
+}
+/// Did we make a file with this name? `None` if not. Else whose it is, and if anybody would open it now.
+pub(crate) fn whose(file: &str) -> Option<(Digest, bool)> {
+    let (id, end) = parts(file)?;
     let is_used = file == name(&id);
-    Some((id, is_used))
+    matches!(end, None | Some(LOCK)).then_some((id, is_used))
+}
+/// Has somebody begun to pack an image into a file with this name?
+pub(crate) fn is_half(file: &str) -> bool {
+    parts(file).is_some_and(|(_, end)| end == Some(HALF))
 }
 
 impl Image<'_> {
@@ -62,6 +81,9 @@ impl Image<'_> {
     /// The store keeps the packed file, so this takes long only once for each image. If somebody else is packing the same
     /// one, this says [`Step::Waits`], and then takes what they have made. [`Store::clean_up`](crate::Store::clean_up)
     /// deletes it when the image has no name any more. A machine that has it can still use it then.
+    ///
+    /// Whoever is killed while packing leaves a file that can be as large as the packed one. Whoever packs the same image next
+    /// deletes it, and so does a clean-up.
     ///
     /// **`limits` are for the work, and for the size.** An image from a stranger could take all of the disk, the memory or the
     /// day while somebody packs it. If it's packed already, none of that is left to do, whoever has done it, and with whatever
@@ -115,7 +137,8 @@ impl Image<'_> {
             return Ok(there);
         }
         let what = What::Packed(&self.id);
-        let whole = partial::make(&self.store.partial(), &self.id, file, |into, path| {
+        let half = self.store.partial().join(half_name(&self.id));
+        let whole = partial::make(half, file, |into, path| {
             write(&self.tree(limits, &mut *watch)?, limits, watch, into, path)
         })?;
         go_on(watch, Step::Checked(what))?;

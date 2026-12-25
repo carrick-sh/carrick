@@ -367,7 +367,8 @@ impl Store {
         partial::sync(&self.names())?;
         let mut freed = Freed::default();
         for (file, name) in files(&self.partial())? {
-            if partial::is_ours(&name) || wrong!(PartialIsAllOurs) {
+            let is_ours = partial::is_ours(&name) || packed::is_half(&name);
+            if is_ours || wrong!(PartialIsAllOurs) {
                 freed.delete(&file, watch)?;
             }
         }

@@ -210,9 +210,9 @@ What else is refused, with an error that names the layer:
 | What | With carrick | With `docker run` |
 |---|---|---|
 | The program and its arguments | The image's entry point, and behind it the image's command. `command(...)` replaces only the second | The same |
-| Its variables | `PATH`, `HOSTNAME`, then those of the image, then `HOME`. The image's own win over the first two, and `HOME` is only added if the image has none. What you add wins over all of them, and a name without a `=` takes a variable away | Debian 13 and Alpine 3.22 have `PATH`, `HOSTNAME` and `HOME`, in this order. Neither image brings any other, so nobody has looked where Docker puts those |
+| Its variables | `PATH`, `HOSTNAME`, then those of the image, then `HOME`. The image's own win over the first two, and `HOME` is only added if the image has none. What you add wins over all of them, and a name without a `=` takes a variable away | The same order, by the code of Docker 28.0.4 and runc 1.3.0. Debian 13 and Alpine 3.22 bring only `PATH`, and show it for the first two and the last. What you add with `-e` comes before what only the image has. `HOME` is always there |
 | `HOSTNAME` | Always `carrick`, as `uname` says | The container's own name |
-| `HOME` | Always `/root`, because only root can run a program | What `/etc/passwd` says of the user |
+| `HOME` if nobody says another | Always `/root`, because only root can run a program. An empty `HOME=` counts as none | What `/etc/passwd` says of the user. An empty one counts as none too, by runc's code |
 | The folder that it begins in | The image's, or `/`. If the image has no such folder, the program won't start | The same, but Docker makes a folder that is missing |
 | Its user | **Only root.** If the image names another one, `launch()` refuses it, and says so. `as_root()` says that root is fine: then the program may do more in its container than the image's author had in mind | The image's |
 

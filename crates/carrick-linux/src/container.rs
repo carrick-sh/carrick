@@ -55,7 +55,7 @@ pub struct Container {
     /// Each is `NAME=value`. If a name is there twice, the last one counts. So whatever you add wins over what the image says.
     ///
     /// Three more come on top, unless one of these has the name: `PATH` as Docker sets it, `HOSTNAME`, and `HOME`, which is
-    /// `/root`. A name without a `=` takes the variable away.
+    /// `/root`. An empty `HOME=` counts as none, and a name without a `=` takes the variable away.
     pub env: Vec<Vec<u8>>,
     /// Where the program begins. An absolute path. Empty is `/`.
     pub folder: Vec<u8>,
@@ -162,9 +162,15 @@ const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 const HOME: &str = "HOME=/root";
 
 /// The variables that the program finds, each once. An image can bring as many as fit into its settings.
-fn environment(said: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+fn environment(mut said: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let host = [b"HOSTNAME=", HOST_NAME.to_bytes()].concat();
-    let has_home = said.iter().any(|one| name(one) == name(HOME.as_bytes()));
+    let is_home = |one: &Vec<u8>| name(one) == name(HOME.as_bytes());
+    // As in runc, an empty one is none. Only the last one counts.
+    let last = said.iter().rfind(|one| is_home(one));
+    let has_home = last.is_some_and(|one| one != b"HOME=" || wrong!(AnEmptyHomeStays));
+    if !has_home {
+        said.retain(|one| !is_home(one));
+    }
     let home = (!has_home).then(|| HOME.into());
     let (mut all, mut places) = (Vec::new(), HashMap::new());
     for one in [PATH.into(), host].into_iter().chain(said).chain(home) {
@@ -368,6 +374,15 @@ mod tests {
         // Without a `=` it goes.
         assert_eq!(env(&["A=1"], &["PATH", "HOME", "A", "B"]), [host]);
         assert_eq!(env(&["PATH"], &["PATH=/mine"]), ["PATH=/mine", host, home]);
+        // An empty HOME says nothing, and only the last one counts.
+        for (image, mine) in [
+            (&["HOME=", "A=1"][..], &[][..]),
+            (&["HOME=/image", "A=1"], &["HOME="]),
+        ] {
+            let all = env(image, mine);
+            assert_eq!(all, [path, host, "A=1", home], "an empty HOME is none");
+        }
+        assert_eq!(env(&["HOME="], &["HOME=/mine"]), [path, host, "HOME=/mine"]);
     }
     #[test]
     #[cfg_attr(miri, ignore = "it needs a file")]

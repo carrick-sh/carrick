@@ -22,6 +22,9 @@ carrick_wire::mistakes! {
     /// Whoever starts a container sets a variable, and the program gets the image's.
     TheFirstVariableCounts => ["carrick-linux container::tests::whoever_starts_it_has_the_last_word"
         says "the last one counts"];
+    /// An image says `HOME=`, and its program doesn't know where its home is.
+    AnEmptyHomeStays => ["carrick-linux container::tests::whoever_starts_it_has_the_last_word"
+        says "an empty HOME is none"];
     /// Whoever writes to one name of a file doesn't see it under the other.
     AHardLinkIsACopy => ["carrick-linux a_folder_comes_back_as_it_was" says "links: 1"];
     /// The image has a file of the host that isn't in the folder.

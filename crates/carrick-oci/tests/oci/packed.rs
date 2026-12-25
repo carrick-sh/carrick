@@ -487,11 +487,11 @@ fn two_processes_pack_once() {
             waited += waits;
             if dies && waits == 1 {
                 assert!(unpacks > 0, "nobody has packed it, at {step}");
-                // What the dead one has left is in nobody's way.
-                assert_eq!(folder.files("partial").len(), 1, "{step}");
             } else {
                 assert_eq!(unpacks, 0, "it packs once more, at {step}");
             }
+            // Also nothing of the dead one.
+            assert_eq!(folder.files("partial"), [""; 0], "{step}");
             assert_eq!(folder.files("packed").len(), 2, "{step}");
             if step == "done" {
                 break;
@@ -538,6 +538,35 @@ fn a_pack_that_was_interrupted_isnt_used() {
             break;
         }
     }
+}
+
+/// Three processes die one after the other while they pack the same image. Each has deleted what the one before has left.
+#[test]
+fn whoever_packs_next_deletes_the_half() {
+    if let Some(folder) = that_folder() {
+        return packs(&folder);
+    }
+    let registry = Registry::new();
+    registry.add("a", "1", &two_layers());
+    let folder = Folder::new();
+    let store = Store::open(folder.path()).unwrap();
+    let image = pull(&store, &registry, "a:1").unwrap();
+    // Somebody may be pulling the same manifest, and whoever packs has no lock for that.
+    let foreign = format!("{}.0", image.id().hex());
+    fs::write(folder.path().join("partial").join(&foreign), "?").unwrap();
+    for _ in 0..3 {
+        let test = "packed::whoever_packs_next_deletes_the_half";
+        let mut other = Other::new(test, &folder, &registry.name("a:1"));
+        while !is_packing(&other.step()) {
+            other.go();
+        }
+        other.kill();
+        let left = folder.files("partial");
+        assert!(left.len() <= 2, "more than one half: {left:?}");
+        assert!(left.len() == 2 && left.contains(&foreign), "{left:?}");
+    }
+    is_whole(&packed(&image));
+    assert_eq!(folder.files("partial"), [foreign]);
 }
 
 /// The image loses its name while another process packs it. It still gets what it wanted.

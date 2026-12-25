@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// The packed file of an image has its name while somebody still writes it.
     HalfAPackHasAName => ["carrick-oci packed::a_pack_that_was_interrupted_isnt_used" says "half of it has a name"];
+    /// Each process that is killed while it packs leaves a file as large as the image, and only a clean-up takes it away.
+    HalvesPileUp => ["carrick-oci packed::whoever_packs_next_deletes_the_half" says "more than one half"];
     /// Two processes pack the same image at once, and take twice the disk and the time.
     TwoPackAtOnce => ["carrick-oci packed::two_processes_pack_once" says "it doesn't wait"];
     /// Whoever had to wait for a packed file makes it once more.
