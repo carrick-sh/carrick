@@ -483,7 +483,7 @@ pub(crate) fn ioctl<S: Sys>(
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }
-                What::Input(from) => count_of(from.look_for_bytes(&mut cx.at)),
+                What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
                 // How much of its output nobody has taken yet.
                 What::Output(_) => return Err(Early::Unwritten),
             };

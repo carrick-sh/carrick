@@ -29,7 +29,12 @@ pub struct Part {
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
 pub const RUN: [Part; 7] = [
     Part {
-        files: &[ladder("kernel"), ladder("kernel_exec"), ladder("line")],
+        files: &[
+            ladder("kernel"),
+            ladder("kernel_exec"),
+            ladder("line"),
+            ladder("slice3"),
+        ],
         long: &[(ladder("children"), "storm")],
         libraries: &[],
     },
@@ -104,7 +109,12 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
 const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
 /// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
 /// these that runs: then it goes from this list.
-pub const IGNORED: [(TestFile, &str, &str); 5] = [
+pub const IGNORED: [(TestFile, &str, &str); 6] = [
+    (
+        ladder("slice3"),
+        "programs_of_an_official_image",
+        "it may ask a registry on the internet",
+    ),
     (ladder("space"), "touches_in_time", "it only measures"),
     (
         ladder("stumble"),

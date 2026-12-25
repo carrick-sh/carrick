@@ -1,0 +1,62 @@
+{
+  "program": "usr/bin/perl",
+  "arch": "aarch64",
+  "args": [
+    "-e",
+    "print 6 * 7, \"\\n\""
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "ea0b863d0d8553fce89502d9908932dd457e08334dc4cfa887dc6784e5d11d94",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3,
+  "stdout_sha256": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0",
+  "stdout": "42\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7d704bb5b9550ebc3f67f755e89614325ba5397190bc4d34491e7b55288d3cd7",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      80,
+      222,
+      226
+    ],
+    "unnoticed": [
+      25,
+      29,
+      48,
+      62,
+      78,
+      79,
+      96,
+      99,
+      134,
+      135,
+      160,
+      174,
+      175,
+      176,
+      177,
+      214,
+      215,
+      261,
+      278,
+      293
+    ]
+  }
+}
