@@ -1,0 +1,28 @@
+{
+  "program": "counts_input",
+  "arch": "x86_64",
+  "program_sha256": "76a72ee438dba36b50a5e562a19d921b4d5fa2ef8af101ce4b6512a7621a49e7",
+  "input": {
+    "Counted": 200000
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 326,
+  "stdout_sha256": "1d489974553b7d74def4f16fd3026dfd5b3272fdc50732cf6abf4f6cf64fcdfe",
+  "stdout": "nobody reads, until so many are there\n  so many 1\n    and it only got more 1\n  so many 4096\n    and it only got more 1\n  so many 32768\n    and it only got more 1\n  so many 61440\n    and it only got more 1\nafter a read of 1000\n  it reads 1000\n  not more than 1000 less are there 1\nto the end\n  all came 1\n  so many are there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3f9605f31a65681cbf4da3e377c9265fa5e9afb79047f3aedbd5c3470d0d6d7a",
+    "noticed": [
+      0,
+      1,
+      16
+    ],
+    "unnoticed": []
+  }
+}

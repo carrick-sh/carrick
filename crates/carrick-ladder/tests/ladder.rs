@@ -15,7 +15,9 @@ use carrick_ladder::{
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
-use carrick_linux_abi::{Call, FileCommand, FromArg, aarch64, x86_64};
+use carrick_linux_abi::{
+    Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, aarch64, x86_64,
+};
 use carrick_wire::{Count, How, Out};
 use std::{
     env,
@@ -571,7 +573,18 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Chdir
         | Call::Getcwd
         | Call::Readlink
-        | Call::Readlinkat => true,
+        | Call::Readlinkat
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2 => true,
+        // Whether it has a terminal changes nothing, and whether 2 can wait does.
+        Call::Ioctl => Control::from_arg(second.into()).is_some(),
+        // None of its descriptors is a folder.
+        Call::Getdents64 | Call::Fadvise64 => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
@@ -587,7 +600,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Setgid => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
-        Call::Clone | Call::Fork => false,
+        // But a child of `vfork` is in this memory and on this stack. It makes all calls that are left, and then its parent finds none.
+        Call::Vfork => true,
+        Call::Clone => CloneFlags::from_any_arg(args[0]).is_a_vfork(),
+        Call::Fork => false,
         // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
         Call::Kill | Call::Tkill | Call::Tgkill => false,
         // The mask and the actions are its own, and it never asks for them.
@@ -597,20 +613,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // is a place to write to. It passes three.
         Call::Umask | Call::Prctl | Call::SetRobustList | Call::Prlimit64 => false,
         // Nobody has written these.
-        Call::Rseq
-        | Call::Stat
-        | Call::Lstat
-        | Call::Newfstatat
-        | Call::Statx
-        | Call::Access
-        | Call::Faccessat
-        | Call::Faccessat2
-        | Call::Getdents64
-        | Call::Fadvise64
-        | Call::Ioctl
-        | Call::Mremap
-        | Call::Madvise
-        | Call::Unknown(_) => false,
+        Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before

@@ -1,9 +1,10 @@
 //! How a record gets to a program. One sees that only where its first bytes have a place and its last ones don't: in front of a hole, or
-//! of a page that one may only read. `half_there` asks real Linux about each of these.
+//! of a page that one may only read. `half_there` asks real Linux about each of these, and on arm64 only about those that are whole there
+//! too.
 use crate::{
-    ChildTid, CpuMask, FdWord, ParentTid, PollEvents, Rlimit, Seconds, SigAction, SigChild,
-    SigStack, SigWhat, SignalSet, StatArm, StatX86, Sysinfo, TimeSpec, TimeVal, TimeZone, Utsname,
-    WaitStatus, Word,
+    ChildTid, ControlNumber, CpuMask, FdWord, ParentTid, PollEvents, Rlimit, Seconds, SigAction,
+    SigChild, SigStack, SigWhat, SignalSet, StatArm, StatX86, Statx, Sysinfo, TimeSpec, TimeVal,
+    TimeZone, Utsname, WaitStatus, Word,
 };
 use carrick_wire::{Record, check};
 
@@ -26,8 +27,8 @@ macro_rules! gives {
     )*)*};
 }
 gives! {
-    u8: [FdWord; 2] CpuMask Rlimit SigAction SigStack SignalSet StatArm StatX86 Sysinfo TimeSpec TimeZone Utsname;
+    u8: [FdWord; 2] CpuMask Rlimit SigAction SigStack SignalSet StatArm StatX86 Statx Sysinfo TimeSpec TimeZone Utsname;
     u16: PollEvents;
-    u32: ChildTid ParentTid SigChild SigWhat WaitStatus;
+    u32: ChildTid ControlNumber ParentTid SigChild SigWhat WaitStatus;
     u64: Seconds TimeVal Word;
 }

@@ -110,7 +110,7 @@ mod libcs {
         let more = [];
         #[cfg(target_arch = "x86_64")]
         let more = same! { host:
-            SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork,
+            SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork, SYS_VFORK SYS_vfork,
             SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp, SYS_OPEN SYS_open,
             SYS_READLINK SYS_readlink, SYS_STAT SYS_stat, SYS_LSTAT SYS_lstat, SYS_ACCESS SYS_access, SYS_TIME SYS_time,
         };
@@ -134,7 +134,7 @@ mod libcs {
         for (name, ours, theirs) in same! { Errno:
             EPERM EPERM, ENOENT ENOENT, ESRCH ESRCH, EINTR EINTR, EIO EIO, E2BIG E2BIG, ENOEXEC ENOEXEC,
             EBADF EBADF, ECHILD ECHILD, EAGAIN EAGAIN, ENOMEM ENOMEM, EACCES EACCES, EFAULT EFAULT,
-            EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL, EMFILE EMFILE, EPIPE EPIPE,
+            EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL, EMFILE EMFILE, ENOTTY ENOTTY, EPIPE EPIPE,
             ENXIO ENXIO, ENOTDIR ENOTDIR, EISDIR EISDIR, ESPIPE ESPIPE, EROFS EROFS, ERANGE ERANGE,
             ELOOP ELOOP, ENAMETOOLONG ENAMETOOLONG, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
         } {
