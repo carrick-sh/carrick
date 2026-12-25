@@ -6,10 +6,10 @@ use crate::{
     ReadOrWriteBuffer,
     args::{list_of_pieces, tell_what_poll_found},
     arguments,
-    descriptors::{FileFlags, Files, Numbers, OpenFile, What},
+    descriptors::{Copying, FileFlags, Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
     long_list::LongList,
-    pieces_of, pipe, read,
+    pieces_of, pipe, read, signal,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -63,9 +63,20 @@ impl<S: Sys> OfProcess<S> {
         Ok(OfProcess { open, mask })
     }
     /// For a child, before its fork is committed: fork(2), umask(2).
-    pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        let open = self.open.copy_for_a_child(at)?;
-        let mut mask = self.mask.with(at, |now, _| now.0);
+    pub(crate) fn copy(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Self, Early> {
+        let mut copying = Copying::new(&self.open, &mut cx.at)?;
+        let open = loop {
+            if let Some(open) = copying.goes_on(&mut cx.at)? {
+                break open;
+            }
+            if !wrong!(ALongForkNeverBreathes)
+                && let Err(why) = signal::breathe(cx, me)
+            {
+                copying.breaks_off(&mut cx.at);
+                return Err(why);
+            }
+        };
+        let mut mask = self.mask.with(&mut cx.at, |now, _| now.0);
         if wrong!(AChildHasTheUsualMask) {
             mask = Umask::USUAL
         }

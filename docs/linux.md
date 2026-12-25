@@ -128,6 +128,11 @@ These work:
 | `setuid` | both | Only to 0, and that changes nothing. ENOSYS for any other user. The number 2^32 - 1 is no user, and EINVAL |
 | `setgid` | both | The same for the group |
 | `sched_getaffinity` | both | All of it. Every thread may use each CPU that the machine has, and that is at most 64. So the answer is always 8 bytes |
+| `sysinfo` | both | How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now" |
+| `clock_gettime` | both | Every clock but those that say how long a process or a thread has worked: ENOSYS. The clocks for a device are EINVAL, because there is none |
+| `clock_getres` | both | The same |
+| `gettimeofday` | both | All of it. For the time zone it says 0 minutes west and no summer time. On Linux that is a setting of the machine, and usually the same |
+| `time` | x86-64 | All of it |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
 | `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
@@ -149,13 +154,14 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `statx`, `sysinfo`
+- On both CPUs: `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `statx`
 - Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
 
-`carrick-oci` pulls an image from a registry, keeps it, and says which files are in it. **Carrick
-can't start a program from an image yet.**
+`carrick-oci` pulls an image from a registry, keeps it, and packs its files into one, which a machine
+can map. It also takes along what the image says about how to start its program. **Carrick can't start
+a program from an image yet.**
 
 The files follow the
 [specification of OCI images](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md).
@@ -215,7 +221,25 @@ What else is refused, with an error that names the layer:
 - **Sparse files,** which leave out their holes. Docker refuses them too.
 - **More than you allow.** An image that unpacks to more than 64 GiB, or whose names take more
   than 1 GiB, is refused, unless you say otherwise in `TreeLimits`. The work with the names
-  counts there, and not only their memory.
+  counts there, and not only their memory. These limits are for whoever packs. If an image is
+  packed already, only the size of its packed file counts: 16 GiB, or less if you say so.
+
+### How an image's program is started
+
+`Container::new(image)` takes this from the image, and you can change each field before
+`launch()`:
+
+| What | With carrick | With `docker run` |
+|---|---|---|
+| The program and its arguments | The image's entry point, and behind it the image's command. `command(...)` replaces only the second | The same |
+| Its variables | `PATH`, `HOSTNAME`, then those of the image, then `HOME`. The image's own win over the first two, and `HOME` is only added if the image has none. What you add wins over all of them, and a name without a `=` takes a variable away | The same order, by the code of Docker 28.0.4 and runc 1.3.0. Debian 13 and Alpine 3.22 bring only `PATH`, and show it for the first two and the last. What you add with `-e` comes before what only the image has. `HOME` is always there |
+| `HOSTNAME` | Always `carrick`, as `uname` says | The container's own name |
+| `HOME` if nobody says another | Always `/root`, because only root can run a program. An empty `HOME=` counts as none | What `/etc/passwd` says of the user. An empty one counts as none too, by runc's code |
+| The folder that it begins in | The image's, or `/`. If the image has no such folder, the program won't start | The same, but Docker makes a folder that is missing |
+| Its user | **Only root.** If the image names another one, `launch()` refuses it, and says so. `as_root()` says that root is fine: then the program may do more in its container than the image's author had in mind | The image's |
+
+An image can also name the signal that ends its program, folders that outlive the container, and ports.
+Carrick doesn't look at these.
 
 ## Features that you can switch off
 
@@ -256,7 +280,7 @@ the table above.
 ## Files that carrick puts into each image
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
-will map. **No program can start from one yet.** Docker mounts some files over each image, and carrick
+will map, and `carrick-oci` does the same with the images that it has pulled. **No program can start from one yet.** Docker mounts some files over each image, and carrick
 has no mounts yet. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
@@ -282,8 +306,9 @@ the machine it can only be read. But whoever may write to the file on the host c
 program of that image may find the new ones, at any moment. If it gets shorter, the machine may break when somebody
 reads what is gone, or the process that runs the machine may end with SIGBUS, with all its other machines. A Mac may
 also go on with the old bytes, so that nobody notices at first. `Image::pack` and `Image::of` write a file that has no
-name, so nobody else can open it. For one that you keep, see to it that only you can write to it. You may delete it at
-any time.
+name, so nobody else can open it. The store of `carrick-oci` keeps its packed files, and nobody may write to them, but
+their owner can change that. For one that you keep yourself, see to it that only you can write to it. You may delete it
+at any time, and so may the store's `clean_up`: a machine that has the file keeps it until it ends.
 
 ## Different on purpose
 
@@ -308,7 +333,13 @@ any time.
 | **A `read` of the input that runs into a bad address** | It counts whole pages from where the buffer begins, and the rest stays for the next `read`. If less than one page is good, the answer is EFAULT and no byte is lost. On Linux it's the same for less than a page. After that it depends on how the bytes were written | No program can know how they were written |
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
+| **A long `mmap` over old memory, or a long `mprotect`, that another thread sees** | It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks. No program can see it yet, because there are no threads | Nobody waits for a whole gigabyte to touch a page. A program whose threads use memory while another one replaces it can't rely on either |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
+| **A machine's clocks begin at its start** | `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` are 0 when the machine starts, and all its containers share them. Under Docker they count from the start of the host | The machine is the computer that its programs run on, and that has just been switched on |
+| **On x86-64 the clocks are as steady as the host's counter** | Carrick also runs on a host whose CPU doesn't promise that its counter is steady, and there a program may see time run at another speed, or go back when it comes to another CPU | Many virtual machines don't show that promise, and work well. `CPUID` tells a program whether the host made it |
+| **The wall clock is as right as it was at the start** | It goes on from what the host's clock said when the machine began. If somebody sets the host's clock later, or a laptop sleeps, no program notices | Reading the time stays inside of the machine, and the host's clock can't make it go back. A page that corrects it is planned |
+| **Coarse clocks are as fine as the others** | `clock_getres` says 4 ms for them, as on Debian, and they show each nanosecond that the counter can tell. On Linux they are behind by up to such a step | Nothing here ticks every 4 ms |
+| **The raw monotonic clock is the monotonic one, and atomic time is the wall clock's** | On Linux somebody may correct the monotonic clock and not the raw one, and may have said how many leap seconds there were. Then atomic time is 37 s ahead | Nobody here can correct a clock. A Linux where nobody has says the same |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
 | **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
@@ -317,7 +348,7 @@ any time.
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
-| **`MAP_HUGETLB` with a second mistake** | Both sides refuse these three, each with another answer *(Linux 6.12)*. An offset whose end doesn't fit into 64 bits is EOVERFLOW on Linux, and nothing changes. carrick says ENOMEM, or EINVAL if the offset is inside a large page, and what was at a fixed place is gone. With `MAP_SHARED_VALIDATE` it's the other way round: Linux says ENOMEM or EINVAL by the same rule, and what was at a fixed place is gone, while carrick says EINVAL and leaves it. A hint below 2 MiB is EPERM on Linux, and carrick doesn't mind the hint |
+| **`MAP_HUGETLB` with a second mistake** | Both sides refuse these three, each with another answer *(Linux 6.12)*. An offset whose end doesn't fit into 64 bits is EOVERFLOW on Linux, and nothing changes. carrick says ENOMEM, or EINVAL if the offset is inside a large page, and what was at a fixed place is gone. With `MAP_SHARED_VALIDATE` it's the other way round: Linux says ENOMEM or EINVAL by the same rule, and what was at a fixed place is gone, while carrick says EINVAL and leaves it. A hint below 2 MiB is EPERM on Linux, and carrick doesn't mind the hint | Each is a program's own mistake, and it hears of it either way. Linux's order comes from its pool of large pages, which carrick doesn't have |
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
 | **The 1 MiB below the stack** | For `mmap` it counts as mapped, so `MAP_FIXED_NOREPLACE` there answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. `mprotect` finds nothing there, as on Linux | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
@@ -330,7 +361,7 @@ Nobody has chosen these for good. Don't rely on them.
 |---|---|
 | **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
-| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
+| **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `fork` of a program with much memory, an `munmap`, `mmap` or `mprotect` of more than 2 MiB, or a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Whoever wants to change the same memory meanwhile, or needs a page of it that a `fork` or an `mprotect` is about to change, waits with it, and is the next one after that. Linux gives each of them a turn. This goes away with time slices, in slice 4 |
 | **A wrong path when no number is free** | `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
@@ -342,6 +373,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How much CPU time a process may use** | A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up |
 | **Every program is root, and stays root** | `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user |
+| **What `sysinfo` says when several containers share a machine** | It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does |
 | **`rseq`** | A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
@@ -354,7 +386,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
 | **What a program can ask about its start** | The auxiliary vector has no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2` |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
-| **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
+| **An answer that is half in a bad address** | `wait4` with its status, `time`, `gettimeofday` with its seconds, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
@@ -375,7 +407,7 @@ Nobody has chosen these for good. Don't rely on them.
   thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch
   any.
-- **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be
-  read.
+- **Time.** A program can ask what time it is, but not how long it has worked, and it can't
+  sleep.
 - **The network, and terminals.**
 - **Shared libraries.**

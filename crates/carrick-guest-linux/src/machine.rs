@@ -7,7 +7,7 @@ use crate::{
     start::about,
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, CpuMask, RoomForCpus, Tid};
+use carrick_linux_abi::{ByteCount, CpuMask, RoomForCpus, Sysinfo, Tid, WholeMachine};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 
@@ -16,6 +16,9 @@ arguments! {
         who: Option<Tid> | ESRCH,
         room: RoomForCpus | EINVAL,
         to: Place<CpuMask>,
+    }
+    pub(crate) struct SysinfoArgs {
+        to: Place<Sysinfo>,
     }
 }
 /// sched_getaffinity(2): on which CPUs a thread may run. An `Option<Tid>` says which one, and `None` is the caller.
@@ -44,4 +47,30 @@ pub(crate) fn sched_getaffinity<S: Sys>(
     }
     to.read().put(cx, cpus.collect::<CpuMask>())?;
     Ok(ByteCount::capped(size_of::<CpuMask>()))
+}
+/// sysinfo(2). It's about the whole machine, whichever container asks, as it is on Linux: `docs/linux.md`, "Different for now".
+pub(crate) fn sysinfo<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    args: SysinfoArgs,
+) -> Result<(), Early> {
+    let frames = &S::memory().frames;
+    let memory = frames.all();
+    let free = if wrong!(AllMemoryIsFree) {
+        memory
+    } else {
+        frames.free(&mut cx.at.lend())
+    };
+    let kernel = cx.kernel();
+    let machine = WholeMachine {
+        up: kernel.now().since_zero,
+        memory,
+        free,
+        processes: if wrong!(OnlyWhoeverAsksCounts) {
+            1
+        } else {
+            kernel.processes_now()
+        },
+    };
+    Ok(args.to.read().put(cx, machine.into())?)
 }

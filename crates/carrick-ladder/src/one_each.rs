@@ -10,8 +10,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers,
-    Top, Word,
+    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
+    Timers, Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -35,10 +35,22 @@ pub enum Place {
     Counts(Count),
     /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
-    /// The same, and it goes to sleep now. It is in its queue already.
+    /// The same, and it goes to sleep now. It is in its queue already. But who lets it go on from here may be so fast that nobody
+    /// has to wake it, and then that one never comes to [`LetsGo`](Place::LetsGo).
     FallsAsleep,
+    /// It sleeps. Whoever lets it go on has to wake it, and does come to [`LetsGo`](Place::LetsGo).
+    Sleeps,
     /// This CPU has just opened a spinlock. It may still hold another one.
     Opens,
+    /// It has just let somebody go on who slept. So that one has what it waited for, and this CPU holds no spinlock.
+    LetsGo,
+    /// In the middle of something long. It has nothing left to do for others, and holds no lock but the `change` of a space.
+    Pauses,
+    /// It has asked for a frame, and hears that there is none.
+    #[cfg(not(target_os = "none"))]
+    Refused,
+    /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
+    Copies,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -174,7 +186,7 @@ impl OneEach {
         body()
     }
     /// This CPU has come to `place`.
-    fn here_is(place: Place) {
+    pub(crate) fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
         let all = here().then.get();
         // SAFETY: only this CPU. And it's out of there before anything else runs.
@@ -255,6 +267,11 @@ impl Sys for OneEach {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
     }
+    /// Each CPU has one thread, so nobody waits for it.
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        errands(&mut at.lend());
+        OneEach::here_is(Place::Pauses)
+    }
     fn with_me<R>(
         f: impl FnOnce(&Current<'_, OneEach>, Option<&Space<OneEach>>) -> R,
     ) -> Option<R> {
@@ -265,7 +282,11 @@ impl Sys for OneEach {
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
-        crate::fake_cpu::may_allocate()
+        let may = crate::fake_cpu::may_allocate();
+        if !may {
+            OneEach::here_is(Place::Refused)
+        }
+        may
     }
     fn step() {
         // Nobody else writes it. An atomic addition would take longer than what it counts.
@@ -290,6 +311,7 @@ unsafe impl Platform for OneEach {
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
+            OneEach::here_is(Place::Sleeps);
             while !seat.queued.swap(false, Acquire) {
                 Cpu::idle();
                 Cpu::cpu().pending.swap(0, SeqCst);
@@ -311,7 +333,8 @@ unsafe impl Platform for OneEach {
             (*seat).queued.store(true, Release);
             cpu
         };
-        Cpu::wake(cpu)
+        Cpu::wake(cpu);
+        OneEach::here_is(Place::LetsGo)
     }
     fn nudge(seat: &OwnSeat) {
         Cpu::wake(CpuId(seat.cpu.load(Relaxed)))

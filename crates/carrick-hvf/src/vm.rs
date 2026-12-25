@@ -2,11 +2,12 @@
 use crate::{HvfCpu, check};
 use applevisor_sys::*;
 use carrick_machine::{
-    Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Kick, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
+    Backend, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts,
+    HostTicks, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{
+    arch::asm,
     io,
     num::NonZeroU64,
     ptr::NonNull,
@@ -18,7 +19,6 @@ use std::{
             fence,
         },
     },
-    time::SystemTime,
 };
 
 pub struct Hvf {
@@ -28,6 +28,8 @@ pub struct Hvf {
     images: Images,
     pub(crate) bell: Arc<dyn Bell>,
     pub(crate) kicks: Vec<Kick<hv_vcpu_t>>,
+    /// The one that every CPU of the guest reads.
+    pub(crate) counter: Counter,
     /// Every return of `hv_vcpu_run`, on all CPUs.
     pub(crate) exits: AtomicU64,
 }
@@ -56,9 +58,10 @@ impl Backend for Hvf {
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let hz = counter_hz();
+        let counter = Counter::begin(host_ticks);
         let facts = HostFacts {
             counter_hz: hz,
-            wall: wall_at_zero(SystemTime::now(), ticks(), hz),
+            wall: counter.wall_at_zero(hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -79,6 +82,7 @@ impl Backend for Hvf {
             images,
             bell,
             kicks: (0..cfg.cpus.get()).map(|_| Kick::new()).collect(),
+            counter,
             exits: AtomicU64::new(0),
         };
         Ok((hvf, facts))
@@ -302,13 +306,16 @@ fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, Creat
     create_error(unsafe { what(&mut answer) })?;
     Ok(answer)
 }
-/// What the guest's counter says. Each of its CPUs has an offset of 0.
+/// The host's own counter, which macOS calls Mach time.
 #[expect(deprecated, reason = "the replacement is one more crate, for one call")]
-fn ticks() -> Ticks {
+fn host_ticks() -> HostTicks {
+    // Apple doesn't say whether the read may move before earlier work. ISB keeps it from that.
+    // SAFETY: it changes no register and no memory.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
     // SAFETY: always allowed.
-    Ticks(unsafe { libc::mach_absolute_time() })
+    HostTicks(unsafe { libc::mach_absolute_time() })
 }
-/// The guest reads the same counter as this process, which macOS calls Mach time.
+/// The guest's counter is as fast as the host's.
 #[expect(deprecated, reason = "the replacement is one more crate, for one call")]
 fn counter_hz() -> NonZeroU64 {
     let mut tick = libc::mach_timebase_info { numer: 0, denom: 0 };

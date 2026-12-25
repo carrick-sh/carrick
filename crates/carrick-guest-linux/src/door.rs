@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    exec, files,
+    clock, exec, files,
     linux::{Early, LinuxThread},
     machine, memory, open, pipe, process, read, signal, start, users, write,
 };
@@ -126,7 +126,13 @@ where
         | Call::Getegid
         | Call::Setuid
         | Call::Setgid
-        | Call::SchedGetaffinity => who_and_where(cx, me, call, passed),
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => who_and_where(cx, me, call, passed),
+
+        Call::ClockGettime => passed.to(|args| clock::clock_gettime(cx, me, args)),
+        Call::ClockGetres => passed.to(|args| clock::clock_getres(cx, me, args)),
+        Call::Gettimeofday => passed.to(|args| clock::gettimeofday(cx, me, args)),
+        Call::Time => passed.to(|args| clock::time(cx, me, args)),
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
@@ -143,7 +149,6 @@ where
         | Call::Fadvise64
         | Call::Ioctl => Err(Early::Unwritten),
         Call::Mremap | Call::Madvise => Err(Early::Unwritten),
-        Call::ClockGettime | Call::ClockGetres | Call::Sysinfo => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
@@ -241,6 +246,7 @@ fn who_and_where<S: Sys>(
         Call::Setuid => passed.to(users::setuid),
         Call::Setgid => passed.to(users::setgid),
         Call::SchedGetaffinity => passed.to(|args| machine::sched_getaffinity(cx, me, args)),
+        Call::Sysinfo => passed.to(|args| machine::sysinfo(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

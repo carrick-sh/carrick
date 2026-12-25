@@ -3,6 +3,7 @@
 //! Whoever changes a rule makes the record again, on any machine with Docker and Python:
 //! `cargo test -p carrick-oci --test oci docker:: -- --ignored`. It says where the new one is.
 use super::{
+    packed::{list_packed, without_ours},
     registry::Folder,
     rules::{Rule, rules},
     tree::list,
@@ -227,4 +228,13 @@ fn compare(name: &str) {
     }
     assert_eq!(ours.len(), theirs.len(), "{name}");
     println!("{name}: {} names are as in Docker's list", ours.len());
+    // The same once more, out of the packed file. Four files there are carrick's own.
+    let theirs: Vec<_> = theirs.into_iter().map(str::to_owned).collect();
+    let packed = list_packed(&image.packed(&TreeLimits::default(), &mut on).unwrap());
+    let packed = without_ours(packed, &theirs);
+    let theirs = without_ours(theirs.clone(), &theirs);
+    for (ours, theirs) in packed.iter().zip(&theirs) {
+        assert_eq!(ours, theirs, "{name}, packed");
+    }
+    assert_eq!(packed.len(), theirs.len(), "{name}, packed");
 }

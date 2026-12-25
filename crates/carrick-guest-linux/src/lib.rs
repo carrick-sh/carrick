@@ -35,6 +35,7 @@ mod about;
 mod args;
 #[cfg(test)]
 mod calls;
+mod clock;
 mod descriptors;
 mod door;
 mod exec;

@@ -11,7 +11,10 @@
 //! Programmer's Manual, volume 3, appendix E. The levels are in the System V ABI for AMD64, 3.1.2.
 #![no_std]
 
-use carrick_wire::Cursor;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+
+use carrick_wire::{Cursor, wrong};
 use core::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +92,8 @@ const UMIP: u32 = 1 << 2;
 /// them. The kernel turns OSXSAVE on before it runs a program.
 const ALWAYS_C: u32 = 1 << 21 | 1 << 24 | 1 << 27;
 const APIC: u32 = 1 << 9;
-/// The rate of the TSC never changes, if the host says so.
+/// The rate of the TSC never changes, if the host says so. If it doesn't, a machine runs there all the same, because many virtual
+/// machines hide this and work well. `docs/linux.md` says what a program may see then.
 const INVARIANT_TSC: u32 = 1 << 8;
 
 fn needed(function: u32, regs: Regs) -> Regs {
@@ -154,11 +158,19 @@ impl CpuModel {
         if physical_bits < 36 {
             return Err(Lacks("36-bit physical addresses"));
         }
+        let invariant_tsc = get(0x8000_0007, 0).edx & INVARIANT_TSC;
+        if invariant_tsc == 0 && wrong!(AnUnsteadyHostIsRefused) {
+            return Err(Lacks("a steady TSC"));
+        }
         Ok(CpuModel {
             physical_bits,
             optional: get(1, 0).ecx & OPTIONAL,
             umip: get(7, 0).ecx & UMIP,
-            invariant_tsc: get(0x8000_0007, 0).edx & INVARIANT_TSC,
+            invariant_tsc: if wrong!(EveryCounterIsSteady) {
+                INVARIANT_TSC
+            } else {
+                invariant_tsc
+            },
             tsc_khz,
         })
     }

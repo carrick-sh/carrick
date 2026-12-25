@@ -134,7 +134,8 @@ struct Sink {
 impl Sink {
     /// How many requests came before the last one.
     fn come(&self) -> u32 {
-        self.asked.wrapping_sub(1)
+        let itself = if wrong!(ACloseCountsItself) { 0 } else { 1 };
+        self.asked.wrapping_sub(itself)
     }
 }
 /// How many of `after` requests haven't come yet, if so many have. Both numbers may have wrapped, and then the later one is the
@@ -1250,12 +1251,16 @@ mod tests {
         board.now().jobs.insert(job.0, new);
     }
     /// What somebody waits for, on a thread of its own.
-    struct Waits<T>(mpsc::Receiver<T>);
+    struct Waits<T>(mpsc::Receiver<T>, JoinHandle<()>);
     impl<T: Send + 'static> Waits<T> {
         fn new(board: &Arc<Board>, wait: impl FnOnce(&Board) -> T + Send + 'static) -> Waits<T> {
             let (board, (tell, news)) = (board.clone(), mpsc::channel());
-            thread::spawn(move || tell.send(wait(&board)));
-            Waits(news)
+            let its = thread::spawn(move || drop(tell.send(wait(&board))));
+            Waits(news, its)
+        }
+        /// It has what it waited for, or has broken down.
+        fn is_over(&self) -> bool {
+            self.1.is_finished()
         }
         fn hears(self) -> T {
             let news = self.0.recv_timeout(Duration::from_secs(20));
@@ -1519,9 +1524,9 @@ mod tests {
             assert!(board.close(stream, 2, reply).is_ok());
             answered.load(Relaxed)
         });
-        // Until it waits, or has been wrong.
+        // Until it waits, or has been wrong. If the host has refused it, the stream stays open for ever.
         let is_open = |sink: &Sink| !sink.closing;
-        while board.now().streams.get(&stream.0).is_some_and(is_open) {
+        while board.now().streams.get(&stream.0).is_some_and(is_open) && !closes.is_over() {
             thread::yield_now();
         }
         // Meanwhile nobody else may use it.

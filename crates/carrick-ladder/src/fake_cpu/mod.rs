@@ -654,6 +654,10 @@ pub fn at_look<R>(n: u32, then: impl FnOnce() + 'static, f: impl FnOnce() -> R) 
     THEN.set(None);
     (done, looks)
 }
+/// How often this CPU's kernel has looked at a frame by now. In the middle of an [`at_look`] it's how often since that began.
+pub fn looks_so_far() -> u32 {
+    LOOKS.get().0
+}
 /// Where a frame is. Only the kernel's own looks count. Nobody can write to an image's.
 fn place(frame: Frame) -> NonNull<u8> {
     if machine().is_an_images(frame) {
