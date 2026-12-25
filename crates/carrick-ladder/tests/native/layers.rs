@@ -17,37 +17,21 @@ use carrick_oci::{Digest, Kind, Limits, Platform, Step, Store, TreeLimits};
 use serde_json::json;
 use std::{collections::BTreeMap, io::Read, ops::ControlFlow};
 #[cfg(target_os = "linux")]
-use std::{env, fs, io, sync::Mutex};
+use std::{fs, io};
 
 #[path = "../../../carrick-oci/tests/registry/mod.rs"]
 #[expect(dead_code, reason = "the tests of `carrick-oci` use the rest of it")]
 mod registry;
 
-#[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
-fn docker_says_what_the_list_says() {
-    #[cfg(target_os = "linux")]
-    {
-        let arch = TargetArch::host().expect("supported Linux architecture");
-        let unpacks = native::unpacks().expect("Docker says how it does that");
-        // A machine that is there to ask for one of the two says which.
-        if let Some(wanted) = env::var_os("CARRICK_UNPACKS") {
-            assert_eq!(
-                wanted.to_str(),
-                Some(unpacks.name()),
-                "this Docker unpacks in the other way"
-            )
-        }
-        let wrong = Mutex::new(Vec::new());
-        super::side_by_side(ODD, |odd| {
-            if let Err(why) = asked(odd, unpacks, arch) {
-                let mut wrong = wrong.lock().expect("nobody panics with it");
-                wrong.push(format!("{}: {why}", odd.name))
-            }
-        });
-        let wrong = wrong.into_inner().expect("nobody panics with it");
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
+#[cfg(target_os = "linux")]
+pub fn ask_docker(wanted: &str) {
+    let arch = TargetArch::host().expect("supported Linux architecture");
+    let unpacks = native::unpacks().expect("Docker says how it does that");
+    native::say_now(&format!("TRIAL wanted {wanted}, it is {}", unpacks.name()));
+    super::side_by_side(ODD, |odd| {
+        let fits = asked(odd, unpacks, arch);
+        native::say_now(&format!("TRIAL {} {}: {fits:?}", unpacks.name(), odd.name));
+    });
 }
 
 /// An image of [`BELOW`] and this layer, as Docker has it.

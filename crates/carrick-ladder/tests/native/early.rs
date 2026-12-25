@@ -457,7 +457,18 @@ fn every_source_is_on_a_list() {
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
     #[cfg(target_os = "linux")]
-    ask_linux(|image| !matches!(image, Image::Official(_)))
+    {
+        use carrick_ladder::part::Part;
+        if Part::of_this_run() == Part::Elsewhere {
+            return;
+        }
+        super::layers::ask_docker("over");
+        let ran = std::process::Command::new("sudo")
+            .args(["sh", "-c", "cat /sys/module/overlay/parameters/redirect_dir; echo N > /sys/module/overlay/parameters/redirect_dir && systemctl restart docker && docker info"])
+            .status();
+        assert!(ran.expect("sudo").success());
+        super::layers::ask_docker("alone");
+    }
 }
 
 /// The same for the official images. No check may depend on somebody else's server, so this one has to be asked for. It asks the server

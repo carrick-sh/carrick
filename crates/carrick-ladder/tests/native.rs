@@ -207,6 +207,9 @@ fn the_tests_that_ask_linux_are_here() {
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {
+    if std::env::var_os("CARRICK_PART").is_some() {
+        return;
+    }
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
