@@ -137,7 +137,7 @@ global_asm!(
     "mov [rdi], rax",
     "out 0x14, eax",
     // CPU 0 has the even turns, and CPU 1 the odd ones. Each keeps the smallest step from what the other has just read to what it
-    // reads itself. `Turns` has the words at RDI. The host's threads call this too.
+    // reads itself. `Steps` has the words at RDI. The host's threads call this too.
     "take_turns:",
     "2: mov rax, [rdi]",
     "and eax, 1",
@@ -954,34 +954,40 @@ impl Core {
         assert_eq!(set, 0, "{self:?}: {}", std::io::Error::last_os_error());
     }
 }
-/// Two CPUs that read the counter by turns: the words of `take_turns`.
-struct Turns;
-impl Turns {
-    /// More than enough to see the quickest one, wherever the host lets the two run.
-    const ENOUGH: u64 = 20_000;
-    /// Nobody has had a turn. Both CPUs go on until there have been so many.
+/// The smallest steps that two CPUs have seen while they read the counter by turns: from the second one's reading to the
+/// first one's, and back.
+struct Steps([i64; 2]);
+impl Steps {
+    const TURNS: u64 = 20_000;
+    /// The words of `take_turns` before anybody has had a turn. Both CPUs go on until there have been so many.
     fn begin(until: u64) -> [u64; 5] {
         [0, 0, i64::MAX as u64, i64::MAX as u64, until]
     }
-    /// A turn takes as long in one direction as in the other. So if the second CPU's counter is ahead, its steps are longer by
-    /// that, and the first one's are shorter.
-    fn second_is_ahead([_, _, first, second, _]: [u64; 5]) -> i64 {
-        (second as i64 - first as i64) / 2
+    fn add(&mut self, [_, _, first, second, _]: [u64; 5]) {
+        let Steps([to_first, to_second]) = self;
+        *to_first = (first as i64).min(*to_first);
+        *to_second = (second as i64).min(*to_second);
     }
-    fn in_a_machine(cores: [Core; 2]) -> i64 {
+    /// At its quickest, a turn takes as long in one direction as in the other. So if the second CPU's counter is ahead, its
+    /// step is longer by that, and the first one's is shorter.
+    fn second_is_ahead(&self) -> i64 {
+        let Steps([to_first, to_second]) = self;
+        (to_second - to_first) / 2
+    }
+    fn in_a_machine(&mut self, cores: [Core; 2]) {
         let words = [0, 8, 16, 24, 32].map(|at| DATA + at);
         let mut m = Machine::new(2);
         m.cores = Some(cores);
-        for (at, word) in words.into_iter().zip(Turns::begin(u64::MAX)) {
+        for (at, word) in words.into_iter().zip(Steps::begin(u64::MAX)) {
             m.set(at, word)
         }
         m.while_running(at!(take_turns), |all| {
-            all.wait("the CPUs' turns", || m.get(DATA) >= Turns::ENOUGH);
+            all.wait("the CPUs' turns", || m.get(DATA) >= Steps::TURNS);
         });
-        Turns::second_is_ahead(words.map(|at| m.get(at)))
+        self.add(words.map(|at| m.get(at)))
     }
-    fn on_the_host(cores: [Core; 2]) -> i64 {
-        let words = Turns::begin(Turns::ENOUGH).map(AtomicU64::new);
+    fn on_the_host(&mut self, cores: [Core; 2]) {
+        let words = Steps::begin(Steps::TURNS).map(AtomicU64::new);
         // SAFETY: a function for these two arguments, and it changes no register that its caller needs.
         let turns: extern "sysv64" fn(*const AtomicU64, u64) =
             unsafe { transmute(&raw const take_turns) };
@@ -994,21 +1000,31 @@ impl Turns {
                 });
             }
         });
-        Turns::second_is_ahead(words.map(AtomicU64::into_inner))
+        self.add(words.map(AtomicU64::into_inner))
+    }
+    /// By how many ticks the second CPU's counter is ahead, on the host and in a machine. On a busy host one direction can stay
+    /// slow for as long as two threads run. So both sides begin anew ten times, and the quickest turn counts.
+    fn both(cores: [Core; 2]) -> [i64; 2] {
+        let [mut host, mut ours] = [const { Steps([i64::MAX; 2]) }; 2];
+        for _ in 0..10 {
+            host.on_the_host(cores);
+            ours.in_a_machine(cores);
+        }
+        [host, ours].map(|steps| steps.second_is_ahead())
     }
 }
-/// How many ticks the machine's CPUs may seem to differ by when they don't. TOLERANCE_WHY
+/// How many ticks the two sides may be apart when they are the same. TOLERANCE_WHY
 const SAME: u64 = 50;
 /// Each CPU of the host has its turns with the next one, and then two CPUs of a machine have theirs in the same place. The
 /// counters of some hosts differ a little, and no machine can hide it: 75 ticks on one of GitHub's (#5028). But a machine adds
-/// nothing. It takes a host with two CPUs that lets a thread choose one of them, and fails without.
+/// nothing. This needs a host with two CPUs that lets a thread choose one of them, and fails without.
 #[test]
 fn two_cpus_differ_as_the_hosts_do() {
     let cores = Core::all();
     assert!(cores.len() > 1, "this needs two CPUs, and has {cores:?}");
     let mut wrong = String::new();
     for pair in cores.array_windows() {
-        let [host, ours] = [Turns::on_the_host(*pair), Turns::in_a_machine(*pair)];
+        let [host, ours] = Steps::both(*pair);
         if ours.abs_diff(host) > SAME {
             wrong += &format!("\non {pair:?} by {ours} ticks, and the host's by {host}");
         }
@@ -1406,16 +1422,17 @@ fn the_vcpu_closes_before_the_vm_drops() {
 #[ignore = "a probe"]
 fn probe_5028() {
     let cores = Core::all();
-    for round in 0..20 {
+    for round in 0..5 {
         for (i, a) in cores.iter().enumerate() {
             for b in &cores[i + 1..] {
-                let host = Turns::on_the_host([*a, *b]);
-                let ours = Turns::in_a_machine([*a, *b]);
+                let start = Instant::now();
+                let [host, ours] = Steps::both([*a, *b]);
                 println!(
-                    "PAIR round={round} {}-{} host={host} ours={ours} adds={}",
+                    "PAIR round={round} {}-{} host={host} ours={ours} adds={} ms={}",
                     a.0,
                     b.0,
-                    ours - host
+                    ours - host,
+                    start.elapsed().as_millis()
                 );
             }
         }
