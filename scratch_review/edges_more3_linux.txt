@@ -1,0 +1,16 @@
+munmap_0=0
+mprot_0=-12
+munmap_end=-22
+mprot_end=-12
+mmap_noreplace_0=-1
+mmap_noreplace_end=-12
+prot_wo_read=0
+mprot_wo_read=0
+edge_cutjoin_child_st=0
+edge_cutjoin_parent_bad=0
+partial_read_nr=17
+partial_read_tail_bad=0
+noreserve_1t_map=1
+noreserve_1t_mprot_rw=0
+noreserve_1t_touch=0
+exec_e2big=7
