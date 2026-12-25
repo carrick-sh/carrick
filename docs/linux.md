@@ -79,10 +79,18 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `read` | both | From a pipe, and from the program's input. With `O_NONBLOCK`, a `read` that would wait answers EAGAIN. An output can't be read (EBADF), and there is nothing else |
+| `read` | both | From a pipe, from the program's input, and from a file of the image. With `O_NONBLOCK`, a `read` that would wait answers EAGAIN. An output can't be read (EBADF) |
 | `readv` | both | Like one `read` that fills one buffer after the other |
 | `pipe` | x86-64 | All of it |
 | `pipe2` | both | With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets |
+| `open` | x86-64 | Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. `/dev/null` works. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT |
+| `openat` | both | The same |
+| `lseek` | both | All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR` |
+| `pread64` | both | All of it |
+| `chdir` | both | All of it |
+| `getcwd` | both | All of it |
+| `readlink` | x86-64 | All of it |
+| `readlinkat` | both | All of it |
 | `write` | both | To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in |
 | `writev` | both | Like one `write` of all its pieces |
 | `close` | both | All of it |
@@ -90,8 +98,8 @@ These work:
 | `dup` | both | All of it |
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
-| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
-| `fstat` | both | An input or an output is a pipe that belongs to root, or the null device if there is none. All times are 1970 |
+| `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
+| `fstat` | both | ENOSYS for a file or a folder of an image. An input or an output is a pipe that belongs to root, or the null device if there is none. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
@@ -111,7 +119,7 @@ These work:
 | `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
 | `get_robust_list` | both | All of it, for every process in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended |
 | `prlimit64` | both | It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root |
-| `umask` | both | It remembers the mask. There are no files yet that would need it |
+| `umask` | both | It remembers the mask. Nobody can make a file yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
 | `getuid` | both | All of it: 0, because every program is root. See "Different for now" |
 | `geteuid` | both | The same |
@@ -322,6 +330,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
 | **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
+| **A wrong path when no number is free** | `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
 | **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops |
@@ -349,11 +358,16 @@ Nobody has chosen these for good. Don't rely on them.
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
+| **A `read` that stops early** | It does at a hole in its memory, or if a signal ends its process while it copies more than 1 MiB. If another process reads through the same descriptor meanwhile, the bytes behind that place are passed over, and neither gets them. The other one can also hear that the file has ended while there are bytes left. On Linux it reads them. If it seeks meanwhile to just where this read would have ended, the next read still begins where this one stopped |
+| **Links in a folder like `/tmp`** | Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux |
+| **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
+| **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
-- **Files.** A program can't open anything. There is no `/proc`, `/dev` or `/tmp`.
+- **Files.** A program can read the files of an image, but no program can start with one yet, and it
+  can't write any. There is no `/proc`, `/dev` or `/tmp`.
 - **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
   and a child gets a copy of that.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one

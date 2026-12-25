@@ -6,10 +6,10 @@ use crate::{
     ReadOrWriteBuffer,
     args::{list_of_pieces, tell_what_poll_found},
     arguments,
-    descriptors::{Files, Numbers, OpenFile, What},
+    descriptors::{FileFlags, Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
     long_list::LongList,
-    pieces_of, pipe,
+    pieces_of, pipe, read,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -104,13 +104,15 @@ pub(crate) fn read<S: Sys>(
     args: ReadArgs,
 ) -> Result<ByteCount, Early> {
     let file = to_read(cx, me, args.fd.read()?)?;
-    let (all, _) = split(args.to.read()?, ByteCount::MAX);
-    take(cx, me, &file, all.len(), iter::once(all))
+    let whole = args.to.read()?;
+    let (all, _) = split(whole, ByteCount::MAX);
+    take(cx, me, &file, whole.len(), all.len(), iter::once(all))
 }
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
 }
-/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order.
+/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order. If the
+/// buffers have no bytes, it's 0, also for a folder. There `read` of 0 bytes is EISDIR.
 pub(crate) fn readv<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -120,7 +122,10 @@ pub(crate) fn readv<S: Sys>(
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
-    take(cx, me, &file, len, pieces_of(&all)?)
+    if len == 0 && !wrong!(NoBytesOfAFolder) {
+        return Ok(ByteCount::capped(0));
+    }
+    take(cx, me, &file, len, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for reading.
 fn to_read<S: Sys>(
@@ -137,13 +142,16 @@ fn to_read<S: Sys>(
 }
 /// What there is now, into one buffer behind the other, and at most `len` bytes. If there's nothing, it waits.
 ///
-/// Bare: a count of bytes.
+/// `asked` is what the program has asked for. That is more if it's more than one call moves, and only a file looks at it.
+///
+/// Bare: counts of bytes.
 fn take<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     file: &OpenFile<S>,
+    asked: usize,
     len: usize,
-    buffers: impl Iterator<Item = UserRange>,
+    buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     match file.what() {
         // Its end, before the first byte. So it never looks at the buffer's bytes.
@@ -158,6 +166,8 @@ fn take<S: Sys>(
             let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
             got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
+        What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
+        What::Folder(_, next) => Err(read::of_a_folder(cx, next, asked).into()),
         What::Input(from) => {
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
             let got = match file.waits(&mut cx.at) {
@@ -173,7 +183,7 @@ fn take<S: Sys>(
             }
         }
         // They are never open for reading.
-        What::Output(_) | What::Writing(_) => Err(Early::Unwritten),
+        What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -246,7 +256,8 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    Ok(args.to.read().put(cx, file.info().into())?)
+    let info = file.info().ok_or(Early::Unwritten)?;
+    Ok(args.to.read().put(cx, info.into())?)
 }
 arguments! {
     pub(crate) struct DupArgs {
@@ -332,7 +343,13 @@ where
 {
     let (open, fd) = (&me.process.files.open, args.fd.read()?);
     let file = open.get(&mut cx.at, fd)?;
-    Ok(match args.command.read()? {
+    let command = args.command.read();
+    if let What::Place(_) = file.what()
+        && !command.is_ok_and(only_the_number)
+    {
+        return Err(Errno::EBADF.into());
+    }
+    Ok(match command? {
         FileCommand::Dup(closes) => {
             let numbers = from(cx, me, args.with.read().read(Errno::EINVAL)?);
             // From the limit on there is no number at all, and that isn't the same as none that is free (EMFILE).
@@ -361,24 +378,50 @@ where
         FileCommand::Lock | FileCommand::Another => return Err(Early::Unwritten),
     })
 }
+/// `O_PATH` in open(2): what else can be asked of such a descriptor. Anything more is EBADF, also what nobody knows.
+fn only_the_number(command: FileCommand) -> bool {
+    match command {
+        FileCommand::Dup(_)
+        | FileCommand::CloseOnExec
+        | FileCommand::SetCloseOnExec
+        | FileCommand::Flags => true,
+        FileCommand::SetFlags
+        | FileCommand::PipeSize
+        | FileCommand::SetPipeSize
+        | FileCommand::Lock
+        | FileCommand::Another => false,
+    }
+}
 /// `F_GETFL`
 fn flags_of<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> OpenFlags<CpuOf<S>>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let now = file.flags(&mut cx.at);
-    let mut flags = OpenFlags::new(file.access());
-    // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
-    if let What::Null = file.what() {
-        flags = flags.with(OpenFlag::LARGEFILE)
-    }
-    if now.append {
-        flags = flags.with(OpenFlag::APPEND)
-    }
-    if now.nonblocking {
-        flags = flags.with(OpenFlag::NONBLOCK)
-    }
-    flags
+    let (now, kept) = (file.flags(&mut cx.at), file.kept());
+    let (access, more) = match file.what() {
+        // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
+        What::Null | What::File(..) | What::Folder(..) => {
+            (file.access(), Some(OpenFlag::LARGEFILE))
+        }
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+            (file.access(), None)
+        }
+        What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
+    };
+    let all = [
+        (now.append, OpenFlag::APPEND),
+        (now.nonblocking, OpenFlag::NONBLOCK),
+        (now.direct, OpenFlag::DIRECT),
+        (now.no_atime, OpenFlag::NOATIME),
+        (kept.folder, OpenFlag::DIRECTORY),
+        (kept.no_follow, OpenFlag::NOFOLLOW),
+        (kept.data_sync, OpenFlag::DATA_SYNC),
+        (kept.file_sync, OpenFlag::FILE_SYNC),
+        (kept.signals, OpenFlag::ASYNC),
+    ];
+    let all = all.into_iter().filter_map(|(is, flag)| is.then_some(flag));
+    all.chain(more)
+        .fold(OpenFlags::new(access), OpenFlags::with)
 }
 /// `F_SETFL`. It keeps the access, and forgets what it can't change. The null device can't do without the page cache
 /// (EINVAL), and has nobody to signal. What Linux would keep and we don't have is unwritten.
@@ -388,8 +431,11 @@ fn set_flags<S: Sys, C: Cpu>(
     to: OpenFlags<C>,
 ) -> Result<(), Early> {
     let unwritten = match file.what() {
-        What::Null if to.has(OpenFlag::DIRECT) => return Err(Errno::EINVAL.into()),
+        What::Null | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
+            return Err(Errno::EINVAL.into());
+        }
         What::Null => to.has(OpenFlag::NOATIME),
+        What::File(..) | What::Folder(..) | What::Place(_) => false,
         // An input or an output is a pipe to the program.
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
@@ -400,8 +446,12 @@ fn set_flags<S: Sys, C: Cpu>(
         return Err(Early::Unwritten);
     }
     file.change_flags(&mut cx.at, |flags| {
-        flags.append = to.has(OpenFlag::APPEND);
-        flags.nonblocking = to.has(OpenFlag::NONBLOCK)
+        *flags = FileFlags {
+            append: to.has(OpenFlag::APPEND),
+            nonblocking: to.has(OpenFlag::NONBLOCK),
+            direct: to.has(OpenFlag::DIRECT),
+            no_atime: to.has(OpenFlag::NOATIME),
+        }
     });
     Ok(())
 }
@@ -476,6 +526,7 @@ fn look<S: Sys>(
                     Ok(file) => {
                         // These come whether or not anybody has asked.
                         let wanted = one.events.with(PollEvent::ERR).with(PollEvent::HUP);
+                        let wanted = wanted.with(PollEvent::NVAL);
                         file.found(&mut cx.at).only(wanted)
                     }
                     Err(_) => PollEvent::NVAL.into(),

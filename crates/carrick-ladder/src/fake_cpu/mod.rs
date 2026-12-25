@@ -27,7 +27,7 @@ use crate::{
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
-use carrick_mem::Space;
+use carrick_mem::{ImageBytes, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -715,6 +715,14 @@ impl FakeCpu {
     /// [`Machine::map_image`], for a test that is itself in the machine.
     pub fn map_image(file: &File) -> Range<Gpa> {
         machine().map_image(file)
+    }
+    /// The same, and the kernel hears where.
+    pub fn image(file: &File) -> ImageBytes {
+        let there = FakeCpu::map_image(file);
+        let len = there.end.0 - there.start.0;
+        // SAFETY: it was mapped just now.
+        let image = unsafe { ImageBytes::new::<Fake>(there.start, len) };
+        image.expect("it's in its area")
     }
     /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
     pub fn sleeps(cpu: CpuId) -> bool {
