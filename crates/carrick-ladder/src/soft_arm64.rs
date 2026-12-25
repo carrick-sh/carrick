@@ -1,8 +1,9 @@
 //! Which tests with a machine run on arm64 Linux, where our own CPU is the only one. The program `soft-arm64` runs them,
 //! and `tests/soft_arm64.rs` looks that each such file has its place here.
 
-use crate::programs::Case;
+use crate::{facts, programs::Case};
 use carrick_wire::wrong;
+use std::sync::LazyLock;
 
 /// A file of tests, and the package that it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -184,7 +185,7 @@ const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
 /// The names of those that are left out, wherever this runs.
 pub fn too_slow() -> impl Iterator<Item = &'static str> {
     let old = wrong!(ASlowOneIsNoCase).then_some("ppid");
-    TOO_SLOW.into_iter().map(|(name, _)| name).chain(old)
+    TOO_SLOW.iter().map(|&(name, _)| name).chain(old)
 }
 
 /// Is this one of them, on that CPU?
@@ -216,7 +217,7 @@ pub fn left_out(file: TestFile) -> Vec<&'static str> {
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the
 /// two above.
-pub const NO_MACHINE: [TestFile; 28] = [
+pub const NO_MACHINE: &[TestFile] = &[
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -237,6 +238,7 @@ pub const NO_MACHINE: [TestFile; 28] = [
     ladder("fake_memory"),
     ladder("fake_programs"),
     ladder("fake_threads"),
+    ladder("facts"),
     ladder("features"),
     ladder("files"),
     ladder("fits"),
@@ -254,4 +256,5 @@ pub const NO_MACHINE: [TestFile; 28] = [
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),
+    ladder("to_facts"),
 ];

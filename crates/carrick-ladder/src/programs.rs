@@ -4,7 +4,7 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::{early, forms, toy::MAX_CODE};
+use crate::{early, facts, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 
 /// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` and `tests/features.rs` ask a running
@@ -422,7 +423,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &RUNS_IT,
         &IN_A_CHILD,
     ];
-    let linux = LINUX.iter().chain(CHILDREN).chain(MANUALS).chain(STD);
+    let linux = LINUX.iter().chain(CHILDREN.iter());
+    let linux = linux.chain(MANUALS.iter()).chain(STD.iter());
     linux.chain(TOY).chain(others)
 }
 
@@ -1071,7 +1073,7 @@ impl Lacks {
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
     let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
     let names = slice_2(arch).map(|case| case.name);
-    names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
+    names.filter(move |name| lacks(&UNFINISHED, name, arch, form) || stays == Some(*name))
 }
 /// What became of a case.
 pub enum Did {

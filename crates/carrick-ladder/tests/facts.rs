@@ -1,0 +1,313 @@
+//! What we know of each program and each call is in a file of its own: `src/facts.rs`. The compiler looks at each of them. Here is
+//! what it can't see.
+use carrick_ladder::{
+    facts::{
+        self, Call, Case, Due, Facts, NotYetHeard, Program, Slice, Until, Works, check,
+        gather::{self, Kind},
+    },
+    folder::Folder,
+    programs,
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn ladder() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+/// The names of all files with this ending there.
+fn files(folder: &Path, ending: &str) -> BTreeSet<String> {
+    let all = fs::read_dir(folder).expect("a folder of ours");
+    let all = all.map(|file| file.expect("a file").file_name().into_string());
+    let all = all.map(|name| name.expect("text"));
+    all.filter_map(|name| Some(name.strip_suffix(ending)?.to_owned()))
+        .collect()
+}
+fn names<'a>(all: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    all.map(str::to_owned).collect()
+}
+
+/// Nobody lists them, so nobody else would miss one. And `cargo fmt` doesn't know them.
+#[test]
+fn every_file_is_found_and_formatted() {
+    let found = names(facts::programs().map(|program| program.spec.name));
+    let (programs, calls) = (ladder().join("programs/facts"), ladder().join("calls"));
+    assert_eq!(
+        files(&programs, ".rs"),
+        found,
+        "the files, and what we know"
+    );
+    let found = facts::calls().count();
+    let there = files(&calls, ".rs");
+    assert_eq!(there.len(), found, "a call is left out of {there:?}");
+
+    let mut rustfmt = Command::new("rustfmt");
+    rustfmt.args(["--edition", "2024", "--check"]);
+    for folder in [programs, calls] {
+        rustfmt.args(
+            files(&folder, ".rs")
+                .iter()
+                .map(|name| folder.join(format!("{name}.rs"))),
+        );
+    }
+    let said = rustfmt.output().expect("rustfmt");
+    let text = String::from_utf8_lossy(&said.stdout);
+    assert!(said.status.success(), "rustfmt wants\n{text}");
+}
+
+/// The other way round. One that nobody describes would never run, and nobody would notice.
+#[test]
+fn every_program_has_a_file_or_a_name() {
+    let known = programs::all().chain(carrick_ladder::early::all());
+    let known = names(known.map(|spec| spec.name));
+    for arch in programs::TargetArch::ALL {
+        let ending = format!(".{}", arch.name());
+        let there = files(&ladder().join("programs"), &ending);
+        let nobodys: Vec<_> = there.difference(&known).collect();
+        assert_eq!(nobodys, [""; 0], "write their programs/facts/NAME.rs");
+    }
+}
+
+/// It's fine to have none if somebody else runs it.
+#[test]
+fn a_program_without_a_case_is_brought_by_another() {
+    let brought: BTreeSet<_> = facts::cases().flat_map(|facts| facts.case.brings).collect();
+    let nobodys = facts::programs().filter(|program| program.cases.is_empty());
+    let nobodys = nobodys.map(|program| program.spec.name);
+    let nobodys: Vec<_> = nobodys.filter(|name| !brought.contains(name)).collect();
+    assert_eq!(nobodys, [""; 0], "nobody runs them");
+}
+
+/// A ladder with one good program and one good call.
+fn small() -> Folder {
+    let folder = Folder::new("facts").expect("a folder");
+    write(&folder, "programs/hello.rs", "");
+    write(&folder, "programs/std/src/bin/bigread.rs", "");
+    write(&folder, "programs/facts/hello.rs", PROGRAM);
+    write(&folder, "calls/rt_sigaction.rs", CALL);
+    folder
+}
+const PROGRAM: &str = "pub const PROGRAM: Program =\n    of_hello;\n";
+const CALL: &str = "pub const CALL: Works = Works::wants_none(Call::RtSigaction);\n";
+fn write(folder: &Path, name: &str, text: &str) -> PathBuf {
+    let file = folder.join(name);
+    fs::create_dir_all(file.parent().expect("a folder")).expect("our own folder");
+    fs::write(&file, text).expect("our own file");
+    file
+}
+fn both(folder: &Path) -> Result<Vec<String>, String> {
+    let all = Kind::ALL.map(|kind| gather::gather(folder, kind).map_err(|why| why.to_string()));
+    all.into_iter().collect()
+}
+
+/// Each with a sentence that says which file, and what to do about it.
+#[test]
+fn a_wrong_file_stops_the_build() {
+    let folder = small();
+    let good = both(&folder).expect("nothing is wrong yet");
+    assert!(good[0].contains("programs/facts/hello.rs"), "{}", good[0]);
+    assert!(good[1].contains("calls/rt_sigaction.rs"), "{}", good[1]);
+
+    for (file, text, says) in [
+        (
+            "programs/facts/hello.rs.orig",
+            PROGRAM,
+            "programs/facts/hello.rs.orig isn't the name of a program or a call, and `.rs`",
+        ),
+        (
+            "programs/facts/big-read.rs",
+            PROGRAM,
+            "programs/facts/big-read.rs isn't the name of a program or a call, and `.rs`",
+        ),
+        (
+            "programs/facts/bigread.rs",
+            "// nothing yet\n",
+            "programs/facts/bigread.rs needs one `pub const PROGRAM: Program =…`, and has 0",
+        ),
+        (
+            "programs/facts/bigread.rs",
+            &format!("{PROGRAM}{PROGRAM}"),
+            "programs/facts/bigread.rs needs one `pub const PROGRAM: Program =…`, and has 2",
+        ),
+        (
+            "programs/facts/gone.rs",
+            PROGRAM,
+            "programs/facts/gone.rs is about a program that isn't there: neither programs/gone.rs nor \
+             programs/std/src/bin/gone.rs",
+        ),
+        (
+            "calls/kill.rs",
+            CALL,
+            "calls/kill.rs should be about `Call::Kill`",
+        ),
+        // `tkill` isn't `kill`, and `Call::Killed` isn't either.
+        (
+            "calls/kill.rs",
+            "pub const CALL: Works = Works::wants_none(Call::Killed);\n",
+            "calls/kill.rs should be about `Call::Kill`",
+        ),
+    ] {
+        let wrong = write(&folder, file, text);
+        let said = both(&folder).expect_err(&format!("{file} stops the build"));
+        assert_eq!(said, says);
+        fs::remove_file(wrong).expect("our own file");
+    }
+    both(&folder).expect("nothing is wrong any more");
+}
+
+/// What the compiler then asks, in the file that the build script writes: nobody has to remember that.
+#[test]
+fn the_compiler_looks_at_every_file() {
+    let [programs, calls]: [String; 2] = both(&small()).expect("two").try_into().expect("two");
+    for asks in ["is_about", "has_its_cases", "says_why"] {
+        let asks = format!("const _: () = assert!(check::{asks}(&of_hello::PROGRAM");
+        assert!(programs.contains(&asks), "nobody asks: {asks}");
+    }
+    let asks = "const _: () = assert!(check::call_says_why(&of_rt_sigaction::CALL";
+    assert!(calls.contains(asks), "nobody asks: {asks}");
+}
+
+/// The questions themselves. The compiler asks them of every file, so none of ours can show that they notice anything.
+#[test]
+fn a_file_says_why_and_is_about_its_program() {
+    const PLAIN: Facts = Facts::of(Case::plain("kill"));
+    let program = |cases: &'static [Facts]| Program::ours("kill", cases);
+    let good = program(&[
+        PLAIN,
+        Facts {
+            case: Case {
+                name: "kill-self",
+                ..PLAIN.case
+            },
+            may_never_end: Some("it waits"),
+            ..PLAIN
+        },
+    ]);
+    assert!(check::is_about(&good, "kill") && check::says_why(&good));
+    assert!(check::has_its_cases(&good));
+    assert!(!check::is_about(&good, "kills") && !check::is_about(&good, "kil"));
+
+    let named = |name: &'static str| Case { name, ..PLAIN.case };
+    for cases in [
+        [PLAIN.case, PLAIN.case],
+        [PLAIN.case, Case::plain("kills")],
+        [PLAIN.case, named("kills-all")],
+        [PLAIN.case, named("kill-")],
+        [PLAIN.case, named("signals")],
+        [
+            PLAIN.case,
+            Case {
+                name: "kill-all",
+                ..Case::plain("kills")
+            },
+        ],
+    ] {
+        let wrong = program(cases.map(Facts::of).to_vec().leak());
+        assert!(!check::has_its_cases(&wrong), "{cases:?}");
+    }
+
+    let nothing = Some("");
+    for facts in [
+        Facts {
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::ItsCalls,
+                why: "",
+            },
+            ..PLAIN
+        },
+        Facts {
+            lacks: Some(facts::Missing {
+                place: facts::Lacks::Everywhere,
+                why: "",
+            }),
+            ..PLAIN
+        },
+        Facts {
+            does_without: Some(facts::Without {
+                place: facts::Lacks::Everywhere,
+                calls: 1,
+                why: "",
+            }),
+            ..PLAIN
+        },
+        Facts {
+            cpus: facts::Cpus::One(""),
+            ..PLAIN
+        },
+        Facts {
+            cpus: facts::Cpus::Two(""),
+            ..PLAIN
+        },
+        Facts {
+            otherwise_in_a_child: nothing,
+            ..PLAIN
+        },
+        Facts {
+            otherwise_on_arm64: nothing,
+            ..PLAIN
+        },
+        Facts {
+            too_slow_on_soft_arm64: nothing,
+            ..PLAIN
+        },
+        Facts {
+            stumbles: facts::Stumbles::Everywhere(""),
+            ..PLAIN
+        },
+        Facts {
+            stumbles: facts::Stumbles::AtNight(""),
+            ..PLAIN
+        },
+        Facts {
+            stumbles: facts::Stumbles::Nowhere(""),
+            ..PLAIN
+        },
+        Facts {
+            after: facts::After::ends(&[], ""),
+            ..PLAIN
+        },
+        Facts {
+            may_never_end: nothing,
+            ..PLAIN
+        },
+        Facts {
+            unheard: Some(NotYetHeard {
+                until: Slice(5),
+                why: "",
+            }),
+            ..PLAIN
+        },
+        Facts {
+            needs_nothing: nothing,
+            ..PLAIN
+        },
+        Facts {
+            makes_millions: nothing,
+            ..PLAIN
+        },
+        Facts {
+            may_miss: &[facts::Miss {
+                why: "",
+                ..facts::GETTID
+            }],
+            ..PLAIN
+        },
+    ] {
+        let wrong = program(vec![PLAIN, facts].leak());
+        assert!(!check::says_why(&wrong), "{facts:?} is without a reason");
+    }
+    let only = Program {
+        only_on_arm64: nothing,
+        ..good
+    };
+    assert!(!check::says_why(&only), "{only:?} is without a reason");
+    let works = Works {
+        why: "",
+        ..Works::wants_none(Call::Kill)
+    };
+    assert!(!check::call_says_why(&works));
+}

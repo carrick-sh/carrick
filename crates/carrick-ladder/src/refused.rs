@@ -10,9 +10,12 @@
 //! mistake, and only what a program looks at afterwards finds it. And if the C library makes a call as well, a program
 //! may fail there, long before it comes to its own.
 
-use crate::programs::{Case, TargetArch, source_path};
+use crate::{
+    facts,
+    programs::{Case, TargetArch, source_path},
+};
 use carrick_wire::wrong;
-use std::{collections::BTreeMap, fs, io};
+use std::{collections::BTreeMap, fs, io, sync::LazyLock};
 
 /// A call, and its number on each CPU that has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +31,7 @@ impl Number {
         }
     }
 }
-const fn both(x86_64: u32, aarch64: u32) -> Number {
+pub const fn both(x86_64: u32, aarch64: u32) -> Number {
     Number {
         x86_64: Some(x86_64),
         aarch64: Some(aarch64),
@@ -131,6 +134,13 @@ pub struct Exception {
     pub call: Number,
     pub why: &'static str,
     pub whose: Whose,
+}
+/// The same for a case that names it itself, in its [facts](crate::facts::Facts::may_miss).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Miss {
+    pub name: &'static str,
+    pub call: Number,
+    pub why: &'static str,
 }
 const fn libraries(name: &'static str, call: Number, why: &'static str) -> Exception {
     Exception {
@@ -289,7 +299,7 @@ pub fn name(call: u32, arch: TargetArch) -> String {
 }
 /// Whether this case may print its record on a Linux without this call.
 pub fn needs_no_notice(case: &Case, call: u32, arch: TargetArch) -> io::Result<bool> {
-    for one in EXCEPTIONS {
+    for one in EXCEPTIONS.iter() {
         if one.call.on(arch) != Some(call) {
             continue;
         }

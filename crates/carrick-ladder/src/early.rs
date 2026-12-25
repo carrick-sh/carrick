@@ -1,17 +1,19 @@
 //! Programs of slices that haven't begun. **None of them is known to pass, and nothing here runs them on carrick.** All
 //! that we have is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
-//! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
-//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
-//! and moves to the entry of the next slice. A case that has waited for that one is then one of its own, and the others stay in
-//! its `later`. Their program is on both lists then, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
+//! Each program says in its [file](crate::facts) for which slice a case is: [`Due`]. When that slice begins, they become `Due::Now`,
+//! and must pass. Their records then move from `native/recorded-only` to the others. What is `Due::Later` stays only recorded, and gets
+//! the number of the next slice. A case that has waited for that one is then one of its own. Its program then has cases of both
+//! kinds, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
 //!
 //! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
+use crate::facts::{self, Due, Facts, Program};
 use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
 use carrick_wire::wrong;
+use std::sync::LazyLock;
 
 /// What we have for one slice.
 #[derive(Debug)]
@@ -62,7 +64,7 @@ pub const CPUS_DIFFER: &[&str] = &[
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     SLICES.iter().enumerate().flat_map(|(at, early)| {
         let before = SLICES[..at].iter().flat_map(|early| early.programs);
-        let others: Vec<_> = before.chain(MANUALS).map(|spec| spec.name).collect();
+        let others: Vec<_> = before.chain(MANUALS.iter()).map(|spec| spec.name).collect();
         early
             .programs
             .iter()
@@ -70,6 +72,32 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
     })
 }
 impl Early {
+    /// What the [facts] say of this slice.
+    pub fn from_the_facts(slice: u8) -> Early {
+        let is_its = |facts: &&Facts| facts.due.slice() == Some(facts::Slice(slice));
+        let has_one = |program: &&Program| program.cases.iter().any(|facts| is_its(&facts));
+        let programs = facts::programs().filter(has_one);
+        let later = |facts: &Facts| match facts.due {
+            Due::Later { until, why, .. } => Some(Later {
+                case: facts.case.name,
+                until,
+                why,
+            }),
+            Due::Now | Due::With(_) | Due::AlreadyIn(_) => None,
+        };
+        let its: Vec<_> = facts::cases().filter(is_its).collect();
+        Early {
+            slice,
+            programs: programs.map(|its| its.spec).collect::<Vec<_>>().leak(),
+            cases: its.iter().map(|its| its.case).collect::<Vec<_>>().leak(),
+            not_ready: &[],
+            later: its
+                .iter()
+                .filter_map(|its| later(its))
+                .collect::<Vec<_>>()
+                .leak(),
+        }
+    }
     /// All its cases on this CPU.
     pub fn cases(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
         let forgotten = |case: &Case| wrong!(EarlyListForgetsOne) && case.name == "openempty";
@@ -248,7 +276,7 @@ const fn four(name: &'static str) -> Spec {
     in_archive(name, Archive("std-slice4"))
 }
 /// `docs/design/core.md`, "I'd refuse to add before the first proof".
-const LOCKS_WITH_AN_OWNER: &str =
+pub const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
 const fn with_an_owner(case: &'static str) -> Later {
     Later {

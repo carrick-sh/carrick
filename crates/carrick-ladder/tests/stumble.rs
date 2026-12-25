@@ -40,8 +40,9 @@
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
+    facts::{self, ABORTS, Came, exits, faults},
     native::{NativeRecord, RunDigest, compare_run, record_of},
-    programs::{Case, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2},
+    programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
     run::{launch, launch_case, status, watched},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
@@ -416,30 +417,6 @@ fn broken(why: Error) -> String {
     }
 }
 
-/// What has come of one stumble.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Came {
-    /// The launch has failed, and said so.
-    NotStarted,
-    /// A program needed the page, so it was ended.
-    Ended,
-    /// A program needed the page, and somebody else had just ended it. So that's an end which it has on Linux too.
-    EndedBefore,
-    /// A call has said ENOMEM.
-    Refused,
-    /// The call answers what it always does. It had asked for memory in case it needs some.
-    Nothing,
-    /// The call did a part of it and said how much that is.
-    Part,
-    /// A thread has queued, and gone on.
-    Queued,
-    /// The thread had to wait there anyway, for something that wasn't there yet.
-    Anyway,
-    /// The run never got to that place.
-    Missed,
-    /// It was more than one stumble.
-    Often,
-}
 /// What this call may do if there is no memory for one thing that it wants. If a page of its program is missing, the program
 /// ends, whichever call that is.
 fn without_memory(call: Call) -> &'static [Came] {
@@ -521,12 +498,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::SchedGetaffinity
         | Call::Sysinfo
         | Call::Unknown(_) => &[],
-    }
-}
-const fn exits(code: u32) -> End {
-    End {
-        how: How::Exited,
-        code,
     }
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
@@ -622,16 +593,6 @@ const OTHERS: &[End] = &[exits(1)];
 /// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
 /// there is no child. Otherwise they say what a call has answered, and go on.
 const WITH_A_LIBRARY: &[End] = &[exits(0), ABORTS];
-/// abort(3). Here each program is process 1, and SIGABRT from inside its container doesn't end that one. So it goes on to what
-/// comes next in musl's `abort`, and no program may do that. Real Linux ends it with SIGSEGV too, and with SIGABRT only if it
-/// isn't process 1.
-const ABORTS: End = faults(11);
-const fn faults(signal: u32) -> End {
-    End {
-        how: How::Faulted,
-        code: signal,
-    }
-}
 impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
     fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
@@ -713,7 +674,7 @@ impl Ran {
             Came::NotStarted | Came::Queued | Came::Anyway | Came::Missed | Came::Often => false,
         };
         is_right.then_some(()).ok_or(format!(
-            "{came:?}, and then the program ends with {end:?}, which `AFTER` doesn't have"
+            "{came:?}, and then the program ends with {end:?}, which its facts don't have in `after`"
         ))
     }
     /// Whoever is ended for want of memory needed a page, or never ran.
@@ -1094,7 +1055,7 @@ fn everywhere(what: Stumble) {
         let all: Vec<_> = each
             .flat_map(|program| [(program, 1), (program, 2)])
             .filter(|(program, cpus)| {
-                let not_on = if *cpus == 1 { ON_TWO } else { ON_ONE };
+                let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
                 !not_on.contains(&program.name)
             })
             .collect();
@@ -1263,7 +1224,7 @@ fn whoever_runs_stumbles_too() {
     carrick_bare::alone(LIMIT, || {
         let programs = Program::all(|name| NOT_YET.contains(&name) || ON_TWO.contains(&name));
         let runs = side_by_side(&programs, |_, program| {
-            let one = [ON_TWO, ON_ONE].concat().contains(&program.name);
+            let one = ON_TWO.contains(&program.name) || ON_ONE.contains(&program.name);
             let cpus = if one { 1 } else { 2 };
             let machine = machine(cpus);
             let running = program.runs_in(&machine).ok()?;
