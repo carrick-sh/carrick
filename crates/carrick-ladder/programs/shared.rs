@@ -47,7 +47,7 @@ extern "C" fn begin(stack: *const u64) -> ! {
     // SAFETY: each address leads to a text with a zero at its end, and none of that ever goes away.
     let argument = |which: usize| unsafe { CStr::from_ptr(*stack.add(1 + which) as *const _) };
     // SAFETY: it's always there.
-    let count = unsafe { *stack };
+    let count = unsafe { keep(stack) };
     crate::main(Start {
         path: argument(0),
         part: if count == 2 {
@@ -344,4 +344,33 @@ pub const PR_SET_DUMPABLE: u64 = 4;
 #[track_caller]
 pub fn no_core_dumps() {
     must(call(PRCTL, [PR_SET_DUMPABLE, 0]));
+}
+
+static mut STACK: *const u64 = core::ptr::null();
+/// Gives back how many arguments there are.
+///
+/// # Safety
+///
+/// This is the stack that the program begins with, and nothing else has run yet.
+unsafe fn keep(stack: *const u64) -> u64 {
+    // SAFETY: the caller says so.
+    unsafe {
+        STACK = stack;
+        *stack
+    }
+}
+/// All that the kernel has left on the stack: `Strings` in `shared_files.rs`.
+pub fn stack() -> *const u64 {
+    // SAFETY: only `begin` has written it, before anything else ran.
+    unsafe { STACK }
+}
+impl Pipe {
+    /// The end where one reads, for a call that wants a descriptor.
+    pub fn out(&self) -> u64 {
+        self.out
+    }
+    /// Whether the kernel can read the byte at this place: 1, or the error.
+    pub fn offer(&self, place: u64) -> i64 {
+        call(WRITE, [self.into, place, 1])
+    }
 }

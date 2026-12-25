@@ -1,0 +1,47 @@
+{
+  "program": "bin/sh",
+  "arch": "aarch64",
+  "args": [
+    "-c",
+    "trap 'echo hi' INT; kill -INT $$"
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "0a2b589e22b2afce4f736b8089638afffd44f0f928df243c05206b2e02f6355c",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3,
+  "stdout_sha256": "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4",
+  "stdout": "hi\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      129,
+      134,
+      172,
+      222
+    ],
+    "unnoticed": [
+      17,
+      96,
+      135,
+      173,
+      174,
+      214,
+      226
+    ]
+  }
+}
