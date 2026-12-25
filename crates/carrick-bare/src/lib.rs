@@ -122,6 +122,14 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "bytes_go_as_one_by_one",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "cleared_frames_are_zeros",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
         name: "a_forged_frame_cannot_raise_privilege",
         rule: TestRule::Done(CountRule::EachCpu),
     },
