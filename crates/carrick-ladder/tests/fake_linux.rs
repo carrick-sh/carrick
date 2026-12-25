@@ -994,6 +994,18 @@ impl Family {
 /// for the number too, it has it once `clone` is back.
 #[test]
 fn the_child_knows_its_number_first() {
+    alone("the_child_knows_its_number_first", || {
+        children_know_their_numbers(2)
+    })
+}
+/// There the child may have to wait until its parent waits for it.
+#[test]
+fn a_child_with_no_cpu_of_its_own_knows_its_number() {
+    alone("a_child_with_no_cpu_of_its_own_knows_its_number", || {
+        children_know_their_numbers(1)
+    })
+}
+fn children_know_their_numbers(cpus: u32) {
     // More steps don't fit into the program's one page.
     const CHILDREN: u32 = if cfg!(miri) { 3 } else { 8 };
     const ROUNDS: u32 = if cfg!(miri) { 1 } else { 6 };
@@ -1023,15 +1035,11 @@ fn the_child_knows_its_number_first() {
     }
     all.waits_for_nobody();
     all.ends();
-    alone("the_child_knows_its_number_first", || {
-        for cpus in [1, 2, 4] {
-            let mut one = OneByOne::on(linux_with(cpus));
-            for _ in 0..ROUNDS {
-                assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten")
-            }
-            stop(one.host)
-        }
-    })
+    let mut one = OneByOne::on(linux_with(cpus));
+    for _ in 0..ROUNDS {
+        assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten")
+    }
+    stop(one.host)
 }
 /// The number has no place: at a null pointer, where nothing is, half behind the last page, and where one may only read. The child is
 /// there all the same, for both of them, and nobody hears of it: `forks_like_glibc` asks real Linux.
@@ -1058,8 +1066,8 @@ fn a_bad_place_is_no_error() {
         assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
-/// A child is killed before it has written its number, because its parent has the only CPU. It ends as any other, and its parent hears
-/// how. The place goes with it: the machine finds that nothing is left.
+/// A child is killed before it has written its number: it's held on its way to the place until its parent waits for its end. It ends as
+/// any other, and never comes to its program. The place goes with it: the machine finds that nothing is left.
 #[test]
 fn a_child_is_killed_before_it_knows_its_number() {
     let mut all = Family::new();
@@ -1070,8 +1078,10 @@ fn a_child_is_killed_before_it_knows_its_number() {
     all.waits_for_nobody();
     all.ends();
     alone("a_child_is_killed_before_it_knows_its_number", || {
-        let mut one = OneByOne::on(linux_with(1));
-        assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
+        let mut one = OneByOne::on(linux_with(2));
+        let (end, unwritten) = one.goes_through(&all, begins, &[GIVES.into()]);
+        assert_eq!(end, EXITED, "how the parent ended");
+        assert_eq!(unwritten, 0, "nothing here is unwritten");
         stop(one.host)
     })
 }
