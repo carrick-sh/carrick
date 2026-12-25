@@ -1,9 +1,11 @@
 //! A process lends its space to a child, and sleeps until the child has let go of it: `vfork` (`SLICE3.md` 3.11). The child may do so
 //! just as its parent goes to sleep, and somebody may kill the parent at any time. Then both are in the space, and either of them can be
 //! the last one there.
+//!
+//! A child's end takes locks dozens of times. So nobody can try all orders, and each scenario tries those with a few forced switches.
 use super::{
     family::{Its, add, knows_of_its_end, launch, leaves},
-    machine::{beside, join_all, kernel, nothing_is_left, run_all, run_the_last, start},
+    machine::{beside, join_all, kernel, nothing_is_left, run_the_first, run_the_last, start},
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill};
@@ -11,10 +13,10 @@ use carrick_mem::Space;
 use std::cell::Cell;
 
 scenarios! {
-    a_child_leaves = a_child_has_the_space::<false, false, ONE>, None;
-    a_child_becomes_another = a_child_has_the_space::<true, false, ONE>, None;
-    a_child_leaves_beside_a_kill = a_child_has_the_space::<false, true, ONE>, Some(3);
-    a_child_becomes_another_beside_a_kill = a_child_has_the_space::<true, true, ONE>, Some(3);
+    a_child_leaves = a_child_has_the_space::<false, false, ONE>, Some(3);
+    a_child_becomes_another = a_child_has_the_space::<true, false, ONE>, Some(2);
+    a_child_leaves_beside_a_kill = a_child_has_the_space::<false, true, ONE>, Some(1);
+    a_child_becomes_another_beside_a_kill = a_child_has_the_space::<true, true, ONE>, Some(1);
 }
 
 std::thread_local! {
@@ -60,7 +62,8 @@ fn a_child_has_the_space<const EXEC: bool, const KILL: bool, const ONE: bool>() 
         }
         leaves(cx, its)
     });
-    run_all::<ONE>();
+    // Only the parent: its child has a CPU of its own, which may come later than the parent's end.
+    run_the_first::<ONE>();
     join_all::<ONE>();
     drop(parent);
     nothing_is_left::<ONE>()

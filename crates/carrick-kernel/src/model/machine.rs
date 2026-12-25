@@ -14,7 +14,7 @@ use carrick_mem::{Memory, Ref, Sys};
 use carrick_sync::{At, Keep, MembersL, SpinLock};
 use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
 use loom::{
-    sync::atomic::AtomicU32,
+    sync::atomic::{AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
 };
 use std::{
@@ -279,7 +279,11 @@ fn out() -> [u64; 3] {
 fn prepare(seat: &Seat, stack: KernelStack) {
     STACK_OF.with_borrow_mut(|all| all.push((seat, stack)))
 }
+/// Whoever asks this has ended its thread, or drops the last count on it. A child can do that for its lender, on a CPU of its own. It
+/// sees what the lender did last, because a [`Ref`] goes with [`Release`] and [`Acquire`]. But that count isn't loom's, so here a
+/// fence says the same. `the_last_ref_sees_what_the_others_did` shows under Miri that the count itself does.
 fn unused_stack(seat: &Seat) -> Option<KernelStack> {
+    fence(SeqCst);
     STACK_OF.with_borrow_mut(|all| {
         let place = all.iter().position(|(of, _)| ptr::eq(*of, seat))?;
         Some(all.swap_remove(place).1)

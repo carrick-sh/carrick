@@ -78,11 +78,13 @@ impl<S: Sys> Law for NotYet<S> {
 }
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
+        // The model needs this first: its `unused_stack` says why.
+        let stack = (self.kernel.sched.unused_stack)(self.seat());
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
         );
-        if let Some(stack) = (self.kernel.sched.unused_stack)(self.seat())
+        if let Some(stack) = stack
             && !wrong!(UnusedStackIsLost)
         {
             S::memory().stacks.give(at, stack)
@@ -249,9 +251,9 @@ pub struct Cx<'a, S: Sys> {
 impl<S: Sys> Kernel<S> {
     /// The running thread is in the middle of something long: a drain point, a look at the clock, and then others have a turn.
     ///
-    /// A fork may do that although it has its space's `change`. Only somebody else in the same space can wait for that, and nobody
-    /// has a space together with another yet. Once there is `vfork`, or a program with two threads, one of them may wait there in the
-    /// middle of a pipe's turn, and then another program waits for that one. Nothing hangs for good, but programs that compute on
+    /// A fork may do that although it has its space's `change`. Only somebody else in the same space can wait for that. Two programs
+    /// have one if a parent that sleeps in `vfork` lends it on, and whoever is between them is killed. Then one of them may wait here in
+    /// the middle of a pipe's turn, and another program waits for that one. Nothing hangs for good, but programs that compute on
     /// every CPU hold up all three until there are time slices (SLICES.md, "The builders' gap list").
     pub(crate) fn pauses(&self, at: &mut At<'_, ChangeL>) {
         catch_up::<S>(at);
