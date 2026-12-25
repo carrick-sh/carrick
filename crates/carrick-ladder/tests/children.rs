@@ -7,7 +7,7 @@
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{RUN_ALREADY, SLICES},
+    early::{Image, SLICES},
     meetings::{Meetings, Met, Place},
     native::{
         Linux, NativeRecord, RecordStatus, RunDigest, compare_run, early_record_of, record_of,
@@ -133,13 +133,7 @@ fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwh
 
 /// What Linux says to it.
 fn record(case: &Case) -> NativeRecord {
-    let record = if RUN_ALREADY.contains(&case.name) {
-        let now = Linux::taken(host()).expect("the runner's files are committed");
-        early_record_of(case, host(), &now)
-    } else {
-        record_of(case, host())
-    };
-    record.expect("its record")
+    record_of(case, host()).expect("its record")
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -652,20 +646,6 @@ fn programs_from_the_manuals() {
     })
 }
 
-/// Of a slice that isn't done, some cases have all that they need.
-#[test]
-fn cases_that_run_already() {
-    alone(|| {
-        for name in RUN_ALREADY {
-            let mut cases = SLICES.iter().flat_map(|early| early.cases(host()));
-            let case = cases.find(|case| case.name == *name);
-            let case = case.expect("it's on an early list");
-            for cpus in [1, 2] {
-                as_on_linux(cpus, case);
-            }
-        }
-    })
-}
 /// `reads_input`, with another input than its own.
 fn reads(stdin: Stdin) -> LaunchSpec {
     LaunchSpec {
@@ -808,7 +788,7 @@ fn a_thread_is_called_as_on_linux() {
             let (names, _) = said.split_once("whether there may be a core dump\n")?;
             Some(String::from(names))
         };
-        let now = Linux::taken(host()).expect("the runner's files are committed");
+        let now = Linux::taken(host(), Image::Small).expect("the runner's files are committed");
         let linux = early_record_of(case, host(), &now).expect("its record");
         let linux = linux.stdout.as_deref().and_then(names);
         assert!(linux.is_some(), "the names come first");

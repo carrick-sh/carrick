@@ -57,6 +57,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Lseek,
     Call::Pread64,
     Call::Chdir,
+    Call::Fchdir,
     Call::Getcwd,
     Call::Readlink,
     Call::Readlinkat,
@@ -276,6 +277,10 @@ const IN_A_CHILD: Spec = Spec {
 };
 /// Ends with 0. It is `/bin/true` for the programs that are only recorded.
 pub const NOTHING: Spec = linux("nothing");
+/// Says how it was started. The scripts of our own image want it: [`yardstick`](crate::yardstick).
+pub const INTERPRETS: Spec = linux("interprets");
+/// Keeps the standard input for a program that reads it, because [`START`] and [`REFUSES`] open `/dev/null` in its place.
+pub const KEEPS_INPUT: Spec = linux("keeps_input");
 
 /// Slice 2, children: the programs of our own.
 pub const CHILDREN: &[Spec] = &[
@@ -420,6 +425,8 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
+        &INTERPRETS,
+        &KEEPS_INPUT,
         &RUNS_IT,
         &IN_A_CHILD,
     ];
@@ -449,7 +456,9 @@ impl Form {
 pub struct Case {
     /// The record's file has this name.
     pub name: &'static str,
+    /// One of ours, by its name. Or [`Case::is_ours`] says no, and this is a path in the image: somebody else's program.
     pub program: &'static str,
+    pub is_ours: bool,
     /// Behind its name.
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
@@ -468,11 +477,13 @@ pub enum Input {
     /// So many bytes through a pipe, and then the end. Each byte is its place modulo 251, which is a prime. So one that is lost,
     /// doubled or moved shows, also if a whole page or a whole ring is.
     Counted(u32),
+    /// Whoever runs it answers each of its lines `more N` with so many letters, and closes it after the line `the end`.
+    Letters,
 }
 impl Input {
     pub fn bytes(self) -> Option<Vec<u8>> {
         match self {
-            Input::Nothing => None,
+            Input::Nothing | Input::Letters => None,
             Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
         }
     }
@@ -486,6 +497,7 @@ impl Case {
         Case {
             name: program,
             program,
+            is_ours: true,
             args: &[],
             env: &[],
             brings: &[],
@@ -523,13 +535,21 @@ impl Case {
     }
     /// That one's arguments. The first is its path.
     pub fn started(&self) -> Vec<String> {
+        self.started_in("/")
+    }
+    /// The same where our own programs are in this folder. Its name ends with a slash.
+    pub fn started_in(&self, ours: &str) -> Vec<String> {
+        let folder = if self.is_ours { ours } else { "/" };
         let runs_it = match self.form {
             Form::First | Form::Child => None,
             Form::Execed => Some(RUNS_IT.name),
         };
         let paths = runs_it.into_iter().chain([self.program]);
         let args = self.args.iter().map(|&arg| arg.to_owned());
-        paths.map(|name| format!("/{name}")).chain(args).collect()
+        paths
+            .map(|name| format!("{folder}{name}"))
+            .chain(args)
+            .collect()
     }
     /// What else has to be there.
     pub fn beside_it(&self) -> impl Iterator<Item = &'static str> {
@@ -539,6 +559,10 @@ impl Case {
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+    /// The same, or nothing for somebody else's program.
+    pub fn ours(&self) -> Option<&'static Spec> {
+        self.is_ours.then(|| self.spec())
     }
 }
 /// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
@@ -1244,6 +1268,8 @@ pub fn programs_dir() -> PathBuf {
 const SHARED: &str = "shared.rs";
 /// What those about signals, threads and limits have in common beside it.
 const SHARED_SIGNALS: &str = "shared_signals.rs";
+/// What those about files, and those about how a program begins, have in common beside `SHARED`.
+const SHARED_FILES: &str = "shared_files.rs";
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
         ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => {
@@ -1287,7 +1313,7 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
 ///
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
-/// leak into panic location strings. A Linux program gets a folder of its own there, with `SHARED` and `SHARED_SIGNALS` beside it. Toy programs are linked flat with `--oformat=binary` at two
+/// leak into panic location strings. A Linux program gets a folder of its own there, with these three files beside it. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
 ///
 /// The first program of an archive builds all of them, and the others find theirs.
@@ -1297,7 +1323,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             let folder = work_dir.join(format!("{}.{}", spec.name, arch.name()));
             fs::create_dir_all(&folder)?;
             let source = format!("{}.rs", spec.name);
-            for file in [SHARED, SHARED_SIGNALS, &source] {
+            for file in [SHARED, SHARED_SIGNALS, SHARED_FILES, &source] {
                 fs::copy(programs_dir().join(file), folder.join(file))?;
             }
             compile(spec, arch, &folder, &source, "0x400000", false)

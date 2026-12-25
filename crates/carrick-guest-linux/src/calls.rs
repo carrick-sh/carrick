@@ -668,26 +668,20 @@ fn a_name_ends_at_its_zero() {
     })
 }
 
-/// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
-/// those that nobody knows with them.
+/// They answer what Linux says of an operation that it doesn't know. But Linux knows most of these, so the kernel counts them, and
+/// those that nobody knows with them. No program hears that something is done, and it isn't.
 #[test]
 fn another_operation_of_prctl_is_counted() {
     alone("calls::another_operation_of_prctl_is_counted", || {
         let mut host = boot();
-        const PDEATHSIG: u32 = 1;
-        const KEEPCAPS: u32 = 8;
-        const NO_NEW_PRIVS: u32 = 38;
-        const SECCOMP: u32 = 21;
-        let others = [
-            PDEATHSIG,
-            KEEPCAPS,
-            NO_NEW_PRIVS,
-            SECCOMP,
-            0,
-            1000,
-            u32::MAX,
-        ];
-        let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
+        const WRITTEN: [u32; 4] = [3, 4, 15, 16];
+        // `PR_SET_PTRACER` and `PR_SET_VMA` are far from all the others.
+        const FAR: [u32; 4] = [0x5961_6d61, 0x5356_4d41, 1000, u32::MAX];
+        let others = (0..=100).filter(|operation| !WRITTEN.contains(operation));
+        let others: Vec<_> = others
+            .chain(FAR)
+            .map(|operation| call(SYS_PRCTL, [operation, DATA]))
+            .collect();
         let written = [
             (call(SYS_PRCTL, [3]), 1),
             (call(SYS_PRCTL, [4, 0]), 0),

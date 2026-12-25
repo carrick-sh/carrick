@@ -228,7 +228,7 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
     let ended = status(output.end);
     let ended = match case.form {
         Form::First => ended,
-        Form::Child | Form::Execed => native::status(ended)?,
+        Form::Child | Form::Execed => native::status(ended, true)?,
     };
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     Ok(RunDigest::of(ended, out, err))
@@ -246,7 +246,7 @@ fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchS
         ..Container::new(image).command(args)
     }))
 }
-fn with_output(launch: LaunchSpec) -> LaunchSpec {
+pub(crate) fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
         stdout: ALL,
         stderr: ALL,

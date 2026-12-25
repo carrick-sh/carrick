@@ -5,7 +5,7 @@
 //! pass what the tests want of a committed one, and only our own lists say which files there can be.
 
 use crate::{
-    early::SLICES,
+    early::{Early, Image, SLICES},
     native::{
         Linux, NativeRecord, Refused, early_record_in, early_record_path, first_diff_line,
         is_asked, record_in, record_path, records_dir,
@@ -120,7 +120,15 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
     let (path, case, record) = if early {
         let cases = SLICES.iter().flat_map(|early| early.cases(arch)).copied();
         let case = named(name, cases)?;
-        let now = Linux::taken(arch).map_err(|why| why.to_string())?;
+        // Each slice says in which image its cases run.
+        let has = |early: &&Early| early.cases(arch).any(|one| one.name == case.name);
+        let early = SLICES.iter().find(has).ok_or("no slice has it")?;
+        let image = if wrong!(ARecordFitsAnyImage) {
+            Image::Small
+        } else {
+            early.image
+        };
+        let now = Linux::taken(arch, image).map_err(|why| why.to_string())?;
         let record = early_record_in(&json, &case, arch, &now);
         (early_record_path(case.name, arch), case, record)
     } else {
@@ -307,7 +315,7 @@ mod tests {
     /// A case that must pass, and one that is only recorded. They are the committed ones.
     fn two() -> [NativeRecord; 2] {
         let must = named("wait4", recorded(ARCH)).expect("it is ours");
-        let now = Linux::taken(ARCH).expect("the runner's files are committed");
+        let now = Linux::taken(ARCH, Image::Small).expect("the runner's files are committed");
         let early = SLICES.iter().flat_map(|early| early.cases(ARCH)).copied();
         let early = named("sysinfo", early).expect("it is ours");
         [
@@ -363,6 +371,30 @@ mod tests {
             assert_eq!(all_in(&folder), BTreeMap::from(want));
         }
         refused("nothing\n", &folder, "no new record");
+    }
+
+    /// Each image has a record that is taken, also of a program that isn't ours. As if it came from any other image, it is refused.
+    #[test]
+    fn a_record_belongs_to_its_image() {
+        let folder = Folder::new("take").expect("a folder");
+        let taken = |image| Linux::taken(ARCH, image).expect("the runner's files are committed");
+        for early in SLICES {
+            let mut committed = early.cases(ARCH).filter_map(|case| {
+                let there = early_record_path(case.name, ARCH).exists();
+                there.then(|| {
+                    early_record_of(case, ARCH, &taken(early.image)).map(|its| (case, its))
+                })
+            });
+            let its = committed.next().expect("it has a record");
+            let (case, record) = its.expect("it is as the tests want it");
+            let line = early_line(case.name, &record);
+            assert_eq!(take(&line, &folder).expect("it is of this image").len(), 1);
+            for other in SLICES.iter().filter(|other| other.image != early.image) {
+                let mut record = record.clone();
+                record.taken = Some(taken(other.image));
+                refused(&early_line(case.name, &record), &folder, "TakenOtherwise");
+            }
+        }
     }
 
     #[test]

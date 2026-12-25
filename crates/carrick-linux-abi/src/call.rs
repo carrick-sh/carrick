@@ -80,6 +80,7 @@ calls! {
     Lseek,
     Pread64,
     Chdir,
+    Fchdir,
     Getcwd,
     /// Only x86-64 has it.
     Readlink,
@@ -197,6 +198,7 @@ pub mod x86_64 {
         SYS_FCNTL = 72 => Fcntl,
         SYS_GETCWD = 79 => Getcwd,
         SYS_CHDIR = 80 => Chdir,
+        SYS_FCHDIR = 81 => Fchdir,
         SYS_READLINK = 89 => Readlink,
         SYS_UMASK = 95 => Umask,
         SYS_SYSINFO = 99 => Sysinfo,
@@ -283,6 +285,7 @@ pub mod aarch64 {
         SYS_IOCTL = 29 => Ioctl,
         SYS_FACCESSAT = 48 => Faccessat,
         SYS_CHDIR = 49 => Chdir,
+        SYS_FCHDIR = 50 => Fchdir,
         SYS_OPENAT = 56 => Openat,
         SYS_CLOSE = 57 => Close,
         SYS_PIPE2 = 59 => Pipe2,
