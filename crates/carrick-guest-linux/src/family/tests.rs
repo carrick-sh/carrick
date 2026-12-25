@@ -1950,38 +1950,37 @@ fn a_signal_to_a_group_while_a_parent_leaves() {
         })
     })
 }
-/// A process has a handler for SIGCHLD. That one would run when its child ends, and nobody has written it, so it's counted. If the
-/// process has ended itself, no handler of it runs any more, and nothing is counted, however long it takes to leave.
+/// Two processes have a handler for the signal that they want at their parent's end. That one would run when the signal comes, and nobody
+/// has written it, so it's counted. The second one ends before its signal has come. So it waits until its parent has left, and hears of that
+/// meanwhile. But no handler of it runs any more, and nothing is counted.
 #[test]
 fn whoever_leaves_hears_nothing() {
     alone("family::tests::whoever_leaves_hears_nothing", || {
         first_process(|at, first| {
+            // Without a handler it does nothing, so the first one lives on.
+            const IT: Signal = Signal::SIGCHLD;
             let parent = has_a_child(at, first);
-            let handler = SigAction {
-                handler: 0x1000.into(),
-                ..SigAction::NONE
-            };
-            parent.signals.wants(at, Signal::SIGCHLD, handler);
-            let children: Vec<_> = (0..=AT_ONCE + 1).map(|_| has_a_child(at, &parent)).collect();
-            let (before, rest) = children.split_first().expect("there are some");
+            let children: Vec<_> = (0..=AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
+            let (lives, ends) = (&children[0], &children[AT_ONCE]);
+            for one in [lives, ends] {
+                let handler = SigAction {
+                    handler: 0x1000.into(),
+                    ..SigAction::NONE
+                };
+                one.signals.wants(at, IT, handler);
+                one.hears_of_its_parent(at, AtItsParentsEnd(Some(IT)))
+            }
             let handlers = || Fake::counts()[Count::HandlerMissed as usize];
-            goes(before, &mut at.lend(), end_of(before.pid));
-            assert_eq!(handlers(), 1, "handlers that would have run while the parent lived");
-            let leaves = |known: &mut Known<Fake>, at: &mut At<'_, _>| {
-                known.leaves(at, &parent, end_of(parent.pid)).is_done
-            };
-            assert!(!first.family.known.with(at, leaves), "one hold is enough");
-            // One that is on its way to process 1, and one that isn't yet.
-            for one in [rest.first(), rest.last()].into_iter().flatten() {
-                goes(one, &mut at.lend(), end_of(one.pid))
-            }
+            let known = &first.family.known;
+            let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
+            assert!(!hold.is_done, "all of them go in one hold");
+            assert_eq!(handlers(), 1, "handlers that would have run in the one that lives");
+            goes(ends, &mut at.lend(), end_of(ends.pid));
             assert_eq!(handlers(), 1, "handlers that would have run");
-            while !first.family.known.with(at, leaves) {}
-            for one in rest.iter().take(rest.len() - 1).skip(1) {
+            for one in children.iter().take(AT_ONCE) {
                 goes(one, &mut at.lend(), end_of(one.pid))
             }
-            let mut all = [parent.pid].to_vec();
-            all.extend(children.iter().map(|one| one.pid));
+            let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
             gets_all(at, first, &all);
             assert_eq!(taken(at, first), [])
         })

@@ -148,7 +148,9 @@ fn many_end_because_of_it() {
         for _ in 0..MANY {
             child(|| {
                 prctl([SET_PDEATHSIG, SIGKILL]);
-                ready.writer().give(0);
+                let ready = ready.writer();
+                ready.give(0);
+                ready.close();
                 Pipe::silent().wait()
             });
         }
@@ -161,7 +163,12 @@ fn many_end_because_of_it() {
     // If that one can't, it ends, and the others hear that nobody has the other end of their pipe any more.
     let one_kills = |ready: Pipe| {
         let is_there = Pipe::new();
-        let others: [u64; MANY] = core::array::from_fn(|_| child(|| is_there.reader().wait()));
+        let others: [u64; MANY] = core::array::from_fn(|_| {
+            child(|| {
+                ready.close();
+                is_there.reader().wait()
+            })
+        });
         child(|| {
             block_only(only(SIGUSR1));
             prctl([SET_PDEATHSIG, SIGUSR1]);
