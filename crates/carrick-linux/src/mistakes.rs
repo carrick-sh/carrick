@@ -46,7 +46,7 @@ carrick_wire::mistakes! {
     /// Somebody changes what is packed, and an image from before that is used for ever.
     OtherBytesHaveTheSameVersion => ["carrick-linux other_bytes_have_another_version" says "raise `VERSION`"];
     /// An image without an end fills the disk.
-    AnyAmountIsPacked => ["carrick-linux pack::tests::an_image_that_no_machine_can_map_is_refused" says "there is no room"];
+    AnyAmountIsPacked => ["carrick-linux pack::tests::an_image_that_no_machine_can_map_is_refused" says "with /, the image is too large"];
     /// The room for all texts is as large as the names need, and a file's bytes lie where the links lead. Nobody sees it in a
     /// small image, because the texts are filled up to a page.
     LinksTakeNoRoom => ["carrick-linux long_texts_have_room" says "a long text has lost its room"];
