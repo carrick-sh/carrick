@@ -637,7 +637,7 @@ const SLICE_2: &[Case] = &[
         brings: &["storm"],
         ..Case::plain("storm")
     },
-    // Without what still needs `kill` or `execve`.
+    // Only children that end by themselves. Here these meet each other far more often than in the whole storm.
     Case {
         name: "storm-exit-orphan",
         args: &["exit", "orphan"],
@@ -682,6 +682,22 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "ends-exit",
         args: &["exit", "2000"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-orphan",
+        args: &["orphan", "2000"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-exec",
+        args: &["exec", "2000"],
+        brings: &["ends"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-kill",
+        args: &["kill", "2000"],
         ..Case::plain("ends")
     },
     // What a round of these costs, `tests/children.rs` counts.
@@ -748,6 +764,11 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "wait4-ignored",
         args: &["ignored"],
+        ..Case::plain("wait4")
+    },
+    Case {
+        name: "wait4-last-signals",
+        args: &["last-signals"],
         ..Case::plain("wait4")
     },
     Case {
@@ -841,11 +862,14 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("prlimit64-others", Lacks::Everywhere),
     ("robust_list-others", Lacks::Everywhere),
     ("wait4-clones-usr1", Lacks::Everywhere),
+    // In a child it says that it has to be process 1, and ends.
+    ("wait4-last-signals", Lacks::As(Form::First)),
 ];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups`, `regroup`, `packs`, `strikes` and `targets` do nothing there but say that they have to be process 1.
+/// its own for that. `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say that they have
+/// to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -916,8 +940,18 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         ..Case::plain("storm").in_a_child()
     },
     Case {
+        name: "ends-orphan-in-a-child",
+        args: &["orphan", "2000"],
+        ..Case::plain("ends").in_a_child()
+    },
+    Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "wait4-last-signals-in-a-child",
+        args: &["last-signals"],
+        ..Case::plain("wait4").in_a_child()
     },
     Case {
         name: "mailboxregs-in-a-child",

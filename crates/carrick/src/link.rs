@@ -182,7 +182,7 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Open { stream, offer } => board.open(stream, offer),
-            Request::Close { stream } => match board.close(stream) {
+            Request::Close { stream, after } => match board.close(stream, after) {
                 Ok(Some(way)) => {
                     way.close(reply);
                     return Ok(());
@@ -190,7 +190,7 @@ impl Link {
                 Ok(None) => Ok(TAKEN),
                 Err(why) => Err(why),
             },
-            Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
+            Request::Recv { stream, ring, .. } => wire.bytes(ring).and_then(|_| board.recv(stream)),
             Request::Send {
                 stream,
                 ring,
@@ -592,7 +592,7 @@ impl GuestBuf {
 pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use carrick_wire::{Command, Cursor};
+    use carrick_wire::{Command, Cursor, WallTime};
     use std::thread;
 
     /// Behind the slot table.
@@ -618,6 +618,7 @@ pub(crate) mod fake {
             platform: [0; 4],
             seed: 0,
             stumbling: 0,
+            wall: WallTime(0),
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone(Entries::default())),

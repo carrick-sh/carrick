@@ -200,6 +200,7 @@ fn not_started(why: StartError) -> Early {
         StartError::NoMemory => Errno::ENOMEM.into(),
         StartError::BadProgram | StartError::SharedPage => Errno::ENOEXEC.into(),
         StartError::Killed => Early::Dying,
+        StartError::NotFound => Errno::ENOENT.into(),
         StartError::NoPersonality => stop("a Linux program becomes a Linux program"),
     }
 }

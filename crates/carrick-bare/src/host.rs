@@ -874,7 +874,7 @@ mod tests {
     use carrick_elf::*;
     use carrick_machine::{
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
-        Sealed, Seat, Seated,
+        Sealed, Seat, Seated, WallTime,
     };
     use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
@@ -947,6 +947,7 @@ mod tests {
             ram.listen(move |at, len| news.heard.lock().unwrap().push((at, len)));
             let facts = HostFacts {
                 counter_hz: NonZeroU64::new(1).unwrap(),
+                wall: WallTime(0),
                 max_ram: cfg.ram,
                 images_base: Gpa(0),
                 images_len: 0,

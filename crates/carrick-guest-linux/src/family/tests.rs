@@ -1286,7 +1286,7 @@ fn whoever_leaves_hears_nothing() {
             parent.signals.wants(at, Signal::SIGCHLD, handler);
             let children: Vec<_> = (0..=AT_ONCE + 1).map(|_| has_a_child(at, &parent)).collect();
             let (before, rest) = children.split_first().expect("there are some");
-            let handlers = || Fake::counts()[Count::UnknownCall as usize];
+            let handlers = || Fake::counts()[Count::HandlerMissed as usize];
             before.leaves(&mut at.lend(), end_of(before.pid));
             assert_eq!(handlers(), 1, "handlers that would have run while the parent lived");
             let leaves = |known: &mut Known<Fake>, at: &mut At<'_, _>| {

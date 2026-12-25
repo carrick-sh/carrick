@@ -122,6 +122,24 @@ carrick_wire::mistakes! {
     LinksAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
     /// Neither does an extended head, and there needn't be a file behind it.
     HeadsAloneAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// Nor does one that is for all files.
+    HeadsForAllAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
+    /// Nobody is asked while the list of all files is made.
+    NobodyAsksForTheList => ["carrick-oci tree::whoever_waits_is_asked_between_names"
+        says "nobody was asked for the list"];
+    /// To follow the links of the layers below takes long, and nobody can stop it.
+    NobodyAsksForRights => ["carrick-oci tree::whoever_waits_is_asked_between_links" says "nobody was asked"];
+    /// A folder in the place of a link to a private one belongs to root.
+    APrivateFolderIsRoots => ["carrick-oci tree::a_folder_in_the_place_of_a_link_keeps_the_owner"
+        says "it belongs to somebody else"];
+    /// Everybody can look into it.
+    APrivateFolderIsOpen => [
+        "carrick-oci tree::a_folder_in_the_place_of_a_link_keeps_the_mode" says "it has other rights",
+        "carrick-oci random::random_layers_are_as_the_model_says" says "we alone have",
+    ];
+    /// A layer removes a link, and yet its new folder there gets the rights of what the link led to.
+    ARemovedLinkHasRights => ["carrick-oci tree::a_folder_in_the_place_of_a_link_keeps_the_mode"
+        says "the layer has removed the link"];
     /// An extended head stays in memory while the next one is read.
     TheOldHeadStays => ["carrick-oci the_worst_archives_take_what_they_may" says "it took"];
     /// `f` with the first part `p/q` is just `f`, unless there are two zeros behind `ustar`.
@@ -131,6 +149,14 @@ carrick_wire::mistakes! {
     NoNameIsTheRoot => ["carrick-oci tree::rules_are_dockers_or_said" says "long-names-of-gnu-that-are-empty"];
     /// The archives of `star` have two times behind the first part of a name, and it gets them too.
     ATimeIsPartOfAName => ["carrick-oci tree::rules_are_dockers_or_said" says "name-in-two-parts-of-star"];
+    /// A few old archives of Go say that they are GNU's, and have a name in two parts. Its first part is lost.
+    AnOldNameHasOnePart => ["carrick-oci tree::rules_are_dockers_or_said" says "name-in-two-parts-in-a-head-of-gnu"];
+    /// GNU's own archives have two times in that place, and each is taken for a folder.
+    ATimeIsPartOfAnOldName => ["carrick-oci tree::rules_are_dockers_or_said" says "times-in-a-head-of-gnu"];
+    /// Something else is there, and it needn't be text.
+    AnyBytesArePartOfAnOldName => ["carrick-oci tree::rules_are_dockers_or_said" says "no-text-in-a-head-of-gnu"];
+    /// GNU's tar writes devices too.
+    OnlyPosixHasDevices => ["carrick-oci tree::rules_are_dockers_or_said" says "devices-in-a-head-of-gnu"];
     /// The head has no room for the length of a very large file, and what it says there counts.
     TheHeadsOwnSizeCounts => ["carrick-oci tree::rules_are_dockers_or_said" says "length-in-an-extended-head"];
     /// A link that begins with `/` leads to somewhere in its own folder.

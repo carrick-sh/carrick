@@ -9,7 +9,7 @@ use carrick_kernel::{Kill, Process, Thread};
 use carrick_ladder::one_each::Cpu;
 use carrick_mem::Ref;
 use carrick_sync::{Ticks, Until};
-use carrick_wire::{Event, StartError};
+use carrick_wire::{Event, How, StartError};
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 
 /// Whether `test` is one of these. Then it has passed.
@@ -78,6 +78,9 @@ impl Row<'_, '_, '_> {
         while rounds_done() < rounds() {
             let ends = self.toys([toy!("toy_keeps"); 2]);
             for left in ends {
+                // 2 while it ran, and 3 if they were another's when it began.
+                let anothers = left.how == How::Exited && matches!(left.code, 2 | 3);
+                assert!(!anothers, "a program has another's registers: {left:?}");
                 assert_eq!(left, WELL, "a program doesn't find what it has left");
             }
         }
