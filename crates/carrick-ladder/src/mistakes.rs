@@ -1,11 +1,11 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
     /// A layer that takes a name away has none of the marks for it.
-    AMarkIsForgotten => ["carrick-ladder layers::our_image_is_the_same_in_layers_and_as_one"
-        says "assertion `left == right` failed"];
+    AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
+        says "nobody has taken these away"];
     /// Two names of one file become two files.
-    AHardLinkIsACopy => ["carrick-ladder layers::a_folder_has_what_our_image_has"
-        says "is another file"];
+    AHardLinkIsACopy => ["carrick-ladder yardstick::tests::two_names_are_one_file"
+        says "two is another file"];
     /// A record from the other CPU is as good as one from this one.
     ARecordFromTheWrongCpu => ["carrick-ladder a_record_for_another_program_is_refused"
         says "RecordError::ArchMismatch"];

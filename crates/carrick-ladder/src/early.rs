@@ -556,12 +556,7 @@ const SLICE_3_DEBIAN: Early = Early {
             "usr/bin/sed",
             &["-n", "s/root/nobody/p", "/etc/passwd"],
         ),
-        // It prints nothing if its output is `/dev/null`, and that is where the runner sends it to hear its calls. So here it never does.
-        theirs(
-            "debian-grep",
-            "usr/bin/grep",
-            &["-q", "nologin", "/etc/passwd"],
-        ),
+        theirs("debian-grep", "usr/bin/grep", &["root", "/etc/passwd"]),
         theirs("debian-id", "usr/bin/id", &[]),
         // A script of Debian's own.
         theirs("debian-which", "usr/bin/which.debianutils", &["ls"]),

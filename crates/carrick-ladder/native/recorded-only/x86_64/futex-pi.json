@@ -5,7 +5,7 @@
   "args": [
     "pi"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f523f2e9d0b5a7f564b35b92b7b023f44c12aee3b64a7a0c231c5ea5e5c4b69b",
+    "by_sha256": "42c04dab8bd4465b07d8762990fa2e9f4a4cc5ddfc711c8aece9b8ba20cd13f8",
     "noticed": [
       1,
       9,

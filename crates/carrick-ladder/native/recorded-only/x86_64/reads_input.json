@@ -2,9 +2,9 @@
   "program": "reads_input",
   "arch": "x86_64",
   "program_sha256": "5754a637b2f7347a87faa6dece4e8bfc52f4229a75b73ec6a9869fed497e1ec0",
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "45e7fae1f2592ff963c8593d8e5b2d1cb40ab3fad765766108664ef3f526126c",
+    "runner_sha256": "b14420db05d3a325b7ae512979feb2475af5f753704c52e6d6c46c32d676c270",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "95aa8b58d0a0facded3eec9bf3d2a9e4ee069bcdb4457fa6fe7f9e0fd37ea50d",
     "noticed": [
       0,
       1,

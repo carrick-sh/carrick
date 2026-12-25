@@ -5,7 +5,7 @@
   "args": [
     "threads"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ec9c802b447ada26cdd4a438ea9ee656b817aacc06a70c7525a43403900c2afe",
+    "by_sha256": "2c8ef3295e3b370e69f09b879452f5498f01499023623524355d793d1df76f6d",
     "noticed": [
       1,
       9,

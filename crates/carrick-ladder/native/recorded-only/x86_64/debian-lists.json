@@ -1,10 +1,10 @@
 {
   "program": "lists",
   "arch": "x86_64",
-  "program_sha256": "0eafe08af1d9961502641d723c3ed9a9cffc8dd588a41e6c47db207046f317b3",
-  "kernel": "7.0.0-1020-azure",
+  "program_sha256": "4ec5cb36888fee091f78cf5e420574cdce61146ba11f5439038b1a4ba967b9e3",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
-    "runner_sha256": "80e362f1a89c3d0bf0e27f42b76d681df0b98ccd321ff6537412e36b348d658b",
+    "runner_sha256": "4e07d61cafe5bb046eea6bf03448df446eeb679b7a8008002a9a327d71594e15",
     "runs": 20
   },
   "status": {
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "3018c1ac8306f2ce35ff0a9af3717bf58f8aa91bb0b77ce1303ae86e14525dac",
     "noticed": [
       0,
       1,
