@@ -1964,9 +1964,64 @@ fn code_of_a_gift() -> Vec<u8> {
 fn one_program_ends_where_one_is_enough() {
     beside_a_refused_child("one_program_ends_where_one_is_enough", Then::Wants)
 }
-/// A page fault gets the last frame, and needs a piece of the heap too. There is no frame to cut one from, so it's refused that. But a
-/// piece has come back meanwhile. It goes on with that, and is refused the next frame that it needs. Which size it needs is the
-/// kernel's own business, so no piece is there of each in turn.
+/// Page faults that need this, one program after the other. Each time so many frames are free, and no piece of the heap of one size, but
+/// one is on its way back. Whoever needs that is refused a frame to cut one from, and goes on with the piece that has come back. It ends
+/// only if there is something else that it doesn't get. Which sizes it needs, and when, is the kernel's own business, so this tries all
+/// of them, with ever more frames until there are enough each time.
+fn all_pieces(name: &str, program: &[u8]) {
+    alone(name, || {
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        let mut jobs = (1..).step_by(2);
+        let mut ended = Vec::new();
+        while ended.last() != Some(&0) {
+            let frames = ended.len() as u64;
+            assert!(frames < 16, "no fault needs so many: {ended:?}");
+            let mut refused = 0;
+            for size in 0..SIZES as u64 {
+                let job = jobs.next().expect("there are enough numbers");
+                [FIRST, SECOND, HAS_DROPPED, THERE]
+                    .into_iter()
+                    .for_each(|at| host.hold(at));
+                launch_as(&mut host, LINUX, job, [0; 3], program);
+                slow.serve(&mut host, |_, _| ());
+                only_one_is_at(&host, FIRST);
+                let steps = [
+                    Step::Load(THERE + 8),
+                    Step::Call([DROP_ONE, frames, size]),
+                    Step::Load(THERE),
+                    Step::Call([GIVE, 0, 0]),
+                ];
+                launch(&mut host, job + 1, [0; 3], &code(&steps));
+                slow.serve(&mut host, |_, _| ());
+                // Only one CPU hears of that. If it's the program's, it hears of it now, and before the program's next step.
+                host.let_go(FIRST);
+                slow.serve(&mut host, |_, _| ());
+                let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                places.sort();
+                assert_eq!(places, [SECOND, HAS_DROPPED], "a piece is on its way");
+                for at in [SECOND, HAS_DROPPED, THERE] {
+                    host.let_go(at);
+                    slow.serve(&mut host, |_, _| ())
+                }
+                let mut news = slow.news.drain(..).filter(|(of, _)| *of == job);
+                refused += match news.next_back() {
+                    Some((_, EXITED)) => 0,
+                    // Or its child has, and it says so.
+                    Some((_, News::Ended(_))) => 1,
+                    other => panic!("with {frames} frames and no piece of size {size}: {other:?}"),
+                }
+            }
+            ended.push(refused)
+        }
+        assert_eq!(
+            ended.first(),
+            Some(&SIZES),
+            "without any frame all end: {ended:?}"
+        );
+        stop(host)
+    })
+}
+/// The first write to a new page. It needs the page, a place for its block, the block's list, and page tables.
 #[test]
 fn a_refused_program_finds_a_piece() {
     const PLACE: u32 = 0x1000_0000;
@@ -1979,52 +2034,27 @@ fn a_refused_program_finds_a_piece() {
     all.0.push(Step::Store(PLACE.into(), 1));
     all.ends();
     let program = program(&all.0, begins.0);
-    alone("a_refused_program_finds_a_piece", || {
-        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
-        for (job, size) in (1..).step_by(2).zip(0..SIZES as u64) {
-            [FIRST, SECOND, HAS_DROPPED, THERE]
-                .into_iter()
-                .for_each(|at| host.hold(at));
-            launch_as(&mut host, LINUX, job, [0; 3], &program);
-            slow.serve(&mut host, |_, _| ());
-            only_one_is_at(&host, FIRST);
-            let steps = [
-                Step::Load(THERE + 8),
-                Step::Call([DROP_ONE, 1, size]),
-                Step::Load(THERE),
-                Step::Call([GIVE, 0, 0]),
-            ];
-            launch(&mut host, job + 1, [0; 3], &code(&steps));
-            slow.serve(&mut host, |_, _| ());
-            // Only one CPU hears of that. If it's the program's, it hears of it now, and before the program's next step.
-            host.let_go(FIRST);
-            slow.serve(&mut host, |_, _| ());
-            let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-            places.sort();
-            assert_eq!(places, [SECOND, HAS_DROPPED], "a piece is on its way");
-            host.let_go(SECOND);
-            slow.serve(&mut host, |_, _| ());
-            only_one_is_at(&host, HAS_DROPPED);
-            let ended = |slow: &Slow| {
-                let news = slow.news.iter().rev().find(|(of, _)| *of == job);
-                matches!(news, Some((_, News::Ended(_))))
-            };
-            assert!(!ended(&slow), "it waits for that");
-            host.let_go(HAS_DROPPED);
-            slow.serve(&mut host, |_, _| ());
-            let (how, code) = (How::OutOfMemory, 0);
-            let end = (job, News::Ended(End { how, code }));
-            assert!(
-                slow.news.contains(&end),
-                "it ends for want of a frame: {:?}",
-                slow.news
-            );
-            only_one_is_at(&host, THERE);
-            host.let_go(THERE);
-            slow.serve(&mut host, |_, _| ());
-        }
-        stop(host)
-    })
+    all_pieces("a_refused_program_finds_a_piece", &program)
+}
+/// A child reads a page that its parent has written to. The page and its list are there, and only page tables are missing.
+#[test]
+fn a_refused_child_finds_a_piece() {
+    const PLACE: u32 = 0x1000_0000;
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Load(OWN));
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Load(PLACE.into()));
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Store(PLACE.into(), 1));
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    let program = program(&all.0, begins.0);
+    all_pieces("a_refused_child_finds_a_piece", &program)
 }
 /// With a single CPU, whoever is refused never leaves it before its end. So its memory comes back also if everybody after it computes for
 /// ever, as another child does here.

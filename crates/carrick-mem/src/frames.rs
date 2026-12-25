@@ -17,6 +17,7 @@ use core::{
     alloc::Layout,
     array,
     cell::Cell,
+    convert::Infallible,
     marker::PhantomData,
     mem::ManuallyDrop,
     ops::Range,
@@ -242,9 +243,9 @@ struct FreeFrames<S: Sys> {
 ///    emptying needs nothing that a sleeper can hold, so this is a [`Prompt`] wait.
 /// 5. **Who is refused, and ends of it.** A page fault without memory always ends its program. So the hold that refuses it notes that
 ///    (`ends`), and nobody else is refused until that program's space has been taken apart, and the list of the CPU that did it is
-///    empty. What comes back goes to the line meanwhile. If the frame was for a piece of the heap, and there is a piece by now, the
-///    program goes on, and the note is taken back. Whoever has asked for a call, or for a launch, may live on without the
-///    memory, so nothing is noted for him.
+///    empty. What comes back goes to the line meanwhile. Only a piece of the heap can take a frame's place. If one has come back by
+///    now, the program goes on, and the note is taken back in the same function (`take_or`). Whoever has asked for a call, or for a
+///    launch, may live on without the memory, so nothing is noted for him.
 ///
 /// The note is made and struck out under the lock of `free`, and so are the bits taken back. Only a CPU that sets its bit doesn't have
 /// the lock. Whoever has heard of anything that it did after that sees the bit too, however weak the order is. Whoever
@@ -300,6 +301,12 @@ impl Line {
             !cpu
         }
     }
+}
+/// What a take has got.
+pub(crate) enum Got<S: Sys, T> {
+    Run(Run<S>),
+    /// There was no memory, and this will do as well.
+    Instead(T),
 }
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
@@ -443,15 +450,37 @@ impl<S: Sys> Frames<S> {
     ) -> Result<Run<S>, NoMemory> {
         self.take_longest(at, Lengths([n, n]))
     }
-    /// The same, for the greatest of these `n` that there is.
-    ///
-    /// All memory comes from here, so this is the one place where it runs out: [`Line`]. Whoever finds a frame, and nobody in line,
-    /// is done after one hold.
     fn take_longest<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
     ) -> Result<Run<S>, NoMemory> {
+        match self.take_or(at, lengths, |_| None::<Infallible>)? {
+            Got::Run(run) => Ok(run),
+            Got::Instead(never) => match never {},
+        }
+    }
+    /// One frame. If there is none, whatever `instead` finds will do as well.
+    pub(crate) fn take_one_or<H: MaySleep, T>(
+        &self,
+        at: &mut At<'_, H>,
+        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+    ) -> Result<Got<S, T>, NoMemory> {
+        self.take_or(at, Lengths([0, 0]), instead)
+    }
+    /// A run of the greatest of these lengths that there is.
+    ///
+    /// All memory comes from here, so this is the one place where it runs out: [`Line`]. Whoever finds a frame, and nobody in line,
+    /// is done after one hold.
+    ///
+    /// So whoever can do without the memory says here what else will do, and nowhere later: a program whose page fault hears
+    /// `NoMemory` from here ends.
+    fn take_or<H: MaySleep, T>(
+        &self,
+        at: &mut At<'_, H>,
+        lengths: Lengths,
+        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+    ) -> Result<Got<S, T>, NoMemory> {
         if lengths.0[1] > LARGEST {
             return Err(NoMemory);
         }
@@ -470,6 +499,8 @@ impl<S: Sys> Frames<S> {
                 .then(|| free.longest(lengths))
                 .flatten()
         });
+        let (mut instead, mut other) = (Some(instead), None);
+        let mut looks = |at: &mut At<'_, H>| instead.take().and_then(|instead| instead(at));
         if found.is_none() && may_wait {
             // From here on it's one hold in which it looks again, notes who gives, and stands in line.
             let joins = |free: &mut FreeFrames<S>| {
@@ -483,14 +514,25 @@ impl<S: Sys> Frames<S> {
                 let or_ends = space.is_some();
                 let wish = Wish { lengths, or_ends };
                 let found = self.free.wait_prompt_after(at, me, wish, joins);
-                if let (None, Some(space)) = (&found, space) {
-                    space.ends()
+                if found.is_none() {
+                    other = looks(at);
+                    if let Some(space) = space {
+                        // The hold that refused it has noted that a program ends. So it does, or that is taken back.
+                        if other.is_none() || wrong!(WhoGoesOnStaysNoted) {
+                            space.ends()
+                        } else {
+                            self.free.with(at, |free, _| free.line.ends = false)
+                        }
+                    }
                 }
                 found
             })
             .flatten()
         }
-        let (run, used) = found.ok_or(NoMemory)?;
+        let Some((run, used)) = found else {
+            let other = other.or_else(|| looks(at));
+            return other.map(Got::Instead).ok_or(NoMemory);
+        };
         if used {
             let place = S::A::window(run.first);
             // SAFETY: it was free, and now it's ours.
@@ -501,7 +543,7 @@ impl<S: Sys> Frames<S> {
                 }
             }
         }
-        Ok(run)
+        Ok(Got::Run(run))
     }
     /// The run is out from now on. True if somebody may have had it before.
     ///
@@ -855,16 +897,6 @@ impl<S: Sys> Last<S> {
     }
     pub(crate) fn ends(&self) {
         self.ends.store(1, Relaxed)
-    }
-    /// It has found what it needs after all, and so it doesn't end.
-    pub(crate) fn goes_on<H: MaySleep>(&self, at: &mut At<'_, H>) {
-        if self.is_noted() {
-            self.ends.store(0, Relaxed);
-            S::memory()
-                .frames
-                .free
-                .with(at, |free, _| free.line.ends = false)
-        }
     }
     pub(crate) fn is_noted(&self) -> bool {
         self.ends.load(Relaxed) != 0

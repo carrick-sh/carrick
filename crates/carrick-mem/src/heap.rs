@@ -2,7 +2,7 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Sys,
-    frames::{Run, may_run_out, on_its_way},
+    frames::{Got, Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
@@ -128,12 +128,18 @@ impl<S: Sys> Heap<S> {
         }
         let piece = match self.spare_piece(at, from, size) {
             Some(piece) => piece,
-            None => match self.cut(at, from, size) {
-                Ok(piece) => piece,
+            None => {
                 // It may have waited for what was on its way back, and that was a piece.
-                Err(why) if wrong!(NobodyLooksForAPieceAgain) => return Err(why),
-                Err(why) => self.spare_piece(at, from, size).ok_or(why)?,
-            },
+                let again = |at: &mut At<'_, H>| {
+                    (!wrong!(NobodyLooksForAPieceAgain))
+                        .then(|| self.spare_piece(at, from, size))
+                        .flatten()
+                };
+                match from.take_one_or(at, again)? {
+                    Got::Run(run) => self.cut(at, from, size, run),
+                    Got::Instead(piece) => piece,
+                }
+            }
         };
         // SAFETY: it was spare, and now it's ours.
         unsafe { check_poison(piece, size.bytes()) };
@@ -159,14 +165,15 @@ impl<S: Sys> Heap<S> {
             Some(piece)
         })
     }
-    /// A new page. One piece is for the caller, and the others are spare.
+    /// This new page. One piece is for the caller, and the others are spare.
     fn cut<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
         from: &Frames<S>,
         size: Size,
-    ) -> Result<NonNull<u8>, NoMemory> {
-        let frame = from.take_run(at, 0)?.into_first();
+        run: Run<S>,
+    ) -> NonNull<u8> {
+        let frame = run.into_first();
         let page = S::A::window(frame);
         // SAFETY: a new page, and nobody else's.
         unsafe { poison(page, PAGE) };
@@ -184,7 +191,7 @@ impl<S: Sys> Heap<S> {
                 unsafe { spare.pieces.push(page.add(i)) }
             }
         });
-        Ok(page)
+        page
     }
     /// # Safety
     /// `piece` came from `take` with the same size, and nobody uses it any more.

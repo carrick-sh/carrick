@@ -76,7 +76,9 @@ carrick_wire::mistakes! {
     NobodySaysThatItsGone => ["carrick-ladder one_ends_after_the_other" says "left: Some((2, Loaded))"];
     /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
     WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
-        says "PAGE: a program that ends for want of memory asks for more"];
+        says "PAGE: a program that ends for want of memory asks for more",
+        "carrick-ladder a_refused_child_finds_a_piece"
+            says "PAGE: a program that ends for want of memory asks for more"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.

@@ -1435,7 +1435,7 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::AChangeIsOver) => return Ok(None),
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => {
-                    let took = has.take(at, self, needs);
+                    let took = has.take(at, needs);
                     took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
                 }
             }
@@ -1461,7 +1461,7 @@ impl<S: Sys> Space<S> {
                 Ok(frame) => break frame,
                 Err(NotYet::AChangeIsOver) => stop("nobody changes a right there"),
                 Err(NotYet::Never(why)) => return Err(why),
-                Err(NotYet::Lacks(needs)) => has.take(at, self, needs)?,
+                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
             }
         };
         while !S::memory().frames.is_free(frame) {
@@ -1705,12 +1705,7 @@ impl<S: Sys> Supplies<S> {
             && (self.list.is_some() || !needs.list)
             && self.tables.covers(needs.tables)
     }
-    fn take<H: MaySleep>(
-        &mut self,
-        at: &mut At<'_, H>,
-        space: &Space<S>,
-        needs: Needs,
-    ) -> Result<(), NoMemory> {
+    fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
         if needs.page && self.page.is_none() {
             if wrong!(TouchTakesTwoFrames) {
                 drop(S::memory().frames.take(at)?)
@@ -1721,11 +1716,7 @@ impl<S: Sys> Supplies<S> {
             let room = Vacant::new(at);
             #[cfg(carrick_planted)]
             self.may_lose_its_frame(&room);
-            self.room = Some(room?);
-            // There was no frame for it, and then a piece of the heap came back.
-            if !wrong!(WhoGoesOnStaysNoted) {
-                space.last.goes_on(at)
-            }
+            self.room = Some(room?)
         }
         if needs.list && self.list.is_none() {
             let list = S::memory().frames.take(at);
