@@ -4,7 +4,7 @@
 use carrick_ladder::{
     early::{self, Early, Later, SLICES, Until},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
-    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, recorded, slice_2},
+    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, recorded, slice_2},
     refused::{
         NEED_NOTHING, UNHEARD, is_unheard, lost_the_last, needs_no_notice, say_who_is_unheard,
         unheard,
@@ -282,7 +282,7 @@ fn a_lost_call_is_seen() {
     }
 }
 
-/// Once carrick knows every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
+/// Once carrick has written every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
 /// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
 fn have_to_pass_now(
     all: &[Early],
@@ -315,7 +315,9 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             TargetArch::X86_64 => x86_64::CALLS,
             TargetArch::Aarch64 => aarch64::CALLS,
         };
-        let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
+        // Some have only their names yet, and answer ENOSYS.
+        let written = ours.iter().filter(|(_, call)| WRITTEN.contains(call));
+        let ours: BTreeSet<u32> = written.map(|&(number, _)| number).collect();
         let now = Linux::taken(arch).expect("the runner's files are committed");
         let have_to = have_to_pass_now(SLICES, arch, &ours, |case| {
             let record = early_record_of(case, arch, &now).expect("its record");

@@ -1,11 +1,13 @@
 //! What a program passes in its registers, and what we make of it. The numbers and the answers are those of
 //! `edges` and `limits` in the ladder, which run on real Linux on both CPUs.
 use carrick_arch::{UserRegs, UserVa};
-use carrick_guest_linux::{Arg, Argument, Dup3Fds, LinuxRegs, pieces_of};
+use carrick_guest_linux::{
+    Arg, Argument, Dup3Fds, LinuxRegs, RoomForALink, RoomForAPath, pieces_of,
+};
 use carrick_linux_abi::{
     Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Feature, FromArg, Group, Iovec, Limit,
-    OpenFlag, OpenFlags, Pid, PollFd, ReadyCount, Rlimit, Session, Signal, SignalSet, Tid, Whom,
-    Word, X86_64, aarch64, x86_64,
+    OpenFlag, OpenFlags, Pid, PollFd, Position, ReadyCount, Rlimit, Session, Signal, SignalSet,
+    Tid, Whom, Word, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Record, bytes_of};
@@ -100,7 +102,7 @@ fn a_call_is_its_features_on_both_cpus() {
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4. The fourth row is
 /// #4698's.
-const SLICE: [&str; 7] = [
+const SLICE: [&str; 8] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
@@ -111,20 +113,24 @@ const SLICE: [&str; 7] = [
     "setpgid getpgid getpgrp setsid getsid",
     // And this one in slice 3. A part of it came with signals: SLICE2.md, 2.7.
     "prctl",
+    // Slice 3: files by their paths.
+    "open openat lseek pread64 chdir getcwd readlink readlinkat",
     // The programs of slice 3 make these, and the table has some in later slices: SLICE3.md, 3.1.
     "stat lstat newfstatat statx access faccessat faccessat2 getdents64 fadvise64 ioctl madvise mremap getuid geteuid \
      getgid getegid setuid setgid clock_gettime clock_getres gettimeofday time sched_getaffinity sysinfo",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 10] = [
+const ONLY_X86: [&str; 12] = [
     "access",
     "arch_prctl",
     "dup2",
     "fork",
     "getpgrp",
     "lstat",
+    "open",
     "pipe",
     "poll",
+    "readlink",
     "stat",
     "time",
 ];
@@ -145,7 +151,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (76, 66));
+    assert_eq!((slice.len(), on_arm.len()), (84, 72));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();
@@ -194,7 +200,7 @@ fn an_answer_changes_one_register() {
         UserVa::new(0x40_0000).unwrap(),
         UserVa::new(UserVa::END - 1).unwrap(),
     );
-    let answers: [(Answer, u64); 16] = [
+    let answers: [(Answer, u64); 17] = [
         (ByteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
         (().into(), 0),
@@ -210,6 +216,11 @@ fn an_answer_changes_one_register() {
         (ReadyCount(2).into(), 2),
         (some.into(), 0x40_0000),
         (last.into(), 0x7fff_ffff_efff),
+        // The last place that a file can have is no error.
+        (
+            Position::new(i64::MAX as u64).unwrap().into(),
+            i64::MAX as u64,
+        ),
         (
             OpenFlags::<X86_64>::new(Access::Write)
                 .with(OpenFlag::DIRECT)
@@ -311,6 +322,40 @@ fn a_buffer_is_all_in_the_user_half() {
                 want,
                 "{len:#x} bytes at {at:#x}"
             );
+        }
+    }
+}
+
+/// getcwd(2) and readlink(2). Linux 7.0.14 (x86-64) said the same.
+#[test]
+fn a_path_has_room_or_not() {
+    const TOP: u64 = UserVa::END;
+    let at = |from, len| Ok(range_of(from, len).unwrap());
+    let (small, fault, invalid) = (Err(Errno::ERANGE), Err(Errno::EFAULT), Err(Errno::EINVAL));
+    // For a path of 10 bytes, with its zero.
+    for (from, len, cwd, link) in [
+        (4096, 10, at(4096, 10), at(4096, 10)),
+        (4096, 9, small, at(4096, 9)),
+        (4096, 0, small, invalid),
+        // Only the bytes that are written have to be there.
+        (TOP - 10, 4096, at(TOP - 10, 10), at(TOP - 10, 10)),
+        (TOP - 9, 4096, fault, fault),
+        (TOP - 9, 9, small, at(TOP - 9, 9)),
+        (u64::MAX, 9, small, fault),
+        // One has a long length, and the other one an `int`.
+        (4096, u64::MAX, at(4096, 10), invalid),
+        (4096, 1 << 32, at(4096, 10), invalid),
+        (4096, 1 << 31, at(4096, 10), invalid),
+        (4096, 1 << 32 | 4, at(4096, 10), at(4096, 4)),
+        (u64::MAX, 0, small, invalid),
+    ] {
+        for (_, [place, n, ..]) in both(WRITE, [from, len, 0, 0, 0, 0]) {
+            let got = RoomForAPath::read([place, n]).whole(10);
+            assert_eq!(got, cwd, "getcwd, {len:#x} bytes at {from:#x}");
+        }
+        for (_, [place, n, ..]) in both(WRITE, [from, len, 0, 0, 0, 0]) {
+            let got = RoomForALink::read([place, n]).and_then(|room| room.first(10));
+            assert_eq!(got, link, "readlink, {len:#x} bytes at {from:#x}");
         }
     }
 }

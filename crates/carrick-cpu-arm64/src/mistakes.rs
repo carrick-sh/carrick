@@ -53,4 +53,7 @@ carrick_wire::mistakes! {
         says "it isn't a read in the space"];
     /// A program that has read an ID register does it again, for ever.
     AReadComesAgain => ["carrick-cpu-arm64 regs::tests::a_read_changes_one_register_and_goes_on" says "into 0"];
+    /// A program's pages are marked as if every program had them. The CPU keeps them when another program runs, and that one
+    /// runs the first one's code.
+    AProgramsPagesAreGlobal => ["carrick-ladder different_code_at_one_address" says "the first one's code"] only_on "aarch64";
 }

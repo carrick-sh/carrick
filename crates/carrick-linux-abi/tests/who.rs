@@ -47,11 +47,23 @@ fn what_a_fork_asks_of_clone() {
         (65, true, None),
         (255, true, None),
         (SIGCHLD | VM, false, Some(17)),
+        // glibc's `fork`, and the same without a signal.
+        (0x120_0011, true, Some(17)),
+        (0x120_0000, true, None),
+        (0x10_0000, true, None),
+        (0x120_0011 | VM, false, Some(17)),
+        // `CLONE_SETTLS`, `CLONE_PIDFD`
+        (0x8_0000, false, None),
+        (0x1000, false, None),
     ] {
         let flags = CloneFlags::from_any_arg(raw);
         assert_eq!(flags.is_a_fork(), is_one, "{raw:#x}");
         let sends = sends.and_then(Signal::new);
         assert_eq!(flags.at_its_end(), sends, "at the end of {raw:#x}");
+        // `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`
+        let tells = [raw & 0x10_0000, raw & 0x100_0000].map(|bit| bit != 0);
+        let says = [flags.tells_the_parent(), flags.tells_the_child()];
+        assert_eq!(says, tells, "who is told of {raw:#x}");
     }
 }
 #[test]

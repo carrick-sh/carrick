@@ -16,6 +16,29 @@ carrick_wire::mistakes! {
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4: not as on Linux"];
+    /// glibc's `fork` wants the child to find its number in its own memory. The parent writes it, and so it's in the parent's.
+    TheParentGetsTheNumber => [
+        "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// A child finds its number only after its first call. Whatever it does before that finds what its parent had there.
+    TheChildWritesTooLate => [
+        "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// A child's number is to go where nothing is, and that ends the child. On Linux nobody hears of it.
+    ABadPlaceEndsTheChild => [
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// The same place in the parent's memory. The parent hears EFAULT, and has a child all the same.
+    ABadPlaceRefusesTheFork => [
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// `clone` is to tell a parent its child's number in its memory too, and doesn't.
+    TheParentHearsNoNumber => [
+        "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// It tells the parent only once the child may run. Whoever shares the parent's memory then finds no number there.
+    TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_there_is_a_child"
+        says "the child is there before its number"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
         "carrick-ladder storm" says "not how this one ended: 1",

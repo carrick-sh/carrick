@@ -1,0 +1,542 @@
+//! Walks over packed images, on the fake CPU.
+extern crate std;
+
+use super::*;
+use crate::{
+    calls::{DATA, PAGE, Texts, boot_on, call, file_with},
+    exec::tests::{KILLED, killed_at},
+};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup},
+    hosted::{linux_files, stop},
+    one_each::own_errands,
+};
+use carrick_linux::{About, Contents, Image, Packer, TreePath};
+use carrick_linux_abi::{Features, File, Gid, Mode, Uid, x86_64::*};
+use carrick_wire::{News, WallTime};
+use std::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+/// A thread of the kernel, which counts its steps.
+pub(crate) struct By<'a, 'b, 'c> {
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'c, Fake>,
+    steps: usize,
+}
+impl Loader<Fake> for By<'_, '_, '_> {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, Fake>) -> R) -> R {
+        what(self.at, self.me)
+    }
+    fn step(&mut self) -> Result<(), Killed> {
+        self.steps += 1;
+        Ok(())
+    }
+}
+/// Miri can't map a file, so it runs none of these.
+pub(crate) fn in_the_kernel(name: &str, test: impl Fn(&mut By<'_, '_, '_>) + Sync) {
+    alone(name, || {
+        let setup = Setup {
+            cpus: 1,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |_, at, me| {
+            let steps = 0;
+            test(&mut By { at, me, steps })
+        });
+    })
+}
+impl By<'_, '_, '_> {
+    pub(crate) fn path(&mut self, text: &str) -> Path<Fake> {
+        let mut path = Array::new();
+        path.reserve(self.at, text.len()).expect("room");
+        for byte in text.bytes() {
+            path.push(byte).expect("there is room")
+        }
+        Path(path)
+    }
+    fn walk(&mut self, from: &Place<Fake>, path: &str, last: Last) -> Result<Found<Fake>, WalkEnd> {
+        let path = self.path(path);
+        let end = walk(self, from.clone(), path, last);
+        // Nobody else gives back what it had. If it kept something, the memory would end.
+        own_errands(&mut self.at.lend());
+        end
+    }
+    /// What a program hears, if its walk ends so. Nobody ends these, and no image is damaged.
+    pub(crate) fn early(&self, why: WalkEnd) -> Early {
+        match why {
+            WalkEnd::Refused(why) => why.into(),
+            WalkEnd::File(_) | WalkEnd::Killed => panic!("{why:?}"),
+        }
+    }
+    /// A folder below that one, by its plain names.
+    fn below(&mut self, above: &Node<Fake>, path: &str) -> Node<Fake> {
+        let names = path.split('/').filter(|name| !name.is_empty());
+        names.fold(above.clone(), |here, name| {
+            let name = Name::new(name.as_bytes()).expect("a name");
+            let there = here.lookup(self.at, self.me, name, Until::default());
+            there.expect("it isn't damaged").expect("it's there")
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Is {
+    File,
+    Folder,
+    Link(&'static str),
+}
+pub(crate) type Tree = BTreeMap<String, Is>;
+fn image_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Image {
+    let mut packer = Packer::new();
+    for (path, is) in tree {
+        let about = About {
+            user: Uid(7),
+            group: Gid(8),
+            mode: Mode(mode(path)),
+            modified: WallTime(0),
+        };
+        let at = TreePath::new(format!("/{path}")).expect("a path");
+        let new = match is {
+            Is::File => packer.file(&at, about, Contents::Here(path.as_bytes().into())),
+            Is::Folder => packer.folder(&at, about),
+            Is::Link(way) => packer.link(&at, about, way.as_bytes()),
+        };
+        new.expect("each is there once")
+    }
+    Image::of(packer).expect("room for a small file")
+}
+pub(crate) fn root_of(tree: &Tree, mode: impl Fn(&str) -> u32) -> Node<Fake> {
+    let image = FakeCpu::image(image_of(tree, mode).file());
+    Node::root_of(image).expect("a good image")
+}
+
+/// The same walk, and much simpler: a link's text takes the place of its name in the path. It gives the names from the root to
+/// what is there, and whether a slash was behind it.
+fn by_its_text(
+    tree: &Tree,
+    from: &str,
+    path: &str,
+    last: Last,
+) -> Result<(Option<String>, bool), Errno> {
+    let mut here: Vec<String> = from.split('/').map(String::from).collect();
+    if path.starts_with('/') || from.is_empty() {
+        here.clear()
+    }
+    let (mut left, mut slash, mut links) = (path.to_string(), false, 0);
+    loop {
+        let text = left.trim_start_matches('/');
+        if text.is_empty() {
+            return Ok((Some(here.join("/")), slash));
+        }
+        if !here.is_empty() && tree[&here.join("/")] != Is::Folder {
+            return Err(Errno::ENOTDIR);
+        }
+        let (name, rest) = text.split_at(text.find('/').unwrap_or(text.len()));
+        let is_last = rest.trim_matches('/').is_empty();
+        slash = is_last && !rest.is_empty();
+        match name {
+            "." => {}
+            ".." => drop(here.pop()),
+            _ => {
+                if slash && matches!(last, Last::Make { .. }) {
+                    return Err(Errno::EISDIR);
+                }
+                if name.len() > 255 {
+                    return Err(Errno::ENAMETOOLONG);
+                }
+                here.push(name.into());
+                match tree.get(&here.join("/")) {
+                    None if is_last => return Ok((None, slash)),
+                    None => return Err(Errno::ENOENT),
+                    Some(Is::Link(way)) if !is_last || slash || last.follows() => {
+                        links += 1;
+                        if links > 40 {
+                            return Err(Errno::ELOOP);
+                        }
+                        here.pop();
+                        if way.starts_with('/') {
+                            here.clear()
+                        }
+                        left = format!("{way}{rest}");
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        left = rest.into()
+    }
+}
+/// All paths of up to five of these. The process's root is a folder of the image, and what is beside it has the same names. So
+/// whoever leaves the root finds the wrong ones.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn every_path_leads_where_it_should() {
+    const NAMES: [&str; 11] = [
+        ".",
+        "..",
+        "file",
+        "folder",
+        "to_folder",
+        "to_file",
+        "to_file_slash",
+        "to_nothing",
+        "to_up",
+        "to_root",
+        "circle",
+    ];
+    let own = [
+        ("file", Is::File),
+        ("folder", Is::Folder),
+        ("folder/file", Is::File),
+        ("folder/folder", Is::Folder),
+        ("folder/folder/to_up", Is::Link("../..//file")),
+        ("folder/to_folder", Is::Link("folder/")),
+        ("folder/to_file_slash", Is::Link("/file/")),
+        ("folder/to_nothing", Is::Link("folder/nothing/")),
+        ("folder/to_up", Is::Link("..")),
+        ("folder/to_root", Is::Link("/folder/../../folder")),
+        ("folder/circle", Is::Link("../circle")),
+        ("to_folder", Is::Link("folder")),
+        ("to_file", Is::Link("folder/file")),
+        ("to_file_slash", Is::Link("file//")),
+        ("to_nothing", Is::Link("nothing")),
+        ("to_up", Is::Link("folder/folder/to_up")),
+        ("to_root", Is::Link("/")),
+        ("circle", Is::Link("folder/circle")),
+    ];
+    let own: Tree = own.map(|(path, is)| (path.to_string(), is)).into();
+    let mut whole: Tree = own
+        .iter()
+        .map(|(path, is)| (format!("in/{path}"), *is))
+        .collect();
+    whole.insert("in".into(), Is::Folder);
+    whole.insert("file".into(), Is::File);
+    whole.insert("folder".into(), Is::Folder);
+    in_the_kernel("paths::tests::every_path_leads_where_it_should", |by| {
+        let image = root_of(&whole, |_| 0o700);
+        let root = by.below(&image, "in");
+        let mut nodes: BTreeMap<_, _> = [(root.id().nr, String::new())].into();
+        for path in own.keys() {
+            nodes.insert(by.below(&root, path).id().nr, path.clone());
+        }
+        let lasts = [
+            Last::Follow,
+            Last::Itself,
+            Last::Make { follow: true },
+            Last::Make { follow: false },
+        ];
+        let mut asked = 0;
+        for from in ["", "folder"] {
+            let folder = by.below(&root, from);
+            let place = Place {
+                root: root.clone(),
+                folder,
+            };
+            let mut heads = vec![String::new(), "/".into()];
+            for parts in 1..=5 {
+                let mut longer = Vec::new();
+                for (head, name) in heads.iter().flat_map(|head| NAMES.map(|name| (head, name))) {
+                    let path = format!("{head}{name}");
+                    for (path, last) in [path.clone(), format!("{path}/")]
+                        .iter()
+                        .flat_map(|path| lasts.map(|last| (path, last)))
+                    {
+                        let should = by_its_text(&own, from, path, last);
+                        let found = by.walk(&place, path, last);
+                        let is = match found {
+                            Ok(Found { there, wants }) => {
+                                let there =
+                                    there.map(|there| match nodes.get(&there.node.id().nr) {
+                                        Some(names) => names.clone(),
+                                        None => "out of the root".into(),
+                                    });
+                                Ok((there, wants == Wants::AFolder))
+                            }
+                            Err(WalkEnd::Refused(why)) => Err(why),
+                            Err(why) => panic!("{path}: {why:?}"),
+                        };
+                        assert_eq!(is, should, "{path} from /{from}, {last:?}");
+                        asked += 1;
+                    }
+                    // Whatever is behind a mistake is never looked at. Two parts show that, and more would be the same again.
+                    let there = by_its_text(&own, from, &path, Last::Follow);
+                    let is_folder = |path: &String| path.is_empty() || own[path] == Is::Folder;
+                    if parts < 2 || matches!(there, Ok((Some(there), _)) if is_folder(&there)) {
+                        longer.push(format!("{path}/"))
+                    }
+                }
+                heads = longer
+            }
+        }
+        assert!(asked > 100_000, "only {asked} were asked");
+    })
+}
+/// What is there, once a call wants it to be there.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_slash_wants_a_folder() {
+    let tree = [
+        ("file", Is::File),
+        ("folder", Is::Folder),
+        ("link", Is::Link("folder")),
+    ];
+    let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
+    in_the_kernel("paths::tests::a_slash_wants_a_folder", |by| {
+        let root = root_of(&tree, |_| 0);
+        let place = Place {
+            folder: root.clone(),
+            root,
+        };
+        let rows = [
+            ("file", Last::Follow, Ok(Kind::File)),
+            ("file/", Last::Follow, Err(Errno::ENOTDIR)),
+            ("folder/", Last::Follow, Ok(Kind::Folder)),
+            ("link", Last::Itself, Ok(Kind::Link)),
+            ("link/", Last::Itself, Ok(Kind::Folder)),
+            ("nothing", Last::Follow, Err(Errno::ENOENT)),
+            ("nothing/", Last::Follow, Err(Errno::ENOENT)),
+        ];
+        for (path, last, should) in rows {
+            let found = by.walk(&place, path, last).expect("the way is there");
+            let is = found.there().map(|there| there.attr.kind);
+            assert_eq!(is, should, "{path}, {last:?}");
+        }
+    })
+}
+/// One inside the other, and one behind the other.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn forty_links() {
+    let mut tree: Tree = [("0".to_string(), Is::File), ("here".into(), Is::Link("."))].into();
+    for n in 1..=41 {
+        let way: &'static str = String::leak(format!("{}", n - 1));
+        tree.insert(n.to_string(), Is::Link(way));
+    }
+    in_the_kernel("paths::tests::forty_links", |by| {
+        let root = root_of(&tree, |_| 0o700);
+        let place = Place {
+            folder: root.clone(),
+            root,
+        };
+        for (inside, behind) in [(40, 0), (0, 40), (17, 23), (41, 0), (0, 41), (17, 24)] {
+            let path = format!("{}{inside}", "here/".repeat(behind));
+            let found = by.walk(&place, &path, Last::Follow);
+            let ends = matches!(found, Err(WalkEnd::Refused(Errno::ELOOP)));
+            let all = inside + behind;
+            assert_eq!(
+                ends,
+                all > 40,
+                "{inside} links inside each other behind {behind}"
+            );
+        }
+    })
+}
+/// The longest ways there are. A thread that goes there gives way and hears of a kill, and one with an ordinary path doesn't.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_long_walk_breathes() {
+    let long: &'static str = String::leak(format!("{}.", "./".repeat(2047)));
+    let tree: Tree = [
+        ("link".to_string(), Is::Link(long)),
+        ("usr".into(), Is::Folder),
+    ]
+    .into();
+    in_the_kernel("paths::tests::a_long_walk_breathes", |by| {
+        let root = root_of(&tree, |_| 0o700);
+        let place = Place {
+            folder: root.clone(),
+            root,
+        };
+        let links = format!("{}.", "link/".repeat(40));
+        for (path, names) in [("usr/../usr/..", 4), (long, 2048), (&links, 40 * 2048)] {
+            by.steps = 0;
+            let found = by.walk(&place, path, Last::Follow);
+            found.expect("a long way to the root");
+            let steps = by.steps;
+            assert!(steps >= names, "{names} names in {steps} steps");
+            assert!(
+                steps <= names + 40 * A_LINK_COSTS + 1,
+                "{names} names in {steps} steps"
+            );
+        }
+    })
+}
+/// A program reads a link behind 80,000 names, and is killed before the first. There is one CPU, so nobody hears of the kill
+/// unless the walk gives way.
+#[test]
+fn a_long_walk_is_killed() {
+    /// The program comes here before its `readlink`. Its load has been at the path too.
+    const LOADED: u32 = DATA + 2 * PAGE as u32;
+    const SOON: u32 = LOADED + PAGE as u32;
+    alone("paths::tests::a_long_walk_is_killed", || {
+        let long: &'static str = String::leak(format!("{}.", "./".repeat(2047)));
+        let tree = [("link", Is::Link(long)), ("end", Is::Link("somewhere"))];
+        let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
+        let mut texts = Texts(vec![0; PAGE]);
+        let path = texts.at(&format!("{}end", "link/".repeat(40)));
+        let steps = [
+            call(SYS_GETCWD, [LOADED, 2]),
+            call(SYS_READLINK, [path, SOON, 100]),
+        ];
+        let program = file_with(&steps, &texts.0, 4 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(1);
+        let image = image_of(&tree, |_| 0o700);
+        let there = Some(host.map_image(image.file()));
+        let places = [LOADED, path];
+        let news = killed_at(
+            &mut host,
+            there.as_ref(),
+            1,
+            &program,
+            &places,
+            SOON,
+            "a walk",
+        );
+        assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
+        stop(host)
+    })
+}
+/// Wherever memory ends, that is ENOMEM.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn no_memory_on_the_way() {
+    // Each text takes a page, so no piece of an old one is there for it.
+    let long: &'static str = String::leak(format!("{}usr/link", "/".repeat(3000)));
+    let tree = [
+        ("usr", Is::Folder),
+        ("usr/link", Is::Link("..")),
+        ("link", Is::Link(long)),
+    ];
+    let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
+    in_the_kernel("paths::tests::no_memory_on_the_way", |by| {
+        let root = root_of(&tree, |_| 0o700);
+        let place = Place {
+            folder: root.clone(),
+            root,
+        };
+        let mut nth = 0;
+        loop {
+            let path = by.path("link/usr");
+            let from = place.clone();
+            let go = || walk(by, from, path, Last::Follow);
+            let (end, refused) = Refuse::Only(nth).during(go);
+            own_errands(&mut by.at.lend());
+            let is_there = end.as_ref().is_ok_and(|found| found.there.is_some());
+            let hears = matches!(
+                end,
+                Err(WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory))
+            );
+            assert_eq!(
+                (is_there, hears),
+                (!refused, refused),
+                "request {nth} is refused"
+            );
+            if !refused {
+                break;
+            }
+            nth += 1;
+        }
+        assert!(nth > 0, "a long text needs a page");
+    })
+}
+
+/// For each of the nine bits that say who may read, write and run it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn root_may() {
+    let both = |mode| {
+        [
+            (format!("file{mode:o}"), Is::File),
+            (format!("folder{mode:o}"), Is::Folder),
+        ]
+    };
+    let tree: Tree = (0..0o1000).flat_map(both).collect();
+    let mode = |path: &str| {
+        let bits = path.trim_start_matches(char::is_alphabetic);
+        u32::from_str_radix(bits, 8).expect("its mode")
+    };
+    in_the_kernel("paths::tests::root_may", |by| {
+        let root = root_of(&tree, mode);
+        for (path, is) in &tree {
+            let node = by.below(&root, path);
+            let attr = node.attr(by.at, by.me, Until::default());
+            let attr = attr.expect("it isn't damaged");
+            for bits in 0..8 {
+                let [read, write, run] = [4, 2, 1].map(|bit| bits & bit != 0);
+                let runs = *is == Is::Folder || mode(path) & 0o111 != 0;
+                let should = if run && !runs {
+                    Err(Errno::EACCES)
+                } else {
+                    Ok(())
+                };
+                let is = may(Who::Root, &attr, Wanted { read, write, run });
+                assert_eq!(is, should, "{path}: root wants {bits:o}");
+            }
+        }
+    })
+}
+
+/// Up to the process's root, and no further.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn the_way_to_a_folder() {
+    let tree: Tree = ["a", "a/bc", "a/bc/d"]
+        .map(|path| (path.to_string(), Is::Folder))
+        .into();
+    in_the_kernel("paths::tests::the_way_to_a_folder", |by| {
+        let image = root_of(&tree, |_| 0o700);
+        let rows = [
+            ("", "", "/"),
+            ("", "a", "/a"),
+            ("", "a/bc/d", "/a/bc/d"),
+            ("a", "", "/"),
+            ("a", "bc/d", "/bc/d"),
+        ];
+        for (root, path, should) in rows {
+            let root = by.below(&image, root);
+            let folder = by.below(&root, path);
+            let way = way_to(by, Place { root, folder }).expect("there is a way");
+            assert_eq!(way.escape_ascii().to_string(), format!("{should}\\x00"));
+        }
+    })
+}
+/// 4096 bytes with the zero fit, and one more doesn't. Below that nobody climbs all the way up to find it out.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn getcwd_stops_climbing() {
+    const DEEP: usize = 5000;
+    let path = |depth: usize| format!("dd{}", "/d".repeat(depth - 1));
+    let tree: Tree = (1..=DEEP).map(|depth| (path(depth), Is::Folder)).collect();
+    in_the_kernel("paths::tests::getcwd_stops_climbing", |by| {
+        let root = root_of(&tree, |_| 0o700);
+        let mut here = root.clone();
+        for depth in 1..=DEEP {
+            let name = if depth == 1 { "dd" } else { "d" };
+            here = by.below(&here, name);
+            if ![1, 2046, 2047, 2048, DEEP].contains(&depth) {
+                continue;
+            }
+            by.steps = 0;
+            let (root, folder) = (root.clone(), here.clone());
+            let way = way_to(by, Place { root, folder });
+            let long = 2 * depth + 2;
+            match way {
+                Ok(way) => assert_eq!((way.len(), long <= 4096), (long, true), "{depth} folders"),
+                Err(WalkEnd::Refused(Errno::ENAMETOOLONG)) => {
+                    assert!(long > 4096, "{depth} folders");
+                    assert!(by.steps < 2100, "it climbs {} folders", by.steps)
+                }
+                Err(why) => panic!("{depth} folders: {why:?}"),
+            }
+        }
+    })
+}
