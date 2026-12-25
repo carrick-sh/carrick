@@ -74,4 +74,7 @@ carrick_wire::mistakes! {
     NewCodeIsAHole => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// It becomes another program, and that one has a part that it can write to and run.
     ANewProgramBringsNewCode => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
+    /// A process gets no new code in the memory that it has, and that goes with its `execve`. The new program could be written and run, and
+    /// is refused.
+    TheOldMemoryCounts => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
 }

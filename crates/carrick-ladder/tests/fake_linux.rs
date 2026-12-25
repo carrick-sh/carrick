@@ -3673,10 +3673,14 @@ fn a_new_program_fits_into_its_limits() {
 /// A process has said that it gets no new code, and then `execve` finds a program with a part that can be written and run. That is EACCES,
 /// and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the process: docs/linux.md. It can still become
 /// one whose code nobody can write to, and that one gets no new code either.
+///
+/// Its child has said so only for the memory that it had, and gets the bad one: that begins with new memory, as on Linux (6.12, x86-64).
 #[test]
 fn a_new_program_brings_no_new_code() {
     const SET_MDWE: u64 = 65;
     const GET_MDWE: u64 = 66;
+    /// `PR_MDWE_REFUSE_EXEC_GAIN` and `PR_MDWE_NO_INHERIT`
+    const ONLY_HERE: u64 = 3;
     let mut good = Family::new();
     let begins = good.here();
     good.asks([PRCTL, GET_MDWE, 0], NewCode::Never.into());
@@ -3692,7 +3696,12 @@ fn a_new_program_brings_no_new_code() {
 
     let (good_path, bad_path) = (FAR, FAR + 8);
     let mut all = Family::new();
+    let child = all.here();
+    all.does([PRCTL, SET_MDWE, ONLY_HERE]);
+    all.does([EXECVE, bad_path, 0]);
     let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_one_that(2, 4 << 8);
     all.does([PRCTL, SET_MDWE, 1]);
     all.asks([EXECVE, bad_path, 0], Errno::EACCES.into());
     all.does([EXECVE, good_path, 0]);

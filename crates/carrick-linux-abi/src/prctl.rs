@@ -31,15 +31,17 @@ impl Itself {
         huge_pages: HugePages::MayBe,
         new_code: NewCode::May,
     };
-    /// It gets no signal, and no orphans. All else is as its parent has it, and that is also what its timers were at first.
+    /// It gets no signal, and no orphans. All else is as its parent has it, and that is also what its timers were at first. Its memory is
+    /// new: [`NewCode::in_new_memory`].
     pub fn for_a_child(self) -> Itself {
         let mut child = Itself {
             at_its_parents_end: AtItsParentsEnd(None),
             orphans: Orphans::GoOn,
             late_at_first: self.late,
-            new_code: match self.new_code {
-                NewCode::NeverHere if !wrong!(ItsChildrenMayNotEither) => NewCode::May,
-                its @ (NewCode::May | NewCode::Never | NewCode::NeverHere) => its,
+            new_code: if wrong!(ItsChildrenMayNotEither) {
+                self.new_code
+            } else {
+                self.new_code.in_new_memory()
             },
             ..self
         };
@@ -54,7 +56,7 @@ impl Itself {
         }
         child
     }
-    /// After an `execve` a thread has said nothing about its rights. All else stays.
+    /// After an `execve` a thread has said nothing about its rights, and its memory is new: [`NewCode::in_new_memory`]. All else stays.
     pub fn for_another_program(self) -> Itself {
         if wrong!(ANewProgramSaysNothing) {
             return Itself::FIRST;
@@ -64,6 +66,11 @@ impl Itself {
                 self.keeps_rights
             } else {
                 KeepsRights::No
+            },
+            new_code: if wrong!(TheNextProgramMayNotEither) {
+                self.new_code
+            } else {
+                self.new_code.in_new_memory()
             },
             ..self
         }
@@ -375,8 +382,19 @@ pub enum NewCode {
     May,
     /// `PR_MDWE_REFUSE_EXEC_GAIN`
     Never,
-    /// The same with `PR_MDWE_NO_INHERIT`: its children may.
+    /// The same with `PR_MDWE_NO_INHERIT`, and that is only for the memory that it has now.
     NeverHere,
+}
+impl NewCode {
+    /// What is so in the memory of a child, or of the next program: PR_SET_MDWE(2const) has `PR_MDWE_NO_INHERIT` for a child. No page says
+    /// that an `execve` ends it too, but Linux does that (6.12, x86-64: `new_code`).
+    #[must_use]
+    pub fn in_new_memory(self) -> NewCode {
+        match self {
+            NewCode::NeverHere => NewCode::May,
+            its @ (NewCode::May | NewCode::Never) => its,
+        }
+    }
 }
 /// It has said something else before: EPERM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

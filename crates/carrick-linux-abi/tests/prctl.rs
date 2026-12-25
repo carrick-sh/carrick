@@ -82,7 +82,8 @@ fn a_child_and_the_next_program_have_most_of_it() {
     }
 }
 
-/// PR_SET_MDWE(2const). There is no way back, and only one that has asked for that has children that are free of it.
+/// PR_SET_MDWE(2const). There is no way back. If a process has asked for its own memory only, its children are free of it, and so is the
+/// next program.
 #[test]
 fn whoever_gets_no_new_code_gets_none_any_more() {
     const ALL: [NewCode; 3] = [NewCode::May, NewCode::Never, NewCode::NeverHere];
@@ -97,12 +98,14 @@ fn whoever_gets_no_new_code_gets_none_any_more() {
             assert_eq!(its.may_get_code(then), want, "{what}");
             let now = if free { then } else { first };
             assert_eq!(its.new_code(), now, "{what}");
-            assert_eq!(its.for_another_program().new_code(), now, "{what}");
-            let its_child = match now {
+            let in_new_memory = match now {
                 NewCode::NeverHere => NewCode::May,
                 its @ (NewCode::May | NewCode::Never) => its,
             };
-            assert_eq!(its.for_a_child().new_code(), its_child, "a child, {what}");
+            let next = its.for_another_program().new_code();
+            assert_eq!(next, in_new_memory, "the next program, {what}");
+            let child = its.for_a_child().new_code();
+            assert_eq!(child, in_new_memory, "a child, {what}");
         }
     }
 }

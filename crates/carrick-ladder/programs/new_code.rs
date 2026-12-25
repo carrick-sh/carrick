@@ -3,17 +3,22 @@
 
 //! PR_SET_MDWE(2const): a process says that it gets no new code. From then on nothing that it can write to can be run, and nothing
 //! becomes code that wasn't. The page names EACCES. It doesn't say what wins if something else is wrong too, nor whether a refused
-//! mapping leaves what was in its place, nor what the next program finds. Real Linux has answered that.
+//! mapping leaves what was in its place, nor what the next program finds, also if the old one has asked for no new code only in its own
+//! memory (`PR_MDWE_NO_INHERIT`). Real Linux has answered that.
 //!
 //! `prctl memory` asks which numbers the operation takes, and what a child has.
 
 mod shared;
 mod shared_signals;
+use core::ffi::CStr;
 use shared::*;
 use shared_signals::*;
 
 const SET_MDWE: u64 = 65;
 const GET_MDWE: u64 = 66;
+
+/// `PR_MDWE_REFUSE_EXEC_GAIN` and `PR_MDWE_NO_INHERIT`
+const ONLY_HERE: u64 = 3;
 
 const READ: u64 = 1;
 const WRITE: u64 = 2;
@@ -87,6 +92,16 @@ fn the_arguments() {
     say(b"  now ", prctl([GET_MDWE]));
 }
 
+/// The page has this only for a child.
+fn only_here(path: &CStr) {
+    title(b"a child that gets no new code in its own memory");
+    in_a_child(|| {
+        say(b"  says so ", prctl([SET_MDWE, ONLY_HERE]));
+        say(b"  new memory for all three ", map(0, ONE, ALL, OWN));
+        title(b"  the next program");
+        again(path, c"free")
+    })
+}
 fn new_mappings() {
     title(b"new memory");
     for (words, rights) in [
@@ -216,6 +231,7 @@ fn main(start: Start) {
     match start.part {
         b"" => {
             the_arguments();
+            only_here(start.path);
             let [code, data, both] = [READ | EXEC, READ | WRITE, ALL].map(|may| pages(4, may));
             say(b"no new code from now on ", prctl([SET_MDWE, 1]));
             new_mappings();
@@ -230,6 +246,18 @@ fn main(start: Start) {
             say(b"  new memory for all three ", map(0, ONE, ALL, OWN));
             let data = pages(1, READ | WRITE);
             say(b"  data becomes code ", protect(data, 1, READ | EXEC));
+        }
+        b"free" => {
+            say(b"  gets new code ", prctl([GET_MDWE]));
+            say(b"    new memory for all three ", map(0, ONE, ALL, OWN));
+            for (words, mask) in [
+                (&b"    says 0 "[..], 0),
+                (b"    says 1 ", 1),
+                (b"    says 3 ", ONLY_HERE),
+            ] {
+                say(words, prctl([SET_MDWE, mask]))
+            }
+            say(b"    now ", prctl([GET_MDWE]));
         }
         _ => no_such_part(),
     }

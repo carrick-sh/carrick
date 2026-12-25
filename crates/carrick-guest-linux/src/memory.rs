@@ -177,18 +177,27 @@ fn is_old_code(rights: Option<Rights>, had: Option<Option<Rights>>) -> bool {
     let is_new = runs(rights) && gains;
     !both && !is_new
 }
-fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
-    let code = me.about().itself(&mut cx.at, |itself| itself.new_code());
-    code != NewCode::May && !wrong!(NewCodeIsAlwaysWelcome)
+fn new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> NewCode {
+    if wrong!(NewCodeIsAlwaysWelcome) {
+        return NewCode::May;
+    }
+    me.about().itself(&mut cx.at, |itself| itself.new_code())
 }
-/// Whether a new program is one that this process may become, if it gets no new code: no part of it can be written and run. Its stack
-/// may, as on Linux.
+fn gets_no_new_code<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> bool {
+    new_code(cx, me) != NewCode::May
+}
+/// Whether a new program is one that this process may become, if its new memory gets no new code: no part of it can be written and run.
+/// Its stack may, as on Linux.
 pub(crate) fn has_only_old_code<S: Sys>(
     space: &Space<S>,
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
 ) -> Result<bool, Killed> {
-    if !gets_no_new_code(cx, me) || wrong!(ANewProgramBringsNewCode) {
+    let mut code = new_code(cx, me);
+    if !wrong!(TheOldMemoryCounts) {
+        code = code.in_new_memory()
+    }
+    if code == NewCode::May || wrong!(ANewProgramBringsNewCode) {
         return Ok(true);
     }
     let who = &cx.me;

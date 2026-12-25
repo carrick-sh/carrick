@@ -112,6 +112,10 @@ carrick_wire::mistakes! {
     ItsChildrenMayNotEither => [
         "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "a child, ",
         "carrick-ladder programs_from_the_manuals" says "prctl-memory: not as on Linux"];
+    /// A process says that nothing new becomes code in the memory that it has now. After its `execve` that is still so for the next program.
+    TheNextProgramMayNotEither => [
+        "carrick-linux-abi whoever_gets_no_new_code_gets_none_any_more" says "the next program, ",
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// A program says that its children may get new code, and nothing about itself. Linux finds nothing in that, and says so.
     OnlyChildrenMay => [
         "carrick-linux-abi an_operation_takes_only_its_numbers" says "whether it gets new code 0x2",
