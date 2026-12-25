@@ -13,6 +13,9 @@ carrick_wire::mistakes! {
     /// A test that never ends doesn't say how far it got.
     NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
         says "nobody hears how far it got"];
+    /// It says how many tests have passed before it, and counts those that never had to wait for it.
+    OthersCountToo => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
+        says "Tests that passed before it: "];
     /// Nor what its machine was doing.
     NobodyAsksTheMachine => ["carrick-bare host::tests::whoever_never_ends_says_what_its_machine_does"
         says "nobody hears what it does"];

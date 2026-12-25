@@ -781,7 +781,9 @@ fn a_program_that_hangs_is_stopped() {
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::new(arch).expect("a container with our programs");
+        // A name of its own, because a container is called after its case. Another test runs `asks` at the same time.
         let hangs = Case {
+            name: "hangs",
             args: match arch {
                 TargetArch::X86_64 => &["call:10f"],
                 TargetArch::Aarch64 => &["call:49"],
@@ -793,7 +795,7 @@ fn a_program_that_hangs_is_stopped() {
             .expect_err("it never ends");
         assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
         assert!(why.to_string().contains("exit"), "{why}");
-        let its = format!("name=^carrick-ladder-{}-[0-9]+-asks$", std::process::id());
+        let its = format!("name=^carrick-ladder-{}-[0-9]+-hangs$", std::process::id());
         let mut left = Command::new("docker");
         left.args(["ps", "--all", "--quiet", "--filter", &its]);
         let left = left.output().expect("docker ps");
