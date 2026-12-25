@@ -17,7 +17,7 @@ use std::{
     println,
     sync::{
         LazyLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     thread::yield_now,
     time::Instant,
@@ -712,15 +712,18 @@ fn two_copies_beside_any_change() {
     })
 }
 /// One CPU moves a file to and fro between the lowest and the highest number. It always has one of the two, so every child
-/// has it. A right copy can't fail here, however the CPUs meet.
+/// has it. A right copy can't fail here, however the CPUs meet. A wrong one fails only if they do, so this goes on until the file
+/// has moved during enough copies. On a busy host that takes more rounds.
 #[test]
 fn a_file_on_the_move_is_in_every_copy() {
     const ROUNDS: u32 = if cfg!(miri) { 20 } else { 2_000 };
+    const MEETINGS: u32 = if cfg!(miri) { 0 } else { 200 };
     alone(
         "descriptors::tests::a_file_on_the_move_is_in_every_copy",
         || {
             let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
             let over = AtomicBool::new(false);
+            let moves = AtomicU32::new(0);
             // They are never copied in the same hold.
             let (low, high, below) = (fd(0), fd(AT_ONCE as u32 + 15), Limit(100));
             on(2, |cpu, at| {
@@ -739,12 +742,17 @@ fn a_file_on_the_move_is_in_every_copy() {
                         for (old, new) in [(low, high), (high, low)] {
                             assert_eq!(shared.dup_over(at, old, new, below, KEEPS), Ok(new));
                             assert_eq!(shared.close(at, old), Ok(()));
+                            moves.fetch_add(1, Relaxed);
                         }
                         drain(at)
                     }
                 } else {
-                    for round in 0..ROUNDS {
+                    let (mut round, mut met) = (0, 0);
+                    while round < ROUNDS || met < MEETINGS {
+                        let before = moves.load(Relaxed);
                         let child = shared.copy_for_a_child(at).expect("memory");
+                        met += u32::from(moves.load(Relaxed) != before);
+                        round += 1;
                         let there = [low, high].map(|fd| child.get(at, fd).is_ok());
                         assert_ne!(there, [false; 2], "a child has lost a file, round {round}");
                         drop(child);

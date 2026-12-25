@@ -1,7 +1,7 @@
 //! Kernel stacks. Some stay when nobody has them, and are used again. The frames of the others go back.
 use crate::{
     NoMemory, Sys,
-    frames::{Run, may_run_out},
+    frames::{Run, gives_soon, may_run_out},
     free_list::FreeList,
 };
 use carrick_arch::{Arch, Flush, Frame, Gpa, KernelStack, PAGE, StackUse};
@@ -244,6 +244,7 @@ impl<S: Sys> Stacks<S> {
         // SAFETY: `take` has filled each, and it is still mapped.
         let depths = stacks.map(|lowest| unsafe { StackUse::of(lowest, KernelStack::LEN).deepest });
         let places = stacks.map(Self::place_of);
+        gives_soon::<S>();
         // SAFETY: nobody uses them.
         let pages = places.map(|place| unsafe { S::A::unmap_stack(place) });
         let back = || {
