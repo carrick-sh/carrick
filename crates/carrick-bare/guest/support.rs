@@ -151,6 +151,10 @@ pub fn new_frame() -> Frame {
 }
 /// Zeroed memory for the kernel, of any size.
 pub fn new_bytes(len: usize) -> *mut u8 {
+    A::window(new_frames(len)).as_ptr()
+}
+/// The first of so many neighbours that they have room for `len` bytes. Zeroed, as above.
+pub fn new_frames(len: usize) -> Frame {
     let frames = len.div_ceil(PAGE) as u64;
     let first = NEXT_FREE.fetch_add(frames, SeqCst);
     let limit = FRAME_LIMIT.load(Acquire);
@@ -158,7 +162,7 @@ pub fn new_bytes(len: usize) -> *mut u8 {
         first.checked_add(frames).is_some_and(|end| end <= limit),
         "guest ran out of RAM ({len} bytes at frame {first:#x}, limit {limit:#x})"
     );
-    A::window(Frame(first)).as_ptr()
+    Frame(first)
 }
 /// A kernel stack in a place that nobody has used.
 pub fn new_stack(place: usize) -> KernelStack {
