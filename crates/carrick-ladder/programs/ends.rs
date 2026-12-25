@@ -8,7 +8,10 @@
 //! - `exit`: a child ends by itself.
 //! - `orphan`: it leaves a child of its own, and process 1 waits for that one too.
 //! - `exec`: it becomes another program, which is this one with another argument, and that one ends.
-//! - `kill`: process 1 kills it. It may sleep by then, or not have begun.
+//! - `kill`: process 1 kills it. Every second one says before that that it's there, so it has begun, and it sleeps by then or will
+//!   soon. The others are killed right after the `fork`, and on one CPU none of those has begun.
+//!
+//! Every second child begins a session of its own, and so a group.
 
 use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 
@@ -49,6 +52,7 @@ const CLONE: u64 = number(56, 220);
 const EXECVE: u64 = number(59, 221);
 const WAIT4: u64 = number(61, 260);
 const KILL: u64 = number(62, 129);
+const SETSID: u64 = number(112, 157);
 const EXIT_GROUP: u64 = number(231, 94);
 const PIPE2: u64 = number(293, 59);
 
@@ -120,6 +124,13 @@ fn pipe() -> [u64; 2] {
     must(call(PIPE2, [ends.as_mut_ptr() as u64]));
     ends.map(u64::from)
 }
+/// Somebody has to say one byte there.
+fn hear(from: u64) {
+    let byte = 0u8;
+    if call(READ, [from, &raw const byte as u64, 1]) != 1 {
+        exit(1)
+    }
+}
 /// It returns once nobody can write there any more.
 fn wait_for_the_end_of(from: u64) {
     let byte = 0u8;
@@ -171,14 +182,23 @@ const SIGKILL: u64 = 9;
 /// Whoever ends by itself ends with this.
 const CODE: u32 = 7;
 
-/// One child, which ends as it was told.
-fn child(how: How) {
+/// One child, which ends as it was told. It's the one with this number.
+fn child(how: How, number: u64) {
+    let says = (how == IsKilled && number % 2 == 1).then(pipe);
     let child = fork();
     if child != 0 {
+        if let Some([from, to]) = says {
+            must(call(CLOSE, [to]));
+            hear(from);
+            must(call(CLOSE, [from]));
+        }
         if how == IsKilled {
             must(call(KILL, [child, SIGKILL]));
         }
         return;
+    }
+    if number % 2 == 1 {
+        must(call(SETSID, []));
     }
     match how {
         Exits => {}
@@ -197,6 +217,9 @@ fn child(how: How) {
             exit(1)
         }
         IsKilled => {
+            if let Some([_, to]) = says {
+                must(call(WRITE, [to, c"!".as_ptr() as u64, 1]));
+            }
             // It has the writing end itself, so this never ends.
             wait_for_the_end_of(pipe()[0]);
             exit(1)
@@ -230,7 +253,7 @@ extern "C" fn main(stack: *const u64) -> ! {
         if n >= AT_ONCE {
             wait_for(1)
         }
-        child(how);
+        child(how, n);
     }
     wait_for(all.min(AT_ONCE));
     say(b"processes that ended as they should: ", well);

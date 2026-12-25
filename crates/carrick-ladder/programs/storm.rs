@@ -8,8 +8,8 @@
 //! - `orphan`: forks again and ends first, so process 1 inherits what it leaves.
 //! - `kill`: sends a line and sleeps, until process 1 kills it.
 //! - `exec`: becomes another program, which is this one with other arguments. That one sends the line.
-//! - `strike`: sends a line and becomes this program again and again, until process 1 kills it in the middle of that. After 10
-//!   times it sleeps, or on one CPU nobody else would get a turn.
+//! - `strike`: sends a line and becomes this program again and again, until process 1 kills it, which may be in the middle of that.
+//!   After 10 times it sleeps, or on one CPU nobody else would get a turn. Nobody counts how many have come so far by then.
 //!
 //! Process 1 kills each victim only when it needs its place for the next one. So it never waits for one to begin.
 //!
