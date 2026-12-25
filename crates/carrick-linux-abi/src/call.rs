@@ -4,10 +4,11 @@
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
 use crate::{
-    Errno, Fd, FileInfo, Group, Pid, Position, Seconds, Session, StatArm, StatX86, Tid, TimerSlack,
+    Errno, Fd, FileInfo, Gives, Group, Pid, Position, Seconds, Session, StatArm, StatX86, Tid,
+    TimerSlack,
 };
 use carrick_arch::UserVa;
-use carrick_wire::{Record, low_half, wrong};
+use carrick_wire::{low_half, wrong};
 use core::fmt::{self, Debug, Formatter};
 
 /// Declares [`Call`], and how `{:?}` writes each: from a table. With a derived `Debug` there is a `match` with an arm for each
@@ -397,7 +398,7 @@ pub mod aarch64 {
 /// What else Linux does differently on its two CPUs, for whoever doesn't know which one it is.
 pub trait Cpu: Copy + Debug + Eq + 'static {
     /// What fstat(2) writes.
-    type Stat: Record + From<FileInfo>;
+    type Stat: Gives + From<FileInfo>;
     /// Flags of an open file: open(2).
     const O_DIRECT: u32;
     const O_LARGEFILE: u32;
