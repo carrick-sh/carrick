@@ -172,6 +172,11 @@ mod rows {
         a_child_reads_before_it_has_flushed: 100;
         three_generations_in_any_order: 1;
         a_family_does_anything: 10;
+        a_read_brings_what_is_there: 2;
+        nobody_writes_through_what_a_read_brought: 5;
+        a_fork_finds_what_a_read_brought: 20;
+        a_read_stays_in_its_mapping: 20;
+        a_read_beside_a_read: 50;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -1168,7 +1173,10 @@ fn a_new_page_after_a_fork_without_memory() {
                     Active::with(cx, &child, |cx, space| {
                         for at in [new, old] {
                             let was = shared_tests::read(cx, space, at).expect("it may be read");
-                            assert_eq!(was, (2, 1), "the next fork")
+                            // The first read brings the other one if it's in the same 2 MiB.
+                            let near = new.get() - old.get() < 1 << 21;
+                            let faults = u64::from(at == new || !near);
+                            assert_eq!(was, (2, faults), "the next fork")
                         }
                     });
                     true
@@ -1469,6 +1477,61 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 looks > KILLS,
                 "a fork of {looks} looks, and {KILLS} places in it"
             )
+        })
+    })
+}
+/// Another CPU kills a thread at every place of its first read in 2 MiB, which brings all pages there. The page that it asked for
+/// comes all the same, and then the read ends within one turn, which is 64 pages.
+#[test]
+fn a_kill_ends_a_read_within_a_turn() {
+    static KILLER: Killer = Killer::new("a kill comes in the middle of a read");
+    /// The way down to the last page table, that itself, and the turn's pages in the set.
+    const TURN: u32 = 3 + 1 + 1;
+    /// At last it looks for the page that it was asked for, and at that.
+    const LAST: u32 = 2;
+    const KILLS: u32 = 512 / 64 * TURN + LAST;
+    alone("a_kill_ends_a_read_within_a_turn", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                return KILLER.kills(cx, KILLS);
+            }
+            let all = pages(512, 512);
+            let parent = Active::own(cx);
+            map(cx, &parent, Some(all.start), all.pages.0, WRITE).expect("room");
+            touch(cx, &parent, all);
+            let parent = parent.leave();
+            let reads = |cx: &mut Cx, space: &Space| {
+                let done = space.resolve(&mut cx.at, &cx.me, all.start, Access::Read);
+                done.expect("it has its page, killed or not")
+            };
+            let there = || {
+                let there = |n: &u64| shared_tests::glances(pages(*n, 1).start).is_some();
+                (512..1024).filter(there).count()
+            };
+            // Twice, because the first one finds memory that nobody has had.
+            let [_, looks] = [(); 2].map(|()| {
+                let child = Active::new(shared_tests::fork(cx, &parent));
+                let ((), looks) = at_look(u32::MAX, || (), || reads(cx, &child));
+                assert_eq!(there(), 512, "pages that a read brings");
+                drop(child);
+                cx.drain();
+                looks
+            });
+            let victim = KILLER.victim(KILLS);
+            for n in 0..KILLS {
+                let child = Active::new(shared_tests::fork(cx, &parent));
+                let at = looks - KILLS + n;
+                let ((), more) = victim.dies(cx, at, || (), |cx| reads(cx, &child));
+                assert!(
+                    more <= TURN + LAST,
+                    "a read went on for {more} looks, after a kill at {at} of {looks}"
+                );
+                // All turns until then, and the one that it was in.
+                let turns = (n / TURN + 1).min(512 / 64);
+                assert_eq!(there(), turns as usize * 64, "pages, killed at {n}");
+                drop(child);
+                cx.drain()
+            }
         })
     })
 }

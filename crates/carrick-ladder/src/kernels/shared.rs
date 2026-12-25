@@ -35,4 +35,9 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_child_reads_before_it_has_flushed"),
     each_cpu("three_generations_in_any_order"),
     each_cpu("a_family_does_anything"),
+    each_cpu("a_read_brings_what_is_there"),
+    each_cpu("nobody_writes_through_what_a_read_brought"),
+    each_cpu("a_fork_finds_what_a_read_brought"),
+    each_cpu("a_read_stays_in_its_mapping"),
+    each_cpu("a_read_beside_a_read"),
 ];
