@@ -887,7 +887,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 
 A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. What such a program did wrong before it made that call shows only then.
 
-`UNFINISHED` in `src/programs.rs` names those that still lack something, on x86-64 8 of 97 as process 1, and 6 as a child. `no_unwritten_case` wants exactly these, for each form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.** The third form, after an `execve`, joins with F5.
+`UNFINISHED` in `src/programs.rs` names those that still lack something, on x86-64 8 of 97 as process 1, and 6 as a child. `no_unwritten_case` wants exactly these, for each form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **When the slice closes, only cases of a later slice may be on it.** Section 7 has them. The third form, after an `execve`, isn't there yet.
 
 Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices. On our own arm64 CPU `getrandom` takes over 20 seconds, because it fills 32 MiB. `TOO_SLOW` in `src/soft_arm64.rs` names it, and only that CPU leaves it out. Every other case has three times as long there before it counts as hanging, as every test has (`HangLimit` in carrick-bare). How long each form took, and its longest case, stands in the log.
 
@@ -1123,4 +1123,48 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 ## 7. The end of slice 2
 
-Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. All of the listed programs and ours agree with their records. Every planted mistake is caught. No `todo!` names a piece of this slice. The idle check finds nothing, the counts are exact, and the three timed programs take at most twice Docker's time. **Stop and call the architect** if fork and then touching 64 MiB takes over twice as long, even with the child's tables filled at the fork (D7); if a wait appears that isn't at a gate; or if an exit needs memory.
+**Not closed yet.** As of batch 51 (#4917, 2026-12-25) these are missing. Whoever lands one of them moves its line to the second table, with what showed it. When the first table is empty, the slice is closed.
+
+| Missing | Where | What it takes |
+|---|---|---|
+| What an `execve` changes for the parent: `setpgid` says EACCES, and the end sends SIGCHLD | #4852 | a merge with `main`, arm64's record of `another`, and what `another` does as a child and without memory |
+| Every program has been refused each of its calls on real Linux, and `NOT_ASKED_YET` is gone (#4823) | #4848 | all records made again on GitHub. It lands after all pieces that bring a program |
+| A fork with 64 MiB takes at most twice as long as in Docker (#4800) | step 2, on the branch `slice2/4800-step2` | step 1 is in. Then somebody has to measure again: before both steps it took 9 times as long |
+| The timed programs on the code that closes the slice, on x86-64 and on the M4 | no pull request | a run of `against-docker` on each. `rewrite` has no number from its final form anywhere |
+| Nothing is left after 2,000 children that were killed, left an orphan or became another program | #4918 | the records of `ends` without each of its calls, a run on both CPUs, a review |
+| In the storm, a kill and an `execve` meet the other calls too, and often enough | #4918 | the same for `storm`. #4918 also says which tests show what three names of this plan meant that nobody wrote |
+| The third form: each program after an `execve` | #4919 | a run on both CPUs. A program that says something else there on real Linux needs a record and a reason |
+
+**It would be good to have, and doesn't hold the slice up:** #4890 takes four more cases off `UNFINISHED`. It waits for #4852.
+
+**This has to be true, and is.** What rests on batch 50's runs has to be shown once more on the code that closes the slice:
+
+| What has to be true | How it was shown |
+|---|---|
+| Every test above passes on KVM x86-64 and on the M4, with at least two CPUs | Batch 50: [GitHub's run](https://github.com/carrick-sh/carrick/actions/runs/51683783806) is green, and all 1,818 tests passed on the M4. |
+| `prctl` answers for core files, and `signals`, `packs`, `strikes` and `targets` lack nothing any more | #4899, in batch 51. The first runs with it are those of #4917 |
+| The listed programs and ours agree with their records, but for the unfinished ones | `every_form_of_every_program`, in batch 50's runs: 96 cases as process 1 and as a child, on x86-64. arm64 has a few more |
+| No program meets an unwritten case that nobody knows of | `no_unwritten_case`: exactly those on `UNFINISHED` do |
+| Every planted mistake is caught | GitHub's `mistakes`: of 1,139 1,078 noticed, no error. The other 61 belong to another CPU or to Miri, and have jobs of their own. On the M4: 1,006 |
+| No `todo!` names a piece of this slice | Looked for by hand in batches 50 and 51. Those that are left name slices 3, 4 and 5 |
+| The idle check finds nothing | Each machine of these tests runs it, and one that finds something ends as a failure |
+| The counts are exact | `a_fork_costs_exactly_this` and `a_pipe_costs_exactly_this` |
+| Memory may run out, and a wait may take a while, at every place | `memory_may_run_out_anywhere` and `every_wait_may_take_a_while` (2.8) |
+
+**The times so far.** All are at most twice Docker's, and none is from the code that closes the slice:
+
+| Program | x86-64, in a virtual machine (`e45d590102`) | M4 (`e915856f7a`) |
+|---|---|---|
+| `forks`, 45,000 | 1.12 and 1.11 times | 0.63 and 0.64 times |
+| `pingpong`, 300,000 | 0.60 and 0.58 times | 0.28 and 0.30 times |
+| `rewrite`, 100 | none | none |
+
+**These cases stay unfinished when the slice closes,** and each belongs to a later one. `UNFINISHED` may have no other cases by then but those that #4890 takes off:
+
+| Case | Lacks | Slice |
+|---|---|---|
+| `regroup`, `regroup-ignored`, and `another` once #4852 is in | `/proc`, where they look whether somebody sleeps | 3 |
+| `waits` | `wait4` and `waitid` with a place for the CPU time used, which comes with `getrusage` | 4 |
+| `clones` | `clone` with flags that a fork doesn't use | 4 |
+
+**Stop and call the architect** if fork and then touching 64 MiB takes over twice as long, even with the child's tables filled at the fork (D7); if a wait appears that isn't at a gate; or if an exit needs memory.
