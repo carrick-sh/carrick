@@ -1,7 +1,7 @@
-//! A second personality, with sixteen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
+//! A second personality, with seventeen calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
 //! from the input to the output, or only if something is there, exit,
 //! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
-//! has in use, and read a file of its image. It shows that nothing in the core belongs to Linux.
+//! has in use, read a file of its image, and go down its kernel stack. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -12,11 +12,11 @@ use carrick_sync::{
     Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
     Top, Until,
 };
-use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent, wrong};
+use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, index, sent, wrong};
 use core::{
     convert::Infallible,
     fmt::Write,
-    hint::spin_loop,
+    hint::{black_box, spin_loop},
     mem::replace,
     ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -66,6 +66,16 @@ pub const READ_FIRST: u64 = 14;
 pub const COPY: u64 = 15;
 /// As `COPY`, but it doesn't wait for bytes.
 pub const COPY_NOW: u64 = 16;
+/// Uses at least so many bytes of the kernel's stack beside what the call itself needs, and answers 0 once it's back from there.
+/// All of them have a [`MARK`] then. With 0 as its second argument it goes down in many small frames. With anything else it asks
+/// for no number, and there is one frame that is larger than a stack: [`TOO_LARGE`].
+///
+/// Nobody refuses too much. The thread runs over the end of its stack then, as with a mistake in the kernel.
+pub const GO_DOWN: u64 = 17;
+/// Nothing else in a machine's memory has many of these in a row.
+pub const MARK: u64 = 0x5bad_57ac_c0de_d017;
+/// The stack below begins 32 KiB below the top of this one, and has 16. So the lowest byte of such a frame would be in there.
+pub const TOO_LARGE: usize = 40 << 10;
 carrick_wire::record! {
     /// What [`COUNT`] finds.
     ///
@@ -607,6 +617,23 @@ impl<S: Sys> ToyThread<S> {
         }
     }
 }
+/// [`GO_DOWN`], until so many bytes are full. Each frame has a few words, and is still in use while the next one is made.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn go_down(bytes: usize) {
+    let mut words = [MARK; 64];
+    let words = black_box(&mut words);
+    if let Some(more @ 1..) = bytes.checked_sub(size_of_val(words)) {
+        go_down(more)
+    }
+    black_box(words);
+}
+/// The same in one frame. The compiler has to touch each of its pages, from the top, before anything else is written there.
+#[inline(never)]
+fn go_down_at_once() {
+    black_box(&mut [MARK; TOO_LARGE / size_of::<u64>()]);
+}
 /// The toy has no paths. What it opens has a flat name, in the image's root folder.
 fn first_file<S: Sys>(cx: &mut Cx<'_, S>, image: ImageBytes) -> Result<Option<Node<S>>, FileEnd> {
     let root = Node::root_of(image).map_err(|_| FileEnd::Damaged)?;
@@ -676,6 +703,13 @@ where
             COUNT => range.and_then(|into| self.count(cx, into)),
             READ_FIRST => range.and_then(|into| self.read_first(cx, into)),
             FORK => self.fork(cx),
+            GO_DOWN => {
+                match b {
+                    0 => go_down(index(a)),
+                    _ => go_down_at_once(),
+                }
+                Ok(0)
+            }
             KILL => {
                 self.kill(cx);
                 Ok(0)

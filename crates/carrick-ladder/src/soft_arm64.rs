@@ -48,7 +48,7 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("load"), ladder("shared")],
+        files: &[ladder("load"), ladder("shared"), ladder("stacks")],
         long: &[],
         libraries: &[],
     },
