@@ -622,7 +622,7 @@ fn one_ends_while_its_parent_leaves(
         goes(first_one, &mut at.lend(), end_of(first_one.pid));
         while !a_hold(at) {}
         for one in others {
-            goes(&one, &mut at.lend(), end_of(one.pid))
+            goes(one, &mut at.lend(), end_of(one.pid))
         }
         let mut all = [parent.pid].to_vec();
         all.extend((heard == Heard::ByProcess1).then_some(first_one.pid));
@@ -1400,7 +1400,7 @@ fn a_signal_to_a_group_while_a_parent_leaves() {
                 }
             }
             for one in &children {
-                goes(&one, &mut at.lend(), end_of(one.pid))
+                goes(one, &mut at.lend(), end_of(one.pid))
             }
             let mut all = [parent.pid].to_vec();
             all.extend(children.iter().map(|one| one.pid));
@@ -1432,12 +1432,12 @@ fn whoever_leaves_hears_nothing() {
             assert!(!first.family.known.with(at, leaves), "one hold is enough");
             // One that is on its way to process 1, and one that isn't yet.
             for one in [rest.first(), rest.last()].into_iter().flatten() {
-                goes(&one, &mut at.lend(), end_of(one.pid))
+                goes(one, &mut at.lend(), end_of(one.pid))
             }
             assert_eq!(handlers(), 1, "handlers that would have run");
             while !first.family.known.with(at, leaves) {}
             for one in rest.iter().take(rest.len() - 1).skip(1) {
-                goes(&one, &mut at.lend(), end_of(one.pid))
+                goes(one, &mut at.lend(), end_of(one.pid))
             }
             let mut all = [parent.pid].to_vec();
             all.extend(children.iter().map(|one| one.pid));
