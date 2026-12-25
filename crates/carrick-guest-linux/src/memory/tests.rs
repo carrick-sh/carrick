@@ -471,7 +471,11 @@ fn a_mistake_with_shared_memory_is_linuxs() {
             let own = maps(FREE, P, BOTH, PRIVATE | FIXED | ANONYMOUS, 0, 0);
             let mark = Step::Store(FREE.into(), 7);
             let shared = |len, rights, flags| maps(FREE, len, rights, FRESH | flags, NOWHERE, 0);
-            let cases: [(&str, &[Asks]); 6] = [
+            let large = |at, flags, from| {
+                let flags = FRESH | HUGETLB | flags;
+                maps(at, TOO_MUCH, BOTH, flags, NOWHERE, from)
+            };
+            let cases: [(&str, &[Asks]); 7] = [
                 (
                     "any descriptor and any offset",
                     &[
@@ -503,6 +507,17 @@ fn a_mistake_with_shared_memory_is_linuxs() {
                         (mark, None),
                         (shared(TOO_MUCH, BOTH, FIXED), Some(too_much)),
                         (shows, Some(no(Errno::EFAULT))),
+                    ],
+                ),
+                (
+                    "too much of large pages, from inside one",
+                    &[
+                        (own, Some(there)),
+                        (mark, None),
+                        (large(FREE, FIXED, 1), Some(no(Errno::EINVAL))),
+                        (shows, Some(no(Errno::EFAULT))),
+                        (large(0, 0, 511), Some(no(Errno::EINVAL))),
+                        (large(0, 0, 512), Some(too_much)),
                     ],
                 ),
                 (

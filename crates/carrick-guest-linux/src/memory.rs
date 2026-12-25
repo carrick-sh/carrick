@@ -688,14 +688,12 @@ where
             }
             return Err(Errno::ENOMEM.into());
         }
-        let what = match source {
-            source if is_private => Mapped::Private(source),
-            Some(source) => Mapped::Shared(source),
-            None => Mapped::Shared(shared(all, at, who, range, promise)?),
-        };
         if its_pages != Pages(1) {
             // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
-            // all the same, and each touch is a SIGBUS.
+            // all the same, and each touch is a SIGBUS. It never asks for a promise, so this comes before `shared`.
+            if !is_private && wrong!(LargePagesArePromised) {
+                shared(all, at, who, range, promise)?;
+            }
             let is_theirs =
                 offset.0.0.is_multiple_of(its_pages.0) || wrong!(ALargePageBeginsAnywhere);
             if is_theirs && flags.is_unreserved() {
@@ -711,6 +709,11 @@ where
             }
             .into());
         }
+        let what = match source {
+            source if is_private => Mapped::Private(source),
+            Some(source) => Mapped::Shared(source),
+            None => Mapped::Shared(shared(all, at, who, range, promise)?),
+        };
         put(all, at, who, range, (rights, what), kept)?;
         Ok(range.start)
     });
