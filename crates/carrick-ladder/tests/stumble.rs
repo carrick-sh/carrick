@@ -269,7 +269,8 @@ impl Stumbles {
         let mut machine = self.gets_on();
         while !self.test().got_there() {
             if let Some(stuck) = machine.looks(Instant::now(), Work(self.work())) {
-                return Err(format!("it hasn't got there, and still ran {stuck}"));
+                let why = self.gives_up();
+                return Err(format!("it hasn't got there, and still ran {stuck}. {why}"));
             }
             thread::yield_now()
         }
@@ -279,6 +280,11 @@ impl Stumbles {
             Ok(output) if output.end.how == How::Killed => self.leaves_nothing(),
             end => Err(format!("it was killed there, and its end is {end:?}")),
         }
+    }
+    /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
+    /// needs this machine any more. Everybody who waits for something in it hears so now.
+    fn gives_up(&self) -> String {
+        broken(self.machine.give_up())
     }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
@@ -296,11 +302,12 @@ impl Stumbles {
                     } else {
                         ""
                     };
+                    if let Some(stuck) = stuck {
+                        let why = self.gives_up();
+                        return Err(format!("{HANGS_ON} {stuck}{lost}. {why}"));
+                    }
                     running.kill().map_err(broken)?;
-                    return match stuck {
-                        Some(stuck) => Err(format!("{HANGS_ON} {stuck}{lost}")),
-                        None => Ok(true),
-                    };
+                    return Ok(true);
                 }
             }
             Ok(false)
@@ -324,7 +331,7 @@ impl Stumbles {
             if since.elapsed() > CLEANS_UP {
                 let has = self.has();
                 // If the kernel has stopped the machine, this has its own words. If not, nobody needs this machine any more.
-                let why = broken(self.machine.give_up());
+                let why = self.gives_up();
                 return Err(format!(
                     "{why}; after {CLEANS_UP:?} it hasn't cleaned up: {has:?} of {HAS:?} are out"
                 ));
