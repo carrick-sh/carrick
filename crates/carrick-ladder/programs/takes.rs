@@ -174,6 +174,9 @@ extern "C" fn main(stack: *const u64) -> ! {
     }
     // With this, process 1 has a stack of its own again, and the page with `SAID`. It needs no other.
     let mut status = 0u32;
+    // Before the taker begins, and the compiler mustn't change that.
+    // SAFETY: it's ours.
+    unsafe { (&raw mut status).write_volatile(0) }
     must(call(WRITE, [go, SAID.as_ptr() as u64, 1]));
     must(call(WAIT4, [taker, &raw mut status as u64]));
     // Or it was itself the one that found no memory for a page, and SIGKILL has ended it.
