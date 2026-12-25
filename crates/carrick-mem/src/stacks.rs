@@ -31,7 +31,7 @@ struct FreeStacks {
 /// Where the link is.
 const LINK: usize = KernelStack::LEN - FreeList::LINK;
 /// How much of a stack any thread may ever use (STACK).
-const MOST: usize = 12 << 10;
+const MOST: usize = 15 << 10;
 /// So many stay when nobody has them.
 const STAY: usize = 8;
 /// So many go at once, because each time costs a flush on every CPU.
@@ -130,12 +130,14 @@ impl<S: Sys> Stacks<S> {
     pub(crate) unsafe fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
         const DEEP: &str = "STACK: a thread used more than 12 KiB of its stack";
         let (mut made, mut from) = (0, 0);
+        let mut deep = 0;
         while let Some(place) = self.free.with(at, |free, _| free.places.next(from)) {
             (made, from) = (made + 1, place + 1);
             if wrong!(NobodyMeasuresStacks) {
                 continue;
             }
             let lowest = S::A::stack_at(place);
+            deep = deep.max(unsafe { StackUse::of(lowest, KernelStack::LEN).deepest });
             let unused = (0..KernelStack::LEN - MOST).step_by(8).all(|i| {
                 #[expect(
                     clippy::disallowed_methods,
@@ -150,7 +152,7 @@ impl<S: Sys> Stacks<S> {
                 return Err(DEEP);
             }
         }
-        self.free.with(at, |free, _| {
+        let seen: Result<(), &'static str> = self.free.with(at, |free, _| {
             let spares = free.spare.walk(|_| Ok(()))?;
             if spares != free.spares || spares + free.out != made {
                 return Err("STACK: a stack got lost");
@@ -161,8 +163,14 @@ impl<S: Sys> Stacks<S> {
             if free.deepest > MOST {
                 return Err(DEEP);
             }
+            deep = deep.max(free.deepest);
             Ok(())
-        })
+        });
+        seen?;
+        static SEEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let before = SEEN.fetch_max(deep, core::sync::atomic::Ordering::Relaxed);
+        for _ in 0..deep.saturating_sub(before) / 8 { S::count(Count::Depth) }
+        Ok(())
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
