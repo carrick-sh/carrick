@@ -212,4 +212,10 @@ carrick_wire::mistakes! {
     /// A child of process 1 sends SIGUSR1 at its end and leaves an orphan that had ended. Process 1 hears only of the first.
     ItsOwnSignalHidesTheOrphans => ["carrick-ladder a_last_signal_waits_beside_the_orphans"
         says "how the parent ended"];
+    /// `clone` makes a child that sends nothing when it ends. Every wait takes it for such a child, but its parent gets SIGCHLD.
+    NoSignalIsSigchld => [
+        "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
+        "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
+    /// Process 1 gets an orphan that had ended, and hears the signal that its first parent had asked for, and no SIGCHLD.
+    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
 }

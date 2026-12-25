@@ -537,10 +537,15 @@ fn last_signals() {
     say_wait(b"  ", child, WALL, child);
     let both = only(SIGUSR1) | only(SIGCHLD);
     block_only(both);
+    title(b"SIGCHLD is held back, and a child ends without a signal");
+    let child = one(0, 2);
+    say_set(b"  these wait ", waiting());
+    say_wait(b"  the child ", child, WALL, child);
     title(b"both are held back. One is ignored, and the child leaves an orphan");
     let child = clone(SIGUSR1);
     if child == 0 {
-        one(SIGCHLD, 5);
+        // Process 1 hears of this one by SIGCHLD all the same.
+        one(SIGUSR1, 5);
         exit(4)
     }
     has(child, WEXITED | WALL);

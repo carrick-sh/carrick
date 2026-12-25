@@ -427,6 +427,11 @@ impl<S: Sys> Known<S> {
                 |all: &mut Children<S>, _: &mut At<'_, _>| all.dead_one_of(all.coming?, None);
             let dead = first.children.with(at, dead);
             let dead = dead.filter(|_| !wrong!(NobodyHearsOfADeadOrphan));
+            if wrong!(AnOrphanSendsItsOwnSignal) {
+                let its = |all: &mut Children<S>, _: &mut At<'_, _>| all.all.get(&dead?)?.at_first;
+                let its = first.children.with(at, its);
+                return its.map_or(SignalSet::EMPTY, SignalSet::from);
+            }
             dead.map_or(SignalSet::EMPTY, |_| Signal::SIGCHLD.into())
         };
         let has_heirs = first.is_some_and(|first| first.children.with(at, its));
@@ -450,6 +455,9 @@ impl<S: Sys> Known<S> {
             // Only an orphan's changes, and this one's parent lives.
             let own = parent.children.with(at, |all, _| all.at_its_end(pid));
             let mut sent = own.map_or(SignalSet::EMPTY, SignalSet::from);
+            if own.is_none() && wrong!(NoSignalIsSigchld) {
+                sent = Signal::SIGCHLD.into()
+            }
             if with_heirs && !wrong!(ItsOwnSignalHidesTheOrphans) {
                 sent = sent.with(its_dead(parent, at))
             }
