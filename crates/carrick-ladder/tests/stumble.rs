@@ -318,6 +318,7 @@ impl Stumbles {
             }
             thread::yield_now()
         }
+        println!("DEPTH {}", self.machine.counts()[Count::Depth as usize] * 8);
         let test = self.test();
         Ok(Ran {
             end,
