@@ -230,6 +230,9 @@ carrick_wire::mistakes! {
     /// The setting is right, and no huge page was left. Nobody notices.
     NobodyCountsTheHugePages => ["carrick-ladder times::tests::without_huge_pages_nobody_is_good"
         says "hardly any were left"];
+    /// Nobody tells `rewrite` how much memory to take, so it counts as a small one, and runs without huge pages.
+    NobodyKnowsWhatItTakes => ["carrick-ladder times::tests::whoever_has_much_in_use_needs_huge_pages"
+        says "who needs huge pages"];
     /// Linux lists all its settings and puts the one that holds in brackets. The first one is `always`.
     TheFirstWordIsTheSetting => ["carrick-ladder times::tests::a_setting_is_the_word_in_brackets"
         says "assertion `left == right` failed"];

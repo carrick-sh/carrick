@@ -516,6 +516,8 @@ pub struct Timed {
     pub rounds: Option<Rounds>,
     /// What it has in use before its first round: its other arguments, and only `forks` takes them.
     pub memory: Option<Memory>,
+    /// How many MiB it writes to without being told, by its own source. 0 if they are few.
+    pub takes: u32,
 }
 /// Memory that a program writes to before its first round, once to each page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,6 +559,7 @@ impl Timed {
             program,
             rounds,
             memory: None,
+            takes: 0,
         }
     }
     const fn forks_with(name: &'static str, mib: u32, then: Then, rounds: Rounds) -> Timed {
@@ -565,6 +568,15 @@ impl Timed {
             memory: Some(Memory { mib, then }),
             ..Timed::plain("forks", Some(rounds))
         }
+    }
+    /// How many MiB it has in use, whoever has said so.
+    pub fn in_use(&self) -> u32 {
+        let takes = if wrong!(NobodyKnowsWhatItTakes) {
+            0
+        } else {
+            self.takes
+        };
+        self.memory.map_or(takes, |memory| memory.mib)
     }
     /// What stands behind its name, in Docker and on carrick.
     pub fn args(&self) -> Vec<String> {
@@ -603,7 +615,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
-/// `times::lacks_huge_pages`.
+/// `times::has_small_pages`.
 ///
 /// The last one may take carrick minutes for each turn. So it comes when all others have their answer.
 pub const TIMED: &[Timed] = &[
@@ -622,7 +634,10 @@ pub const TIMED: &[Timed] = &[
     ),
     Timed::forks_with("forks-512-mib", 512, Then::Nothing, Rounds(6_000)),
     Timed::plain("pingpong", Some(Rounds(300_000))),
-    Timed::plain("rewrite", Some(Rounds(100))),
+    Timed {
+        takes: 64,
+        ..Timed::plain("rewrite", Some(Rounds(100)))
+    },
     Timed::forks_with("forks-64-mib-read", 64, Then::Read, Rounds(8_000)),
 ];
 /// Those that a slice wants timed and that carrick can't run yet, with what each lacks. The slice can't close before they are

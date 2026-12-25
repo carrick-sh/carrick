@@ -2,7 +2,7 @@
 use crate::{
     cpus::{Taken, TwoCpus, counted},
     native::RecordStatus,
-    programs::{Memory, NOT_TIMED_YET, Rounds, TIMED, Timed},
+    programs::{NOT_TIMED_YET, Rounds, TIMED, Timed},
 };
 use carrick_wire::wrong;
 use std::{
@@ -109,11 +109,15 @@ impl Setting {
         }
     }
 }
-/// From so many MiB on they decide how long a fork takes in Docker.
+/// From so many MiB in use on, a program is judged only beside huge pages. They decide how long `forks` takes in Docker then.
+/// `rewrite` hardly gains by them, because its writes split them in the first round. It has the same rule, so that one setting holds
+/// for all.
 const HUGE_FROM: u32 = 64;
 /// Why Docker's side is slower than it could be with this setting. Nothing, if the program has little memory in use.
-pub fn has_small_pages(memory: Option<Memory>, setting: Setting) -> Option<String> {
-    memory.filter(|memory| memory.mib >= HUGE_FROM)?;
+pub fn has_small_pages(timed: &Timed, setting: Setting) -> Option<String> {
+    if timed.in_use() < HUGE_FROM {
+        return None;
+    }
     let who = match setting {
         Setting::Always => return None,
         _ if wrong!(SmallPagesAreFastEnough) => return None,
@@ -121,21 +125,21 @@ pub fn has_small_pages(memory: Option<Memory>, setting: Setting) -> Option<Strin
         Setting::Never => "to nobody",
     };
     Some(format!(
-        "Docker's Linux gives huge pages {who}, and without them its forks take many times as long. So carrick may look good beside \
-         them. That Linux has to say [always] in /sys/kernel/mm/transparent_hugepage/enabled"
+        "Docker's Linux gives huge pages {who}, and without them a fork with much memory in use takes many times as long. So carrick \
+         may look good beside it. That Linux has to say [always] in /sys/kernel/mm/transparent_hugepage/enabled"
     ))
 }
 /// The same for all of its runs. With the right setting there may still be no huge page left. If its Linux gave it enough of them
 /// in one run at least, all is well: good has to hold against the fastest.
-fn had_small_pages(memory: Option<Memory>, runs: &[HugePages; TURNS]) -> Option<String> {
+fn had_small_pages(timed: &Timed, runs: &[HugePages; TURNS]) -> Option<String> {
     if let Some(why) = runs
         .iter()
-        .find_map(|run| has_small_pages(memory, run.setting))
+        .find_map(|run| has_small_pages(timed, run.setting))
     {
         return Some(why);
     }
     // Each has 2 MiB. Where they don't fit exactly, some of the memory has small ones.
-    let all = memory.filter(|memory| memory.mib >= HUGE_FROM)?.mib / 2;
+    let all = Some(timed.in_use()).filter(|&mib| mib >= HUGE_FROM)? / 2;
     let most = runs.iter().map(|run| run.given).max()?;
     (most < u64::from(all / 2) && !wrong!(NobodyCountsTheHugePages)).then(|| {
         format!(
@@ -408,8 +412,8 @@ pub struct FirstTouch {
 impl Judged {
     /// Nobody calls carrick good if Docker's side was slower than it could be. Too slow is too slow all the same.
     #[must_use]
-    pub fn beside_huge_pages(self, memory: Option<Memory>, turns: &[Turn; TURNS]) -> Judged {
-        match had_small_pages(memory, &turns.map(|turn| turn.docker.huge)) {
+    pub fn beside_huge_pages(self, timed: &Timed, turns: &[Turn; TURNS]) -> Judged {
+        match had_small_pages(timed, &turns.map(|turn| turn.docker.huge)) {
             Some(why) if self.answer == Answer::Good => Judged {
                 answer: Answer::NoMeasure,
                 why,
@@ -628,7 +632,7 @@ pub fn commit_of(root: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{alone::alone, folder::Folder, programs::Then};
+    use crate::{alone::alone, folder::Folder};
     use std::collections::BTreeSet;
 
     fn times(millis: [u64; TURNS]) -> Times {
@@ -824,6 +828,23 @@ mod tests {
         is("", Some(Setting::Never));
         is("always madvise never", None);
     }
+    /// `rewrite` has 64 MiB by itself, and nobody tells it so.
+    #[test]
+    fn whoever_has_much_in_use_needs_huge_pages() {
+        let need = TIMED
+            .iter()
+            .filter(|timed| has_small_pages(timed, Setting::Never).is_some());
+        let need: Vec<_> = need.map(|timed| timed.name).collect();
+        let want = [
+            "forks-64-mib",
+            "forks-64-mib-written",
+            "forks-64-mib-written-beside",
+            "forks-512-mib",
+            "rewrite",
+            "forks-64-mib-read",
+        ];
+        assert_eq!(need, want, "who needs huge pages");
+    }
     /// The review of #4925: Linux without huge pages needs 20 times as long for a fork with 64 MiB, and then even the fork that #4800
     /// is about would be good.
     #[test]
@@ -836,11 +857,14 @@ mod tests {
             for (turn, given) in turns.iter_mut().zip(given.into_iter().cycle()) {
                 turn.docker.huge = HugePages { setting, given };
             }
-            let memory = Memory {
-                mib,
-                then: Then::Nothing,
+            let timed = Timed {
+                name: "any",
+                program: "any",
+                rounds: None,
+                memory: None,
+                takes: mib,
             };
-            let judged = judge(&turns, None).beside_huge_pages(Some(memory), &turns);
+            let judged = judge(&turns, None).beside_huge_pages(&timed, &turns);
             (judged.answer, judged.why)
         };
         let answer = |mib, setting, given, carrick| says(mib, setting, given, carrick).0;

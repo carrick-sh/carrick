@@ -10,9 +10,10 @@
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is said by
 //! itself. It is in the program's time too.
 //!
-//! From 64 MiB on, Docker's Linux has to give huge pages to every program, or its forks take many times as long and carrick looks good
-//! beside them. Its `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]`. If it doesn't, these programs have no measure
-//! and don't run. With `--without-huge-pages` they run all the same, for whoever wants to look. That is never good.
+//! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
+//! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
+//! it doesn't, these programs have no measure and don't run. With `--without-huge-pages` they run all the same, for whoever wants to
+//! look. That is never good.
 //!
 //! It needs Docker, and nothing from the internet. Nothing else may run beside it.
 //!
@@ -47,8 +48,11 @@ use std::{
 
 /// On each side.
 const CPUS: u32 = 2;
-/// Whoever hasn't come back by then hangs. Far longer than any step takes. In one turn of `forks-64-mib-read`, 131 million pages are
-/// read for the first time, and if carrick needs 3 us for each, that's over six minutes.
+/// Whoever hasn't come back by then hangs. All steps but one need far less than ten minutes. In one turn of `forks-64-mib-read`,
+/// children read 131 million pages that they have no entry for, and each of these is a fault that brings in one page. At 3 us for
+/// each, that's over six minutes, and a busy machine may take several times as long. So it is half an hour.
+///
+/// Once #4821 is mended, and a fault brings in more than one page, this goes back to 600 seconds.
 const LIMIT: Duration = Duration::from_secs(1_800);
 
 fn main() -> ExitCode {
@@ -140,7 +144,7 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     };
     let mut answers = Vec::new();
     for timed in asked.programs() {
-        if let Some(why) = has_small_pages(timed.memory, setting)
+        if let Some(why) = has_small_pages(&timed, setting)
             && looks.is_empty()
         {
             let answer = Answer::NoMeasure;
@@ -149,7 +153,7 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
             continue;
         }
         let turns = time(&timed);
-        let judged = judge(&turns, timed.rounds).beside_huge_pages(timed.memory, &turns);
+        let judged = judge(&turns, timed.rounds).beside_huge_pages(&timed, &turns);
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
