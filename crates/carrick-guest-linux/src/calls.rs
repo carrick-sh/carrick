@@ -229,9 +229,6 @@ where
         *self.last.lock().unwrap() = kept;
         Ok(roles)
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        self.linux.load(cx, what)
-    }
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         self.linux.audit(idle)
     }

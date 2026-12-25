@@ -6,6 +6,8 @@ carrick_wire::mistakes! {
     CodeChangeTellsNobody => ["carrick-soft-arm64 rewrite" says "it called code that was gone"] only_on "aarch64-linux";
     /// The host writes new code, and the CPU runs the old one.
     HostWritesTellNobody => ["carrick-soft-arm64 adapter::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
+    /// The boot record says that the counter began in 1970.
+    TheWallClockIsLeftOut => ["carrick-soft-arm64 adapter::guest_and_host_read_one_clock" says "the guest's clock is late by"] only_on "aarch64-linux";
     /// An interrupt reaches its CPU, and doesn't wake it.
     WakeWakesNobody => ["carrick-soft-arm64 adapter::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
     /// An atomic instruction looks for its page among those that may be read.

@@ -65,7 +65,10 @@ impl<S: Sys> Stream<S> {
             channel: channel.clone(),
         };
         let stream = Ref::new(at, &requests.streams, stream)?;
-        let slot = channel.out.with(at, |out, _| out.control.take());
+        let slot = channel.out.with(at, |out, _| {
+            out.asked = 1;
+            out.control.take()
+        });
         let slot = must(slot, "a new stream has all its slots");
         let open = Request::Open { stream: id, offer };
         Channel::start(&channel, at, Half::Control, slot, open);
@@ -247,7 +250,7 @@ fn room(got: OutGot) -> Result<[Span; 2], StreamEnd> {
     match got {
         OutGot::Room(room) => Ok(room),
         OutGot::Broken(why) => Err(StreamEnd::Host(why)),
-        OutGot::Turn | OutGot::Full | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => {
+        OutGot::Turn | OutGot::Full | OutGot::ToSend(..) | OutGot::Over(..) | OutGot::Taken => {
             stop(ANOTHER)
         }
     }
@@ -384,6 +387,11 @@ pub(crate) struct Outgoing<S: Sys> {
     slot: Option<OwnedSlot>,
     /// Here while neither `Open` nor `Close` is out.
     control: Option<OwnedSlot>,
+    /// How many requests about this stream have gone out, for its `Close`. It goes up in the same hold that gives a slot out,
+    /// and may wrap.
+    ///
+    /// Bare: a count of requests.
+    asked: u32,
 }
 /// Whether some writer has its turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -417,6 +425,7 @@ impl<S: Sys> Outgoing<S> {
             host: HostEnd::Asked,
             slot: Some(slot),
             control: Some(control),
+            asked: 0,
         }
     }
     /// Bare until #4616: a position in the stream, in bytes.
@@ -568,7 +577,11 @@ pub(crate) enum OutGot {
     ),
     /// No program has the stream, and every byte has gone. The slot is for telling the host, if it knows
     /// the stream at all.
-    Over(Option<OwnedSlot>),
+    Over(
+        Option<OwnedSlot>,
+        /// Bare: how many requests about the stream have gone out.
+        u32,
+    ),
     Taken,
 }
 impl<S: Sys> State for Outgoing<S> {
@@ -618,12 +631,16 @@ impl<S: Sys> State for Outgoing<S> {
                     self.taken
                 };
                 let slot = must(self.slot.take(), "`ready` said so");
+                if !wrong!(ACloseForgetsTheSends) {
+                    self.asked = self.asked.wrapping_add(1)
+                }
                 OutGot::ToSend(slot, self.ring(), from)
             }
             OutWant::ToSend => {
                 self.over = true;
                 let unknown = matches!(self.host, HostEnd::Refused(_));
-                OutGot::Over(self.control.take_if(|_| !unknown || wrong!(CloseUnknown)))
+                let slot = self.control.take_if(|_| !unknown || wrong!(CloseUnknown));
+                OutGot::Over(slot, self.asked)
             }
             OutWant::Taken(_) => OutGot::Taken,
         }
@@ -645,10 +662,11 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
                     Channel::wait_to_send(this, at)
                 }
             }
-            OutGot::Over(Some(slot)) => {
-                Channel::start(this, at, Half::Control, slot, Request::Close { stream })
+            OutGot::Over(Some(slot), after) => {
+                let close = Request::Close { stream, after };
+                Channel::start(this, at, Half::Control, slot, close)
             }
-            OutGot::Over(None) => {}
+            OutGot::Over(None, _) => {}
             OutGot::Turn | OutGot::Full | OutGot::Room(_) | OutGot::Broken(_) | OutGot::Taken => {
                 stop(ANOTHER)
             }
