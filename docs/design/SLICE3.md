@@ -869,7 +869,7 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
-*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
+*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.) *Where they run:* each needs an image to start from, and so 3.6. They come with Debian's programs, right after 3.6. There `tests/slice3.rs` runs each of them beside its record.
 
 ---
 
