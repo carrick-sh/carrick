@@ -1,0 +1,32 @@
+//! What can go wrong in `paths.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// `/..` leads out of a program's root, if that isn't the image's.
+    DotsLeaveTheRoot => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should" says "from /"];
+    /// A link that begins with a slash leads to the image's root, and not to the program's.
+    AnAbsoluteLinkLeaves => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should" says "from /"];
+    /// `link/..` is the folder that the link is in, and not the one above where it leads.
+    DotsGoBackInTheText => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should" says "from /"];
+    /// `file/` is the file.
+    ASlashIsForgotten => ["carrick-guest-linux paths::tests::a_slash_wants_a_folder" says "file/, Follow"];
+    /// `link/` is a file, if the link leads to one.
+    ALinksSlashIsForgotten => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should" says "from /"];
+    /// Whoever makes `nothing/` hears that it isn't there, or that its name is too long.
+    TheNameComesBeforeTheSlash => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should"
+        says "from /"];
+    /// One more than Linux follows.
+    FortyOneLinks => ["carrick-guest-linux paths::tests::forty_links" says "41 links inside each other"];
+    /// A thread can go through 80,000 names before anybody else gets a turn, or a kill is heard.
+    AWalkNeverBreathes => [
+        "carrick-guest-linux paths::tests::a_long_walk_breathes" says "names in 0 steps",
+        "carrick-guest-linux paths::tests::a_long_walk_is_killed" says "it goes on and on"];
+    /// An empty path leads to where the program is.
+    AnEmptyPathIsTheFolder => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "an empty path"];
+    /// A path that begins with a slash still wants a descriptor that is a folder.
+    TheDescriptorIsAlwaysAsked => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "/numbers, begin"];
+    /// A path begins only at a folder that was opened with `O_PATH`.
+    OnlyAPlaceIsAFolder => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "begin in a folder"];
+    /// Root runs what nobody may run.
+    RootNeedsNoX => ["carrick-guest-linux paths::tests::root_may" says "root wants 1"];
+    /// `getcwd` climbs all the way up before it says that this is too long.
+    GetcwdLooksAtTheEnd => ["carrick-guest-linux paths::tests::getcwd_stops_climbing" says "folders"];
+}

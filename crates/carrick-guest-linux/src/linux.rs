@@ -4,16 +4,17 @@ use crate::{
     about::About,
     descriptors::{Closing, OpenFile},
     door, exec,
-    family::{Families, Member},
+    family::{BEGINS, Families, Member},
     files,
     load::{Start, Steps, first_stack, parse, place},
-    memory,
+    memory, paths,
     pipe::{self, Pipes},
     process,
     regs::Heard,
     signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
+use carrick_files::Node;
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, LINUX, Payload, Program, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -66,12 +67,14 @@ impl<S: Sys> LinuxThread<S> {
     pub(crate) fn signals(&self) -> &signal::OfProcess<S> {
         &self.process.family.member.signals
     }
-    /// What a child of this process starts with, which `member` will be in its family. Whoever gives a part something that a
-    /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
+    /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
+    /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
+    /// isn't enough.
     pub(crate) fn copy(
         &self,
         cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
+        family: process::OfThread<S>,
     ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
@@ -83,6 +86,7 @@ impl<S: Sys> LinuxThread<S> {
             family: _,
             files,
             pipe,
+            paths,
             memory,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
@@ -108,12 +112,13 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
+            paths: paths.copy(at),
             memory: memory.clone(),
         };
         let signal = self.signal.copy(at);
         let thread = |process| LinuxThread {
             process,
-            family: self.family.clone(),
+            family,
             files: self.files.clone(),
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
@@ -141,6 +146,8 @@ impl<S: Sys> LinuxThread<S> {
             // There may be very many, so `execve` closes them once a kill may come in between.
             files: _,
             pipe: _,
+            // Nor does the folder that it's in: execve(2).
+            paths: _,
             memory: _,
         } = &**process;
         member.begins_again(at);
@@ -169,6 +176,9 @@ where
         } else {
             payload.first().features
         };
+        // The host has written the image. If it's no image, that is no program either.
+        let root = what.image.map(Node::root_of).transpose();
+        let root = root.map_err(|_| StartError::BadProgram)?;
         let process = LinuxProcess {
             linux: self,
             features,
@@ -178,6 +188,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
+            paths: paths::OfProcess::new(root),
             memory: Default::default(),
         };
         let thread = |process| LinuxThread {
@@ -233,7 +244,7 @@ impl From<Errno> for Early {
 /// Each family of calls has a part of its own, and `OfThread` in its file says what that is.
 pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) process: Ref<LinuxProcess<S>>,
-    pub(crate) family: process::OfThread,
+    pub(crate) family: process::OfThread<S>,
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
@@ -272,7 +283,10 @@ where
         }
         signal::by_mistake(cx, self, signal(t))
     }
-    fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
+    fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts) {
+        if bits.has(BEGINS) {
+            process::begins(cx, self)
+        }
         signal::look(cx, self)
     }
     fn ending(&self, _: &mut Exiting<'_, S>) {}
@@ -281,6 +295,8 @@ where
 fn signal(t: Trouble) -> Signal {
     match t {
         Trouble::Memory { .. } => Signal::SIGSEGV,
+        // mmap(2), "SIGBUS".
+        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
         Trouble::Cpu(fault) => match fault {
             UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
@@ -300,6 +316,7 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
+    pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {

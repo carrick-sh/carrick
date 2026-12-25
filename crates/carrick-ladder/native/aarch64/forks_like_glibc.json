@@ -1,0 +1,30 @@
+{
+  "program": "forks_like_glibc",
+  "arch": "aarch64",
+  "program_sha256": "299ead2535a8be436a4572653b6feef14fcd7eb5401ab7bf90c4ee3ad0e74118",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 769,
+  "stdout_sha256": "6ca1c3c2a4ff50c377974396ca3a0307a91f016c9832ba17914766e798bd67ac",
+  "stdout": "below, 1 is one's own number, 2 is as before, 3 is 0, and 4 is something else\nlike glibc: the child finds 1\n  and its parent 2\nin a page that nobody has touched 1\n  and its parent 3\nten children at once, and right are 10\na child of a child finds 1\n  and the child's own word has stayed 1\nno flag at all 2\nonly to be told 1\nonly to be cleared 2\nthe parent is told too: the child finds there 2\n  and in its own word 1\n  the parent finds the child's number 1\n  and in the child's word 2\nthe child ends with 7, or with 8 if somebody has written where one may only read, and its word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\nand its parent's word is at\n  0 7\n  nowhere 7\n  the kernel's half 7\n  one may only read there 7\n    written there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "32169962ef75844a139dc539083d29e8d8097dd37ce1758263a8b8f05fc210f9",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

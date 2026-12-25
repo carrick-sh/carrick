@@ -67,6 +67,11 @@ impl Cx {
         self.chance ^= self.chance << 17;
         (self.chance % n as u64) as usize
     }
+    /// From now on these are the same in every run. So whatever goes wrong goes wrong again.
+    #[cfg(test)]
+    pub fn always_as(&mut self, seed: u32) {
+        self.chance = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
+    }
     /// What was dropped on this CPU is gone afterwards.
     pub fn drain(&mut self) {
         own_errands(&mut self.at.lend())

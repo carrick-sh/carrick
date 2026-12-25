@@ -72,7 +72,11 @@ fn guest() -> &'static TestKernel {
         };
         let file =
             std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()));
-        TestKernel { file, tests: TESTS }
+        TestKernel {
+            file,
+            tests: TESTS,
+            image: None,
+        }
     })
 }
 

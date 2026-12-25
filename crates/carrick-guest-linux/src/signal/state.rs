@@ -77,8 +77,8 @@ impl<S: Sys> Actions<S> {
         must(there, "every signal has an action")
     }
 }
-/// The only thing that anybody tells a Linux thread: a signal waits that it should take. It is told only of one that does
-/// something. So a wait that ends with it doesn't go on.
+/// A signal waits that the thread should take. It is told only of one that does something. So a wait that ends with this doesn't go
+/// on. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
 const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.

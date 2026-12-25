@@ -241,14 +241,14 @@ fn not_started(why: StartError) -> Early {
 const PIECE: usize = 512;
 const SHORT: &str = "at most as long as a piece";
 /// `PATH_MAX`: how long a path may be, with its zero.
-const LONGEST_PATH: usize = 4096;
+pub(crate) const LONGEST_PATH: usize = 4096;
 /// `MAX_ARG_STRLEN`: how long one string may be, with its zero.
 const LONGEST_STRING: usize = 128 << 10;
 
 /// All of a path, and nothing behind its zero.
 ///
 /// Bare: [`text_of`] makes the type of it.
-fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u8, S>, Early> {
+pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u8, S>, Early> {
     let mut path = Array::new();
     let mut piece = [0; PIECE];
     while path.len() < LONGEST_PATH {
@@ -490,4 +490,4 @@ impl<S: Sys> Strings<Steps<'_, '_, S>> for Again<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

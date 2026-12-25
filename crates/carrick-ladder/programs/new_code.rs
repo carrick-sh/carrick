@@ -152,6 +152,21 @@ fn new_mappings() {
     say(b"    in its place ", map(there, ONE, ALL, OWN | FIXED));
     see(b"    it is still there: ", there, 1);
 }
+/// Its own program, and a pipe. What a file has against a mapping comes first.
+fn files(path: &CStr) {
+    const SHARED: u64 = 1;
+    let of = |fd: u64, rights: u64| call(MMAP, [0, ONE, rights, PRIVATE, fd, 0]);
+    title(b"a file");
+    let file = must(call(OPENAT, [0, path.as_ptr() as u64, 0]));
+    say(b"  to run ", of(file, READ | EXEC).min(0));
+    say(b"  for all three ", of(file, ALL).min(0));
+    let data = must(of(file, READ));
+    say(b"  its data becomes code ", protect(data, 1, READ | EXEC));
+    let pipe = Pipe::new().reader();
+    say(b"a pipe has no pages, for all three ", of(pipe.0, ALL));
+    let shared = map(0, ONE, ALL, SHARED | ANONYMOUS);
+    say(b"memory that it shares, for all three ", shared);
+}
 
 fn other_rights(code: u64, data: u64, both: u64) {
     title(b"other rights for code that was there before");
@@ -235,6 +250,7 @@ fn main(start: Start) {
             let [code, data, both] = [READ | EXEC, READ | WRITE, ALL].map(|may| pages(4, may));
             say(b"no new code from now on ", prctl([SET_MDWE, 1]));
             new_mappings();
+            files(start.path);
             other_rights(code, data, both);
             holes(code, data);
             no_data();

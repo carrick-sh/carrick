@@ -36,6 +36,31 @@ carrick_wire::mistakes! {
     ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There is no large page, and what was at that place is still there. On Linux it's gone.
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// There isn't enough memory for shared memory, and `mmap` says nothing.
+    SharedMemoryPromisesNothing => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
+        says "too much, whatever its rights are",
+        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+    /// Shared memory at a fixed place is too much, and what was there stays. On Linux it's gone.
+    SharedMemoryTakesNothingAway => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
+        says "what was there is gone",
+        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+    /// The kernel has no memory to know of shared memory, and what was at its place stays.
+    NoObjectTakesNothingAway => ["carrick-ladder shared_memory_without_its_object_is_refused" says "what is there after place 0"];
+    /// Whoever asks for more large pages than the machine has memory hears of that, although the offset is what is wrong.
+    LargePagesArePromised => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
+        says "too much of large pages, from inside one"];
+    /// A program that has a place in the tree and no file maps it all the same.
+    APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
+    /// A program that has a file open for reading gets a shared mapping to write to.
+    AReaderMapsToWrite => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 2, 1, 3, 0, Errno(13))"];
+    /// What is only open for writing can be mapped, and then read.
+    AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// Somebody who may never write to a shared file hears that there is no memory. So does whoever gets no new code.
+    ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
+    /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
+    AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
     /// A limit refuses a large page, but only when what was at that place is gone.
     LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
@@ -51,7 +76,12 @@ carrick_wire::mistakes! {
     /// The first stack counts as data, as every other private page does that can be written.
     AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// Memory that others see counts as data too.
-    SharedMemoryIsData => ["carrick-guest-linux memory::what_is_data::only_private_memory_is_data" says "whether this is data"];
+    SharedMemoryIsData => ["carrick-guest-linux memory::what_is_data::only_private_memory_is_data" says "whether this is data",
+        "carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// `mmap` makes shared memory, and doesn't keep that it is. So the next call counts it as data.
+    NobodyKeepsThatItIsShared => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// A limit refuses a mapping, and what was at that place is gone. On Linux it stays.
+    ALimitMakesRoomFirst => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
     /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A program begins with a long string, and its stack counts as if that were a short one.
@@ -79,8 +109,6 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// Its data becomes code. Only memory that is both at once is refused.
     DataBecomesCode => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
-    /// It hears that nothing is mapped where it wanted code.
-    NewCodeIsAHole => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// It becomes another program, and that one has a part that it can write to and run.
     ANewProgramBringsNewCode => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
     /// A process gets no new code in the memory that it has, and that goes with its `execve`. The new program could be written and run, and

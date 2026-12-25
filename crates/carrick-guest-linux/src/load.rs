@@ -232,9 +232,8 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
 }
 fn a_stack(promise: Promise) -> Kept {
     Kept {
-        promise,
         grows_down: true,
-        is_shared: false,
+        ..Kept::from(promise)
     }
 }
 /// Where a program's first stack goes. It's known before anything is mapped.

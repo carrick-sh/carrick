@@ -4,12 +4,12 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
-use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
+use carrick_mem::{NoMemory, Pooled, Ref, Space, Sys, TouchError, UserRange};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -68,6 +68,12 @@ impl<S: Sys> Copied<S> {
 }
 impl<S: Sys> Pooled for Copied<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// A new program finds the state that its CPU has after a reset. A function of its own, because everything that a thread ever does
+/// is on top of its caller, and the state would stay there (STACK).
+#[inline(never)]
+fn fresh_extra<A: Arch>() {
+    A::load_extra(&Default::default())
 }
 /// Here until the thread begins.
 struct NotYet<S: Sys>(Option<Begin<S>>);
@@ -275,8 +281,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
     ///
-    /// A function of its own, because they are on the stack meanwhile, and there twice if all of them change. `execve` changes them last,
-    /// and what it does before goes deep.
+    /// Never a part of its caller. The state is large, and the caller would keep the room for it until it's done. `execve` goes
+    /// very deep after this (STACK).
     #[inline(never)]
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
         let mut extra = Default::default();
@@ -346,7 +352,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             drop(payload)
         }
         if !wrong!(NewProgramSeesOldVectors) {
-            S::A::load_extra(&Default::default())
+            fresh_extra::<S::A>()
         }
         let process = self.process();
         process.has_loaded(&mut self.at, loaded).is_ok()
@@ -431,20 +437,25 @@ impl<'a, S: Sys> Cx<'a, S> {
                 self.thread.has_fault.store(0, Relaxed);
                 match done {
                     Ok(()) => {}
-                    Err(AccessError::Fault { .. }) => {
+                    Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
+                        role.trouble(self, Trouble::PastTheEnd { va, access })
+                    }
+                    Err(TouchError::Fault | TouchError::PastTheEnd) => {
                         if !wrong!(FaultEndsNobody) {
                             role.trouble(self, Trouble::Memory { va, access })
                         }
                     }
-                    Err(AccessError::Killed(_)) => {} // it won't go on
-                    Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
+                    Err(TouchError::Killed(_)) => {} // it won't go on
+                    Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
-                    Err(AccessError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
+                    Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
-                    Err(AccessError::NoMemory) => {
+                    Err(TouchError::NoMemory) => {
                         // Only a test wants that. Somebody else ends the process just before this thread can.
-                        while self.thread.errand.is_late() && self.breathe().is_ok() {}
+                        while self.thread.errand.is_late(Stumble::NoMemory)
+                            && self.breathe().is_ok()
+                        {}
                         let process = &self.program.process;
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);

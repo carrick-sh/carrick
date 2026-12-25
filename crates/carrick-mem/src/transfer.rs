@@ -1,5 +1,5 @@
 //! Copies to and from a program.
-use crate::{AccessError, Space, Sys};
+use crate::{AccessError, Space, Sys, TouchError};
 use carrick_arch::{Access, Arch, PAGE, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
 use carrick_wire::{Count, Racy, check, index, must, wrong};
@@ -243,7 +243,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                 }
             }
             if wrong!(ACopyTriesOnce) {
-                break Err(AccessError::Fault { done: 0 });
+                break Err(TouchError::Fault);
             }
             let first = index(place(copied).get() % PAGE as u64);
             let piece = (PAGE - first).min(len - copied);
@@ -265,16 +265,20 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
             self.piece.start += copied as u64;
         }
         self.piece.len -= copied;
-        if !(wrong!(NoMemoryForgetsTheBytes) && matches!(end, Err(AccessError::NoMemory))) {
+        if !(wrong!(NoMemoryForgetsTheBytes) && matches!(end, Err(TouchError::NoMemory))) {
             self.left -= copied
         }
         self.done += copied;
         end.map_err(|why| match why {
-            AccessError::Fault { .. } if wrong!(OnlyTheLastPieceCounts) => {
-                AccessError::Fault { done: copied }
-            }
-            AccessError::Fault { .. } => AccessError::Fault { done: self.done },
-            AccessError::Killed(_) | AccessError::NoMemory => why,
+            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault {
+                done: if wrong!(OnlyTheLastPieceCounts) {
+                    copied
+                } else {
+                    self.done
+                },
+            },
+            TouchError::Killed(why) => AccessError::Killed(why),
+            TouchError::NoMemory => AccessError::NoMemory,
         })
     }
 }

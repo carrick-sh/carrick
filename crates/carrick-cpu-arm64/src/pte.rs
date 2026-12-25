@@ -1,5 +1,6 @@
 //! One page-table entry: 4 KiB pages, four levels.
 use carrick_arch::{Entry, Frame, PAGE, PteFormat, Rights};
+use carrick_wire::wrong;
 
 /// Valid, and at this size of page the same for a table and for a page.
 pub(crate) const VALID: u64 = 3;
@@ -25,8 +26,13 @@ impl PteFormat for Pte {
             Entry::Page(frame, rights) => {
                 let write = if rights.write { 0 } else { READ_ONLY };
                 let execute = if rights.execute { 0 } else { NO_USER_EXECUTE };
-                let page = VALID | USER | SHARED | ACCESSED | NOT_GLOBAL | NO_KERNEL_EXECUTE;
-                frame.start().0 | page | write | execute
+                let page = VALID | USER | SHARED | ACCESSED | NO_KERNEL_EXECUTE;
+                let goes = if wrong!(AProgramsPagesAreGlobal) {
+                    0
+                } else {
+                    NOT_GLOBAL
+                };
+                frame.start().0 | page | write | execute | goes
             }
         }
     }
