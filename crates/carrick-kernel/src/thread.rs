@@ -245,9 +245,10 @@ pub struct Cx<'a, S: Sys> {
 impl<S: Sys> Kernel<S> {
     /// The running thread is in the middle of something long: a drain point, a look at the clock, and then others have a turn.
     ///
-    /// A fork may do that although it has its space's `change`. Only other threads of its own program can wait for that, and
-    /// no program has two yet. Once it has, one of them may wait there in the middle of a pipe's turn, and then another program
-    /// waits for that one. So with threads (slice 4) come time slices too, or a program that computes would hold up all three.
+    /// A fork may do that although it has its space's `change`. Only somebody else in the same space can wait for that, and nobody
+    /// has a space together with another yet. Once there is `vfork`, or a program with two threads, one of them may wait there in the
+    /// middle of a pipe's turn, and then another program waits for that one. Nothing hangs for good, but programs that compute on
+    /// every CPU hold up all three until there are time slices (SLICES.md, "The builders' gap list").
     pub(crate) fn pauses(&self, at: &mut At<'_, ChangeL>) {
         catch_up::<S>(at);
         if !wrong!(LongLoopKeepsItsCpu) {
