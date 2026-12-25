@@ -33,6 +33,12 @@ carrick_wire::mistakes! {
     EveryChildMayLeaveACore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
     /// It becomes another program, and that one may not either.
     ANewProgramLeavesNoCore => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
+    /// A container's first program can't get new rights, though it has never said so.
+    NobodyEverGetsNewRights => ["carrick-ladder a_program_may_get_new_rights_at_first" says "how the parent ended"];
+    /// A process says that no program gives it new rights, and its child may get some.
+    AChildMayGetNewRights => ["carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+    /// It becomes another program, and that one may.
+    ANewProgramMayGetNewRights => ["carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
     /// A program has said that it leaves no core file, and one is counted that nobody writes.
     ACoreThatNobodyWants => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
 }

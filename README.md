@@ -58,11 +58,11 @@ steady there, and we don't know why yet. Two programs say little about others.
 ## What doesn't work yet
 
 Nearly everything else. A program can have children and run other programs, but
-only those that you bring along. It can't open a file, read its input, catch a
-signal, start a thread or use the network. Programs must be static and built for fixed
-addresses. There are no container images, no terminal and no command line. On x86-64
-you need KVM: only arm64 has a soft CPU that runs programs so far. Linux on arm64
-always uses that one, and it's slow.
+only those that you bring along. It can read its input and the files of an image, but
+it can't write a file, catch a signal, start a thread or use the network. Programs must
+be static and built for fixed addresses. None can start from a container image yet, and
+there is no terminal and no command line. On x86-64 you need KVM: only arm64 has a soft
+CPU that runs programs so far. Linux on arm64 always uses that one, and it's slow.
 
 [docs/linux.md](docs/linux.md) says which system calls there are, what you can switch
 off, and where carrick differs from Linux on purpose.
@@ -87,6 +87,21 @@ cargo test --locked -p carrick-ladder --test linux --test line
 [`crates/carrick-ladder/programs`](crates/carrick-ladder/programs). To see how a
 Rust program starts a machine, look at the example at the top of
 [`crates/carrick-linux/src/lib.rs`](crates/carrick-linux/src/lib.rs).
+
+**The arm64 kernel on x86-64 Linux.** Our soft arm64 CPU runs inside QEMU's user mode,
+so you can try a change without a Mac. On Debian, install `qemu-user` and
+`gcc-aarch64-linux-gnu`. Then this runs one test:
+
+```sh
+export CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
+cargo test --locked -p carrick-ladder --test space -- --exact a_page_comes_at_the_first_touch
+```
+
+Each takes one to four minutes. It shows whether the kernel does the right thing, but
+not how fast it is, nor what a real CPU may do in another order. We only run QEMU: its
+source is copyleft, so nobody who works on carrick reads it.
 
 ## Where it is going
 

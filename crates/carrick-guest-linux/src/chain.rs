@@ -8,13 +8,16 @@
 use crate::{
     LinuxRegs, Start, Strings,
     exec::Room,
-    load::{Loader, Opened, Steps, first_stack, piece, place},
+    load::{Loader, Opened, Steps, piece, place, will_have},
+    memory::Counted,
     paths::{self, Last, Path, Place, There, WalkEnd, walk},
 };
 use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
 use carrick_files::{Kind, Node};
-use carrick_linux_abi::{Errno, Program, Script, ThreadName, Told, Wanted, path_of_interpreter};
+use carrick_linux_abi::{
+    Errno, FirstStack, Program, Script, ThreadName, Told, Wanted, path_of_interpreter,
+};
 use carrick_mem::{Array, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
 use core::{ffi::CStr, iter::once};
@@ -235,25 +238,32 @@ where
     pub(crate) fn takes_away(&self) -> usize {
         usize::from(self.front.count > 0 && !wrong!(AScriptKeepsItsFirstArgument))
     }
+    /// The program at the end of it, for its [first stack](crate::load::first_stack).
+    pub(crate) fn program(&self) -> Result<Program<'_>, StartError> {
+        self.program.program()
+    }
+    /// What the limits will count of it all.
+    pub(crate) fn will_have(&self, stack: &FirstStack<'_>) -> Result<Counted, StartError> {
+        let interpreter = self.interpreter.as_ref();
+        let its = interpreter.map(Opened::program).transpose()?;
+        will_have(stack, its.as_ref())
+    }
     /// Puts it all into a new space. `rest` are the caller's strings, but for those that a script
     /// [takes away](Chain::takes_away).
     pub(crate) fn enter<'a, 'b, F: Strings<Steps<'a, 'b, S>>>(
         &self,
         space: &Space<S>,
         by: &mut Steps<'a, 'b, S>,
-        told: Told,
-        path: &CStr,
+        stack: &FirstStack<'_>,
         rest: &mut F,
     ) -> Result<Start, F::Error> {
-        let program = self.program.program()?;
-        let stack = first_stack(by.cx, told, path, &program)?;
         let interpreter = self.interpreter.as_ref();
         let mut strings = Both {
             front: &self.front.texts,
             rest,
         };
         let object = &self.program.object;
-        place(space, by, object, interpreter, &stack, &mut strings)
+        place(space, by, object, interpreter, stack, &mut strings)
     }
 }
 /// Another program that has to load this one, if it says so.

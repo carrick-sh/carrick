@@ -606,6 +606,37 @@ fn an_interpreter_gets_its_base() {
     })
 }
 
+/// Whoever loads a program counts for the limits like the program itself. A process that may have all but the interpreter's last page
+/// gets ENOMEM and goes on. With that page the new program begins.
+#[test]
+fn an_interpreter_counts_for_the_limits() {
+    alone("chain::tests::an_interpreter_counts_for_the_limits", || {
+        /// `wants` has 3 pages, its interpreter 2, and a short stack counts 33.
+        const ALL: u32 = 3 + 2 + 33;
+        const ADDRESSES: u32 = 9;
+        let program = wants(b"/ld\0");
+        let ld = interpreter(FileKind::MOVABLE, 0, PAGE, &shows(&[]));
+        let mut data = b"/wants\0\0".to_vec();
+        let [less, enough] = [ALL - 1, ALL].map(|pages| {
+            let there = DATA + data.len() as u32;
+            let [soft, hard] = [u64::from(pages) * PAGE as u64, u64::MAX];
+            data.extend([bytes_of(&soft), bytes_of(&hard)].concat());
+            there
+        });
+        let may_have = |limit| call(SYS_PRLIMIT64, [0, ADDRESSES, limit, 0]);
+        let becomes = call(SYS_EXECVE, [DATA, 0, 0]);
+        let steps = [may_have(less), becomes, may_have(enough), becomes];
+        let first = linux_files(Features::default(), &[File::unnamed(&file(&steps, &data))]);
+        let mut host = boot_on(1);
+        let image = tree(&[("/ld", RUNS, &ld), ("/wants", RUNS, &program)]);
+        let (said, answers) = runs_in(&mut host, image, 1, &first);
+        let refused = [0, no(Errno::ENOMEM), 0];
+        assert_eq!(answers[..3], refused, "while a page is missing");
+        assert_eq!(said.len(), PAGE, "what the interpreter shows: {answers:?}");
+        stop(host)
+    })
+}
+
 /// It dies at its first step, and until then all is well: a launch succeeds, and so does an `execve`.
 ///
 /// Linux says the same: `what_an_interpreter_may_be` in `carrick-linux-abi`.

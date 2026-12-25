@@ -48,6 +48,8 @@ const TESTS: &[Test] = &[
     ("user_registers_survive_a_trap", registers::survive_a_trap),
     ("kernel_switch_keeps_registers", switch::keeps_registers),
     ("copy_stops_at_a_hole", copies::stop_at_a_hole),
+    ("bytes_go_as_one_by_one", copies::as_one_by_one),
+    ("cleared_frames_are_zeros", copies::cleared_frames),
     (
         "a_forged_frame_cannot_raise_privilege",
         forged::cannot_raise_privilege,

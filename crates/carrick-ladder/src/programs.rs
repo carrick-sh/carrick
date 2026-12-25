@@ -71,6 +71,13 @@ pub const WRITTEN: &[Call] = &[
     Call::Ioctl,
     Call::Fadvise64,
     Call::Uname,
+    Call::Getuid,
+    Call::Geteuid,
+    Call::Getgid,
+    Call::Getegid,
+    Call::Setuid,
+    Call::Setgid,
+    Call::SchedGetaffinity,
     Call::Execve,
     Call::Clone,
     Call::Fork,
@@ -339,19 +346,24 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("after_echild"),
+    linux("below_the_stack"),
     linux("dumpable"),
     linux("getppid"),
     linux("futex_wake"),
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
+    linux("no_new_privs"),
     linux("openat"),
     linux("prlimit64"),
     linux("reads_input"),
     linux("robust_list"),
     linux("rt_sigaction"),
     linux("rt_sigprocmask"),
+    linux("sched_getaffinity"),
     linux("sigaltstack"),
+    linux("users"),
     linux("wait4"),
 ];
 
@@ -919,6 +931,8 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case::plain("after_echild"),
+    Case::plain("below_the_stack"),
     Case {
         brings: &["dumpable"],
         ..Case::plain("dumpable")
@@ -928,6 +942,10 @@ const SLICE_2: &[Case] = &[
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case {
+        brings: &["no_new_privs"],
+        ..Case::plain("no_new_privs")
+    },
     Case::plain("openat"),
     Case::plain("prlimit64"),
     Case {
@@ -957,7 +975,9 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("rt_sigaction"),
     Case::plain("rt_sigprocmask"),
+    Case::plain("sched_getaffinity"),
     Case::plain("sigaltstack"),
+    Case::plain("users"),
     Case::plain("wait4"),
     Case {
         name: "wait4-after-exec",
@@ -1116,7 +1136,7 @@ const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere), ("clones", 
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `another`, `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say
+/// its own for that. `after_echild`, `another`, `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say
 /// that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
@@ -1199,6 +1219,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "after_echild-in-a-child",
+        ..Case::plain("after_echild").in_a_child()
     },
     Case {
         name: "wait4-last-signals-in-a-child",

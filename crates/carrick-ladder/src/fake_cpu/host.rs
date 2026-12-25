@@ -87,8 +87,19 @@ impl Host {
     pub fn let_go_waker(&mut self, cpu: CpuId) {
         self.let_go(Host::WAKES + u64::from(cpu.0))
     }
+    /// The same for a CPU that has slept and has just been woken, and this for each CPU.
+    pub const WOKEN: u64 = Host::WAKES + 64;
+    /// From now on this CPU stops once somebody has woken it, before it looks why. So whoever was to run there waits for another CPU.
+    pub fn hold_woken(&mut self, cpu: CpuId) {
+        self.hold(Host::WOKEN + u64::from(cpu.0))
+    }
+    pub fn let_go_woken(&mut self, cpu: CpuId) {
+        self.let_go(Host::WOKEN + u64::from(cpu.0))
+    }
     /// The same for a CPU that is about to ring for the host, and this for each CPU.
-    pub(super) const RINGS: u64 = Host::WAKES + MAX_CPUS as u64;
+    pub(super) const RINGS: u64 = Host::WOKEN + MAX_CPUS as u64;
+    /// From here on the places are a test's own, for [`stops_at`].
+    pub const A_TESTS_OWN: u64 = Host::RINGS + MAX_CPUS as u64;
     /// From now on this CPU stops when it's about to ring. The host hears nothing of what lies in its outbox then, and other CPUs go
     /// on. It has no locks there.
     pub fn hold_bell(&mut self, cpu: CpuId) {
@@ -100,15 +111,6 @@ impl Host {
     /// Whether it stands there.
     pub fn is_about_to_ring(&self, cpu: CpuId) -> bool {
         self.held().contains(&(cpu, Host::RINGS + u64::from(cpu.0)))
-    }
-    /// The same for a CPU that has slept and has just been woken, and this for each CPU.
-    pub const WOKEN: u64 = Host::RINGS + MAX_CPUS as u64;
-    /// From now on this CPU stops once somebody has woken it, before it looks why. So whoever was to run there waits for another CPU.
-    pub fn hold_woken(&mut self, cpu: CpuId) {
-        self.hold(Host::WOKEN + u64::from(cpu.0))
-    }
-    pub fn let_go_woken(&mut self, cpu: CpuId) {
-        self.let_go(Host::WOKEN + u64::from(cpu.0))
     }
     /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
     /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.

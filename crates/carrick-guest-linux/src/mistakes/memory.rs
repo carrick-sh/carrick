@@ -79,6 +79,10 @@ carrick_wire::mistakes! {
     LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// `mprotect` finds what we keep free below a stack, as if the program had mapped that.
+    WhatIsKeptFreeHasRights => ["carrick-ladder programs_from_the_manuals" says "below_the_stack: not as on Linux"];
+    /// `PROT_GROWSDOWN` where nothing is. The mapping above has none of these pages, and it's asked whether it grows down.
+    AHoleBelongsToTheNextOne => ["carrick-ladder programs_from_the_manuals" says "below_the_stack: not as on Linux"];
     /// A program has set a limit on its memory, and gets more all the same.
     MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.
@@ -96,6 +100,8 @@ carrick_wire::mistakes! {
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A program begins with a long string, and its stack counts as if that were a short one.
     LongStringsAreOnePage => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A new program's stack is counted without the pointers to its strings. So with many arguments it has more than its limit from the start.
+    PointersTakeNoPages => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
     /// The addresses that we keep free below a stack count too. On Linux nothing is mapped there.
     WhatIsKeptFreeCounts => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
     /// A mapping takes the place of another one, and both count.
@@ -106,6 +112,11 @@ carrick_wire::mistakes! {
     ASmallerHeapIsNewData => ["carrick-ladder a_limit_stops_no_stack_and_no_smaller_heap" says "how the parent ended"];
     /// A program becomes another one, which has more memory than its limits allow.
     ANewProgramMayHaveAnything => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
+    /// `execve` brings all of a new program, and only then sees that its process may not have so much. Until it has given that back, others
+    /// may find no memory.
+    ItIsBroughtAllTheSame => ["carrick-ladder a_program_that_is_too_large_takes_nothing" says "frames, however often AddressSpace refuses it"];
+    /// A program's limits count what is in its own file, and not who loads it.
+    NobodyCountsTheInterpreter => ["carrick-guest-linux chain::tests::an_interpreter_counts_for_the_limits" says "while a page is missing"];
     /// Pages that a program could only read can be written from now on, and nobody counts them.
     OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
 }

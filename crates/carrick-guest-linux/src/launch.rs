@@ -6,7 +6,7 @@ use crate::{
     Brought, LinuxRegs, Start,
     chain::{Chain, Given, NotRun, look_up},
     linux::LinuxThread,
-    load::{Loader, Steps},
+    load::{Loader, Steps, first_stack},
     paths::{Last, Path, Place, WalkEnd, walk},
 };
 use carrick_arch::Arch;
@@ -54,7 +54,9 @@ where
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
     let space = by.cx.space.share();
-    chain.enter(&space, by, given.told, path.text(), &mut rest)
+    let program = chain.program()?;
+    let stack = first_stack(by.cx, given.told, path.text(), &program)?;
+    chain.enter(&space, by, &stack, &mut rest)
 }
 /// Where a path in a launch leads, and the path. It may be in parts.
 ///

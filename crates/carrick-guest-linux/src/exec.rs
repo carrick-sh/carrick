@@ -38,14 +38,16 @@ use crate::{
     chain::{Chain, Given, NotRun, look_up},
     files::close_for_exec,
     linux::{Early, LinuxThread},
-    load::{Loader, Steps},
-    memory::{self, Most},
+    load::{Loader, Steps, first_stack},
+    memory::Most,
     paths::{Path, Place, path_of, walk_end},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_files::Node;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BEHIND, Errno, LONGEST_PATH, Limit, Resource, ThreadName, Told};
+use carrick_linux_abi::{
+    BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Told,
+};
 use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
@@ -123,17 +125,7 @@ where
     if wrong!(ClosesTooEarly) {
         close_for_exec(by.cx, me)?
     }
-    let mut strings = Again::new(&lists, given.told);
-    new_program(&mut by, me, &from, file, path.text(), given, &mut strings)
-}
-/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
-fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
-    let most = Most::for_the_caller(cx, me);
-    if memory::fits(new, &mut cx.at, &cx.me, most)? {
-        Ok(())
-    } else {
-        Err(Errno::ENOMEM.into())
-    }
+    new_program(&mut by, me, &from, file, path.text(), given, &lists)
 }
 fn file_at<S: Sys>(
     by: &mut Steps<'_, '_, S>,
@@ -144,7 +136,8 @@ fn file_at<S: Sys>(
     let file = look_up(by, from.clone(), path);
     file.map_err(|why| walk_end(by.cx, me, why))
 }
-/// All of the new program, in a space that nobody runs in yet.
+/// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
+/// all.
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
@@ -152,26 +145,65 @@ fn new_program<S: Sys>(
     file: Node<S>,
     path: &CStr,
     mut given: Given,
-    strings: &mut Again<'_>,
+    lists: &Lists,
 ) -> Result<New<S>, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    // The caller's own strings. A script puts others before them, and then `given` counts those too.
+    let own = given.told;
     // It's large, and each `?` would have another copy of it on the kernel's stack.
     let chain = match Chain::of(by, from, file, path, &mut given) {
         Ok(chain) => chain,
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
-    strings.leaves_out(chain.takes_away());
     if wrong!(ANameComesTooEarly) {
         me.about().is_called(&mut by.cx.at, chain.name)
     }
-    let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
-    let start = chain.enter(&space, by, given.told, path, strings);
-    let start = start.map_err(|why| not_entered(by.cx, why))?;
-    fits(by.cx, me, &space)?;
+    let program = chain.program().map_err(not_started)?;
+    let stack = first_stack(by.cx, given.told, path, &program).map_err(not_started)?;
+    let asked = fits(by.cx, me, &chain, &stack);
+    if wrong!(ItIsBroughtAllTheSame) {
+        let _too_early = bring(by, &chain, &stack, lists, own)?;
+    }
+    asked?;
+    let (space, start) = bring(by, &chain, &stack, lists, own)?;
     let name = chain.name;
     Ok(New { space, start, name })
+}
+/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
+fn fits<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    chain: &Chain<S>,
+    stack: &FirstStack<'_>,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let all = chain.will_have(stack).map_err(not_started)?;
+    if all.may_begin(Most::for_the_caller(cx, me)) {
+        Ok(())
+    } else {
+        Err(Errno::ENOMEM.into())
+    }
+}
+fn bring<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    chain: &Chain<S>,
+    stack: &FirstStack<'_>,
+    lists: &Lists,
+    told: Told,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let mut strings = Again::new(lists, told);
+    strings.leaves_out(chain.takes_away());
+    let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
+    let start = chain.enter(&space, by, stack, &mut strings);
+    let start = start.map_err(|why| not_entered(by.cx, why))?;
+    Ok((space, start))
 }
 fn not_run<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NotRun) -> Early {
     match why {
