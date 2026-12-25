@@ -1,0 +1,35 @@
+{
+  "program": "after_echild",
+  "arch": "aarch64",
+  "program_sha256": "f2d97e220b61484bb57d8bc98b0864cae485e1bd9aad253d9fd1c7a81e5fb36f",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 382,
+  "stdout_sha256": "9bfec2af1412649564b025d3d9f352ae20726986e2141ffd969ce4638b5a3028",
+  "stdout": "its parent ends with SIGCHLD\n  a wait for it, and nobody is there -10\n  these wait 1\n      17\n  these wait, once it has been ignored 0\n  these wait, once the last child has gone 0\nits parent ends without a signal\n  a wait for it 1\n  a wait for it, and nobody is there -10\n  these wait 1\n      17\n  these wait, once it has been ignored 0\n  these wait, once the last child has gone 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bf2cc4db8855433946e4802e949d07c1f15634bf7ac69c9486c5c21ec85861f2",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      124,
+      129,
+      134,
+      135,
+      136,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
