@@ -30,6 +30,8 @@ carrick_wire::mistakes! {
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];
+    /// `FIONREAD` says that nothing of an input is there, however much is.
+    AnInputIsNeverCounted => ["carrick-ladder a_program_counts_its_input" says "how often it asks for bytes"];
     /// `ioctl` with `FIONBIO` sets `O_NONBLOCK`, and clears what else `F_SETFL` has set.
     FionbioForgetsTheRest => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "waits no more, and still appends"];
     /// The host has input for a program, and the program gets the null device.

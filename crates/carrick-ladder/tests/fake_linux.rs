@@ -2526,6 +2526,58 @@ fn a_program_reads_its_input() {
         stop(host)
     })
 }
+const IOCTL: u64 = 16;
+impl Family {
+    /// `FIONREAD` in ioctl(2): so many bytes are there.
+    fn counts(&mut self, fd: u32, there: u32) {
+        const FIONREAD: u64 = 0x541b;
+        const TO: u64 = OWN + 0x80;
+        let to = u32::try_from(TO).expect("half a register");
+        // The number is an `int`, and what is behind it stays.
+        self.0.push(Step::Store(TO, u64::MAX));
+        self.asks([IOCTL, with_a_third(fd, to), FIONREAD], ().into());
+        self.finds_at(TO, u64::from(there) | u64::MAX << 32)
+    }
+}
+/// A program asks how much of its input is there, before it makes a buffer for it. If there is nothing, the host hears that somebody
+/// wants bytes, or whoever asks until there are some would do so for ever. To ask takes nothing away.
+#[test]
+fn a_program_counts_its_input() {
+    const TO: u64 = OWN + 0x100;
+    let mut all = Family::new();
+    let begins = all.here();
+    // While a CPU is held, it hears no answer. So the first read waits until the stream is open.
+    all.moves(READ, [0, 100], TO, bytes(1));
+    all.counts(0, 0);
+    all.comes_to(FIRST);
+    all.counts(0, 8);
+    all.moves(READ, [0, 3], TO, bytes(3));
+    all.counts(0, 5);
+    all.asks([IOCTL, 0, 0x541b], Errno::EFAULT.into());
+    all.moves(READ, [0, 100], TO, bytes(5));
+    all.counts(0, 0);
+    all.comes_to(SECOND);
+    all.counts(0, 0);
+    all.moves(READ, [0, 100], TO, bytes(0));
+    all.ends();
+    alone("a_program_counts_its_input", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program(&all.0, begins.0));
+        let recv = slow.keep_the_recv(&mut host);
+        host.hold(FIRST);
+        host.hold(SECOND);
+        host.brings(recv, b"1");
+        for (at, some) in [(FIRST, &b"12345678"[..]), (SECOND, b"")] {
+            let recv = slow.keep_the_recv(&mut host);
+            only_one_is_at(&host, at);
+            host.brings(recv, some);
+            host.let_go(at)
+        }
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)], "how it ended");
+        stop(host)
+    })
+}
 /// The host doesn't open the input that it has offered. That is an error each time, and never the end. It isn't EPIPE either, which
 /// comes with a signal.
 #[test]
@@ -2534,7 +2586,8 @@ fn an_input_that_the_host_refuses() {
     let begins = all.here();
     for _ in 0..2 {
         all.moves(READ, [0, 100], OWN, Errno::EIO.into());
-        all.polls(0, IN, ERR)
+        all.polls(0, IN, ERR);
+        all.counts(0, 0)
     }
     all.ends();
     alone("an_input_that_the_host_refuses", || {

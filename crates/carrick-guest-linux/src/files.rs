@@ -12,7 +12,7 @@ use crate::{
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
-use carrick_kernel::{Cx, Stream, StreamEnd};
+use carrick_kernel::{Cx, Found, Stream, StreamEnd};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
     Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
@@ -472,14 +472,24 @@ pub(crate) fn ioctl<S: Sys>(
                 What::Null(_) | What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }
+                What::Input(from) => count_of(from.look_for_bytes(&mut cx.at)),
                 // How much of its output nobody has taken yet.
-                What::Input(_) | What::Output(_) => return Err(Early::Unwritten),
+                What::Output(_) => return Err(Early::Unwritten),
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
         Control::Another => return Err(Early::Unwritten),
     }
     Ok(())
+}
+/// `FIONREAD` of an input: what a `read` would get at once. At the end that is nothing, and so it is if the input has broken. A `read`
+/// says which of the two it is.
+fn count_of(input: Found) -> ControlNumber {
+    let count = match input {
+        Found::Bytes { count, .. } if !wrong!(AnInputIsNeverCounted) => count,
+        Found::Bytes { .. } | Found::Nothing | Found::Over | Found::Broken(_) => 0,
+    };
+    ControlNumber::new(count.into())
 }
 arguments! {
     pub(crate) struct Fadvise64Args {

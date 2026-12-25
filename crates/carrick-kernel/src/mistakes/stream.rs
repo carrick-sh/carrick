@@ -146,5 +146,7 @@ carrick_wire::mistakes! {
     NothingComesAfterTheClose => ["carrick-ladder either_cpu_hears_last_of_an_input"
         says "SLOT: an answer came after that of the `Close`"];
     /// `poll` finds nothing in an input, and nobody asks the host for some. So it never finds anything.
-    ALookAsksForNothing => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
+    ALookAsksForNothing => [
+        "carrick-ladder a_program_reads_its_input" says "how often it asks for bytes",
+        "carrick-ladder a_program_counts_its_input" says "how often it asks for bytes"];
 }
