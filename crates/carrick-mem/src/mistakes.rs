@@ -68,6 +68,15 @@ carrick_wire::mistakes! {
     /// A CPU has given all back, and there was no frame. Whoever waits for one doesn't hear of that.
     NobodySaysThatAllIsBack => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
         says "nothing is on its way that it could wait for"];
+    /// A program is refused a page, and ends of it. Before it has a CPU again, the next one in line is refused too, and one of the two
+    /// would have been enough.
+    NobodyWaitsForItsEnd => ["carrick-ladder one_program_ends_where_one_is_enough"
+        says "left: Some((2, Ended(End { how: OutOfMemory"];
+    /// A program that was refused a page has gone, with all its memory, and nobody says so. Whoever comes after it waits for ever.
+    NobodySaysThatItsGone => ["carrick-ladder one_ends_after_the_other" says "left: Some((2, Loaded))"];
+    /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
+    WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
+        says "PAGE: a program that ends for want of memory asks for more"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.

@@ -37,6 +37,8 @@ pub struct Thread<S: Sys> {
     pub(crate) space: S::Ptr<Space<S>>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
     pub(crate) wants_memory: S::U64,
+    /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
+    pub(crate) has_fault: S::U64,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -104,6 +106,7 @@ impl<S: Sys> Thread<S> {
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
             wants_memory: S::U64::new(0),
+            has_fault: S::U64::new(0),
             errand: Errand::new(),
         }
     }
@@ -369,6 +372,10 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "a CPU runs a program, and has another space than the program's",
             );
             S::memory().frames.check_all_is_back();
+            check(
+                !self.space.is_ending(),
+                "PAGE: a program goes on, and it was refused a page",
+            );
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
             let trap = S::A::enter_user(self.regs);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
@@ -420,7 +427,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
-                match self.space.resolve(&mut self.at, &self.me, va, access) {
+                self.thread.has_fault.store(1, Relaxed);
+                let done = self.space.resolve(&mut self.at, &self.me, va, access);
+                self.thread.has_fault.store(0, Relaxed);
+                match done {
                     Ok(()) => {}
                     Err(AccessError::Fault { .. }) => {
                         if !wrong!(FaultEndsNobody) {
@@ -440,7 +450,10 @@ impl<'a, S: Sys> Cx<'a, S> {
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);
                         }
-                        process.end(&mut self.at, Kill::OutOfMemory)
+                        process.end(&mut self.at, Kill::OutOfMemory);
+                        if wrong!(AnEndTakesMemory) {
+                            drop(S::memory().frames.take(&mut self.at))
+                        }
                     }
                 }
             }

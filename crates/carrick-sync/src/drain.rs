@@ -106,6 +106,10 @@ impl DrainList {
     pub fn at_the_end(&self, then: AtTheEnd) -> bool {
         self.at_the_end.replace(Some(then)).is_none()
     }
+    /// For an errand that adds none: is it the last one? Then the caller does what was to come at the end, and nobody else will.
+    pub fn is_the_end(&self) -> bool {
+        self.errands.is_empty() && self.at_the_end.take().is_some()
+    }
     /// Runs until the list is empty, with whatever the errands add to it. False if it was empty
     /// already.
     pub fn run(&self, at: &mut At<'_, Drain>) -> bool {

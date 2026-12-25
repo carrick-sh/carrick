@@ -8,7 +8,7 @@ use carrick_arch::{Arch, CpuId, Gpa};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Memory, Sys};
+use carrick_mem::{Memory, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers,
     Top, Word,
@@ -231,11 +231,13 @@ impl Sys for OneEach {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>) -> R) -> Option<R> {
+    fn with_me<R>(
+        f: impl FnOnce(&Current<'_, OneEach>, Option<&Space<OneEach>>) -> R,
+    ) -> Option<R> {
         // SAFETY: `runs` got it from this CPU's thread, for ever.
         let word: &'static _ = unsafe { here().word.load(Relaxed).as_ref()? };
         // SAFETY: the same thread is running.
-        Some(f(&unsafe { Current::new(word) }))
+        Some(f(&unsafe { Current::new(word) }, None))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {

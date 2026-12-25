@@ -8,7 +8,7 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Host, Step, total},
+    fake_cpu::{FakeCpu, Host, Step, stops_at, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         Dice, EXITED, HERE, HOUR, KILLED, LEAVE, PAGE, Part, SLEEPER, Sleeper, Slow, THERE,
@@ -21,7 +21,7 @@ use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, File, FromAnyArg, LINUX, OpenFlag,
     OpenFlags, Pid, Resource, Signal, Umask, X86_64,
 };
-use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
 use std::{
@@ -50,6 +50,9 @@ const TAKE: u64 = 1;
 const GIVE: u64 = 2;
 /// Takes it, and ends.
 const TAKE_AWAY: u64 = 3;
+/// It leaves this many frames and no piece of this size. Then it drops one, and stops at [`HAS_DROPPED`] before that has come back.
+const DROP_ONE: u64 = 4;
+const HAS_DROPPED: u64 = Host::WOKEN + 64;
 const RAM: u64 = 64 << 20;
 
 impl<S: Sys> Pooled for Thread<S> {
@@ -98,6 +101,20 @@ where
                 if call == TAKE_AWAY {
                     end(cx)
                 }
+            }
+            [DROP_ONE, frames, size] => {
+                let size = size as usize;
+                let piece = Bytes::<S>::new(&mut cx.at, &[0; PAGE][..64 << size]);
+                let mut all = Hoard::new(&mut cx.at, RAM);
+                all.leave(
+                    &mut cx.at,
+                    Free::SideBySide(frames as usize),
+                    None,
+                    Some((size, 0)),
+                );
+                *hoard = Some(all);
+                drop(piece.expect("room"));
+                stops_at(HAS_DROPPED)
             }
             [GIVE, ..] => {
                 let all = hoard.take().expect("it has taken it");
@@ -1755,12 +1772,22 @@ fn a_pipe_says_that_a_child_is_another_program() {
 /// sleeps, and if it had kept the program's space, that memory would never come back.
 ///
 /// Whoever wakes the program wants to wake its old CPU, and stops just before that. A brother ends meanwhile, and so another CPU
-/// takes the program.
+/// takes the program. The brother has its CPU before the program is there, or it could take the one where the program slept.
+///
+/// It counts while the parent is still held there. Afterwards somebody else may come to that CPU, the parent or a thread of the kernel's
+/// own, and then the space goes.
 #[test]
 fn an_idle_cpu_keeps_no_space() {
+    const THIRD: u64 = SECOND + 8;
+    /// So many pages the program has for itself, there.
+    const PAGES: u32 = 16;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
     let (word, there) = (OWN + 16, [3, 4]);
     let mut all = Family::new();
     let sleeper = all.here();
+    let steps = (0..PAGES).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+    all.0.extend(steps);
     all.moves(READ, [there[0], 8], word, bytes(8));
     all.ends();
     let brother = all.here();
@@ -1768,26 +1795,33 @@ fn an_idle_cpu_keeps_no_space() {
     all.ends();
     let begins = all.here();
     all.pipes(OWN, 0, there);
-    all.forks(sleeper, 2);
-    all.forks(brother, 3);
+    all.maps([PLACE, PAGES * LEN], 3, 0, true);
+    all.forks(brother, 2);
+    all.comes_to(THIRD);
+    all.forks(sleeper, 3);
     all.comes_to(FIRST);
-    all.moves(WRITE, [there[1], 8], word, bytes(8));
+    all.asks([KILL, 3, SIGKILL], ().into());
     all.waits_for_a_good_one(2);
-    all.waits_for_a_good_one(3);
+    all.waits_for_one_that(3, SIGKILL);
     all.ends();
     let program = file(&[], &all.0, begins.0);
     let payload = linux_files(Features::default(), &[File::unnamed(&program)]);
     alone("an_idle_cpu_keeps_no_space", || {
         let (mut host, mut slow) = (linux_with(3), Slow::new(PAGE));
-        slow.serve(&mut host, |_, _| ());
-        let before = host.out();
-        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        let holds = [FIRST, SECOND, THIRD];
+        holds.into_iter().for_each(|at| host.hold(at));
         launch_as(&mut host, LINUX, 1, [0; 3], &payload);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
+        let has_its_cpu = held.iter().any(|(_, at)| *at == SECOND);
+        assert!(has_its_cpu, "the brother is on a CPU: {held:x?}");
+        host.let_go(THIRD);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
         let wakes = held.iter().find(|(_, at)| *at == FIRST);
-        let (wakes, _) = *wakes.expect("the parent is about to write");
+        let (wakes, _) = *wakes.expect("the parent is about to kill it");
         assert_eq!(held.len(), 2, "only the program sleeps: {held:x?}");
+        let had = host.out().frames;
         host.hold_waker(wakes);
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
@@ -1796,12 +1830,269 @@ fn an_idle_cpu_keeps_no_space() {
         assert!(waits, "it's about to wake the program's CPU: {held:x?}");
         host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
+        let has = host.out().frames;
+        assert!(
+            has + u64::from(PAGES) <= had,
+            "an idle CPU keeps a program's space: {had} frames, and then {has}"
+        );
         host.let_go_waker(wakes);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
-        assert_eq!(host.out(), before, "an idle CPU keeps a program's space");
         stop(host)
     })
+}
+/// What the parent does once its child has been refused a page and hasn't heard it yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    /// It wants some pages, fewer than the child has.
+    Wants,
+    /// It kills the child, and then wants some pages.
+    Kills,
+    /// It ends, and so its container does.
+    Ends,
+    /// It wants more than there is, and so does its last child, which is in line before it.
+    WantsAll,
+}
+/// Memory is full, and a child wants one page more. Only the parent's CPU has something on its way, so the child waits for that. The
+/// parent goes on, and its CPU finds nothing for the child. So the child is refused, and ends of it. But it needs a CPU to end, and there
+/// is none: its own has been woken, and doesn't come, as if a program there computed for ever. Meanwhile the parent goes on.
+///
+/// The parent stops in the middle of a wait for its first child, when that one's remains are gone. No frame comes back with those.
+fn beside_a_refused_child(name: &str, then: Then) {
+    /// The parent is in the middle of its wait, and the child is about to fill memory.
+    const IN_THE_MIDDLE: u64 = FIRST;
+    const FILLS: u64 = SECOND;
+    /// Its first child ends while the parent is held here, and the host's last answer comes. A CPU that has heard anything lets
+    /// others go first, so that mustn't be in the middle of the wait.
+    const BEGINS: u64 = SECOND + 8;
+    const WORD: u64 = BEGINS + 8;
+    /// So many frames there are for everything, and so many pages a program may touch. Those of one are too many.
+    const FRAMES: u64 = 46;
+    const MANY: u32 = 40;
+    const SOME: u32 = 10;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    let touches = |all: &mut Family, pages: Range<u32>| {
+        let steps = pages.map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+        all.0.extend(steps)
+    };
+    let mut all = Family::new();
+    let first = all.here();
+    all.ends();
+    let child = all.here();
+    all.comes_to(FILLS);
+    let last = all.here();
+    touches(&mut all, 0..MANY);
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, MANY * LEN], 3, 0, true);
+    all.forks(first, 2);
+    all.comes_to(BEGINS);
+    all.forks(child, 3);
+    if then == Then::WantsAll {
+        all.forks(last, 4)
+    }
+    // From here on that page is its own, and the wait needs no memory for it.
+    all.0.push(Step::Store(WORD, 0));
+    all.asks([WAIT4, 2, IN_THE_MIDDLE], Pid::new(2).into());
+    if then == Then::Kills {
+        all.asks([KILL, 3, SIGKILL], ().into())
+    }
+    if then != Then::Ends {
+        touches(&mut all, 0..SOME);
+        all.waits_for_one_that(3, SIGKILL)
+    }
+    if then == Then::WantsAll {
+        all.waits_for_one_that(4, SIGKILL);
+        touches(&mut all, SOME..MANY)
+    }
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone(name, || {
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
+        launch(&mut host, 1, [0; 3], &code(&takes));
+        slow.serve(&mut host, |_, _| ());
+        let before = host.out();
+        let holds = [BEGINS, IN_THE_MIDDLE, FILLS];
+        holds.into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 2, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(BEGINS);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let own = held.iter().find(|(_, at)| *at == FILLS);
+        let (own, _) = *own.expect("the child is about to fill memory");
+        assert_eq!(held.len(), 2, "and the parent is there too: {held:x?}");
+        let had = host.out().frames;
+        host.let_go(FILLS);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, IN_THE_MIDDLE);
+        let has = host.out().frames;
+        assert!(
+            has >= had + u64::from(SOME),
+            "the child has it all, and waits: {had} frames, and then {has}"
+        );
+        host.hold_woken(own);
+        host.let_go(IN_THE_MIDDLE);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        assert!(
+            matches!(held[..], [(cpu, _)] if cpu == own),
+            "the child's CPU doesn't come: {held:x?}"
+        );
+        let end = if then == Then::WantsAll {
+            let (how, code) = (How::OutOfMemory, 0);
+            News::Ended(End { how, code })
+        } else {
+            EXITED
+        };
+        assert_eq!(slow.news.last(), Some(&(2, end)), "how the parent ended");
+        host.let_go_woken(own);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.out(), before, "all of its memory is back");
+        launch(&mut host, 3, [0; 3], &code_of_a_gift());
+        slow.serve(&mut host, |_, _| ());
+        stop(host)
+    })
+}
+fn code_of_a_gift() -> Vec<u8> {
+    code(&[Step::Call([GIVE, 0, 0])])
+}
+/// Two programs want a page, and there is none. One of them ends of it, and that's enough for the other.
+#[test]
+fn one_program_ends_where_one_is_enough() {
+    beside_a_refused_child("one_program_ends_where_one_is_enough", Then::Wants)
+}
+/// A page fault gets the last frame, and needs a piece of the heap too. There is no frame to cut one from, so it's refused that. But a
+/// piece has come back meanwhile. It goes on with that, and is refused the next frame that it needs. Which size it needs is the
+/// kernel's own business, so no piece is there of each in turn.
+#[test]
+fn a_refused_program_finds_a_piece() {
+    const PLACE: u32 = 0x1000_0000;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.maps([PLACE, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Load(OWN));
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(PLACE.into(), 1));
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone("a_refused_program_finds_a_piece", || {
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        for (job, size) in (1..).step_by(2).zip(0..SIZES as u64) {
+            [FIRST, SECOND, HAS_DROPPED, THERE]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_as(&mut host, LINUX, job, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            let steps = [
+                Step::Load(THERE + 8),
+                Step::Call([DROP_ONE, 1, size]),
+                Step::Load(THERE),
+                Step::Call([GIVE, 0, 0]),
+            ];
+            launch(&mut host, job + 1, [0; 3], &code(&steps));
+            slow.serve(&mut host, |_, _| ());
+            // Only one CPU hears of that. If it's the program's, it hears of it now, and before the program's next step.
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            places.sort();
+            assert_eq!(places, [SECOND, HAS_DROPPED], "a piece is on its way");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, HAS_DROPPED);
+            let ended = |slow: &Slow| {
+                let news = slow.news.iter().rev().find(|(of, _)| *of == job);
+                matches!(news, Some((_, News::Ended(_))))
+            };
+            assert!(!ended(&slow), "it waits for that");
+            host.let_go(HAS_DROPPED);
+            slow.serve(&mut host, |_, _| ());
+            let (how, code) = (How::OutOfMemory, 0);
+            let end = (job, News::Ended(End { how, code }));
+            assert!(
+                slow.news.contains(&end),
+                "it ends for want of a frame: {:?}",
+                slow.news
+            );
+            only_one_is_at(&host, THERE);
+            host.let_go(THERE);
+            slow.serve(&mut host, |_, _| ());
+        }
+        stop(host)
+    })
+}
+/// With a single CPU, whoever is refused never leaves it before its end. So its memory comes back also if everybody after it computes for
+/// ever, as another child does here.
+#[test]
+fn one_cpu_is_enough_for_an_end() {
+    const FRAMES: u64 = 54;
+    const MANY: u32 = 40;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    let mut all = Family::new();
+    let computes = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let child = all.here();
+    let steps = (0..MANY).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+    all.0.extend(steps);
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, MANY * LEN], 3, 0, true);
+    all.comes_to(SECOND);
+    all.forks(child, 2);
+    all.forks(computes, 3);
+    all.waits_for_one_that(2, SIGKILL);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone("one_cpu_is_enough_for_an_end", || {
+        let (mut host, mut slow) = (with_a_thief(1), Slow::new(PAGE));
+        let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
+        launch(&mut host, 1, [0; 3], &code(&takes));
+        slow.serve(&mut host, |_, _| ());
+        let before = host.out();
+        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 2, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        let had = host.out().frames;
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        let has = host.out().frames;
+        assert!(
+            has < had + u64::from(MANY) / 2,
+            "the refused one's memory isn't back: {had} frames, and then {has}"
+        );
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(2, EXITED)), "how the parent ended");
+        assert_eq!(host.out(), before, "all of its memory is back");
+        launch(&mut host, 3, [0; 3], &code_of_a_gift());
+        slow.serve(&mut host, |_, _| ());
+        stop(host)
+    })
+}
+/// Somebody kills the one that was refused, before it has heard of that.
+#[test]
+fn a_refused_program_is_killed_too() {
+    beside_a_refused_child("a_refused_program_is_killed_too", Then::Kills)
+}
+/// Its container ends then, and nobody waits for the memory.
+#[test]
+fn a_container_ends_beside_a_refused_program() {
+    beside_a_refused_child("a_container_ends_beside_a_refused_program", Then::Ends)
+}
+/// What one leaves isn't enough for the next, so that one ends too, and so on. Each has what the one before it had.
+#[test]
+fn one_ends_after_the_other() {
+    beside_a_refused_child("one_ends_after_the_other", Then::WantsAll)
 }
 /// A pipeline in a machine that is nearly full. The first program has much memory of its own, and becomes another one. That closes
 /// its end of the pipe, so the second one goes on, and needs memory itself. The first one's old pages are still on its CPU's list

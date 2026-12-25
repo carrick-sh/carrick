@@ -10,7 +10,7 @@ use crate::{
     Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Ref, Sys};
+use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{At, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
 use loom::{
@@ -313,10 +313,10 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     fn count(what: Count) {
         count::<Self>(what)
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
-        Some(f(&unsafe { Current::new(me.as_ref()?) }))
+        Some(f(&unsafe { Current::new(me.as_ref()?) }, None))
     }
 }
 

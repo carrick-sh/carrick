@@ -45,8 +45,8 @@ pub trait Sys: Platform {
         true
     }
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
-    /// the machine boots, and then nobody waits.
-    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
+    /// the machine boots, and then nobody waits. With it comes its program's space, if that program ends unless there is memory.
+    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
         None
     }
     /// What the running thread is about from now on, for tests that try each place of that:

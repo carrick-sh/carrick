@@ -1,6 +1,6 @@
 //! Address spaces, and the objects they map.
 use crate::{
-    About, Counted, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Last, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     list::{List, PageSlot, SLOTS, Turn},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
@@ -21,6 +21,8 @@ pub struct Space<S: Sys> {
     /// because they have to live as long as it does.
     root: <S::A as Arch>::Root,
     tables: Locked<Tables<S>, TablesL, S>,
+    /// Behind all that has memory.
+    last: Last<S>,
 }
 /// What is mapped where, and the pages there. No two mappings overlap.
 struct Layout<S: Sys> {
@@ -834,8 +836,17 @@ impl<S: Sys> Space<S> {
             layout: RwMutex::new(Layout::new()),
             tables: Locked::new(Tables::new(table)),
             root,
+            last: Last::new(),
         };
         Ref::new(at, &memory.spaces, space)
+    }
+    /// Its program was refused a page, and ends of it.
+    pub(crate) fn ends(&self) {
+        self.last.ends()
+    }
+    /// Is its program about to end because it was refused a page? Then it asks for no more memory, and never goes on.
+    pub fn is_ending(&self) -> bool {
+        self.last.is_noted()
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks
@@ -1424,7 +1435,7 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::AChangeIsOver) => return Ok(None),
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => {
-                    let took = has.take(at, needs);
+                    let took = has.take(at, self, needs);
                     took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
                 }
             }
@@ -1450,7 +1461,7 @@ impl<S: Sys> Space<S> {
                 Ok(frame) => break frame,
                 Err(NotYet::AChangeIsOver) => stop("nobody changes a right there"),
                 Err(NotYet::Never(why)) => return Err(why),
-                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+                Err(NotYet::Lacks(needs)) => has.take(at, self, needs)?,
             }
         };
         while !S::memory().frames.is_free(frame) {
@@ -1694,7 +1705,12 @@ impl<S: Sys> Supplies<S> {
             && (self.list.is_some() || !needs.list)
             && self.tables.covers(needs.tables)
     }
-    fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
+    fn take<H: MaySleep>(
+        &mut self,
+        at: &mut At<'_, H>,
+        space: &Space<S>,
+        needs: Needs,
+    ) -> Result<(), NoMemory> {
         if needs.page && self.page.is_none() {
             if wrong!(TouchTakesTwoFrames) {
                 drop(S::memory().frames.take(at)?)
@@ -1705,7 +1721,11 @@ impl<S: Sys> Supplies<S> {
             let room = Vacant::new(at);
             #[cfg(carrick_planted)]
             self.may_lose_its_frame(&room);
-            self.room = Some(room?)
+            self.room = Some(room?);
+            // There was no frame for it, and then a piece of the heap came back.
+            if !wrong!(WhoGoesOnStaysNoted) {
+                space.last.goes_on(at)
+            }
         }
         if needs.list && self.list.is_none() {
             let list = S::memory().frames.take(at);
