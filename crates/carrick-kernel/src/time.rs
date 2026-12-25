@@ -18,6 +18,7 @@ pub struct Now {
 /// How the counter becomes a time, as the host has said it.
 #[derive(Clone, Copy)]
 pub(crate) struct Times {
+    /// Bare: how many ticks a second has, and it's never 0.
     pub(crate) hz: NonZeroU64,
     pub(crate) wall_at_zero: WallTime,
 }
