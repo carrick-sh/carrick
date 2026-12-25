@@ -268,7 +268,7 @@ mod tests {
         let must = named("wait4", recorded(ARCH)).expect("it is ours");
         let now = Linux::taken(ARCH).expect("the runner's files are committed");
         let early = SLICES.iter().flat_map(|early| early.cases(ARCH)).copied();
-        let early = named("sysinfo", early).expect("it is ours");
+        let early = named("epoll", early).expect("it is ours");
         [
             record_of(&must, ARCH).expect("its record"),
             early_record_of(&early, ARCH, &now).expect("its record"),
@@ -277,7 +277,7 @@ mod tests {
     /// As GitHub's log has them, with something else around.
     fn log(must: &NativeRecord, early: &NativeRecord) -> String {
         let time = "2026-12-24T15:29:51.3490678Z";
-        let (must, early) = (line("wait4", must), early_line("sysinfo", early));
+        let (must, early) = (line("wait4", must), early_line("epoll", early));
         // It is another folder there.
         let must = must.replace(&records_dir().display().to_string(), "/home/there/native");
         format!("{time} case=maps\n{time} {must}\n{time} {early}\n{time} test early::one ... ok\n")
@@ -310,7 +310,7 @@ mod tests {
         let folder = Folder::new("take").expect("a folder");
         let [must, early] = two();
         let log = log(&must, &early);
-        let files = ["aarch64/wait4.json", "recorded-only/aarch64/sysinfo.json"];
+        let files = ["aarch64/wait4.json", "recorded-only/aarch64/epoll.json"];
         // The second time they are there already, and say the same.
         for _ in 0..2 {
             let taken = take(&log, &folder).expect("both are whole");
@@ -386,7 +386,7 @@ mod tests {
             ("ProgramMismatch", |new| {
                 new.program_sha256 = sha256_hex(b"x")
             }),
-            ("ProgramNameMismatch", |new| new.program = "sysinfo".into()),
+            ("ProgramNameMismatch", |new| new.program = "epoll".into()),
             ("CaseMismatch", |new| new.args = vec!["x".into()]),
         ];
         for (says, change) in changes {
@@ -411,11 +411,11 @@ mod tests {
             ("aarch64/wait4.json", "aarch64/...json", "no case"),
             ("aarch64/wait4.json", "aarch64/new.json", "no case"),
             ("aarch64/wait4.json", "x86_64/wait4.json", "ArchMismatch"),
-            ("aarch64 sysinfo", "aarch64 ../sysinfo", "no case"),
-            ("aarch64 sysinfo", "aarch64 /etc/sysinfo", "no case"),
-            ("aarch64 sysinfo", "aarch64 wait4", "no case"),
-            ("aarch64 sysinfo", "riscv64 sysinfo", "no CPU"),
-            ("aarch64 sysinfo {", "aarch64 sysinfo", "cut off"),
+            ("aarch64 epoll", "aarch64 ../epoll", "no case"),
+            ("aarch64 epoll", "aarch64 /etc/epoll", "no case"),
+            ("aarch64 epoll", "aarch64 wait4", "no case"),
+            ("aarch64 epoll", "riscv64 epoll", "no CPU"),
+            ("aarch64 epoll {", "aarch64 epoll", "cut off"),
             ("\"refused\":{", "\"refused\":", "Json"),
         ] {
             let other = log.replace(from, to);
@@ -434,7 +434,7 @@ mod tests {
             "aarch64/wait4.json",
             "recorded-only",
             "recorded-only/aarch64",
-            "recorded-only/aarch64/sysinfo.json",
+            "recorded-only/aarch64/epoll.json",
         ] {
             let folder = Folder::new("take").expect("a folder");
             let link = folder.join(link);
@@ -457,10 +457,10 @@ mod tests {
     fn all_are_written_or_none() {
         let folder = Folder::new("take").expect("a folder");
         let [must, early] = two();
-        let taken = folder.join("recorded-only/aarch64/sysinfo.json.new");
+        let taken = folder.join("recorded-only/aarch64/epoll.json.new");
         fs::create_dir_all(taken.parent().expect("a folder")).expect("a folder");
         fs::write(&taken, "somebody else's").expect("a file");
-        refused(&log(&must, &early), &folder, "sysinfo.json.new");
+        refused(&log(&must, &early), &folder, "epoll.json.new");
     }
 
     #[test]
@@ -471,7 +471,7 @@ mod tests {
         let fine = |c: char| c == '\n' || (!c.is_control() && c != '\u{202e}');
         let mut new = must.clone();
         new.program = evil.into();
-        let other_name = log(&must, &early).replace("aarch64 sysinfo", &format!("aarch64 {evil}"));
+        let other_name = log(&must, &early).replace("aarch64 epoll", &format!("aarch64 {evil}"));
         for log in [log(&new, &early), other_name] {
             let why = shown(&take(&log, &folder).expect_err("it isn't ours"));
             assert!(why.contains("title"), "{why:?}");

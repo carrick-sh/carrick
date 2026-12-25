@@ -58,6 +58,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Setuid,
     Call::Setgid,
     Call::SchedGetaffinity,
+    Call::Sysinfo,
     Call::ClockGettime,
     Call::ClockGetres,
     Call::Gettimeofday,
@@ -341,6 +342,7 @@ pub const MANUALS: &[Spec] = &[
     linux("rt_sigprocmask"),
     linux("sched_getaffinity"),
     linux("sigaltstack"),
+    linux("sysinfo"),
     linux("users"),
     linux("wait4"),
 ];
@@ -929,6 +931,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("rt_sigprocmask"),
     Case::plain("sched_getaffinity"),
     Case::plain("sigaltstack"),
+    Case::plain("sysinfo"),
     Case::plain("users"),
     Case::plain("wait4"),
     Case {

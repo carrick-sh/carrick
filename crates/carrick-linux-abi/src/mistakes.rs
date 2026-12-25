@@ -156,4 +156,8 @@ carrick_wire::mistakes! {
     /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
     /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
     TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
+    /// A machine that has just started says that it's up for 0 seconds.
+    ASecondCountsOnceItIsOver => [
+        "carrick-linux-abi a_machine_says_what_it_is" says "how long it's up",
+        "carrick-ladder a_program_hears_what_its_machine_has" says "how long it's up"];
 }

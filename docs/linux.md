@@ -118,6 +118,7 @@ These work:
 | `setuid` | both | Only to 0, and that changes nothing. ENOSYS for any other user. The number 2^32 - 1 is no user, and EINVAL |
 | `setgid` | both | The same for the group |
 | `sched_getaffinity` | both | All of it. Every thread may use each CPU that the machine has, and that is at most 64. So the answer is always 8 bytes |
+| `sysinfo` | both | How long the machine is up, how much memory it has, how much of that is free, and how many processes there are. The rest is 0: see "Different for now" |
 | `clock_gettime` | both | Every clock but those that say how long a process or a thread has worked: ENOSYS. The clocks for a device are EINVAL, because there is none |
 | `clock_getres` | both | The same |
 | `gettimeofday` | both | All of it. For the time zone it says 0 minutes west and no summer time. On Linux that is a setting of the machine, and usually the same |
@@ -143,7 +144,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `statx`, `sysinfo`
+- On both CPUs: `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `statx`
 - Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
@@ -335,6 +336,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How much CPU time a process may use** | A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up |
 | **Every program is root, and stays root** | `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user |
+| **What `sysinfo` says when several containers share a machine** | It speaks of the whole machine, and so does Linux's in a container. So each container hears of all the memory and of everybody's processes, and what the others take is missing from what is free. The memory is what the machine was given, without what its kernel needs from the start. The load, the shared memory and the buffers are always 0, because nobody counts them yet, and there is no swap. Linux counts each thread, and here a process has only one. It also counts a process that has ended until its parent has waited for it, and nobody here does |
 | **`rseq`** | A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |

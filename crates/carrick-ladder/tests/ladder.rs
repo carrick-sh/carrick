@@ -546,7 +546,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::ClockGetres
         | Call::Gettimeofday
         | Call::Time
-        | Call::SchedGetaffinity => {
+        | Call::SchedGetaffinity
+        | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -600,7 +601,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Ioctl
         | Call::Mremap
         | Call::Madvise
-        | Call::Sysinfo
         | Call::Unknown(_) => false,
     }
 }
