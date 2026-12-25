@@ -7,6 +7,7 @@
 use crate::{early, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -334,6 +335,7 @@ pub const MANUALS: &[Spec] = &[
     linux("mprotect"),
     linux("openat"),
     linux("prlimit64"),
+    linux("reads_input"),
     linux("robust_list"),
     linux("rt_sigaction"),
     linux("rt_sigprocmask"),
@@ -442,7 +444,29 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    pub input: Input,
     pub form: Form,
+}
+/// What a program finds on its descriptor 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Input {
+    /// The null device.
+    #[default]
+    Nothing,
+    /// So many bytes through a pipe, and then the end. Each byte is its place modulo 251, which is a prime. So one that is lost,
+    /// doubled or moved shows, also if a whole page or a whole ring is.
+    Counted(u32),
+}
+impl Input {
+    pub fn bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Input::Nothing => None,
+            Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
+        }
+    }
+    pub(crate) fn is_nothing(&self) -> bool {
+        *self == Input::Nothing
+    }
 }
 impl Case {
     /// Without arguments or an environment.
@@ -453,6 +477,7 @@ impl Case {
             args: &[],
             env: &[],
             brings: &[],
+            input: Input::Nothing,
             form: Form::First,
         }
     }
@@ -467,7 +492,7 @@ impl Case {
     /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few. Whether the
     /// child has become the program makes no difference.
     pub fn recorded_as(&self) -> Case {
-        let how = |case: &Case| (case.program, case.args, case.env);
+        let how = |case: &Case| (case.program, case.args, case.env, case.input);
         let mut own = OTHERWISE_IN_A_CHILD.iter();
         let own = own.find(|own| self.form != Form::First && how(own) == how(self));
         own.copied().unwrap_or(self.as_a(Form::First))
@@ -906,6 +931,10 @@ const SLICE_2: &[Case] = &[
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
+    },
+    Case {
+        input: Input::Counted(200_000),
+        ..Case::plain("reads_input")
     },
     Case::plain("robust_list"),
     Case {

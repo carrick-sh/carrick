@@ -4,15 +4,15 @@
 //! |---|---|---|
 //! | loading | `Loaded` at the process's gate | `Loaded` |
 //! | running | the last process of its container to leave | |
-//! | emptying | `Taken` on each of its streams: every byte that was written | |
+//! | emptying | `LetGo` on its input, and `Taken` on each output: every byte that was written | |
 //! | reporting | the one slot for reports | `Ended`, or why there's no program |
 //!
 //! If there is no program, it's emptying at once. Nothing was written then, but the host has to know each stream
 //! before it hears that the job is over.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Census, Channel, Finding, InFlight, Kernel, Kill, OutGot, OutWant, Outgoing,
-    OwnedSlot, Process, Requests, Stream, ThisCpu,
+    AllIdle, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot, OwnedSlot,
+    Process, Requests, Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
@@ -29,7 +29,7 @@ pub(crate) struct Job<S: Sys> {
     now: Locked<Now<S>, ObjectL, S>,
     program: Node<Members<S>, MembersL, S>,
     everybody: Node<Census<S>, ContainerL, S>,
-    bytes: Node<Outgoing<S>, ObjectL, S>,
+    bytes: Node<Flow<S>, ObjectL, S>,
     report: Node<Reports, ObjectL, S>,
 }
 /// A program's standard input, output and error.
@@ -87,14 +87,16 @@ impl<S: Sys> Job<S> {
         Ref::new(at, kernel.jobs, job)
     }
     /// From here on it tells the host what becomes of the program, or why there is none. Nobody waits for that.
+    ///
+    /// The launch's own hold on the streams ends here, before the job waits for anything. While it lasts, an input looks as if some
+    /// other program still had it, and the job wouldn't wait for its `Close`.
     pub(crate) fn follow(
         this: &Ref<Self>,
         at: &mut At<'_, Top>,
-        stdio: &Stdio<S>,
+        stdio: Stdio<S>,
         started: Result<Ref<Process<S>>, StartError>,
     ) {
-        let channel = |end: &Option<Ref<Stream<S>>>| end.as_ref().map(|end| end.channel().clone());
-        let streams = stdio.each_ref().map(channel);
+        let streams = stdio.map(|end| end.map(|end| end.channel().clone()));
         let process = started.as_ref().ok().cloned();
         this.now.with(at, |now, _| {
             now.streams = streams;
@@ -138,7 +140,7 @@ impl<S: Sys> Job<S> {
             idle.look(&process.container().census, &self.everybody)?
         }
         if let Some(stream) = last {
-            idle.look(&stream.out, &self.bytes)?
+            idle.look(&stream.gate, &self.bytes)?
         }
         idle.look(&self.requests.reports, &self.report)
     }
@@ -174,14 +176,8 @@ impl<S: Sys> Job<S> {
         });
         match next {
             Some(stream) => {
-                let all = if wrong!(WaitsForTheLastEnd) {
-                    u64::MAX
-                } else {
-                    stream.out.with(at, |out, _| out.written())
-                };
-                let all = all.saturating_sub(wrong!(OneByteLess).into());
-                let bytes = &stream.out;
-                bytes.enrol(at, this, |job: &Self| &job.bytes, OutWant::Taken(all))
+                let want = stream.gate.with(at, |flow, _| flow.last_want());
+                (stream.gate).enrol(at, this, |job: &Self| &job.bytes, want)
             }
             None => Job::report(this, at, must(news, "a job is over, and nobody said how")),
         }
@@ -224,17 +220,14 @@ impl<S: Sys> Observer<Census<S>> for Job<S> {
         Job::over(this, at, News::Ended(end))
     }
 }
-impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
+impl<S: Sys> Observer<Flow<S>> for Job<S> {
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: FlowGot) {
         match got {
-            OutGot::Taken => Job::empty_the_next(this, at),
-            OutGot::Turn
-            | OutGot::Full
-            | OutGot::Room(_)
-            | OutGot::Broken(_)
-            | OutGot::ToSend(..)
-            | OutGot::Over(..) => stop("a job only waits until its bytes are gone"),
+            FlowGot::Out(OutGot::Taken) | FlowGot::LetGo => Job::empty_the_next(this, at),
+            FlowGot::Out(_) | FlowGot::ToAsk(_) | FlowGot::In(_) => {
+                stop("a job only waits until its bytes are gone")
+            }
         }
     }
 }

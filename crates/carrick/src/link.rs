@@ -8,7 +8,7 @@
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
     backend::Vm,
-    jobs::{Board, Sent, TAKEN},
+    jobs::{Board, Sent},
     lock,
 };
 use carrick_machine::{
@@ -24,6 +24,7 @@ use std::{
     hint, io,
     num::NonZeroU64,
     ops::Range,
+    os::fd::AsRawFd,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -192,15 +193,13 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Open { stream, offer } => board.open(stream, offer),
-            Request::Close { stream, after } => match board.close(stream, after) {
-                Ok(Some(way)) => {
-                    way.close(reply);
-                    return Ok(());
-                }
-                Ok(None) => Ok(TAKEN),
-                Err(why) => Err(why),
-            },
-            Request::Recv { stream, ring, .. } => wire.bytes(ring).and_then(|_| board.recv(stream)),
+            Request::Close { stream, after } => return board.close(stream, after, reply),
+            Request::Recv {
+                stream,
+                ring,
+                first,
+                room,
+            } => return board.recv(stream, Room::new(ring, first, room, reply)?),
             Request::Send {
                 stream,
                 ring,
@@ -602,6 +601,116 @@ impl Batch {
     }
 }
 
+/// Where bytes for a program may go, and the right to say once how many have come. It's what is free of its ring, and that may go on
+/// where the ring begins.
+pub(crate) struct Room {
+    pieces: [GuestBuf; 2],
+    /// It stands before the reply, so it also goes first if nobody answers.
+    pub only: Option<OnlyOne>,
+    reply: ReplyTo,
+}
+/// An input's `Recv` is out for as long as this is there. It goes before the answer does, because the kernel may ask again at once.
+pub(crate) struct OnlyOne(Arc<AtomicBool>);
+impl OnlyOne {
+    /// `None` if there is one already. Whoever asks after an answer has seen that, and the rings order this too, as for the slots
+    /// that are out.
+    pub fn of(input: &Arc<AtomicBool>) -> Option<OnlyOne> {
+        (!input.swap(true, Relaxed)).then(|| OnlyOne(input.clone()))
+    }
+}
+impl Drop for OnlyOne {
+    fn drop(&mut self) {
+        self.0.store(false, Relaxed)
+    }
+}
+impl Room {
+    /// There is some, and no more than the ring holds, or it would be no request.
+    pub fn new(ring: Span, first: u64, room: u32, reply: ReplyTo) -> Result<Room, Bad> {
+        if let Err(why) = reply.wire.bytes(ring) {
+            let reply = Some(reply);
+            return Err(Bad { why, reply });
+        }
+        let start = ring.piece(first, room.into());
+        let rest = Span {
+            at: ring.at,
+            len: room.saturating_sub(start.len),
+        };
+        let ram = &reply.wire.ram;
+        let pieces = [start, rest].map(|span| GuestBuf {
+            ram: ram.clone(),
+            span,
+        });
+        Ok(Room {
+            pieces,
+            only: None,
+            reply,
+        })
+    }
+    pub fn len(&self) -> usize {
+        let [start, rest] = &self.pieces;
+        (start.len() as usize).saturating_add(rest.len() as usize)
+    }
+    /// As many of these as there is room for, and that's the answer. Says how many. None at all are the end of the stream.
+    ///
+    /// Hold no lock that a CPU's thread may want, or only one that a CPU can want while it calls this: a soft CPU's listener waits
+    /// for the others.
+    pub fn fill(self, bytes: &[u8]) -> usize {
+        let mut left = bytes;
+        for piece in &self.pieces {
+            let (some, more) = left.split_at(left.len().min(piece.len() as usize));
+            if piece.fill([some, &[]]).is_none() {
+                break;
+            }
+            left = if wrong!(OnlyToTheEndOfTheRing) {
+                &[]
+            } else {
+                more
+            }
+        }
+        let count = bytes.len().saturating_sub(left.len());
+        self.answer(Reply {
+            count: count as u64,
+            error: None,
+        });
+        count
+    }
+    /// One read, of what is there, and nobody has an answer yet. Says how many bytes that were. None at all are the end of the file.
+    ///
+    /// Hold no lock, as for [`fill`](Room::fill).
+    pub fn read_from(&self, file: &impl AsRawFd) -> io::Result<usize> {
+        let pieces = self.pieces.each_ref().map(|piece| {
+            let all = piece.all();
+            libc::iovec {
+                iov_base: all.as_ptr().as_ptr().cast(),
+                iov_len: all.len(),
+            }
+        });
+        let come = loop {
+            // SAFETY: both are in RAM, which stays for as long as the pieces do. Nothing makes a reference to its bytes.
+            let come = unsafe { libc::readv(file.as_raw_fd(), pieces.as_ptr(), 2) };
+            match usize::try_from(come).map_err(|_| io::Error::last_os_error()) {
+                Err(why) if why.kind() == io::ErrorKind::Interrupted => {}
+                done => break done?,
+            }
+        };
+        let mut left = come;
+        for piece in &self.pieces {
+            let some = left.min(piece.len() as usize);
+            piece.wrote(some);
+            left = left.saturating_sub(some)
+        }
+        Ok(come)
+    }
+    pub fn answer(self, reply: Reply) {
+        drop(self.only);
+        self.reply.send(reply)
+    }
+    /// For whoever says what is wrong with the request.
+    pub fn into_reply(self) -> ReplyTo {
+        self.reply
+    }
+}
+
 /// The bytes of a request. They are in RAM, which stays for as long as this does.
 pub(crate) struct GuestBuf {
     ram: Arc<GuestRam>,
@@ -634,6 +743,12 @@ impl GuestBuf {
         to.clear();
         self.append_to(to, usize::MAX)?;
         Ok(())
+    }
+    /// So many bytes have come to its start without [`fill`](GuestBuf::fill).
+    fn wrote(&self, len: usize) {
+        if len > 0 && !wrong!(AReadTellsNobody) {
+            self.ram.wrote(self.span.at, len as u64)
+        }
     }
     /// One behind the other from the start, and how many bytes that were. `None` if they don't fit.
     pub fn fill(&self, parts: [&[u8]; 2]) -> Option<u64> {
@@ -806,6 +921,21 @@ pub(crate) mod fake {
             self.written = written;
             self.kernel.0.slot(SlotId(self.slot)).wrote(written)
         }
+        /// Asks us for bytes from number `first` on.
+        pub fn room(&self, first: u64, room: u32) -> Room {
+            let room = Room::new(self.ring, first, room, self.kernel.reply_to(self.slot));
+            room.unwrap_or_else(|bad| panic!("the kernel {}", bad.why))
+        }
+        /// So many bytes from number `first` on.
+        pub fn holds(&self, first: u64, len: usize) -> Vec<u8> {
+            let bytes = (first..).take(len).map(|n| {
+                let mut one = Vec::new();
+                let place = self.kernel.0.bytes(self.ring.piece(n, 1)).unwrap();
+                place.copy_to(&mut one).unwrap();
+                one[0]
+            });
+            bytes.collect()
+        }
         /// Asks us to take what there is from number `first` on.
         pub fn send(&self, first: u64) -> Batch {
             let batch = Batch::new(self.ring, first, self.kernel.reply_to(self.slot));
@@ -818,6 +948,7 @@ mod tests {
     use super::{fake::wire, *};
     use std::{
         array,
+        io::Write,
         sync::{Barrier, atomic::Ordering::SeqCst},
         thread,
     };
@@ -940,5 +1071,36 @@ mod tests {
         there.copy_to(&mut now).unwrap();
         assert!(now.starts_with(&all), "half of it is there");
         assert_eq!(lock(&heard).len(), 0, "nothing was written");
+    }
+
+    /// The same goes for what is read from a file, and nobody hears of a place that has got nothing.
+    #[test]
+    fn whoever_listens_hears_what_is_read() {
+        let kernel = fake::Kernel::new();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let told = heard.clone();
+        let stream = kernel.stream(1, 4096);
+        let ram = kernel.ram().upgrade().unwrap();
+        ram.listen(move |at, len| lock(&told).push((at.0 % 4096, len)));
+        let (reader, mut writer) = io::pipe().unwrap();
+        for (first, len, places) in [
+            (0, 100, &[(0, 100)][..]),
+            (4000, 96, &[(4000, 96)]),
+            (4000, 97, &[(4000, 96), (0, 1)]),
+        ] {
+            let bytes: Vec<u8> = (0..=250).cycle().take(len).collect();
+            writer.write_all(&bytes).unwrap();
+            let room = stream.room(first, 4096);
+            assert_eq!(room.read_from(&reader).unwrap(), len);
+            assert_eq!(stream.holds(first, len), bytes);
+            assert_eq!(
+                std::mem::take(&mut *lock(&heard)),
+                places,
+                "who hears of it"
+            );
+        }
+        drop(writer);
+        assert_eq!(stream.room(0, 1).read_from(&reader).unwrap(), 0);
+        assert_eq!(*lock(&heard), [], "nothing came");
     }
 }

@@ -51,17 +51,18 @@ pub struct Heard {
 }
 
 /// Listens for so long to what `run` starts, which gets the path of the socket. Linux answers ENOSYS to the call `without`. `run` comes back once nobody of the container is there
-/// any more. `end` has to end the container, as in [`Ear::listen`].
+/// any more. The program finds `input` on its descriptor 0, or the null device. `end` has to end the container, as in [`Ear::listen`].
 pub fn while_it_runs<T>(
     most: Duration,
     without: Option<u32>,
+    input: Option<OwnedFd>,
     end: impl Fn() + Send,
     run: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<(T, Heard)> {
     let ear = Ear::new()?;
     let socket = ear.path();
     thread::scope(|scope| {
-        let hears = scope.spawn(|| ear.listen(most, without, end));
+        let hears = scope.spawn(|| ear.listen(most, without, input, end));
         let ran = run(&socket);
         // If `refuses` never called, nobody will any more. This tells the listener, who would wait for the whole time otherwise. If it did
         // call, the socket is gone.
@@ -89,10 +90,16 @@ impl Ear {
     }
     /// Listens until all processes of the container have ended. If that doesn't come, or something goes wrong, `end` has to end
     /// them. Until it has, they wait, and none hears an answer.
-    pub fn listen(self, most: Duration, without: Option<u32>, end: impl Fn()) -> io::Result<Heard> {
+    pub fn listen(
+        self,
+        most: Duration,
+        without: Option<u32>,
+        input: Option<OwnedFd>,
+        end: impl Fn(),
+    ) -> io::Result<Heard> {
         let until = Instant::now() + most;
         let filter = self.filter(until).inspect_err(|_| end())?;
-        let heard = hear(&filter, until, without);
+        let heard = hear(&filter, until, without, input);
         if !matches!(&heard, Ok(heard) if !heard.late) {
             // Without it the program would hear ENOSYS.
             let still = Some(filter).filter(|_| !wrong!(TheListenerLetsGoFirst));
@@ -179,7 +186,12 @@ fn a_descriptor(from: &UnixStream) -> io::Result<OwnedFd> {
 }
 
 /// Lets every call through but this one, and notes its number.
-fn hear(filter: &OwnedFd, until: Instant, without: Option<u32>) -> io::Result<Heard> {
+fn hear(
+    filter: &OwnedFd,
+    until: Instant,
+    without: Option<u32>,
+    mut input: Option<OwnedFd>,
+) -> io::Result<Heard> {
     let mut refused = false;
     let mut calls = BTreeSet::new();
     // The first one is the `execveat` with which `refuses` becomes the program.
@@ -202,6 +214,10 @@ fn hear(filter: &OwnedFd, until: Instant, without: Option<u32>) -> io::Result<He
         }
         let refuse = started && Some(call) == without && !wrong!(NobodyIsRefused);
         started = true;
+        // Nobody else keeps it, so whoever writes into it hears when the program has gone.
+        if let Some(input) = input.take().filter(|_| !wrong!(WhoIsHeardHasNoInput)) {
+            becomes_its_input(filter, heard.id, &input)?
+        }
         let mut answer = libc::seccomp_notif_resp {
             id: heard.id,
             val: 0,
@@ -221,6 +237,19 @@ fn hear(filter: &OwnedFd, until: Instant, without: Option<u32>) -> io::Result<He
         late,
         refused,
     })
+}
+/// Whoever waits with this call finds it on its descriptor 0, and not what was there: seccomp_unotify(2).
+fn becomes_its_input(filter: &OwnedFd, id: u64, input: &OwnedFd) -> io::Result<()> {
+    let mut gives = libc::seccomp_notif_addfd {
+        id,
+        flags: libc::SECCOMP_ADDFD_FLAG_SETFD as u32,
+        srcfd: input.as_raw_fd() as u32,
+        newfd: 0,
+        newfd_flags: 0,
+    };
+    // Whoever was killed meanwhile needs none.
+    tell(filter, libc::SECCOMP_IOCTL_NOTIF_ADDFD, &mut gives)?;
+    Ok(())
 }
 /// `false` if whoever made the call has been killed, or a signal has ended its wait.
 fn tell<T>(filter: &OwnedFd, what: libc::Ioctl, with: &mut T) -> io::Result<bool> {
@@ -273,7 +302,7 @@ mod tests {
         let to = ear.path();
         let sends = thread::spawn(move || send(to, &filter));
         let ended = AtomicU32::new(0);
-        let heard = ear.listen(Duration::from_millis(most), None, || {
+        let heard = ear.listen(Duration::from_millis(most), None, None, || {
             ended.fetch_add(1, Relaxed);
             let mut poll = libc::pollfd {
                 fd: other.as_ref().expect("it stays").as_raw_fd(),
@@ -311,7 +340,7 @@ mod tests {
     #[test]
     fn a_container_that_never_comes_says_why() {
         let why = |run: fn() -> io::Result<()>| {
-            while_it_runs(Duration::from_secs(20), None, || {}, |_| run())
+            while_it_runs(Duration::from_secs(20), None, None, || {}, |_| run())
                 .expect_err("nobody has called")
                 .to_string()
         };
@@ -331,11 +360,11 @@ mod tests {
         let ear = Ear::new().expect("a socket");
         let ended = AtomicU32::new(0);
         let end = || _ = ended.fetch_add(1, Relaxed);
-        ear.listen(Duration::from_millis(50), None, end)
+        ear.listen(Duration::from_millis(50), None, None, end)
             .expect_err("nobody has called");
         let ear = Ear::new().expect("a socket");
         drop(UnixStream::connect(ear.path()).expect("somebody is there"));
-        ear.listen(Duration::from_secs(60), None, end)
+        ear.listen(Duration::from_secs(60), None, None, end)
             .expect_err("nothing was sent");
         assert_eq!(ended.into_inner(), 2);
     }

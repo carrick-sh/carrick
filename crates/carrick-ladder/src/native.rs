@@ -4,7 +4,7 @@ use crate::{
     crash,
     early::{self, Early},
     folder::Folder,
-    programs::{self, Case, ProgramKind, REFUSES, START, Spec, TargetArch},
+    programs::{self, Case, Input, ProgramKind, REFUSES, START, Spec, TargetArch},
 };
 #[cfg(target_os = "linux")]
 use crate::{
@@ -14,6 +14,8 @@ use crate::{
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -55,6 +57,8 @@ pub struct NativeRecord {
     /// The program that it ran itself, and that one's SHA-256.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub brings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Input::is_nothing")]
+    pub input: Input,
     pub kernel: String,
     /// Only for a program of a slice that hasn't begun: how it was run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,8 +237,8 @@ pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
         .join(arch.name())
         .join(format!("{name}.json"))
 }
-/// How a case is run, as its record has it: the arguments, the environment, and what it brings.
-type How = (Vec<String>, Vec<String>, BTreeMap<String, String>);
+/// How a case is run, as its record has it: the arguments, the environment, what it brings, and its input.
+type How = (Vec<String>, Vec<String>, BTreeMap<String, String>, Input);
 fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
     let strings = |all: &[&str]| all.iter().map(|&one| one.to_owned()).collect();
     let mut brings = BTreeMap::new();
@@ -242,7 +246,7 @@ fn how(case: &Case, arch: TargetArch) -> io::Result<How> {
         let (_, bytes) = programs::brought(other, arch)?;
         brings.insert((*other).to_owned(), sha256_hex(&bytes));
     }
-    Ok((strings(case.args), strings(case.env), brings))
+    Ok((strings(case.args), strings(case.env), brings, case.input))
 }
 /// What real Linux said to this very case. A record of another program, or of other arguments, is an error.
 pub fn record_of(case: &Case, arch: TargetArch) -> Result<NativeRecord, RecordError> {
@@ -286,6 +290,7 @@ pub fn record_in(json: &str, case: &Case, arch: TargetArch) -> Result<NativeReco
         record.args.clone(),
         record.env.clone(),
         record.brings.clone(),
+        record.input,
     );
     if ours != its {
         return Err(RecordError::CaseMismatch {
@@ -357,7 +362,7 @@ pub fn record_from_run(
     kernel: String,
     run: &RunDigest,
 ) -> io::Result<NativeRecord> {
-    let (args, env, brings) = how(case, arch)?;
+    let (args, env, brings, input) = how(case, arch)?;
     Ok(NativeRecord {
         program: case.program.to_owned(),
         arch: arch.name().to_owned(),
@@ -365,6 +370,7 @@ pub fn record_from_run(
         args,
         env,
         brings,
+        input,
         kernel,
         taken: None,
         status: run.status,
@@ -524,7 +530,7 @@ pub fn say_now(line: &str) {
 }
 
 /// What the list of a record's refused calls has to rest on now: `programs/refuses.rs`, how often somebody listened, the program, its arguments and its
-/// environment, and what it brings.
+/// environment, what it brings, and its input.
 fn asks(record: &NativeRecord, arch: TargetArch) -> io::Result<String> {
     let refuses = sha256_hex(&programs::committed_bytes(&REFUSES, arch)?);
     let (args, env) = if wrong!(ArgumentsDontCount) {
@@ -541,7 +547,11 @@ fn asks(record: &NativeRecord, arch: TargetArch) -> io::Result<String> {
         env,
         &record.brings,
     );
-    let all = serde_json::to_vec(&all)?;
+    let mut all = serde_json::to_vec(&all)?;
+    // Most have none, and their lists are older than the first one that has.
+    if !record.input.is_nothing() {
+        serde_json::to_writer(&mut all, &record.input)?
+    }
     Ok(sha256_hex(&all))
 }
 /// Has this very program been refused its calls, by the `refuses` that is here? If not, Linux has to be asked again.
@@ -759,8 +769,17 @@ impl Linux {
         arch: TargetArch,
         record: &NativeRecord,
     ) -> Result<Refused, RecordError> {
-        let without =
-            |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
+        let without = |call: u32| {
+            if case.input.is_nothing() {
+                return self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
+            }
+            // Only whoever listens can bring its input: without it the program would always say something else.
+            let (run, heard) = self.run_but(case, Some(call), REFUSED_TIMEOUT)?;
+            if heard.late {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(run)
+        };
         crash::refuse()?;
         let begins = Instant::now();
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
@@ -835,7 +854,13 @@ impl Linux {
 
     /// Once. If it takes longer than `most`, that is an error, and the container is gone.
     pub fn run(&self, case: &Case, most: Duration) -> io::Result<RunDigest> {
-        self.run_by(&[START.name], case, most)
+        // `start` puts the null device where the input is. Without it Docker adds strings of its own to the environment, so no
+        // program with an input may ask for that.
+        let front: &[&str] = match case.input {
+            Input::Nothing => &[START.name],
+            Input::Counted(_) => &[],
+        };
+        self.run_by(front, case, most)
     }
     /// Once, and somebody hears of each call. If it still makes some when nobody listens any more, it is ended.
     #[cfg(target_os = "linux")]
@@ -858,14 +883,17 @@ impl Linux {
         let name = container(case);
         // If it has ended by itself, there is nothing to end.
         let end = || _ = docker(Command::new("docker").args(["kill", &name]));
-        let (run, heard) = listen::while_it_runs(most, without, end, |socket| {
+        // `refuses` puts the null device where Docker would have the input, so it's whoever listens that brings it.
+        let input = case.input.bytes().map(through_a_pipe).transpose()?;
+        let (run, heard) = listen::while_it_runs(most, without, input, end, |socket| {
             let socket = format!(
                 "type=bind,source={},target={}",
                 socket.display(),
                 listen::IN_THE_CONTAINER
             );
             let more = ["--mount", &socket];
-            self.run_in(&name, &more, &[REFUSES.name, "calls"], case, RUN_TIMEOUT)
+            let first = [REFUSES.name, "calls"];
+            self.run_in(&name, &more, &first, case, None, RUN_TIMEOUT)
         })?;
         // When the time is over, it is `end` that kills it.
         let run = if heard.late {
@@ -877,7 +905,8 @@ impl Linux {
     }
     /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
     fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
-        let run = self.run_in(&container(case), &[], first, case, most)?;
+        let input = case.input.bytes();
+        let run = self.run_in(&container(case), &[], first, case, input, most)?;
         unless_killed(case, run)
     }
     fn run_in(
@@ -886,24 +915,30 @@ impl Linux {
         more: &[&str],
         first: &[&str],
         case: &Case,
+        input: Option<Vec<u8>>,
         most: Duration,
     ) -> io::Result<RunDigest> {
+        let interactive = input.as_ref().map(|_| "--interactive");
         let mut create = Command::new("docker");
         create
             .args(["create", "--name", name])
+            .args(interactive)
             .args(&self.create)
             .args(more)
             .arg(&self.image)
-            .arg(format!("/{}", first[0]))
-            .args(&first[1..])
+            .args(first.first().map(|front| format!("/{front}")))
+            .args(first.iter().skip(1))
             .args(case.env)
             .args(case.started());
         // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
         // nothing to stop.
         docker(&mut create)?;
         let mut start = Command::new("docker");
-        start.args(["start", "--attach", name]);
-        let run = watch(start, most);
+        start
+            .args(["start", "--attach"])
+            .args(interactive)
+            .arg(name);
+        let run = watch(start, input, most);
         let state = "{{.State.OOMKilled}} {{.State.Error}}";
         let state = docker(Command::new("docker").args(["inspect", "--format", state, name]));
         // This also ends what still runs.
@@ -1155,16 +1190,32 @@ fn processes() -> io::Result<Vec<Process>> {
     Ok(all)
 }
 
-/// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
+/// If the program ends before it has read everything, nobody takes the rest, and what it says shows whether that's right.
+fn write_beside(mut to: impl Write + Send + 'static, input: Vec<u8>) {
+    thread::spawn(move || _ = to.write_all(&input));
+}
+/// The end of a pipe that these bytes come out of, and then nothing more.
+#[cfg(target_os = "linux")]
+fn through_a_pipe(input: Vec<u8>) -> io::Result<OwnedFd> {
+    let (from, to) = io::pipe()?;
+    write_beside(to, input);
+    Ok(from.into())
+}
+
+/// Runs a command, gives it this input through a pipe, or the null device, and reads both of its outputs. It is an error if that
+/// isn't over after `most`.
 #[cfg(unix)]
-fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
+fn watch(mut command: Command, input: Option<Vec<u8>>, most: Duration) -> io::Result<RunDigest> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some((stdin, input)) = child.stdin.take().zip(input) {
+        write_beside(stdin, input)
+    }
     let stdout = child
         .stdout
         .take()
@@ -1320,7 +1371,8 @@ mod tests {
     fn what_doesnt_end_says_how_busy_the_machine_is() {
         let mut command = Command::new("sleep");
         command.arg("5");
-        let why = watch(command, Duration::from_millis(10)).expect_err("it sleeps for longer");
+        let why =
+            watch(command, None, Duration::from_millis(10)).expect_err("it sleeps for longer");
         assert_eq!(why.kind(), io::ErrorKind::TimedOut);
         let why = why.to_string();
         assert!(why.contains("there is no exit"), "{why}");

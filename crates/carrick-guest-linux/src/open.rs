@@ -349,7 +349,8 @@ fn itself<S: Sys>(
     match file.what() {
         What::Place(node) => Ok(node.clone()),
         What::Null
-        | What::Stream(_)
+        | What::Input(_)
+        | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
         | What::File(..)
