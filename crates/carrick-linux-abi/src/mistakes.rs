@@ -89,13 +89,21 @@ carrick_wire::mistakes! {
     /// A mapping of a file may begin so far behind its start that no file reaches there.
     AFileHasRoomForAnything => ["carrick-linux-abi a_file_ends_before_its_last_place" says "Pages(2) from MapOffset(Pages(2251799813685246))"];
     /// A program asks for flags to be looked at with `MAP_SHARED_VALIDATE`, and nobody does.
-    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9"];
+    ValidateTakesAnything => ["carrick-linux-abi validate_knows_some_flags" says "kind 3 with bit 9",
+        "carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(95)",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
     /// `munmap` and `mprotect` refuse an address with a mark in its top byte, on arm64 too.
     AMarkIsAnAddress => ["carrick-linux-abi only_arm64_has_marks" says "0xff00000000001000 on arm64"];
     /// `MAP_FIXED_NOREPLACE` is taken for `MAP_FIXED`, and replaces what was there.
     NoreplaceReplaces => ["carrick-linux-abi what_the_flags_of_mmap_say" says "where 0x100022 goes"];
     /// `MAP_SHARED_VALIDATE` accepts a flag that it is there to refuse.
     ValidateKnowsAnonymous => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of zeros"];
+    /// Large pages without a file have the kinds that small ones have.
+    LargePagesAreNoFile => ["carrick-linux-abi what_the_flags_of_mmap_say" says "0x3 of large pages",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+    /// A file can be mapped as `MAP_DROPPABLE`, and so can large pages.
+    AFileCanBeDropped => ["carrick-linux-abi what_the_flags_of_mmap_say" says "what 0x8 is",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
     /// `close_range` from 9 to 8 answers 0, as if it had closed something.

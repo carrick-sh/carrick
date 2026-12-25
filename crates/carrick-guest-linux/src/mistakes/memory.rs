@@ -54,8 +54,15 @@ carrick_wire::mistakes! {
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
     /// Large pages without a file may begin near the end of all numbers, as small ones may.
     LargePagesGoOnForEver => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(75)"];
+    /// Nobody has written shared memory, files and large pages that grow downwards. On Linux that's a mistake of the program.
+    AnyMemoryGrows => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 258, 3, 0, Errno(22))",
+        "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
+    /// Memory that is locked may be dropped, or would be once somebody writes that.
+    WhatIsLockedMayGo => ["carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
     /// A process that has all the addresses that it may have hears of that, although the file is what is wrong.
     TheLimitsComeBeforeTheFile => ["carrick-guest-linux memory::tests::a_limit_comes_after_a_files_mistakes" says "anywhere, and at a place"];
+    /// The same with large pages that would end behind the last place of a file.
+    TheLimitsComeBeforeTheOffset => ["carrick-guest-linux memory::tests::a_limit_comes_after_a_files_mistakes" says "Errno(75)"];
     /// Somebody who may never write to a shared file hears that there is no memory.
     ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
     /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.

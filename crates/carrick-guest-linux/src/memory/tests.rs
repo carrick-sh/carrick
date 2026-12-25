@@ -20,11 +20,17 @@ const READ: u32 = 1;
 const WRITE: u32 = 2;
 const SHARED: u32 = 1;
 const PRIVATE: u32 = 2;
+/// Shared, and a flag that nobody knows is a mistake.
+const VALIDATE: u32 = 3;
 const DROPPABLE: u32 = 8;
 const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
+const GROWSDOWN: u32 = 0x100;
+const UNKNOWN: u32 = 0x200;
 const LOCKED: u32 = 0x2000;
 const HUGETLB: u32 = 0x4_0000;
+const SYNC: u32 = 0x8_0000;
+const LARGE: u32 = PRIVATE | ANONYMOUS | HUGETLB;
 const IF_FREE: u32 = 0x10_0000;
 const O_PATH: u32 = 0o10_000_000;
 /// Nothing is there at first.
@@ -44,7 +50,6 @@ fn a_mistake_with_a_file_is_linuxs() {
     const PIPE: u32 = 6;
     const PIPE_TO_WRITE: u32 = 7;
     const MISSING: u32 = 99;
-    const LARGE: u32 = PRIVATE | ANONYMOUS | HUGETLB;
     alone("memory::tests::a_mistake_with_a_file_is_linuxs", || {
         let mut texts = Texts::default();
         let (file, folder) = (texts.at("/numbers"), texts.at("/folder"));
@@ -77,6 +82,43 @@ fn a_mistake_with_a_file_is_linuxs() {
             (0, P, READ, 0, FILE, 0, Errno::EINVAL),
             (0, P, READ, 0, PIPE_TO_WRITE, 0, Errno::EINVAL),
             (0, P, READ, DROPPABLE, FILE, 0, Errno::EINVAL),
+            // And so does a flag that nobody knows, if it asks for that.
+            (0, P, READ, VALIDATE | UNKNOWN, FILE, 0, Errno::EOPNOTSUPP),
+            (0, P, READ, VALIDATE | SYNC, FILE, 0, Errno::EOPNOTSUPP),
+            (0, P, WRITE, VALIDATE | UNKNOWN, FILE, 0, Errno::EOPNOTSUPP),
+            (
+                0,
+                P,
+                READ,
+                VALIDATE | UNKNOWN | GROWSDOWN,
+                FOLDER,
+                0,
+                Errno::EOPNOTSUPP,
+            ),
+            (
+                0,
+                P,
+                READ,
+                VALIDATE | UNKNOWN,
+                PIPE_TO_WRITE,
+                0,
+                Errno::EOPNOTSUPP,
+            ),
+            (0, P, WRITE, VALIDATE, FILE, 0, Errno::EACCES),
+            // After all of these comes that it can't grow downwards.
+            (0, P, READ, PRIVATE | GROWSDOWN, FILE, 0, Errno::EINVAL),
+            (0, P, READ, SHARED | GROWSDOWN, FILE, 0, Errno::EINVAL),
+            (0, P, WRITE, SHARED | GROWSDOWN, FILE, 0, Errno::EACCES),
+            (
+                0,
+                P,
+                READ,
+                PRIVATE | GROWSDOWN,
+                PIPE_TO_WRITE,
+                0,
+                Errno::EACCES,
+            ),
+            (0, P, READ, PRIVATE | GROWSDOWN, FOLDER, 0, Errno::ENODEV),
             // And before that, how far it reaches. Only a file has to end before 2^63.
             (0, 2 * P, READ, PRIVATE, FILE, -1, Errno::EOVERFLOW),
             (0, P, READ, PRIVATE, FILE, -2, Errno::EOVERFLOW),
@@ -155,7 +197,8 @@ fn a_mistake_with_a_file_is_linuxs() {
     })
 }
 
-/// A process has as many addresses as it may have. It still hears first what is wrong with a file, and of the limit only if nothing is.
+/// A process has as many addresses as it may have. It still hears first what is wrong with a file, or with large pages, and of the limit
+/// only if nothing is.
 /// Whatever was at a fixed place stays.
 #[test]
 fn a_limit_comes_after_a_files_mistakes() {
@@ -182,7 +225,12 @@ fn a_limit_comes_after_a_files_mistakes() {
                 (READ, PRIVATE, NULL, 0, Errno::ENODEV),
                 (READ, SHARED, NULL_TO_WRITE, 0, Errno::EACCES),
                 (READ, 0, FILE, 0, Errno::EINVAL),
+                (READ, PRIVATE | GROWSDOWN, FILE, 0, Errno::EINVAL),
+                (READ, VALIDATE | UNKNOWN, FILE, 0, Errno::EOPNOTSUPP),
                 (READ, PRIVATE, FILE, -2, Errno::EOVERFLOW),
+                (READ, LARGE, NULL, -1, Errno::EOVERFLOW),
+                (READ, LARGE | GROWSDOWN, NULL, 0, Errno::EINVAL),
+                (READ, LARGE, NULL, 1, Errno::ENOMEM),
                 (READ, PRIVATE, FILE, 0, Errno::ENOMEM),
                 (READ, SHARED, FILE, 0, Errno::ENOMEM),
             ];
