@@ -556,7 +556,7 @@ fn programs_from_the_manuals() {
                 let name = case.name;
                 assert_eq!(
                     unknown,
-                    programs::does_without(case),
+                    programs::does_without(case, host()),
                     "what {name} does without"
                 )
             }

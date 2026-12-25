@@ -813,17 +813,29 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
     let names = slice_2(arch).map(|case| case.name);
     names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
 }
-/// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
-/// takes the case off here.
-const DOES_WITHOUT: &[(&str, u64)] = &[
+/// Cases that make a call that nobody has written, and say the same without it. And where they do, and how often they make it. Whoever
+/// writes that call takes the case off here.
+const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[
     // `prctl`: `programs/mprotect.rs` has the reason.
-    ("mprotect", 1),
+    ("mprotect", Lacks::Everywhere, 1),
+    // `openat`: they are `ON_ONE` too, and that has the reason. Slice 3 writes it, and takes these off. In a child they say that they
+    // have to be process 1, and end.
+    ("another", Lacks::As(Form::First), 59),
+    ("regroup", Lacks::As(Form::First), 52),
+    ("regroup-ignored", Lacks::As(Form::First), 24),
 ];
-/// How many calls that nobody has written this case can make, and still say what it says on Linux.
-pub fn does_without(case: &Case) -> u64 {
-    let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);
-    its.map_or(0, |(_, calls)| *calls)
+/// How many calls that nobody has written this case makes in its form, and still says what it says on Linux.
+pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
+    let its =
+        |(name, place, _): &&(&str, Lacks, u64)| *name == case.name && place.is_so(arch, case.form);
+    DOES_WITHOUT
+        .iter()
+        .find(its)
+        .map_or(0, |(.., calls)| *calls)
 }
+/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
+/// one CPU it does as soon as they run, and with two it only nearly always does. So `openat` is the one call that they do without.
+pub const ON_ONE: &[&str] = &["another", "regroup", "regroup-ignored"];
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
@@ -837,9 +849,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("strikes", Lacks::As(Form::First)),
     ("targets", Lacks::As(Form::First)),
     ("waits", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("regroup", Lacks::As(Form::First)),
-    ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
@@ -849,7 +858,8 @@ const UNFINISHED: &[(&str, Lacks)] = &[
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups`, `regroup`, `packs`, `strikes` and `targets` do nothing there but say that they have to be process 1.
+/// its own for that. `another`, `groups`, `regroup`, `packs`, `strikes` and `targets` do nothing there but say that they have to be
+/// process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -884,6 +894,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "packs-in-a-child",
         ..Case::plain("packs").in_a_child()
+    },
+    Case {
+        name: "another-in-a-child",
+        ..Case::plain("another").in_a_child()
     },
     Case {
         name: "groups-in-a-child",

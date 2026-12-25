@@ -40,7 +40,7 @@ use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
-    programs::{Case, LINUX, ProgramKind, TargetArch, slice_2},
+    programs::{Case, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2},
     run::{launch, launch_case, status},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
@@ -108,18 +108,15 @@ const AT_NIGHT: &[&str] = &["getrandom"];
 /// would have the only CPU for itself. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
 /// all are there, and they need more memory than [`machine`] has then.
 const ON_TWO: &[&str] = &["exitfork", "init", "kills", "packs", "strikes", "targets"];
-/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
-/// one CPU it does as soon as they run, and with two it only nearly always does.
-const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-/// `orphans` and its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and
+/// `orphans` and its crowd want a word from each child too, and so does `another`. `regroup` waits until its child has one of its own. In `packs` and
 /// `targets` process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers
 /// write, and holds the writing end itself.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
+    "another", "costs-pipe", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
     "sleepers", "targets", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
@@ -501,7 +498,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 52] = [
+const AFTER: [(&str, &[End]); 53] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -509,6 +506,8 @@ const AFTER: [(&str, &[End]); 52] = [
     ("manyfiles", &[exits(0), exits(1)]),
     ("null", &[exits(0)]),
     ("pingpong", &[exits(0), exits(1)]),
+    // Its children say how each of their steps has gone, and 2 is for one that should have gone well.
+    ("another", &[exits(0), exits(1), exits(2)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),

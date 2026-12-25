@@ -1338,7 +1338,7 @@ impl<S: Sys> Children<S> {
                 let (place, mut child) = must(self.loses(pid), NOT_IN_THE_ROW);
                 child.at_its_end = Some(Signal::SIGCHLD);
                 self.puts(place, pid, child);
-                next = Pid::new(pid.get() + 1)
+                next = pid.get().checked_add(1).and_then(Pid::new)
             }
         }
         self.since = self.next
