@@ -113,12 +113,12 @@ const SLICE: [&str; 8] = [
     "prctl",
     // The programs of slice 3 make these, and the table has some in later slices: SLICE3.md, 3.1.
     "stat lstat newfstatat statx access faccessat faccessat2 getdents64 fadvise64 ioctl madvise mremap getuid geteuid \
-     getgid getegid setuid setgid clock_gettime clock_getres sched_getaffinity sysinfo",
+     getgid getegid setuid setgid clock_gettime clock_getres gettimeofday time sched_getaffinity sysinfo",
     // This one too: glibc and dash start programs with it (#4922).
     "vfork",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 10] = [
+const ONLY_X86: [&str; 11] = [
     "access",
     "arch_prctl",
     "dup2",
@@ -128,6 +128,7 @@ const ONLY_X86: [&str; 10] = [
     "pipe",
     "poll",
     "stat",
+    "time",
     "vfork",
 ];
 
@@ -147,7 +148,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (75, 65));
+    assert_eq!((slice.len(), on_arm.len()), (77, 66));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

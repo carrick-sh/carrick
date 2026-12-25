@@ -38,7 +38,7 @@ use carrick::System;
 use carrick_linux_abi::{self as abi, First, LINUX, Payload};
 pub use carrick_linux_abi::{Device, Feature, Features, Gid, MissingNeed, Mode, Uid};
 pub use carrick_wire::WallTime;
-pub use container::Container;
+pub use container::{BadContainer, Container, Settings};
 pub use image::Image;
 pub use pack::{About, Contents, PackError, Packer, Special, TreePath, WritesIt};
 use std::{
@@ -72,8 +72,8 @@ pub struct Program {
     pub args: Vec<CString>,
     /// Each is `NAME=value`.
     pub env: Vec<CString>,
-    /// What it and all its children have of Linux. The default is everything. If one is off, they see a Linux that was built
-    /// without it, and none of them can switch it on again.
+    /// What it and all its children have of Linux. The default is everything but [`Feature::Rseq`]. If one is off, they
+    /// see a Linux that was built without it, and none of them can switch it on again.
     pub features: Features,
     /// What else it and its children can run. There are no images yet, so these files and the program's own are all that
     /// `execve` finds, and only by exactly their path.

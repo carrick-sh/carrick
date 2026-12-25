@@ -11,7 +11,13 @@ use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
 use carrick_linux_abi::{AuxKey, Program as Parsed, Signal, Status};
-use std::{collections::BTreeMap, sync::LazyLock};
+use carrick_wire::Cursor;
+use std::{
+    collections::BTreeMap,
+    sync::LazyLock,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
 
 /// What a program's standard output is, and what comes out there.
 enum Out {
@@ -1662,6 +1668,189 @@ fn linux_fills_a_buffer_with_random_bytes() {
     are_random("Linux", &got.expect("Linux runs it").stdout);
 }
 
+/// It asks what time it is, on the wall and since the counter was 0, and writes out both.
+fn looks_at_the_clocks() -> Case {
+    const CLOCKS: [u64; 2] = [0, 1];
+    const TIME: u64 = 16;
+    let place = |clock| *TAKES + clock * TIME;
+    let ask = |clock| Call {
+        n: host::SYS_CLOCK_GETTIME.into(),
+        fd: clock,
+        at: place(clock),
+        len: 0,
+    };
+    let len = 2 * TIME;
+    let all = [
+        (ask(CLOCKS[0]), 0),
+        (ask(CLOCKS[1]), 0),
+        (write(1, place(0), len), len as i64),
+    ];
+    Case {
+        out: Out::Any(len as usize),
+        ..Case::into_nothing(&all)
+    }
+}
+/// What it has written, and when the host has looked at its own clocks: before that, and after it.
+struct Look {
+    before: (SystemTime, Instant),
+    wall: SystemTime,
+    since_zero: Duration,
+    after: (SystemTime, Instant),
+}
+impl Look {
+    fn new(run: impl Fn(&Case) -> Vec<u8>) -> Look {
+        let now = || (SystemTime::now(), Instant::now());
+        let before = now();
+        let said = run(&looks_at_the_clocks());
+        let after = now();
+        let times: Option<[u64; 4]> = Cursor::new(&said).take();
+        let [secs, nanos, later_secs, later_nanos] = times.expect("two times");
+        let time = |secs, nanos: u64| Duration::new(secs, nanos.try_into().expect("nanoseconds"));
+        Look {
+            before,
+            wall: SystemTime::UNIX_EPOCH + time(secs, nanos),
+            since_zero: time(later_secs, later_nanos),
+            after,
+        }
+    }
+}
+/// The program's time lies between two looks of the host. And twice, so that nobody's clock is too fast or too slow: `clocks` compares
+/// a program's clocks with each other, and wouldn't notice if all of them were.
+fn has_the_hosts_time(who: &str, run: impl Fn(&Case) -> Vec<u8>) {
+    // The two read the wall clock once for each other, when the machine starts. A second is much more than that can be wrong.
+    const ABOUT: Duration = Duration::from_secs(1);
+    let first = Look::new(&run);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it compares two clocks over a time, so time has to pass"
+    )]
+    thread::sleep(Duration::from_millis(100));
+    let second = Look::new(&run);
+    for Look {
+        before,
+        wall,
+        after,
+        ..
+    } in [&first, &second]
+    {
+        assert!(
+            (before.0 - ABOUT..=after.0 + ABOUT).contains(wall),
+            "{who} says {wall:?}, and the host's wall clock says {:?}",
+            after.0
+        );
+    }
+    let its = second.since_zero.checked_sub(first.since_zero);
+    let its = its.unwrap_or_else(|| panic!("{who}'s clock has gone back"));
+    let least = second.before.1 - first.after.1;
+    let most = second.after.1 - first.before.1;
+    assert!(
+        (least.mul_f64(0.99)..=most.mul_f64(1.01)).contains(&its),
+        "{who}'s clock went on by {its:?}, and the host's by {least:?} to {most:?}"
+    );
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_of_linux_has_the_hosts_time() {
+    has_the_hosts_time("Linux", |case| {
+        let got = natively::command(case).output().expect("Linux runs it");
+        assert_eq!(String::from_utf8_lossy(&got.stderr), case.err);
+        got.stdout
+    })
+}
+#[test]
+fn the_wall_clock_is_the_hosts() {
+    carrick::alone(|| {
+        let machine = carrick::machine();
+        has_the_hosts_time("carrick", |case| {
+            let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+            assert_eq!(String::from_utf8_lossy(&got.stderr.bytes), case.err);
+            got.stdout.bytes
+        });
+        carrick::stop(machine);
+    })
+}
+
+/// `CLOCK_MONOTONIC` is 0 when the machine starts, however long the host has been running. So it is for a second machine.
+#[test]
+fn a_machines_clock_begins_with_it() {
+    carrick::alone(|| {
+        for _ in 0..2 {
+            let before = Instant::now();
+            let machine = carrick::machine();
+            let look = Look::new(|case| {
+                let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+                got.stdout.bytes
+            });
+            carrick::stop(machine);
+            let (says, most) = (look.since_zero, look.after.1 - before);
+            // The host's two clocks may differ by a little.
+            assert!(
+                (Duration::from_nanos(1)..=most.mul_f64(1.01)).contains(&says),
+                "it began earlier: it says {says:?}, and the machine is {most:?} old at most"
+            );
+        }
+    })
+}
+
+/// sysinfo(2) says how long the machine is up in whole seconds. That is `CLOCK_BOOTTIME`, and the second that has begun counts.
+fn is_up_as_long_as_its_clock_says(who: &str, run: impl Fn(&Case) -> Vec<u8>) {
+    const BOOTTIME: u64 = 7;
+    const TIME: u64 = 16;
+    const INFO: u64 = 112;
+    let place = |at| *TAKES + at;
+    let time = |at| Call {
+        n: host::SYS_CLOCK_GETTIME.into(),
+        fd: BOOTTIME,
+        at: place(at),
+        len: 0,
+    };
+    let info = Call {
+        n: host::SYS_SYSINFO.into(),
+        fd: place(TIME),
+        at: 0,
+        len: 0,
+    };
+    let len = 2 * TIME + INFO;
+    let said = run(&Case {
+        out: Out::Any(len as usize),
+        ..Case::into_nothing(&[
+            (time(0), 0),
+            (info, 0),
+            (time(TIME + INFO), 0),
+            (write(1, place(0), len), len as i64),
+        ])
+    });
+    let words: Option<[u64; 18]> = Cursor::new(&said).take();
+    let [secs, nanos, up, .., later_secs, later_nanos] = words.expect("all of it");
+    let begun = |secs, nanos| secs + u64::from(nanos > 0);
+    let (before, after) = (begun(secs, nanos), begun(later_secs, later_nanos));
+    assert!(
+        (before..=after).contains(&up),
+        "{who} is up for {up} s, and its clock said {before} to {after}"
+    );
+}
+#[test]
+#[cfg(target_os = "linux")]
+fn linuxs_uptime_is_a_clock_too() {
+    is_up_as_long_as_its_clock_says("Linux", |case| {
+        let got = natively::command(case).output().expect("Linux runs it");
+        assert_eq!(String::from_utf8_lossy(&got.stderr), case.err);
+        got.stdout
+    })
+}
+#[test]
+fn a_machines_uptime_is_a_clock_too() {
+    carrick::alone(|| {
+        let machine = carrick::machine();
+        is_up_as_long_as_its_clock_says("carrick", |case| {
+            let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+            assert_eq!(String::from_utf8_lossy(&got.stderr.bytes), case.err);
+            got.stdout.bytes
+        });
+        carrick::stop(machine);
+    })
+}
+
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
 fn unknown() -> Case {
     let numbered = |n| Call { n, ..good(5, 5) };
@@ -1913,7 +2102,8 @@ mod on_carrick {
                 let machine = start(kernel, None);
                 runs(&machine, &Case::into_nothing(&all));
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
-                let want = all.len() as u64;
+                // `rseq` is off at first, so that is how the program was meant to find it.
+                let want = (all.len() - calls_of(Feature::Rseq).count()) as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
             // CPU time is a limit that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
@@ -2073,8 +2263,11 @@ mod on_carrick {
             let every = calls().count() as u64;
             let words = calls().flat_map(|call| [call, (good(5, 5), 5)]);
             let case = Case::calls(words);
-            let gaps = |kernel: &[u8], off: &[Feature]| {
-                let features = Features::without(off.iter().copied()).expect("a good set");
+            let without = |off: &[Feature]| {
+                let features = Features::without(off.iter().copied());
+                features.expect("a good set")
+            };
+            let gaps = |kernel: &[u8], features: Features| {
                 let machine = start(kernel, None);
                 let got = run(&machine, spec_with(features, &FILE, &case)).expect("it runs");
                 let (out, err) = (&got.stdout.bytes, &got.stderr.bytes);
@@ -2088,16 +2281,22 @@ mod on_carrick {
                 stop(machine).kernel[Count::UnknownCall as usize]
             };
             for kernel in [&SHIPS, &BOTH] {
-                assert_eq!(gaps(kernel, &[]), every, "gaps with everything");
-                assert_eq!(gaps(kernel, Feature::ALL), 0, "gaps without everything");
+                let all = gaps(kernel, Features::EVERYTHING);
+                assert_eq!(all, every, "gaps with everything");
+                let none = gaps(kernel, without(Feature::ALL));
+                assert_eq!(none, 0, "gaps without everything");
             }
             for &feature in Feature::ALL {
                 // Whatever needs it goes with it.
                 let needs_it = |one: &&Feature| one.entry().needs.contains(&feature);
                 let mut off = vec![feature];
                 off.extend(Feature::ALL.iter().filter(needs_it));
-                let left = every - calls_of(feature).count() as u64;
-                assert_eq!(gaps(&BOTH, &off), left, "gaps without {feature:?}");
+                // `rseq` is off anyway.
+                off.push(Feature::Rseq);
+                let gone = Feature::ALL.iter().filter(|one| off.contains(one));
+                let own = gone.flat_map(|one| calls_of(*one)).count() as u64;
+                let left = gaps(&BOTH, without(&off));
+                assert_eq!(left, every - own, "gaps without {feature:?}");
             }
         })
     }

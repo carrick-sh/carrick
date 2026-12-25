@@ -10,8 +10,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Note, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers,
-    Top, Word,
+    AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock,
+    Timers, Top, Word,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -44,9 +44,13 @@ pub enum Place {
     Opens,
     /// It has just let somebody go on who slept. So that one has what it waited for, and this CPU holds no spinlock.
     LetsGo,
+    /// In the middle of something long. It has nothing left to do for others, and holds no lock but the `change` of a space.
+    Pauses,
     /// It has asked for a frame, and hears that there is none.
     #[cfg(not(target_os = "none"))]
     Refused,
+    /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
+    Copies,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -178,7 +182,7 @@ impl OneEach {
         body()
     }
     /// This CPU has come to `place`.
-    fn here_is(place: Place) {
+    pub(crate) fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
         let all = here().then.get();
         // SAFETY: only this CPU. And it's out of there before anything else runs.
@@ -238,6 +242,11 @@ impl Sys for OneEach {
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
+    }
+    /// Each CPU has one thread, so nobody waits for it.
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        errands(&mut at.lend());
+        OneEach::here_is(Place::Pauses)
     }
     fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>, Option<&Note<OneEach>>) -> R) -> Option<R> {
         // SAFETY: `runs` got it from this CPU's thread, for ever.

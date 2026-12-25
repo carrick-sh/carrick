@@ -121,7 +121,7 @@ where
             CHANGE => answer(changes(cx, ChangeArgs::of(all_args))),
             MOVE_WITHOUT_MEMORY => {
                 // So its first write to a page needs a new one.
-                let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| true, |_| ());
+                let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| true);
                 let _shared = shared.expect("there is memory yet");
                 let mut all = Hoard::<S>::new(&mut cx.at, RAM);
                 all.leave(&mut cx.at, Free::Apart(0), None, None);

@@ -1,11 +1,14 @@
 //! What a program can ask about any process in its container: its limits, and where its robust list is. It can change the limits too.
-//! Beside them is what a process says only about itself, or rather about its memory: whether it may leave a core file.
+//! Beside them is what a process says about itself: that no program gives it new rights. And what it says about its memory: whether that may
+//! leave a core file.
 //!
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
-use carrick_linux_abi::{Dumpable, Errno, Limit, Limits, Resource, Rlimit, Uid, Word};
+use carrick_linux_abi::{
+    Dumpable, Errno, Gid, Limit, Limits, MoreRights, Resource, Rlimit, Uid, Word,
+};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
@@ -20,6 +23,8 @@ struct All<S: Sys> {
     /// Where the list of the locks begins that its thread still has when it ends, as that says itself. Nobody looks there yet: that
     /// comes with the futexes in slice 4. Until then a process has one thread, so what is a thread's is in here once.
     robust_list: Word,
+    /// Its thread's too. Nothing goes by it yet: there is no file here that gives rights to whoever runs it, and no other user.
+    more_rights: MoreRights,
 }
 /// What memory a child has.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,11 +107,12 @@ pub(crate) enum Stays {
     Unwritten,
 }
 impl<S: Sys> About<S> {
-    fn new(limits: Limits, memory: Ref<OfTheMemory<S>>) -> Self {
+    fn new(limits: Limits, memory: Ref<OfTheMemory<S>>, more_rights: MoreRights) -> Self {
         let all = All {
             limits,
             dumpable: Whose::ItsMemorys(memory),
             robust_list: Word::ZERO,
+            more_rights,
         };
         About {
             all: Locked::new(all),
@@ -114,10 +120,16 @@ impl<S: Sys> About<S> {
     }
     /// For the first process of a container.
     pub(crate) fn first(memory: Ref<OfTheMemory<S>>) -> Self {
-        About::new(Limits::new(first_limit), memory)
+        let limits = Limits::new(first_limit);
+        let more_rights = if wrong!(NobodyEverGetsNewRights) {
+            MoreRights::Never
+        } else {
+            MoreRights::Allowed
+        };
+        About::new(limits, memory, more_rights)
     }
-    /// For a child with such a memory: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its
-    /// parent's too. But it has no robust list, whatever its parent has. No man page says so either.
+    /// For a child with such a memory: getrlimit(2), PR_SET_NO_NEW_PRIVS(2const). PR_SET_DUMPABLE(2const) says nothing of a child, and on
+    /// real Linux that has its parent's too. But it has no robust list, whatever its parent has. No man page says so either.
     pub(crate) fn for_a_child(
         &self,
         at: &mut At<'_, Top>,
@@ -128,6 +140,10 @@ impl<S: Sys> About<S> {
             let its = all.dumpable.memory().clone();
             (all.limits, its, all.dumpable.now(at), all.robust_list)
         });
+        let mut more_rights = self.more_rights(at);
+        if wrong!(AChildMayGetNewRights) {
+            more_rights = MoreRights::Allowed
+        }
         if wrong!(AChildHasTheFirstLimits) {
             limits = Limits::new(first_limit)
         }
@@ -143,7 +159,7 @@ impl<S: Sys> About<S> {
         } else {
             OfTheMemory::that_says(at, all, dumpable)?
         };
-        let child = About::new(limits, its);
+        let child = About::new(limits, its, more_rights);
         if wrong!(AChildHasItsParentsRobustList) {
             child.sets_robust_list(at, list)
         }
@@ -173,6 +189,13 @@ impl<S: Sys> About<S> {
     pub(crate) fn sets_dumpable(&self, at: &mut At<'_, Top>, to: Dumpable) {
         self.all
             .with(at, |all, at| all.dumpable.memory().sets(at, to))
+    }
+    /// Whether another program may give the process more rights than it has.
+    pub(crate) fn more_rights(&self, at: &mut At<'_, Top>) -> MoreRights {
+        self.all.with(at, |all, _| all.more_rights)
+    }
+    pub(crate) fn sets_more_rights(&self, at: &mut At<'_, Top>, to: MoreRights) {
+        self.all.with(at, |all, _| all.more_rights = to)
     }
     /// Whether a signal that ends the process may leave a core file: `RLIMIT_CORE` and `PR_SET_DUMPABLE`, core(5).
     pub(crate) fn may_leave_a_core(&self, at: &mut At<'_, Top>) -> bool {
@@ -215,8 +238,9 @@ impl<S: Sys> About<S> {
     pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
-    /// For the next program, with a new `memory`. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on
-    /// Linux if it has rights that the old one hadn't, and here no program has any of its own.
+    /// For the next program, with a new `memory`. The limits stay, getrlimit(2), and so does what the process says about new rights. But it
+    /// may leave a core file again: execve(2). Not so on Linux if it has rights that the old one hadn't, and here no program has any of
+    /// its own.
     ///
     /// Whoever else is in the old memory keeps what that says.
     pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, memory: Ref<OfTheMemory<S>>) {
@@ -228,6 +252,9 @@ impl<S: Sys> About<S> {
             }
             if !wrong!(ARobustListStays) {
                 all.robust_list = Word::ZERO
+            }
+            if wrong!(ANewProgramMayGetNewRights) {
+                all.more_rights = MoreRights::Allowed
             }
             if wrong!(AnExecveSpeaksForTheOldMemory) {
                 all.dumpable.memory().sets(at, Dumpable::Yes);
@@ -299,6 +326,8 @@ const NEVER_USED: Limit = Limit(1 << 32);
 /// Whose every process is: root. There are no users yet, and no call to become one. Whoever writes that gives each process its own,
 /// and then this goes. So nothing builds that relied on it.
 pub(crate) const EVERYBODY: Uid = Uid(0);
+/// The same for its group.
+pub(crate) const EVERYBODYS_GROUP: Gid = Gid(0);
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.
 fn nobody_holds_it(what: Resource, new: Rlimit) -> bool {

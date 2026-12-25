@@ -461,7 +461,7 @@ The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`
 - **The records' fields are private.** `Tables` compares each number with the tables, and gives back a `Piece`, which is inside the file. `ImageBytes` (3.1) takes nothing else. So 3.3 can't use a number from a damaged file unchecked.
 - **`Tables::what(nr, node)` also asks whether the node can be there.** Node 1 is a folder in itself, without a name. Any other folder has a name, and a larger number than the one that it's in. So whoever climbs gets to the root. A link's target has 1 to 4,095 bytes.
 - **`Name` and `BadName` are the one place that says what a name may be:** 1 to 255 bytes, without `/` and without a zero, and neither `.` nor `..`. They are in `carrick_wire::image`, because the packer, the reader of layers and the kernel need them.
-- **The version goes up whenever the same files give other bytes,** and not only with the layout. 3.8 names a stored file by it. If only a rule for layers changed, or one of carrick's own files, old packs would be used for ever otherwise. `carrick-linux` keeps the digest of a small image for each version, and `carrick-oci` will keep that of a few small layers.
+- **The version goes up whenever the same files give other bytes,** and not only with the layout. 3.8 names a stored file by it. If only a rule for layers changed, or one of carrick's own files, old packs would be used for ever otherwise. `carrick-linux` keeps the digest of a small image for each version, and `carrick-oci` keeps that of a few small layers.
 - **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. Only where a file's bytes lie depends on the order of the files, because they are written as they come and nobody knows before how many there will be. 3.8 always has the order of the layers. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
@@ -510,13 +510,17 @@ impl Image {
     pub fn file(&self) -> &File;
 }
 /// What to run in an image. It takes the place of `Program`.
-#[derive(Clone)] pub struct Container { pub image: Image, pub args: Vec<CString>, pub env: Vec<CString>, pub folder: CString, pub features: Features }
-impl Container {   // used as in D4.9: `Container::new(image).command(["/bin/echo", "hello"])`
+/// All texts are bytes, so that `launch` can say which one has a zero in it.
+#[derive(Clone)] pub struct Container { pub image: Image, pub entry_point: Vec<Vec<u8>>, pub args: Vec<Vec<u8>>, pub env: Vec<Vec<u8>>, pub folder: Vec<u8>, pub user: Vec<u8>, pub features: Features }
+impl Container {   // used as in D4.9: `Container::new(image).command(["/bin/echo", "hello"]).launch()?`
     /// What the image's settings say (3.8). Without any: no command, `PATH` as Docker sets it, the folder `/`, all features.
     pub fn new(image: Image) -> Container;
     pub fn command(self, args: impl IntoIterator<Item = impl Into<Vec<u8>>>) -> Container;
+    /// Root is fine, whoever the image names (3.8).
+    pub fn as_root(self) -> Container;
+    /// No command, a zero in a text, a folder that isn't absolute, or a user that isn't root is a `BadContainer`.
+    pub fn launch(self) -> Result<LaunchSpec, BadContainer>;
 }
-impl From<Container> for LaunchSpec { /* … */ }
 ```
 
 - **The first argument is the program,** as with Docker. A container without a command is refused when it's launched. So `AT_EXECFN` is that too, or what the search in `PATH` found.
@@ -853,8 +857,8 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 ```rust
 // carrick-oci
 impl Image {
-    /// The packed file. Makes it if it isn't there.
-    pub fn packed(&self) -> Result<carrick_linux::Image, Error>;
+    /// The packed file. Makes it if it isn't there. `watch` can stop that, as it can stop `tree`.
+    pub fn packed(&self, limits: &TreeLimits, watch: Watch<'_>) -> Result<carrick_linux::Image, Error>;
 }
 ```
 
@@ -876,13 +880,25 @@ So **each layer is first read into a tree of its own, and that is laid over what
 - **What a hostile image can do is fill the disk.** So the packer stops at the size that a machine can map, counts bytes as they come out of the unpacker, and limits what all names together take: memory, and the work with them.
 - **Nothing is written to the host but the one file.** So there are no links to follow there, no names that differ only by case, no owners, and no need to be root.
 
-**Where it lies.** In the store, in a folder of its own beside the layers. `packed` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree. It is written under another name, and renamed when it's whole. `clean_up` treats it like a layer. Two processes that want the same one take the store's lock for it, and the second finds it done.
+**Where it lies.** In the store, in a folder of its own beside the layers, `packed`. `packed()` opens it with `Image::open`, and adds the image's settings. Its name is the manifest's digest and `carrick_wire::image::VERSION`. A test here keeps the digest of what a few small layers give, beside the version, as `carrick-linux` does for a small tree.
 
-**From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` remembers how many of its arguments are the entry point. The environment and the working folder come from there too, and the embedder can change each field afterwards. **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine.
+- **It has its name only when it's whole.** Until then it's in `partial`, as every blob is. It's on the disk before it's renamed, and nobody may write to it any more. If whoever packs dies, the half stays where nobody opens it. It has a name that only packers of this image and version use, so the next one deletes it and begins again.
+- **Each image has a lock of its own,** beside its packed file. Two processes that want the same one pack it once: the second waits, looks again, and finds it done. Two that want different ones don't wait for each other. Whoever packs also shares the store's lock for blobs, because it has the image open.
+- **`clean_up` has that lock alone.** So nobody is packing, and it deletes every packed file whose image has no name any more, those of other versions, the halves and the locks. A machine that has the file open keeps it until it ends.
+- **The digests are checked before it gets its name.** The digest of a layer is only right or wrong at the layer's end, and the packer may have all it wants before that. So the rest is read too.
+- **The limits are for the work and the size while somebody packs.** If the file is there, that work is done, whoever has done it and with whatever limits. Only its size is still held against the limit, so nobody maps more than they allow.
+- **A packed file whose head is damaged is made again.** Everything else in it is checked by the kernel as it reads.
+- **Paths have a limit of their own.** The tree has each name once. The packer gets whole paths, and a link can put a short name very deep. So the bytes of all paths count against the same number as the names, once more, and whoever waits is asked in between.
+
+**From the image's settings to a program.** `Image` carries them, and `Container::new(image)` uses them: the entry point and then the command. `command` puts its own words behind the entry point instead, as `docker run` does. So `Container` has a field for each of the two. The environment and the working folder come from there too, and the embedder can change each field afterwards. `launch()` makes a `LaunchSpec` of it, or says as a `BadContainer` why it can't.
+
+- **The environment has one rule for every container,** whether its image was pulled or packed from a folder: `PATH` as Docker sets it, `HOSTNAME`, all that `env` has, and `HOME=/root` if nobody has said another. If a name is there twice, the last one counts, in the place of the first. So what the embedder adds wins over all else. A name without a `=` takes the variable away. An empty `HOME=` counts as none, as in runc. Docker puts them in the same order: the records of Debian 13 and Alpine 3.22 have `PATH`, `HOSTNAME`, `HOME` *(asked)*, and by the code of Docker 28.0.4 the image's other variables come between the last two.
+- **An image that names a user other than root isn't started,** and the error says why. Running it as root without a word would give it more rights than somebody meant. The embedder can say that root is fine, with `as_root()`. Once programs can run as others, that will mean the same as now.
+- **What nobody looks at yet:** the signal that ends the program, volumes and ports. A working folder that isn't in the image makes the start fail with `NotFound` (3.6). Docker makes one, as its documentation of `WORKDIR` says.
 
 **The kernel file comes with the crate,** as `carrick_linux::linux() -> System`. The design has that in slice 3, because now somebody other than a test runs containers. Today a caller reads the file from disk (`System::from_kernel_file`, which stays). A build script in `carrick-linux` builds `carrick-kernel-linux` in its `release` profile for the bare target of the same CPU, and `include_bytes!` takes it in. `build_kernel_as` in `carrick-bare/src/host.rs` shows the call. It has folders of its own under `OUT_DIR`, because a Cargo inside a Cargo waits for ever for the same one *(tried)*. If Rust's bare target isn't installed, the build stops with the command that installs it. Flags and profile of whoever builds the crate stay out: `-C overflow-checks=off` would give a kernel that doesn't stop when a number wraps, and nobody would hear of it *(tried)*. A Cargo config file in any folder above can say the same, so the script says each key of our own profile again, in a config file on the command line, which counts most. It uses `cargo install`, because `cargo build` first looks for every crate that our tests use, and asks the internet for them. The kernel needs none. Under Miri no machine can start, so there is no `linux()`. *Built on its own, before the layers.*
 
-*Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `clean_up_beside_a_launch`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`.
+*Tests:* small layers made by the test, each rule above alone and in pairs: with a list of what Docker shows for the same layers, recorded once. `a_name_with_dots_is_refused`, `a_bomb_is_stopped`, `two_processes_pack_once`, `a_pack_that_was_interrupted_isnt_used`, `whoever_packs_next_deletes_the_half`, `a_clean_up_waits_for_whoever_packs`, `a_clean_up_takes_what_nobody_can_name`, `a_packed_file_has_what_the_tree_has`; and `somebody_elses_crate`, a crate in a folder of its own that depends only on `carrick` and `carrick-linux`, and starts a program. *Planted:* `AWhiteoutHidesItsOwnLayer`, `OpaqueHidesItsOwnLayer`, `ARemovedNameStaysRemoved`, `AHardLinkToALowerLayerIsLost`, `HalfAPackHasAName`, `HalvesPileUp`, `TwoPackAtOnce`, `TheNextFileWillDo`.
 
 *Leaves out:* sharing layers between packed files. Each image is flattened into one file (`DESIGN.md` 6.2), so two images on one base have that base twice.
 
@@ -968,7 +984,8 @@ pub enum Found { Bytes { first: u64, count: u32 }, Nothing, Over, Broken(HostErr
 pub(crate) struct Channel<S: Sys> {
     id: StreamId, requests: &'static Requests<S>,
     pub(crate) gate: Gate<Flow<S>, ObjectL, S>,
-    sending: Node<Flow<S>, ObjectL, S>, receiving: Node<Flow<S>, ObjectL, S>,
+    /// Waits until there is something to ask the host: to take bytes, to bring some, or to close.
+    asking: Node<Flow<S>, ObjectL, S>,
 }
 pub(crate) struct Flow<S: Sys> {
     /// For both directions. `asked` is how many requests have gone out, for `Close`.
@@ -978,9 +995,10 @@ pub(crate) struct Flow<S: Sys> {
     out: Option<Outgoing<S>>, incoming: Option<Incoming<S>>,
 }
 struct Incoming<S: Sys> { ring: Buffer<S>, inbox: Inbox, turn: Turn }
-pub(crate) enum Want { Out(OutWant), In(InWant) }
-/// `Turn`, `Now` and the third are as in `OutWant`.
-pub(crate) enum InWant { Turn, Now, Bytes, ToReceive }
+/// The channel itself, a writer or a job, and a reader.
+pub(crate) enum FlowWant { ToAsk, Out(OutWant), In(InWant) }
+/// As in `OutWant`.
+pub(crate) enum InWant { Turn, Now, Bytes }
 impl<S: Sys> Stream<S> {
     pub(crate) fn open(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, offer: Offer, way: Way) -> Result<Ref<Stream<S>>, NoMemory>;
     /// 0 is the end.
@@ -995,12 +1013,14 @@ pub enum Way { In, Out }
 
 *This is the first commit of the piece:* the output moves behind the one gate, nothing else changes, and all tests of slice 1's output pass as they are.
 
+*One node for both directions, and not two* (2026-12-24). Whatever the channel may ask for, it does the same with the answer, so one wait is enough. It also keeps a stream small. With a second node a channel had 584 bytes and took a piece of 1,024 from the heap, twice as much as before. `no_stream_left_is_no_memory` noticed: the memory came to an end before the numbers did.
+
 **A read** goes as a write does today:
 
 1. It waits for its turn. One reader has it at a time, and the others queue for it. So two processes never mix their bytes, and nobody has to count who waits.
 2. If there is nothing, it says `want`, keeps the turn and waits for `Bytes`. The channel's own node hears that something may be asked for, and starts the `Recv`.
 3. It copies out of the ring without the lock, up to two pieces, and then says `took`. That gives the turn back.
-4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with those.
+4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with the whole pages of them, and with EFAULT if that is none: `reads_input` asks real Linux *(asked)*.
 
 - **The `Recv` belongs to the stream, and not to the thread.** If a reader is killed, it stays out, and its bytes wait for the next one. So a late answer harms nobody.
 - **`O_NONBLOCK`:** `OpenFile::waits` is `None` then *(code)*, and it's `read_at_once`: EAGAIN if there is nothing. It says `want` all the same, or the program would never get anything. So does `poll`. It finds POLLIN if there are bytes, and at the end what `pipe.rs` says for a pipe without writers. A `poll` that waits is slice 5's. No program that I traced calls it.
@@ -1020,7 +1040,8 @@ CPU 0: puts it into its outbox, and rings a moment later         the host has se
 `slot.rs` warns of this ("If something is still in another CPU's outbox"), and an output can't get there, because its `Close` waits until the `Send` is back. An input's can't wait for that: the answer may never come. So the host has to know that something is still to come.
 
 - **A yes or no isn't enough.** The kernel only knows that the slot is away. Perhaps the host hasn't seen that `Recv` yet, and perhaps it has answered it, and the answer is still on its way. In the second case it would wait for ever for one that never comes.
-- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too.
+- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than one missing can't be, because an input has one `Recv` out at a time. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too. So does it if a `Recv` comes after the last one that the `Close` counted.
+- **The host checks that there is only one `Recv`** (2026-12-25). A second one for the same input, before the first has its answer, stops the machine too.
 - **Slice 8 needs no more than this** for a `Connect` or a `Send` beside a `Close`.
 - **It mustn't block CPU 1's thread for that,** as `Board::close` does for a short copy *(code: `jobs.rs`)*. CPU 0 may be waiting for CPU 1 at that moment, for a flush, and would never get to its doorbell.
 
@@ -1046,20 +1067,23 @@ impl Room {
 |---|---|---|
 | `Null` | nobody | There is no stream. Descriptor 0 is the null device, as now |
 | `Bytes` | the CPU's own thread, at once | from the vector, and at its end 0 |
-| `Piped` | the reactor's thread | It has the reading end of our pipe, which never blocks. **First the call, then `poll`,** in the order that `reactor.rs` has at its top. So nothing is lost in between |
-| `Inherit` | a thread of its own (`stdio.rs`), as for the two outputs | The descriptor is somebody else's too, so carrick doesn't change it, and a `read` may hang. The thread waits in `poll` for the descriptor *and* for a wake. Then it reads **into its own memory**, at most `room` bytes, and copies them into the ring only if nobody has cut the request meanwhile |
+| `Piped` | the reactor's thread | It has the reading end of our pipe, which never blocks. **First the call, then `poll`,** in the order that `reactor.rs` has at its top. `poll` would lose nothing the other way round either, so no test can notice that. It would only be one call more each time. Slice 8's `epoll` and `kqueue` need this order |
+| `Inherit` | a thread of its own (`tap.rs`), as for the two outputs | The descriptor is somebody else's too, so carrick doesn't change it, and a `read` may hang. The thread waits in `poll` for the descriptor *and* for a wake. Then it reads **into its own memory**, at most `room` bytes, and copies them into the ring only if nobody has cut the request meanwhile |
 
 - **Nobody holds a lock of the host while bytes go into the guest,** neither the board's nor the stream's. A soft CPU's listener waits then until every other CPU has left what it runs, and that CPU may want the lock *(code: `GuestRam::wrote`)*. On the CPU's own thread it's allowed, because a CPU that rings the doorbell counts as out.
 - **A hanging read holds nothing of the machine.** That's why the last row copies once more. If a `Close` comes while the thread waits, it's woken, takes nothing, and the `Recv` is answered `Closed`.
-- **Bytes that were read for a request that has been cut** stay with the thread, and the next program that inherits the same input gets them first. When the machine ends, they are lost. That takes a second reader of the same terminal or pipe, because `poll` had just said that there is something.
+- **Bytes that were read for a request that has been cut** stay with the thread, and the next program that inherits the same input gets them first. When the machine ends, they are lost. The thread keeps them for one input only: after the same at another one, the first one's are lost too, and an end is never kept. `Stdin::Inherit` says so. All of that takes a second reader of the same terminal or pipe, because `poll` had just said that there is something.
 - **A program that waits for an input which nobody writes** waits for ever, as on Linux. `wait` and `wait_with_output` first drop a `PipeWriter` that nobody has taken, as `std::process::Child` does. `wait` has only `&self`, so `Running` keeps it in a `Mutex<Option<PipeWriter>>`.
 - **`Running::kill`** needs nothing new: the program's last descriptor goes, and that is the `Close`.
+- **A program's end is reported once the host has answered that `Close`** (2026-12-24). At first it wasn't, and then a dead program's `Recv` could still be out when `wait` returned. A line that somebody typed at that moment went into the dead program's ring, and the next one never got it. The job waits for it as it does for the bytes of an output, and never for whoever writes the input. If a program outside of the job still has the input, there's nothing to wait for. For the kernel a process that has ended looks the same as long as its object has the input, so a personality lets go of its streams in `ProcessRole::ending`. `an_end_leaves_no_recv_out` holds that, with `TheEndLeavesARecvOut` as its planted mistake.
+- **At that end the host closes what the program was lent** (2026-12-25), and doesn't wait for the kernel's `Close`: it answers what still waits, and every later `Recv`, with `Closed`. So a program outside of the job that has the same input gets nothing more either. Only the toy starts one so far. `the_end_of_a_program_closes_what_it_was_lent` holds it.
+- **A launch that fails waits for the `Open` of its input too** (2026-12-25), as it does for an output's. The host forgets what a job was offered once that is over, and an `Open` that came later would stop the machine. `a_launch_that_fails_beside_a_slow_input` holds it.
 
-*Tests in an ordinary process:* `Inbox` against a queue, with random reads and answers of every length; `an_error_never_looks_like_the_end`; each of `Stdin`'s kinds with `link::fake::Kernel`. *On the fake CPU:* in the ladder's `tests/streams.rs`, where the output's tests are. The host there is played by the test and gives each answer in each order; rows 14 to 16 and 19 to 21 of section 5, each arranged and counted; `every_byte_once` with two processes at one stream; `a_reader_is_killed_and_the_next_gets_its_bytes`, at each point; `nobody_asks_before_somebody_reads`; `a_close_overtakes_a_recv`, with the two on different CPUs, and the meeting counted; the exact count of requests for 1,000,000 bytes. *On KVM and a Mac:* `reads_input`; `a_container_ends_while_a_recv_is_out`; `shutdown_with_an_input_that_never_comes`; `a_lent_input_that_hangs`.
+*Tests in an ordinary process:* `Inbox` against a queue, with random reads and answers of every length; `an_error_never_looks_like_the_end`; each of `Stdin`'s kinds with `link::fake::Kernel`. *On the fake CPU:* in the ladder's `tests/inputs.rs`, beside the output's `tests/streams.rs`. The host there is played by the test and gives each answer in each order; rows 14 to 16 and 19 to 21 of section 5, each arranged and counted; `every_byte_once` with two processes at one stream; `a_reader_is_killed_and_the_next_gets_its_bytes`, at each point; `nobody_asks_before_somebody_reads`; `a_close_overtakes_a_recv`, and `a_close_comes_before_the_recv_that_it_counts`, for which a CPU is held before it rings, so that the `Close` really is there first; the exact count of requests for 1,000,000 bytes. *On KVM and a Mac:* `reads_input`; `an_input_comes_through_a_pipe`; `an_input_that_never_comes` and `a_terminal_where_nobody_types` (a kill and a shutdown while the program waits). A read that hangs needs somebody who was faster, so only the unit tests of `tap.rs` have one.
 
 *There's no loom model of a stream* *(code)*. An output has done without one, because its tests hold a CPU at each point that matters. I'd do the same here, and build a model only if a meeting turns up that no test can arrange.
 
-*Planted:* `TwoRecvsAtOnce`, `AsksBeforeItIsOpen`, `AsksBeforeAnybodyReads`, `AsksForAByteOfRoom`, `AKilledReaderKeepsItsTurn`, `AKillTakesTheBytes`, `TheEndComesOnce`, `TheEndBeforeTheBytes`, `AnErrorLooksLikeTheEnd`, `ACloseForgetsTheRecv` (its number leaves out what is still out), `ACloseWaitsForAnAnswerOnItsWay` (the host waits although it has seen all), `TheCloseIsAnsweredFirst`, `ReadTellsNobody` (no `wrote`; only a soft CPU can notice), `PollBeforeTheCall`, `AHangingReadHoldsTheMachine`.
+*Planted:* `AsksBeforeItIsOpen`, `AsksBeforeAnybodyReads`, `AsksForAByteOfRoom`, `AKilledReaderKeepsItsTurn`, `AKilledCopyKeepsTheTurn`, `TheEndComesOnce`, `TheEndBeforeTheBytes`, `AnErrorLooksLikeTheEnd`, `WantsMoreThanItsAnswer` (a wish while the host already looks counts as another), `ACloseForgetsTheRecv` (its number leaves out what is still out), `ACloseWaitsForAnAnswerOnItsWay` (the host waits although it has seen all), `TheCloseIsAnsweredFirst`, `AReadTellsNobody` (no `wrote`: a listener notices, as a soft CPU has one), `EmptyPipeStopsEverybody`, `DryForEver`, `AnInputNeverSleeps`, `TheInputStaysOpen`, `NobodyEndsTheInput`, and for the lent input `AHangingReadHoldsTheMachine`, `AHangingReadInSilence`, `AKillTakesTheInput`, `TheRestIsLost`, `TakesWhatNobodyWants`, `TheCloseOvertakesTheBytes`, `ACloseSeesOnlyTheFirst` (the kernel has asked again before the thread is done with its last bytes), `ACloseCutsOne`, `TheEndLeavesItLent`, `ALateRecvIsServed` and `TheEndForgetsTheClose` (a job's end cuts a `Recv`, and the `Close` is answered before that). For what makes no sense: `TwoRecvsAtOnce`, `ARecvAfterTheLast`, `ACloseMayForgetSome` and `ARecvDoesntCount`. And `FailsBeforeTheInputIsOpen`, for a launch that fails.
 
 **What stays for later,** and what it finds here:
 
@@ -1070,13 +1094,13 @@ impl Room {
 | **8**, the host | `epoll` and `kqueue` in place of `poll`, because there may be thousands. **The host keeps a stream's first error for every later answer.** Here nobody could see that: an input has one kind of request, and the kernel never asks again after an end | "first the call, then the registration", `Room`, `Closed` for what is cut |
 | **8** | peeking, time limits, half-closed streams, copies in one size (#4421) | |
 
-*Done when* `reads_input` passes, `sort` from the image sorts a megabyte that the embedder gives it in each of the three ways, and the count of requests is exact.
+*Done when* `reads_input` passes, and the count of requests is exact. `sort` from the image moved to 3.13 (2026-12-25), because it needs files from an image.
 
 ---
 
 ### 3.11 glibc's `fork`, `vfork`, clocks, users and small calls (D)
 
-*Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs` (new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
+*Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs`, `users.rs` and `machine.rs` (all new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
 
 **glibc's `fork` comes first,** as a pull request of its own that lands before 3.1 (#4910). glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
 
@@ -1108,18 +1132,24 @@ impl Room {
 | Call | What we say |
 |---|---|
 | `clock_gettime`, `clock_getres` | The monotonic clocks (1, 4, 6, 7, 9) from the CPU's counter, and `counter_hz` from the boot record. The real ones (0, 5, 8, 11) with the boot record's `wall` added. **The CPU time of a process or thread (2, 3) isn't written:** it needs a count at each switch, and slice 4 brings that with `getrusage`. An unknown clock is EINVAL, before a bad address is EFAULT *(asked)* |
+| `gettimeofday`, `time` | The wall clock in microseconds and in seconds, rounded down. As long as there is no vDSO, programs of Debian really make these calls: without them `find` aborts, and Perl's `time` prints a wrong number (#4939). The time zone is always UTC. A bad place for it is EFAULT, and the time is written all the same *(asked)*. Only x86-64 has `time` |
 | `getuid` `geteuid` `getgid` `getegid` | 0 |
-| `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
-| `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
-| `sysinfo` | What the machine has and what is free, in units of 1 byte |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
+| `setuid` `setgid` | To 0: works, because it changes nothing. -1 is nobody, and EINVAL *(asked)*. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
+| `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length that isn't a multiple of 8 is EINVAL, and so is one with fewer bits than CPUs. Linux counts these bits in 32 bits, so 2^29 bytes are none. Then nobody by that number is ESRCH, and last comes the place *(asked)* |
+| `sysinfo` | What the machine has and what is free, in units of 1 byte, and how many processes there are, whichever container asks. How long it's up is `CLOCK_BOOTTIME`, and the second that has begun counts *(asked)*. Linux counts each thread, and also what has ended until its parent has waited for it *(asked)*. We count what runs: what is left of an ended process is one line in its container's list, and nobody counts those. The load, the shared memory, the buffers and the swap are 0 |
+| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: only 1, only with zeros in the arguments behind it, and there is no way back. `fork` and `execve` pass it on *(asked)*. An unknown one is EINVAL. The rest that Linux knows is unwritten |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
 - **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
 - **`rseq` would be counted in each start of a glibc program,** and the rule says that no program of the list may cause a count. glibc goes on without it *(asked)*. *My choice:* its feature is off by default until slice 4. The feature exists (`Feature::Rseq`), the door answers ENOSYS for one that is off, and doesn't count that *(code: `door.rs`)*. `docs/linux.md` says so.
 
-*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
+- **One clock for all kinds of programs** is in the core (`core.md` 10.3, #4939): `Kernel::now` says how long ago the counter was 0, and what the wall clock shows. The sum over the counter is `Ticks::since_zero`, and the loader makes `wall` with the same one. So the two agree to the nanosecond, however long the host has been running (#4921).
+- **How the loader finds `wall`:** it reads the counter, the host's wall clock and the counter again, eight times, and takes the look in which the counter went on least. No limit says what is close enough, and nobody waits for a quiet host.
+- **A machine's clocks begin at its start.** Its counter is 0 when the backend makes it: `Counter` in `carrick-machine`. Each backend tells every CPU the same beginning before any of them runs, so they agree, and `wall` is found with the same counter. KVM has an offset for the TSC of each CPU, a Mac's hypervisor one for the virtual timer, and the soft CPU for arm64 takes it off by itself. If a host can't set it, the machine doesn't start, and says why (`a_host_that_refuses_the_beginning_gets_no_cpu` on KVM; planted `ARefusedBeginningIsFine`, and `ARefusingMacIsFine` on a Mac, which hasn't run yet).
+- **A process's CPU time by its number** is a clock too: a negative number (clock_getcpuclockid(3)). It's unwritten for now, as 2 and 3 are, and a number that nobody can have is EINVAL.
+
+*Tests:* `a_clock_never_goes_back`: the clock stands still, and two CPUs show the same. `each_clock_shows_its_time`, to the nanosecond. `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. For the older calls `the_older_calls_show_the_wall_clock`, `a_bad_place_for_the_zone_keeps_the_time`, and `clocks older` on real Linux too. For the beginning `a_counter_begins_with_its_machine` and `two_cpus_never_see_time_go_back` in each backend, and `a_machines_clock_begins_with_it` with a program. For the loader `the_closest_look_counts`, and for the sum `a_year_is_right_to_the_nanosecond`. `users`, `sched_getaffinity` and `no_new_privs` ask real Linux about the calls that they are named after. How many CPUs there are, only the fake CPU's machine can say: `a_program_hears_of_each_cpu`. So it is with the memory and the processes of `sysinfo`: `a_program_hears_what_its_machine_has`. `linuxs_uptime_is_a_clock_too` and `a_machines_uptime_is_a_clock_too` compare its first number with the clock. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `EveryClockIsSlow`, `ABadClockIsABadAddress`, `AnyTimeIsCpuTime`, `MicrosecondsAreNanoseconds`, `TheZoneComesFirst`, `TheTimeIsOnlyAnswered`, `TheFirstLookCounts`, `ATickIsWholeNanoseconds`, `ItBeganWithTheHost`, `TheWallGoesByTheHosts`, `OnlyTheFirstCpuBegins`. For the other calls: `ADifferentUserIsFine`, `TheFirstCpuIsForgotten`, `ThereIsAWayBack`, `RseqIsOnAtFirst`, `ASecondCountsOnceItIsOver`, `AllMemoryIsFree`, `OnlyWhoeverAsksCounts`, and others beside them.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 
@@ -1150,7 +1180,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 - **The demonstration,** in the Debian and the Alpine image, on KVM and on a Mac, with two CPUs, 1,000 times, and on a busy machine. Each time the right three lines and status 0. It's `sh -c 'seq 1000 | sort -rn | head -3'`, with each image's own `sh`.
 - **The lines with one pipeline of row 25,** and row 8 without its threads (`DESIGN.md`, section 7, slice 3, "Must pass").
-- **Standard input:** `sort` from the image, with a megabyte from the embedder.
+- **Standard input:** `sort` from the image sorts a megabyte that the embedder gives it, in each of the three ways of 3.10: as bytes, through a pipe, and as this process's own input.
 - **Two containers on one image:** one is killed while the other runs. The other's output is the same, and the image's bytes too.
 - **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. This is the arm64 instruction cache's test.
 - **CLEAN** after 2,000 starts from the image.
@@ -1182,7 +1212,7 @@ pub const HANDLERS_RUN: bool = false;
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 
-*Done when* all of it holds on both hosts.
+*Done when* all of it holds on both hosts, `sort` with each kind of input too.
 
 ## 4. What must be decided or measured first
 
@@ -1237,8 +1267,8 @@ pub const HANDLERS_RUN: bool = false;
 | **16** | Two processes read one input | One has the turn, and the other queues. One `Recv` at most, because there is one slot | `every_byte_once` |
 | **17** | `mremap` moves a page that another CPU still has in its TLB (from slice 4 on) | Old entries out, flush, new entries in, with the list held alone | `AMoveForgetsTheFlush`, on the fake CPU |
 | **18** | A kill, and a long `execve` | F5's `step` hears it between pieces. The new space goes, and the old one was never changed | `an_exec_is_killed_in_the_middle` |
-| **19** | A `Close` from one CPU reaches the host before the `Recv` in another CPU's outbox | The `Close` says how many requests went out before it. The host has seen one fewer, and keeps the `Close`, without blocking that CPU's thread, until the `Recv` has come | `a_close_overtakes_a_recv` |
-| **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | the same, in both orders |
+| **19** | A `Close` from one CPU reaches the host before the `Recv` in another CPU's outbox | The `Close` says how many requests went out before it. The host has seen one fewer, and keeps the `Close`, without blocking that CPU's thread, until the `Recv` has come | `a_close_comes_before_the_recv_that_it_counts` for the kernel, `a_close_waits_for_a_recv_that_is_still_to_come` for the host |
+| **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | `either_cpu_hears_last_of_an_input` |
 | **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_it_is_open` |
 | **22** | A child of glibc's `fork` starts on another CPU while its parent is still in `clone` | The place and the alert are there before the family's lock opens, and the child runs only after that | `the_child_knows_its_number_first` |
 

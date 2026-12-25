@@ -402,14 +402,22 @@ fn guest_memory() -> Vec<(u64, u64)> {
     }
 }
 
-/// Our standard output never blocks, and nobody reads it. The program's own pipe is full too. Nobody computes then
+/// Our standard output never blocks, and nobody reads it. The program's own pipe is full too, and nobody writes what it wants to read.
+/// Nobody computes then
 /// but this thread. Whoever doesn't sleep gets about as much of a CPU as it does, however slow or busy this computer
 /// is, and what it took to get here doesn't count.
 #[test]
 fn whoever_waits_for_a_reader_sleeps() {
     let Some(mut child) = again("whoever_waits_for_a_reader_sleeps") else {
         here(|| {
-            let all = script().loaded(1).open(2, 1).open(3, 2);
+            let recv = Request::Recv {
+                stream: StreamId(4),
+                ring: span(0, 16),
+                first: 0,
+                room: 16,
+            };
+            let all = script().loaded(1).open(4, 1).open(2, 2).open(3, 3);
+            let all = all.ask(22, recv);
             let all = all.ask(20, send(2, MUCH)).ask(21, send(3, MUCH));
             // The pipe has room for some of it, and standard output too.
             let all = all.ring().wait(2).ask(20, send(2, 5)).ask(21, send(3, 5));
@@ -424,10 +432,14 @@ fn whoever_waits_for_a_reader_sleeps() {
             // SAFETY: it sets a flag of a file that is open.
             assert_eq!(unsafe { libc::fcntl(1, libc::F_SETFL, flags) }, 0);
             let machine = one_cpu();
-            let program = machine.run(LaunchSpec {
-                stdout: Stdio::Inherit,
-                ..piped(all)
-            });
+            let mut program = machine
+                .run(LaunchSpec {
+                    stdin: Stdin::Piped,
+                    stdout: Stdio::Inherit,
+                    ..piped(all)
+                })
+                .unwrap();
+            let writes = program.take_stdin();
             // The kernel asks for this one once both are full, and more is to come.
             let other = machine.run(second()).unwrap();
 
@@ -446,7 +458,7 @@ fn whoever_waits_for_a_reader_sleeps() {
             );
             let end = machine.shutdown(Duration::ZERO);
             end.expect_err("nobody reads");
-            drop((program, other));
+            drop((program, other, writes));
         })
     };
     let mut child = child.spawn().unwrap();

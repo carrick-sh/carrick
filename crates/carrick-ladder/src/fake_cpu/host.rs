@@ -9,8 +9,8 @@ use super::{Machine, Power, Setup, book::Book, here, machine, place, threads};
 use carrick_arch::*;
 use carrick_machine::{counts, crashes};
 use carrick_wire::{
-    BootRecord, Command, Count, CpuRings, HostError, Out, Reply, Request, Slot, SlotId, SlotTable,
-    Span, bytes_of,
+    BootRecord, Command, Count, CpuRings, HostError, MAX_CPUS, Out, Reply, Request, Slot, SlotId,
+    SlotTable, Span, StreamId, bytes_of,
 };
 use std::{
     collections::VecDeque,
@@ -34,6 +34,10 @@ pub struct Asked {
     slot: SlotId,
     pub request: Request,
 }
+/// An interrupt on its way to this CPU, which has an answer.
+#[must_use = "the CPU may sleep, and hears of its answer only with this"]
+#[derive(Debug)]
+pub struct Late(CpuId);
 /// What the kernel has sent, and nobody has taken.
 #[derive(Default)]
 pub(super) struct Inbox {
@@ -41,6 +45,24 @@ pub(super) struct Inbox {
     /// How often a CPU has rung.
     bells: u64,
     book: Book,
+}
+
+impl Inbox {
+    /// A `Close` that says more than have come.
+    fn is_early(&self, asked: &Asked) -> bool {
+        matches!(asked.request, Request::Close { stream, .. } if self.book.is_early(stream))
+    }
+    fn takes(&mut self, asked: Asked) {
+        self.book.hears(&asked.request);
+        let mut closes = None;
+        if let Request::Recv { stream: of, .. } = asked.request {
+            let is_its = |asked: &Asked| matches!(asked.request, Request::Close { stream, .. } if stream == of);
+            let place = self.asked.iter().position(is_its);
+            closes = place.and_then(|n| self.asked.remove(n))
+        }
+        self.asked.push_back(asked);
+        self.asked.extend(closes)
+    }
 }
 
 impl Host {
@@ -74,6 +96,22 @@ impl Host {
     pub fn let_go_woken(&mut self, cpu: CpuId) {
         self.let_go(Host::WOKEN + u64::from(cpu.0))
     }
+    /// The same for a CPU that is about to ring for the host, and this for each CPU.
+    pub(super) const RINGS: u64 = Host::WOKEN + MAX_CPUS as u64;
+    /// From here on the places are a test's own, for [`stops_at`].
+    pub const A_TESTS_OWN: u64 = Host::RINGS + MAX_CPUS as u64;
+    /// From now on this CPU stops when it's about to ring. The host hears nothing of what lies in its outbox then, and other CPUs go
+    /// on. It has no locks there.
+    pub fn hold_bell(&mut self, cpu: CpuId) {
+        self.hold(Host::RINGS + u64::from(cpu.0))
+    }
+    pub fn let_go_bell(&mut self, cpu: CpuId) {
+        self.let_go(Host::RINGS + u64::from(cpu.0))
+    }
+    /// Whether it stands there.
+    pub fn is_about_to_ring(&self, cpu: CpuId) -> bool {
+        self.held().contains(&(cpu, Host::RINGS + u64::from(cpu.0)))
+    }
     /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
     /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.
     pub fn hold(&mut self, at: u64) {
@@ -99,6 +137,9 @@ impl Host {
     }
     /// The next request, but for the one that wants a command. `None` if the kernel sleeps, and will until the
     /// host does something. A CPU that is held counts as one that sleeps. Or the kernel has halted.
+    ///
+    /// A `Close` may say that a `Recv` is still to come. As `carrick`'s own host does, this one keeps it until then, and the `Recv` is
+    /// first.
     pub fn next_request(&mut self) -> Option<Asked> {
         self.take(|request| !matches!(request, Request::NextCommand { .. }))
     }
@@ -109,7 +150,7 @@ impl Host {
     fn find(&self, wanted: fn(&Request) -> bool) -> Option<(MutexGuard<'_, Power>, usize)> {
         let first = |power: &Power| {
             let mut asked = power.inbox.asked.iter();
-            asked.position(|asked| wanted(&asked.request))
+            asked.position(|asked| wanted(&asked.request) && !power.inbox.is_early(asked))
         };
         let power = self.machine.wait_while(|power| {
             first(power).is_none()
@@ -129,12 +170,47 @@ impl Host {
         }
     }
     pub fn answer(&mut self, asked: Asked, reply: Reply) {
-        if self.hand_over(&asked, reply) {
-            let one = self.machine.cpu(asked.cpu);
-            if one.head.pending.fetch_or(CpuHead::HOST, Release) == 0 {
-                self.machine.interrupt(one)
-            }
+        if let Some(late) = self.answer_ahead(asked, reply) {
+            self.interrupts(late)
         }
+    }
+    /// The answer is there, and its interrupt is still on its way. So another CPU may hear of a later answer first. `None` if the CPU
+    /// looks by itself.
+    #[must_use]
+    pub fn answer_ahead(&mut self, asked: Asked, reply: Reply) -> Option<Late> {
+        self.hand_over(&asked, reply).then_some(Late(asked.cpu))
+    }
+    pub fn interrupts(&mut self, Late(cpu): Late) {
+        let one = self.machine.cpu(cpu);
+        if one.head.pending.fetch_or(CpuHead::HOST, Release) == 0 {
+            self.machine.interrupt(one)
+        }
+    }
+    /// These bytes have come for a `Recv`. They go where it says, and on from where the ring begins.
+    pub fn brings(&mut self, asked: Asked, bytes: &[u8]) {
+        self.brings_and_says(asked, bytes, None)
+    }
+    /// And why there will be no more.
+    pub fn brings_and_says(&mut self, asked: Asked, bytes: &[u8], error: Option<HostError>) {
+        let Request::Recv {
+            ring, first, room, ..
+        } = asked.request
+        else {
+            panic!("it wants no bytes: {asked:?}")
+        };
+        assert!(bytes.len() <= room as usize, "there is no room for these");
+        let start = ring.piece(first, bytes.len() as u64);
+        let (one, two) = bytes.split_at(start.len as usize);
+        let rest = Span {
+            at: ring.at,
+            len: two.len() as u32,
+        };
+        for (to, some) in [(start, one), (rest, two)] {
+            let to = self.machine.ram.bytes(to.at, to.len.into());
+            to.expect("bytes in RAM").copy_from(some)
+        }
+        let count = bytes.len() as u64;
+        self.answer(asked, Reply { count, error })
     }
     /// The kernel takes the answer by itself just before the host looks whether it has. So there's no interrupt, as
     /// `carrick`'s host sends none then. The test sees to it that the CPU is about to look.
@@ -151,10 +227,12 @@ impl Host {
         self.machine.rings(asked.cpu).replies.push(asked.slot)
     }
     /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
-    /// only goes on if the test does something.
-    pub fn stop_the_clock(&mut self) {
+    /// only goes on if the test does something. Says where it stands.
+    pub fn stop_the_clock(&mut self) -> Ticks {
         let Ticks(now) = self.machine.now();
-        self.machine.stands.store(now.max(1), Relaxed)
+        let stands = now.max(1);
+        self.machine.stands.store(stands, Relaxed);
+        Ticks(stands)
     }
     /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
     pub fn time_passes(&mut self, by: Ticks) {
@@ -230,6 +308,16 @@ impl Host {
         let piece = slot.waiting(ring, first + taken as u64);
         self.bytes(piece.expect("no more than the ring holds"))
     }
+    /// How many streams are to close once a `Recv` has come that is still in another CPU's outbox.
+    pub fn early_closes(&self) -> usize {
+        let inbox = &self.machine.power().inbox;
+        let early = inbox.asked.iter().filter(|asked| inbox.is_early(asked));
+        early.count()
+    }
+    /// The kernel doesn't use this stream any more. So a `Recv` about it gets no bytes.
+    pub fn is_closing(&self, stream: StreamId) -> bool {
+        self.machine.power().inbox.book.is_closing(stream)
+    }
     /// How often a CPU has rung for the host.
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells
@@ -284,6 +372,7 @@ pub fn stops_at(place: u64) {
 /// so Miri misses a kernel that relies on it.
 pub(super) fn doorbell() {
     let (machine, cpu) = (machine(), here());
+    machine.stop_if_held(Host::RINGS + u64::from(cpu.0), 1);
     let mut new = Vec::new();
     while let Some(slot) = machine
         .rings(cpu)
@@ -299,11 +388,8 @@ pub(super) fn doorbell() {
     }
     assert!(!new.is_empty(), "a CPU rings, and there is nothing");
     let mut power = machine.power();
-    for asked in &new {
-        power.inbox.book.hears(&asked.request)
-    }
+    new.into_iter().for_each(|asked| power.inbox.takes(asked));
     power.inbox.bells += 1;
-    power.inbox.asked.extend(new);
     machine.over.notify_one()
 }
 impl Machine {

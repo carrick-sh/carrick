@@ -1,24 +1,24 @@
 //! A tree becomes one packed file, and comes back from it as it was.
+mod reader;
+
 use carrick_linux::{
     About, Contents, Device, Gid, Image, Mode, PackError, Packer, Special, TreePath, Uid, WallTime,
 };
-use carrick_linux_abi::Owner;
 use carrick_wire::{
-    Cursor, Record, bytes_of,
+    Cursor, bytes_of,
     image::{
-        BLOCK, BadImage, Folder, LONGEST_TARGET, Name, NameNr, NodeNr, PAGE, PackedHead,
-        PackedName, PackedNode, Piece, Tables, VERSION, What,
+        BLOCK, LONGEST_TARGET, Name, NodeNr, PAGE, PackedHead, PackedNode, Piece, VERSION, What,
     },
 };
+use reader::{Found, Inside, Packed};
 use std::{
     cell::RefCell,
-    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{FileExt, MetadataExt, PermissionsExt, symlink},
+        fs::{MetadataExt, PermissionsExt, symlink},
         net::UnixListener,
     },
     path::{Path, PathBuf},
@@ -53,148 +53,6 @@ impl std::ops::Deref for Scratch {
     }
 }
 
-/// What the packed file has for one path.
-#[derive(Clone, Debug, PartialEq)]
-struct Found {
-    nr: u32,
-    links: u32,
-    runnable: bool,
-    modified: i64,
-    mode: u32,
-    owner: (u32, u32),
-    is: u64,
-    what: Inside,
-}
-#[derive(Clone, Debug, PartialEq)]
-enum Inside {
-    Folder,
-    File(Vec<u8>),
-    Link(Vec<u8>),
-    Special,
-}
-/// Reads a packed file as the kernel does: whatever the file says is checked first.
-struct Packed {
-    all: Vec<u8>,
-    tables: Tables,
-}
-/// What is damaged.
-type Damage = &'static str;
-impl Packed {
-    fn of(file: &File) -> Packed {
-        let mut all = vec![0; file.metadata().unwrap().len() as usize];
-        file.read_exact_at(&mut all, 0).unwrap();
-        let tables = Packed::look_at(&all).unwrap();
-        Packed { all, tables }
-    }
-    fn look_at(all: &[u8]) -> Result<Tables, BadImage> {
-        let head: PackedHead = Cursor::new(all).take().unwrap();
-        head.tables(all.len() as u64)
-    }
-    fn piece(&self, piece: Piece) -> &[u8] {
-        let behind = self.all.get(piece.at() as usize..);
-        let bytes = behind.and_then(|behind| behind.get(..piece.len() as usize));
-        bytes.unwrap_or_else(|| panic!("{piece:?} is outside the file"))
-    }
-    fn record<T: Record>(&self, piece: Piece) -> T {
-        Cursor::new(self.piece(piece)).take().unwrap()
-    }
-    fn node(&self, nr: NodeNr) -> Result<(PackedNode, What), Damage> {
-        let node = self.tables.node(nr).ok_or("there is no such node")?;
-        let node = self.record(node);
-        let what = self.tables.what(nr, &node);
-        Ok((node, what.ok_or("a node makes no sense")?))
-    }
-    fn folder(&self, nr: NodeNr) -> Result<Folder, Damage> {
-        match self.node(nr)?.1 {
-            What::Folder(folder) => Ok(folder),
-            What::File(_) | What::Link(_) | What::Special => Err("this is no folder"),
-        }
-    }
-    fn name(&self, nr: NameNr) -> Result<(Name<'_>, NodeNr), Damage> {
-        let name = self.tables.name(nr).ok_or("there is no such name")?;
-        let name: PackedName = self.record(name);
-        let text = self.tables.text(&name).ok_or("a name has no place")?;
-        let text = Name::new(self.piece(text)).map_err(|_| "this is no name")?;
-        Ok((text, name.node()))
-    }
-    /// All names in a folder.
-    fn list(&self, folder: Folder) -> Result<Vec<(NameNr, Name<'_>, NodeNr)>, Damage> {
-        let nrs = (0..folder.len()).map(|place| folder.name(place).unwrap());
-        let names = nrs.map(|nr| self.name(nr).map(|(name, node)| (nr, name, node)));
-        let names = names.collect::<Result<Vec<_>, _>>()?;
-        let sorted = names.is_sorted_by(|(_, one, _), (_, next, _)| one < next);
-        sorted
-            .then_some(names)
-            .ok_or("the names in a folder aren't sorted")
-    }
-    /// One name in a folder, found by halves.
-    fn look_up(&self, folder: Folder, wanted: Name<'_>) -> Result<Option<NodeNr>, Damage> {
-        let (mut from, mut to) = (0, folder.len());
-        while from < to {
-            let middle = from + (to - from) / 2;
-            let (name, node) = self.name(folder.name(middle).unwrap())?;
-            match wanted.cmp(&name) {
-                Ordering::Less => to = middle,
-                Ordering::Equal => return Ok(Some(node)),
-                Ordering::Greater => from = middle + 1,
-            }
-        }
-        Ok(None)
-    }
-    /// The way from a folder up to the root, as getcwd(3) goes it.
-    fn climb(&self, mut nr: NodeNr) -> Result<(), Damage> {
-        let mut steps = 0;
-        while nr != NodeNr::ROOT {
-            let folder = self.folder(nr)?;
-            self.name(folder.own_name().ok_or("a folder without a name")?)?;
-            nr = folder.parent();
-            steps += 1;
-            assert!(steps < 1000, "{nr:?} never gets to the root");
-        }
-        Ok(())
-    }
-    /// Every path in it.
-    fn tree(&self) -> Result<BTreeMap<Vec<u8>, Found>, Damage> {
-        let mut tree = BTreeMap::new();
-        let mut folders = vec![(NodeNr::ROOT, Vec::new())];
-        tree.insert(b"/".to_vec(), self.found(NodeNr::ROOT)?);
-        while let Some((nr, path)) = folders.pop() {
-            for (name, text, node) in self.list(self.folder(nr)?)? {
-                let path = [&path, &b"/"[..], text.bytes()].concat();
-                if let What::Folder(inner) = self.node(node)?.1 {
-                    // Otherwise a folder could be below itself, and there would be no end.
-                    if (inner.parent(), inner.own_name()) != (nr, Some(name)) {
-                        return Err("this isn't the way to the folder");
-                    }
-                    folders.push((node, path.clone()));
-                }
-                tree.insert(path, self.found(node)?);
-            }
-        }
-        Ok(tree)
-    }
-    fn found(&self, nr: NodeNr) -> Result<Found, Damage> {
-        let (node, what) = self.node(nr)?;
-        let what = match what {
-            What::Folder(_) => Inside::Folder,
-            What::File(bytes) => Inside::File(self.piece(bytes.piece()).into()),
-            What::Link(way) => Inside::Link(self.piece(way).into()),
-            What::Special => Inside::Special,
-        };
-        let facts = node.facts();
-        let owner: Owner = facts.owner.read();
-        Ok(Found {
-            nr: nr.get(),
-            links: facts.links,
-            runnable: facts.runnable,
-            modified: facts.modified.0,
-            mode: owner.mode.0,
-            owner: (owner.user.0, owner.group.0),
-            is: owner.is.0,
-            what,
-        })
-    }
-}
 fn tree(image: &Image) -> BTreeMap<Vec<u8>, Found> {
     Packed::of(image.file()).tree().unwrap()
 }
@@ -992,15 +850,9 @@ fn whatever_is_damaged_has_an_answer() {
     }
     assert!(heads > 11 * 20, "only {heads} heads were refused");
     assert!(trees > 1000, "only {trees} trees were damaged");
-    // Only a folder has a name of its own, and a device has no bytes. Any other word is noticed or shows somewhere.
-    let (size, begins, own) = (16, 24, 40);
-    let nobodys = [
-        ("file", own),
-        ("link", own),
-        ("special", size),
-        ("special", begins),
-        ("special", own),
-    ];
+    // A device has no bytes. Any other word is noticed or shows somewhere.
+    let (size, begins) = (16, 24);
+    let nobodys = [("special", size), ("special", begins)];
     assert_eq!(unseen, BTreeSet::from(nobodys));
 }
 

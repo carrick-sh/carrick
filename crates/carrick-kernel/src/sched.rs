@@ -4,7 +4,9 @@
     reason = "a late `nudge` reads a seat's CPU, and the rest is `Platform`'s own"
 )]
 use crate::{
-    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit, drain_here, last_words,
+    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, audit,
+    drain::catch_up,
+    drain_here, last_words,
     trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
@@ -169,6 +171,19 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    /// A drain point, a look at the clock, and then others have a turn.
+    ///
+    /// A long change of a space may do that although it has its `change`, and a fork does too. Only somebody else in the same space
+    /// can wait for that. Two programs have one if a parent that sleeps in `vfork` lends it on, and whoever is between them is
+    /// killed. Then one of them may wait there in the middle of a pipe's turn, and another program waits for that one. Nothing
+    /// hangs for good, but programs that compute on every CPU hold up all three until there are time slices (SLICES.md, "The
+    /// builders' gap list").
+    fn pauses(at: &mut At<'_, ChangeL>) {
+        catch_up::<Self>(at);
+        if !wrong!(LongLoopKeepsItsCpu) {
+            give_way::<A>(at)
+        }
     }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;
@@ -449,6 +464,15 @@ enum Joins {
     /// It is [prompt](Thread::is_prompt).
     AtTheFront,
 }
+/// Some of the machine's CPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSet(u64);
+impl CpuSet {
+    /// The lowest number comes first.
+    pub fn each(self) -> impl Iterator<Item = CpuId> + Clone {
+        each(self.0)
+    }
+}
 /// Bare until #4616: a set of CPUs, a bit for each.
 fn each(cpus: u64) -> impl Iterator<Item = CpuId> + Clone {
     let all = (0..u64::BITS).map(CpuId);
@@ -522,7 +546,7 @@ impl RunQueue {
         } else if self.asleep != 0 {
             CpuId(self.asleep.trailing_zeros())
         } else {
-            return None;
+            return wrong!(WakesABusyCpu).then_some(best);
         };
         self.awake(cpu);
         Some(cpu)
@@ -749,6 +773,10 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
     }
     // SAFETY: it's the running thread's, which has its own token and no spinlock.
     unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
+}
+/// See [`Kernel::cpus`](crate::Kernel::cpus).
+pub(crate) fn cpus<A: Arch>(at: &mut At<'_, Top>) -> CpuSet {
+    CpuSet(Desk::<A>::here().queue.with(at, |queue, _| queue.all))
 }
 /// See [`Cx::out_if_alone`](crate::Cx::out_if_alone).
 ///

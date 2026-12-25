@@ -1,0 +1,30 @@
+{
+  "program": "no_new_privs",
+  "arch": "aarch64",
+  "program_sha256": "c79af974cd33750e168cabaeb978b5ec75d3217161d5426976af0a1026875215",
+  "brings": {
+    "no_new_privs": "c79af974cd33750e168cabaeb978b5ec75d3217161d5426976af0a1026875215"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 764,
+  "stdout_sha256": "37a4ad73f34567294feb935f42cab03170c2449def1f8eb6208ff0bfe2026495",
+  "stdout": "to ask, with something in an argument that has to be 0\n  the first -22\n  the first, above its low half -22\n  the second -22\n  the third -22\n  the fourth -22\n  the fourth, above its low half -22\n  nobody looks at the last register 1\nto set, and it's wrong\n  0 -22\n  2 -22\n  the largest number -22\n  1, and more above its low half -22\n  1, and something in the second -22\n  in the third -22\n  in the fourth -22\n  above its low half -22\n  2, and something in all others -22\n  as it was before 1\nno new rights\n  1 0\n    now 1\n  1 again 0\n  0 -22\n    now 1\n  only the low half of the operation counts 0\n    now 1\n  1, and something in the last register 0\na child of this one\n  has 1\na new program\n  has 1\n  0 -22\n  its child has 1\nits parent\n  has what it had before 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "05e8c654d173d314d04d0c23ac6b16ae0a92db6f5370eef350e5a9f580ae1434",
+    "noticed": [
+      64,
+      167,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}

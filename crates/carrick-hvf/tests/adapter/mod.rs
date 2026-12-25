@@ -18,6 +18,7 @@ use std::{
     arch::global_asm,
     fs::File,
     io::Write,
+    ops::RangeInclusive,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
@@ -41,6 +42,7 @@ global_asm!(
     "_guest:",
     ".quad Lhalt - _guest, Lspin - _guest, Lring - _guest, Lidle - _guest",
     ".quad Limage - _guest, Lclock - _guest, Limage_wait - _guest, Lfill - _guest",
+    ".quad Lturns - _guest",
     // The only exception that anyone expects is an interrupt.
     ".balign 2048",
     "Lvectors:",
@@ -189,6 +191,24 @@ global_asm!(
     "mrs x2, cntvct_el0",
     "str x2, [x0]",
     "hvc #1",
+    // CPU 0 has the even turns, and CPU 1 the odd ones. Each compares the counter with the latest that anybody has read.
+    "Lturns:",
+    "ldar x2, [x0]",
+    "and x3, x2, #1",
+    "cmp x3, x1",
+    "b.ne Lturns",
+    "isb",
+    "mrs x4, cntvct_el0",
+    "ldr x5, [x0, #8]",
+    "str x4, [x0, #8]",
+    "cmp x4, x5",
+    "b.hs 2f",
+    "ldr x5, [x0, #16]",
+    "add x5, x5, #1",
+    "str x5, [x0, #16]",
+    "2: add x2, x2, #1",
+    "stlr x2, [x0]",
+    "b Lturns",
     // In each register a number of its own.
     "Lfill:",
     "mov x0, #0x40",
@@ -231,6 +251,7 @@ enum Program {
     Clock,
     ImageWait,
     Fill,
+    Turns,
 }
 impl Program {
     fn start(self) -> u64 {
@@ -262,8 +283,22 @@ fn alone() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(|failed| failed.into_inner())
 }
+/// What both of the host's clocks say.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    ticks: u64,
+    wall: SystemTime,
+}
+impl Look {
+    fn new() -> Look {
+        let (ticks, wall) = (now(), SystemTime::now());
+        Look { ticks, wall }
+    }
+}
 struct Machine {
     vm: Arc<Vm>,
+    /// Before it was there, and after.
+    made: [Look; 2],
     facts: HostFacts,
     rings: Arc<Rings>,
     cpus: CpuCount,
@@ -285,9 +320,11 @@ impl Machine {
     }
     fn with_bell(cpus: u32, bell: Arc<dyn Bell>, rings: Arc<Rings>) -> Machine {
         let alone = alone();
+        let begins = Look::new();
         let (vm, facts) = Vm::create(&config(cpus), (), bell).unwrap();
         let m = Machine {
             vm: Arc::new(vm),
+            made: [begins, Look::new()],
             facts,
             rings,
             cpus: config(cpus).cpus,
@@ -301,6 +338,12 @@ impl Machine {
         m.set(TABLE, DEVICE);
         m.set(TABLE + (CODE >> 30) * 8, CODE | NORMAL);
         m
+    }
+    /// What the guest's counter may say, if it was read between two looks at the host's. It has been 0 while somebody made the
+    /// machine.
+    fn between(&self, before: u64, after: u64) -> RangeInclusive<u64> {
+        let [begins, made] = self.made;
+        before.saturating_sub(made.ticks)..=after - begins.ticks
     }
     fn bytes(&self, at: u64, len: u64) -> carrick_wire::Racy<'_> {
         self.vm.ram().bytes(Gpa(at), len).unwrap()
@@ -390,7 +433,7 @@ fn pause(round: u64) {
     target_os = "macos",
     expect(deprecated, reason = "the replacement is one more crate, for one call")
 )]
-/// The host's own clock, which the guest's counter has to be.
+/// The host's own counter.
 fn now() -> u64 {
     #[cfg(target_os = "macos")]
     // SAFETY: always allowed.
@@ -674,26 +717,46 @@ fn a_freshly_loaded_kernel_runs() {
     }
 }
 
+/// The host's counter has been running for longer. A later machine begins at 0 too, whatever the first one's says by then.
 #[test]
-fn guest_and_host_read_one_clock() {
+fn a_counter_begins_with_its_machine() {
+    for _ in 0..2 {
+        let m = Machine::new(1);
+        let (mut cpu, all) = m.bind(Program::Clock.start());
+        let before = now();
+        assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+        let (may, says) = (m.between(before, now()), m.get(DATA));
+        assert!(
+            may.contains(&says),
+            "the guest's counter says {says}, and not one of {may:?}"
+        );
+
+        // Somebody may set the wall clock a little meanwhile.
+        const ABOUT: Duration = Duration::from_secs(1);
+        let [begins, made] = m.made;
+        let may = wall_time(begins.wall - ABOUT)..=wall_time(made.wall + ABOUT);
+        let says = m.facts.wall;
+        assert!(
+            may.contains(&says),
+            "the wall clock said {says:?} when the counter was 0, and not one of {may:?}"
+        );
+    }
+}
+/// They take turns, and each reads the counter after the other has.
+#[test]
+fn two_cpus_never_see_time_go_back() {
+    const TURNS: u64 = 10_000;
+    let m = Machine::new(2);
+    m.while_running(Program::Turns, |_| {
+        until("the CPUs' turns", || m.get(DATA) >= TURNS);
+    });
+    let [_, latest, backwards] = [0, 8, 16].map(|at| m.get(DATA + at));
+    assert_eq!(backwards, 0, "time went back, and at last it was {latest}");
+}
+/// It's as fast as the machine says.
+#[test]
+fn the_counter_keeps_its_speed() {
     let m = Machine::new(1);
-    let (mut cpu, all) = m.bind(Program::Clock.start());
-    let before = now();
-    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
-    let after = now();
-    let guest_time = m.get(DATA);
-    assert!((before..after).contains(&guest_time));
-
-    // The counter and the wall clock together say what time it is. A second is much more than two looks are apart.
-    let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let wall = wall.expect("it's later than 1970").as_nanos() as i128;
-    let runs = i128::from(guest_time) * 1_000_000_000 / i128::from(m.facts.counter_hz.get());
-    let late = wall - (i128::from(m.facts.wall.0) + runs);
-    assert!(
-        (-1_000_000_000..60_000_000_000).contains(&late),
-        "the guest's clock is late by {late} ns"
-    );
-
     let (start, ticks) = (Instant::now(), now());
     #[expect(
         clippy::disallowed_methods,

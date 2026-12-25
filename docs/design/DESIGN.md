@@ -61,7 +61,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
-| `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
+| `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack: its files have the types of `carrick-linux` | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
@@ -197,7 +197,7 @@ pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted(StartEr
 
 // stop.rs and num.rs, slice 1
 pub const fn stop(law: &'static str) -> !;  pub const fn check(ok: bool, law: &'static str);  pub const fn laid_out(ok: bool);  pub fn must<T>(there: Option<T>, law: &'static str) -> T;
-pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its own `Instant` for the same thing
+pub struct Ticks(pub u64);  // the machine's one counter, which is 0 when it begins. `carrick-sync` had its own `Instant` for the same thing
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```
 
@@ -376,7 +376,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too. So one that nobody shows is missed silently only if another one is shown twice.
 
-**Drain points:** before user mode, before every switch away, when idle, in `breathe()`, and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
+**Drain points:** before user mode, before every switch away, when idle, in `breathe()` and in long changes of memory (`Sys::pauses`), and in the long loops at the end of a process (`LastOut::pauses`). Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
 **What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order that the copy tries. A scenario with too many has a limit on forced switches beside it, from 2 to 5, and every mistake is caught within the limit. What the copy leaves out is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
@@ -630,7 +630,7 @@ An offer lives until it is opened, or until its job is reported as over. The ker
 
 ```rust
 let machine = Machine::new(linux(), Duration::from_secs(10))?;  // KVM or HVF, else the soft CPU
-let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo", "hello"]))?.wait_with_output()?;
+let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo", "hello"]).launch()?)?.wait_with_output()?;
 
 impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock, entropy
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
@@ -650,7 +650,7 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 *One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
 
-**A program can be started without some of Linux** (charter, decision 14). `Program::features` in `carrick-linux` says what it has, and the default is everything. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
+**A program can be started without some of Linux** (charter, decision 14). `Program::features` in `carrick-linux` says what it has, and the default is everything but `rseq`, which nobody has written yet. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
 
 `run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
@@ -806,7 +806,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
-**The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first.
+**The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first. **Everything but `rseq` is on** unless somebody says otherwise: slice 4 writes that, and until then each C library would ask for it in vain at the start of each program, and be counted.
 
 **One place in the door asks,** before it looks which call it is, so it holds for a call that nobody has written, too. What is off isn't counted as a gap. Flags and files have no such place: whoever writes a call or a file that the table names asks `Features::has` there. The same goes for `io_uring`: it opens a socket or changes an epoll set without a call that the door could see, so these operations are under the feature that they belong to. The set is in `LinuxProcess` from its first moment, and nothing changes it.
 

@@ -7,12 +7,13 @@ use super::{
     platform::{Loom, Seat, cpu, join, top},
 };
 use crate::{
-    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, trace::count,
+    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, time::Times,
+    trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Ref, Sys};
-use carrick_sync::{At, Current, Keep, MembersL, SpinLock, Word};
-use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
+use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing, WallTime};
 use loom::{
     sync::atomic::{AtomicU32, fence},
     thread::{JoinHandle, current, park, spawn},
@@ -22,6 +23,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell, UnsafeCell},
     collections::VecDeque,
     mem::{ManuallyDrop, MaybeUninit},
+    num::NonZeroU64,
     ptr::{self, NonNull, null},
     sync::atomic::{
         AtomicUsize,
@@ -158,6 +160,7 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             may_run: may_run::<ONE>,
             unused_stack,
             give_way: |_| unreachable!("nobody here has a turn to give"),
+            cpus: |_| unreachable!("nobody here asks how many there are"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
@@ -165,7 +168,12 @@ pub fn start_with<const ONE: bool>(frames: usize, kinds: Add<Loom<ONE>>) {
             checks: None,
         }
     };
-    let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all());
+    // Nobody here asks what time it is.
+    let times = Times {
+        hz: NonZeroU64::MIN,
+        wall_at_zero: WallTime(0),
+    };
+    let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all(), times);
     let home = home::<Loom<ONE>>();
     let twice = home
         .kernel
@@ -322,6 +330,9 @@ impl<const ONE: bool> Sys for Loom<ONE> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn pauses(_: &mut At<'_, ChangeL>) {
+        unreachable!("nobody here has a turn to give")
     }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();

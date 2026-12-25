@@ -35,6 +35,10 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
+    AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
+    /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
+    MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];
@@ -53,6 +57,30 @@ carrick_wire::mistakes! {
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
     /// `arch_prctl` takes the thread pointer for the other one.
     FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
+    /// A process has said that no program gives it new rights, and takes that back.
+    ThereIsAWayBack => [
+        "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x0",
+        "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+    /// `prctl` takes anything where it wants a 0. A later Linux may mean something by it.
+    NobodyWantsAZero => [
+        "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x1 behind it",
+        "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
+    /// `setuid(-1)` is for user 4294967295.
+    MinusOneIsSomebody => [
+        "carrick-linux-abi minus_1_is_nobody" says "user 0xffffffff",
+        "carrick-ladder programs_from_the_manuals" says "users: not as on Linux"];
+    /// A program has room for half a word, and gets a whole one.
+    HalfAWordWillDo => [
+        "carrick-linux-abi there_is_room_for_the_cpus_or_not" says "0x1",
+        "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
+    /// So much room that its bits don't fit in 32 bits is taken for enough.
+    NoBitIsTooMany => [
+        "carrick-linux-abi there_is_room_for_the_cpus_or_not" says "0x20000000",
+        "carrick-ladder programs_from_the_manuals" says "sched_getaffinity: not as on Linux"];
+    /// A C library asks for `rseq` at each start, and each time that counts as a gap in carrick.
+    RseqIsOnAtFirst => [
+        "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "at first",
+        "carrick-ladder a_call_that_is_off_is_no_gap" says "`rseq` is off at first"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
     GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.
@@ -111,6 +139,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// A file from before 1970 seems to be from after it, by a second or two.
+    TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
     /// The limit that holds can be above the one that it can't go over.
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.
@@ -126,4 +156,8 @@ carrick_wire::mistakes! {
     /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
     /// `a_process_may_leave_a_core_or_not` notices it too, but only Linux has that test.
     TwoIsAYes => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
+    /// A machine that has just started says that it's up for 0 seconds.
+    ASecondCountsOnceItIsOver => [
+        "carrick-linux-abi a_machine_says_what_it_is" says "how long it's up",
+        "carrick-ladder a_program_hears_what_its_machine_has" says "how long it's up"];
 }

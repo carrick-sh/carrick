@@ -1,4 +1,4 @@
-//! Whom a number means, and which signals are in a set.
+//! Whom a number means, which signals are in a set, and what a program may say about itself.
 use carrick_linux_abi::*;
 use carrick_wire::{Cursor, bytes_of};
 
@@ -480,5 +480,64 @@ mod linux {
         })
         .join()
         .unwrap()
+    }
+}
+/// PR_SET_NO_NEW_PRIVS(2const): only 1, and only with zeros behind it. Of all of them every bit counts.
+#[test]
+fn a_process_can_only_say_no_to_new_rights() {
+    for (raw, no, zero) in [
+        (0, false, true),
+        (1, true, false),
+        (2, false, false),
+        (1 << 32, false, false),
+        (1 << 32 | 1, false, false),
+        (u64::MAX, false, false),
+    ] {
+        let ours = MoreRights::from_arg(raw);
+        assert_eq!(ours, no.then_some(MoreRights::Never), "{raw:#x}");
+        assert_eq!(Zero::from_arg(raw).is_some(), zero, "{raw:#x} behind it");
+    }
+}
+/// setuid(2) and setgid(2): -1 is nobody, in the low half. Whether one may become anybody else is another question.
+#[test]
+fn minus_1_is_nobody() {
+    let high = 1 << 32;
+    let last: u64 = u32::MAX.into();
+    for (raw, nobody) in [
+        (0, false),
+        (1, false),
+        (high, false),
+        (last - 1, false),
+        (last, true),
+        (high | last, true),
+        (u64::MAX, true),
+    ] {
+        assert_eq!(Uid::from_arg(raw).is_none(), nobody, "user {raw:#x}");
+        assert_eq!(Gid::from_arg(raw).is_none(), nobody, "group {raw:#x}");
+    }
+}
+/// sched_getaffinity(2): whole words, and at least one. How many bits that are has to fit in 32 bits.
+#[test]
+fn there_is_room_for_the_cpus_or_not() {
+    let wraps = 1 << 29;
+    let high = 1 << 32;
+    for (len, enough) in [
+        (0, false),
+        (1, false),
+        (7, false),
+        (8, true),
+        (12, false),
+        (16, true),
+        (4096, true),
+        (wraps, false),
+        (wraps + 4, false),
+        (wraps + 8, true),
+        (high - 8, true),
+        (high, false),
+        (high + 8, true),
+        (u64::MAX - 7, true),
+        (u64::MAX, false),
+    ] {
+        assert_eq!(RoomForCpus::from_arg(len).is_some(), enough, "{len:#x}");
     }
 }

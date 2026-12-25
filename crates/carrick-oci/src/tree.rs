@@ -6,11 +6,12 @@
 //!
 //! This makes no file on the host, and no name from an archive ever gets to the host's file system.
 use crate::{
-    Error, Image, Layer, Watch,
+    Digest, Error, Image, Layer, Watch,
     tar::{Archive, Head, LONGEST_PATH, What},
     unpack::{Allowed, Unpacked},
 };
-use carrick_wire::wrong;
+use carrick_linux::{Device, Gid, Mode, Uid, WallTime};
+use carrick_wire::{image::MOST, wrong};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     io::{self, BufRead, Read},
@@ -29,7 +30,13 @@ pub struct TreeLimits {
     ///
     /// It's the limit for the work with the names too. So an extended head counts like a name, and so does each link on the
     /// way to a file, every time that somebody follows it.
+    ///
+    /// Whoever [packs](Image::packed) the image needs the whole path of each name as well. These may take as much again.
     pub names: u64,
+    /// The most bytes that the [packed file](Image::packed) may have. Each file begins at a page there, so many small ones
+    /// can take more room than they did in the layers. No machine takes more than 16 GiB, whatever this says.
+    /// [`Image::tree`] makes no file, and doesn't look at this.
+    pub packed: u64,
 }
 
 impl Default for TreeLimits {
@@ -39,100 +46,27 @@ impl Default for TreeLimits {
         TreeLimits {
             unpacked: 64 << 30,
             names: 1 << 30,
+            packed: MOST,
         }
     }
 }
 
-// `Mode`, `UserId` and `GroupId` are types of this crate, because it doesn't know `carrick-linux-abi`. Whoever packs a
-// tree for the machine turns them into `Mode`, `Uid` and `Gid` there, in one place, with a test that no value gets lost.
-/// Who may do what with a file: the lowest twelve bits that `stat` shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Mode(u16);
-
-impl Mode {
-    pub(crate) const LINK: Mode = Mode(0o777);
-    /// For a folder that no layer says anything about.
-    const FOLDER: Mode = Mode(0o755);
-    /// Old archives also have the kind of the file in there.
-    pub(crate) fn new(bits: u64) -> Mode {
-        Mode(u16::try_from(bits & 0o7777).unwrap_or_default())
-    }
-    /// The twelve bits.
-    pub fn bits(self) -> u16 {
-        self.0
-    }
-}
-
-/// The number of a user. It's never the highest one, because that is nobody's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UserId(pub u32);
-/// The number of a group. It's never the highest one, because that is nobody's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GroupId(pub u32);
-
-/// When a file was changed: seconds since 1970, and billionths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Time {
-    seconds: u64,
-    billionths: u32,
-}
-
-impl Time {
-    /// The last second that fits into 63 bits of billionths, in the year 2262. Docker makes 1970 of anything later, and
-    /// so do we.
-    const LAST: u64 = i64::MAX.unsigned_abs() / 1_000_000_000;
-    pub(crate) fn new(seconds: u64, billionths: u32) -> Time {
-        if seconds > Time::LAST {
-            return Time::default();
-        }
-        Time {
-            seconds,
-            billionths,
-        }
-    }
-    /// Whole seconds since 1970.
-    pub fn seconds(self) -> u64 {
-        self.seconds
-    }
-    /// Billionths of a second on top. There are fewer than a billion.
-    pub fn billionths(self) -> u32 {
-        self.billionths
-    }
-}
-
-/// The number of a device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Device {
-    major: u32,
-    minor: u32,
-}
-
-impl Device {
-    /// Linux has 12 bits for the first number and 20 for the second.
-    pub(crate) fn new(major: u32, minor: u32) -> Option<Device> {
-        (major < 1 << 12 && minor < 1 << 20).then_some(Device { major, minor })
-    }
-    /// Which driver.
-    pub fn major(self) -> u32 {
-        self.major
-    }
-    /// Which of its devices.
-    pub fn minor(self) -> u32 {
-        self.minor
-    }
-}
+/// Who may do what with a link. Nobody can change that on Linux.
+pub(crate) const ANYBODYS: Mode = Mode(0o777);
+/// Who may do what with a folder that no layer says anything about.
+const OPEN: Mode = Mode(0o755);
 
 /// All that a file has beside its names and its contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attributes {
-    /// Who may do what.
+    /// Who may do what: the lowest twelve bits that `stat` shows.
     pub mode: Mode,
-    /// Whose it is.
-    pub user: UserId,
-    /// Which group's it is.
-    pub group: GroupId,
+    /// Whose it is. It's never the highest number, because that is nobody's.
+    pub user: Uid,
+    /// Which group's it is. It's never the highest number either.
+    pub group: Gid,
     /// When it was last changed.
-    pub modified: Time,
+    pub modified: WallTime,
     /// Such as `security.capability`, by name.
     pub extended: BTreeMap<Box<[u8]>, Box<[u8]>>,
 }
@@ -141,10 +75,10 @@ impl Attributes {
     /// A folder that a layer only passes through. Docker says the same, and the time at which it unpacks.
     fn of_a_folder() -> Attributes {
         Attributes {
-            mode: Mode::FOLDER,
-            user: UserId(0),
-            group: GroupId(0),
-            modified: Time::default(),
+            mode: OPEN,
+            user: Uid(0),
+            group: Gid(0),
+            modified: WallTime(0),
             extended: BTreeMap::new(),
         }
     }
@@ -209,6 +143,17 @@ impl<'t> Entry<'t> {
             Inside::Pipe => Kind::Pipe,
         }
     }
+    /// Where its bytes are, if it's a file.
+    pub(crate) fn place(&self) -> Option<Place> {
+        match &self.node.what {
+            Inside::File(place) => Some(*place),
+            Inside::Folder(_)
+            | Inside::Link(_)
+            | Inside::Characters(_)
+            | Inside::Blocks(_)
+            | Inside::Pipe => None,
+        }
+    }
     /// All else about it.
     pub fn attributes(&self) -> &'t Attributes {
         &self.node.attributes
@@ -235,10 +180,10 @@ enum Inside {
 
 /// Where the bytes of a file are: how far into the tar of which layer. They sort as somebody comes past them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
+pub(crate) struct Place {
     layer: usize,
     at: u64,
-    size: u64,
+    pub(crate) size: u64,
 }
 
 /// The files of an image, as its first program finds them.
@@ -326,7 +271,8 @@ impl Budget {
     pub(crate) fn take(&mut self, text: u64) -> Result<(), TooMany> {
         self.take_only(text.checked_add(512).ok_or(TooMany)?)
     }
-    fn take_only(&mut self, bytes: u64) -> Result<(), TooMany> {
+    /// For what takes no more memory than its text, or only time.
+    pub(crate) fn take_only(&mut self, bytes: u64) -> Result<(), TooMany> {
         match self.left.checked_sub(bytes) {
             Some(left) => self.left = left,
             None if wrong!(AnyNumberOfNames) => {}
@@ -336,7 +282,7 @@ impl Budget {
     }
     /// Was there so much work with the names that whoever waits should be asked again? That's several
     /// hundred files.
-    fn is_long(&mut self) -> bool {
+    pub(crate) fn is_long(&mut self) -> bool {
         let long = self.asked.saturating_sub(self.left) >= 1 << 20;
         if long {
             self.asked = self.left;
@@ -350,7 +296,7 @@ impl Budget {
         }
     }
 }
-fn len(text: &[u8]) -> u64 {
+pub(crate) fn len(text: &[u8]) -> u64 {
     u64::try_from(text.len()).unwrap_or(u64::MAX)
 }
 
@@ -433,6 +379,10 @@ impl<'image> Tree<'image> {
         Ok(tree)
     }
 
+    /// Whoever waits hears of this one if there is work that belongs to none. Without any there are no files.
+    pub(crate) fn first_layer(&self) -> Option<&Digest> {
+        self.layers.first().map(Layer::digest)
+    }
     /// Every name, folder by folder: first the folder, and then what is in it, sorted by its bytes. The root comes first.
     pub fn walk(&self) -> Walk<'_> {
         Walk {
@@ -646,7 +596,7 @@ impl<'image> Tree<'image> {
             }
             extended.extend(new.extended);
             node.attributes = Attributes {
-                mode: if is_link { Mode::LINK } else { new.mode },
+                mode: if is_link { ANYBODYS } else { new.mode },
                 extended,
                 ..new
             };
@@ -797,14 +747,14 @@ impl<'image> Tree<'image> {
             return Ok(());
         };
         let mut rights = Attributes {
-            modified: Time::default(),
+            modified: WallTime(0),
             ..other.attributes.clone()
         };
         if wrong!(APrivateFolderIsRoots) {
-            (rights.user, rights.group) = (UserId(0), GroupId(0));
+            (rights.user, rights.group) = (Uid(0), Gid(0));
         }
         if wrong!(APrivateFolderIsOpen) {
-            rights.mode = Mode::FOLDER;
+            rights.mode = OPEN;
         }
         self.takes_extended(&rights)?;
         if let Some(node) = self.nodes.get_mut(id.0) {
