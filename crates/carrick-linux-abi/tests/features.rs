@@ -3,10 +3,13 @@ use carrick_linux_abi::{Call, Feature, Features, MissingNeed, aarch64, x86_64};
 
 #[test]
 fn everything_is_on_unless_somebody_says_so() {
-    let all = Features::default();
-    assert_eq!(Features::without([]), Ok(all));
+    let first = Features::default();
+    assert_eq!(Features::without([]), Ok(first));
     for &feature in Feature::ALL {
-        assert!(all.has(feature), "{feature:?}");
+        assert!(Features::EVERYTHING.has(feature), "{feature:?}");
+        // Slice 4 writes that one.
+        let on = feature != Feature::Rseq;
+        assert_eq!(first.has(feature), on, "{feature:?} at first");
     }
     let everything =
         Features::without(Feature::ALL.iter().copied()).expect("nothing is left that needs any");
@@ -22,7 +25,8 @@ fn one_goes_and_the_others_stay() {
         let set = Features::without(Feature::ALL.iter().copied().filter(|one| gone(*one)));
         let set = set.expect("nothing that is on needs it");
         for &one in Feature::ALL {
-            assert_eq!(set.has(one), !gone(one), "{one:?} without {off:?}");
+            let on = !gone(one) && Features::default().has(one);
+            assert_eq!(set.has(one), on, "{one:?} without {off:?}");
         }
     }
 }
