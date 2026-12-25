@@ -539,7 +539,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Wait4
         | Call::Waitid
         | Call::Pipe
-        | Call::Pipe2 => {
+        | Call::Pipe2
+        | Call::SchedGetaffinity => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -570,6 +571,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
         Call::SchedYield => false,
+        // Nobody becomes somebody else.
+        Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
@@ -600,15 +608,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Ioctl
         | Call::Mremap
         | Call::Madvise
-        | Call::Getuid
-        | Call::Geteuid
-        | Call::Getgid
-        | Call::Getegid
-        | Call::Setuid
-        | Call::Setgid
         | Call::ClockGettime
         | Call::ClockGetres
-        | Call::SchedGetaffinity
         | Call::Sysinfo
         | Call::Unknown(_) => false,
     }

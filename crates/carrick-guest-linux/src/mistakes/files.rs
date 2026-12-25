@@ -1,5 +1,7 @@
 //! What can go wrong in `files.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// `readv` without any bytes looks at what it would read from.
+    NoBytesOfAFolder => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes" says "no pieces of a folder"];
     /// `readv` stops once it has read a page.
     AReadEndsWithAPage => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
     /// A program without file locks still gets to them through `fcntl`.
@@ -26,4 +28,8 @@ carrick_wire::mistakes! {
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
         says "what isn't written"];
+    /// The host has input for a program, and the program gets the null device.
+    NobodyHandsTheInputOver => ["carrick-ladder a_program_reads_its_input" says "how often it asks for bytes"];
+    /// The host can't say what comes next in an input, and the program hears EPIPE, as if it had written.
+    ABrokenInputIsAPipe => ["carrick-ladder an_input_that_the_host_refuses" says "how it ended"];
 }

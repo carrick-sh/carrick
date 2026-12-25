@@ -3,8 +3,8 @@ extern crate std;
 
 use crate::{
     calls::{
-        ANSWERS, DATA, ENDED, F_SETFL, PAGE, Texts, boot_on, call, file_with, forks, no, program,
-        runs_in,
+        ANSWERS, DATA, ENDED, F_SETFL, PAGE, Texts, boot_on, call, far, file_with, forks, no,
+        program, runs_in,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
 };
@@ -202,6 +202,33 @@ fn a_hole_sets_the_position_back() {
     })
 }
 
+/// The same, but there is a whole stretch before the hole, and 96 bytes of the next one.
+#[test]
+fn a_hole_behind_the_first_stretch() {
+    const LEN: u32 = 1 << 20;
+    const FITS: i64 = LEN as i64 + 96;
+    alone("read::tests::a_hole_behind_the_first_stretch", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let to = DATA + 2 * PAGE as u32 - 96;
+        let steps = [
+            call(SYS_OPEN, [path, 0]),
+            call(SYS_READ, [FILE, to, 2 * LEN]),
+            call(SYS_LSEEK, [FILE, 0, CUR]),
+            call(SYS_PREAD64, [FILE, to, 2 * LEN, 0]),
+        ];
+        let program = file_with(&steps, &texts.0, LEN as usize + 2 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(1);
+        let image = numbers(3 * LEN as usize / 8);
+        let there = host.map_image(image.file());
+        let (_, answers) = runs_in(&mut host, Some(&there), 1, &program);
+        let want = [FILE.into(), FITS, FITS, FITS];
+        assert_eq!(answers, want, "what fitted into both stretches counts");
+        stop(host)
+    })
+}
+
 /// It reads 8 MiB. There is one CPU, so nobody hears of the kill unless the read gives way.
 #[test]
 fn a_long_read_is_killed() {
@@ -223,6 +250,115 @@ fn a_long_read_is_killed() {
     })
 }
 
+/// The child reads, and its parent sends it SIGQUIT. Their container goes on, so only the signal ends the read. SIGKILL wouldn't do
+/// here: it ends the process at once, and whoever breathes hears of that anyway. This one waits until the thread takes it.
+#[test]
+fn a_signal_ends_a_long_read() {
+    const LEN: u32 = 8 << 20;
+    const CHILD: u32 = 2;
+    const SIGQUIT: u32 = 3;
+    alone("read::tests::a_signal_ends_a_long_read", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let (parent, status) = (DATA + 1024, DATA + 2048);
+        let to = DATA + PAGE as u32;
+        let kills = [
+            Step::Load(parent.into()),
+            call(SYS_KILL, [CHILD, SIGQUIT]),
+            call(SYS_WAIT4, [CHILD, status, 0, 0]),
+            call(SYS_LSEEK, [FILE, 0, CUR]),
+            call(SYS_WRITE, [1, status, 8]),
+        ];
+        let both = forks(&[call(SYS_READ, [FILE, to, LEN])], &kills);
+        let steps = [&[call(SYS_OPEN, [path, 0])], &both[..]].concat();
+        let program = file_with(&steps, &texts.0, PAGE + LEN as usize);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(2);
+        let image = numbers(LEN as usize / 8);
+        let there = host.map_image(image.file());
+        let soon = to + (2 << 20);
+        for place in [parent, to, soon] {
+            host.hold(place.into())
+        }
+        let mut slow = Slow::new(ROOM);
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        both_are_at(&host, [parent, to]);
+        host.let_go(parent.into());
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(to.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held(), [], "it goes on and on");
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+        assert_eq!(words(&slow.closed[0]), [u64::from(SIGQUIT)], "its status");
+        let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+        assert!(
+            answers.ends_with(&[CHILD.into(), 1 << 20, 8]),
+            "the next one begins where it stopped: {answers:?}"
+        );
+        stop(host)
+    })
+}
+
+/// The last place is 2^63 - 1, and what would go behind it is EINVAL, also for a folder. That is what Linux 7.0.14 (x86-64) said.
+/// A number here has 47 bits at most, so it takes many seeks to get there.
+#[test]
+fn a_read_never_goes_behind_the_last_place() {
+    const SEEKS: u64 = 1 << 16;
+    const STEP: u64 = (1 << 47) - 1;
+    /// Nine bytes before the last place.
+    const FAR: u64 = i64::MAX as u64 - 9;
+    const REST: u32 = (FAR - SEEKS * STEP) as u32;
+    alone(
+        "read::tests::a_read_never_goes_behind_the_last_place",
+        || {
+            let mut texts = Texts::default();
+            let to = DATA + 1024;
+            let there = |path, fd: u32, up_to_the_end| {
+                let read = |len| call(SYS_READ, [fd, to, len]);
+                let here = call(SYS_LSEEK, [fd, 0, CUR]);
+                let first = [
+                    call(SYS_OPEN, [path, 0]),
+                    far(SYS_LSEEK, fd.into(), STEP, [CUR, 0]),
+                    Step::Repeat {
+                        back: 1,
+                        times: SEEKS - 1,
+                    },
+                ];
+                // Two pieces of 0 bytes. Nobody writes there.
+                let nothing = call(SYS_READV, [fd, DATA + 2048, 2]);
+                let then = [
+                    ("far away", call(SYS_LSEEK, [fd, REST, CUR]), FAR as i64),
+                    ("up to the last place", read(9), up_to_the_end),
+                    ("behind the last place", read(10), no(Errno::EINVAL)),
+                    ("no bytes from there", nothing, 0),
+                    ("it's still there", here, FAR as i64),
+                ];
+                (first, then)
+            };
+            let folder = there(texts.at("/folder"), FILE, no(Errno::EISDIR));
+            let file = there(texts.at("/numbers"), FILE + 1, 0);
+            let both = [folder, file];
+            let steps =
+                both.map(|(first, then)| [&first[..], &then.map(|(_, step, _)| step)].concat());
+            let mut host = boot_on(1);
+            let image = numbers(64);
+            let there = host.map_image(image.file());
+            let program = program(&steps.concat(), &texts.0);
+            let (_, answers) = runs_in(&mut host, Some(&there), 1, &program);
+            let (of_each, rest) = answers.as_chunks::<{ 1 + SEEKS as usize + 5 }>();
+            assert_eq!((of_each.len(), rest.len()), (2, 0));
+            for (which, ((_, then), answers)) in both.iter().zip(of_each).enumerate() {
+                let last = &answers[1 + SEEKS as usize..];
+                for ((what, _, want), answer) in then.iter().zip(last) {
+                    assert_eq!(answer, want, "{what}, {which}")
+                }
+            }
+            stop(host)
+        },
+    )
+}
+
 /// Each call, and what Linux 7.0.14 (x86-64) said to it. #4846 has the programs that asked.
 #[test]
 fn a_seek_says_where_it_goes() {
@@ -236,6 +372,8 @@ fn a_seek_says_where_it_goes() {
             |fd, by, whence| call(SYS_LSEEK, [fd, by, whence]),
             |fd, len| call(SYS_READ, [fd, to, len]),
         );
+        // Two pieces of 0 bytes. Nobody writes there.
+        let readv = |fd, pieces| call(SYS_READV, [fd, DATA + 2048, pieces]);
         let pread = |fd, len, from| call(SYS_PREAD64, [fd, to, len, from]);
         let fcntl = |fd, command, to| call(SYS_FCNTL, [fd, command, to]);
         let [bad, is_folder, pipe] = [Errno::EBADF, Errno::EISDIR, Errno::ESPIPE].map(no);
@@ -289,6 +427,9 @@ fn a_seek_says_where_it_goes() {
                 call(SYS_WRITE, [FILE, to, 8]),
                 bad,
             ),
+            ("no pieces of a folder", readv(FOLDER, 0), 0),
+            ("empty pieces of a folder", readv(FOLDER, 2), 0),
+            ("empty pieces of a place", readv(PLACE, 2), bad),
         ];
         let steps = all.map(|(_, step, _)| step);
         let mut host = boot_on(1);

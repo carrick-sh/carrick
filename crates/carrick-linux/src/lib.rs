@@ -72,8 +72,8 @@ pub struct Program {
     pub args: Vec<CString>,
     /// Each is `NAME=value`.
     pub env: Vec<CString>,
-    /// What it and all its children have of Linux. The default is everything. If one is off, they see a Linux that was built
-    /// without it, and none of them can switch it on again.
+    /// What it and all its children have of Linux. The default is everything but [`Feature::Rseq`]. If one is off, they
+    /// see a Linux that was built without it, and none of them can switch it on again.
     pub features: Features,
     /// What else it and its children can run. There are no images yet, so these files and the program's own are all that
     /// `execve` finds, and only by exactly their path.

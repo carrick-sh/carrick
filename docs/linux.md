@@ -39,7 +39,9 @@ machine. A program isn't started, with `StartError::NoMemory`, if
 Linux starts a program with too large a part, or without room for a stack, and then kills
 it.
 
-Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
+Descriptor 0 is its input. Whoever starts it gives it some bytes, writes into a pipe, or
+lends it their own standard input. If they give none, it's `/dev/null`. 1 and 2 are its
+outputs.
 
 How far a program with a C library gets depends on the library. All of this was seen on
 x86-64:
@@ -77,7 +79,7 @@ These work:
 
 | Call | CPU | What works, and with which limits |
 |---|---|---|
-| `read` | both | From a pipe, from a file of the image, and from descriptor 0, which is at its end at once. An output can't be read (EBADF) |
+| `read` | both | From a pipe, from the program's input, and from a file of the image. With `O_NONBLOCK`, a `read` that would wait answers EAGAIN. An output can't be read (EBADF) |
 | `readv` | both | Like one `read` that fills one buffer after the other |
 | `pipe` | x86-64 | All of it |
 | `pipe2` | both | With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets |
@@ -97,7 +99,7 @@ These work:
 | `dup2` | x86-64 | All of it |
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
-| `fstat` | both | ENOSYS for a file or a folder of an image. An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
+| `fstat` | both | ENOSYS for a file or a folder of an image. An input or an output is a pipe that belongs to root, or the null device if there is none. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
@@ -108,7 +110,7 @@ These work:
 | `madvise` | both | `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13 |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
-| `prctl` | both | Only `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
+| `prctl` | both | Two pairs. `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: once a process has said that no program gives it more rights, it can't take that back, and its children and all later programs have it too. It changes nothing yet, because no program gets rights from its file here. Every other operation is EINVAL and is counted, also those that Linux knows |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
 | `rt_sigprocmask` | both | All of it |
 | `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
@@ -121,6 +123,13 @@ These work:
 | `prlimit64` | both | It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. Nobody can make a file yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
+| `getuid` | both | All of it: 0, because every program is root. See "Different for now" |
+| `geteuid` | both | The same |
+| `getgid` | both | The same |
+| `getegid` | both | The same |
+| `setuid` | both | Only to 0, and that changes nothing. ENOSYS for any other user. The number 2^32 - 1 is no user, and EINVAL |
+| `setgid` | both | The same for the group |
+| `sched_getaffinity` | both | All of it. Every thread may use each CPU that the machine has, and that is at most 64. So the answer is always 8 bytes |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
 | `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
@@ -142,7 +151,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `ioctl`, `newfstatat`, `rseq`, `statx`, `sysinfo`
 - Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
@@ -215,7 +224,7 @@ What else is refused, with an error that names the layer:
 You can start a program without some of Linux. It then sees a Linux that was built
 without that part: its calls answer ENOSYS, and nothing can switch it on again. Without
 `file-locks`, the lock commands of `fcntl` answer EINVAL, as Linux does for any command
-that it doesn't know. Everything is on unless you say otherwise:
+that it doesn't know. Everything but `rseq` is on unless you say otherwise:
 
 ```rust
 let program = Program {
@@ -298,10 +307,14 @@ any time.
 | **The heap and the data in the program's file** | `RLIMIT_DATA` also says how long the heap may be. Linux adds the data that the program's file has to that, so if the two together are over the limit, `brk` does nothing there, even if the heap would shrink or only grow within its last page. Here only the heap counts for this, and only as long as it will be, so it can still do both if it's within the limit then. It can't get a page past the limit on either: all data counts for that | A program that gives memory back can do no harm |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |
+| **A `read` of the input that runs into a bad address** | It counts whole pages from where the buffer begins, and the rest stays for the next `read`. If less than one page is good, the answer is EFAULT and no byte is lost. On Linux it's the same for less than a page. After that it depends on how the bytes were written | No program can know how they were written |
 | **`poll` after a `write` that failed** | If the `write` into an empty pipe answered EFAULT, `poll` says that there is nothing to read. Linux 6.12 says that there is something, and a `read` then finds nothing. Linux 7.0 answers as carrick does, although `uname` says 6.12 here | A pipe that has nothing in it isn't readable |
 | **A child gets both ends of a new pipe, or neither** | On Linux a child that is forked while another thread calls `pipe2` can get one end without the other. That is rare: 1 of 204,796 did on Linux 7.0. Here none does. No program can see it yet, because there are no threads | Both files get their numbers in one step. |
 | **`uname` says that this is carrick** | Linux, release `6.12.0-carrick`, version `#1 SMP`, on the host `carrick` | Programs compare the numbers with what they need, so they are those of a real Linux. And everybody can see that this isn't one |
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
+| **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
+| **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
+| **An input is always a pipe** | `fstat` says so also if `Stdin::Inherit` leads to a file or a terminal. After an end there is never more, where a terminal goes on after Ctrl-D | A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 5 |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
@@ -312,7 +325,7 @@ any time.
 | **An `mremap` to a new place that fails** | Nothing has changed. Linux finds some mistakes late: when what should move isn't all in one mapping (EFAULT), when the new place is too low (EPERM), or when shared memory is to get a second place that begins where the first one does (EFAULT). By then it may have made room at the new place, and cut off the pages that are to go | Whoever hears of a mistake still has what it had |
 | **Two mistakes of `mremap`** | As on Linux 7.0. With `MREMAP_DONTUNMAP`, two lengths are the same if they are as many whole pages, so 4,096 bytes can move to 4,095. Linux 6.12 answers EINVAL. And private memory with an old length of 0 is always EINVAL. Linux 6.12 answers EFAULT if `MREMAP_FIXED` names the place where it already is | We follow the newest Linux |
 | **A hint for `mremap` that is too low** | With `MREMAP_DONTUNMAP` and no `MREMAP_FIXED`, a new place below the lowest that a program may have answers EPERM, as Linux does on x86-64. On arm64, Linux picks another place | Programs hear the same on both CPUs |
-| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. An `mprotect` with `PROT_GROWSDOWN` that begins below the stack answers EINVAL here, and 0 on Linux, which lets the stack grow down to there | A stack that grows too long must find nothing |
+| **The 1 MiB below the stack** | For `mmap` it counts as mapped, so `MAP_FIXED_NOREPLACE` there answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. `mprotect` and `mremap` find nothing there, as on Linux | A stack that grows too long must find nothing |
 | **A hole in the stack** | It stays a hole, and a touch there is SIGSEGV. A program can make one with `munmap`, or in a child with `MADV_DONTFORK`. On Linux the stack above it grows down over the hole at the touch, and the program finds zeros | The stack has all its addresses from the start, so it never grows into anything |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
@@ -325,10 +338,10 @@ Nobody has chosen these for good. Don't rely on them.
 | **`close_range` over several pipes** | The lowest number closes first. On Linux it's the highest, as at the end of a process. A program can tell only if it hears the end of one pipe and then looks at another one without waiting |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
 | **No time slices** | A program that only computes keeps its CPU until it waits, ends or is interrupted. So if as many programs compute as there are CPUs, others may wait for as long as they do. A program also gives its CPU away in the middle of a long call, such as a `close_range` or an `execve` that comes across more than 128 open descriptors, and may wait there too. Linux gives each of them a turn |
+| **A wrong path when no number is free** | `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)) |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
 | **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops |
-| **SIGCHLD for children that nobody waits for** | If process 1 has said `SA_NOCLDWAIT` for SIGCHLD, and one of its children ends with more than 16 ended children of its own, SIGCHLD may come to process 1 again when `wait4` has already answered ECHILD. On Linux it has come by then |
 | **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
 | **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
@@ -338,6 +351,8 @@ Nobody has chosen these for good. Don't rely on them.
 | **What else `mremap` answers as Linux 6.12 does** | Linux 7.0 has changed four answers. *Nothing is at the old place, and the new place or the new length is wrong too:* EFAULT here, EINVAL there. *A new length that is more than any program can have:* ENOMEM or EFAULT here, EINVAL there. *An old length like that:* it works here if the new one is the same, and is EINVAL there. *A limit on addresses or data:* what is at the new place makes room first here, and Linux 7.0 still counts it, so it answers ENOMEM sooner |
 | **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How much CPU time a process may use** | A limit below 2^32 seconds is ENOSYS, and counted, because nobody counts a process's CPU time before slice 4. Linux takes it, and ends the process when the time is up |
+| **Every program is root, and stays root** | `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user |
+| **`rseq`** | A C library asks for it at the start of each program, and goes on without it. The call answers ENOSYS, as on a Linux that was built without it. So its feature is off, and nobody counts the call. Slice 4 brings it |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
@@ -354,15 +369,16 @@ Nobody has chosen these for good. Don't rely on them.
 | **Extended attributes** | An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them |
 | **A link with several names** | `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names |
 | **Files from after April 2262, or before September 1677** | They have the last time, or the first one, that a packed image can hold |
-| **A `read` that runs into a hole in its memory** | If another process reads through the same descriptor meanwhile, the bytes behind the hole are passed over, and neither gets them. On Linux the second one reads them |
+| **A `read` that stops early** | It does at a hole in its memory, or if a signal ends its process while it copies more than 1 MiB. If another process reads through the same descriptor meanwhile, the bytes behind that place are passed over, and neither gets them. The other one can also hear that the file has ended while there are bytes left. On Linux it reads them. If it seeks meanwhile to just where this read would have ended, the next read still begins where this one stopped |
+| **Links in a folder like `/tmp`** | Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux |
 | **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
 | **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
-- **Input and files.** A program's input is empty. It can read the files of an image, but no
-  program can start with one yet, and it can't write any. There is no `/proc` or `/tmp`.
+- **Files.** A program can read the files of an image, but no program can start with one yet, and it
+  can't write any. There is no `/proc` or `/tmp`.
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one

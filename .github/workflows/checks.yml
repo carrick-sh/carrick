@@ -300,6 +300,8 @@ jobs:
           - streams a_host_that_answers_in_any_order the_last_end_closes_after_the_bytes
           - streams a_host_that_closes_beside_a_writer two_writers_keep_their_lines_whole
           - streams a_turn_that_ends_without_room
+          - inputs every_byte_once a_reader_is_killed_and_the_next_gets_its_bytes
+          - inputs a_million_bytes_in_few_requests a_close_overtakes_a_recv
           - >-
             fake_kernel
             a_thread_is_whole_on_the_next_cpu

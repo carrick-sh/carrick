@@ -451,6 +451,15 @@ enum Joins {
     /// It is [prompt](Thread::is_prompt).
     AtTheFront,
 }
+/// Some of the machine's CPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuSet(u64);
+impl CpuSet {
+    /// The lowest number comes first.
+    pub fn each(self) -> impl Iterator<Item = CpuId> + Clone {
+        each(self.0)
+    }
+}
 /// Bare until #4616: a set of CPUs, a bit for each.
 fn each(cpus: u64) -> impl Iterator<Item = CpuId> + Clone {
     let all = (0..u64::BITS).map(CpuId);
@@ -751,6 +760,10 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
     }
     // SAFETY: it's the running thread's, which has its own token and no lock.
     unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
+}
+/// See [`Kernel::cpus`](crate::Kernel::cpus).
+pub(crate) fn cpus<A: Arch>(at: &mut At<'_, Top>) -> CpuSet {
+    CpuSet(Desk::<A>::here().queue.with(at, |queue, _| queue.all))
 }
 /// See [`Cx::out_if_alone`](crate::Cx::out_if_alone).
 ///

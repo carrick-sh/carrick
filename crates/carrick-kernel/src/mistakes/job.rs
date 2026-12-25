@@ -2,7 +2,8 @@
 carrick_wire::mistakes! {
     /// A job doesn't wait until the host has its program's output. So the embedder hears that the program has
     /// ended, and may ask for its output too early.
-    ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
+    ReportBeforeTheBytes => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
     /// A job has reported that its program runs, and doesn't wait until it ends.
     JobForgetsItsNextStep => ["carrick-ladder the_first_line"
         says "a job went before the host knew how its program ended"];

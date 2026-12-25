@@ -10,10 +10,10 @@ use crate::{
     linux::{Early, LinuxThread},
     long_list::LongList,
     pieces_of, pipe, read,
-    write::split,
+    write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
-use carrick_kernel::{Cx, Stream};
+use carrick_kernel::{Cx, Stream, StreamEnd};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
     Feature, FileCommand, Limit, OpenFlag, OpenFlags, Patience, PollEvent, PollEvents, PollFd,
@@ -36,17 +36,18 @@ impl Law for Mask {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
-    /// For a program that the host starts. 0 is the null device, and can only be read. 1 and 2 can only be written. Each
-    /// is the null device if nobody wants its bytes.
+    /// For a program that the host starts. 0 can only be read, and 1 and 2 can only be written. Each is the null device if nobody
+    /// has bytes for it, or wants its bytes.
     pub(crate) fn first(
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
-        [_, out, err]: &[Option<Ref<Stream<S>>>; 3],
+        [input, out, err]: &[Option<Ref<Stream<S>>>; 3],
     ) -> Result<Self, NoMemory> {
         let open = Files::new();
-        let output = |to: &Option<_>| to.clone().map_or(What::Null, What::Stream);
+        let output = |to: &Option<_>| to.clone().map_or(What::Null, What::Output);
+        let input = input.clone().filter(|_| !wrong!(NobodyHandsTheInputOver));
         let three = [
-            (What::Null, Access::Read),
+            (input.map_or(What::Null, What::Input), Access::Read),
             (output(out), Access::Write),
             (output(err), Access::Write),
         ];
@@ -110,7 +111,8 @@ pub(crate) fn read<S: Sys>(
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
 }
-/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order.
+/// readv(2). One read that fills one buffer after the other. Its errors are those of `writev`, in the same order. If the
+/// buffers have no bytes, it's 0, also for a folder. There `read` of 0 bytes is EISDIR.
 pub(crate) fn readv<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -120,6 +122,9 @@ pub(crate) fn readv<S: Sys>(
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
+    if len == 0 && !wrong!(NoBytesOfAFolder) {
+        return Ok(ByteCount::capped(0));
+    }
     take(cx, me, &file, len, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for reading.
@@ -162,9 +167,23 @@ fn take<S: Sys>(
             got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
         What::File(file, next) => read::on(cx, me, file, next, asked, len, buffers),
-        What::Folder(..) => Err(Errno::EISDIR.into()),
-        // Slice 3: standard input. The other two are never open for reading.
-        What::Stream(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
+        What::Folder(_, next) => Err(read::of_a_folder(cx, next, asked).into()),
+        What::Input(from) => {
+            let mut to = Transfer::of_pieces(&cx.space, buffers, len);
+            let got = match file.waits(&mut cx.at) {
+                Some(until) => (from.read(&mut cx.at, &cx.me, &mut to, until)).map(Some),
+                None => from.read_at_once(&mut cx.at, &cx.me, &mut to),
+            };
+            match got {
+                Ok(Some(n)) => Ok(ByteCount::capped(n)),
+                Ok(None) => Err(Errno::EAGAIN.into()),
+                // Whatever the reason is: 0 would be the end, and then half of the input looks like all of it.
+                Err(StreamEnd::Host(_)) if !wrong!(ABrokenInputIsAPipe) => Err(Errno::EIO.into()),
+                Err(why) => Err(write::early(cx, me, why)),
+            }
+        }
+        // They are never open for reading.
+        What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -384,7 +403,9 @@ where
         What::Null | What::File(..) | What::Folder(..) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
-        What::Stream(_) | What::Reading(_) | What::Writing(_) => (file.access(), None),
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+            (file.access(), None)
+        }
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
     let all = [
@@ -415,8 +436,8 @@ fn set_flags<S: Sys, C: Cpu>(
         }
         What::Null => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
-        // An output is a pipe to the program.
-        What::Stream(_) | What::Reading(_) | What::Writing(_) => {
+        // An input or an output is a pipe to the program.
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }

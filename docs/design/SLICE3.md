@@ -87,9 +87,9 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | **3.2** | The packed file: its format, who writes it, and how it gets into the machine | 3.1 |
 | **3.3** | `carrick-files`: names, nodes and reading | 3.1 |
 | **3.4** | Pages that come from an object | 3.1, 2.2 |
-| **3.5** | Paths: the walk, `open`, the working folder | 3.3 |
+| **3.5** | Paths: the walk, `open`, `read`, the working folder, `readlink` | 3.3 |
 | **3.6** | `execve` from the image: interpreter, scripts, and the cost budget | 3.3, 3.4, the walk of 3.5, and F5 |
-| **3.7** | What a file is: the stat family, `access`, `readlink`, `getdents64`, `/dev/null` | 3.5 |
+| **3.7** | What a file is: the stat family, `access`, `getdents64`, `/dev/null` | 3.5 |
 | **3.8** | Layers: from a pulled image to a packed file, and from its settings to a program | the reading of layers: nothing. The rest: 3.2 |
 | **3.9** | `mremap` and `madvise` | `mremap`: nothing. `madvise`: 3.4, 3.5 |
 | **3.10** | Standard input, and the receiving half of every stream | 3.1, 2.7, #4769 |
@@ -668,11 +668,11 @@ pub(crate) struct Wanted { pub read: bool, pub write: bool, pub run: bool }
 
 /// A root, and a folder to begin in.
 pub(crate) struct Place<S: Sys> { pub root: Node<S>, pub folder: Node<S> }
-/// The process's own `Place`, under one lock. `None` without an image, and then every path is ENOENT.
+/// The process's own `Place`, under one lock. `None` without an image, and then nothing is at any path (ENOENT).
 pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
 ```
 
-**How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs two allocations, for its text and for that list, and each link needs one more. After 256 names it breathes, and a link counts as 8.
+**How it goes.** A loop, and never a recursion (STACK). It has the node where it stands, and what is left of the path. For a link it takes the target, and puts what was left behind it on a list in the kernel's heap. So a path without links needs two allocations, for its text and for that list, and each link needs one more. After 128 names it breathes, and a link counts as 8.
 
 - **Each folder on the way** is asked about with `may(.., run)`. Root may go through any folder. For a *file*, `run` needs at least one `x` in its mode, also for root. Something in the middle that isn't a folder is ENOTDIR.
 - **What `FileEnd` becomes:** `Ended` goes through `signal::ended`, `NoMemory` is ENOMEM, and `Damaged` EIO.
@@ -694,7 +694,7 @@ pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
 | A layer that writes through a link out of the image | The packer never writes to a path of the host. It builds a tree in memory | host test, 3.8 |
 | `/proc/self/root`, `/proc/self/fd` | Not there until slice 7. **They will be ways out if somebody forgets,** so slice 7 has to add them to `escape` | no |
 
-**`open`, `openat`.** The order *(asked)*: flags that contradict each other, then the path's text, then a reserved number (EMFILE; that's `Files::open_new` for one file, whose `make` does all that follows), then where the path begins, then each name, and at last what is there. `at_the_end` in `open.rs` is that last step. Linux was asked for all 1,024 sets of eight flags and an access, for 16 paths on a read-only root, and the answers are in `open_says_what_linux_said`. Some of them:
+**`open`, `openat`.** The order *(asked, and of 6.12.115 too)*: flags that contradict each other, then the path's text, then a reserved number (EMFILE; that's `Files::open_new` for one file, whose `make` does all that follows), then where the path begins, then each name, and at last what is there. That is 6.12's order. Linux 7.0.14 looks for the number before the text, and carrick does as 6.12 for now. The ladder's program `openat` asks for it, and knows what each version says. `at_the_end` in `open.rs` is that last step. Linux was asked for all 1,024 sets of eight flags and an access, for 16 paths on a read-only root, and the answers are in `open_says_what_linux_said`. Some of them:
 
 | Case | Answer |
 |---|---|
@@ -727,21 +727,21 @@ pub(crate) struct Next(pub Position);
 ```
 
 - **The position is in the open file.** `fork` and `dup` share it, so a parent and its child read a file once between them. `pread64` doesn't touch it.
-- **A `read` claims its stretch first.** In one short hold it asks how much there is from the position on, and moves the position behind that. Then it copies, in stretches of 1 MiB, and breathes between two of them. It holds nothing meanwhile. So two readers never get the same bytes, every read is whole, and nobody waits for another one's copy. That is what Linux does for its programs too, with a lock that it keeps for the whole copy *(asked: 3 MiB at a time, by two processes)*. *Why not such a lock:* nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*).
-- **If the program's memory has a hole,** the position goes back to it, but only if it's still where this read has put it. If somebody else has read or seeked meanwhile, their place stays, and nobody gets the bytes behind the hole. `docs/linux.md` says so.
+- **A `read` claims its stretch first.** In one short hold it asks how much there is from the position on, and moves the position behind that. Then it copies, in stretches of 1 MiB, and breathes between two of them. There it ends if its container does, or if a signal ends its process. It holds nothing meanwhile. So two readers never get the same bytes, every read is whole, and nobody waits for another one's copy. That is what Linux does for its programs too, with a lock that it keeps for the whole copy *(asked: 3 MiB at a time, by two processes)*. *Why not such a lock:* nobody may breathe while others wait for something that he holds, because whoever runs next may compute for ever (`Cx::breathe`'s own comment, *(code)*).
+- **If the program's memory has a hole,** the position goes back to it, but only if it's still where this read has put it. If somebody else has read or seeked meanwhile, their place stays, and nobody gets the bytes behind the hole. A seek to the very place that this read has put it to can't be told from none. `docs/linux.md` says so.
 - **The size is asked for each time,** and never kept.
 - **What `F_GETFL` shows** beside the access: `O_LARGEFILE`, the four flags that `F_SETFL` can change, and `O_DIRECTORY`, `O_NOFOLLOW`, `O_DSYNC`, `O_SYNC` and `O_ASYNC` as they were given. After `O_PATH` only that, `O_DIRECTORY` and `O_NOFOLLOW` *(asked)*.
 - **`/dev/null` in the image** becomes `What::Null`. Any other device, and a named pipe, is refused with ENXIO, "no such device" in open(2). *Docker has the usual ones in `/dev`, so this is a gap and not an answer:* it also counts as unwritten.
 - **`lseek`** *(asked)*: ESPIPE for a pipe, but EINVAL first if `whence` is wrong; EINVAL for a place below 0 or too large; behind the end is fine. `SEEK_DATA` and `SEEK_HOLE` treat a file as data to its end, and say ENXIO there. On `/dev/null` it's always 0.
-- **`read`** of a folder is EISDIR, also of 0 bytes, and with `O_PATH` EBADF *(asked)*. `pread64` with a negative place is EINVAL, also on a pipe, and otherwise ESPIPE there.
+- **`read`** of a folder is EISDIR, also of 0 bytes, and with `O_PATH` EBADF. But it's EINVAL first, as with a file, if the position and the length together are more than 2^63 - 1. `readv` of 0 bytes is 0, whatever it would read from *(asked)*. `pread64` with a negative place is EINVAL, also on a pipe, and otherwise ESPIPE there.
 - **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and puts the names together from the last to the first. It returns the length with the zero. Too small a buffer is ERANGE, and that comes before a bad address. It gives up with ENAMETOOLONG above 4096 bytes, before both *(asked)*.
 - **`readlink`, `readlinkat`** cut without a word. A size of 0 is EINVAL, before anybody looks at the path.
 
-*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`; `a_program_goes_into_a_folder_and_reads_a_link`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_long_read_is_killed`, `a_seek_says_where_it_goes`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `ALinkToNothingIsNew`, `NoFollowFollows`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `PreadMovesThePosition`.
+*Tests:* `every_path_leads_where_it_should`: the walk against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. `a_slash_wants_a_folder`, `forty_links`, `a_long_walk_breathes`, `a_long_walk_is_killed`, `no_memory_on_the_way`, `the_way_to_a_folder`, `getcwd_stops_climbing`, `root_may`; `open_says_what_linux_said`, `the_first_mistake_wins`, `an_open_file_knows_its_flags`; `a_program_goes_into_a_folder_and_reads_a_link`, `a_child_and_a_new_program_have_the_folder`, `without_an_image_no_path_leads_anywhere`; `the_child_reads_on`, `two_processes_share_a_position` with reads of 3 MiB, `a_hole_sets_the_position_back`, `a_hole_behind_the_first_stretch`, `a_long_read_is_killed`, `a_signal_ends_a_long_read`, `a_seek_says_where_it_goes`, `a_read_never_goes_behind_the_last_place`. Then real Linux with the same tree, by `paths`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `ALinksSlashIsForgotten`, `TheNameComesBeforeTheSlash`, `FortyOneLinks`, `AWalkNeverBreathes`, `AnEmptyPathIsTheFolder`, `TheDescriptorIsAlwaysAsked`, `OnlyAPlaceIsAFolder`, `GetcwdLooksAtTheEnd`, `RootNeedsNoX`, `AFolderCanBeWritten`, `OpenForgetsItsFlags`, `ALinkToNothingIsNew`, `NoFollowFollows`, `ReadersHaveTheirOwnPosition`, `AReaderCopiesFirst`, `AHoleIsPassedOver`, `ALaterHoleTakesItsStretch`, `ThePositionGoesBackAnyway`, `ALongReadNeverBreathes`, `ALongReadIsDeafToSignals`, `PreadMovesThePosition`, `AFolderHasNoFarPlaces`, `NoBytesOfAFolder`.
 
 *Leaves out:* `openat2`, `chroot`, `fchdir` (slice 6), mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 
-*Done when* `paths`, `escape`, `readonly`, `openempty`, `accessx`, `dirfdnotdir`, `closedstdio`, `rlimitnofile`, `devnullseek`, `etchostnamefile` and `selfhostnameresolve` pass.
+*Done when* `readfile`, `openempty`, `rlimitnofile`, `devnullseek` and `selfhostnameresolve` pass, and with 3.4 also `readonly`, which maps two files. **The other programs that ask about paths are on 3.7's list,** because each also makes a call that 3.7 brings *(their records)*. `readonly running` waits for slice 6: Linux says ETXTBSY there, and we say EROFS (`docs/linux.md`).
 
 ---
 
@@ -860,7 +860,7 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
-*Done when* `whatfiles` passes, and `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
+*Done when* `whatfiles` passes, and so do the programs that 3.5 couldn't finish: `paths`, `escape` and `newfstatat` need `newfstatat`, `accessx` and `readonly access` need `faccessat`, `closedstdio` needs `ioctl`, and `etchostnamefile` asks `fstat` about a file. And `lists` prints the same for the whole Debian image as in Docker, but for what the table names, and with the names of each folder sorted first. (Not `ls -l`: it asks for extended attributes and looks for a name service, and both come later.)
 
 ---
 
@@ -1115,7 +1115,8 @@ pub enum Found { Bytes { first: u64, count: u32 }, Nothing, Over, Broken(HostErr
 pub(crate) struct Channel<S: Sys> {
     id: StreamId, requests: &'static Requests<S>,
     pub(crate) gate: Gate<Flow<S>, ObjectL, S>,
-    sending: Node<Flow<S>, ObjectL, S>, receiving: Node<Flow<S>, ObjectL, S>,
+    /// Waits until there is something to ask the host: to take bytes, to bring some, or to close.
+    asking: Node<Flow<S>, ObjectL, S>,
 }
 pub(crate) struct Flow<S: Sys> {
     /// For both directions. `asked` is how many requests have gone out, for `Close`.
@@ -1125,9 +1126,10 @@ pub(crate) struct Flow<S: Sys> {
     out: Option<Outgoing<S>>, incoming: Option<Incoming<S>>,
 }
 struct Incoming<S: Sys> { ring: Buffer<S>, inbox: Inbox, turn: Turn }
-pub(crate) enum Want { Out(OutWant), In(InWant) }
-/// `Turn`, `Now` and the third are as in `OutWant`.
-pub(crate) enum InWant { Turn, Now, Bytes, ToReceive }
+/// The channel itself, a writer or a job, and a reader.
+pub(crate) enum FlowWant { ToAsk, Out(OutWant), In(InWant) }
+/// As in `OutWant`.
+pub(crate) enum InWant { Turn, Now, Bytes }
 impl<S: Sys> Stream<S> {
     pub(crate) fn open(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, offer: Offer, way: Way) -> Result<Ref<Stream<S>>, NoMemory>;
     /// 0 is the end.
@@ -1142,12 +1144,14 @@ pub enum Way { In, Out }
 
 *This is the first commit of the piece:* the output moves behind the one gate, nothing else changes, and all tests of slice 1's output pass as they are.
 
+*One node for both directions, and not two* (2026-12-24). Whatever the channel may ask for, it does the same with the answer, so one wait is enough. It also keeps a stream small. With a second node a channel had 584 bytes and took a piece of 1,024 from the heap, twice as much as before. `no_stream_left_is_no_memory` noticed: the memory came to an end before the numbers did.
+
 **A read** goes as a write does today:
 
 1. It waits for its turn. One reader has it at a time, and the others queue for it. So two processes never mix their bytes, and nobody has to count who waits.
 2. If there is nothing, it says `want`, keeps the turn and waits for `Bytes`. The channel's own node hears that something may be asked for, and starts the `Recv`.
 3. It copies out of the ring without the lock, up to two pieces, and then says `took`. That gives the turn back.
-4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with those.
+4. If its wait ends early, or its thread is killed while it copies, it gives the turn back with `took(0)`, and the next one gets the bytes. A bad address after some good bytes answers with the whole pages of them, and with EFAULT if that is none: `reads_input` asks real Linux *(asked)*.
 
 - **The `Recv` belongs to the stream, and not to the thread.** If a reader is killed, it stays out, and its bytes wait for the next one. So a late answer harms nobody.
 - **`O_NONBLOCK`:** `OpenFile::waits` is `None` then *(code)*, and it's `read_at_once`: EAGAIN if there is nothing. It says `want` all the same, or the program would never get anything. So does `poll`. It finds POLLIN if there are bytes, and at the end what `pipe.rs` says for a pipe without writers. A `poll` that waits is slice 5's. No program that I traced calls it.
@@ -1167,7 +1171,8 @@ CPU 0: puts it into its outbox, and rings a moment later         the host has se
 `slot.rs` warns of this ("If something is still in another CPU's outbox"), and an output can't get there, because its `Close` waits until the `Send` is back. An input's can't wait for that: the answer may never come. So the host has to know that something is still to come.
 
 - **A yes or no isn't enough.** The kernel only knows that the slot is away. Perhaps the host hasn't seen that `Recv` yet, and perhaps it has answered it, and the answer is still on its way. In the second case it would wait for ever for one that never comes.
-- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than 2 missing can't be, because the stream has only two other slots. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too.
+- **So both count.** `asked` in the gate goes up in the hold that gives a slot out, and the host counts what it sees of each stream. `Close` carries the kernel's number. If the host has seen fewer, it keeps the `Close`, with its `ReplyTo`, until the rest is there. It answers a `Recv` that is still open with `Closed`, and then the `Close`. More than one missing can't be, because an input has one `Recv` out at a time. A kernel that says so is broken, and the machine stops, as with every request that makes no sense. **If the host has seen more,** the kernel has forgotten to count one, and the machine stops too. So does it if a `Recv` comes after the last one that the `Close` counted.
+- **The host checks that there is only one `Recv`** (2026-12-25). A second one for the same input, before the first has its answer, stops the machine too.
 - **Slice 8 needs no more than this** for a `Connect` or a `Send` beside a `Close`.
 - **It mustn't block CPU 1's thread for that,** as `Board::close` does for a short copy *(code: `jobs.rs`)*. CPU 0 may be waiting for CPU 1 at that moment, for a flush, and would never get to its doorbell.
 
@@ -1193,20 +1198,23 @@ impl Room {
 |---|---|---|
 | `Null` | nobody | There is no stream. Descriptor 0 is the null device, as now |
 | `Bytes` | the CPU's own thread, at once | from the vector, and at its end 0 |
-| `Piped` | the reactor's thread | It has the reading end of our pipe, which never blocks. **First the call, then `poll`,** in the order that `reactor.rs` has at its top. So nothing is lost in between |
-| `Inherit` | a thread of its own (`stdio.rs`), as for the two outputs | The descriptor is somebody else's too, so carrick doesn't change it, and a `read` may hang. The thread waits in `poll` for the descriptor *and* for a wake. Then it reads **into its own memory**, at most `room` bytes, and copies them into the ring only if nobody has cut the request meanwhile |
+| `Piped` | the reactor's thread | It has the reading end of our pipe, which never blocks. **First the call, then `poll`,** in the order that `reactor.rs` has at its top. `poll` would lose nothing the other way round either, so no test can notice that. It would only be one call more each time. Slice 8's `epoll` and `kqueue` need this order |
+| `Inherit` | a thread of its own (`tap.rs`), as for the two outputs | The descriptor is somebody else's too, so carrick doesn't change it, and a `read` may hang. The thread waits in `poll` for the descriptor *and* for a wake. Then it reads **into its own memory**, at most `room` bytes, and copies them into the ring only if nobody has cut the request meanwhile |
 
 - **Nobody holds a lock of the host while bytes go into the guest,** neither the board's nor the stream's. A soft CPU's listener waits then until every other CPU has left what it runs, and that CPU may want the lock *(code: `GuestRam::wrote`)*. On the CPU's own thread it's allowed, because a CPU that rings the doorbell counts as out.
 - **A hanging read holds nothing of the machine.** That's why the last row copies once more. If a `Close` comes while the thread waits, it's woken, takes nothing, and the `Recv` is answered `Closed`.
-- **Bytes that were read for a request that has been cut** stay with the thread, and the next program that inherits the same input gets them first. When the machine ends, they are lost. That takes a second reader of the same terminal or pipe, because `poll` had just said that there is something.
+- **Bytes that were read for a request that has been cut** stay with the thread, and the next program that inherits the same input gets them first. When the machine ends, they are lost. The thread keeps them for one input only: after the same at another one, the first one's are lost too, and an end is never kept. `Stdin::Inherit` says so. All of that takes a second reader of the same terminal or pipe, because `poll` had just said that there is something.
 - **A program that waits for an input which nobody writes** waits for ever, as on Linux. `wait` and `wait_with_output` first drop a `PipeWriter` that nobody has taken, as `std::process::Child` does. `wait` has only `&self`, so `Running` keeps it in a `Mutex<Option<PipeWriter>>`.
 - **`Running::kill`** needs nothing new: the program's last descriptor goes, and that is the `Close`.
+- **A program's end is reported once the host has answered that `Close`** (2026-12-24). At first it wasn't, and then a dead program's `Recv` could still be out when `wait` returned. A line that somebody typed at that moment went into the dead program's ring, and the next one never got it. The job waits for it as it does for the bytes of an output, and never for whoever writes the input. If a program outside of the job still has the input, there's nothing to wait for. For the kernel a process that has ended looks the same as long as its object has the input, so a personality lets go of its streams in `ProcessRole::ending`. `an_end_leaves_no_recv_out` holds that, with `TheEndLeavesARecvOut` as its planted mistake.
+- **At that end the host closes what the program was lent** (2026-12-25), and doesn't wait for the kernel's `Close`: it answers what still waits, and every later `Recv`, with `Closed`. So a program outside of the job that has the same input gets nothing more either. Only the toy starts one so far. `the_end_of_a_program_closes_what_it_was_lent` holds it.
+- **A launch that fails waits for the `Open` of its input too** (2026-12-25), as it does for an output's. The host forgets what a job was offered once that is over, and an `Open` that came later would stop the machine. `a_launch_that_fails_beside_a_slow_input` holds it.
 
-*Tests in an ordinary process:* `Inbox` against a queue, with random reads and answers of every length; `an_error_never_looks_like_the_end`; each of `Stdin`'s kinds with `link::fake::Kernel`. *On the fake CPU:* in the ladder's `tests/streams.rs`, where the output's tests are. The host there is played by the test and gives each answer in each order; rows 14 to 16 and 19 to 21 of section 5, each arranged and counted; `every_byte_once` with two processes at one stream; `a_reader_is_killed_and_the_next_gets_its_bytes`, at each point; `nobody_asks_before_somebody_reads`; `a_close_overtakes_a_recv`, with the two on different CPUs, and the meeting counted; the exact count of requests for 1,000,000 bytes. *On KVM and a Mac:* `reads_input`; `a_container_ends_while_a_recv_is_out`; `shutdown_with_an_input_that_never_comes`; `a_lent_input_that_hangs`.
+*Tests in an ordinary process:* `Inbox` against a queue, with random reads and answers of every length; `an_error_never_looks_like_the_end`; each of `Stdin`'s kinds with `link::fake::Kernel`. *On the fake CPU:* in the ladder's `tests/inputs.rs`, beside the output's `tests/streams.rs`. The host there is played by the test and gives each answer in each order; rows 14 to 16 and 19 to 21 of section 5, each arranged and counted; `every_byte_once` with two processes at one stream; `a_reader_is_killed_and_the_next_gets_its_bytes`, at each point; `nobody_asks_before_somebody_reads`; `a_close_overtakes_a_recv`, and `a_close_comes_before_the_recv_that_it_counts`, for which a CPU is held before it rings, so that the `Close` really is there first; the exact count of requests for 1,000,000 bytes. *On KVM and a Mac:* `reads_input`; `an_input_comes_through_a_pipe`; `an_input_that_never_comes` and `a_terminal_where_nobody_types` (a kill and a shutdown while the program waits). A read that hangs needs somebody who was faster, so only the unit tests of `tap.rs` have one.
 
 *There's no loom model of a stream* *(code)*. An output has done without one, because its tests hold a CPU at each point that matters. I'd do the same here, and build a model only if a meeting turns up that no test can arrange.
 
-*Planted:* `TwoRecvsAtOnce`, `AsksBeforeItIsOpen`, `AsksBeforeAnybodyReads`, `AsksForAByteOfRoom`, `AKilledReaderKeepsItsTurn`, `AKillTakesTheBytes`, `TheEndComesOnce`, `TheEndBeforeTheBytes`, `AnErrorLooksLikeTheEnd`, `ACloseForgetsTheRecv` (its number leaves out what is still out), `ACloseWaitsForAnAnswerOnItsWay` (the host waits although it has seen all), `TheCloseIsAnsweredFirst`, `ReadTellsNobody` (no `wrote`; only a soft CPU can notice), `PollBeforeTheCall`, `AHangingReadHoldsTheMachine`.
+*Planted:* `AsksBeforeItIsOpen`, `AsksBeforeAnybodyReads`, `AsksForAByteOfRoom`, `AKilledReaderKeepsItsTurn`, `AKilledCopyKeepsTheTurn`, `TheEndComesOnce`, `TheEndBeforeTheBytes`, `AnErrorLooksLikeTheEnd`, `WantsMoreThanItsAnswer` (a wish while the host already looks counts as another), `ACloseForgetsTheRecv` (its number leaves out what is still out), `ACloseWaitsForAnAnswerOnItsWay` (the host waits although it has seen all), `TheCloseIsAnsweredFirst`, `AReadTellsNobody` (no `wrote`: a listener notices, as a soft CPU has one), `EmptyPipeStopsEverybody`, `DryForEver`, `AnInputNeverSleeps`, `TheInputStaysOpen`, `NobodyEndsTheInput`, and for the lent input `AHangingReadHoldsTheMachine`, `AHangingReadInSilence`, `AKillTakesTheInput`, `TheRestIsLost`, `TakesWhatNobodyWants`, `TheCloseOvertakesTheBytes`, `ACloseSeesOnlyTheFirst` (the kernel has asked again before the thread is done with its last bytes), `ACloseCutsOne`, `TheEndLeavesItLent`, `ALateRecvIsServed` and `TheEndForgetsTheClose` (a job's end cuts a `Recv`, and the `Close` is answered before that). For what makes no sense: `TwoRecvsAtOnce`, `ARecvAfterTheLast`, `ACloseMayForgetSome` and `ARecvDoesntCount`. And `FailsBeforeTheInputIsOpen`, for a launch that fails.
 
 **What stays for later,** and what it finds here:
 
@@ -1217,13 +1225,13 @@ impl Room {
 | **8**, the host | `epoll` and `kqueue` in place of `poll`, because there may be thousands. **The host keeps a stream's first error for every later answer.** Here nobody could see that: an input has one kind of request, and the kernel never asks again after an end | "first the call, then the registration", `Room`, `Closed` for what is cut |
 | **8** | peeking, time limits, half-closed streams, copies in one size (#4421) | |
 
-*Done when* `reads_input` passes, `sort` from the image sorts a megabyte that the embedder gives it in each of the three ways, and the count of requests is exact.
+*Done when* `reads_input` passes, and the count of requests is exact. `sort` from the image moved to 3.13 (2026-12-25), because it needs files from an image.
 
 ---
 
 ### 3.11 glibc's `fork`, clocks, users and small calls (D)
 
-*Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs` (new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
+*Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs`, `users.rs` and `machine.rs` (all new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
 
 **glibc's `fork` comes first,** as a pull request of its own that lands before 3.1. It can begin as soon as #4775 has landed. glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
 
@@ -1240,17 +1248,17 @@ impl Room {
 |---|---|
 | `clock_gettime`, `clock_getres` | The monotonic clocks (1, 4, 6, 7, 9) from the CPU's counter, and `counter_hz` from the boot record. The real ones (0, 5, 8, 11) with the boot record's `wall` added. **The CPU time of a process or thread (2, 3) isn't written:** it needs a count at each switch, and slice 4 brings that with `getrusage`. An unknown clock is EINVAL, before a bad address is EFAULT *(asked)* |
 | `getuid` `geteuid` `getgid` `getegid` | 0 |
-| `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
-| `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
+| `setuid` `setgid` | To 0: works, because it changes nothing. -1 is nobody, and EINVAL *(asked)*. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
+| `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length that isn't a multiple of 8 is EINVAL, and so is one with fewer bits than CPUs. Linux counts these bits in 32 bits, so 2^29 bytes are none. Then nobody by that number is ESRCH, and last comes the place *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
+| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: only 1, only with zeros in the arguments behind it, and there is no way back. `fork` and `execve` pass it on *(asked)*. An unknown one is EINVAL. The rest that Linux knows is unwritten |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
 - **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
 - **`rseq` would be counted in each start of a glibc program,** and the rule says that no program of the list may cause a count. glibc goes on without it *(asked)*. *My choice:* its feature is off by default until slice 4. The feature exists (`Feature::Rseq`), the door answers ENOSYS for one that is off, and doesn't count that *(code: `door.rs`)*. `docs/linux.md` says so.
 
-*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
+*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. `users`, `sched_getaffinity` and `no_new_privs` ask real Linux about the calls that they are named after. How many CPUs there are, only the fake CPU's machine can say: `a_program_hears_of_each_cpu`. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`, `TheFirstCpuIsForgotten`, `ThereIsAWayBack`, `RseqIsOnAtFirst`, and others beside them.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 
@@ -1281,7 +1289,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 - **The demonstration,** in the Debian and the Alpine image, on KVM and on a Mac, with two CPUs, 1,000 times, and on a busy machine. Each time the right three lines and status 0. It's `sh -c 'seq 1000 | sort -rn | head -3'`, with each image's own `sh`.
 - **The lines with one pipeline of row 25,** and row 8 without its threads (`DESIGN.md`, section 7, slice 3, "Must pass").
-- **Standard input:** `sort` from the image, with a megabyte from the embedder.
+- **Standard input:** `sort` from the image sorts a megabyte that the embedder gives it, in each of the three ways of 3.10: as bytes, through a pipe, and as this process's own input.
 - **Two containers on one image:** one is killed while the other runs. The other's output is the same, and the image's bytes too.
 - **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. 3.4 has it as a test of the memory alone. Here they are Linux programs.
 - **CLEAN** after 2,000 starts from the image.
@@ -1313,7 +1321,7 @@ pub const HANDLERS_RUN: bool = false;
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 
-*Done when* all of it holds on both hosts.
+*Done when* all of it holds on both hosts, `sort` with each kind of input too.
 
 ## 4. What must be decided or measured first
 
@@ -1368,8 +1376,8 @@ pub const HANDLERS_RUN: bool = false;
 | **16** | Two processes read one input | One has the turn, and the other queues. One `Recv` at most, because there is one slot | `every_byte_once` |
 | **17** | `mremap` moves a page that another CPU still has in its TLB (from slice 4 on) | Old entries out, flush, new entries in, with the list held alone | `AMoveForgetsTheFlush`, on the fake CPU |
 | **18** | A kill, and a long `execve` | F5's `step` hears it between pieces. The new space goes, and the old one was never changed | `an_exec_is_killed_in_the_middle` |
-| **19** | A `Close` from one CPU reaches the host before the `Recv` in another CPU's outbox | The `Close` says how many requests went out before it. The host has seen one fewer, and keeps the `Close`, without blocking that CPU's thread, until the `Recv` has come | `a_close_overtakes_a_recv` |
-| **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | the same, in both orders |
+| **19** | A `Close` from one CPU reaches the host before the `Recv` in another CPU's outbox | The `Close` says how many requests went out before it. The host has seen one fewer, and keeps the `Close`, without blocking that CPU's thread, until the `Recv` has come | `a_close_comes_before_the_recv_that_it_counts` for the kernel, `a_close_waits_for_a_recv_that_is_still_to_come` for the host |
+| **20** | The answers to a `Recv` and to the `Close` behind it come back on two CPUs, in either order | Each request in flight has a `Ref` to the channel. The ring, the number and the three slots go back with the last | `either_cpu_hears_last_of_an_input` |
 | **21** | The last program closes while the answer to `Open` is on its way | No `Recv` before that answer, and none after the last one has gone. The gate has both facts in one hold | `nobody_asks_before_it_is_open` |
 | **22** | A child of glibc's `fork` starts on another CPU while its parent is still in `clone` | The place and the alert are there before the family's lock opens, and the child runs only after that | `the_child_knows_its_number_first` |
 

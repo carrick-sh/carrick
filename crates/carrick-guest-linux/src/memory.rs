@@ -21,7 +21,7 @@ use carrick_mem::{
     Allowed, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part, Ref,
     Shows, Source, Space, Sys,
 };
-use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever, Top};
+use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever};
 use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
@@ -226,10 +226,39 @@ const NOWHERE: VaRange = VaRange {
     start: UserVa::LOWEST,
     pages: Pages(0),
 };
-/// What a process has, as its limits count it.
-struct Has {
+/// What `RLIMIT_AS` and `RLIMIT_DATA` count.
+pub(crate) struct Counted {
     addresses: Pages,
     data: Pages,
+}
+impl Counted {
+    pub(crate) const NOTHING: Counted = Counted {
+        addresses: Pages(0),
+        data: Pages(0),
+    };
+    /// So many pages of a mapping with these rights. Of a stack only those that it would have on Linux.
+    pub(crate) fn adds(&mut self, pages: Pages, rights: Option<Rights>, kept: Kept) {
+        let add = |to: &mut Pages| to.0 = to.0.saturating_add(pages.0);
+        add(&mut self.addresses);
+        if is_data(rights, kept) {
+            add(&mut self.data)
+        }
+    }
+    /// Whether a new program may begin with all of this. Nobody has to bring it to say so.
+    ///
+    /// Linux looks at each part as it maps it. By then the old program has gone, so the process ends with SIGSEGV. Here `execve` answers
+    /// ENOMEM, and the old one goes on: docs/linux.md.
+    pub(crate) fn may_begin(&self, most: Most) -> bool {
+        let none = Pages(0);
+        most.is_anything()
+            || is_within(self.addresses, none, most.addresses)
+                && is_within(self.data, none, most.data)
+            || wrong!(ANewProgramMayHaveAnything)
+    }
+}
+/// What a process has, as its limits count it.
+struct Has {
+    counted: Counted,
     /// So many of its pages lie in the range that somebody has asked about.
     there: Pages,
     /// And so many of these are data.
@@ -245,12 +274,10 @@ impl Has {
     ) -> Has {
         let stack = FirstStack::of(all, at, me);
         let mut has = Has {
-            addresses: Pages(0),
-            data: Pages(0),
+            counted: Counted::NOTHING,
             there: Pages(0),
             data_there: Pages(0),
         };
-        let add = |to: &mut Pages, pages: Pages| to.0 = to.0.saturating_add(pages.0);
         all.find(at, me, |part| {
             // Only what we keep free below the stack is like that. On Linux no mapping is there.
             if part.most.is_none() && !wrong!(WhatIsKeptFreeCounts) {
@@ -260,13 +287,12 @@ impl Has {
             if stack.has(part) {
                 its = VaRange::up_to(its.start.max(stack.begins), its.end())
             }
+            has.counted.adds(its.pages, part.rights, kept);
             let start = its.start.max(range.start);
-            let there = VaRange::up_to(start, its.end().min(range.end()));
-            add(&mut has.addresses, its.pages);
-            add(&mut has.there, there.pages);
+            let there = VaRange::up_to(start, its.end().min(range.end())).pages;
+            has.there.0 = has.there.0.saturating_add(there.0);
             if is_data(part.rights, kept) {
-                add(&mut has.data, its.pages);
-                add(&mut has.data_there, there.pages)
+                has.data_there.0 = has.data_there.0.saturating_add(there.0)
             }
             false
         });
@@ -276,9 +302,10 @@ impl Has {
     ///
     /// If the process also has so many addresses that it couldn't map them once more, Linux doesn't refuse it *(record)*.
     fn may_be_data(&mut self, pages: Pages, most: Most) -> bool {
-        let may = is_within(self.data, pages, most.data)
-            || !is_within(self.addresses, pages, most.addresses);
-        self.data.0 = self.data.0.saturating_add(pages.0);
+        let Counted { addresses, data } = &mut self.counted;
+        let may =
+            is_within(*data, pages, most.data) || !is_within(*addresses, pages, most.addresses);
+        data.0 = data.0.saturating_add(pages.0);
         may || wrong!(OnlyNewDataCounts)
     }
 }
@@ -348,8 +375,8 @@ fn may_map<S: Sys>(
         more.0 = more.0.saturating_sub(has.there.0)
     }
     let is_data = is_data(rights, kept);
-    is_within(has.addresses, more, most.addresses)
-        && (!is_data || is_within(has.data, more, most.data))
+    let Counted { addresses, data } = has.counted;
+    is_within(addresses, more, most.addresses) && (!is_data || is_within(data, more, most.data))
 }
 /// Whether the process may have so many pages more that are like `part`, or it's ENOMEM. If there are none, nobody asks, not even if it
 /// has more than it may *(record: `remaps limits`)*.
@@ -375,29 +402,10 @@ fn may_have_more<S: Sys>(
         has.data_there
     };
     let left = |has: Pages, goes: Pages| Pages(has.0.saturating_sub(goes.0));
+    let Counted { addresses, data } = has.counted;
     let is_data = is_data(part.rights, Kept::of(part));
-    is_within(left(has.addresses, has.there), more, most.addresses)
-        && (!is_data || is_within(left(has.data, data_there), more, most.data))
-}
-
-/// Whether a process may have all of a new program's memory, which nobody runs in yet.
-///
-/// Linux looks at each part as it maps it. By then the old program has gone, so the process ends with SIGSEGV. Here `execve` answers
-/// ENOMEM, and the old one goes on: docs/linux.md.
-pub(crate) fn fits<S: Sys>(
-    space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
-    most: Most,
-) -> Result<bool, Killed> {
-    if most.is_anything() || wrong!(ANewProgramMayHaveAnything) {
-        return Ok(true);
-    }
-    space.change(at, me, |all, at| {
-        let has = Has::of(all, at, me, NOWHERE);
-        let none = Pages(0);
-        Ok(is_within(has.addresses, none, most.addresses) && is_within(has.data, none, most.data))
-    })
+    is_within(left(addresses, has.there), more, most.addresses)
+        && (!is_data || is_within(left(data, data_there), more, most.data))
 }
 
 /// What a program may do with its heap.
@@ -548,7 +556,8 @@ impl<S: Sys> Wanted<S> {
             What::File(node, _) => Some(node.object(&mut cx.at)),
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF),
             What::Null
-            | What::Stream(_)
+            | What::Input(_)
+            | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
             | What::Folder(..)
@@ -939,7 +948,7 @@ where
             NewRights::These(rights) => (range, rights),
             NewRights::GrowsDown(rights) => (and_all_below(all, at, who, range)?, rights),
             NewRights::GrowsUp => {
-                let first = all.first_in(at, who, range);
+                let first = all.first_in(at, who, range).filter(is_its_own);
                 let there = first.is_some_and(|part| part.range.start == range.start);
                 return Err(if there { Errno::EINVAL } else { Errno::ENOMEM }.into());
             }
@@ -948,8 +957,8 @@ where
         let mut is_denied = false;
         let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
         let says = |part: &Part| {
-            // What is reserved is a hole to a program.
-            is_denied = part.most.is_some() && !part.can_have(rights);
+            is_its_own(part).then_some(())?;
+            is_denied = !part.can_have(rights);
             let mut kept = Kept::of(part);
             if let Some(has) = &mut has
                 && is_data(rights, kept)
@@ -981,24 +990,32 @@ where
         Ok(())
     })
 }
-/// `PROT_GROWSDOWN`: to the end of `range`, but from the beginning of the mapping that has its first page. Only the first stack
-/// takes that.
+/// Whether the program has mapped this. What we keep free below its stack it hasn't, and on Linux nothing is there *(record:
+/// `below_the_stack`)*.
+fn is_its_own(part: &Part) -> bool {
+    part.most.is_some() || wrong!(WhatIsKeptFreeHasRights)
+}
+/// `PROT_GROWSDOWN`: to the end of `range`, but from the beginning of the mapping that has its first page. If nothing is at the beginning
+/// of `range`, that is the next one above, and what is below that stays as it is *(record: `below_the_stack`)*. Only the first stack takes
+/// that.
 fn and_all_below<S: Sys>(
     all: &Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
 ) -> Result<VaRange, Errno> {
-    let first = all.first_in(at, me, range).ok_or(Errno::ENOMEM)?;
+    let its = |part: &Part| part.range.end() > range.start.get() && is_its_own(part);
+    let first = all.find(at, me, its);
+    let first = first
+        .filter(|first| first.range.start.get() < range.end() || wrong!(AHoleBelongsToTheNextOne));
+    let first = first.ok_or(Errno::ENOMEM)?;
     if !Kept::of(&first).grows_down {
         return Err(Errno::EINVAL);
     }
     if wrong!(OnlyTheseGrowDown) {
         return Ok(range);
     }
-    let its = |part: &Part| part.range.end() > first.range.start.get();
-    let whole = must(all.find(at, me, its), "it was there just now");
-    Ok(VaRange::up_to(whole.range.start, range.end()))
+    Ok(VaRange::up_to(first.range.start, range.end()))
 }
 arguments! {
     pub(crate) struct MremapArgs<C: Cpu> {

@@ -74,7 +74,8 @@ where
         args.flags.read(),
     )
 }
-/// Linux's order: the flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads.
+/// The flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads. That is Linux
+/// 6.12's order. 7.0 looks for the number before the text, and carrick does as 6.12 for now: #4936.
 fn open_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -86,11 +87,17 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
+    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
+    let open = &me.process.files.open;
+    if wrong!(ANumberComesFirst) {
+        let none = open.open_new(cx, |cx| &mut cx.at, numbers, |_, [_]| Err(Errno::ENOENT));
+        if none == Err(Errno::EMFILE) {
+            return Err(Errno::EMFILE.into());
+        }
+    }
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
-    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
     let mut number = None;
-    let open = &me.process.files.open;
     open.open_new(
         cx,
         |cx| &mut cx.at,
@@ -150,6 +157,7 @@ fn opened<S: Sys, C: Cpu>(
     Ok(OpenFile::opened(what, access, now, kept))
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
+/// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
 fn at_the_end<C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
@@ -341,7 +349,8 @@ fn itself<S: Sys>(
     match file.what() {
         What::Place(node) => Ok(node.clone()),
         What::Null
-        | What::Stream(_)
+        | What::Input(_)
+        | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
         | What::File(..)
