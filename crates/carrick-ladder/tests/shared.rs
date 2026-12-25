@@ -1,4 +1,5 @@
-//! Pages that two spaces share, on this machine's real CPUs: `kernel/shared_tests.rs` says what each test does.
+//! Pages that two spaces share, on this machine's real CPUs: `kernel/shared_tests.rs` says what each test does, and
+//! `kernel/object_tests.rs` for memory that they share on purpose.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -154,6 +155,34 @@ fn three_generations_in_any_order() {
 #[test]
 fn a_family_does_anything() {
     passes("a_family_does_anything", 200);
+}
+#[test]
+fn both_find_the_same_new_page() {
+    passes("both_find_the_same_new_page", 500);
+}
+#[test]
+fn a_fork_leaves_shared_memory_open() {
+    passes("a_fork_leaves_shared_memory_open", 2_000);
+}
+#[test]
+fn one_list_has_both() {
+    passes("one_list_has_both", 200);
+}
+#[test]
+fn the_last_one_frees_it() {
+    passes("the_last_one_frees_it", 1_000);
+}
+#[test]
+fn what_is_left_shows_the_same_pages() {
+    passes("what_is_left_shows_the_same_pages", 1_000);
+}
+#[test]
+fn two_bring_one_page_at_once() {
+    passes("two_bring_one_page_at_once", 5_000);
+}
+#[test]
+fn a_writer_of_shared_memory_goes_on() {
+    passes("a_writer_of_shared_memory_goes_on", 6_000);
 }
 #[test]
 fn a_read_brings_what_is_there() {

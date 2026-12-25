@@ -1,0 +1,59 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::manual(
+    "clone",
+    &[
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case::plain("clone"))
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "clone-parent",
+                args: &["parent"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "clone-pidfd",
+                args: &["pidfd"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "clone-shares",
+                args: &["shares"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "clone-signals",
+                args: &["signals"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "clone-threads",
+                args: &["threads"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case {
+                name: "clone-vfork",
+                args: &["vfork"],
+                ..Case::plain("clone")
+            })
+        },
+    ],
+);

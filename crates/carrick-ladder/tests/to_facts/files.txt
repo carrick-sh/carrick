@@ -1,0 +1,171 @@
+==== programs/facts/accessx.rs
+pub const PROGRAM: Program = Program::old(
+    "std-slice3",
+    "accessx",
+    &[Facts {
+        due: Due::With(Slice(3)),
+        may_miss: &[GETTID],
+        ..Facts::of(Case::plain("accessx"))
+    }],
+);
+==== programs/facts/again.rs
+pub const PROGRAM: Program = Program::ours(
+    "again",
+    &[Facts {
+        stumbles: Stumbles::Everywhere(
+            "it goes on when a call says ENOMEM and when it loses a child, so it does what it always does",
+        ),
+        ..Facts::of(Case::plain("again"))
+    }],
+);
+==== programs/facts/clockgetres.rs
+pub const PROGRAM: Program = Program::old(
+    "std-slice4",
+    "clockgetres",
+    &[Facts {
+        due: Due::With(Slice(4)),
+        ..Facts::of(Case::plain("clockgetres"))
+    }],
+);
+==== programs/facts/ctrel0.rs
+pub const PROGRAM: Program = Program {
+    only_on_arm64: Some("it asks about registers that no other CPU has"),
+    ..Program::old(
+        "std",
+        "ctrel0",
+        &[Facts {
+            stumbles: Stumbles::AtNight("one run of it takes seconds"),
+            ..Facts::of(Case::plain("ctrel0"))
+        }],
+    )
+};
+==== programs/facts/futex.rs
+pub const PROGRAM: Program = Program::manual(
+    "futex",
+    &[
+        Facts {
+            due: Due::With(Slice(4)),
+            ..Facts::of(Case::plain("futex"))
+        },
+        Facts {
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::AProgramNeedsIt,
+                why: LOCKS_WITH_AN_OWNER,
+            },
+            ..Facts::of(Case {
+                name: "futex-pi",
+                args: &["pi"],
+                ..Case::plain("futex")
+            })
+        },
+    ],
+);
+==== programs/facts/hello.rs
+pub const PROGRAM: Program = Program::of_slice_1(
+    "hello",
+    &[Facts {
+        stumbles: Stumbles::Nowhere("it wants nothing"),
+        needs_nothing: Some("it makes no other"),
+        ..Facts::of(Case::plain("hello"))
+    }],
+);
+==== programs/facts/kill.rs
+pub const PROGRAM: Program = Program::manual(
+    "kill",
+    &[Facts {
+        does_without: Some(Without {
+            place: Lacks::As(Form::First),
+            calls: 60,
+            why: "it opens `/proc` to see whether another process sleeps. Slice 3 writes `openat`, and takes this off. In a child it says that it has to be process 1, and ends",
+        }),
+        cpus: Cpus::One(
+            "it looks in `/proc` whether another process sleeps, and carrick has none yet. With one CPU that one does as soon as this one runs, and with two only nearly always",
+        ),
+        otherwise_on_arm64: Some("the CPUs differ"),
+        too_slow_on_soft_arm64: Some("it fills 32 MiB"),
+        after: After::ends(
+            &[exits(0), exits(1)],
+            "it says what each call has answered, and goes on",
+        ),
+        makes_millions: Some("its source is one loop with one call"),
+        ..Facts::of(Case::plain("kill"))
+    }],
+);
+==== programs/facts/kills.rs
+pub const PROGRAM: Program = Program::ours(
+    "kills",
+    &[
+        // It kills, and "nobody" minds: a comma, a ] and a // are no end.
+        Facts {
+            cpus: Cpus::Two(
+                "one of its processes computes for ever. Without time slices, which come in slice 4, it would have the only CPU for itself",
+            ),
+            after: After::ends(
+                &[exits(0), faults(11)],
+                "it says what each call has answered, and goes on",
+            ),
+            may_miss: &[GETTID],
+            ..Facts::of(Case::plain("kills"))
+        },
+        Facts {
+            otherwise_in_a_child: Some(
+                "a signal from inside its container ends any process but process 1",
+            ),
+            ..Facts::of(Case {
+                name: "kills-abort",
+                args: &["abort", "]"],
+                ..Case::plain("kills")
+            })
+        },
+    ],
+);
+==== programs/facts/select.rs
+pub const PROGRAM: Program = Program::manual(
+    "select",
+    &[
+        Facts {
+            due: Due::With(Slice(3)),
+            unheard: Some(NotYetHeard {
+                until: Slice(5),
+                why: SIGNALS,
+            }),
+            ..Facts::of(Case::plain("select"))
+        },
+        Facts {
+            due: Due::Later {
+                slice: Slice(4),
+                until: Until::Slice(5),
+                why: "it calls `select`, and that one comes with sockets",
+            },
+            otherwise_on_arm64: Some("it asks for calls that only x86-64 has"),
+            ..Facts::of(Case {
+                name: "select-old",
+                args: &["old"],
+                ..Case::plain("select")
+            })
+        },
+    ],
+);
+==== programs/facts/waits.rs
+pub const PROGRAM: Program = Program::ours(
+    "waits",
+    &[Facts {
+        lacks: Some(Missing {
+            place: Lacks::Everywhere,
+            why: "it asks `wait4` and `waitid` for the CPU time that a child has used, which comes with `getrusage` in slice 4",
+        }),
+        may_never_end: Some("it waits for a child that has gone"),
+        ..Facts::of(Case::plain("waits"))
+    }],
+);
+==== calls/exit_group.rs
+pub const CALL: Works = Works::wants_none(Call::ExitGroup);
+==== calls/kill.rs
+pub const CALL: Works = Works::wants_none(Call::Kill);
+==== calls/write.rs
+pub const CALL: Works = Works {
+    call: Call::Write,
+    without_memory: &[Came::Refused, Came::Part],
+    why: "write(2) leaves it open what else can go wrong, and a pipe may have no page for the bytes. If some are in the pipe already, the answer is how many",
+};

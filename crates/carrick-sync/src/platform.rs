@@ -81,6 +81,12 @@ pub unsafe trait Platform: Sized + 'static {
     /// Everybody who is ready runs before the caller goes on, whatever the caller is. For [`Stumble::WaitOnce`].
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {}
+    /// The running thread has stumbled, and a test may want it to stay here until somebody has killed it. Then it does so, and
+    /// this says that it did. It's in no queue meanwhile.
+    #[cfg(carrick_planted)]
+    fn stays_until_killed<H: MaySleep>(_: &mut At<'_, H>) -> bool {
+        false
+    }
 }
 
 /// After somebody has begun to wait for a time.

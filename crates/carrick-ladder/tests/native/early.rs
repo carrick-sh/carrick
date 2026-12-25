@@ -4,7 +4,7 @@
 use carrick_ladder::{
     early::{self, Early, Later, SLICES, Until},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
-    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, recorded, slice_2},
+    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, recorded, slice_2},
     refused::{
         NEED_NOTHING, UNHEARD, is_unheard, lost_the_last, needs_no_notice, say_who_is_unheard,
         unheard,
@@ -21,7 +21,7 @@ const ONLY_OURS: [u8; 1] = [5];
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
 fn the_lists_are_the_page() {
-    for early in SLICES {
+    for early in SLICES.iter() {
         let query = super::on_the_page(early.slice);
         let cases = early.cases(TargetArch::Aarch64);
         let old = cases.filter(|case| matches!(case.spec().kind, ProgramKind::Std(_)));
@@ -47,7 +47,7 @@ fn the_lists_are_the_page() {
 /// The container of a slice has only the programs on its list. A case of another one would end there with 127.
 #[test]
 fn every_early_case_has_its_program() {
-    for early in SLICES {
+    for early in SLICES.iter() {
         let its = |case: &&Case| early.programs.iter().any(|spec| spec.name == case.program);
         let without: Vec<_> = early.cases.iter().filter(|case| !its(case)).collect();
         assert!(without.is_empty(), "slice {}: {without:?}", early.slice);
@@ -80,8 +80,12 @@ fn every_program_of_ours_has_a_case() {
         )
     };
     for arch in TargetArch::ALL {
-        look(2, MANUALS, slice_2(arch).map(|case| case.program).collect());
-        for early in SLICES {
+        look(
+            2,
+            &MANUALS,
+            slice_2(arch).map(|case| case.program).collect(),
+        );
+        for early in SLICES.iter() {
             let run = early.cases(arch).map(|case| case.program).collect();
             look(early.slice, early.programs, run)
         }
@@ -154,7 +158,7 @@ fn both_cpus_say_the_same_early() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, early::CPUS_DIFFER);
+    assert_eq!(differ, early::CPUS_DIFFER[..]);
 }
 
 /// For both CPUs, but only on x86-64. Cargo's hashes depend on the kind of machine that builds, and with other hashes
@@ -203,7 +207,7 @@ fn a_program_without_its_calls_says_so() {
     let mut heard = BTreeMap::new();
     for arch in TargetArch::ALL {
         let now = Linux::taken(arch).expect("the runner's files are committed");
-        for early in SLICES {
+        for early in SLICES.iter() {
             for case in early.cases(arch) {
                 let record = early_record_of(case, arch, &now).expect("its record");
                 let one: &mut (u8, bool) = heard.entry(case.name).or_insert((early.slice, false));
@@ -254,7 +258,7 @@ fn a_program_without_its_calls_says_so() {
             }
         }
     }
-    wrong.extend(unheard(UNHEARD, &heard));
+    wrong.extend(unheard(&UNHEARD, &heard));
     eprintln!("{}", say_who_is_unheard());
     assert!(wrong.is_empty(), "{wrong:#?}");
     // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
@@ -282,7 +286,7 @@ fn a_lost_call_is_seen() {
     }
 }
 
-/// Once carrick knows every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
+/// Once carrick has written every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
 /// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
 fn have_to_pass_now(
     all: &[Early],
@@ -315,9 +319,11 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             TargetArch::X86_64 => x86_64::CALLS,
             TargetArch::Aarch64 => aarch64::CALLS,
         };
-        let ours: BTreeSet<u32> = ours.iter().map(|&(number, _)| number).collect();
+        // Some have only their names yet, and answer ENOSYS.
+        let written = ours.iter().filter(|(_, call)| WRITTEN.contains(call));
+        let ours: BTreeSet<u32> = written.map(|&(number, _)| number).collect();
         let now = Linux::taken(arch).expect("the runner's files are committed");
-        let have_to = have_to_pass_now(SLICES, arch, &ours, |case| {
+        let have_to = have_to_pass_now(&SLICES[..], arch, &ours, |case| {
             let record = early_record_of(case, arch, &now).expect("its record");
             // Of a case that nobody hears no one knows the calls. The others of its slice decide then.
             let refused = record.refused;
@@ -407,7 +413,7 @@ fn a_case_for_later_keeps_no_slice_early() {
     let want = ["hugepage", "openempty"];
     assert_eq!(four, want, "`openempty` waited for slice 4");
 
-    for early in SLICES {
+    for early in SLICES.iter() {
         for Later { case, until, why } in early.later {
             let its = |arch| early.cases(arch).any(|one| one.name == *case);
             let its = TargetArch::ALL.into_iter().any(its);
@@ -474,7 +480,7 @@ fn the_records_are_what_linux_says() {
         let compared = AtomicUsize::new(0);
         let time = NewRecords::begin();
         let mut cases = 0;
-        for early in SLICES {
+        for early in SLICES.iter() {
             let all = part.of(early.cases(arch));
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");

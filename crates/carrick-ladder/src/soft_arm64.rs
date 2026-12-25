@@ -1,8 +1,9 @@
 //! Which tests with a machine run on arm64 Linux, where our own CPU is the only one. The program `soft-arm64` runs them,
 //! and `tests/soft_arm64.rs` looks that each such file has its place here.
 
-use crate::programs::Case;
+use crate::{facts, programs::Case};
 use carrick_wire::wrong;
+use std::sync::LazyLock;
 
 /// A file of tests, and the package that it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,8 +105,13 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
 const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
 /// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
 /// these that runs: then it goes from this list.
-pub const IGNORED: [(TestFile, &str, &str); 5] = [
+pub const IGNORED: [(TestFile, &str, &str); 6] = [
     (ladder("space"), "touches_in_time", "it only measures"),
+    (
+        ladder("stumble"),
+        "a_kill_ends_an_exec_at_each_wait",
+        NEEDS_PLACES,
+    ),
     (
         ladder("stumble"),
         "a_signal_may_come_before_the_end",
@@ -180,11 +186,12 @@ impl Said {
 
 /// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
 /// answer. This list may get shorter, never longer.
-const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
+static TOO_SLOW: LazyLock<Vec<(&str, &str)>> =
+    LazyLock::new(|| facts::each(|facts| facts.too_slow_on_soft_arm64));
 /// The names of those that are left out, wherever this runs.
 pub fn too_slow() -> impl Iterator<Item = &'static str> {
     let old = wrong!(ASlowOneIsNoCase).then_some("ppid");
-    TOO_SLOW.into_iter().map(|(name, _)| name).chain(old)
+    TOO_SLOW.iter().map(|&(name, _)| name).chain(old)
 }
 
 /// Is this one of them, on that CPU?
@@ -216,7 +223,7 @@ pub fn left_out(file: TestFile) -> Vec<&'static str> {
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the
 /// two above.
-pub const NO_MACHINE: [TestFile; 28] = [
+pub const NO_MACHINE: &[TestFile] = &[
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -237,6 +244,7 @@ pub const NO_MACHINE: [TestFile; 28] = [
     ladder("fake_memory"),
     ladder("fake_programs"),
     ladder("fake_threads"),
+    ladder("facts"),
     ladder("features"),
     ladder("files"),
     ladder("fits"),
@@ -254,4 +262,5 @@ pub const NO_MACHINE: [TestFile; 28] = [
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),
+    ladder("to_facts"),
 ];

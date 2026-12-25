@@ -169,8 +169,10 @@ fn nothing_is_left_of_two_thousand_old_programs() {
 /// It would become itself for hours, and is killed somewhere in the middle, later each time. Nothing stays of the old program,
 /// and nothing of the one that isn't finished yet.
 ///
-/// Nobody holds it at a place, but nearly every kill comes in an `execve`: with `AKilledExecKeepsItsNewSpace` planted, about
-/// 376 of the 400 leave 15 frames each. All of them together have room here, so the test always comes to its last line.
+/// Nobody holds it at a place. Nearly every kill comes in an `execve`, and most of them are heard before the new program is
+/// complete: a change of what is mapped looks for one every 2 MiB, and the new stack has 8. With `AKilledExecKeepsItsNewSpace`
+/// planted, 7 to 20 of the 400 come after that on x86-64, and 0 to 7 on the M4. So `a_kill_ends_an_exec_at_each_wait` in
+/// `tests/stumble.rs` sees to that place, and this one to all the others.
 #[test]
 fn a_kill_ends_an_exec_anywhere() {
     const ROUNDS: u32 = 400;

@@ -528,12 +528,12 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
 
 - **`Page`**: one 4 KiB frame with a count and a dirty bit. `PageRef` owns one count.
 - **`PageMap`**: a radix tree from page index to `Slot { Absent, Busy, Present(PageRef) }`. `host.md` 3.5 gives the finer states of a file page. They live in the slot.
-- **`MemObject`**: a `Gate<PageMap, PagesL>`, a size, and an optional source (a host file). It is a file's page cache, and shared memory when it has no source.
+- **`MemObject`**: over an image it only says which pages are meant. Shared memory has a list of its own pages, at `PagesL`, and a size. Slice 9 adds a host's file, whose pages are kept in the same way.
 - **`Front`**: the private pages of one space, by address. It has no lock, because it belongs to the list of mappings, and whoever changes a page has that alone (SLICE2.md, section 4, item 1). With one for each mapping, as this plan had it at first, whoever cuts or joins mappings would have to move pages.
 - **`Mapping`**: `{ range, prot, max_prot, kind, tag: u64 }`. The tag belongs to the process's personality. The kind is one of:
   - `Reserved`
-  - `Shared(Ref<MemObject>, offset)`
-  - `Private(Option<(Ref<MemObject>, offset)>)`
+  - `Shared(Source)`
+  - `Private(Option<Source>)`, and a `Source` is an object, the first of its pages that is mapped, and the most rights that anybody can get there
 - **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are three addresses for the personality.
 
 A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.

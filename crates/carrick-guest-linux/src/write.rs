@@ -125,8 +125,10 @@ fn send_all<S: Sys>(
                 }
             }
         }
-        // They are never open for writing.
-        What::Input(_) | What::Reading(_) => return Err(Early::Unwritten),
+        // None of these is ever open for writing.
+        What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
+            return Err(Early::Unwritten);
+        }
     };
     let (mut left, mut buffer) = (len, None);
     while left > 0 {
@@ -194,7 +196,7 @@ fn send<S: Sys>(
 /// These pieces without their first `n` bytes.
 ///
 /// Bare: a count of bytes.
-fn behind(
+pub(crate) fn behind(
     pieces: impl Iterator<Item = UserRange>,
     mut n: usize,
 ) -> impl Iterator<Item = UserRange> {

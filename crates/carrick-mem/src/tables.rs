@@ -235,7 +235,7 @@ impl<S: Sys> Tables<S> {
             }
             let rights = if opens { to } else { turn.rights_now(to, page) };
             if !forgets {
-                turn.notes(rights)
+                turn.notes(page, rights)
             }
             entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release)
         }
@@ -272,6 +272,7 @@ impl<S: Sys> Tables<S> {
             );
             let to = match to {
                 To::Gone => None,
+                To::ReadOnly if page.is_everybodys() && !wrong!(AForkTakesWriteAway) => Some(had),
                 To::ReadOnly => Some(Rights {
                     write: false,
                     ..had
@@ -282,7 +283,7 @@ impl<S: Sys> Tables<S> {
             let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
             if new != old || wrong!(WhatStaysIsFlushed) {
                 if let Some(to) = to {
-                    turn.notes(to)
+                    turn.notes(page, to)
                 }
                 entry.store(Pte::<S>::encode(new), Release);
                 if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
@@ -308,7 +309,7 @@ pub(crate) enum To {
     Gone,
     /// The rights of its mapping, or fewer.
     With(Rights),
-    /// It may do what it could, but nobody writes through it.
+    /// It may do what it could, but nobody writes through it, unless the page is everybody's.
     ReadOnly,
 }
 impl<S: Sys> Drop for Tables<S> {

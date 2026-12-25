@@ -562,6 +562,13 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         goes: Goes,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
+        // Then it goes on as if it had only been slow on its way here.
+        #[cfg(carrick_planted)]
+        let goes = if goes == Goes::Late && P::stays_until_killed(at) {
+            Goes::AtOnce
+        } else {
+            goes
+        };
         let place = pin!(Place::new());
         let place = place.as_ref();
         let who = Who::Thread(me.word(), Source::Gate);

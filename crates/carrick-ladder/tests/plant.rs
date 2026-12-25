@@ -4,10 +4,12 @@ mod stub;
 
 use carrick_ladder::folder::Folder;
 use carrick_ladder::lanes::{LANES, Lane, misplaced};
+use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, PARTS, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of,
-    forgotten, left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids,
-    parse_test_list, part, run_built, share, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
+    check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed, parse_artifacts,
+    parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
+    symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::sources::{Build, missing_somewhere, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
@@ -723,13 +725,6 @@ fn run_built_reports_every_failure_mode() {
             }],
         ),
         planted(
-            "m::Missing",
-            &[Witness {
-                test: "carrick-ladder stand_in::was_renamed",
-                says: SAYS,
-            }],
-        ),
-        planted(
             "m::Hangs",
             &[Witness {
                 test: "carrick-ladder stand_in::hangs_if_planted",
@@ -741,20 +736,6 @@ fn run_built_reports_every_failure_mode() {
             &[Witness {
                 test: "carrick-ladder stand_in::dies_if_planted",
                 says: SAYS,
-            }],
-        ),
-        planted(
-            "m::BrokenHealthy",
-            &[Witness {
-                test: "carrick-ladder stand_in::always_fails",
-                says: SAYS,
-            }],
-        ),
-        planted(
-            "m::HealthySaysToo",
-            &[Witness {
-                test: "carrick-ladder stand_in::fails_if_planted",
-                says: "if_planted",
             }],
         ),
         planted(
@@ -788,14 +769,62 @@ fn run_built_reports_every_failure_mode() {
             [
                 "m::Unnoticed: with it planted, `carrick-ladder stand_in::always_passes` passes",
                 "m::OtherWords: with it planted, `carrick-ladder stand_in::fails_if_planted` fails, but doesn't say \"something else\"",
-                "m::Missing: with nothing planted, `carrick-ladder stand_in::was_renamed` isn't there, or is ignored",
                 "m::Hangs: with it planted, `carrick-ladder stand_in::hangs_if_planted` is still running after 200ms",
                 "m::Crashes: with it planted, `carrick-ladder stand_in::dies_if_planted` ends without a verdict",
-                "m::BrokenHealthy: with nothing planted, `carrick-ladder stand_in::always_fails` fails",
-                "m::HealthySaysToo: with nothing planted, `carrick-ladder stand_in::fails_if_planted` says \"if_planted\" too",
             ],
             "with a machine: {machine}, waits: {waits:?}"
         );
+    }
+}
+
+/// Whatever is wrong with a test, it says so by itself, and nobody plants anything.
+#[test]
+fn run_built_reports_every_test_that_is_broken_anyway() {
+    let binaries = [ours()];
+    let never = |test: &str, plant: Option<&str>| {
+        assert_eq!(plant, None, "{test} doesn't pass, and is planted");
+        run_ours(&binaries, test, plant)
+    };
+    let all: [(&[Witness], &str); 3] = [
+        (
+            &[Witness {
+                test: "carrick-ladder stand_in::was_renamed",
+                says: SAYS,
+            }],
+            "`carrick-ladder stand_in::was_renamed` isn't there, or is ignored",
+        ),
+        (
+            &[Witness {
+                test: "carrick-ladder stand_in::always_fails",
+                says: SAYS,
+            }],
+            "`carrick-ladder stand_in::always_fails` fails",
+        ),
+        (
+            &[Witness {
+                test: "carrick-ladder stand_in::fails_if_planted",
+                says: "if_planted",
+            }],
+            "`carrick-ladder stand_in::fails_if_planted` says \"if_planted\" too",
+        ),
+    ];
+    for (tests, says) in all {
+        for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
+            let one = Planted {
+                only_waits: waits,
+                ..planted("m::Broken", tests)
+            };
+            let schedule = Schedule {
+                cpu: "x86_64",
+                workers: 4,
+                is_vm: &|_| machine,
+            };
+            let report = check_scheduled(&[one], &schedule, &never);
+            let lines: Vec<_> = report.errors.iter().map(|e| e.lines().next()).collect();
+            let want = format!("m::Broken: with nothing planted, {says}");
+            assert_eq!(lines, [Some(&*want)], "{machine}, waits: {waits:?}");
+            assert_eq!((report.noticed.len(), report.not_tried), (0, 1));
+        }
     }
 }
 
@@ -1019,7 +1048,7 @@ fn a_program_that_cant_be_started_ends_the_runner() {
         (false, None, false, 1),
         (false, None, true, 3),
         (true, None, false, 1),
-        (true, None, true, 2),
+        (true, None, true, 3),
         (true, Some(1), false, 1),
         (true, Some(1), true, 3),
     ] {
@@ -1428,9 +1457,56 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
     };
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed, [""; 0]);
+    assert_eq!(report.not_tried, 2);
     let errors = [("w::A", "p a"), ("w::B", "p b")]
         .map(|(name, test)| format!("{name}: with nothing planted, `{test}` fails\n    {SAYS}\n"));
     assert_eq!(report.errors, errors);
+}
+
+/// Somebody waits for that answer. Whatever would run after it would only make them wait longer.
+#[test]
+fn a_test_that_is_broken_anyway_ends_the_run() {
+    const fn named(test: &'static str) -> Witness {
+        Witness { test, says: SAYS }
+    }
+    let all = [
+        planted("p::Healthy", &[const { named("p passes") }]),
+        planted("p::Broken", &[const { named("p broken") }]),
+        planted("p::Too", &[const { named("p broken") }]),
+        planted("p::After", &[const { named("p after") }]),
+        planted("v::Alone", &[const { named("p vm_after") }]),
+        waiting(1, planted("w::Waits", &[const { named("p vm_waits") }])),
+    ];
+    let ran = Mutex::new(Vec::new());
+    let run = |test: &str, plant: Option<&str>| {
+        ran.lock()
+            .expect("lock")
+            .push((test.to_owned(), plant.map(str::to_owned)));
+        let broken = test == "p broken";
+        Ran {
+            how: if broken { How::Failed } else { How::Passed },
+            said: if broken { "its own words" } else { "" }.to_owned(),
+            took: Duration::from_millis(5),
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 1,
+        is_vm: &|test| test.starts_with("p vm_"),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    let healthy = |test: &str| (test.to_owned(), None);
+    assert_eq!(
+        ran.into_inner().expect("lock"),
+        [healthy("p passes"), healthy("p broken")],
+        "nobody runs after it"
+    );
+    assert_eq!(report.not_tried, all.len());
+    assert_eq!(report.noticed, [""; 0]);
+    // Once, though two mistakes name it.
+    let broken =
+        "p::Broken, and 1 more: with nothing planted, `p broken` fails\n    its own words\n";
+    assert_eq!(report.errors, [broken]);
 }
 
 /// Alone for the mistake that is planted alone, and with the others that wait for the one that waits.
@@ -1462,7 +1538,7 @@ fn a_test_runs_healthy_in_each_company() {
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.errors, [""; 0]);
     let seen = seen.into_inner().expect("lock");
-    assert_eq!(seen, ["healthy", "v::Doesnt", "healthy", "w::Waits"]);
+    assert_eq!(seen, ["healthy", "healthy", "v::Doesnt", "w::Waits"]);
 }
 
 /// Who waits is what the lists say. So one that waits and doesn't say so is named, and so is one that says it and doesn't.
@@ -1535,7 +1611,7 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     assert_eq!(report.hardly_waited, []);
 }
 
-/// CI runs the parts side by side. A mistake that is in none of them would never be tried, and a part without a machine neither.
+/// CI runs the parts side by side. A mistake that is in none of them would never be tried.
 #[test]
 fn every_mistake_is_in_one_part() {
     const fn of(test: &'static str) -> Witness {
@@ -1554,45 +1630,140 @@ fn every_mistake_is_in_one_part() {
         planted("a::F", FOUR),
         planted("a::G", TWO),
     ];
+    const SLOW: &[Slow] = &[
+        Slow {
+            first: "p two",
+            takes: Duration::from_secs(20),
+        },
+        Slow {
+            first: "p three",
+            takes: Duration::from_secs(30),
+        },
+        Slow {
+            first: "p four",
+            takes: Duration::from_secs(40),
+        },
+    ];
     let names_in = |part| -> Vec<_> {
-        let its = share(all.to_vec(), part);
+        let its = share(all.to_vec(), part, SLOW);
         its.iter().map(|mistake| mistake.name).collect()
     };
-    let parts: Vec<_> = (0..PARTS).map(|part| names_in(Some(part))).collect();
-    for Planted { name, .. } in all {
-        let times = parts.iter().flatten().filter(|it| **it == name).count();
-        assert_eq!(
-            times, 1,
-            "mistake {name} is tried {times} times instead of once"
-        );
+    // More parts than there are tests too. Then some are empty.
+    for of in 1..=12 {
+        let parts: Vec<_> = (1..=of)
+            .map(|this| names_in(Part::OneOf { this, of }))
+            .collect();
+        for Planted { name, .. } in all {
+            let times = parts.iter().flatten().filter(|it| **it == name).count();
+            assert_eq!(
+                times, 1,
+                "mistake {name} is tried {times} times instead of once, in {of} parts"
+            );
+        }
+        // Every part runs a test with nothing planted before it plants a mistake for it. So one test is in one part.
+        for same in [&["a::A", "a::B", "a::E"][..], &["a::C", "a::G"]] {
+            let has = |part: &&Vec<_>| same.iter().any(|name| part.contains(name));
+            let parts = parts.iter().filter(has).count();
+            assert_eq!(parts, 1, "{same:?} have one test, and {parts} parts");
+        }
+        let empty = parts.iter().filter(|part| part.is_empty()).count();
+        assert_eq!(empty, of.saturating_sub(4), "{parts:?}");
     }
-    // Every part runs a test with nothing planted before it plants a mistake for it. So one test is in one part.
-    for same in [&["a::A", "a::B", "a::E"][..], &["a::C", "a::G"]] {
-        let has = |part: &&Vec<_>| same.iter().any(|name| part.contains(name));
-        let parts = parts.iter().filter(has).count();
-        assert_eq!(parts, 1, "{same:?} have one test, and {parts} parts");
+    // 40 and 1, 30 and 20.
+    let halves = [1, 2].map(|this| names_in(Part::OneOf { this, of: 2 }));
+    assert_eq!(
+        halves,
+        [
+            vec!["a::A", "a::B", "a::E", "a::F"],
+            vec!["a::C", "a::D", "a::G"]
+        ],
+        "the slow ones meet"
+    );
+    assert_eq!(names_in(Part::All).len(), all.len(), "a run without parts");
+    assert_eq!(names_in(Part::Elsewhere), [""; 0]);
+
+    // The runner says so of our own list.
+    assert_eq!(slow_no_more(&all, SLOW), [""; 0]);
+    let renamed = slow_no_more(&all[..5], SLOW);
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert!(renamed[0].contains("\"p four\""), "{renamed:?}");
+}
+
+/// The slowest first tests are what `SLOW` is made from. A mistake's time counts for its first test alone.
+#[test]
+fn the_slowest_tests_are_named() {
+    const fn of(test: &'static str) -> Witness {
+        Witness { test, says: SAYS }
     }
-    assert!(parts.iter().all(|part| !part.is_empty()), "{parts:?}");
-    assert_eq!(names_in(None).len(), all.len(), "a run without parts");
-    let names: Vec<_> = (1..=PARTS).map(|n| format!("{n}/{PARTS}")).collect();
-    for (nr, name) in names.iter().enumerate() {
-        assert_eq!(part(name), Some(nr));
-    }
-    let after = format!("{}/{PARTS}", PARTS + 1);
-    for none in ["", "1", "0/2", "core", &after] {
-        assert_eq!(part(none), None, "{none:?} is no part");
-    }
-    let checks = include_str!("../../../.github/workflows/checks.yml");
-    let (_, job) = checks
-        .split_once("\n  mistakes:\n")
-        .expect("the job `mistakes`");
-    let job = job.split("\n\n").next().expect("its lines");
-    for line in [
-        format!("        part: [{}]", names.join(", ")),
-        "      - run: scripts/mistakes.sh ${{ matrix.part }}".into(),
-        // One part has a step more. With another number of parts, none would have it.
-        format!("      - if: matrix.part == '{PARTS}/{PARTS}'"),
+    const ONE: &[Witness] = &[of("p one"), of("p two")];
+    const TWO: &[Witness] = &[of("p two")];
+    let all = [
+        planted("a::A", ONE),
+        planted("a::B", TWO),
+        planted("a::C", ONE),
+        planted("a::D", TWO),
+    ];
+    let took = |name, secs| Took {
+        name,
+        wall: Duration::from_secs(secs),
+        ..Took::default()
+    };
+    // `a::D` is for another CPU.
+    let took = [took("a::A", 2), took("a::B", 4), took("a::C", 3)];
+    assert_eq!(
+        by_first_test(&all, &took),
+        [
+            ("p one", Duration::from_secs(5)),
+            ("p two", Duration::from_secs(4))
+        ]
+    );
+}
+
+/// GitHub starts what the workflow lists. A part that isn't there is tried by nobody, and all the others are green.
+#[test]
+fn every_part_is_started() {
+    let ours = include_str!("../../../.github/workflows/checks.yml");
+    assert_eq!(parts_missing(ours), [""; 0]);
+    let good = "\
+jobs:
+  sync:
+    steps:
+      - run: true
+
+  mistakes:
+    strategy:
+      matrix:
+        part: [1/3, 2/3, 3/3]
+    steps:
+      - run: scripts/mistakes.sh ${{ matrix.part }}
+      - if: matrix.part == '3/3'
+        run: true
+
+  others:
+    strategy:
+      matrix:
+        part: [1/2, 2/2]
+";
+    assert_eq!(parts_missing(good), [""; 0]);
+    let without = good.replace("      - if: matrix.part == '3/3'\n        run: true\n", "");
+    assert_eq!(parts_missing(&without), [""; 0]);
+    for (part, instead) in [
+        ("part: [1/3, 2/3, 3/3]", "part: [1/3, 3/3]"),
+        ("part: [1/3, 2/3, 3/3]", "part: [1/2, 2/2]"),
+        ("        part: [1/3, 2/3, 3/3]\n", ""),
+        ("== '3/3'", "== '4/3'"),
+        ("== '3/3'", "== '2/2'"),
+        ("== '3/3'", "== 'core'"),
+        ("== '3/3'", "== matrix.last"),
+        ("mistakes.sh ${{ matrix.part }}", "mistakes.sh 1/3"),
+        ("  mistakes:", "  slips:"),
     ] {
-        assert!(job.lines().any(|it| it == line), "it has no `{line}`");
+        let bad = good.replace(part, instead);
+        assert_ne!(bad, good, "{part:?} isn't there");
+        assert_ne!(
+            parts_missing(&bad),
+            [""; 0],
+            "{instead:?} instead of {part:?}"
+        );
     }
 }
