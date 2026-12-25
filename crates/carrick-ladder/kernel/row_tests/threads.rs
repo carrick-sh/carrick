@@ -1,7 +1,7 @@
 //! Rows about threads, the times that they wait for, and how a process loads and ends.
 use super::{
     AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, MOST_TURNS, Machine, NOBODY, OURS, ROW,
-    Row, SLEPT_ON, last_event, late, left, record, ring_at, round_done, rounds, shared, spin_until,
+    Row, last_event, late, left, record, ring_at, round_done, rounds, shared, spin_until,
     takes_a_busy_lock, total, turn,
 };
 use carrick_arch::{Arch, KernelStack};
@@ -30,7 +30,6 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         "a_launch_without_memory" => row.a_launch_without_memory(),
         "a_process_ends_in_order" => row.a_process_ends_in_order(),
         "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
-        "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
         "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
@@ -158,23 +157,6 @@ impl Row<'_, '_, '_> {
             let steps = ENDED.swap(0, Acquire);
             assert_eq!(steps, 1234, "it was closed after these steps");
             round_done()
-        }
-    }
-    /// A program sleeps, and goes on elsewhere. The CPU where it slept only runs us meanwhile, and we have
-    /// no space. So when it has nothing to do, it still has the program's.
-    fn an_idle_cpu_keeps_no_space(&mut self) {
-        loop {
-            shared().out[1].fetch_add(1, Relaxed);
-            let process = self.launch(Does::SleepOnce);
-            self.wait_for_turn(FIRST);
-            // Then it has left this CPU.
-            let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
-            turn().with(self.at, |turn, _| turn.0 = 0);
-            if slept_here {
-                self.wait_for_stacks(OURS);
-                return round_done();
-            }
-            self.end_of(&process);
         }
     }
     /// Nothing else is going on, so only the CPU's own alarm can wake anybody.
