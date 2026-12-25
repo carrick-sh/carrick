@@ -162,6 +162,9 @@ carrick_wire::mistakes! {
     /// A program stays on the list of those that were never asked, although it has been.
     TheListKeepsWhoIsDone => ["carrick-ladder refused::tests::whoever_has_been_asked_leaves_the_list"
         says "`done` can stay"];
+    /// A case that has to pass goes without a list of its calls, and nobody objects.
+    AnybodyMayGoUnheard => ["carrick-ladder refused::tests::only_a_later_slice_has_cases_that_nobody_hears"
+        says "`wait4` can go unheard"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
     /// Whoever listens to a program's calls goes before the program has been ended. Linux refuses it every call from then on, and it goes

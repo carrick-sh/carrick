@@ -19,22 +19,5 @@
   "stdout": "locks, and a handler hears signals\n    FUTEX_LOCK_PI 0\n      FUTEX_UNLOCK_PI 0\n    FUTEX_WAIT_REQUEUE_PI 0\n      it has the lock 1\n  with SA_RESTART\n    FUTEX_LOCK_PI 0\n      FUTEX_UNLOCK_PI 0\n    FUTEX_WAIT_REQUEUE_PI 0\n      it has the lock 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": "",
-  "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
-    "noticed": [
-      1,
-      9,
-      13,
-      14,
-      24,
-      35,
-      39,
-      56,
-      61,
-      62,
-      202
-    ],
-    "unnoticed": []
-  }
+  "stderr": ""
 }

@@ -78,6 +78,69 @@ pub fn not_asked_yet(list: &[&str], lacking: &BTreeMap<&str, Vec<&str>>) -> Vec<
     wrong
 }
 
+/// A case whose calls nobody can hear yet.
+#[derive(Debug)]
+pub struct Unheard {
+    pub case: &'static str,
+    /// It has to leave this list before this slice begins.
+    pub until: u8,
+}
+const fn until_5(case: &'static str) -> Unheard {
+    Unheard { case, until: 5 }
+}
+/// The cases of later slices that get signals on purpose, again and again. **What they answer is recorded and checked as ever. Which
+/// calls they make isn't, and nobody knows whether they would notice a missing one.**
+///
+/// Whoever listens keeps each call waiting for a moment. A signal with a handler ends that wait, and the call says EINTR, which
+/// Linux never says there otherwise. So the case says something else, by chance: <https://github.com/carrick-sh/carrick/issues/4895>.
+///
+/// It isn't for a case of slice 2, or for any that has to pass. Whether a case could leave the list, no test says: it goes wrong only
+/// now and then, so a few good runs prove nothing.
+pub const UNHEARD: &[Unheard] = &[
+    until_5("clock_nanosleep-signals"),
+    until_5("epoll-signals"),
+    until_5("futex-pi-signals"),
+    until_5("rt_sigaction-handler"),
+    until_5("rt_sigtimedwait-sleeps"),
+    until_5("select-old"),
+    until_5("wait4-signals"),
+];
+/// Whether nobody listens to this case.
+pub fn is_unheard(case: &str) -> bool {
+    UNHEARD.iter().any(|unheard| unheard.case == case)
+}
+/// What is wrong with such a list. `early` has the cases of each slice that hasn't begun, and whether a record of theirs has a list of
+/// calls.
+pub fn unheard(list: &[Unheard], early: &BTreeMap<&str, (u8, bool)>) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for Unheard { case, until } in list {
+        match early.get(case) {
+            None if wrong!(AnybodyMayGoUnheard) => {}
+            None => wrong.push(format!(
+                "{case} is no case of a later slice. Whoever has to pass needs a list of its calls. Take it off UNHEARD in \
+                 src/refused.rs (#4895)"
+            )),
+            Some((slice, _)) if slice != until => wrong.push(format!(
+                "{case} is of slice {slice}, and has to leave UNHEARD in src/refused.rs before that, not before slice {until}"
+            )),
+            Some((_, true)) => wrong.push(format!(
+                "a record of {case} has a list of its calls: take it off UNHEARD in src/refused.rs, or the list out of the record"
+            )),
+            Some(_) => {}
+        }
+    }
+    wrong
+}
+/// So that nobody believes they were asked.
+pub fn say_who_is_unheard() -> String {
+    let names: Vec<_> = UNHEARD.iter().map(|unheard| unheard.case).collect();
+    format!(
+        "NOT ASKED: {} cases of later slices have no list of their calls (#4895): {}",
+        names.len(),
+        names.join(" ")
+    )
+}
+
 /// The cases that make no other calls than `exit` and `exit_group`, or only ones that Linux doesn't have either.
 pub const NEED_NOTHING: &[&str] = &["calls", "fault"];
 
@@ -330,6 +393,21 @@ mod tests {
             wrong.len() == 1 && wrong[0].starts_with("slice 2 has no case nobody"),
             "{wrong:?}"
         );
+    }
+
+    /// Slice 2's cases aren't early, and neither is one whose slice has begun.
+    #[test]
+    fn only_a_later_slice_has_cases_that_nobody_hears() {
+        let early = BTreeMap::from([("signals5", (5, false)), ("heard5", (5, true))]);
+        let wrong = |case, until| unheard(&[Unheard { case, until }], &early).join("\n");
+        assert_eq!(wrong("signals5", 5), "");
+        let of_slice_2 = wrong("wait4", 5);
+        assert!(
+            of_slice_2.contains("Whoever has to pass"),
+            "`wait4` can go unheard"
+        );
+        assert!(wrong("signals5", 6).contains("is of slice 5"));
+        assert!(wrong("heard5", 5).contains("has a list of its calls"));
     }
 
     #[test]

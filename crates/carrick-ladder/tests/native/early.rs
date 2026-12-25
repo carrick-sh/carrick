@@ -5,7 +5,10 @@ use carrick_ladder::{
     early::{self, Early, Later, SLICES, Until},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
     programs::{Case, MANUALS, ProgramKind, Spec, TargetArch, slice_2},
-    refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
+    refused::{
+        NEED_NOTHING, NOT_ASKED_YET, UNHEARD, is_unheard, lost_the_last, needs_no_notice,
+        not_asked_yet, say_who_is_unheard, unheard,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -198,12 +201,21 @@ fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
     // The CPUs where nobody has refused a case of slice 2 its calls.
     let mut lacking = BTreeMap::new();
+    // The slice of each early case, and whether a record of it has a list of its calls.
+    let mut heard = BTreeMap::new();
     for arch in TargetArch::ALL {
         let now = Linux::taken(arch).expect("the runner's files are committed");
         for case in slice_2(arch) {
             let cpus: &mut Vec<_> = lacking.entry(case.name).or_default();
             if record_of(case, arch).expect("its record").refused.is_none() {
                 cpus.push(arch.name())
+            }
+        }
+        for early in SLICES {
+            for case in early.cases(arch) {
+                let record = early_record_of(case, arch, &now).expect("its record");
+                let one: &mut (u8, bool) = heard.entry(case.name).or_insert((early.slice, false));
+                one.1 |= record.refused.is_some()
             }
         }
         let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
@@ -220,7 +232,7 @@ fn a_program_without_its_calls_says_so() {
                 continue;
             }
             let Some(refused) = record.refused else {
-                if lacking.contains_key(name) {
+                if lacking.contains_key(name) || is_unheard(name) {
                     continue;
                 }
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
@@ -246,6 +258,8 @@ fn a_program_without_its_calls_says_so() {
         }
     }
     wrong.extend(not_asked_yet(NOT_ASKED_YET, &lacking));
+    wrong.extend(unheard(UNHEARD, &heard));
+    eprintln!("{}", say_who_is_unheard());
     assert!(wrong.is_empty(), "{wrong:#?}");
     // They did just that once: `fork` failed, and one said that the recursion had fitted. Nobody listened to `close`.
     let fork = [(TargetArch::X86_64, 57), (TargetArch::Aarch64, 220)];
@@ -309,8 +323,14 @@ fn a_slice_whose_calls_are_here_isnt_early() {
         let now = Linux::taken(arch).expect("the runner's files are committed");
         let have_to = have_to_pass_now(SLICES, arch, &ours, |case| {
             let record = early_record_of(case, arch, &now).expect("its record");
-            let refused = record.refused.expect("nobody has refused it anything");
-            refused.calls()
+            // Of a case that nobody hears no one knows the calls. The others of its slice decide then.
+            let refused = record.refused;
+            assert!(
+                refused.is_some() || is_unheard(case.name),
+                "nobody has refused {} anything",
+                case.name
+            );
+            refused.map_or(Vec::new(), |refused| refused.calls())
         });
         assert!(
             have_to.is_empty(),
@@ -463,8 +483,12 @@ fn the_records_are_what_linux_says() {
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {
-                let asked =
-                    |record: &NativeRecord| is_asked(record, arch).expect("`refuses` is committed");
+                let asked = |record: &NativeRecord| {
+                    if is_unheard(case.name) {
+                        return record.refused.is_none();
+                    }
+                    is_asked(record, arch).expect("`refuses` is committed")
+                };
                 let old = early_record_of(case, arch, &now).ok().filter(asked);
                 if let Some(record) = old.filter(|_| !again) {
                     let run = linux.run(case, Duration::from_secs(120));
@@ -487,7 +511,11 @@ fn the_records_are_what_linux_says() {
                         taken: Some(now.clone()),
                         ..record_from_run(case, arch, kernel.clone(), &run)?
                     };
-                    let refused = Some(linux.refuse_each(case, arch, &record)?);
+                    let refused = if is_unheard(case.name) {
+                        None
+                    } else {
+                        Some(linux.refuse_each(case, arch, &record)?)
+                    };
                     Ok(NativeRecord { refused, ..record })
                 });
                 match record {
@@ -501,6 +529,7 @@ fn the_records_are_what_linux_says() {
             });
         }
         let compared = compared.into_inner();
+        native::say_now(&say_who_is_unheard());
         eprintln!(
             "real Linux {kernel} said what the record says in {compared} of {cases} early cases"
         );

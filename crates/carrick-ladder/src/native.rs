@@ -704,6 +704,8 @@ impl Linux {
     /// Runs it 20 times, and wants the same each time: 10 times in turn, and then 10 at once, so that they are in each
     /// other's way.
     pub fn run_often(&self, case: &Case) -> Result<RunDigest, RecordError> {
+        #[cfg(target_os = "linux")]
+        crash::refuse()?;
         let first = self.run(case, RUN_TIMEOUT)?;
         let same = |run: usize, next: io::Result<RunDigest>| {
             let next = next?;
