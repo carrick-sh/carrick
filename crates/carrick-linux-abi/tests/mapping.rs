@@ -219,44 +219,76 @@ fn what_the_flags_of_mremap_say() {
         assert_eq!(MoveFlags::from_arg(raw), says, "{raw:#x}")
     }
 }
-/// madvise(2) has the names, and the `libc` crate the numbers. The record of `advice` says which are EINVAL.
-#[cfg(target_os = "linux")]
+/// madvise(2) has the names, and the `libc` crate the numbers. They stand here by themselves, because that crate has them only on
+/// Linux, and `libc_has_the_same_advice` compares them there. The record of `advice` says which are EINVAL.
+const ADVICE: [(&str, u64, Advice); 23] = {
+    use Advice::{DoFork, DontFork, DontNeed, Free, Hint, Unwritten};
+    [
+        ("NORMAL", 0, Hint),
+        ("RANDOM", 1, Hint),
+        ("SEQUENTIAL", 2, Hint),
+        ("WILLNEED", 3, Hint),
+        ("DONTNEED", 4, DontNeed),
+        ("FREE", 8, Free),
+        ("REMOVE", 9, Unwritten),
+        ("DONTFORK", 10, DontFork),
+        ("DOFORK", 11, DoFork),
+        ("MERGEABLE", 12, Hint),
+        ("UNMERGEABLE", 13, Hint),
+        ("HUGEPAGE", 14, Hint),
+        ("NOHUGEPAGE", 15, Hint),
+        ("DONTDUMP", 16, Hint),
+        ("DODUMP", 17, Hint),
+        ("WIPEONFORK", 18, Unwritten),
+        ("KEEPONFORK", 19, Hint),
+        ("COLD", 20, Hint),
+        ("PAGEOUT", 21, Hint),
+        ("POPULATE_READ", 22, Unwritten),
+        ("POPULATE_WRITE", 23, Unwritten),
+        ("DONTNEED_LOCKED", 24, DontNeed),
+        ("COLLAPSE", 25, Unwritten),
+    ]
+};
 #[test]
 fn what_the_advice_of_madvise_says() {
-    use Advice::{DoFork, DontFork, DontNeed, Free, Hint, Unwritten};
-    let known = [
-        (libc::MADV_NORMAL, Hint),
-        (libc::MADV_RANDOM, Hint),
-        (libc::MADV_SEQUENTIAL, Hint),
-        (libc::MADV_WILLNEED, Hint),
-        (libc::MADV_DONTNEED, DontNeed),
-        (libc::MADV_FREE, Free),
-        (libc::MADV_REMOVE, Unwritten),
-        (libc::MADV_DONTFORK, DontFork),
-        (libc::MADV_DOFORK, DoFork),
-        (libc::MADV_MERGEABLE, Hint),
-        (libc::MADV_UNMERGEABLE, Hint),
-        (libc::MADV_HUGEPAGE, Hint),
-        (libc::MADV_NOHUGEPAGE, Hint),
-        (libc::MADV_DONTDUMP, Hint),
-        (libc::MADV_DODUMP, Hint),
-        (libc::MADV_WIPEONFORK, Unwritten),
-        (libc::MADV_KEEPONFORK, Hint),
-        (libc::MADV_COLD, Hint),
-        (libc::MADV_PAGEOUT, Hint),
-        (libc::MADV_POPULATE_READ, Unwritten),
-        (libc::MADV_POPULATE_WRITE, Unwritten),
-        (libc::MADV_DONTNEED_LOCKED, DontNeed),
-        (libc::MADV_COLLAPSE, Unwritten),
-    ];
-    let known = known.map(|(raw, says)| (u64::try_from(raw).expect("a small number"), says));
     for raw in 0..200 {
-        let says = known.iter().find(|(number, _)| *number == raw);
-        let says = says.map(|(_, says)| *says);
+        let known = ADVICE.iter().find(|(_, number, _)| *number == raw);
+        let says = known.map(|(_, _, says)| *says);
         assert_eq!(Advice::from_arg(raw), says, "advice {raw:#x}");
         let raw = raw | 1 << 32;
         assert_eq!(Advice::from_arg(raw), says, "advice {raw:#x}")
     }
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn libc_has_the_same_advice() {
+    let theirs = [
+        ("NORMAL", libc::MADV_NORMAL),
+        ("RANDOM", libc::MADV_RANDOM),
+        ("SEQUENTIAL", libc::MADV_SEQUENTIAL),
+        ("WILLNEED", libc::MADV_WILLNEED),
+        ("DONTNEED", libc::MADV_DONTNEED),
+        ("FREE", libc::MADV_FREE),
+        ("REMOVE", libc::MADV_REMOVE),
+        ("DONTFORK", libc::MADV_DONTFORK),
+        ("DOFORK", libc::MADV_DOFORK),
+        ("MERGEABLE", libc::MADV_MERGEABLE),
+        ("UNMERGEABLE", libc::MADV_UNMERGEABLE),
+        ("HUGEPAGE", libc::MADV_HUGEPAGE),
+        ("NOHUGEPAGE", libc::MADV_NOHUGEPAGE),
+        ("DONTDUMP", libc::MADV_DONTDUMP),
+        ("DODUMP", libc::MADV_DODUMP),
+        ("WIPEONFORK", libc::MADV_WIPEONFORK),
+        ("KEEPONFORK", libc::MADV_KEEPONFORK),
+        ("COLD", libc::MADV_COLD),
+        ("PAGEOUT", libc::MADV_PAGEOUT),
+        ("POPULATE_READ", libc::MADV_POPULATE_READ),
+        ("POPULATE_WRITE", libc::MADV_POPULATE_WRITE),
+        ("DONTNEED_LOCKED", libc::MADV_DONTNEED_LOCKED),
+        ("COLLAPSE", libc::MADV_COLLAPSE),
+    ];
+    let theirs = theirs.map(|(name, raw)| (name, u64::try_from(raw).expect("a small number")));
+    assert_eq!(ADVICE.map(|(name, number, _)| (name, number)), theirs)
 }
 #[test]
 fn what_the_flags_of_mmap_say() {
