@@ -4,10 +4,10 @@
 use carrick_ladder::{
     early::{self, Early, Later, SLICES, Until},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
-    programs::{Case, MANUALS, ProgramKind, Spec, TargetArch, slice_2},
+    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, recorded, slice_2},
     refused::{
-        NEED_NOTHING, NOT_ASKED_YET, UNHEARD, is_unheard, lost_the_last, needs_no_notice,
-        not_asked_yet, say_who_is_unheard, unheard,
+        NEED_NOTHING, UNHEARD, is_unheard, lost_the_last, needs_no_notice, say_who_is_unheard,
+        unheard,
     },
 };
 use std::{
@@ -199,18 +199,10 @@ fn the_early_programs_are_built_from_their_source() {
 #[test]
 fn a_program_without_its_calls_says_so() {
     let mut wrong = Vec::new();
-    // The CPUs where nobody has refused a case of slice 2 its calls.
-    let mut lacking = BTreeMap::new();
     // The slice of each early case, and whether a record of it has a list of its calls.
     let mut heard = BTreeMap::new();
     for arch in TargetArch::ALL {
         let now = Linux::taken(arch).expect("the runner's files are committed");
-        for case in slice_2(arch) {
-            let cpus: &mut Vec<_> = lacking.entry(case.name).or_default();
-            if record_of(case, arch).expect("its record").refused.is_none() {
-                cpus.push(arch.name())
-            }
-        }
         for early in SLICES {
             for case in early.cases(arch) {
                 let record = early_record_of(case, arch, &now).expect("its record");
@@ -218,7 +210,11 @@ fn a_program_without_its_calls_says_so() {
                 one.1 |= record.refused.is_some()
             }
         }
-        let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
+        // Slice 1's too. In a child nobody is refused anything.
+        let must: Vec<_> = recorded(arch)
+            .filter(|case| case.form == Form::First)
+            .collect();
+        let must = must.iter().map(|case| (case, record_of(case, arch)));
         let early = SLICES.iter().flat_map(|early| early.cases(arch));
         let early = early.map(|case| (case, early_record_of(case, arch, &now)));
         for (case, record) in must.chain(early) {
@@ -232,7 +228,8 @@ fn a_program_without_its_calls_says_so() {
                 continue;
             }
             let Some(refused) = record.refused else {
-                if lacking.contains_key(name) || is_unheard(name) {
+                // `unheard` below has something against a name there that isn't an early one.
+                if is_unheard(name) {
                     continue;
                 }
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
@@ -257,7 +254,6 @@ fn a_program_without_its_calls_says_so() {
             }
         }
     }
-    wrong.extend(not_asked_yet(NOT_ASKED_YET, &lacking));
     wrong.extend(unheard(UNHEARD, &heard));
     eprintln!("{}", say_who_is_unheard());
     assert!(wrong.is_empty(), "{wrong:#?}");

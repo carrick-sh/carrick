@@ -11,7 +11,7 @@ use crate::{
         is_asked, record_in, record_path, records_dir,
     },
     programs::{Case, Form, TargetArch, recorded},
-    refused::{NOT_ASKED_YET, is_unheard},
+    refused::is_unheard,
 };
 use carrick_wire::wrong;
 use serde_json::{Map, Value};
@@ -129,10 +129,8 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
         (record_path(case.name, arch), case, record)
     };
     let record = record.map_err(|why| format!("the record of {name}: {why:?}"))?;
-    // In a child nobody is refused anything, and a few still wait for it: `agrees` in `tests/native.rs`. To others nobody can listen.
-    let not_asked = case.form == Form::Child
-        || NOT_ASKED_YET.contains(&case.name)
-        || (early && is_unheard(case.name));
+    // Only process 1 is refused anything: `agrees` in `tests/native.rs`. And to a few early ones nobody can listen.
+    let not_asked = case.form != Form::First || (early && is_unheard(case.name));
     let nobody = not_asked && record.refused.is_none();
     if !nobody && !is_asked(&record, arch).map_err(|why| why.to_string())? {
         return Err(format!(

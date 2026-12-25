@@ -267,7 +267,7 @@ fn a_child_does_what_process_1_does() {
     }
 }
 /// Runs them all, and compares each with its record. A program that runs as process 1 is refused each of its calls too, unless its
-/// record says already what it does then, or it is on `NOT_ASKED_YET`.
+/// record says already what it does then.
 ///
 /// In a child nobody is refused anything. It's the same program with the same calls. And what comes before it, `in_a_child`, needs
 /// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program.
@@ -276,7 +276,6 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
     use carrick_ladder::{
         native::{self, NewRecords, is_asked, record_from_run, record_of, record_path},
         programs::{Case, Form, TargetArch},
-        refused::NOT_ASKED_YET,
         take,
     };
     use std::sync::Mutex;
@@ -340,7 +339,7 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
         if !path.exists() {
             let observed = record_from_run(case, arch, kernel.clone(), &run);
             let observed = observed.expect("its programs are committed");
-            if form == Form::First && !NOT_ASKED_YET.contains(&case.name) {
+            if form == Form::First {
                 return new_record(case, observed);
             }
             return says(case, &observed);
@@ -349,10 +348,8 @@ fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::progra
             .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
         compare_run(&record, &kernel, &run)
             .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
-        let refused = record.refused.as_ref();
-        let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
         let asked = is_asked(&record, arch).expect("`refuses` is committed");
-        if form == Form::First && !later && !asked {
+        if form == Form::First && !asked {
             new_record(case, record)
         }
     };
