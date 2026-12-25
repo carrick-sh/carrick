@@ -1,0 +1,96 @@
+//! The packed images that the host has mapped.
+use crate::Sys;
+use carrick_arch::{Arch, Frame, PAGE};
+use carrick_wire::{
+    Gpa,
+    image::{BLOCK, FileBytes, Piece},
+    index, wrong,
+};
+use core::{ops::Range, slice};
+
+/// A page of a file or of an object, counted from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PageNr(pub u64);
+
+/// The bytes of one image, which a launch names. All programs of that image use the same ones, so nobody in the machine can
+/// write there, and this kernel can't either. They stay for as long as the machine.
+///
+/// The file may be damaged. So whoever reads a number in it checks that before it's used:
+/// [`Tables`](carrick_wire::image::Tables) does.
+///
+/// Bare: `all` is the packed file's bytes.
+#[derive(Clone, Copy)]
+pub struct ImageBytes {
+    first: Frame,
+    all: &'static [u8],
+}
+impl ImageBytes {
+    /// `None` unless it is whole blocks of 2 MiB in the area that the boot record keeps for images.
+    ///
+    /// Bare: a count of bytes, as the host has sent it.
+    ///
+    /// # Safety
+    /// If all of it is in that area, the host has mapped an image there. A [`Command`](carrick_wire::Command) that names an
+    /// image says so, and nobody else knows.
+    pub unsafe fn new<S: Sys>(at: Gpa, len: u64) -> Option<ImageBytes> {
+        let Range { start, end } = &S::memory().images;
+        let inside = *start <= at && at.0.checked_add(len)? <= end.0;
+        let whole = at.0.is_multiple_of(BLOCK) && len.is_multiple_of(BLOCK) && len > 0;
+        if !(inside && whole || wrong!(AnImageLiesAnywhere)) {
+            return None;
+        }
+        let first = Frame(at.0 / PAGE as u64);
+        let all = S::A::window(first).as_ptr();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an image is bytes, and nothing else says how many"
+        )]
+        // SAFETY: the caller says that the host has mapped a file there, and neighbours are neighbours in the window too. Nobody writes to it:
+        // the machine can't, and on the host nobody may (`ImageFile` in `carrick-machine`). It stays for as long as the
+        // machine.
+        let all = unsafe { slice::from_raw_parts(all, index(len)) };
+        Some(ImageBytes { first, all })
+    }
+    /// Another one for each image of this machine: the number of its first block of 2 MiB in the area for images, from 1 on.
+    /// So it's at most 8,192, and says nothing about where the area is.
+    ///
+    /// Bare: it only tells images apart.
+    pub fn number<S: Sys>(&self) -> u64 {
+        let first = S::memory().images.start.0 / BLOCK;
+        let own = self.first.0 / (BLOCK / PAGE as u64);
+        if wrong!(AllImagesAreOne) {
+            return 1;
+        }
+        own.saturating_sub(first).saturating_add(1)
+    }
+    /// For [`PackedHead::tables`](carrick_wire::image::PackedHead::tables).
+    ///
+    /// Bare: a count of bytes, as the packed file has it.
+    pub fn file_len(&self) -> u64 {
+        self.all.len() as u64
+    }
+    /// `None` if any of it is behind the end of this image, because a [`Piece`] doesn't say which image it's from.
+    ///
+    /// Only `carrick-files` calls it. Everybody else asks that crate for a file.
+    ///
+    /// Bare: bytes, as the packed file has them.
+    pub fn piece(&self, what: Piece) -> Option<&'static [u8]> {
+        let end = what.at().checked_add(what.len())?;
+        if wrong!(APieceEndsAnywhere) {
+            return self.all.get(index(what.at())..);
+        }
+        self.all.get(index(what.at())..index(end))
+    }
+    /// A page of a file in the image, for a mapping. `None` behind the file's last page, and if the file isn't in this
+    /// image. It takes no other [`Piece`], or a program could get the tables.
+    pub fn frame(&self, file: FileBytes, page: PageNr) -> Option<Frame> {
+        let file = file.piece();
+        let pages = file.len().div_ceil(PAGE as u64);
+        if page >= PageNr(pages) && !wrong!(AFileGoesOnForEver) {
+            return None;
+        }
+        let at = (page.0.checked_mul(PAGE as u64)?).checked_add(file.at())?;
+        let inside = at.checked_add(PAGE as u64)? <= self.file_len();
+        inside.then(|| Frame(self.first.0 + at / PAGE as u64))
+    }
+}

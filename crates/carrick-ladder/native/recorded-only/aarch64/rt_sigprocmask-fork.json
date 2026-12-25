@@ -1,0 +1,36 @@
+{
+  "program": "rt_sigprocmask",
+  "arch": "aarch64",
+  "program_sha256": "a191b42c7dc934a2fff7811097a74f925f41fbb31ce1bdedfd9fe401c074f0a0",
+  "args": [
+    "fork"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 132,
+  "stdout_sha256": "d8c25ed0a70d55c4dc4a3abb74ad9cc6074e1e06ee7482323e044ba99d54d2c7",
+  "stdout": "a child has its parent's set 1\n  its parent's signal has come to it 0\nits parent's set is as before 1\n  its signal comes 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      129,
+      134,
+      135,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

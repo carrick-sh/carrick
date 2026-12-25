@@ -1,5 +1,5 @@
 //! What is written is what is read, and nothing else is ever read.
-use carrick_linux_abi::{Feature, Features, File, Payload, Told};
+use carrick_linux_abi::{Feature, Features, File, First, Payload, Told};
 use carrick_wire::{Writer, record};
 use std::{
     collections::HashSet,
@@ -22,9 +22,9 @@ record! {
         len: u64,
     }
 }
-/// The head, and then whatever is in `rest`.
+/// The head, the program's path and its folder, and then whatever is in `rest`.
 fn raw(features: u64, args: u32, env: u32, files: u64, rest: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0; size_of::<Head>() + rest.len()];
+    let mut bytes = vec![0; size_of::<Head>() + HERE.len() + rest.len()];
     let mut to = Writer::new(&mut bytes);
     let head = Head {
         args,
@@ -33,9 +33,12 @@ fn raw(features: u64, args: u32, env: u32, files: u64, rest: &[u8]) -> Vec<u8> {
         files,
     };
     to.put(&head).unwrap();
+    to.bytes(HERE).unwrap();
     to.bytes(rest).unwrap();
     bytes
 }
+/// The path and the folder of a program that comes with the launch.
+const HERE: &[u8] = b"\0/\0";
 /// A file's head, and then whatever is in `rest`.
 fn raw_file(runs: u64, len: u64, rest: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; size_of::<FileHead>() + rest.len()];
@@ -49,11 +52,12 @@ fn no_bytes() -> Vec<u8> {
     raw_file(1, 0, b"\0")
 }
 fn written(args: &[&CStr], env: &[&CStr], files: &[File<'_>]) -> Vec<u8> {
-    written_with(Features::default(), args, env, files)
+    let first = First::brought(Features::default());
+    written_with(&first, args, env, files)
 }
-fn written_with(features: Features, args: &[&CStr], env: &[&CStr], files: &[File<'_>]) -> Vec<u8> {
-    let mut bytes = vec![0xaa; Payload::len(args, env, files).unwrap()];
-    let len = Payload::write(features, args, env, files, &mut bytes);
+fn written_with(first: &First<'_>, args: &[&CStr], env: &[&CStr], files: &[File<'_>]) -> Vec<u8> {
+    let mut bytes = vec![0xaa; Payload::len(first, args, env, files).unwrap()];
+    let len = Payload::write(first, args, env, files, &mut bytes);
     assert_eq!(len, Some(bytes.len()), "`len` and `write` don't agree");
     bytes
 }
@@ -67,7 +71,7 @@ fn again(bytes: &[u8]) -> Option<Vec<u8>> {
         Some(&payload.program),
         "the first one starts"
     );
-    Some(written_with(payload.features, &args, &env, &files))
+    Some(written_with(&payload.first(), &args, &env, &files))
 }
 
 #[test]
@@ -121,8 +125,8 @@ fn a_payload_comes_out_as_it_went_in() {
                 assert_eq!(payload.told(), told);
 
                 let mut short = vec![0; bytes.len() - 1];
-                let write =
-                    |into: &mut [u8]| Payload::write(Features::default(), args, env, files, into);
+                let first = First::brought(Features::default());
+                let write = |into: &mut [u8]| Payload::write(&first, args, env, files, into);
                 assert_eq!(write(&mut short), None);
                 // The rest of a larger buffer isn't touched.
                 let mut large = [&bytes[..], &[0xaa; 9]].concat();
@@ -135,6 +139,33 @@ fn a_payload_comes_out_as_it_went_in() {
         Payload::read(&written(&[], &[], &[])).is_none(),
         "it starts nothing"
     );
+}
+
+/// The kernel goes there itself, so neither may be mistaken for the other, or for an argument.
+#[test]
+fn a_payload_says_where_the_program_is() {
+    let odd = CString::new([0xff, 0x80, b'\n', 1]).unwrap();
+    for (path, folder) in [
+        (c"/bin/hello", c"/"),
+        (c"hello", c"/home/somebody"),
+        (c"", c""),
+        (odd.as_c_str(), c"/a b"),
+    ] {
+        let features = Features::default();
+        let first = First {
+            path,
+            folder,
+            features,
+        };
+        let bytes = written_with(&first, &[c"a"], &[c"B=1"], &[File::unnamed(b"")]);
+        let payload = Payload::read(&bytes).expect("what we wrote");
+        assert_eq!(payload.first(), first, "where it is, and where it begins");
+        assert!(payload.args().eq([c"a"]) && payload.env().eq([c"B=1"]));
+        let text = first.path.to_bytes_with_nul().len() + first.folder.to_bytes_with_nul().len();
+        for len in 0..size_of::<Head>() + text {
+            assert!(Payload::read(&bytes[..len]).is_none(), "it ends in there");
+        }
+    }
 }
 
 /// Every string of so many bytes: zeros, letters, and what is no letter.
@@ -220,7 +251,7 @@ fn a_file_with_something_left_over_is_refused() {
 fn a_number_that_is_too_large_is_refused() {
     let zeros = vec![0; 1 << 20];
     let len = zeros.len() as u32;
-    let front = (size_of::<Head>() + size_of::<FileHead>() + 1) as u64;
+    let front = (size_of::<Head>() + HERE.len() + size_of::<FileHead>() + 1) as u64;
     for (args, env, files, file_len) in [
         (u32::MAX, 0, 1, 0),
         (0, u32::MAX, 1, 0),
@@ -259,9 +290,10 @@ fn a_payload_says_which_features_are_off() {
     let each = Feature::ALL.iter().filter(|one| **one != Feature::Sockets);
     let sets = each.map(|one| without(&[*one]));
     for set in sets.chain([Features::default(), without(Feature::ALL)]) {
-        let bytes = written_with(set, &[c"a"], &[c"B=1"], &[File::unnamed(b"program")]);
+        let first = First::brought(set);
+        let bytes = written_with(&first, &[c"a"], &[c"B=1"], &[File::unnamed(b"program")]);
         let payload = Payload::read(&bytes).expect("what we wrote");
-        assert_eq!(payload.features, set);
+        assert_eq!(payload.first().features, set);
         assert!(payload.args().eq([c"a"]) && payload.env().eq([c"B=1"]));
     }
 }

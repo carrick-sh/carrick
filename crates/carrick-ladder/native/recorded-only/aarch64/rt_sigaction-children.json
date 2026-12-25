@@ -1,0 +1,41 @@
+{
+  "program": "rt_sigaction",
+  "arch": "aarch64",
+  "program_sha256": "05b086bf140a29ee9e1e8a21bb379a8b79500acaa3b4c1c521078425497fdb4b",
+  "args": [
+    "children"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1432,
+  "stdout_sha256": "4efb5dc417d32a0296a6af6fce18596ae9245be3a7ddbbe67af4336998c3fbcc",
+  "stdout": "SIGCHLD, when a child ends with 5\n    signal 17\n      errno 0\n      code 1\n      from whom it should be 1\n      from the right user 1\n      status 5\n  its parent waits, and it has ended with 1280\nwhen SIGKILL ends it\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 9\n  its parent waits 9\nwhen it stops, goes on and is killed\n  its parent waits 4991\n    signal 17\n      errno 0\n      code 5\n      from whom it should be 1\n      from the right user 1\n      status 19\n  its parent sends SIGCONT 0\n  and waits 65535\n    signal 17\n      errno 0\n      code 6\n      from whom it should be 1\n      from the right user 1\n      status 18\n  its parent sends SIGKILL 0\n  and waits 9\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 9\nwith SA_NOCLDSTOP\n  its parent waits 4991\n  its parent sends SIGCONT 0\n  and waits 65535\n  its parent sends SIGKILL 0\n  and waits 9\n    signal 17\n      errno 0\n      code 2\n      from whom it should be 1\n      from the right user 1\n      status 9\nSIGCHLD is ignored\n  a wait for any child -10\n  once more, with WNOHANG -10\n  heard 0\na handler, and SA_NOCLDWAIT\n  a wait for any child -10\n  once more, with WNOHANG -10\n  heard 1\n      17\nby default, and SA_NOCLDWAIT\n  a wait for any child -10\n  once more, with WNOHANG -10\n  heard 0\nby default, a child waits for its parent\n  1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      129,
+      133,
+      134,
+      135,
+      172,
+      174,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

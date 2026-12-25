@@ -1042,9 +1042,10 @@ pub enum HostWriteError {
 ///
 /// # Panics
 ///
-/// None of these may panic. A CPU calls them in the middle of a block as well,
-/// and there translated code is on the stack. No unwinder gets past that, so
-/// the whole process ends, whatever wanted to catch the panic.
+/// None of these should panic. A CPU calls them in the middle of a block as
+/// well, and then its instruction is done by half and it can never go on. The
+/// x86-64 engine catches that and says so. The process goes on, but the
+/// machine is lost.
 pub unsafe trait SoftMmuMemory {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R;
     /// A running CPU asks for the table in the middle of a block. If there is a lock around it, nobody may hold that

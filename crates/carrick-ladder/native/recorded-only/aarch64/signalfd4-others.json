@@ -1,0 +1,48 @@
+{
+  "program": "signalfd4",
+  "arch": "aarch64",
+  "program_sha256": "ccacf25489d0d8e3cda87c51027bc7904942c7754b46edddca77ebbf9ca173b0",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 534,
+  "stdout_sha256": "2d96cddbcdc9a1d26bb0c9a70f3540a7f3fbe40223423bb19a87aa5b916ab0a5",
+  "stdout": "a child has the same descriptor, and reads its own signals\n  its parent's -11\n    poll 0\n  its own 12\n  another set 1\n  its parent has the other set now\n    read -11\n    with the first one again 10\na second thread\n  one for the first thread -11\n    poll 0\n  one for the process 41\n  its own 12\n  the first one has its own still 40\nepoll\n  nothing has come 0\n  one has come 1\n    read 10\n    nothing is left 0\n  a child sends itself one 0\n    poll 1\n    read 10\na new program\n  a signal that has waited since before 10\n  once more -11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      20,
+      21,
+      22,
+      25,
+      57,
+      63,
+      64,
+      73,
+      74,
+      98,
+      129,
+      130,
+      135,
+      172,
+      178,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
