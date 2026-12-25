@@ -7,7 +7,7 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
-use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
+use carrick_mem::{AccessError, NoMemory, Note, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, ChangeL, Current, Drain, Gate, Keep, Killed, Law, Level,
     Locked, MembersL, ObjectL, Top, Word,
@@ -42,6 +42,8 @@ pub struct Thread<S: Sys> {
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// Whether its program ends because it was refused a page.
+    pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -113,6 +115,7 @@ impl<S: Sys> Thread<S> {
             lent: Gate::new(Lent(false)),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            note: Note::default(),
             errand: Errand::new(),
         }
     }
@@ -390,7 +393,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             );
             S::memory().frames.check_all_is_back();
             check(
-                !self.space.is_ending(),
+                !self.thread.note.is_here(),
                 "PAGE: a program goes on, and it was refused a page",
             );
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
@@ -502,7 +505,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
         space.leave(thread, &mut at);
-        program.process.last_out(at, thread.id());
+        program.process.last_out(at, thread);
     }
 }
 

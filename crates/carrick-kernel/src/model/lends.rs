@@ -2,7 +2,16 @@
 //! just as its parent goes to sleep, and somebody may kill the parent at any time. Then both are in the space, and either of them can be
 //! the last one there.
 //!
-//! A child's end takes locks dozens of times. So nobody can try all orders, and each scenario tries those with a few forced switches.
+//! A child's end takes locks dozens of times. So nobody can try all orders, and each scenario tries those with a few forced switches: a CPU
+//! stops in the middle, though it could go on. If a thread sleeps or a CPU waits for a lock, the switch is free. How many there are, and why:
+//!
+//! - **A child leaves: 3.** Two are enough for each meeting of the two sides: the parent stops between its look and its sleep, and the child
+//!   in the middle of giving the space back. The third lets either of them stop again as the parent wakes.
+//! - **It becomes another program: 2,** so each such meeting once. This takes more locks, and with a third it would run for about a minute.
+//! - **Beside a kill: 1.** A third CPU brings the kill, so it can come at any step of one of the other two. A second switch would take about
+//!   a minute here too.
+//!
+//! The planted mistakes `AnExitKeepsTheLoan` and `AnExecKeepsTheLoan` are found with these.
 use super::{
     family::{Its, add, knows_of_its_end, launch, leaves},
     machine::{beside, join_all, kernel, nothing_is_left, run_the_first, run_the_last, start},

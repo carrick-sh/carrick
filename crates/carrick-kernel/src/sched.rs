@@ -8,7 +8,7 @@ use crate::{
     trace::{count, noted, out, trace},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
-use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked,
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
@@ -170,17 +170,15 @@ impl<A: Arch> Sys for Real<A> {
     fn count(what: Count) {
         count::<Self>(what)
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
-        // SAFETY: only the thread changes it, and its count on the space stays as long as it's there.
-        let space = unsafe { thread.space.load(Relaxed).as_ref() };
         check(
-            !space.is_some_and(Space::is_ending),
+            !thread.note.is_here(),
             "PAGE: a program that ends for want of memory asks for more",
         );
-        let or_ends = space.filter(|_| thread.has_fault.load(Relaxed) != 0);
+        let or_ends = Some(&thread.note).filter(|_| thread.has_fault.load(Relaxed) != 0);
         thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
         let done = f(&unsafe { Current::new(thread.word()) }, or_ends);
@@ -1197,6 +1195,7 @@ impl<A: Arch> Desk<A> {
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
         }
+        thread.note.goes();
         drop(thread);
     }
 }

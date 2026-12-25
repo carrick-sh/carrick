@@ -94,6 +94,12 @@ impl<S: Sys> Process<S> {
     /// Its first thread, before anybody can run it. Only the kernel's own list has had the process until now, and nobody
     /// ends one from there.
     pub(crate) fn gets(&self, at: &mut At<'_, ContainerL>, thread: &Ref<Thread<S>>) {
+        self.space.with(at, |now, at| {
+            let space = must(now.space.as_ref(), HAS_A_SPACE);
+            if now.loan.is_none() || !wrong!(ABorrowerIsntCounted) {
+                space.is_for_one_more(at)
+            }
+        });
         self.members.with(at, |members, _| {
             check(
                 members.phase == Phase::Open,
@@ -149,6 +155,7 @@ impl<S: Sys> Process<S> {
     }
     /// Its old one, and whose that was.
     fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> OldSpace<S> {
+        new.is_for_one_more(at);
         self.space.with(at, |now, _| {
             let old = must(now.space.replace(new), HAS_A_SPACE);
             OldSpace {
@@ -180,9 +187,10 @@ impl<S: Sys> Process<S> {
         })?;
         (!self.container.has(at, thread)).then_some(thread)
     }
-    /// The last thread has let go of its space, and touches nothing of the process after this. `number` is what
-    /// the container knows it by.
-    pub(crate) fn last_out(&self, mut at: At<'_, Top>, number: ThreadId) {
+    /// The last thread has let go of its space, and touches nothing of the process after this. The container knows the process by
+    /// that one's number.
+    pub(crate) fn last_out(&self, mut at: At<'_, Top>, thread: &Thread<S>) {
+        let number = thread.id();
         // Before the container ends, because that would end this process too, if nobody had.
         let end = self.members.with(&mut at, |members, _| members.ending());
         // And this before anybody hears of the end, so that nobody can start anything beside it any more.
@@ -195,7 +203,12 @@ impl<S: Sys> Process<S> {
         if !wrong!(ProcessKeepsItsSpace) {
             let (space, loan) =
                 (self.space).with(&mut at, |now, _| (now.space.take(), now.loan.take()));
-            drop(space);
+            if let Some(space) = space {
+                space.lets_go(&mut at, Some(&thread.note));
+                if wrong!(TheNoteGoesWithTheSpace) {
+                    thread.note.goes()
+                }
+            }
             if let Some(loan) = loan
                 && !wrong!(AnExitKeepsTheLoan)
             {
@@ -222,7 +235,11 @@ impl<S: Sys> Process<S> {
         if !wrong!(ClosedBeforeItsRoleEnds) {
             drop(self.members.with(&mut at, |members, _| members.close()))
         }
-        self.container.leave(&mut at, number, end)
+        self.container.leave(&mut at, number, end);
+        if wrong!(TheNoteGoesBeforeTheStack) {
+            thread.note.goes();
+            drain_quietly::<S>(&mut at.lend())
+        }
     }
     /// Waits until the program has loaded, or never will.
     pub fn loaded(
@@ -548,6 +565,12 @@ impl<S: Sys> OldSpace<S> {
     /// The last thread out calls it at a drain point. The space goes with the last CPU that still has it.
     pub fn release<H: Level>(mut self, at: &mut At<'_, H>) {
         let space = self.space.take();
+        if let Some(space) = &space
+            && !wrong!(AnOldSpaceStaysCounted)
+        {
+            // Whoever becomes another program hasn't been refused anything that it can't live without.
+            space.lets_go(at, None)
+        }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);
         } else {

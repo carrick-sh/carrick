@@ -75,6 +75,21 @@ carrick_wire::mistakes! {
         "carrick-kernel model::lends::one::a_child_becomes_another" says "a thread sleeps for ever",
         "carrick-ladder vfork::an_execve_gives_the_memory_back"
             says "the new program and its parent run beside each other"];
+    /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
+    /// is one too many.
+    ABorrowerIsntCounted => ["carrick-ladder vfork::a_vfork_has_its_parents_memory_on_one_cpu"
+        says "a program lets go of a space twice"];
+    /// A program becomes another one, and still counts as one that has its old space.
+    AnOldSpaceStaysCounted => ["carrick-ladder vfork::an_execve_gives_the_memory_back"
+        says "LEAVE: a space goes, and a program still has it"];
+    /// A program was refused a page, and lets go of a space that another one still has. Whoever is next in line is refused at once, and a
+    /// pipe's pages come back a moment later.
+    TheNoteGoesWithTheSpace => [
+        "carrick-ladder vfork::a_refused_borrowers_pipe_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))",
+        "carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
+    /// The same, but with all that the program had, and only its stack comes back later.
+    TheNoteGoesBeforeTheStack => ["carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next"
+        says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
         says "failed: halt 0 (done="];
