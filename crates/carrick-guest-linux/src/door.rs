@@ -7,7 +7,7 @@ use crate::{
     args::Passed,
     attributes, exec, files, folders,
     linux::{Early, LinuxThread},
-    memory, open, pipe, process, read, signal, start, write,
+    machine, memory, open, pipe, process, read, signal, start, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -130,22 +130,20 @@ where
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname => before_main(cx, me, call, passed),
-
-        Call::Write => passed.to(|args| write::write(cx, me, args)),
-        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: memory, and the
-        // small ones.
-        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
         Call::Getuid
         | Call::Geteuid
         | Call::Getgid
         | Call::Getegid
         | Call::Setuid
         | Call::Setgid
-        | Call::ClockGettime
-        | Call::ClockGetres
-        | Call::SchedGetaffinity
-        | Call::Sysinfo => Err(Early::Unwritten),
+        | Call::SchedGetaffinity => who_and_where(cx, me, call, passed),
+
+        Call::Write => passed.to(|args| write::write(cx, me, args)),
+        Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
+        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: memory, and the
+        // small ones.
+        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
+        Call::ClockGettime | Call::ClockGetres | Call::Sysinfo => Err(Early::Unwritten),
         Call::Unknown(_) => Err(Early::Unwritten),
     }
 }
@@ -252,6 +250,26 @@ where
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `users.rs` and `machine.rs`, for the same reason.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` sends only these here, and has every call by name"
+)]
+fn who_and_where<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early> {
+    match call {
+        Call::Getuid | Call::Geteuid => answer(users::getuid()),
+        Call::Getgid | Call::Getegid => answer(users::getgid()),
+        Call::Setuid => passed.to(users::setuid),
+        Call::Setgid => passed.to(users::setgid),
+        Call::SchedGetaffinity => passed.to(|args| machine::sched_getaffinity(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

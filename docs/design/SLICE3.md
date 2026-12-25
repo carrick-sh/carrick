@@ -1107,7 +1107,7 @@ impl Room {
 
 ### 3.11 glibc's `fork`, clocks, users and small calls (D)
 
-*Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs` (new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
+*Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs`, `users.rs` and `machine.rs` (all new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
 
 **glibc's `fork` comes first,** as a pull request of its own that lands before 3.1. It can begin as soon as #4775 has landed. glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
 
@@ -1124,17 +1124,17 @@ impl Room {
 |---|---|
 | `clock_gettime`, `clock_getres` | The monotonic clocks (1, 4, 6, 7, 9) from the CPU's counter, and `counter_hz` from the boot record. The real ones (0, 5, 8, 11) with the boot record's `wall` added. **The CPU time of a process or thread (2, 3) isn't written:** it needs a count at each switch, and slice 4 brings that with `getrusage`. An unknown clock is EINVAL, before a bad address is EFAULT *(asked)* |
 | `getuid` `geteuid` `getgid` `getegid` | 0 |
-| `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
-| `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
+| `setuid` `setgid` | To 0: works, because it changes nothing. -1 is nobody, and EINVAL *(asked)*. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
+| `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length that isn't a multiple of 8 is EINVAL, and so is one with fewer bits than CPUs. Linux counts these bits in 32 bits, so 2^29 bytes are none. Then nobody by that number is ESRCH, and last comes the place *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
+| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: only 1, only with zeros in the arguments behind it, and there is no way back. `fork` and `execve` pass it on *(asked)*. An unknown one is EINVAL. The rest that Linux knows is unwritten |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.
 - **The two coarse clocks** answer like the fine ones. For them `clock_getres` says 4 ms, as Debian's kernel does. That depends on how a Linux is built: it was 1 ms on another machine *(asked)*. `clocks` takes anything from 2 ns to 10 ms, but not the 1 ns of the fine ones.
 - **`rseq` would be counted in each start of a glibc program,** and the rule says that no program of the list may cause a count. glibc goes on without it *(asked)*. *My choice:* its feature is off by default until slice 4. The feature exists (`Feature::Rseq`), the door answers ENOSYS for one that is off, and doesn't count that *(code: `door.rs`)*. `docs/linux.md` says so.
 
-*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`.
+*Tests:* `a_clock_never_goes_back`, with a process that moves between CPUs; `the_wall_clock_is_the_hosts`, within what the host can say. It also compares how fast the monotonic clock goes. `clocks` compares the guest's clocks with each other, so it can't notice if all of them are equally slow. `users`, `sched_getaffinity` and `no_new_privs` ask real Linux about the calls that they are named after. How many CPUs there are, only the fake CPU's machine can say: `a_program_hears_of_each_cpu`. *Planted:* `EachCpuHasItsOwnTime`, `WallIsForgotten`, `ABadClockIsABadAddress`, `ADifferentUserIsFine`, `TheFirstCpuIsForgotten`, `ThereIsAWayBack`, `RseqIsOnAtFirst`, and others beside them.
 
 *Leaves out:* what the table says. *Done when* `forks_like_glibc`, `clocks`, `linuxsysinfo` and `prctldumpable` pass.
 
