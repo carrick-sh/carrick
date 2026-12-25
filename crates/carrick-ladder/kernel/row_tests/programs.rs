@@ -1,8 +1,8 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE, RANG, RING,
-    RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done,
-    rounds, rounds_done, shared, spin_until, spin_until_or, turn,
+    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, IS_KEPT, KILLED, Machine, NOBODYS, NOWHERE,
+    RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record,
+    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -84,7 +84,7 @@ impl Row<'_, '_, '_> {
     }
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
     /// nobody but that program's own thread could hear the alarm. And that rings too early at first. Somebody keeps the
-    /// other CPU until we have looked where the program was, or it could go there, before we wake or right after.
+    /// other CPU until the program runs, or that would take it. Once we're back, the program may go there.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
         let mut latest = 0;
         // Half a millisecond is enough to load a program on a real CPU, but not on every soft one.
@@ -101,7 +101,7 @@ impl Row<'_, '_, '_> {
                 let deadline = Ticks(Cpu::now().0 + ahead);
                 self.sleep_until(deadline);
                 let late = late(deadline);
-                let there = RUNS_ON.load(Relaxed);
+                let there = BEGAN_ON.load(Relaxed);
                 self.let_go();
                 self.give_turn_to(0);
                 assert_eq!(self.end_of(&process), SEVEN);

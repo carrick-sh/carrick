@@ -255,8 +255,9 @@ impl Row<'_, '_, '_> {
         let end = process.closed(self.at, self.me, Until::default());
         end.expect("nobody kills the first thread")
     }
-    /// Somebody keeps a CPU from soon on, until [`Self::let_go`].
+    /// Somebody keeps a CPU from soon on, until [`Self::let_go`] or until a program runs.
     fn keep_a_cpu(&mut self) -> Ref<Process<Machine>> {
+        BEGAN_ON.store(NOWHERE, Relaxed);
         RUNS_ON.store(NOWHERE, Relaxed);
         IS_KEPT.store(false, Relaxed);
         KEEPS.store(true, Relaxed);
@@ -444,7 +445,8 @@ enum Does {
     SleepsAsLong(u32),
     /// Keeps its CPU until the other one has rung a bell, and sleeps again.
     OutlastsTheBell,
-    /// Keeps its CPU until [`KEEPS`] says no. So everybody else has to share the others.
+    /// Keeps its CPU until [`KEEPS`] says no, or a program is heard of in [`RUNS_ON`]. So everybody else has to share
+    /// the others.
     KeepsACpu,
     /// Measures how long a copy takes.
     TimesCopies,
@@ -612,6 +614,8 @@ static MET_ON: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
+/// Where a program made its first call since [`Row::keep_a_cpu`]. By now it may be somewhere else.
+static BEGAN_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
 /// For [`Does::KeepsACpu`]: whether it's to go on with that, and whether it has begun.
 static KEEPS: AtomicBool = AtomicBool::new(false);
@@ -825,7 +829,7 @@ impl Personality<Machine> for Rows {
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::KeepsACpu => {
                 IS_KEPT.store(true, Release);
-                spin_until(|| !KEEPS.load(Acquire))
+                spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
             }
             Does::SleepAndCompute => {
                 // Whoever we wake can only go on where we sleep then.
@@ -988,7 +992,10 @@ impl ThreadRole<Machine> for Role {
             Cpu::now().0 < CALLS_UNTIL.load(Relaxed),
             "a program makes calls, and whoever is to end it still sleeps"
         );
-        if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
+        let here = Cpu::cpu().id.0;
+        // First, because whoever keeps the other CPU leaves it at the second, and then we may go there.
+        let _ = BEGAN_ON.compare_exchange(NOWHERE, here, Relaxed, Relaxed);
+        if RUNS_ON.swap(here, Release) == NOWHERE {
             Cpu::alarm(Some(Cpu::now()))
         }
         if turn().try_now(&mut cx.at, &0).is_some() {
