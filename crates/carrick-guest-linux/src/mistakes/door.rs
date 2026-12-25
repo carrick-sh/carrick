@@ -7,7 +7,7 @@ carrick_wire::mistakes! {
     NoMemoryEndsWhoeverAsks => ["carrick-ladder memory_may_run_out_anywhere"
         says "a process was ended, and no page of it was missing"];
     /// A call that somebody has written is gone again. It's counted, but who looks?
-    ACallGetsLost => ["carrick-ladder no_unwritten_case" says "unwritten calls, and not on `UNFINISHED`"];
+    ACallGetsLost => ["carrick-ladder every_form_of_every_program::as_process_1" says "unwritten calls, and not on `UNFINISHED`"];
     /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
     /// refused.
     RseqStaysReachable => [

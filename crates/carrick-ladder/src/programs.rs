@@ -8,6 +8,7 @@ use crate::{early, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -288,6 +289,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("groups"),
     linux("packs"),
     linux("regroup"),
+    linux("another"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -684,6 +686,19 @@ pub fn recorded(arch: TargetArch) -> impl Iterator<Item = Case> {
     let first = first.filter(move |case| !depends_on_the_cpu(case));
     first.chain(slice_2(arch).chain(otherwise_in_a_child(arch)).copied())
 }
+/// All that `tests/native.rs` asks real Linux about, but for a child of process 1, which has a test of its own there. Each case as
+/// process 1, and each of slice 2 once more after an `execve`: that one says what a child says that was the program from its start.
+pub fn asked_of_linux(arch: TargetArch) -> Vec<Case> {
+    let first = |case: &Case| case.form == Form::First;
+    let mut cases: Vec<_> = recorded(arch).filter(first).collect();
+    if arch == TargetArch::X86_64 {
+        cases.push(Case::plain("limits"))
+    }
+    if !wrong!(NobodyAsksAfterAnExec) {
+        cases.extend(slice_2(arch).map(|case| case.as_a(Form::Execed)))
+    }
+    cases
+}
 const SLICE_2: &[Case] = &[
     Case::plain("first_child"),
     Case {
@@ -804,6 +819,10 @@ const SLICE_2: &[Case] = &[
         name: "regroup-ignored",
         args: &["ignored"],
         ..Case::plain("regroup")
+    },
+    Case {
+        brings: &["another"],
+        ..Case::plain("another")
     },
     Case::plain("clones"),
     Case::plain("null"),
@@ -969,7 +988,7 @@ impl Lacks {
         }
     }
 }
-/// Cases of slice 2 that ask for something that nobody has written. `no_unwritten_case` in `tests/forms.rs` wants exactly these. So
+/// Cases of slice 2 that ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
 /// whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed. If it lacks
 /// something in one form or on one CPU only, it says so here. Slice 2 closes when nothing is left.
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
@@ -977,23 +996,64 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
     let names = slice_2(arch).map(|case| case.name);
     names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
 }
-/// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
-/// takes the case off here.
-const DOES_WITHOUT: &[(&str, u64)] = &[];
-/// How many calls that nobody has written this case can make, and still say what it says on Linux.
-pub fn does_without(case: &Case) -> u64 {
-    let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);
-    its.map_or(0, |(_, calls)| *calls)
+/// What became of a case.
+pub enum Did {
+    /// The same as on real Linux.
+    TheSame,
+    /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
+    Otherwise(String),
+    /// It has asked for something that nobody has written, and that it needs.
+    Unwritten,
 }
+/// All that is wrong with them at once, so that nothing hides anything else. `listed` has to name exactly those that lack something.
+/// A program that had all that it asked for still has it, and one that has it now leaves the list, or nobody would notice if it lost
+/// it again.
+pub fn findings(all: &[(&'static str, Did)], listed: &BTreeSet<&str>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (name, did) in all {
+        match (did, listed.contains(name)) {
+            (Did::Otherwise(how), _) => findings.push(format!("{name}: {how}")),
+            (Did::Unwritten, false) => {
+                findings.push(format!("{name}: unwritten calls, and not on `UNFINISHED`"))
+            }
+            (Did::TheSame, true) => findings.push(format!(
+                "{name}: one of those that have all that they ask for, so take it off `UNFINISHED`"
+            )),
+            (Did::Unwritten, true) | (Did::TheSame, false) => {}
+        }
+    }
+    if wrong!(OneFindingHidesTheOthers) {
+        findings.truncate(1)
+    }
+    findings
+}
+/// Cases that make a call that nobody has written, and say the same without it. And where they do, and how often they make it. Whoever
+/// writes that call takes the case off here.
+const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[
+    // `openat`: they are `ON_ONE` too, and that has the reason. Slice 3 writes it, and takes these off. In a child they say that they
+    // have to be process 1, and end.
+    ("another", Lacks::As(Form::First), 59),
+    ("regroup", Lacks::As(Form::First), 52),
+    ("regroup-ignored", Lacks::As(Form::First), 24),
+];
+/// How many calls that nobody has written this case makes in its form, and still says what it says on Linux.
+pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
+    let its =
+        |(name, place, _): &&(&str, Lacks, u64)| *name == case.name && place.is_so(arch, case.form);
+    DOES_WITHOUT
+        .iter()
+        .find(its)
+        .map_or(0, |(.., calls)| *calls)
+}
+/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
+/// one CPU it does as soon as they run, and with two it only nearly always does. So `openat` is the one call that they do without.
+pub const ON_ONE: &[&str] = &["another", "regroup", "regroup-ignored"];
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
     ("waits", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("regroup", Lacks::As(Form::First)),
-    ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),
@@ -1005,8 +1065,8 @@ const UNFINISHED: &[(&str, Lacks)] = &[
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say that they have
-/// to be process 1.
+/// its own for that. `another`, `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say
+/// that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -1041,6 +1101,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "packs-in-a-child",
         ..Case::plain("packs").in_a_child()
+    },
+    Case {
+        name: "another-in-a-child",
+        ..Case::plain("another").in_a_child()
     },
     Case {
         name: "groups-in-a-child",
@@ -1380,7 +1444,7 @@ fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, ffi::OsStr};
+    use std::ffi::OsStr;
 
     /// Those that no case has on a CPU where they should lack something, and those that are there twice.
     fn for_nothing(list: &[(&'static str, Lacks)]) -> Vec<&'static str> {
@@ -1420,6 +1484,24 @@ mod tests {
         ];
         assert_eq!(all, want, "what forks is told")
     }
+    #[test]
+    fn no_finding_hides_another() {
+        let otherwise = || Did::Otherwise("it says something else".into());
+        let all = [
+            ("lost", Did::Unwritten),
+            ("known", Did::Unwritten),
+            ("finished", Did::TheSame),
+            ("fine", Did::TheSame),
+            ("wrong", otherwise()),
+            ("wrong-and-listed", otherwise()),
+        ];
+        let listed = BTreeSet::from(["known", "finished", "wrong-and-listed"]);
+        let findings = findings(&all, &listed);
+        let names = findings.iter().filter_map(|it| it.split(':').next());
+        let names: Vec<_> = names.collect();
+        let wanted = ["lost", "finished", "wrong", "wrong-and-listed"];
+        assert_eq!(names, wanted, "somebody isn't named: {findings:#?}");
+    }
     /// A name without a case would stay for ever, because nothing runs that could take it off.
     #[test]
     fn whoever_is_unfinished_is_a_case() {
@@ -1438,6 +1520,30 @@ mod tests {
             ("forks", Lacks::As(Form::Child)),
         ];
         assert_eq!(for_nothing(&made_up), ["ctrel0", "forks"])
+    }
+    /// Whoever takes a form off that list would see nothing: each case that is still there agrees with its record.
+    #[test]
+    fn linux_is_asked_about_each_case() {
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let asked = asked_of_linux(arch);
+            let missing = |form| {
+                let cases = slice_2(arch).map(move |case| case.as_a(form));
+                let missing = cases.filter(|case| !asked.contains(case));
+                missing.map(|case| case.name).collect::<Vec<_>>()
+            };
+            for form in [Form::First, Form::Execed] {
+                assert_eq!(
+                    missing(form),
+                    [""; 0],
+                    "nobody asks Linux about these, {form:?} on {}",
+                    arch.name()
+                )
+            }
+            // `limits` too, whose record depends on the CPU.
+            let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+            let missing: Vec<_> = first.filter(|case| !asked.contains(case)).collect();
+            assert_eq!(missing, [], "nobody asks Linux about these programs");
+        }
     }
     #[test]
     fn a_case_may_lack_something_in_one_place() {

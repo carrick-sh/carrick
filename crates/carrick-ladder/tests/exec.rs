@@ -103,6 +103,19 @@ fn a_child_becomes_another_program() {
         }
     })
 }
+/// What an exec changes for the process's parent. That one can't move it to another group any more: setpgid(2). And a plain wait
+/// sees it from then on, also one that sleeps already, if it was a "clone" child before.
+///
+/// Only on one CPU, as with `regroup` in `tests/children.rs`: `programs/another.rs` asks `/proc` whether somebody sleeps or has ended,
+/// and carrick has none yet. With one CPU nobody else runs before process 1 sleeps.
+#[test]
+fn what_an_exec_is_to_the_parent() {
+    alone(|| {
+        let machine = machine(1);
+        as_on_linux(&machine, case("another"));
+        stop(machine);
+    })
+}
 /// Every mistake that a call can make, which of two is found, and how much there may be of everything. None of these calls
 /// changes the program that makes it.
 #[test]
