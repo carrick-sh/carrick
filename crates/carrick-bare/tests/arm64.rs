@@ -227,7 +227,7 @@ fn concurrent_map_stack_loses_no_table() {
 
 #[test]
 fn a_stack_takes_anothers_place() {
-    for cpus in [2, 4] {
+    for cpus in [1, 2, 4] {
         run("a_stack_takes_anothers_place", cpus, 500);
     }
 }

@@ -5,7 +5,7 @@
 # that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
 # To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
 # `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
-# `mistakes.sh aarch64-linux` tries those of the soft arm64 CPU, which runs only there, and no others.
+# `mistakes.sh aarch64-linux` tries those that our own arm64 CPU shows, which runs only there, and no others.
 # `mistakes.sh list` tries none, and prints a line for each test that has to notice one.
 # `mistakes.sh 1/2` and `mistakes.sh 2/2` share a whole run between two machines, as CI does.
 # `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.

@@ -534,6 +534,7 @@ fn stacks_go_back_to_the_frames() {
     })
 }
 /// Two CPUs have many stacks and few in turns. So one takes stacks, and often places, while the other's go away.
+/// They meet only by luck. `a_place_is_taken_until_the_flush_is_over` arranges the meeting that a planted mistake needs.
 #[test]
 fn stacks_go_while_others_come() {
     alone("stacks_go_while_others_come", || {
