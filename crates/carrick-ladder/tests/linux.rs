@@ -1061,6 +1061,114 @@ fn a_limit_on_descriptors_holds() {
     everywhere([all.case()]);
 }
 
+/// Where Linux 6.12 and 7.0 answer `mremap` differently, carrick does as 6.12 does. And a hint that is too low is a mistake, as it is on
+/// x86-64 (docs/linux.md). A record has to be right on every Linux, so `remaps` can't ask any of this. If the tests run on 6.12 and
+/// x86-64, that Linux is asked too.
+#[test]
+fn mremap_is_as_on_linux_6_12() {
+    const P: u64 = PAGE as u64;
+    const EIB: u64 = 1 << 60;
+    const READ: u64 = 1;
+    const READ_WRITE: u64 = 3;
+    const SHARED: u64 = 1;
+    const PRIVATE: u64 = 2;
+    const FIXED_ANONYMOUS: u64 = 0x30;
+    const MAY_MOVE: u64 = 1;
+    const TO: u64 = 1 | 2;
+    const DONT_UNMAP: u64 = 1 | 4;
+    const DATA: u64 = 2;
+    const ADDRESSES: u64 = 9;
+    /// Far more pages than the program has by itself.
+    const MANY: u64 = 1000;
+    const ENOMEM: i64 = -12;
+    /// Where nobody else has anything, each far from the next.
+    fn place(n: u64) -> u64 {
+        (1 << 40) + (n << 32)
+    }
+    fn map(all: &mut Steps, at: u64, pages: u64, rights: u64, kind: u64) {
+        let args = [at, pages * P, rights, kind | FIXED_ANONYMOUS, MINUS, 0];
+        all.call(host::SYS_MMAP, args, at as i64)
+    }
+    fn unmap(all: &mut Steps, at: u64, pages: u64) {
+        all.call(host::SYS_MUNMAP, [at, pages * P], 0)
+    }
+    fn limit(all: &mut Steps, what: u64, bytes: u64) {
+        all.put(*TAKES, &[bytes, MINUS]);
+        all.call(host::SYS_PRLIMIT64, [0, what, *TAKES, 0], 0)
+    }
+    let mut all = Steps::default();
+    let remap = |all: &mut Steps, args: [u64; 5], answer: i64| {
+        all.call(host::SYS_MREMAP, args, answer);
+    };
+
+    // Nothing is there, and that comes first.
+    let (nothing, to) = (place(0), place(1));
+    for (new, flags, to) in [
+        (P, TO, nothing),
+        (P, TO, to + 1),
+        (P, TO, KERNELS),
+        (EIB, MAY_MOVE, 0),
+        (EIB, TO, to),
+    ] {
+        remap(&mut all, [nothing, P, new, flags, to], EFAULT)
+    }
+    // More than any program can have. As long as it was is always right, and more than that is more than there is memory.
+    let (at, shared) = (place(2), place(3));
+    map(&mut all, at, 2, READ_WRITE, PRIVATE);
+    map(&mut all, shared, 1, READ_WRITE, SHARED);
+    for (from, old, new, flags, answer) in [
+        (at, EIB, EIB, 0, at as i64),
+        (at, EIB, EIB, MAY_MOVE, at as i64),
+        (at, EIB, 2 * EIB, MAY_MOVE, EFAULT),
+        (at, 2 * P, EIB, 0, ENOMEM),
+        (at, 2 * P, EIB, MAY_MOVE, ENOMEM),
+        (at, 2 * P, 0u64.wrapping_sub(P), MAY_MOVE, ENOMEM),
+        (shared, 0, EIB, MAY_MOVE, ENOMEM),
+    ] {
+        remap(&mut all, [from, old, new, flags, 0], answer)
+    }
+    // On arm64, Linux takes that for no hint.
+    remap(&mut all, [at, 2 * P, 2 * P, DONT_UNMAP, P], EPERM);
+    unmap(&mut all, at, 2);
+
+    // What is at the new place makes room first, and only then come the limits. Of the data only what was some makes room.
+    let (at, to) = (place(4), place(5));
+    let goes = to as i64;
+    for (what, most, rights, answer) in [
+        (ADDRESSES, MANY + 600, READ_WRITE, goes),
+        (ADDRESSES, MANY + 600, READ, goes),
+        (DATA, MANY + 600, READ_WRITE, goes),
+        // Room for what comes, but not for the program's own data beside that.
+        (DATA, MANY, READ, ENOMEM),
+    ] {
+        map(&mut all, at, 3, READ_WRITE, PRIVATE);
+        map(&mut all, to, MANY, rights, PRIVATE);
+        limit(&mut all, what, most * P);
+        remap(&mut all, [at, 3 * P, MANY * P, TO, to], answer);
+        limit(&mut all, what, MINUS);
+        unmap(&mut all, at, 3);
+        unmap(&mut all, to, MANY);
+    }
+    // A second place for shared memory, over something else and over itself.
+    map(&mut all, at, MANY, READ_WRITE, SHARED);
+    map(&mut all, to, MANY, READ_WRITE, PRIVATE);
+    limit(&mut all, ADDRESSES, (2 * MANY + 600) * P);
+    remap(&mut all, [at, 0, MANY * P, TO, to], goes);
+    limit(&mut all, ADDRESSES, P);
+    remap(&mut all, [at, 0, P, TO, at], EFAULT);
+
+    let case = all.case();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease");
+        let release = release.expect("Linux says which one it is");
+        if release.starts_with("6.12.") {
+            natively::check(&case)
+        }
+    }
+    carrick::check(vec![case]);
+}
+
 /// umask(2). It always answers the one before.
 #[test]
 fn a_umask_is_remembered() {

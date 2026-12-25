@@ -1,7 +1,8 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant, list::List,
-    space::BlockNr,
+    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
+    list::List,
+    space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
 use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
@@ -272,6 +273,14 @@ impl<S: Sys> Mapped<S> {
             (Mapped::Private(Some(one)), Mapped::Private(Some(next)))
             | (Mapped::Shared(one), Mapped::Shared(next)) => one.goes_on_in(pages, next),
             (Mapped::Reserved | Mapped::Private(_) | Mapped::Shared(_), _) => false,
+        }
+    }
+    pub(crate) fn shows(&self) -> Shows {
+        match self {
+            Mapped::Reserved => Shows::Nothing,
+            Mapped::Private(None) => Shows::Zeros,
+            Mapped::Private(Some(_)) => Shows::Copies,
+            Mapped::Shared(_) => Shows::Shared,
         }
     }
     /// What anybody may ever do there. `None` if there are no pages.
