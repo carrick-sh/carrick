@@ -70,7 +70,11 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
                     "kernel flags dirty after a copy"
                 );
                 let what = (round, into_program, at, len, skip);
-                assert_eq!(left, len - fits, "{what:x?}");
+                assert_eq!(
+                    left,
+                    len - fits,
+                    "it's wrong about how many are left: {what:x?}"
+                );
                 let first = at.wrapping_sub(START) as usize;
                 for i in 0..ROOM {
                     let (to, start, shift) = if into_program {
@@ -96,6 +100,152 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
             cx.shared.out[0].store((round + 1) as u64, Relaxed);
         }
         cx.record_done(round + 1);
+    }
+}
+
+/// The most bytes that a row below moves in one go: many turns of any loop, and a rest.
+const LONG: usize = 3 * PAGE;
+/// Before and behind what they write.
+const BESIDE: usize = 80;
+/// One place in the kernel's memory. Whatever moves bytes there, each has to be what a plain loop would leave.
+struct Bytes {
+    start: *mut u8,
+    seed: u8,
+}
+impl Bytes {
+    const LEN: usize = 2 * LONG + 4 * BESIDE;
+    fn new(chance: &mut Chance) -> Bytes {
+        let (start, seed) = (new_bytes(Self::LEN), chance.next() as u8);
+        Bytes { start, seed }
+    }
+    /// What is in byte `i` at first. Bytes a power of two apart differ.
+    fn before(&self, i: usize) -> u8 {
+        (i * 167 + (i >> 8) * 31) as u8 ^ self.seed
+    }
+    /// Fills the first `len` with that. The compiler knows a loop that fills memory, and would call one of those that are tested
+    /// here. So it may not know this one.
+    fn fill(&self, len: usize) {
+        for i in 0..len {
+            // SAFETY: one of ours.
+            unsafe { self.start.add(i).write_volatile(self.before(i)) }
+        }
+    }
+    /// The first of these `len` that is wrong: which one, what it is, and what it should be.
+    fn wrong(&self, len: usize, want: impl Fn(usize) -> u8) -> Option<(usize, u8, u8)> {
+        let mut all = (0..len).map(|i| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "one byte, and assembly may have written it"
+            )]
+            // SAFETY: one of ours.
+            let is = unsafe { self.start.add(i).read_volatile() };
+            (i, is, want(i))
+        });
+        all.find(|(_, is, want)| is != want)
+    }
+}
+/// What the compiler calls to copy, to move and to fill does it as a plain loop would, and writes nothing beside it.
+///
+/// 256 rounds have all lengths up to 300 with each pair of alignments, as far as 16 bytes, and with each distance up to 128 bytes for what
+/// moves over itself. Each round has one long one of each too.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it's these that are tested, on bytes that mean nothing"
+)]
+pub fn as_one_by_one(cx: &mut Cx) {
+    let mut bytes = Bytes::new(&mut cx.chance);
+    for round in 0..cx.rounds() {
+        let n = round as usize;
+        let (one, two) = (n % 16, n / 16 % 16);
+        let long = 301 + cx.chance.below((LONG - 301) as u64) as usize;
+        let far = cx.chance.below(LONG as u64) as usize;
+        for len in (0..=300).chain([long]) {
+            bytes.seed = cx.chance.next() as u8;
+            let inside = |i: usize, to: usize| (to..to + len).contains(&i);
+
+            let (from, to) = (BESIDE + one, 2 * BESIDE + len + two);
+            let end = to + len + BESIDE;
+            bytes.fill(end);
+            // SAFETY: both are in `bytes`, and they don't meet.
+            unsafe {
+                bytes
+                    .start
+                    .add(from)
+                    .copy_to_nonoverlapping(bytes.start.add(to), len)
+            };
+            let wrong = bytes.wrong(end, |i| {
+                bytes.before(if inside(i, to) { i - to + from } else { i })
+            });
+            assert_eq!(wrong, None, "copied {len} bytes from {from} to {to}");
+
+            // Up to 128 bytes up or down. The long one goes any way.
+            let (from, to) = match len {
+                0..=300 => (BESIDE + 128 + two, BESIDE + two + n % 256),
+                _ if n % 2 == 0 => (BESIDE + one, BESIDE + far),
+                _ => (BESIDE + far, BESIDE + one),
+            };
+            let end = from.max(to) + len + BESIDE;
+            bytes.fill(end);
+            // SAFETY: both are in `bytes`.
+            unsafe { bytes.start.add(from).copy_to(bytes.start.add(to), len) };
+            let wrong = bytes.wrong(end, |i| {
+                bytes.before(if inside(i, to) { i - to + from } else { i })
+            });
+            assert_eq!(
+                wrong, None,
+                "moved over each other: {len} bytes from {from} to {to}"
+            );
+
+            let (to, byte) = (BESIDE + one, cx.chance.next() as u8);
+            let end = to + len + BESIDE;
+            bytes.fill(end);
+            // SAFETY: it is in `bytes`.
+            unsafe { bytes.start.add(to).write_bytes(byte, len) };
+            let wrong = bytes.wrong(end, |i| if inside(i, to) { byte } else { bytes.before(i) });
+            assert_eq!(
+                wrong, None,
+                "filled {len} bytes from {to} on with {byte:#x}"
+            );
+        }
+        cx.record_done(round + 1)
+    }
+}
+/// Frames that are cleared are zeros from the first byte to the last, and the ones beside them stay as they are. In all the ways that this
+/// CPU's kernel has for it.
+pub fn cleared_frames(cx: &mut Cx) {
+    const ALL: usize = 7;
+    let frame = new_frames(ALL * PAGE);
+    let first = A::window(frame).cast::<AtomicU64>().as_ptr();
+    let words = |page: usize| {
+        // SAFETY: in the page of that number, which is ours, and nobody clears it while this is in use.
+        (0..PAGE / 8).map(move |n| unsafe { &*first.add(page * PAGE / 8 + n) })
+    };
+    for round in 0..cx.rounds() {
+        let old = cx.chance.next() | 1;
+        for (way, clear) in programs::WAYS_TO_CLEAR.iter().enumerate() {
+            for (skip, pages) in [(1, 1), (2, 1), (1, 2), (1, 5)] {
+                for page in 0..ALL {
+                    words(page).for_each(|word| word.store(old, Relaxed))
+                }
+                // SAFETY: they are this CPU's own, and nobody looks meanwhile.
+                unsafe { clear(Frame(frame.0 + skip as u64), Pages(pages)) };
+                for page in 0..ALL {
+                    let cleared = (skip..skip + pages).contains(&page);
+                    let want = if cleared { 0 } else { old };
+                    let wrong = words(page).position(|word| word.load(Relaxed) != want);
+                    let what = if cleared {
+                        "isn't zero"
+                    } else {
+                        "has changed beside it"
+                    };
+                    assert_eq!(
+                        wrong, None,
+                        "this word of page {page} {what}: {pages} pages from {skip} on, way {way}, round {round}"
+                    )
+                }
+            }
+        }
+        cx.record_done(round + 1)
     }
 }
 
