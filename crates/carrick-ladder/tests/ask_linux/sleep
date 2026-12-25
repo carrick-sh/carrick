@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for sleep(1) in `tests/ask_linux.rs`. Nobody waits for a stand-in.
+echo "$*" >>"$ROOM/slept"

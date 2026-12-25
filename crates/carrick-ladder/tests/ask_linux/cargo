@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands in for Cargo in `tests/ask_linux.rs`. The real `take_records` would write into our tree.
+case "$*" in
+*"--bin take_records -- --known openat rename") ;;
+*"--bin take_records -- --known "*) echo "nobody has that one" >&2; exit 1 ;;
+*"--bin take_records") cat >"$ROOM/taken" ;;
+*) echo "nobody expects: cargo $*" >&2; exit 9 ;;
+esac
