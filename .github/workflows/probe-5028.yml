@@ -6,7 +6,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -26,13 +26,25 @@ jobs:
           sudo modprobe msr || true
           for c in 0 1 2 3; do echo "core $c: TSC_ADJUST $(sudo dd if=/dev/cpu/$c/msr bs=8 count=1 skip=59 iflag=skip_bytes status=none 2>&1 | od -An -td8)"; done
       - run: rustup toolchain install --no-self-update --profile minimal
+      - run: gcc -O2 -static -o turns probe/turns.c
       - run: cargo test --locked -p carrick-kvm --test kvm --no-run
-      - name: the test, ten times
+      - run: cargo test --locked -p carrick-ladder --test probe5028 --no-run
+      - name: the test, ten times beside 16 busy processes
         run: |
           bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
-          for i in 1 2 3 4 5 6 7 8 9 10; do sudo "$bin" two_cpus_never_see_time_go_back 2>&1 | grep -vE '^$|^running|^note' || true; done
-      - name: the probe
+          for i in $(seq 16); do timeout 100 sh -c 'while :; do :; done' & done
+          for i in 1 2 3 4 5 6 7 8 9 10; do sudo "$bin" two_cpus_differ 2>&1 | grep -vE '^$|^running|^note' || true; done
+      - name: the pairs
         run: |
           bin=$(ls target/debug/deps/kvm-* | grep -v '\.d$')
+          sleep 60
           sudo "$bin" --ignored --nocapture probe_5028
           grep -m1 'model name' /proc/cpuinfo
+      - name: a program
+        run: |
+          bin=$(ls target/debug/deps/probe5028-* | grep -v '\.d$')
+          for pair in 0,1 2,3 0,2 1,3; do
+            echo "ON $pair"
+            sudo taskset -c $pair ./turns host
+            sudo PROBE_PROGRAM=$PWD/turns taskset -c $pair "$bin" --ignored --nocapture
+          done

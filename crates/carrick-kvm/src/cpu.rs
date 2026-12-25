@@ -170,6 +170,9 @@ fn begin_counter(cpu: &VcpuFd, id: CpuId, began: HostTicks) -> io::Result<()> {
     if wrong!(OnlyTheFirstCpuBegins) && id != CpuId(0) {
         offset = 0
     }
+    if wrong!(TheOtherCpusAreAhead) && id != CpuId(0) {
+        offset = offset.wrapping_add(100)
+    }
     let mut attribute = kvm_device_attr {
         group: KVM_VCPU_TSC_CTRL,
         attr: KVM_VCPU_TSC_OFFSET.into(),

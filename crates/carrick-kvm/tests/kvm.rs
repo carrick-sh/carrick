@@ -14,7 +14,7 @@ use std::{
     },
     fs::File,
     io::{ErrorKind, Write},
-    mem::{MaybeUninit, zeroed},
+    mem::{MaybeUninit, transmute, zeroed},
     ops::RangeInclusive,
     panic::resume_unwind,
     ptr::null_mut,
@@ -136,8 +136,8 @@ global_asm!(
     "or rax, rdx",
     "mov [rdi], rax",
     "out 0x14, eax",
-    // CPU 0 has the even turns, and CPU 1 the odd ones. Each compares the counter with the latest that anybody has read. The
-    // words are those of `Turns`, which does the same on the host.
+    // CPU 0 has the even turns, and CPU 1 the odd ones. Each keeps the smallest step from what the other has just read to what it
+    // reads itself. `Turns` has the words at RDI. The host's threads call this too.
     "take_turns:",
     "2: mov rax, [rdi]",
     "and eax, 1",
@@ -147,23 +147,17 @@ global_asm!(
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
-    // The probe: the smallest step from the other's reading to mine, for each of the two, as a signed number.
     "mov rdx, rax",
     "sub rdx, [rdi + 8]",
-    "cmp rdx, [rdi + rsi * 8 + 32]",
-    "jge 4f",
-    "mov [rdi + rsi * 8 + 32], rdx",
-    "4: cmp rax, [rdi + 8]",
-    "jae 3f",
-    "inc qword ptr [rdi + 16]",
-    "mov rdx, [rdi + 8]",
-    "sub rdx, rax",
-    "cmp rdx, [rdi + 24]",
-    "jbe 3f",
-    "mov [rdi + 24], rdx",
-    "3: mov [rdi + 8], rax",
-    "inc qword ptr [rdi]",
-    "jmp 2b",
+    "mov [rdi + 8], rax",
+    "cmp rdx, [rdi + 8 * rsi + 16]",
+    "jge 3f",
+    "mov [rdi + 8 * rsi + 16], rdx",
+    "3: inc qword ptr [rdi]",
+    "mov rax, [rdi]",
+    "cmp rax, [rdi + 32]",
+    "jb 2b",
+    "ret",
     // For each (function, index) from the first word on, until a function of all ones.
     "read_cpuid:",
     "mov eax, [rdi]",
@@ -960,80 +954,66 @@ impl Core {
         assert_eq!(set, 0, "{self:?}: {}", std::io::Error::last_os_error());
     }
 }
-/// What two CPUs saw that read the counter by turns.
-#[derive(Debug)]
-#[expect(dead_code, reason = "for whoever reads the failure")]
-struct Turns {
-    turns: u64,
-    latest: u64,
-    /// How often the counter said less than the other CPU had just read.
-    backwards: u64,
-    /// By how many ticks, at most.
-    furthest: u64,
-}
+/// Two CPUs that read the counter by turns: the words of `take_turns`.
+struct Turns;
 impl Turns {
-    const ENOUGH: u64 = 10_000;
-    fn from_words(words: [u64; 4]) -> Turns {
-        let [turns, latest, backwards, furthest] = words;
-        Turns {
-            turns,
-            latest,
-            backwards,
-            furthest,
-        }
+    /// More than enough to see the quickest one, wherever the host lets the two run.
+    const ENOUGH: u64 = 20_000;
+    /// Nobody has had a turn. Both CPUs go on until there have been so many.
+    fn begin(until: u64) -> [u64; 5] {
+        [0, 0, i64::MAX as u64, i64::MAX as u64, until]
     }
-    fn of_guests(cores: Option<[Core; 2]>) -> Turns {
+    /// A turn takes as long in one direction as in the other. So if the second CPU's counter is ahead, its steps are longer by
+    /// that, and the first one's are shorter.
+    fn second_is_ahead([_, _, first, second, _]: [u64; 5]) -> i64 {
+        (second as i64 - first as i64) / 2
+    }
+    fn in_a_machine(cores: [Core; 2]) -> i64 {
+        let words = [0, 8, 16, 24, 32].map(|at| DATA + at);
         let mut m = Machine::new(2);
-        m.cores = cores;
+        m.cores = Some(cores);
+        for (at, word) in words.into_iter().zip(Turns::begin(u64::MAX)) {
+            m.set(at, word)
+        }
         m.while_running(at!(take_turns), |all| {
             all.wait("the CPUs' turns", || m.get(DATA) >= Turns::ENOUGH);
         });
-        Turns::from_words([0, 8, 16, 24].map(|at| m.get(DATA + at)))
+        Turns::second_is_ahead(words.map(|at| m.get(at)))
     }
-    /// What `take_turns` does, without a machine.
-    fn of_the_host(cores: Option<[Core; 2]>) -> Turns {
-        let words = [const { AtomicU64::new(0) }; 4];
-        let [turns, latest, backwards, furthest] = &words;
+    fn on_the_host(cores: [Core; 2]) -> i64 {
+        let words = Turns::begin(Turns::ENOUGH).map(AtomicU64::new);
+        // SAFETY: a function for these two arguments, and it changes no register that its caller needs.
+        let turns: extern "sysv64" fn(*const AtomicU64, u64) =
+            unsafe { transmute(&raw const take_turns) };
         thread::scope(|all| {
-            for mine in 0..2 {
+            for (mine, core) in (0..).zip(cores) {
+                let words = &words;
                 all.spawn(move || {
-                    if let Some(cores) = cores {
-                        cores[mine as usize].stay()
-                    }
-                    for turn in (mine..Turns::ENOUGH).step_by(2) {
-                        until("the other's turn", || turns.load(SeqCst) == turn);
-                        let now = now();
-                        let before = latest.swap(now, SeqCst);
-                        if now < before {
-                            backwards.fetch_add(1, SeqCst);
-                            furthest.fetch_max(before - now, SeqCst);
-                        }
-                        turns.store(turn + 1, SeqCst);
-                    }
+                    core.stay();
+                    turns(words.as_ptr(), mine)
                 });
             }
         });
-        Turns::from_words(words.map(AtomicU64::into_inner))
+        Turns::second_is_ahead(words.map(AtomicU64::into_inner))
     }
 }
-/// They take turns, and each reads the counter after the other has. A turn takes longer than a hundred ticks, so a difference as small as
-/// that doesn't show. First they run wherever the host lets them, and then each of its CPUs has turns with the next one. A
-/// failure says what the host sees in the same place without a machine: if time goes back there too, it's not our doing (#5028).
+/// How many ticks the machine's CPUs may seem to differ by when they don't. TOLERANCE_WHY
+const SAME: u64 = 50;
+/// Each CPU of the host has its turns with the next one, and then two CPUs of a machine have theirs in the same place. The
+/// counters of some hosts differ a little, and no machine can hide it: 75 ticks on one of GitHub's (#5028). But a machine adds
+/// nothing. It takes a host with two CPUs that lets a thread choose one of them, and fails without.
 #[test]
-fn two_cpus_never_see_time_go_back() {
+fn two_cpus_differ_as_the_hosts_do() {
     let cores = Core::all();
+    assert!(cores.len() > 1, "this needs two CPUs, and has {cores:?}");
     let mut wrong = String::new();
-    for place in [None]
-        .into_iter()
-        .chain(cores.array_windows().copied().map(Some))
-    {
-        let ours = Turns::of_guests(place);
-        if ours.backwards > 0 {
-            let host = Turns::of_the_host(place);
-            wrong += &format!("\non {place:?}\n  the guest: {ours:?}\n  the host: {host:?}");
+    for pair in cores.array_windows() {
+        let [host, ours] = [Turns::on_the_host(*pair), Turns::in_a_machine(*pair)];
+        if ours.abs_diff(host) > SAME {
+            wrong += &format!("\non {pair:?} by {ours} ticks, and the host's by {host}");
         }
     }
-    assert!(wrong.is_empty(), "time went back{wrong}");
+    assert!(wrong.is_empty(), "the machine's CPUs differ{wrong}");
 }
 /// It's as fast as the machine says.
 #[test]
@@ -1422,113 +1402,22 @@ fn the_vcpu_closes_before_the_vm_drops() {
         "GuestRam was still mapped when Bell dropped"
     );
 }
-
-/// What KVM says that it has set, for each CPU of the machine that this process has now.
-fn offsets() -> String {
-    let mine = format!("{}-", std::process::id());
-    let mut said = Vec::new();
-    for vm in std::fs::read_dir("/sys/kernel/debug/kvm")
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        if !vm.file_name().to_string_lossy().starts_with(&mine) {
-            continue;
-        }
-        for cpu in std::fs::read_dir(vm.path()).into_iter().flatten().flatten() {
-            if cpu.file_name().to_string_lossy().starts_with("vcpu") {
-                let read = |name| {
-                    std::fs::read_to_string(cpu.path().join(name))
-                        .unwrap_or_default()
-                        .trim()
-                        .to_owned()
-                };
-                said.push(format!(
-                    "{}={}*{}",
-                    cpu.file_name().to_string_lossy(),
-                    read("tsc-offset"),
-                    read("tsc-scaling-ratio")
-                ));
-            }
-        }
-    }
-    said.sort();
-    said.join(" ")
-}
-fn show(who: &str, round: usize, place: Option<[Core; 2]>, w: [u64; 6], more: &str) {
-    let [turns, _, back, furthest, to0, to1] = w;
-    let (to0, to1) = (to0 as i64, to1 as i64);
-    let place = place.map_or("free".into(), |[a, b]| format!("{}-{}", a.0, b.0));
-    println!(
-        "PROBE {who} round={round} place={place} turns={turns} back={back} furthest={furthest} min_to_first={to0} min_to_second={to1} second_ahead_by={} {more}",
-        (to1 - to0) / 2
-    );
-}
 #[test]
 #[ignore = "a probe"]
 fn probe_5028() {
-    const MANY: u64 = 100_000;
     let cores = Core::all();
-    let mut places = vec![None];
-    for (i, a) in cores.iter().enumerate() {
-        for b in &cores[i + 1..] {
-            places.push(Some([*a, *b]));
-        }
-    }
-    for round in 0..10 {
-        for place in places.iter().copied() {
-            let w = [const { AtomicU64::new(0) }; 6];
-            w[4].store(i64::MAX as u64, SeqCst);
-            w[5].store(i64::MAX as u64, SeqCst);
-            thread::scope(|all| {
-                for mine in 0..2u64 {
-                    let w = &w;
-                    all.spawn(move || {
-                        if let Some(p) = place {
-                            p[mine as usize].stay()
-                        }
-                        for turn in (mine..MANY).step_by(2) {
-                            until("turn", || w[0].load(SeqCst) == turn);
-                            let now = now();
-                            let before = w[1].swap(now, SeqCst);
-                            if now < before {
-                                w[2].fetch_add(1, SeqCst);
-                                w[3].fetch_max(before - now, SeqCst);
-                            }
-                            let step = now.wrapping_sub(before) as i64;
-                            let least = &w[4 + mine as usize];
-                            if turn > 0 && step < least.load(SeqCst) as i64 {
-                                least.store(step as u64, SeqCst)
-                            }
-                            w[0].store(turn + 1, SeqCst);
-                        }
-                    });
-                }
-            });
-            show("host ", round, place, w.map(AtomicU64::into_inner), "");
-            let mut m = Machine::new(2);
-            m.cores = place;
-            m.set(DATA + 32, i64::MAX as u64);
-            m.set(DATA + 40, i64::MAX as u64);
-            let mut said = [String::new(), String::new()];
-            m.while_running(at!(take_turns), |all| {
-                all.wait("first", || m.get(DATA) >= 10);
-                said[0] = offsets();
-                all.wait("turns", || m.get(DATA) >= MANY);
-                said[1] = offsets();
-            });
-            let more = if said[0] == said[1] {
-                said[0].clone()
-            } else {
-                said.join(" THEN ")
-            };
-            show(
-                "guest",
-                round,
-                place,
-                [0, 8, 16, 24, 32, 40].map(|at| m.get(DATA + at)),
-                &more,
-            );
+    for round in 0..20 {
+        for (i, a) in cores.iter().enumerate() {
+            for b in &cores[i + 1..] {
+                let host = Turns::on_the_host([*a, *b]);
+                let ours = Turns::in_a_machine([*a, *b]);
+                println!(
+                    "PAIR round={round} {}-{} host={host} ours={ours} adds={}",
+                    a.0,
+                    b.0,
+                    ours - host
+                );
+            }
         }
     }
 }

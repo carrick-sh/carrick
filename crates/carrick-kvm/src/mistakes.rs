@@ -39,6 +39,9 @@ carrick_wire::mistakes! {
     ARefusedBeginningIsFine => ["carrick-kvm a_host_that_refuses_the_beginning_gets_no_cpu"
         says "a CPU whose counter begins anywhere"] only_on "x86_64";
     /// The counters of all other CPUs begin with the host's. A program goes on at another CPU, and time jumps.
-    OnlyTheFirstCpuBegins => ["carrick-kvm two_cpus_never_see_time_go_back"
-        says "time went back"] only_on "x86_64";
+    OnlyTheFirstCpuBegins => ["carrick-kvm two_cpus_differ_as_the_hosts_do"
+        says "the machine's CPUs differ"] only_on "x86_64";
+    /// The counters of all other CPUs are a hundred ticks ahead. That's a few dozen nanoseconds.
+    TheOtherCpusAreAhead => ["carrick-kvm two_cpus_differ_as_the_hosts_do"
+        says "the machine's CPUs differ"] only_on "x86_64";
 }
