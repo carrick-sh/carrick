@@ -1,0 +1,38 @@
+{
+  "program": "mmap",
+  "arch": "x86_64",
+  "program_sha256": "b00046f23b673ebac1cfc584c90bde0899a912e9bd59825bc21c8a013a5e7d9e",
+  "args": [
+    "limits"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 541,
+  "stdout_sha256": "f78f0c2b6743e5ff2476e67b8047edf73e14c627b6b0949a1508de1c8a491216",
+  "stdout": "no page is left that could be written:\n  one of its own -12\n  a shared one 0\n  a shared one to read 0\n  and then to write 0\n  2 shared ones in place of 2 of its own 0\nthose 2 don't count any more:\n  2 of its own 0\n  and one more -12\n  2 of its own in place of 2 shared ones 0\nno address is left:\n  a shared page -12\n  one for nothing -12\n  one that is neither shared nor its own -22\n  none at all -22\n  at half a page -22\n  far more than there is, in place of 2 -12\n  what was there: a\n  2 shared ones in place of 2 0\n  what is there now: 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      11,
+      56,
+      61,
+      293,
+      302
+    ],
+    "unnoticed": []
+  }
+}

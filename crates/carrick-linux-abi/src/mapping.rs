@@ -1,6 +1,6 @@
 //! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2). The programs `mappings`, `moves` and
 //! `remaps` ask real Linux.
-use crate::{Cpu, FromAnyArg, FromArg, call::only_here::OnlyHere};
+use crate::{Cpu, FromAnyArg, FromArg, Position, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_wire::{index, low_half, wrong};
 use core::marker::PhantomData;
@@ -110,6 +110,23 @@ impl FromAnyArg for Length {
 /// Where in a file a mapping begins. That has to be a whole page, or it's EINVAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapOffset(pub Pages);
+impl MapOffset {
+    /// Whether so many pages from here on end before the last place that a file can have. If not, it's EOVERFLOW, as in the
+    /// next one *(asked on Linux 6.12)*.
+    pub fn has_room_in_a_file(self, pages: Pages) -> bool {
+        let end = self.end(pages).and_then(Position::new);
+        end.is_some() || wrong!(AFileHasRoomForAnything)
+    }
+    /// The same for what isn't a file. It has to end before 2^64.
+    pub fn has_room(self, pages: Pages) -> bool {
+        self.end(pages).is_some()
+    }
+    /// Bare: a count of bytes.
+    fn end(self, Pages(pages): Pages) -> Option<u64> {
+        let end = self.0.0.checked_add(pages)?;
+        (end as u64).checked_mul(PAGE as u64)
+    }
+}
 impl OnlyHere for MapOffset {}
 impl FromArg for MapOffset {
     fn from_arg(raw: u64) -> Option<MapOffset> {
@@ -207,6 +224,10 @@ const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const GROWSDOWN: u32 = 0x100;
 const LOCKED: u32 = 0x2000;
+const SYNC: u32 = 0x8_0000;
+/// What `MAP_SHARED_VALIDATE` lets pass: [`KINDS`], what is above, the flags that mean nothing any more, and the size of a
+/// large page *(asked on Linux 6.12, one by one)*.
+const VALID: u32 = 0x7c07_f8ff;
 const NORESERVE: u32 = 0x4000;
 const HUGETLB: u32 = 0x4_0000;
 const FIXED_NOREPLACE: u32 = 0x10_0000;
@@ -271,6 +292,11 @@ impl<C: Cpu> MapFlags<C> {
     /// where a mapping goes needn't say that it has to be low.
     pub fn is_special(self) -> bool {
         self.has(GROWSDOWN) || self.has(C::MAP_32BIT) && self.place() == MapPlace::Hint
+    }
+    /// The same for a file. `MAP_SYNC`, and what `MAP_SHARED_VALIDATE` doesn't know, depend on the file system.
+    pub fn is_special_for_a_file(self) -> bool {
+        let asks = self.0 & KINDS == SHARED_VALIDATE && self.0 & !VALID != 0;
+        asks && !wrong!(ValidateTakesAnything) || self.has(SYNC) || self.is_special()
     }
 }
 impl<C: Cpu> OnlyHere for MapFlags<C> {}

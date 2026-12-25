@@ -12,8 +12,8 @@ use carrick_ladder::{
     toy::allow,
 };
 use carrick_mem::{
-    AccessError, Allowed, Leaves, MapError, Mapped, Mark, NewMapping, Part, Ref, Space as AnySpace,
-    Sys, Transfer, UserRange,
+    AccessError, Allowed, Leaves, MapError, Mapped, Mark, NewMapping, Part, Ref, Shows,
+    Space as AnySpace, Sys, TouchError, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy, bytes_of, index};
 use core::{
@@ -77,6 +77,10 @@ pub const WRITE: Rights = Rights {
 };
 pub const RUN: Rights = Rights {
     write: false,
+    execute: true,
+};
+pub const ALL: Rights = Rights {
+    write: true,
     execute: true,
 };
 
@@ -703,14 +707,14 @@ pub fn memory_runs_out_at_a_touch(cx: &mut Cx) {
                 false
             }
             Err(e) => {
-                assert!(matches!(e, AccessError::NoMemory), "{e:?}");
+                assert!(matches!(e, TouchError::NoMemory), "{e:?}");
                 true
             }
         });
         let there = there.expect("there was room for everything");
         let has = out(Count::FrameOut, Count::FrameBack);
         for page in [there, there, there + 1] {
-            assert!(matches!(touch(cx, page), Err(AccessError::NoMemory)));
+            assert!(matches!(touch(cx, page), Err(TouchError::NoMemory)));
             cx.drain();
             let now = out(Count::FrameOut, Count::FrameBack);
             assert_eq!(now, has, "it kept something")
@@ -1097,6 +1101,10 @@ pub fn extend(cx: &mut Cx, space: &Space, behind: VaRange) -> Result<(), MapErro
     let me = &cx.me;
     space.change(&mut cx.at, me, |all, at| all.extend(at, me, behind))
 }
+pub fn map_again(cx: &mut Cx, space: &Space, start: UserVa, to: VaRange) -> Result<(), MapError> {
+    let me = &cx.me;
+    space.change(&mut cx.at, me, |all, at| all.map_again(at, me, start, to))
+}
 /// Once `unmap` returns, no CPU writes there any more. Then other pages come to the same place.
 pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
     change_rights(cx, &[Away::Unmapped], false)
@@ -1288,9 +1296,10 @@ fn pages_that_change_and_change_back(cx: &mut Cx) {
         Some(Part {
             range,
             rights: Some(READ),
+            most: Some(ALL),
+            shows: Shows::Zeros,
             mark: Mark::default(),
             is_touched,
-            is_reserved: false,
         })
     };
     assert_eq!(
@@ -1359,9 +1368,10 @@ fn pieces_that_nobody_sees(cx: &mut Cx) {
         let new = Some(Part {
             range: all,
             rights: Some(rights),
+            most: Some(ALL),
+            shows: Shows::Zeros,
             mark: Mark::default(),
             is_touched: false,
-            is_reserved: false,
         });
         let is = first_in(cx, &space, all);
         assert_eq!(is, new, "what is new, and nobody has touched");

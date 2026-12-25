@@ -6,13 +6,14 @@ use crate::{
     family::{Families, Member},
     files,
     load::{Start, Steps, first_stack, parse, place},
-    memory,
+    memory, paths,
     pipe::{self, Pipes},
     process,
     regs::Heard,
     signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
+use carrick_files::Node;
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, LINUX, Payload, Program, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -78,6 +79,7 @@ impl<S: Sys> LinuxThread<S> {
             family: _,
             files,
             pipe,
+            paths,
             memory,
             start,
         } = &*self.process;
@@ -103,6 +105,7 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
+            paths: paths.copy(at),
             memory: memory.clone(),
             start: start.copy(at),
         };
@@ -139,6 +142,8 @@ impl<S: Sys> LinuxThread<S> {
             // There may be very many, so `execve` closes them once a kill may come in between.
             files: _,
             pipe: _,
+            // Nor does the folder that it's in: execve(2).
+            paths: _,
             memory: _,
             start,
         } = &**process;
@@ -166,6 +171,9 @@ where
         } else {
             payload.first().features
         };
+        // The host has written the image. If it's no image, that is no program either.
+        let root = what.image.map(Node::root_of).transpose();
+        let root = root.map_err(|_| StartError::BadProgram)?;
         let process = LinuxProcess {
             linux: self,
             features,
@@ -175,6 +183,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
+            paths: paths::OfProcess::new(root),
             memory: Default::default(),
             start: Default::default(),
         };
@@ -281,6 +290,8 @@ where
 fn signal(t: Trouble) -> Signal {
     match t {
         Trouble::Memory { .. } => Signal::SIGSEGV,
+        // mmap(2), "SIGBUS".
+        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
         Trouble::Cpu(fault) => match fault {
             UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
@@ -300,6 +311,7 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
+    pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
     pub(crate) start: start::OfProcess<S>,
 }

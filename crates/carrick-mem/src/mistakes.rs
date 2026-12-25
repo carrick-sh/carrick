@@ -415,6 +415,86 @@ carrick_wire::mistakes! {
     /// The kernel makes one page ready for a copy, and takes the whole copy for done.
     RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
         says "a new page is empty"];
+    /// A program that only reads a file takes a page of memory for each page of it.
+    AReadTakesACopy => ["carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
+        says "a block and three tables"];
+    /// The entry of an image's page says that the program may write there.
+    AnImagePageIsWritable => ["carrick-ladder objects::a_write_copies_and_the_image_stays"
+        says "a program may write to an image's page",
+        "carrick-ladder objects::a_right_that_comes_and_goes"
+        says "a program may write to an image's page"];
+    /// A fork takes an image's page for one of RAM, and counts it.
+    AnImagePageIsCounted => ["carrick-ladder objects::a_child_shares_what_it_should"
+        says "this frame isn't ours to count",
+        "carrick-ladder objects::a_right_that_comes_and_goes"
+        says "this frame isn't ours to count"];
+    /// A program writes to an image's page that it has read, and gets another one. The CPUs aren't told.
+    AnImagesPageIsRemembered => ["carrick-ladder objects::a_reader_never_sees_the_images_page"
+        says "it reads the image's page"];
+    /// Behind the last page of a file there are more, with zeros.
+    PastTheEndIsZeros => ["carrick-ladder objects::behind_the_end_is_sigbus" says "Writes: page 3 of a mapping with 3"];
+    /// In a damaged image, something is behind the end of a file. A program that maps the file sees it.
+    ARestIsntLookedAt => ["carrick-ladder objects::the_rest_of_the_last_page_is_zero" says "a copy, and nobody has to hear of it"];
+    /// What is left of a mapping shows its file from the beginning.
+    ACutBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
+    /// A part of a mapping moves, and shows the first pages of what the whole mapping showed.
+    AMovedPartBeginsAnew => ["carrick-ladder objects::a_cut_shows_the_same_bytes" says ", which is Of("];
+    /// Two mappings side by side become one, though the second one doesn't go on where the first one ends.
+    StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
+    /// Files that lie at the same place in two images become one mapping.
+    TwoImagesAreOne => ["carrick-ladder objects::two_images_stay_apart" says "a page of another image"];
+    /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
+    LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
+    /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
+    TheNextOnesLengthCounts => ["carrick-ladder objects::a_long_one_goes_on_behind_a_short_one" says "one mapping, from page 1"];
+    /// A program may write to a shared mapping of an image. It gets a copy, and nobody else sees what it writes.
+    AnImageIsSharedToWrite => ["carrick-ladder objects::nobody_shares_an_image_to_write" says "a new one"];
+    /// A program runs an image's page, and the CPUs have never heard that it's code.
+    ImageCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
+    /// After a fork, whoever writes to shared memory gets a page of its own.
+    ASharedPageIsCopied => ["carrick-ladder rows::both_find_the_same_new_page" says "a page of shared memory"];
+    /// Two programs bring the same page of shared memory, and the second one doesn't look again.
+    TheSecondBringsItsOwn => ["carrick-ladder rows::two_bring_one_page_at_once" says "each sees what both wrote"];
+    /// Whoever asks whether others have a page looks at the list first, also for shared memory. Parent and child have one list, so
+    /// each gets a page of its own.
+    AForkTakesSharedMemoryApart => ["carrick-ladder rows::one_list_has_both" says "page 0 of 0, in",
+        "carrick-ladder rows::a_fork_leaves_shared_memory_open" says "a fork",
+        "carrick-ladder a_parent_comes_in_at_any_look_of_its_child" says "what is shared: Touches at look",
+        "carrick-ladder objects::random::random_programs" says " of program "];
+    /// A page of shared memory, or of an image, takes no memory of the space's own. So whoever shows it for the first time leaves
+    /// the list as it is, though another space has it too.
+    OnlyAPageOfItsOwnChangesTheList => ["carrick-ladder rows::one_list_has_both" says "PAGE: a list changes that another space has too",
+        "carrick-ladder objects::a_child_shares_what_it_should" says "PAGE: a list changes that another space has too"];
+    /// A fork goes over 2 MiB in which it finds a private page, and makes the shared memory there read-only as well. So the parent
+    /// faults at each page of it.
+    AForkTakesWriteAway => ["carrick-ladder rows::one_list_has_both" says "page 0 of 0, in",
+        "carrick-ladder rows::a_fork_leaves_shared_memory_open" says "the parent goes on writing",
+        "carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a fault afterwards"];
+    /// Somebody writes to shared memory, and the next fork looks at all of those 2 MiB, though it leaves everything there as it is.
+    SharedMemoryOpensItsBlock => ["carrick-ladder a_fork_looks_only_where_somebody_wrote" says "blocks and flushes for shared memory"];
+    /// Somebody gets a private mapping of shared memory, and what they write there everybody sees.
+    APrivateWriteIsEverybodys => ["carrick-ladder nobody_gets_a_copy_of_shared_memory" says "a private mapping of it"];
+    /// Whoever touches a new page of shared memory brings it before they know that there is memory for its place too. If there
+    /// isn't, it stays, and nobody has it mapped.
+    ItComesWithoutAPlace => ["carrick-ladder shared_memory_comes_only_where_it_has_a_place" says "frames"];
+    /// Another process maps shared memory, and nobody counts that it has the page too.
+    ASecondHolderIsntCounted => ["carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a frame came back that wasn't out",
+        "carrick-ladder cases_that_run_already" says "a frame came back that wasn't out"];
+    /// The last mapping of shared memory goes, and its pages stay behind.
+    AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
+    /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
+    AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
+    /// Behind a mapping there are more pages of its file, because a page near its end was read.
+    NeighboursGoTooFar => ["carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5",
+        "carrick-ladder objects::neighbours_are_what_is_mapped_by_then" says "what came beside an unmap"];
+    /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
+    NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
+    /// A page comes with its neighbour, and nobody looks whether all of it is the file's.
+    ANeighbourIsShownWhole => ["carrick-ladder objects::neighbours_stop_at_the_end_of_the_file" says "what came with page 0"];
+    /// A program runs a page that came with its neighbour, and the CPUs have never heard that it's code.
+    ANeighboursCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
+    /// Somebody who may only read a shared file gets the right to write to it.
+    ProtectGivesMore => ["carrick-ladder objects::protect_cant_give_more" says "later"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.

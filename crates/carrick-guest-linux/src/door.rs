@@ -7,7 +7,7 @@ use crate::{
     args::Passed,
     exec, files,
     linux::{Early, LinuxThread},
-    memory, pipe, process, signal, start, write,
+    memory, open, pipe, process, read, signal, start, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -92,11 +92,18 @@ where
         Call::Pipe => passed.to(|args| pipe::pipe(cx, me, args)),
         Call::Pipe2 => passed.to(|args| pipe::pipe2(cx, me, args)),
 
-        Call::Brk => passed.to(|args| memory::brk(cx, me, args)),
-        Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
-        Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
-        Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
-        Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
+        Call::Open
+        | Call::Openat
+        | Call::Chdir
+        | Call::Getcwd
+        | Call::Readlink
+        | Call::Readlinkat
+        | Call::Lseek
+        | Call::Pread64 => to_a_file(cx, me, call, passed),
+
+        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap => {
+            to_memory(cx, me, call, passed)
+        }
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
@@ -169,6 +176,55 @@ where
         Call::Prlimit64 => passed.to(|args| start::prlimit64(cx, me, args)),
         Call::Getrandom => passed.to(|args| start::getrandom(cx, me, args)),
         Call::Uname => passed.to(|args| start::uname(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `open.rs` and `read.rs`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn to_a_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
+        Call::Open => passed.to(|args| open::open(cx, me, args)),
+        Call::Openat => passed.to(|args| open::openat(cx, me, args)),
+        Call::Chdir => passed.to(|args| open::chdir(cx, me, args)),
+        Call::Getcwd => passed.to(|args| open::getcwd(cx, me, args)),
+        Call::Readlink => passed.to(|args| open::readlink(cx, me, args)),
+        Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),
+        Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
+        Call::Pread64 => passed.to(|args| read::pread64(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `memory.rs`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn to_memory<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
+        Call::Brk => passed.to(|args| memory::brk(cx, me, args)),
+        Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
+        Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
+        Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

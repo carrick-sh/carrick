@@ -13,6 +13,8 @@ mod memory_tests;
 #[cfg(target_os = "none")]
 mod move_tests;
 #[cfg(target_os = "none")]
+mod object_tests;
+#[cfg(target_os = "none")]
 mod shared_tests;
 #[cfg(target_os = "none")]
 mod space_tests;

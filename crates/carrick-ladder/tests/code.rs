@@ -7,11 +7,43 @@
 #[expect(dead_code, reason = "none of these stops")]
 mod machine;
 
+use carrick_arch::PAGE;
 use carrick_bare::{End, TestKernel};
-use carrick_ladder::kernels::MEMORY;
-use std::sync::LazyLock;
+use carrick_ladder::kernels::{
+    MEMORY,
+    code::{PAGES_OF_TEXT, TEXT, says},
+};
+use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_wire::{bytes_of, image::BLOCK};
+use std::{fs::File, sync::LazyLock};
 
-static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("memory", MEMORY));
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| TestKernel {
+    image: Some(image()),
+    ..machine::kernel("memory", MEMORY)
+});
+/// Only `different_code_at_one_address` looks at it.
+fn image() -> File {
+    let mut text = vec![0; usize::from(PAGES_OF_TEXT) * PAGE];
+    for (page, n) in text.chunks_exact_mut(PAGE).zip(0..) {
+        let (code, _) = page.split_at_mut(size_of::<u64>());
+        code.copy_from_slice(bytes_of(&says(n)))
+    }
+    let about = About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(0o755),
+        modified: WallTime(0),
+    };
+    let mut packer = Packer::new();
+    let at = TreePath::new(format!("/{TEXT}")).expect("a path");
+    let file = packer.file(&at, about, Contents::Here(text));
+    file.expect("nobody has that name");
+    let image = Image::of(packer).expect("room for a small file");
+    let file = image.file().try_clone().expect("another handle");
+    let len = file.metadata().expect("its length").len();
+    assert_eq!(len, BLOCK, "the guest takes it for one block");
+    file
+}
 fn passes(test: &str, rounds: u32) -> End {
     machine::passes(&KERNEL, test, rounds)
 }
@@ -62,4 +94,9 @@ fn a_page_mapped_just_now() {
         "a CPU refused a page that was there already, in {refused} of {rounds} rounds. In {waited} the program was \
          waiting for it"
     );
+}
+/// In each round, a CPU goes from one program to the other six times. That's more than 100,000 times in all.
+#[test]
+fn different_code_at_one_address() {
+    passes("different_code_at_one_address", 20_000);
 }

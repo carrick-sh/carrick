@@ -55,6 +55,26 @@ carrick_wire::mistakes! {
     ANewPlaceIsNoMatter => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
     /// A program finds the pages that nobody gets, right below its stack.
     WhatIsKeptFreeMoves => ["carrick-ladder every_listed_program_ran" says "remaps: OutputMismatch"];
+    /// There isn't enough memory for shared memory, and `mmap` says nothing.
+    SharedMemoryPromisesNothing => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
+        says "too much, whatever its rights are",
+        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+    /// Shared memory at a fixed place is too much, and what was there stays. On Linux it's gone.
+    SharedMemoryTakesNothingAway => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
+        says "what was there is gone",
+        "carrick-ladder cases_that_run_already" says "mmap: not as on Linux"];
+    /// A program that has a place in the tree and no file maps it all the same.
+    APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
+    /// A program that has a file open for reading gets a shared mapping to write to.
+    AReaderMapsToWrite => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 2, 1, 3, 0, Errno(13))"];
+    /// What is only open for writing can be mapped, and then read.
+    AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// Somebody who may never write to a shared file hears that there is no memory.
+    ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
+    /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
+    AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
 }

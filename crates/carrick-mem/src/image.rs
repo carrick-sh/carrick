@@ -1,6 +1,6 @@
 //! The packed images that the host has mapped.
 use crate::Sys;
-use carrick_arch::{Arch, Frame, PAGE};
+use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_wire::{
     Gpa,
     image::{BLOCK, FileBytes, Piece},
@@ -11,6 +11,12 @@ use core::{ops::Range, slice};
 /// A page of a file or of an object, counted from 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageNr(pub u64);
+impl PageNr {
+    /// So many pages further on. No object is as long as the highest number, so that's behind the end of each.
+    pub(crate) fn behind(self, Pages(n): Pages) -> PageNr {
+        PageNr(self.0.saturating_add(n as u64))
+    }
+}
 
 /// The bytes of one image, which a launch names. All programs of that image use the same ones, so nobody in the machine can
 /// write there, and this kernel can't either. They stay for as long as the machine.
@@ -50,6 +56,10 @@ impl ImageBytes {
         // machine.
         let all = unsafe { slice::from_raw_parts(all, index(len)) };
         Some(ImageBytes { first, all })
+    }
+    /// The same one, and not only one with the same bytes.
+    pub(crate) fn is(&self, other: &ImageBytes) -> bool {
+        self.first == other.first
     }
     /// Another one for each image of this machine: the number of its first block of 2 MiB in the area for images, from 1 on.
     /// So it's at most 8,192, and says nothing about where the area is.
@@ -92,5 +102,19 @@ impl ImageBytes {
         let at = (page.0.checked_mul(PAGE as u64)?).checked_add(file.at())?;
         let inside = at.checked_add(PAGE as u64)? <= self.file_len();
         inside.then(|| Frame(self.first.0 + at / PAGE as u64))
+    }
+    /// Behind the file's end, its last page has zeros. In a damaged image there may be something else, such as another file, and
+    /// no program may see that. Then this says how many bytes of the page are the file's.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) fn has_more_behind(&self, file: FileBytes, page: PageNr) -> Option<usize> {
+        let file = file.piece();
+        let its = file.len().checked_sub(page.0.checked_mul(PAGE as u64)?)?;
+        let rest = (PAGE as u64).checked_sub(its)?;
+        let end = file.at().checked_add(file.len())?;
+        let rest = self.all.get(index(end)..index(end.checked_add(rest)?))?;
+        let (words, bytes) = rest.as_chunks::<8>();
+        let zeros = words.iter().all(|word| *word == [0; 8]) && bytes.iter().all(|byte| *byte == 0);
+        (!zeros && !wrong!(ARestIsntLookedAt)).then_some(index(its))
     }
 }

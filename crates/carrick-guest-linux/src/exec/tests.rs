@@ -5,19 +5,21 @@ use crate::{
     Linux,
     calls::{ANSWERS, DATA, PAGE, call, file, file_with, no},
 };
-use carrick_arch::{Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Gpa, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, kill, launch_as, linux_files, only_one_is_at, stop},
+    hosted::{
+        ROOM, Slow, boot_with, kill, launch_as, launch_in, linux_files, only_one_is_at, stop,
+    },
     toy::map_pages,
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
-use core::mem;
+use core::{mem, ops::Range};
 use std::{
     string::String,
     sync::{Mutex, OnceLock},
@@ -314,7 +316,7 @@ fn whose_page_it_is_decides() {
     })
 }
 /// One CPU at each, the lower one first.
-fn both_are_at(host: &Host, places: [u32; 2]) {
+pub(crate) fn both_are_at(host: &Host, places: [u32; 2]) {
     let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
     held.sort();
     assert_eq!(held, places.map(u64::from))
@@ -406,8 +408,9 @@ fn an_argument_goes_while_it_is_copied() {
 
 /// Launches it and kills it at the last of these places. It comes to each of them in turn. Then it goes on, and must not come
 /// as far as `soon`.
-fn killed_at(
+pub(crate) fn killed_at(
     host: &mut Host,
+    image: Option<&Range<Gpa>>,
     job: u32,
     program: &[u8],
     places: &[u32],
@@ -419,7 +422,7 @@ fn killed_at(
     for &place in places {
         host.hold(place.into());
         match held.replace(place) {
-            None => launch_as(host, LINUX, job, [0, 1, 0], program),
+            None => launch_in(host, LINUX, image, job, [0, 1, 0], program),
             Some(before) => host.let_go(before.into()),
         }
         slow.serve(host, |_, _| ());
@@ -433,7 +436,7 @@ fn killed_at(
     host.let_go(soon.into());
     slow.news.into_iter().map(|(_, news)| news).collect()
 }
-const KILLED: End = End {
+pub(crate) const KILLED: End = End {
     how: How::Killed,
     code: 0,
 };
@@ -486,7 +489,7 @@ fn a_kill_ends_a_long_exec() {
             ("copying", vec![its_page(0), its_page(1)], its_page(SOON)),
         ]) {
             let places = [vec![page(LOADED)], places].concat();
-            let news = killed_at(&mut host, job, &program, &places, soon, what);
+            let news = killed_at(&mut host, None, job, &program, &places, soon, what);
             assert_eq!(news, [News::Loaded, News::Ended(KILLED)], "{what}");
         }
         stop(host)
@@ -501,7 +504,7 @@ fn a_kill_ends_a_long_load() {
     alone("exec::tests::a_kill_ends_a_long_load", || {
         let mut host = boot();
         let soon = page(1 + SOON * 512 / PAGE);
-        let news = killed_at(&mut host, 1, &program, &[page(1)], soon, "loading");
+        let news = killed_at(&mut host, None, 1, &program, &[page(1)], soon, "loading");
         assert_eq!(news, [News::NotStarted(StartError::Killed)]);
         stop(host)
     })

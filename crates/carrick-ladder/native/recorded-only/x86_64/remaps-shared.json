@@ -1,0 +1,39 @@
+{
+  "program": "remaps",
+  "arch": "x86_64",
+  "program_sha256": "31d3ad7b253d67c5915c05a72753d14452a35cf5666264b01b3b084419eccc97",
+  "args": [
+    "shared"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1003,
+  "stdout_sha256": "af7a5a48c85c09fcd1de5ebad6005de0a7e42b2eb4dabcfd7bf6dcbec7a3c050",
+  "stdout": "a second place for three shared pages\n  two of them 0\n    there is ab\n  from the second one on 0\n    there is bc\n  and longer than there is 0\n    there is bc--\n    behind the end 7\n  one is written here and one there: xyc\n    there is xy\n  the first place goes, and there is xy\nto a place\n  nothing is there 1\n    there is ab-\n  something is there 1\n    there is 1b3\n  its own second page 1\n    there is aac\n  from the second page to the first two -22\n  too low -1\n  inside a page -22\nit can't get one\n  it may not move -12\n  and is only a page -12\n  it isn't unmapped -22\n  inside a page -22\n  a new length of 0 -22\n  1 EiB -12\n  nothing is there -14\n  all is as it was abc\nwhat goes along\n  the first page can only be read 0\n    there is ab\n    so nobody may write to the second one there 11\n    but one may at the old place 0\nit gets longer\n  the first page 0\n  the second one 7\n  it was longer before, and there is abc\n  the second page moves 1\n    there is b-\n    and gets longer 0\n    there is bc\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      11,
+      25,
+      56,
+      61,
+      157,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -314,7 +314,7 @@ pub fn map_pages<S: Sys, H: MayWaitForever>(
 ) -> Result<(), MapError> {
     let new = NewMapping {
         rights: Some(rights),
-        mark: Mark::default(),
+        mark: carrick_mem::Mark::default(),
         what: Mapped::Private(None),
     };
     space.change(at, me, |all, at| all.map(at, me, range, new))

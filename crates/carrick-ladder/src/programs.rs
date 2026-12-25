@@ -50,6 +50,14 @@ pub const WRITTEN: &[Call] = &[
     Call::GetRobustList,
     Call::Prlimit64,
     Call::Umask,
+    Call::Open,
+    Call::Openat,
+    Call::Lseek,
+    Call::Pread64,
+    Call::Chdir,
+    Call::Getcwd,
+    Call::Readlink,
+    Call::Readlinkat,
     Call::Uname,
     Call::Execve,
     Call::Clone,
@@ -994,9 +1002,6 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
     ("waits", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("regroup", Lacks::As(Form::First)),
-    ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
     ("prlimit64-each", Lacks::Everywhere),
     ("prlimit64-others", Lacks::Everywhere),

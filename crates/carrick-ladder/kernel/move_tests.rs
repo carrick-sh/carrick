@@ -8,7 +8,7 @@ use crate::{
 use carrick_arch::{Access, Arch, PAGE, UserVa, VaRange};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{AccessError, Leaves, MapError, Ref};
+use carrick_mem::{Leaves, MapError, Ref, TouchError};
 use carrick_wire::Count;
 use core::{array::from_fn, sync::atomic::Ordering::Relaxed};
 
@@ -60,7 +60,7 @@ pub fn moved(cx: &mut Cx, space: &Space, first: usize, n: usize, to: usize) -> u
     faults.sum()
 }
 fn is_gone(cx: &mut Cx, space: &Space, page: usize) -> bool {
-    matches!(read(cx, space, place(page)), Err(AccessError::Fault { .. }))
+    matches!(read(cx, space, place(page)), Err(TouchError::Fault))
 }
 const COUNTED: [Count; 5] = [
     Count::FrameOut,
@@ -348,7 +348,7 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
                 })
             });
             assert!(waited, "a touch comes in the middle of a step");
-            let is_there = !matches!(done, Err(AccessError::Fault { .. }));
+            let is_there = !matches!(done, Err(TouchError::Fault));
             assert_eq!(is_there, touches != Touches::Old, "it met a move: {done:?}");
             if touches == Touches::Beside {
                 assert_eq!(steps, Some(1), "steps that a touch has to wait for")
