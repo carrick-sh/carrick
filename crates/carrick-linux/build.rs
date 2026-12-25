@@ -70,10 +70,17 @@ fn build() -> Result<(), String> {
     let mut config = format!("[target.{target}]\nlinker = \"rust-lld\"\n");
     if !wrong("TheKernelIsBuiltInTheirFolder") {
         // The second is only for the list of files below: they are said in full unless they are in there.
-        config += &format!("[build]\nbuild-dir = {folder:?}\ndep-info-basedir = {folder:?}\n");
+        let folder = if wrong("RustWritesTheFolder") {
+            format!("{folder:?}")
+        } else {
+            quoted(&folder.to_string_lossy())
+        };
+        config += &format!("[build]\nbuild-dir = {folder}\ndep-info-basedir = {folder}\n");
     }
     if !wrong("TheirProfileGetsIn") {
-        config += &profile(&ours)?;
+        // The Finder of a Mac leaves a `.DS_Store` in each folder that somebody looks into.
+        let is_crate = |it: &Path| it.join("Cargo.toml").is_file() || wrong("EveryNameIsACrate");
+        config += &profile(&ours, is_crate)?;
     }
     let says = out.join("config.toml");
     fs::write(&says, config).map_err(|why| format!("{}: {why}", says.display()))?;
@@ -144,7 +151,7 @@ fn var(name: &str) -> Result<String, String> {
 
 /// The profile of the kernel, as our own manifest has it, for a config file. There it can also be said for a single crate, and
 /// that counts more. So it's said for each of ours too.
-fn profile(ours: &Path) -> Result<String, String> {
+fn profile(ours: &Path, is_crate: impl Fn(&Path) -> bool) -> Result<String, String> {
     let file = ours.join("Cargo.toml");
     let all = fs::read_to_string(&file).map_err(|why| format!("{}: {why}", file.display()))?;
     let (_, all) = all.split_once("\n[profile.release]\n").unwrap_or_default();
@@ -166,11 +173,27 @@ fn profile(ours: &Path) -> Result<String, String> {
     let crates = fs::read_dir(&crates).map_err(|why| format!("{}: {why}", crates.display()))?;
     for one in crates {
         let one = one.map_err(|why| format!("Can't read the names of our crates: {why}"))?;
-        let name = one.file_name();
-        let (name, each) = (name.display(), each.join("\n"));
+        if !is_crate(&one.path()) {
+            continue;
+        }
+        let name = quoted(&one.file_name().to_string_lossy());
+        let each = each.join("\n");
         says += &format!("[profile.release.package.{name}]\n{each}\n");
     }
     Ok(says)
+}
+
+/// A string for a config file. Rust's own way to quote isn't TOML's: it writes an accent that follows its letter as `\u{301}`.
+fn quoted(text: &str) -> String {
+    let mut all = String::from("\"");
+    for one in text.chars() {
+        match one {
+            '"' | '\\' => all.extend(['\\', one]),
+            _ if one.is_ascii_control() => all += &format!("\\u{:04x}", u32::from(one)),
+            _ => all.push(one),
+        }
+    }
+    all + "\""
 }
 
 /// The files after the colon. A space that belongs to a name has a backslash.

@@ -4,21 +4,19 @@
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
+use carrick_files::{FileEnd, Kind, Name, Node, ReadEnd};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{
     Alerts, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, MayWaitForever,
     ObjectL, State, Top, Until,
 };
-use carrick_wire::{
-    Cursor, End, How, Out, PersonalityName, Racy, Record, StartError,
-    image::{NodeNr, PackedHead, PackedName, Piece, What},
-    sent,
-};
+use carrick_wire::{End, How, Out, PersonalityName, Racy, StartError, sent};
 use core::{
     convert::Infallible,
     fmt::Write,
     hint::spin_loop,
+    ops::ControlFlow,
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
@@ -137,6 +135,15 @@ impl From<Refusal> for Early {
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Early::Refused(Refusal::NoMemory)
+    }
+}
+impl From<FileEnd> for Early {
+    fn from(why: FileEnd) -> Self {
+        match why {
+            FileEnd::Ended(why) => why.into(),
+            FileEnd::NoMemory => NoMemory.into(),
+            FileEnd::Damaged | FileEnd::OtherKind => Refusal::NoFile.into(),
+        }
     }
 }
 impl From<NoFork> for Early {
@@ -453,13 +460,16 @@ impl<S: Sys> ToyThread<S> {
         Ok(0)
     }
     fn read_first(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
-        let file = self.process.image.as_ref().and_then(first_file);
-        let file = file.ok_or(Refusal::NoFile)?;
-        let some = file.get(..into.len()).unwrap_or(file);
+        let image = self.process.image.ok_or(Refusal::NoFile)?;
+        let file = first_file(cx, image)?.ok_or(Refusal::NoFile)?;
         let mut to = Transfer::new(&cx.space, into);
-        to.put_bytes(&mut cx.at, &cx.me, some)
-            .map_err(StreamEnd::from)?;
-        Ok(file.len() as u64)
+        let (at, me) = (&mut cx.at, &cx.me);
+        file.read(at, me, 0, &mut to, Until::default())
+            .map_err(|why| match why {
+                ReadEnd::File(why) => why.into(),
+                ReadEnd::Memory(why) => Early::from(StreamEnd::from(why)),
+            })?;
+        Ok(file.attr(at, me, Until::default())?.size)
     }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
@@ -571,25 +581,20 @@ impl<S: Sys> ToyThread<S> {
         }
     }
 }
-/// What lies in the image, looked up with nothing but the format. `carrick-files` does that for all others, once it's
-/// written (3.3), and for the toy too.
-fn first_file(image: &ImageBytes) -> Option<&'static [u8]> {
-    fn record<T: Record>(image: &ImageBytes, at: Piece) -> Option<T> {
-        Cursor::new(image.piece(at)?).take()
-    }
-    let head: PackedHead = record(image, Piece::HEAD)?;
-    let tables = head.tables(image.file_len()).ok()?;
-    let what = |node| tables.what(node, &record(image, tables.node(node)?)?);
-    let What::Folder(root) = what(NodeNr::ROOT)? else {
-        return None;
+/// The toy has no paths. What it opens has a flat name, in the image's root folder.
+fn first_file<S: Sys>(cx: &mut Cx<'_, S>, image: ImageBytes) -> Result<Option<Node<S>>, FileEnd> {
+    let root = Node::root_of(image).map_err(|_| FileEnd::Damaged)?;
+    let (at, me, from) = (&mut cx.at, &cx.me, carrick_files::Mark::default());
+    let end = root.list(at, me, from, Until::default(), |at, one| match one.kind {
+        Kind::File => ControlFlow::Break(Bytes::<S>::new(at, one.name.bytes())),
+        Kind::Folder | Kind::Link | Kind::Special => ControlFlow::Continue(()),
+    })?;
+    let ControlFlow::Break(name) = end else {
+        return Ok(None);
     };
-    (0..root.len()).find_map(|place| {
-        let name: PackedName = record(image, tables.name(root.name(place)?)?)?;
-        match what(name.node())? {
-            What::File(bytes) => image.piece(bytes.piece()),
-            What::Folder(_) | What::Link(_) | What::Special => None,
-        }
-    })
+    let name = name?;
+    let name = Name::new(&name).map_err(|_| FileEnd::Damaged)?;
+    root.lookup(at, me, name, Until::default())
 }
 /// The toy's calls have numbers, and no declaration.
 #[expect(clippy::disallowed_methods, reason = "no call of Linux comes this way")]
