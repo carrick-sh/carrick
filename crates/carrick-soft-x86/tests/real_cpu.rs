@@ -28,7 +28,7 @@
 //! - [`a_quadword_came_first`]: the manual lets a CPU store ten bytes in two pieces, and the first one may stay.
 //! - [`top_came_first`]: some of Intel's CPUs don't do what the manual says. This one passes only on a CPU of Intel's.
 //!
-//! A third test makes the answers that this CPU doesn't give.
+//! A third test makes the answers that this CPU doesn't give, and a fourth one goes to all places where they matter for the x87.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use carrick_machine::GuestRam;
@@ -1303,6 +1303,179 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
         wrong.len(),
         cpu_name(),
         wrong.join("\n")
+    );
+}
+
+/// Each x87 instruction that stores a number, with every kind of number, for a program that wants to hear of all exceptions, of
+/// one or of none, at every place where a page ends. `every_size` seldom gets there, and never with a number that is too large.
+#[test]
+fn an_x87_number_goes_nowhere_or_all_the_way() {
+    let host = Host::new();
+    let mut guest = Guest::new();
+    // `FST`, `FSTP`, `FIST`, `FISTP`, `FISTTP` and `FBSTP` in all their sizes, to `[RBX]`.
+    let all = [
+        [0xd9, 0x13],
+        [0xdd, 0x13],
+        [0xd9, 0x1b],
+        [0xdd, 0x1b],
+        [0xdb, 0x3b],
+        [0xdf, 0x13],
+        [0xdb, 0x13],
+        [0xdf, 0x1b],
+        [0xdb, 0x1b],
+        [0xdf, 0x3b],
+        [0xdf, 0x0b],
+        [0xdb, 0x0b],
+        [0xdd, 0x0b],
+        [0xdf, 0x33],
+    ];
+    let mut at = BASE;
+    let all = all.map(|bytes| {
+        let insn = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).decode();
+        let bytes = bytes.to_vec();
+        at += SLOT;
+        Case {
+            insn,
+            bytes,
+            at: at - SLOT,
+        }
+    });
+    load(&all, &host, &guest);
+    // The host has a page only once somebody has written to it.
+    host.at(FIXED, PAGE as usize).copy_from(&[0; PAGE as usize]);
+    host.protect();
+    let mut cpu = SoftCpu::new(&guest.extents).unwrap();
+    cpu.context_mut().cr3 = PML4;
+    const ONE: u16 = 0x3fff;
+    const TOP_BIT: u64 = 1 << 63;
+    // Sign and exponent, and the fraction with the bit before the point.
+    let numbers = [
+        (0, 0),
+        (ONE, TOP_BIT),
+        // Inexact in all but `FSTP tbyte ptr`.
+        (ONE | 0x8000, TOP_BIT | 1),
+        (ONE + 200, TOP_BIT),
+        (0x7ffe, u64::MAX),
+        (ONE - 200, TOP_BIT),
+        (ONE - 200, TOP_BIT | 1),
+        (0x8001, TOP_BIT),
+        // Not normal, and one that no CPU makes.
+        (0, 1),
+        (ONE, 1),
+        // Infinite, and two that are none.
+        (0x7fff, TOP_BIT),
+        (0x7fff, TOP_BIT | 1 << 62),
+        (0x7fff, TOP_BIT | 1),
+    ];
+    let masks = [0u16, 0x3f, 0x3e, 0x3d, 0x3b, 0x37, 0x2f, 0x1f];
+    let maker = Maker::of_this_cpu();
+    let mut random = Random(0x853c_49e6_748f_ea9b);
+    let data = Box::new(random.bytes::<DATA_LEN>());
+    let (mut runs, mut otherwise) = (0, 0);
+    let mut met = BTreeMap::new();
+    let mut wrong = Vec::new();
+    for case in &all {
+        let size = case.insn.memory_size().size() as u64;
+        let places = (0..=size).flat_map(|n| [HOLE - n, DATA - n]);
+        for (to, (exponent, fraction), mask) in places
+            .flat_map(|to| numbers.map(|number| (to, number)))
+            .flat_map(|(to, number)| masks.map(|mask| (to, number, mask)))
+        {
+            // C1 is set, and an old exception is no reason to wait.
+            let status = 1 << 9 | (random.below(8) as u16) << 11 | mask;
+            let control = 0x340 | (random.below(4) as u16) << 10 | mask;
+            let mut before = Regs {
+                gpr: std::array::from_fn(|_| random.next()),
+                flags: 0x202,
+                fs: 0,
+                gs: 0,
+                unused: 0,
+                fp: [0; 512],
+                high: [0; 256],
+            };
+            before.gpr[reg::RBX] = to;
+            // One time of eight ST0 is empty.
+            let tags = random.next() as u8 | if random.below(8) == 0 { 0 } else { 0xff };
+            before.fp[..6].copy_from_slice(bytes_of(&[control, status, tags.into()]));
+            before.fp[24..28].copy_from_slice(bytes_of(&0x1f80u32));
+            for register in before.fp[32..160].chunks_exact_mut(16) {
+                register[..10].copy_from_slice(&random.bytes::<10>());
+            }
+            before.fp[32..40].copy_from_slice(bytes_of(&fraction));
+            before.fp[40..42].copy_from_slice(bytes_of(&exponent));
+            let (mut soft, mut real) = (before, before);
+            guest.at(DATA, DATA_LEN).copy_from(&*data);
+            host.at(DATA, DATA_LEN).copy_from(&*data);
+            let fault = match run(&mut cpu, &mut guest, case, &mut soft) {
+                Ended::Done => None,
+                Ended::Fault(fault) => Some(fault),
+                exit @ (Ended::Lacks | Ended::Otherwise(_)) => {
+                    panic!("{}: {exit:?}", case.text())
+                }
+            };
+            let really = host.run(case.at, &mut real);
+            runs += 1;
+            let (mut ours, mut theirs) = (data.clone(), data.clone());
+            guest.at(DATA, DATA_LEN).copy_to(&mut *ours);
+            host.at(DATA, DATA_LEN).copy_to(&mut *theirs);
+            let after = |fault, regs, data| After { fault, regs, data };
+            let (ours, theirs) = (after(fault, soft, ours), after(really, real, theirs));
+            let with_room = WithRoom::of(case, &before, &host);
+            if let Some(fault) = refused(case, &before) {
+                let what = match &with_room {
+                    Some(WithRoom::Waits(regs)) => match x87_words(regs)[1] & !control & 0x1f {
+                        0x01 => "invalid",
+                        0x08 => "too large",
+                        0x10 => "too small",
+                        _ => "something else",
+                    },
+                    Some(WithRoom::Stores(_))
+                        if size == 10 && HOLE - to >= 8 && fault.error == 6 =>
+                    {
+                        "a quadword fits"
+                    }
+                    Some(WithRoom::Stores(_)) => "a good number",
+                    None => "nothing",
+                };
+                let what = (format!("{:?}", case.insn.mnemonic()), what);
+                *met.entry(what).or_insert(0) += 1;
+            }
+            let start = (&before, &*data);
+            match compare(case, start, ours, theirs, maker, with_room.as_ref()) {
+                Ok(Alike::Yes) => {}
+                Ok(Alike::Otherwise) => otherwise += 1,
+                Err(text) => wrong.push(format!(
+                    "{text}, with {exponent:x} {fraction:x}, control {control:x}, to {to:x}"
+                )),
+            }
+        }
+    }
+    let told = format!(
+        "x87 stores on {}: {runs} runs, {otherwise} otherwise. On a bad page: {met:?}\n",
+        cpu_name()
+    );
+    std::io::Write::write_all(&mut std::io::stderr(), told.as_bytes()).unwrap();
+    // What this test is for has to come up.
+    for (mnemonic, what) in [
+        ("Fst", "too small"),
+        ("Fst", "too large"),
+        ("Fstp", "too small"),
+        ("Fstp", "too large"),
+        ("Fstp", "a quadword fits"),
+        ("Fbstp", "a quadword fits"),
+        ("Fistp", "invalid"),
+        ("Fbstp", "invalid"),
+    ] {
+        let often = met.get(&(mnemonic.to_owned(), what)).copied();
+        assert!(often.unwrap_or(0) >= 8, "{mnemonic}, {what}: {often:?}");
+    }
+    let some = &wrong[..wrong.len().min(40)];
+    assert!(
+        wrong.is_empty(),
+        "{} are not as on {}:\n{}",
+        wrong.len(),
+        cpu_name(),
+        some.join("\n")
     );
 }
 
