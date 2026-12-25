@@ -21,11 +21,13 @@ const fn ladder(name: &'static str) -> TestFile {
 #[derive(Clone, Copy, Debug)]
 pub struct Part {
     pub files: &'static [TestFile],
+    /// Single tests that take minutes. The part with their file leaves them out.
+    pub long: &'static [(TestFile, &'static str)],
     /// Packages whose unit tests belong there too: they start a machine, or are about this CPU's hang limits.
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over 20 minutes, so each part has a machine of its own.
-pub const RUN: [Part; 5] = [
+pub const RUN: [Part; 7] = [
     Part {
         files: &[
             ladder("copies"),
@@ -37,6 +39,7 @@ pub const RUN: [Part; 5] = [
             ladder("load"),
             ladder("memory"),
         ],
+        long: &[],
         libraries: &[],
     },
     Part {
@@ -48,19 +51,37 @@ pub const RUN: [Part; 5] = [
             ladder("linux"),
             ladder("shared"),
         ],
+        long: &[],
         libraries: &[],
     },
     Part {
         files: &[ladder("code"), ladder("line"), ladder("space")],
+        long: &[],
         libraries: &[],
     },
     Part {
         files: &[ladder("children")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[ladder("forms")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[],
+        long: &[
+            (ladder("children"), "storm"),
+            (
+                ladder("children"),
+                "nothing_is_left_after_two_thousand_children",
+            ),
+        ],
         libraries: &[],
     },
     Part {
         files: &[
-            ladder("forms"),
             ladder("stumble"),
             TestFile {
                 package: "carrick",
@@ -71,6 +92,10 @@ pub const RUN: [Part; 5] = [
                 name: "arm64",
             },
         ],
+        long: &[(
+            ladder("forms"),
+            "every_form_of_every_program::after_an_exec",
+        )],
         libraries: &["carrick", "carrick-bare"],
     },
 ];
@@ -83,8 +108,13 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
 const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
 /// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
 /// these that runs: then it goes from this list.
-pub const IGNORED: [(TestFile, &str, &str); 4] = [
+pub const IGNORED: [(TestFile, &str, &str); 5] = [
     (ladder("space"), "touches_in_time", "it only measures"),
+    (
+        ladder("stumble"),
+        "a_signal_may_come_before_the_end",
+        NEEDS_PLACES,
+    ),
     (
         ladder("stumble"),
         "every_wait_may_take_a_while",
@@ -177,6 +207,14 @@ pub fn chosen(number: Option<&str>) -> Option<&'static [Part]> {
     };
     let before: usize = number.parse::<usize>().ok()?.checked_sub(1)?;
     ALL.get(before..)?.get(..1)
+}
+
+/// What a run of this whole file leaves out, because another part runs it.
+pub fn left_out(file: TestFile) -> Vec<&'static str> {
+    let long = RUN.iter().flat_map(|part| part.long);
+    let its = long.filter(|&&(of, _)| of == file).map(|&(_, test)| test);
+    let lost = wrong!(ALongTestIsLost).then_some("thousand");
+    its.chain(lost).collect()
 }
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the

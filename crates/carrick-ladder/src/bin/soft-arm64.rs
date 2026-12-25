@@ -1,6 +1,6 @@
 //! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
 //! `soft_arm64.rs` says which. GitHub's Arm machines call it, each with the number of its part. Without one it runs all.
-use carrick_ladder::soft_arm64::{NOT_YET, Part, RUN, Said, TestFile, chosen};
+use carrick_ladder::soft_arm64::{NOT_YET, Part, RUN, Said, TestFile, chosen, left_out};
 use std::{
     env,
     io::{BufRead, BufReader},
@@ -20,14 +20,35 @@ fn main() -> ExitCode {
     };
     let mut good = true;
     let mut lines = Vec::new();
-    let each = parts.iter().flat_map(|Part { files, libraries }| {
-        let files = files.iter();
-        let files = files.map(|&TestFile { package, name }| (package, vec!["--test", name], name));
-        files.chain((libraries.iter()).map(|&package| (package, vec!["--lib"], "itself")))
+    let each = parts.iter().flat_map(|part| {
+        let Part {
+            files,
+            long,
+            libraries,
+        } = part;
+        let files = files.iter().map(|&file| {
+            let mut which = vec!["--test", file.name, "--", "--exact"];
+            for test in left_out(file) {
+                which.extend(["--skip", test])
+            }
+            (file.package, which, file.name, None)
+        });
+        let long = long.iter().map(|&(file, test)| {
+            let which = vec!["--test", file.name, "--", "--exact", test];
+            (file.package, which, file.name, Some(test))
+        });
+        let libraries = libraries.iter();
+        let libraries = libraries.map(|&package| (package, vec!["--lib"], "itself", None));
+        files.chain(long).chain(libraries)
     });
-    for (package, which, name) in each {
+    for (package, which, name, only) in each {
         let start = Instant::now();
-        let end = passes(package, &which, name);
+        let end = match (only, passes(package, &which, name)) {
+            // Nobody has this name any more.
+            (Some(test), Ok(tests)) if tests != 1 => Err(format!("{tests} tests are {test}")),
+            (_, end) => end,
+        };
+        let name = only.map_or(name.to_owned(), |test| format!("{name} {test}"));
         let said = match &end {
             Ok(tests) => format!("{tests} passed"),
             Err(why) => format!("RED: {why}"),

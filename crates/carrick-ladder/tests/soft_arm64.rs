@@ -2,7 +2,7 @@
 //! missing there, and nobody would hear of it.
 use carrick_ladder::{
     programs::{TargetArch, slice_2},
-    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, too_slow},
+    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, left_out, too_slow},
     sources::{Build, holds, inside, parts},
 };
 use std::{collections::BTreeSet, fs, path::Path};
@@ -116,8 +116,12 @@ fn the_parts_run_everything_once() {
         .collect();
     assert_eq!(parts.len(), RUN.len(), "one number, one part");
     let idle = |part: &&&_| {
-        let Part { files, libraries } = part;
-        files.is_empty() && libraries.is_empty()
+        let Part {
+            files,
+            long,
+            libraries,
+        } = part;
+        files.is_empty() && long.is_empty() && libraries.is_empty()
     };
     assert_eq!(
         parts.iter().filter(idle).count(),
@@ -144,13 +148,14 @@ fn the_parts_run_everything_once() {
 
 /// What `stumble` said on GitHub's Arm machine.
 const STUMBLE: &str = "
-running 4 tests
+running 5 tests
+test a_signal_may_come_before_the_end ... ignored, only a build with planted mistakes has these places
 test every_wait_may_take_a_while ... ignored, only a build with planted mistakes has these places
 test memory_may_run_out_anywhere ... ignored, only a build with planted mistakes has these places
 test whatever_is_taken_has_a_place ... ignored, only a build with planted mistakes has these places
 test whoever_runs_stumbles_too ... ok
 
-test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 27.23s
+test result: ok. 1 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 27.23s
 ";
 #[test]
 fn only_the_listed_ones_may_be_ignored() {
@@ -191,6 +196,36 @@ fn only_the_listed_ones_may_be_ignored() {
         ),
     ] {
         assert!(says(name, text).is_err(), "{why}")
+    }
+}
+
+/// A long test has a part, and the part with its file leaves it out. Whoever does only one of the two loses it, or runs it twice.
+#[test]
+fn every_long_test_runs_once() {
+    let parts = chosen(None).expect("all of them");
+    let long: Vec<_> = parts.iter().flat_map(|part| part.long).copied().collect();
+    let once: BTreeSet<_> = long.iter().copied().collect();
+    assert_eq!(once.len(), long.len(), "one is there twice: {long:?}");
+    let files = files();
+    for (file, test) in long {
+        assert!(
+            runs(None).contains(&file),
+            "no part has the rest of {file:?}"
+        );
+        let (_, text) = (files.iter().find(|(it, _)| *it == file)).expect("a file");
+        let name = test.rsplit("::").next().expect("a name");
+        assert!(
+            text.contains(&format!("fn {name}(")),
+            "{file:?} has no {name}"
+        );
+    }
+    for file in runs(None) {
+        for test in left_out(file) {
+            assert!(
+                once.contains(&(file, test)),
+                "{test} is left out, and in no part"
+            )
+        }
     }
 }
 
