@@ -87,7 +87,7 @@ carrick_wire::mistakes! {
     IdLeaksOnFailure => ["carrick-ladder no_memory_for_a_launch_is_reported"
         says "SLOT: the machine is over, and not every slot is back"];
     /// There is no memory for the page that a program writes from, so it ends. Nobody else can write to that stream.
-    NoMemoryKeepsTheTurn => ["carrick-ladder memory_may_run_out_anywhere" says "it still ran after"] only_waits 1;
+    NoMemoryKeepsTheTurn => ["carrick-ladder memory_may_run_out_anywhere" says "it still ran for"] only_waits 1;
     /// A program is killed while it copies, and leaves without a word. Nobody else can write to that stream.
     KilledWriterKeepsTheRoom => ["carrick-ladder a_killed_writer_leaves_its_room"
         says "the child never got its turn"];
