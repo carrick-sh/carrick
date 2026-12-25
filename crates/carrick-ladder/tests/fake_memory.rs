@@ -631,6 +631,40 @@ fn a_place_is_taken_until_the_flush_is_over() {
         })
     })
 }
+/// The kernel writes to the first of 2 MiB that nobody has had, before anybody can read there. If a guest reads first, Linux as a host
+/// shows it all 2 MiB as one page of zeros that everybody shares, and takes that apart at the first write. Each of the 512 small pages
+/// that come of it then costs two more faults. For 512 MiB that was 40 ms of 150 *(measured on KVM)*.
+///
+/// The machine's memory here is a real one of this host, so that says whether it has given anything yet.
+#[test]
+#[cfg_attr(miri, ignore = "it asks the host")]
+fn new_memory_is_written_first() {
+    const TWO_MIB: usize = 2 << 20;
+    /// Whether the host has a page there.
+    fn is_given(at: usize) -> bool {
+        let mut says = 0;
+        // SAFETY: it only looks, and writes one byte for the one page that begins there.
+        let done = unsafe { libc::mincore(at as *mut _, 1, (&raw mut says).cast()) };
+        assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+        says & 1 != 0
+    }
+    alone("new_memory_is_written_first", || {
+        once(4 * TWO_MIB as u64, |cx| {
+            let take = |cx: &mut Cx| memory().frames.take(&mut cx.at).expect("there is memory");
+            let at = |page: &Counted<Fake>| FakeCpu::window(page.frame()).addr().get();
+            let mut all = vec![take(cx)];
+            let mut next = at(&all[0]).next_multiple_of(TWO_MIB);
+            for _ in 0..2 {
+                assert!(!is_given(next), "nobody has been there");
+                while all.iter().all(|page| at(page) != next) {
+                    all.push(take(cx))
+                }
+                assert!(is_given(next), "the host has given nothing yet");
+                next += TWO_MIB
+            }
+        })
+    })
+}
 /// It can go away before anybody looks.
 #[test]
 fn a_deep_stack_is_named_when_it_has_gone() {

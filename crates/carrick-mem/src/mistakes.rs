@@ -216,6 +216,8 @@ carrick_wire::mistakes! {
     NewPagesAreNeeded => ["carrick-ladder new_pages_come_alone_without_neighbours" says "there is memory"];
     /// Memory is short, and whoever touches a page takes 63 more that nobody has asked for.
     NobodyLooksHowMuchIsLeft => ["carrick-ladder new_pages_leave_the_last_memory_alone" says "little is left"];
+    /// Nobody writes to the first of 2 MiB that nobody has touched. If the kernel reads there first, the host takes them apart.
+    NewMemoryIsReadFirst => ["carrick-ladder new_memory_is_written_first" says "the host has given nothing yet"];
     /// Whoever touches the first page of a mapping gets many, because pages of another one lie right before it.
     AnothersPagesCount => ["carrick-ladder rows::new_pages_stay_in_their_place"
         says "10 pages of another mapping lie before it"];

@@ -408,8 +408,14 @@ impl<S: Sys> Frames<S> {
             n,
             from: PhantomData,
         };
+        let place = S::A::window(first);
+        if !used && first.0.is_multiple_of(1 << LARGEST) && !wrong!(NewMemoryIsReadFirst) {
+            // The first of 2 MiB that nobody has touched. If the first look at them is a read, Linux as a host shows all of them as
+            // one page of zeros that everybody shares, and takes that apart at the first write. Then they come in 512 small pages.
+            // SAFETY: it's ours, and a word of it is one that anybody may have.
+            unsafe { place.cast::<u64>().write_volatile(0) }
+        }
         if used {
-            let place = S::A::window(first);
             // SAFETY: it was free, and now it's ours.
             unsafe {
                 check_poison(place, run.bytes());
