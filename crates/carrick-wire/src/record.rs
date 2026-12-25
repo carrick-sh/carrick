@@ -83,6 +83,7 @@ pub enum Count {
     /// Taken to repair a page, and given back unused: somebody else had done it meanwhile, or the repair came to nothing. It's
     /// in `FrameOut` and in `FrameBack` too.
     FrameUnused,
+    Depth,
     /// The pages of 2 MiB for one space alone, because it changes one of them, and another space has the same list.
     ListCopied,
 }
@@ -201,7 +202,7 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 20);
+    laid_out(Count::ALL == 21);
     laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 256);
