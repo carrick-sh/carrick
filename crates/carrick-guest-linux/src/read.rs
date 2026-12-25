@@ -155,7 +155,7 @@ pub(crate) fn pread64<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
     let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    if let What::Stream(_) | What::Reading(_) | What::Writing(_) = open.what() {
+    if let What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) = open.what() {
         return Err(Errno::ESPIPE.into());
     }
     if !open.access().reads() {
@@ -168,7 +168,7 @@ pub(crate) fn pread64<S: Sys>(
         What::Null => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
-        What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             return Err(Early::Unwritten);
         }
     };
@@ -204,7 +204,7 @@ pub(crate) fn lseek<S: Sys>(
     let (whence, by) = (args.whence.read()?, args.by.read());
     let (next, size) = match open.what() {
         What::Null => return Ok(Position::START),
-        What::Stream(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             return Err(Errno::ESPIPE.into());
         }
         What::File(file, next) => (next, Position::new(attr(cx, me, file)?.size)),
