@@ -308,6 +308,17 @@ unsafe impl<A: Arch> Platform for Real<A> {
         // SAFETY: it's the running thread's, which may sleep now.
         unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }
     }
+    #[cfg(carrick_planted)]
+    fn stays_until_killed<H: MaySleep>(at: &mut At<'_, H>) -> bool {
+        let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
+        // SAFETY: it's the running thread's, so the thread is there until this returns.
+        let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+        let stays = thread.errand.is_late(Stumble::WaitOnce);
+        while stays && thread.word().alive().is_ok() {
+            Self::others_run(at)
+        }
+        stays
+    }
 }
 
 /// The one lock under every spinlock: [`Ground::lock`], found through this CPU.
