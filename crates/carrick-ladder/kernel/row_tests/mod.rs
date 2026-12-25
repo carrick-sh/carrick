@@ -602,6 +602,8 @@ impl State for Never {
 /// when the first has just parked, because they know on which side of that they were. So they meet there on
 /// any CPU, however fast.
 static AIM: AtomicI32 = AtomicI32::new(0);
+/// Somebody does [`Does::Pass`], and the next time that its CPU sleeps, it waits for its turn.
+static HAS_ASKED: AtomicBool = AtomicBool::new(false);
 /// Whether the first had to sleep last time.
 static SLEPT: AtomicBool = AtomicBool::new(false);
 fn loiter(steps: i32) {
@@ -823,6 +825,7 @@ impl Role {
     fn pass(&self, cx: &mut Cx<'_, Machine>, who: u32) -> Result<(), StartError> {
         loiter(-AIM.load(Relaxed));
         let before = total(Count::Switch);
+        HAS_ASKED.store(true, Release);
         let mine = turn().wait(&mut cx.at, &cx.me, who, Until::default());
         mine.or(Err(StartError::Killed))?;
         // Only we ever switch while the other one stays awake.
