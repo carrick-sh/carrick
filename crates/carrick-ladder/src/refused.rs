@@ -61,6 +61,7 @@ pub const UNHEARD: &[Unheard] = &[
     until_5("nanosleep-stopped"),
     until_5("rt_sigaction-handler"),
     until_5("rt_sigtimedwait-sleeps"),
+    until_5("select"),
     until_5("select-old"),
     until_5("wait4-signals"),
 ];
