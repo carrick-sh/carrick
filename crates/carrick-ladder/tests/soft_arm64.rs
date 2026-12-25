@@ -148,14 +148,15 @@ fn the_parts_run_everything_once() {
 
 /// What `stumble` said on GitHub's Arm machine.
 const STUMBLE: &str = "
-running 5 tests
+running 6 tests
+test a_kill_ends_an_exec_at_each_wait ... ignored, only a build with planted mistakes has these places
 test a_signal_may_come_before_the_end ... ignored, only a build with planted mistakes has these places
 test every_wait_may_take_a_while ... ignored, only a build with planted mistakes has these places
 test memory_may_run_out_anywhere ... ignored, only a build with planted mistakes has these places
 test whatever_is_taken_has_a_place ... ignored, only a build with planted mistakes has these places
 test whoever_runs_stumbles_too ... ok
 
-test result: ok. 1 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 27.23s
+test result: ok. 1 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 27.23s
 ";
 #[test]
 fn only_the_listed_ones_may_be_ignored() {
