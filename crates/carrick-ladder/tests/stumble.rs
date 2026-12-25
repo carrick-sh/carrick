@@ -528,7 +528,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 62] = [
+const AFTER: [(&str, &[End]); 63] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -563,6 +563,8 @@ const AFTER: [(&str, &[End]); 62] = [
     // They ask what `dup`, a child or a call for memory does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("prlimit64-memory", &[exits(0), exits(1)]),
+    // Nobody asks how each of its many children has ended.
+    ("after_echild", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
     ("wait4-clones", &[exits(0), exits(1)]),
     ("wait4-clones-usr1", &[exits(0), exits(1)]),
