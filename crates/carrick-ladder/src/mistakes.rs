@@ -110,8 +110,9 @@ carrick_wire::mistakes! {
     /// A program of slice 2 isn't on our list, so nobody ever runs it.
     ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
     /// Whoever asks for a program in a child gets it as process 1, and most of them say the same there.
-    EverybodyIsProcess1 => ["carrick-ladder every_form_of_every_program::as_a_child"
-        says "grandchildren that process 1 inherited"];
+    EverybodyIsProcess1 => [
+        "carrick-ladder every_form_of_every_program::as_a_child" says "grandchildren that process 1 inherited",
+        "carrick-ladder every_form_of_every_program::after_an_exec" says "grandchildren that process 1 inherited"];
     /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
     AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
     /// A name on that list has no case. No test could ever take it off, so the slice would never close.

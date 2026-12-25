@@ -266,11 +266,29 @@ fn a_child_does_what_process_1_does() {
         );
     }
 }
+/// Once more, and now the child has become the program. It says what a child says that was the program from its start.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn an_exec_makes_no_difference() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Form, TargetArch, slice_2},
+        };
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let cases: Vec<_> = slice_2(arch).map(|case| case.as_a(Form::Execed)).collect();
+        agrees(&linux, &cases)
+    }
+}
 /// Runs them all, and compares each with its record. A program that runs as process 1 is refused each of its calls too, unless its
 /// record says already what it does then, or it is on `NOT_ASKED_YET`.
 ///
 /// In a child nobody is refused anything. It's the same program with the same calls. And what comes before it, `in_a_child`, needs
-/// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program.
+/// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program. The same is
+/// true for `runs_it`, which starts a program with an `execve`.
 #[cfg(target_os = "linux")]
 fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::programs::Case]) {
     use carrick_ladder::{

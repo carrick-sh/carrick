@@ -8,7 +8,7 @@ use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
 use carrick_linux::{Features, File, Program};
 use carrick_linux_abi::Status;
 use carrick_wire::wrong;
-use std::{ffi::CString, iter};
+use std::ffi::CString;
 
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -45,21 +45,20 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
         runs.form = Form::First;
     }
     let text = |text: String| CString::new(text).expect("no zeros");
-    let path = |name: &str| text(format!("/{name}"));
-    let more = case.args.iter().map(|arg| text(arg.to_string()));
+    let args: Vec<_> = runs.started().into_iter().map(text).collect();
     let env = case.env.iter().map(|one| text(one.to_string()));
-    let brings = case.brings.iter().map(|name| {
+    let brings = runs.beside_it().map(|name| {
         let (runs, bytes) = brought(name, host()).expect("its file is committed");
-        let path = path(name);
+        let path = text(format!("/{name}"));
         File { path, runs, bytes }
     });
     with_output(LaunchSpec::from(Program {
-        path: path(case.program),
+        path: args[0].clone(),
         file: runs.file(host()).expect("its files are committed"),
-        args: iter::once(path(case.program)).chain(more).collect(),
         env: env.collect(),
         features: Features::default(),
         brings: brings.collect(),
+        args,
     }))
 }
 /// How a case ended, and what it wrote. It's an error if a child's parent hasn't said how the child ended.
@@ -67,7 +66,7 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
     let ended = status(output.end);
     let ended = match case.form {
         Form::First => ended,
-        Form::Child => native::status(ended)?,
+        Form::Child | Form::Execed => native::status(ended)?,
     };
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     Ok(RunDigest::of(ended, out, err))
