@@ -36,9 +36,16 @@ carrick_wire::mistakes! {
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
-    /// It tells the parent only once the child may run. Whoever shares the parent's memory then finds no number there.
-    TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_there_is_a_child"
-        says "the child is there before its number"];
+    /// The child doesn't wait until its parent has the number. Whoever shares the parent's memory then finds none there.
+    TheParentHearsTooLate => ["carrick-ladder a_parent_has_the_number_before_its_child_runs"
+        says "the child runs before its number is there"];
+    /// The parent has the number before there is a child for sure, and is killed between the two.
+    ANumberOfNobody => ["carrick-ladder vfork::a_number_is_of_somebody_who_is_there"
+        says "its parent finds a number, and nobody has it"];
+    /// The number can't be written, and then the parent never says that its child may begin.
+    ABadPlaceKeepsTheChild => [
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
+        "carrick-ladder a_parent_without_memory_for_the_number_is_killed" says "a child waits for ever"];
     /// A parent goes on beside its child in one memory, and on one stack.
     TheLenderGoesOn => ["carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
         says "a wait takes them in the order in which they came"];

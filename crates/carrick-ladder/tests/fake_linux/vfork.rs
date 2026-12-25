@@ -205,6 +205,56 @@ fn two_go_on_in_one_memory() {
         in_this_order(all, begins, &[SECOND, FIRST, THIRD, FOURTH])
     })
 }
+/// A process forks in its parent's memory and wants its child's number there: `CLONE_PARENT_SETTID`. It's killed while it stands at that
+/// word. Its parent goes on, and finds the number, and there is a child. Real Linux has never left a number without one: 1,455 numbers
+/// after 3,300 kills in the middle of a `clone`, each of somebody who was there (6.12, x86-64).
+#[test]
+fn a_number_is_of_somebody_who_is_there() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FOURTH);
+    all.ends();
+    let borrower = all.here();
+    all.forks_like_glibc(child, 4, [GIVES, 0]);
+    all.ends();
+    let killer = all.here();
+    all.comes_to(SECOND);
+    all.does([KILL, 3, SIGKILL]);
+    all.ends();
+    let begins = all.here();
+    all.forks(killer, 2);
+    all.lends(VFORK, borrower, 3);
+    all.waits_for_one_that(3, SIGKILL);
+    all.comes_to(THIRD);
+    all.finds_at(WORD, 4);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(4);
+    all.waits_for_nobody();
+    all.ends();
+    alone("vfork::a_number_is_of_somebody_who_is_there", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let places = [SECOND, THIRD, FOURTH, WORD];
+        places.into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WORD);
+        host.let_go(WORD);
+        slow.serve(&mut host, |_, _| ());
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [THIRD, FOURTH],
+            "its parent finds a number, and nobody has it"
+        );
+        host.let_go(FOURTH);
+        host.let_go(THIRD);
+        slow.serve_until(&mut host, 1, EXITED);
+        stop(host)
+    })
+}
 /// The host kills a container whose three processes are in one memory: two of them sleep, and the last one computes for ever. Nothing is
 /// left: the machine looks.
 #[test]

@@ -275,7 +275,6 @@ fn with_a_thief(cpus: u32) -> Host {
 }
 /// It makes this call, which needs something that is on the far page.
 fn a_child_without_memory(call: [u64; 3]) {
-    let mut host = with_a_thief(2);
     let steps = [
         // The child. The page with both places is a new one, and takes memory. It has to have that before the thief comes, or
         // it would be killed there, and never make its call. If it lives on, it ends with 3.
@@ -296,13 +295,18 @@ fn a_child_without_memory(call: [u64; 3]) {
         },
         Step::Call([EXIT_GROUP, 0, 0]),
     ];
-    let mut slow = Slow::new(PAGE);
-    [FIRST, SECOND, HERE, THERE]
+    // The child has its page at the first place.
+    without_memory_from(SECOND, &program(&steps, 5))
+}
+/// One of the processes of this program comes to [`FIRST`]. Once it or another one is at the `last` place, all the memory is gone, and
+/// only then does it go on. The first process has to end well.
+fn without_memory_from(last: u64, program: &[u8]) {
+    let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+    [FIRST, last, HERE, THERE]
         .into_iter()
         .for_each(|at| host.hold(at));
-    launch_as(&mut host, LINUX, 1, [0, 1, 0], &program(&steps, 5));
+    launch_as(&mut host, LINUX, 1, [0, 1, 0], program);
     slow.serve(&mut host, |_, _| ());
-    // The child has its page.
     only_one_is_at(&host, FIRST);
 
     // A CPU that is held takes no answer from the host. If the thief's has sent the report that the thief has loaded, nobody hears of
@@ -316,27 +320,31 @@ fn a_child_without_memory(call: [u64; 3]) {
     launch(&mut host, 2, [0; 3], &code(&thief));
     // Only one CPU hears of that. If it's the other one, the thief is there after this.
     slow.serve(&mut host, |_, _| ());
-    // If it's the child's, it hears of it now, and before the child's next step.
+    // If it's the other one's, it hears of it now, and before the next step there.
     host.let_go(FIRST);
     slow.serve(&mut host, |_, _| ());
+    let sorted = |mut places: [u64; 2]| {
+        places.sort();
+        places
+    };
     let places = |host: &Host| {
         let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
         places.sort();
         places
     };
-    assert_eq!(places(&host), [HERE, SECOND], "both are about to call");
+    assert_eq!(places(&host), sorted([HERE, last]), "both are there");
     host.let_go(HERE);
     slow.serve(&mut host, |_, _| ());
     assert_eq!(
         places(&host),
-        [THERE, SECOND],
-        "all the memory is gone, and the child makes its call"
+        sorted([THERE, last]),
+        "all the memory is gone, and it goes on"
     );
-    host.let_go(SECOND);
+    host.let_go(last);
     slow.serve(&mut host, |_, _| ());
     assert!(
         slow.news.contains(&(1, EXITED)),
-        "a child without memory is killed: {:?}",
+        "whoever has no memory is killed, and the first one hears so: {:?}",
         slow.news
     );
     host.let_go(THERE);
@@ -1539,10 +1547,26 @@ fn a_child_is_killed_before_it_knows_its_number() {
         stop(one.host)
     })
 }
-/// The number is in the parent's memory before the child is there. The parent is held on its way to that word, and nobody comes to the
+/// There is no memory for the page where a child is to find its number. It's killed before its program begins, and its parent hears so.
+#[test]
+fn a_child_without_memory_for_its_number_is_killed() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    all.comes_to(FIRST);
+    all.forks_like_glibc(child, 2, [0, GIVES]);
+    all.waits_for_one_that(2, SIGKILL);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_child_without_memory_for_its_number_is_killed", || {
+        without_memory_from(GIVES.into(), &program(&all.0, begins.0))
+    })
+}
+/// The number is in the parent's memory before the child runs. The parent is held on its way to that word, and nobody comes to the
 /// child's first place, though a CPU is free. So a child in the same memory finds it at its first look.
 #[test]
-fn a_parent_has_the_number_before_there_is_a_child() {
+fn a_parent_has_the_number_before_its_child_runs() {
     const PLACE: u64 = GIVES as u64;
     let mut all = Family::new();
     let child = all.here();
@@ -1552,14 +1576,14 @@ fn a_parent_has_the_number_before_there_is_a_child() {
     all.forks_like_glibc(child, 2, [GIVES, 0]);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_parent_has_the_number_before_there_is_a_child", || {
+    alone("a_parent_has_the_number_before_its_child_runs", || {
         let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
         host.hold(PLACE);
         host.hold(FIRST);
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         let held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
-        assert_eq!(held, [PLACE], "the child is there before its number");
+        assert_eq!(held, [PLACE], "the child runs before its number is there");
         host.let_go(PLACE);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
@@ -4465,10 +4489,21 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     ) -> Result<(), StartError> {
         self.0.load(cx, what)
     }
-    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
+    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. If it says `vfork`, its
+    /// child has as many frames as the first argument says, until it's gone.
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let before = cx.regs().clone();
+        let mut all = None;
+        if before.call[0] == VFORK[0] {
+            // Linux doesn't look at the arguments of this one.
+            let frames = Free::Apart(before.call[1] as usize);
+            let all = all.insert(Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM));
+            all.leave(&mut cx.at, frames, None, None)
+        }
         self.0.syscall(cx, imm);
+        if let Some(all) = all {
+            all.give_back(&mut cx.at)
+        }
         if before.call[0] == CLONE {
             let after = mem::replace(cx.regs(), before);
             self.forks_without_memory(cx, imm);
@@ -4551,6 +4586,50 @@ fn a_launch_without_memory_is_refused() {
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&ends, 0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        stop(host)
+    })
+}
+/// There is no memory for the page where a parent wants its child's number. The child is there already, so its parent is killed.
+/// The child doesn't wait for it any more.
+///
+/// The parent has borrowed the first process's memory, and as many frames as its fork needs, and no more. Nobody has to know that
+/// count: with fewer it hears ENOMEM, and with more nobody is killed.
+#[test]
+fn a_parent_without_memory_for_the_number_is_killed() {
+    /// More than a fork takes here.
+    const MOST: u32 = 16;
+    let lends = |frames: u32| {
+        let mut all = Family::new();
+        let child = all.here();
+        all.is_told(GETPID, 3);
+        all.ends();
+        // The first process comes here too if it couldn't lend.
+        let parent = all.here();
+        all.is_told(GETPID, 2);
+        all.forks_like_glibc(child, 3, [GIVES, 0]);
+        all.0.push(Step::Call([EXIT_GROUP, 3, 0]));
+        let begins = all.here();
+        all.lends([VFORK[0], frames.into(), 0], parent, 2);
+        all.waits_for_one_that(2, SIGKILL);
+        // There may be no memory for this one either, once it begins.
+        all.waits(3, 3);
+        all.waits_for_nobody();
+        all.ends();
+        program(&all.0, begins.0)
+    };
+    alone("a_parent_without_memory_for_the_number_is_killed", || {
+        let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        let mut ends_the_parent = |frames: &u32| {
+            let job = frames + 1;
+            launch_as(&mut host, LINUX, job, [0; 3], &lends(*frames));
+            slow.serve(&mut host, |_, _| ());
+            match slow.news.last() {
+                Some(&(of, News::Ended(how))) if of == job => News::Ended(how) == EXITED,
+                _ => panic!("with {frames} frames a child waits for ever"),
+            }
+        };
+        let found: Vec<_> = (0..MOST).filter(&mut ends_the_parent).collect();
+        assert_eq!(found.len(), 1, "with so many frames: {found:?}");
         stop(host)
     })
 }
