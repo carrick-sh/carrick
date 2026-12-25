@@ -3491,12 +3491,25 @@ fn promises_are_kept_as_a_list_says() {
     const PROGRAMS: u32 = 400;
     const CHILD: u32 = 7;
     let mut dice = Dice(0x4710);
-    let mut one = || {
+    let mut one = |reads_first: bool| {
         let (mut all, mut list) = (Family::new(), Promises::default());
         let (mut said, mut refused) = (Vec::new(), [0; 4]);
         let child = all.here();
         all.0.push(Step::Call([EXIT_GROUP, CHILD.into(), 0]));
         let (begins, mut number) = (all.here(), 1);
+        if reads_first {
+            let is_right = "by the list it works";
+            for first in [0, 2] {
+                assert!(list.map(first, 2, MAY_WRITE, false), "{is_right}");
+                all.maps(Promises::place(first, 2), MAY_WRITE, 0, true)
+            }
+            list.touch(0);
+            all.0.push(Step::Load(Promises::place(0, 1)[0].into()));
+            for may in [1, MAY_WRITE] {
+                assert!(list.allow(0, 4, may), "{is_right}");
+                all.allows(Promises::place(0, 4), may, true)
+            }
+        }
         for _ in 0..24 {
             let first = dice.below(8);
             let n = 1 + dice.below(4.min(8 - first));
@@ -3576,7 +3589,9 @@ fn promises_are_kept_as_a_list_says() {
         all.ends();
         (all, begins, said, refused)
     };
-    let programs: Vec<_> = (0..PROGRAMS).map(|_| one()).collect();
+    // Reading a page is a touch too. That shows only in a mapping that is too long to be promised once more, and few programs come
+    // to that by chance. So the first one begins with it.
+    let programs: Vec<_> = (0..PROGRAMS).map(|n| one(n == 0)).collect();
     alone("promises_are_kept_as_a_list_says", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
         let mut all = [0; 4];
