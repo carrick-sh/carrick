@@ -1,7 +1,7 @@
 {
   "program": "storm",
   "arch": "aarch64",
-  "program_sha256": "d193dd4452abd6e2ee84f20909cbd06abfb9323e96a608f9daf5383e1230cf4a",
+  "program_sha256": "7644bc1d3a53cc8365d41c9075e852dbc7d666c2efc42bd906a2b525f727e107",
   "args": [
     "exit",
     "orphan"
