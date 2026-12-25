@@ -1180,14 +1180,15 @@ impl<'a> World<'a> {
     }
     /// A call may have helped somebody to leave. Then all is done that comes after it.
     fn has_helped(&mut self, at: &mut At<'_, Top>) {
-        let gone = self.who_has_gone(at);
-        if gone.is_some() {
-            let known = &self.first.family.known;
-            while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
-                drop(known.with(at, |known, at| known.leaves(at, &its, end_of(its.pid))))
-            }
+        let Some(told) = self.who_has_gone(at) else {
+            return;
+        };
+        let known = &self.first.family.known;
+        while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
+            drop(known.with(at, |known, at| known.leaves(at, &its, end_of(its.pid))));
+            self.hears(at, &[], false)
         }
-        self.has_left(at, gone)
+        self.wakes(at, &told)
     }
     fn ignores(&mut self, at: &mut At<'_, Top>, who: u32, ignores: bool) {
         let what = match (ignores, self.first_wants) {
@@ -1209,8 +1210,7 @@ impl<'a> World<'a> {
             false => Orphans::GoOn,
         };
         self.get(me).gets_orphans(at, orphans);
-        let gone = self.who_has_gone(at);
-        self.has_left(at, gone);
+        self.has_helped(at);
         let its = self.plain.0.iter_mut().find(|one| one.pid == me);
         its.expect("it lives").wants_orphans = wants
     }
@@ -1259,39 +1259,39 @@ impl<'a> World<'a> {
             hold.is_done
         };
         let mut is_done = hold(at, who);
-        let gone = self.who_has_gone(at);
-        if gone.is_some() {
-            while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
-                // `who` may have lost its last child just now. Then it only goes, and helps nobody.
-                let helps = !who.children.with(at, |all, _| all.is_empty());
-                let by = if helps { who } else { &its };
-                let done = hold(at, by);
-                if same(by, who) {
-                    is_done = done
-                }
+        let Some(told) = self.who_has_gone(at) else {
+            return is_done;
+        };
+        while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
+            // `who` may have lost its last child just now. Then it only goes, and helps nobody.
+            let helps = !who.children.with(at, |all, _| all.is_empty());
+            let by = if helps { who } else { &its };
+            let done = hold(at, by);
+            if same(by, who) {
+                is_done = done
             }
+            // A wait may have said by now that nobody is left, and then SIGCHLD never comes again: see the program `after_echild`.
+            self.hears(at, &[], false)
         }
-        self.has_left(at, gone);
+        self.wakes(at, &told);
         is_done
     }
-    /// It isn't among the living any more, and not yet out of the plain list.
-    fn who_has_gone(&mut self, at: &mut At<'_, Top>) -> Option<u32> {
+    /// Whoever isn't among the living any more has left just now. For the plain list all of its end is done with that, and process 1 has
+    /// heard what it has to. Says of whose ends. `None` if nobody has left, and then it has heard nothing.
+    fn who_has_gone(&mut self, at: &mut At<'_, Top>) -> Option<Vec<One>> {
         let known = &self.first.family.known;
         let has_gone = |one: &Ref<Member<Fake>>| !known.with(at, |known, _| known.knows(one));
-        let gone = self.living.iter().position(has_gone)?;
+        let Some(gone) = self.living.iter().position(has_gone) else {
+            self.hears(at, &[], false);
+            return None;
+        };
         let gone = self.living.remove(gone);
         let had_ended = self.ended.iter().any(|one| same(one, &gone));
         assert!(had_ended, "{:?} goes, and it hasn't ended", gone.pid);
-        Some(gone.pid.get())
-    }
-    /// All of it is done, for the family. So it is for the plain list from now on, and process 1 hears what it has to.
-    fn has_left(&mut self, at: &mut At<'_, Top>, gone: Option<u32>) {
-        let told = gone.map_or(Vec::new(), |gone| self.plain.leaves(gone));
+        let told = self.plain.leaves(gone.pid.get());
         let sends = |one: &One| one.sends || one.parent != 1;
         self.hears(at, &told, told.iter().any(sends));
-        if gone.is_some() {
-            self.wakes(at, &told)
-        }
+        Some(told)
     }
     /// SIGCHLD comes to process 1 just as whoever has sent it can be waited for, and never before.
     fn hears(&self, at: &mut At<'_, Top>, told: &[One], sends: bool) {

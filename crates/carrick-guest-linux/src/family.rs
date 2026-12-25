@@ -426,13 +426,17 @@ impl<S: Sys> Known<S> {
     ) -> Person<S> {
         self.stays_with_its_first_parent(at, pid);
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about) = match person {
+        let (parent, belongs, about, leaves_dead) = match person {
             Person::Lives {
                 parent,
                 belongs,
                 member,
                 ..
-            } => (*parent, *belongs, member.about.clone()),
+            } => {
+                // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
+                let leaves_dead = !(member.children).with(at, |all, _| all.is_empty());
+                (*parent, *belongs, member.about.clone(), leaves_dead)
+            }
             Person::Comes | Person::Left { .. } | Person::OnlyAName(_) => {
                 stop("a process leaves that isn't there")
             }
@@ -448,7 +452,9 @@ impl<S: Sys> Known<S> {
         let its = |all: &mut Children<S>, _: &mut At<'_, _>| {
             all.coming.is_some_and(|orphans| orphans.from == pid)
         };
-        // Its new parent hears of a child too that ended before (#4694, fact 13), and not before it can wait for it.
+        // Its new parent hears of a child too that ended before (#4694, fact 13), and not before it can wait for it. With `SA_NOCLDWAIT`
+        // it hears of those for whom it can't wait. That has to be now: a wait may say after this hold that nobody is left, and then
+        // SIGCHLD never comes again *(record: `after_echild`)*.
         let its_dead = |heir: &Member<S>, at: &mut At<'_, FamilyL>| {
             let dead =
                 |all: &mut Children<S>, _: &mut At<'_, _>| all.dead_one_of(all.coming?, None);
@@ -459,9 +465,13 @@ impl<S: Sys> Known<S> {
                 let its = heir.children.with(at, its);
                 return its.map_or(SignalSet::EMPTY, SignalSet::from);
             }
-            dead.map_or(SignalSet::EMPTY, |_| Signal::SIGCHLD.into())
+            if dead.is_some() || leaves_dead && !wrong!(TheRestAreNeverHeard) {
+                Signal::SIGCHLD.into()
+            } else {
+                SignalSet::EMPTY
+            }
         };
-        let has_heirs = heir.is_some_and(|heir| heir.children.with(at, its));
+        let has_heirs = heir.is_some_and(|heir| leaves_dead || heir.children.with(at, its));
         #[cfg(carrick_planted)]
         if has_heirs && wrong!(WhoeverLeavesAnOrphanStays)
             || matches!(how, Status::Signalled(_)) && wrong!(WhoeverIsKilledStays)
@@ -690,7 +700,8 @@ enum Says {
 /// may have seen it helps their parent to leave before it hears anything else: [`Known::knows_of_half_an_end`].
 ///
 /// If the heir ignores SIGCHLD in that last hold, nobody will wait for those that have ended already. They stay behind until their
-/// parent has left. Then they go, and each time the heir hears of it, because it may sleep in a wait for them.
+/// parent has left, and one SIGCHLD in that same hold is for all of them. Then they go. Each time whoever sleeps in a wait of the heir
+/// looks again, because it may mean one of them, but no signal comes any more.
 struct Leaving<S: Sys> {
     who: Ref<Member<S>>,
     how: Status,
@@ -810,17 +821,13 @@ impl<S: Sys> Leaving<S> {
             };
             drop(known.forgets(pid));
             if let Some(heir) = heir {
-                // With `SA_NOCLDWAIT` the signal comes all the same: #4694, fact 13.
-                let sent = if wrong!(NobodyHearsOfADeadOrphan) {
-                    SignalSet::EMPTY
-                } else {
-                    Signal::SIGCHLD.into()
-                };
-                let runs = known.runs(heir.pid);
+                if wrong!(EachOfTheRestIsHeard) {
+                    let runs = known.runs(heir.pid);
+                    let sent = Signal::SIGCHLD.into();
+                    heir.signals.hears_of_a_child(at, runs, sent, |_, _| ())
+                }
                 let ended = Some(AnEnd { pid, group }).filter(|_| !wrong!(ADeadOrphanGoesUnheard));
-                heir.signals.hears_of_a_child(at, runs, sent, |at, _| {
-                    (heir.children).pulse(at, |all| all.ended = ended, Children::all_is_told)
-                })
+                (heir.children).pulse(at, |all| all.ended = ended, Children::all_is_told)
             }
         }
     }
