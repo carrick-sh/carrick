@@ -1,9 +1,7 @@
 //! What can go wrong in `start.rs`, and who notices.
 carrick_wire::mistakes! {
     /// A program asks `prctl` for something that nobody has written, and nobody hears of that.
-    AnotherOperationIsNoGap => [
-        "carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick",
-        "carrick-ladder cases_that_run_already" says "prctl: not as on Linux"];
+    AnotherOperationIsNoGap => ["carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick"];
     /// A thread gives itself a short name, and what is behind that has to be there too. If it's a hole, that is EFAULT.
     ANameGoesOnBehindItsZero => ["carrick-guest-linux calls::a_name_ends_at_its_zero" says "left"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
