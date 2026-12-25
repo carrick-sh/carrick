@@ -12,10 +12,12 @@ linted = ["host", "embedder"]
 [lints]
 workspace = true
 
+[dependencies]
+carrick-wire.workspace = true
+
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 applevisor-sys = { version = "1.0.0", default-features = false, features = ["macos-15-0"] }
 carrick-machine.workspace = true
-carrick-wire.workspace = true
 libc = "0.2"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]

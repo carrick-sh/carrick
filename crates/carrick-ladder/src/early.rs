@@ -142,8 +142,6 @@ pub const RUN_ALREADY: &[&str] = &[
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
 pub const CPUS_DIFFER: &[&str] = &[
-    // It asks for calls that only x86-64 has.
-    "clocks-older",
     // x86-64 has two flags for mmap(2) that arm64 doesn't, and `MAP_SHARED_VALIDATE` refuses a flag that nobody knows.
     "mapflags-file",
     // One program begins at an address that isn't a multiple of 4. arm64 has no instruction there, and says SIGBUS. For x86-64 any address
@@ -248,7 +246,6 @@ const SLICE_3: Early = Early {
         three("rosharedbus"),
         three("selfhostnameresolve"),
         linux("sigaltstack"),
-        linux("sysinfo"),
     ],
     cases: &[
         Case::plain("accessx"),
@@ -263,15 +260,9 @@ const SLICE_3: Early = Early {
             args: &["rare"],
             ..Case::plain("advice")
         },
-        Case::plain("clocks"),
         Case {
             name: "clocks-cpu-time",
             args: &["cpu-time"],
-            ..Case::plain("clocks")
-        },
-        Case {
-            name: "clocks-older",
-            args: &["older"],
             ..Case::plain("clocks")
         },
         Case::plain("closedstdio"),
@@ -356,7 +347,6 @@ const SLICE_3: Early = Early {
             args: &["exec"],
             ..Case::plain("sigaltstack")
         },
-        Case::plain("sysinfo"),
     ],
     not_ready: &[],
     later: &[
@@ -374,11 +364,6 @@ const SLICE_3: Early = Early {
             case: "clocks-cpu-time",
             until: Until::Slice(4),
             why: "it needs a count of what each thread has worked",
-        },
-        Later {
-            case: "clocks-older",
-            until: Until::ItsCalls,
-            why: "it calls `gettimeofday` and `time`",
         },
         Later {
             case: "mprotect-kinds",

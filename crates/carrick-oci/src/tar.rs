@@ -4,11 +4,12 @@
 //! What it doesn't know it refuses, because a file that is left out or has the wrong name would do harm later. Where
 //! readers differ, it does what Docker does, and `tests/oci/docker` has the record.
 use crate::{
-    Attributes, Device, Error, GroupId, Mode, Time, UserId,
-    tree::Budget,
+    Attributes, Error,
+    tree::{ANYBODYS, Budget},
     unpack::{Allowed, Unpacked},
 };
-use carrick_wire::{Cursor, bytes_of, wrong};
+use carrick_linux::{Device, Gid, Mode, Uid, WallTime};
+use carrick_wire::{Cursor, bytes_of, low_half, wrong};
 use std::collections::BTreeMap;
 
 const BLOCK: u64 = 512;
@@ -353,15 +354,30 @@ fn attributes(raw: &Raw, more: &More, what: &What) -> Result<Attributes, Why> {
     Ok(Attributes {
         // Nobody can change that of a link on Linux.
         mode: if matches!(what, What::Link(_)) {
-            Mode::LINK
+            ANYBODYS
         } else {
-            Mode::new(number(&raw.mode)?)
+            // Old archives also have the kind of the file in there.
+            Mode(low_half(number(&raw.mode)? & 0o7777))
         },
-        user: UserId(owner(b"uid", &raw.user)?),
-        group: GroupId(owner(b"gid", &raw.group)?),
-        modified: Time::new(modified.0, modified.1),
+        user: Uid(owner(b"uid", &raw.user)?),
+        group: Gid(owner(b"gid", &raw.group)?),
+        modified: time(modified.0, modified.1),
         extended,
     })
+}
+
+/// These seconds since 1970, and billionths. The last second that fits is in the year 2262. Docker makes 1970 of anything
+/// later, and so do we.
+fn time(seconds: u64, billionths: u32) -> WallTime {
+    const SECOND: u64 = 1_000_000_000;
+    let last = i64::MAX.unsigned_abs();
+    if seconds > last / SECOND {
+        return WallTime(0);
+    }
+    let all = seconds
+        .saturating_mul(SECOND)
+        .saturating_add(billionths.into());
+    WallTime(all.min(last).cast_signed())
 }
 
 fn device(raw: &Raw) -> Result<Device, Why> {

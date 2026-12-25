@@ -1,12 +1,16 @@
 //! Who has to wait for whom, between the processes that share a store and between the threads of each.
 //!
-//! There are two locks, and whoever takes both takes `blobs.lock` first:
+//! There are two locks for the whole store, and one for each image that somebody packs. Whoever takes more than one takes
+//! `blobs.lock` first:
 //!
 //! - `blobs.lock`: a blob that is there stays there. Pulls share it, and so do open images. A clean-up has it alone.
 //! - `names.lock`: a name still means what it meant a moment ago. Whoever changes a name has it, alone, and never
 //!   while it asks a registry or tells somebody of a [`Step`].
+//! - The one beside a packed file: whoever has it makes that file, or looks if somebody has. It has an open image too, and
+//!   so it shares `blobs.lock`.
 //!
-//! The system lets go of them when a process ends, however that happens. The two files are empty and stay for good.
+//! The system lets go of them when a process ends, however that happens. The files are empty. Those of the store stay for
+//! good, and a clean-up deletes the others: it has `blobs.lock` alone, so nobody packs.
 use crate::{Error, Step, Watch, go_on, store::disk};
 use carrick_wire::wrong;
 use std::{

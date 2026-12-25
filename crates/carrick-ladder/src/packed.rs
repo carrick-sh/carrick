@@ -9,9 +9,7 @@ use crate::{
     yardstick::{self, Entry},
 };
 use carrick::{LaunchSpec, Stdin};
-use carrick_linux::{
-    About, Container, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
-};
+use carrick_linux::{About, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use std::{
     ffi::CString,
     fs,
@@ -64,13 +62,14 @@ impl ForCarrick {
         let image = Image::of(packer).map_err(io::Error::other)?;
         Ok(ForCarrick { image, ours })
     }
-    /// The case as process 1 of a container, as Docker starts it.
+    /// The case as process 1 of a container, as Docker starts it, with the variables that its record names.
     pub fn launch(&self, case: &Case) -> LaunchSpec {
-        let env = case.env.iter().map(|one| CString::new(*one));
-        let container = Container {
-            env: env.collect::<Result<_, _>>().expect("no zeros"),
-            ..Container::new(self.image.clone()).command(case.started_in(self.ours))
+        let texts = |all: Vec<String>| -> Vec<CString> {
+            let all = all.into_iter().map(CString::new);
+            all.collect::<Result<_, _>>().expect("no zeros")
         };
+        let args = texts(case.started_in(self.ours));
+        let env = texts(case.env.iter().map(|one| one.to_string()).collect());
         crate::run::with_output(LaunchSpec {
             stdin: match case.input {
                 Input::Letters => Stdin::Piped,
@@ -78,7 +77,7 @@ impl ForCarrick {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
-            ..container.into()
+            ..crate::run::by_its_name(Features::default(), self.image.clone(), &args, &env)
         })
     }
 }

@@ -31,18 +31,24 @@
 //! clears the handle when the thread ends. On an M4 probe (macOS 27), the next CPU received handle
 //! `1` (not leaked handle `0`) and a kick for the leaked CPU did not reach it, though macOS does
 //! not document calling `hv_vcpus_exit` after a CPU's thread has exited.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #![deny(clippy::todo)]
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use applevisor_sys::{hv_error_t, hv_return_t};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::io;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod cpu;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod vm;
 
-pub use cpu::HvfCpu;
-pub use vm::Hvf;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use {cpu::HvfCpu, vm::Hvf};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn check(answer: hv_return_t) -> io::Result<()> {
     if answer == hv_error_t::HV_SUCCESS as hv_return_t {
         return Ok(());
