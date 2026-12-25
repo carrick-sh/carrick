@@ -894,7 +894,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 *Files:* `carrick-mem/src/{space,list}.rs`, `carrick-guest-linux/src/memory.rs`, `carrick-linux-abi`'s flags and advice.
 
-*This plan is from 25 December 2026. The first part, `mremap`, is written, and this text says what was built. Of `madvise` nothing is there yet.* The limits on memory aren't in it: #4890 has them. Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. For `mremap` those questions are the program `remaps`, with a record.
+*This plan is from 25 December 2026. The first part, `mremap`, is written, and this text says what was built. Of `madvise` nothing is there yet.* The limits on memory aren't in it: #4890 has them. Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. Those questions are the programs `remaps` and `advice`, with records.
 
 **Who calls them** *(traced on Debian 13)*. `mremap` comes from glibc's `realloc`, always with `MREMAP_MAYMOVE` alone: 98 times in `bash -c 'x=$(seq 100000)'`, two or three times in dash, 57 times in a small Python program. Of all advice I saw only `MADV_DONTNEED` and `MADV_FREE`: in `sort` with a large file, `curl`, Python and `rustc`. `gcc`, `git`, `tar`, `xz` and `openssl` gave none.
 
@@ -1002,7 +1002,7 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 
 **Two differences that a program can see,** for docs/linux.md once this is built:
 
-- *Advice that does nothing here doesn't cut a mapping either.* On Linux 6.12 `RANDOM`, `SEQUENTIAL`, `MERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE` and `DONTDUMP` for a part of a mapping do, and one `mremap` over all of it is EFAULT then. The other advice in that row doesn't *(asked)*. Here `mremap` works.
+- *Advice that does nothing here doesn't cut a mapping either.* On Linux 6.12 `RANDOM`, `SEQUENTIAL`, `MERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE` and `DONTDUMP` for a part of a mapping do, and one `mremap` over all of it is EFAULT then. The other advice in that row doesn't *(asked)*. Here `mremap` works. `advice cuts` has what Linux says to three of them, and stays on the list of unfinished cases.
 - *After `FREE` the content is gone at once.* Linux may keep it for a while, and a write to the page saves the rest of it *(asked)*. No program can count on that.
 
 #### Decided on 25 December
@@ -1011,11 +1011,11 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 2. **A move that has begun goes on to its end,** also after a kill. A child of `vfork` has its parent's memory (#4923), and half a move would help neither. It lets go of its locks between two blocks. `munmap` in such a child has the same question, and #4923's builder knows. `forget` will be like `munmap`.
 3. **The piece is split,** with `mremap` first and `madvise` after 3.4 and 3.5.
 4. **`MADV_DONTNEED` without memory for a list is EAGAIN,** and nothing has changed.
-5. **`WIPEONFORK` stays unwritten,** ENOSYS and counted. This was also decided for `DONTFORK`, but `mmapv8align` and `mmaptrimprotect` pass only if the answer is 0, and 3.4 leaves both to 3.9. They do what a trace of `node` showed, when it takes memory at its start. 0 without doing it would be a wrong answer, and doing it is a small thing. So this plan has it now. *(Proposed, and not decided yet.)* `advice children` asks for both, so it needs a part of its own for `DONTFORK`, and the rest stays on the list of unfinished cases.
+5. **`WIPEONFORK` stays unwritten,** ENOSYS and counted. This was also decided for `DONTFORK`, but `mmapv8align` and `mmaptrimprotect` pass only if the answer is 0, and 3.4 leaves both to 3.9. They do what a trace of `node` showed, when it takes memory at its start. 0 without doing it would be a wrong answer, and doing it is a small thing. So this plan has it now. *(Proposed, and not decided yet.)* `advice stays` asks for `DONTFORK` alone. `advice children` asks for both, and stays on the list of unfinished cases.
 
 #### Tests
 
-*Real Linux:* `remaps` has to pass, and does. `mremapgrow` says the same as its record, and joins the list of what must pass once 3.4 has brought `RUN_ALREADY`. `moves` agrees up to its questions about `RLIMIT_AS`, which are #4890's, and `mremap` up to shared memory, which is 3.4's. With 3.4 and 3.5 come `advice`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and with #4890 `rlimitasdata` and `recursionguard`.
+*Real Linux:* `remaps` has to pass, and does. `mremapgrow` says the same as its record, and joins the list of what must pass once 3.4 has brought `RUN_ALREADY`. `moves` agrees up to its questions about `RLIMIT_AS`, which are #4890's, and `mremap` up to shared memory, which is 3.4's. With 3.4 and 3.5 come `advice` with `stays` and `data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and with #4890 `rlimitasdata` and `recursionguard`.
 
 | What must hold | Test | Planted |
 |---|---|---|
@@ -1034,16 +1034,16 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 | Without memory for a list, nothing is forgotten, and no page stays that the mapping reaches | `a_forget_without_memory` | `AForgottenPageStays` |
 | Once the call is back, no CPU reads what was there | `a_forgotten_page_is_gone_everywhere` | `AForgetDoesntFlush` |
 | It takes no frame and copies nothing, one flush serves a whole piece, and pages that nobody has touched need none. A reserved TiB costs what its blocks do | `a_forget_costs_exactly_this` | `AForgetWalksAddresses` |
-| `DONTNEED` over a file shows the file, and over shared memory what everybody has | `forget_shows_what_is_below` | `DontneedForgetsTheFile` |
-| The work is done on both sides of a hole, and not behind a mapping that refuses | `every_listed_program_ran` (`advice`) | `AHoleStopsTheRest`, `ARefusalIsPassedOver` |
+| `DONTNEED` over a file shows the file, and over shared memory what everybody has | `forget_shows_what_is_below`, `advice data` | `DontneedForgetsTheFile` |
+| The work is done on both sides of a hole, and not behind a mapping that refuses | `advice` | `AHoleStopsTheRest`, `ARefusalIsPassedOver` |
 | A child hasn't got what `DONTFORK` was said to, nor memory for it, and finds nothing old at that place | `a_child_lacks_what_stays` | `AChildGetsWhatStays`, `ABlockComesWithoutAMapping` |
-| It stays with a mapping that moves or grows, and `DOFORK` takes it back | `every_listed_program_ran` (the new part of `advice`) | `AMoveForgetsWhatStays` |
+| It stays with a mapping that moves or grows, and `DOFORK` takes it back | `advice stays` | `AMoveForgetsWhatStays` |
 
 *On KVM:* one row for a `realloc` that grows to 256 MiB, beside Docker, at the end of the slice.
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages, the limits (#4890).
 
-*Done when* `remaps` and `mremapgrow` pass for the first part, and `moves` with #4890. For the second: `mremap`, `advice` with its new part, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and then `rlimitasdata` and `recursionguard` with #4890.
+*Done when* `remaps` and `mremapgrow` pass for the first part, and `moves` with #4890. For the second: `mremap`, `advice`, `advice stays`, `advice data`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and then `rlimitasdata` and `recursionguard` with #4890.
 
 ---
 
