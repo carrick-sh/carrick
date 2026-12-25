@@ -641,8 +641,6 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
 /// `times::has_small_pages`.
-///
-/// The last one may take carrick minutes for each turn. So it comes when all others have their answer.
 pub const TIMED: &[Timed] = &[
     Timed::plain("calls", None),
     Timed::plain("lines", None),
