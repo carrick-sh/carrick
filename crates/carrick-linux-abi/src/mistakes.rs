@@ -51,6 +51,10 @@ carrick_wire::mistakes! {
     AFlagStaysSet => ["carrick-linux-abi a_flag_is_set_or_not" says "without"];
     /// `O_CLOEXEC` gets lost, and nobody hears of it.
     HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "got lost"];
+    /// `O_NOFOLLOW` changes nothing.
+    NoFollowFollows => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "to_file, set 0b00010000"];
+    /// With `O_CREAT` and `O_EXCL`, a link that leads nowhere is followed, and a new file is where it points to.
+    ALinkToNothingIsNew => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "to_nothing, set 0b00000011"];
     /// `pipe2` makes a pipe although it doesn't know what it was asked for.
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.

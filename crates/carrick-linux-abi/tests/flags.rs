@@ -8,8 +8,8 @@ const ACCESS: [(u64, Access, [bool; 2]); 4] = [
     (2, Access::Both, [true, true]),
     (3, Access::Neither, [false, false]),
 ];
-/// Each flag with its number in `F_GETFL`, on a CPU that has these two for `O_DIRECT` and `O_LARGEFILE`.
-fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 7] {
+/// Each flag with its number. Four of them differ between the CPUs: `O_DIRECT`, `O_LARGEFILE`, `O_DIRECTORY` and `O_NOFOLLOW`.
+fn flags<C: Cpu>([direct, large, folder, no_follow]: [u64; 4]) -> [(OpenFlag<C>, u64); 16] {
     [
         (OpenFlag::APPEND, 0x400),
         (OpenFlag::NONBLOCK, 0x800),
@@ -18,6 +18,15 @@ fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 7] {
         (OpenFlag::CLOEXEC, 0x80000),
         (OpenFlag::ASYNC, 0x2000),
         (OpenFlag::NOATIME, 0x40000),
+        (OpenFlag::DIRECTORY, folder),
+        (OpenFlag::NOFOLLOW, no_follow),
+        (OpenFlag::CREAT, 0x40),
+        (OpenFlag::EXCL, 0x80),
+        (OpenFlag::TRUNC, 0x200),
+        (OpenFlag::PATH, 0x200000),
+        (OpenFlag::NAMELESS, 0x400000),
+        (OpenFlag::DATA_SYNC, 0x1000),
+        (OpenFlag::FILE_SYNC, 0x100000),
     ]
 }
 fn open<C: Cpu>(number: u64) -> OpenFlags<C> {
@@ -45,7 +54,7 @@ fn a_file_is_open_for_reading_or_writing() {
 }
 #[test]
 fn a_flag_is_set_or_not() {
-    fn on<C: Cpu>(flags: [(OpenFlag<C>, u64); 7]) {
+    fn on<C: Cpu>(flags: [(OpenFlag<C>, u64); 16]) {
         let every = flags.iter().fold(0, |all, (_, bit)| all | bit);
         assert_eq!(
             number(open::<C>(every)),
@@ -87,8 +96,8 @@ fn a_flag_is_set_or_not() {
         }
         assert!(!open::<C>(0x800).is_only(&[]));
     }
-    on(flags::<X86_64>(0x4000, 0x8000));
-    on(flags::<Aarch64>(0x10000, 0x20000));
+    on(flags::<X86_64>([0x4000, 0x8000, 0x10000, 0x20000]));
+    on(flags::<Aarch64>([0x10000, 0x20000, 0x4000, 0x8000]));
 }
 
 /// `linux_refuses_what_isnt_a_flag_of_the_call` asks Linux.

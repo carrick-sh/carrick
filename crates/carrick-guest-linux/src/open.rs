@@ -1,0 +1,372 @@
+//! open(2), and the other calls that only have to know where a path leads: chdir(2), getcwd(2), readlink(2).
+//!
+//! The root can't be written yet (slice 6). So nothing is made here, and whoever wants to write hears EROFS.
+use crate::{
+    CpuOf, LinuxRegs, RoomForALink, RoomForAPath, Text, Undecided,
+    args::not_copied,
+    arguments,
+    descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, What},
+    files,
+    linux::{Early, LinuxThread},
+    load::Steps,
+    paths::{
+        Found, Last, Path, Wanted, Wants, Who, early, find, may, path_of, walk_end, way_to, what_is,
+    },
+};
+use carrick_arch::Arch;
+use carrick_files::{Attr, Kind, Node};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{
+    Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
+    OpenFlags, Owner, Position, RelativeTo,
+};
+use carrick_mem::{Ref, Sys, Transfer, UserRange};
+use carrick_sync::{Locked, Until};
+use carrick_wire::{Count, must, wrong};
+
+arguments! {
+    pub(crate) struct OpenArgs<C: Cpu> {
+        path: Text,
+        flags: OpenFlags<C>,
+        #[expect(dead_code, reason = "slice 6: who may do what with a new file")]
+        mode: Undecided,
+    }
+}
+/// open(2). Only x86-64 has it.
+pub(crate) fn open<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: OpenArgs<CpuOf<S>>,
+) -> Result<Fd, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    open_at(
+        cx,
+        me,
+        RelativeTo::WorkingFolder,
+        args.path.read(),
+        args.flags.read(),
+    )
+}
+arguments! {
+    pub(crate) struct OpenatArgs<C: Cpu> {
+        folder: RelativeTo,
+        path: Text,
+        flags: OpenFlags<C>,
+        #[expect(dead_code, reason = "slice 6: who may do what with a new file")]
+        mode: Undecided,
+    }
+}
+pub(crate) fn openat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: OpenatArgs<CpuOf<S>>,
+) -> Result<Fd, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    open_at(
+        cx,
+        me,
+        args.folder.read(),
+        args.path.read(),
+        args.flags.read(),
+    )
+}
+/// The flags (EINVAL), the path's own text, whether a number is free (EMFILE), and only then where the path leads. That is Linux
+/// 6.12's order. 7.0 looks for the number before the text, and carrick does as 6.12 for now: #4936.
+fn open_at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    folder: RelativeTo,
+    path: Text,
+    flags: OpenFlags<CpuOf<S>>,
+) -> Result<Fd, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let how = How::of(flags).ok_or(Errno::EINVAL)?;
+    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
+    let open = &me.process.files.open;
+    if wrong!(ANumberComesFirst) {
+        let none = open.open_new(cx, |cx| &mut cx.at, numbers, |_, [_]| Err(Errno::ENOENT));
+        if none == Err(Errno::EMFILE) {
+            return Err(Errno::EMFILE.into());
+        }
+    }
+    let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
+    let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
+    let mut number = None;
+    open.open_new(
+        cx,
+        |cx| &mut cx.at,
+        numbers,
+        |cx, [fd]| {
+            number = Some(fd);
+            let found = find(cx, me, folder, path, last(how))?;
+            let file = opened(found, how, flags)?;
+            let file = Ref::new(&mut cx.at, &linux.files, file).or(Err(Errno::ENOMEM))?;
+            Ok::<_, Early>([Descriptor { file, closes }])
+        },
+    )?;
+    Ok(must(number, "it has a number, or it isn't open"))
+}
+/// What becomes of the last name.
+fn last(how: How) -> Last {
+    let follows = |follow| if follow { Last::Follow } else { Last::Itself };
+    match how {
+        How::Place { follow, .. } | How::Nameless { follow } => follows(follow),
+        How::File { make, follow, .. } => match make {
+            Some(Make::IfMissing | Make::New) => Last::Make { follow },
+            None => follows(follow),
+        },
+    }
+}
+/// The file that open(2) opens, once the walk has come to its end.
+fn opened<S: Sys, C: Cpu>(
+    found: Found<S>,
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
+    let kind = found.there.as_ref().map(|there| there.attr.kind);
+    let kind = at_the_end(how, flags, kind, found.wants)?;
+    let there = found.there()?;
+    let next = || Locked::new(Next(Position::START));
+    let (what, access) = match how {
+        How::Place { .. } => (What::Place(there.node), Access::Neither),
+        How::File { access, .. } => {
+            // With access 3 it wants both, and gets neither: open(2), "Notes".
+            let want = Wanted {
+                read: access != Access::Write,
+                write: access != Access::Read,
+                run: false,
+            };
+            may(Who::Root, &there.attr, want)?;
+            let what = match kind {
+                Kind::File => What::File(there.node, next()),
+                Kind::Folder => What::Folder(there.node, next()),
+                Kind::Special => special(&there.attr, flags)?,
+                Kind::Link => return Err(Errno::ELOOP.into()),
+            };
+            (what, access)
+        }
+        How::Nameless { .. } => return Err(Errno::EROFS.into()),
+    };
+    let (now, kept) = remembered(flags);
+    Ok(OpenFile::opened(what, access, now, kept))
+}
+/// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
+/// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
+fn at_the_end<C: Cpu>(
+    how: How,
+    flags: OpenFlags<C>,
+    there: Option<Kind>,
+    wants: Wants,
+) -> Result<Kind, Errno> {
+    let or_a_folder = |folder| if folder { Wants::AFolder } else { wants };
+    let (access, make, truncate, folder) = match how {
+        How::Place { folder, .. } => return what_is(there, or_a_folder(folder)),
+        How::File {
+            access,
+            make,
+            truncate,
+            folder,
+            ..
+        } => (access, make, truncate, folder),
+        How::Nameless { .. } => (Access::Read, None, false, true),
+    };
+    match (make, there) {
+        (Some(_), None) => return Err(Errno::EROFS),
+        (Some(Make::New), Some(_)) => return Err(Errno::EEXIST),
+        (Some(Make::IfMissing), Some(_)) | (None, _) => {}
+    }
+    let writes = access.writes() || truncate;
+    let kind = what_is(there, or_a_folder(folder))?;
+    match kind {
+        Kind::Link => Err(Errno::ELOOP),
+        Kind::Folder if matches!(how, How::Nameless { .. }) => Err(Errno::EROFS),
+        Kind::Folder
+            if (make.is_some() || truncate || access != Access::Read)
+                && !wrong!(AFolderCanBeWritten) =>
+        {
+            Err(Errno::EISDIR)
+        }
+        Kind::Folder if flags.has(OpenFlag::DIRECT) => Err(Errno::EINVAL),
+        Kind::File if writes => Err(Errno::EROFS),
+        // What is behind a device or a pipe isn't on the root.
+        Kind::File | Kind::Folder | Kind::Special => Ok(kind),
+    }
+}
+/// `/dev/null` in an image is the same as everybody's. Nobody has written another device yet, or a named pipe. "No such
+/// device" (ENXIO) is what open(2) has for that, but Docker has the usual ones, so it's counted.
+fn special<S: Sys, C: Cpu>(file: &Attr, flags: OpenFlags<C>) -> Result<What<S>, Early> {
+    let owner = file.owner.read::<Owner>();
+    let is_null = owner.is == Device::NULL && owner.mode == owner.mode.of_a(FileKind::Characters);
+    if !is_null {
+        S::count(Count::UnknownCall);
+        return Err(Errno::ENXIO.into());
+    }
+    // It can't do without the page cache.
+    if flags.has(OpenFlag::DIRECT) {
+        return Err(Errno::EINVAL.into());
+    }
+    Ok(What::Null)
+}
+/// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
+/// call, nobody ever hears of again.
+fn remembered<C: Cpu>(flags: OpenFlags<C>) -> (FileFlags, Kept) {
+    let has = |flag| flags.has(flag);
+    let (folder, no_follow) = (has(OpenFlag::DIRECTORY), has(OpenFlag::NOFOLLOW));
+    if has(OpenFlag::PATH) {
+        let kept = Kept {
+            folder,
+            no_follow,
+            ..Kept::default()
+        };
+        return (FileFlags::default(), kept);
+    }
+    let file_sync = has(OpenFlag::FILE_SYNC) && !wrong!(OpenForgetsItsFlags);
+    let now = FileFlags {
+        append: has(OpenFlag::APPEND),
+        nonblocking: has(OpenFlag::NONBLOCK),
+        direct: has(OpenFlag::DIRECT),
+        no_atime: has(OpenFlag::NOATIME),
+    };
+    let kept = Kept {
+        folder,
+        no_follow,
+        data_sync: has(OpenFlag::DATA_SYNC) || file_sync,
+        file_sync,
+        signals: has(OpenFlag::ASYNC),
+    };
+    (now, kept)
+}
+
+arguments! {
+    pub(crate) struct ChdirArgs { path: Text }
+}
+/// chdir(2). After a mistake the process is where it was.
+pub(crate) fn chdir<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ChdirArgs,
+) -> Result<(), Early> {
+    let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
+    let found = find(cx, me, RelativeTo::WorkingFolder, path, Last::Follow)?;
+    let there = found.there()?;
+    if there.attr.kind != Kind::Folder {
+        return Err(Errno::ENOTDIR.into());
+    }
+    may(Who::Root, &there.attr, Wanted::RUN)?;
+    me.process.paths.goes_to(&mut cx.at, there.node);
+    Ok(())
+}
+arguments! {
+    pub(crate) struct GetcwdArgs { to(at, len): RoomForAPath }
+}
+/// getcwd(2), as the kernel answers it: how long the path is, with its zero. It writes no byte more.
+///
+/// Linux's order: a way that is too long (ENAMETOOLONG), too little room (ERANGE), and only then a bad address (EFAULT).
+pub(crate) fn getcwd<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: GetcwdArgs,
+) -> Result<ByteCount, Early> {
+    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+    let way = way_to(&mut Steps::new(cx), place).map_err(|why| walk_end(cx, me, why))?;
+    let to = args.to.read().whole(way.len())?;
+    put(cx, to, &way)
+}
+arguments! {
+    pub(crate) struct ReadlinkArgs { path: Text, to(at, len): RoomForALink }
+}
+/// readlink(2). Only x86-64 has it.
+pub(crate) fn readlink<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ReadlinkArgs,
+) -> Result<ByteCount, Early> {
+    let to = args.to.read()?;
+    way_of(cx, me, RelativeTo::WorkingFolder, args.path.read(), to)
+}
+arguments! {
+    pub(crate) struct ReadlinkatArgs {
+        folder: RelativeTo,
+        path: Text,
+        to(at, len): RoomForALink,
+    }
+}
+pub(crate) fn readlinkat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ReadlinkatArgs,
+) -> Result<ByteCount, Early> {
+    let to = args.to.read()?;
+    way_of(cx, me, args.folder.read(), args.path.read(), to)
+}
+/// As much of it as there is room for, without a zero, and without a word if that isn't all. Anything but a link is EINVAL, and
+/// that comes before a bad address.
+fn way_of<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    folder: RelativeTo,
+    path: Text,
+    to: RoomForALink,
+) -> Result<ByteCount, Early> {
+    let link = match path_of(cx, path)? {
+        Some(path) => link_at(cx, me, folder, path)?,
+        None => itself(cx, me, folder)?,
+    };
+    let way = link.target(&mut cx.at, &cx.me, Until::default());
+    let way = way.map_err(|why| early(cx, me, why, Errno::ENOENT))?;
+    put(cx, to.first(way.len())?, &way)
+}
+fn link_at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    folder: RelativeTo,
+    path: Path<S>,
+) -> Result<Node<S>, Early> {
+    let there = find(cx, me, folder, path, Last::Itself)?.there()?;
+    if there.attr.kind != Kind::Link {
+        return Err(Errno::EINVAL.into());
+    }
+    Ok(there.node)
+}
+/// An empty path is the descriptor itself, if that is a link's place: readlink(2). Whatever else it is, that is ENOENT.
+fn itself<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    folder: RelativeTo,
+) -> Result<Node<S>, Errno> {
+    let fd = match folder {
+        RelativeTo::WorkingFolder => return Err(Errno::ENOENT),
+        RelativeTo::Nothing => return Err(Errno::EBADF),
+        RelativeTo::Descriptor(fd) => fd,
+    };
+    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    match file.what() {
+        What::Place(node) => Ok(node.clone()),
+        What::Null
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::File(..)
+        | What::Folder(..) => Err(Errno::ENOENT),
+    }
+}
+/// The first bytes of `from`, as many as `to` is long.
+///
+/// Bare: a path, as the program gets it.
+fn put<S: Sys>(cx: &mut Cx<'_, S>, to: UserRange, from: &[u8]) -> Result<ByteCount, Early> {
+    let some = must(from.get(..to.len()), "at most all of it");
+    let mut to = Transfer::new(&cx.space, to);
+    let end = to.put_bytes(&mut cx.at, &cx.me, some);
+    end.map_err(|why| not_copied(cx, why))?;
+    Ok(ByteCount::capped(some.len()))
+}
+
+#[cfg(test)]
+mod tests;

@@ -452,6 +452,14 @@ fn without_memory(call: Call) -> &'static [Came] {
         Call::Dup | Call::Dup2 | Call::Dup3 | Call::Fcntl | Call::Pipe | Call::Pipe2 => {
             &[Came::Refused, Came::Nothing]
         }
+        // ENOMEM is in their manuals: open(2), chdir(2), getcwd(3), readlink(2). They want a place for the path first, and for
+        // each link. `open` then wants one for its number and for the file.
+        Call::Open
+        | Call::Openat
+        | Call::Chdir
+        | Call::Getcwd
+        | Call::Readlink
+        | Call::Readlinkat => &[Came::Refused, Came::Nothing],
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
@@ -476,6 +484,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Gettid
         | Call::SchedYield
         | Call::Read
+        | Call::Pread64
+        | Call::Lseek
         | Call::Close
         | Call::CloseRange
         | Call::Fstat
@@ -532,7 +542,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 66] = [
+const AFTER: [(&str, &[End]); 67] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -596,6 +606,7 @@ const AFTER: [(&str, &[End]); 66] = [
     ("clocks", &[exits(0), exits(1)]),
     ("kill", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
+    ("openat", &[exits(0), exits(1)]),
     ("reads_input", &[exits(0), exits(1)]),
     ("below_the_stack", &[exits(0), exits(1)]),
     // They say how each child has ended, and go on. With an argument the last thing is always 5.

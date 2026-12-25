@@ -1,5 +1,7 @@
 //! What can go wrong in `files.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// `readv` without any bytes looks at what it would read from.
+    NoBytesOfAFolder => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes" says "no pieces of a folder"];
     /// `readv` stops once it has read a page.
     AReadEndsWithAPage => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
     /// A program without file locks still gets to them through `fcntl`.

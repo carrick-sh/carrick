@@ -3,13 +3,16 @@
 extern crate std;
 
 use crate::{Arg, Base, Linux, LinuxRegs};
-use carrick_arch::{Arch, UserVa};
+use carrick_arch::{Arch, Gpa, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeExtra, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, code, launch_as, linux_files, only_one_is_at, refused, stop},
+    hosted::{
+        ROOM, Slow, boot_with, code, launch_as, launch_in, linux_files, only_one_is_at, refused,
+        stop,
+    },
 };
 use carrick_linux_abi::{
     Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase,
@@ -23,6 +26,7 @@ use carrick_wire::{
 };
 use core::{
     ffi::CStr,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 use std::{sync::Mutex, vec, vec::Vec};
@@ -87,7 +91,7 @@ pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     Step::Call([n.into(), two(0), two(2)])
 }
 /// The same with two numbers of up to 47 bits. All addresses are such.
-fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
+pub(crate) fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
     let Step::Call([number, first, second]) = call(n, [one as u32, two as u32, args[0], args[1]])
     else {
         unreachable!("a call is one")
@@ -95,12 +99,36 @@ fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
     Step::Call([number | one >> 32 << 32 | two >> 32 << 47, first, second])
 }
 
+/// fork(2), and then the parent does something else than the child, which ends after that.
+pub(crate) fn forks(child: &[Step], parent: &[Step]) -> Vec<Step> {
+    // It goes back so many steps from the second one, unless the answer is 0. That is past the child's.
+    let over = child.len() as u64 + 2;
+    let to_the_parents = Step::Until {
+        back: over.wrapping_neg(),
+        n: 0,
+    };
+    let fork = [call(SYS_FORK, []), to_the_parents];
+    [&fork, child, &[call(SYS_EXIT_GROUP, [0])], parent].concat()
+}
+/// What a program has at [`DATA`]: texts, each with a zero behind it.
+#[derive(Default)]
+pub(crate) struct Texts(pub(crate) Vec<u8>);
+impl Texts {
+    /// Where that one is.
+    pub(crate) fn at(&mut self, text: &str) -> u32 {
+        let at = DATA + self.0.len() as u32;
+        self.0.extend(text.bytes());
+        self.0.push(0);
+        at
+    }
+}
+
 const CODE: u32 = 0x40_0000;
 /// The program can write here.
 pub(crate) const DATA: u32 = 0x50_0000;
 pub(crate) const PAGE: usize = 4096;
 /// A launch of one program: these steps, with a page of data.
-fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
+pub(crate) fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
     program_with(Features::default(), steps, data)
 }
 fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
@@ -155,7 +183,7 @@ pub(crate) fn file_with(steps: &[Step], data: &[u8], in_memory: usize) -> Vec<u8
 fn boot() -> Host {
     boot_on(2)
 }
-fn boot_on(cpus: u32) -> Host {
+pub(crate) fn boot_on(cpus: u32) -> Host {
     boot_with(cpus, 64 << 20, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             let (linux, last) = (Linux::default(), Mutex::new(None));
@@ -202,8 +230,17 @@ pub(crate) fn no(why: Errno) -> i64 {
 /// Its standard output is a stream. The host takes nothing before the kernel sleeps, and then as much as there is.
 /// Returns what came out, and all answers.
 fn runs(host: &mut Host, job: u32, payload: &[u8]) -> (Vec<u8>, Vec<i64>) {
+    runs_in(host, None, job, payload)
+}
+/// The same with an image that is mapped.
+pub(crate) fn runs_in(
+    host: &mut Host,
+    image: Option<&Range<Gpa>>,
+    job: u32,
+    payload: &[u8],
+) -> (Vec<u8>, Vec<i64>) {
     let mut slow = Slow::new(ROOM);
-    launch_as(host, LINUX, job, [0, 1, 0], payload);
+    launch_in(host, LINUX, image, job, [0, 1, 0], payload);
     // The host hasn't opened it yet, so it gets no bytes.
     let open = slow.keep_the_open(host);
     slow.serve(host, |_, _| ());
@@ -214,7 +251,7 @@ fn runs(host: &mut Host, job: u32, payload: &[u8]) -> (Vec<u8>, Vec<i64>) {
     (slow.closed.remove(0), answers)
 }
 
-const F_SETFL: u32 = 4;
+pub(crate) const F_SETFL: u32 = 4;
 const O_NONBLOCK: u32 = 0o4000;
 
 /// 16 pages fill the stream but for what the first write leaves free. Nobody takes anything meanwhile, so a write that
