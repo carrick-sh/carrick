@@ -190,6 +190,11 @@ const SLICE_3: Early = Early {
         Case::plain("mmaptrimprotect"),
         Case::plain("mmap"),
         Case {
+            name: "mmap-limits",
+            args: &["limits"],
+            ..Case::plain("mmap")
+        },
+        Case {
             name: "mmap-descriptors",
             args: &["descriptors"],
             ..Case::plain("mmap")
