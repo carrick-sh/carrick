@@ -824,10 +824,7 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
 }
 /// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
 /// takes the case off here.
-const DOES_WITHOUT: &[(&str, u64)] = &[
-    // `prctl`: `programs/mprotect.rs` has the reason.
-    ("mprotect", 1),
-];
+const DOES_WITHOUT: &[(&str, u64)] = &[];
 /// How many calls that nobody has written this case can make, and still say what it says on Linux.
 pub fn does_without(case: &Case) -> u64 {
     let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);

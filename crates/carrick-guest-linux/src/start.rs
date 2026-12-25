@@ -67,10 +67,10 @@ impl<S: Sys> OfProcess<S> {
     }
     /// For a child: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on real Linux that has its parent's too.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
-        if wrong!(AChildHasTheFirstLimits) {
-            return OfProcess::default();
-        }
         let (mut limits, mut dumpable) = self.allowed.with(at, |may, _| (may.limits, may.dumpable));
+        if wrong!(AChildHasTheFirstLimits) {
+            limits = Limits::new(first_limit)
+        }
         if wrong!(EveryChildMayLeaveACore) {
             dumpable = Dumpable::Yes
         }

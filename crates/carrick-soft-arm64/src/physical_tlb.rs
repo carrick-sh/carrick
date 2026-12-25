@@ -7,9 +7,14 @@ use carrick_soft::{
     GuestVa, LeafAccess, PAGE_BASE_MASK_4K, PAGE_OFFSET_MASK_4K, SOFT_TLB_ENTRIES, SoftTlb, VaMatch,
 };
 use carrick_wire::{Gpa, wrong};
+use core::ops::Range;
 
 /// Each [`LeafAccess`] has entries of its own.
 const ACCESSES: usize = 3;
+/// So many places a page has, and it shares them with every page that has the same last bits in its number. With one place
+/// each, two pages that a loop reads by turns would cost a walk every time.
+const PLACES: usize = 4;
+const SETS: usize = SOFT_TLB_ENTRIES / PLACES;
 
 #[derive(Clone, Copy)]
 struct Entry<Mode, Attr> {
@@ -78,7 +83,11 @@ impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
 
     fn clear_entries(&mut self) {
         if let Some(entries) = &mut self.entries {
-            entries.fill(None);
+            for (at, entry) in entries.iter_mut().enumerate() {
+                if at % PLACES == 0 || !wrong!(FullFlushLeavesOtherPlaces) {
+                    *entry = None;
+                }
+            }
         }
         self.large = LargePages::default();
     }
@@ -90,7 +99,7 @@ impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
     }
 }
 
-/// Direct-mapped stage-1 physical translation cache supporting `SLOTS`
+/// Stage-1 physical translation cache supporting `SLOTS`
 /// concurrently pooled translation regimes (ASIDs/PCIDs) with LRU eviction,
 /// narrow VA/ASID invalidation, global (`nG == 0`) tracking, and large-page
 /// (`2 MiB` / `1 GiB`) subpage eviction (#4036, #4038).
@@ -137,8 +146,10 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         }
     }
 
-    fn index(va: GuestVa, access: LeafAccess) -> usize {
-        Self::plane_index(access) * SOFT_TLB_ENTRIES + SoftTlb::index_for(va)
+    /// The places of a page.
+    fn places(va: GuestVa, plane: usize) -> Range<usize> {
+        let first = plane * SOFT_TLB_ENTRIES + SoftTlb::index_for(va) % SETS * PLACES;
+        first..first + PLACES
     }
 
     fn next_lru_tick(&mut self) -> u64 {
@@ -224,18 +235,16 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
     ) -> Option<(Gpa, Attr, u8, bool)> {
         let bank_idx = self.select_bank(regime);
         let entries = self.banks[bank_idx].entries.as_deref()?;
-        let entry = entries[Self::index(va, access)]?;
         let guest_page = GuestVa::new(va.raw() & PAGE_BASE_MASK_4K);
-        if entry.guest_page == guest_page && entry.mode == mode {
-            Some((
-                Gpa(entry.physical_page.0 | (va.raw() & PAGE_OFFSET_MASK_4K)),
-                entry.attr,
-                entry.leaf_shift,
-                entry.global,
-            ))
-        } else {
-            None
-        }
+        let entry = (entries[Self::places(va, Self::plane_index(access))].iter())
+            .flatten()
+            .find(|entry| entry.guest_page == guest_page && entry.mode == mode)?;
+        Some((
+            Gpa(entry.physical_page.0 | (va.raw() & PAGE_OFFSET_MASK_4K)),
+            entry.attr,
+            entry.leaf_shift,
+            entry.global,
+        ))
     }
 
     #[cfg(test)]
@@ -290,14 +299,28 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         if (va.raw() & PAGE_OFFSET_MASK_4K) != (output.0 & PAGE_OFFSET_MASK_4K) {
             return false;
         }
-        let idx = Self::index(va, access);
+        let guest_page = GuestVa::new(va.raw() & PAGE_BASE_MASK_4K);
         let bank = &mut self.banks[bank_idx];
         let entries = bank
             .entries
             .get_or_insert_with(|| vec![None; SOFT_TLB_ENTRIES * ACCESSES].into_boxed_slice());
         bank.large.add(va, leaf_shift);
-        entries[idx] = Some(Entry {
-            guest_page: GuestVa::new(va.raw() & PAGE_BASE_MASK_4K),
+        let places = &mut entries[Self::places(va, Self::plane_index(access))];
+        // Its own old place, or else a free one, or else that of the page which has been here longest. The others move on by one.
+        let same = |entry: &Entry<Mode, Attr>| entry.guest_page == guest_page && entry.mode == mode;
+        let end = (places
+            .iter()
+            .position(|place| place.as_ref().is_some_and(same)))
+        .or_else(|| places.iter().position(Option::is_none))
+        .filter(|_| !wrong!(PagesHaveOnePlace))
+        .unwrap_or(if wrong!(PagesHaveOnePlace) {
+            0
+        } else {
+            PLACES - 1
+        });
+        places[..=end].rotate_right(1);
+        places[0] = Some(Entry {
+            guest_page,
             physical_page: Gpa(output.0 & PAGE_BASE_MASK_4K),
             mode,
             attr,
@@ -336,7 +359,6 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         mut matches_non_global_regime: impl FnMut(&Regime) -> bool,
     ) -> usize {
         let mut evicted = 0usize;
-        let slot_offset = SoftTlb::index_for(va);
         for bank in &mut self.banks {
             let Some(regime) = bank.regime.as_ref() else {
                 continue;
@@ -346,13 +368,15 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
                 continue;
             };
             for plane in 0..ACCESSES {
-                let idx = plane * SOFT_TLB_ENTRIES + slot_offset;
-                if let Some(entry) = entries[idx]
-                    && (entry.global || regime_matches)
-                    && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)
-                {
-                    entries[idx] = None;
-                    evicted += 1;
+                for (nth, place) in entries[Self::places(va, plane)].iter_mut().enumerate() {
+                    if let Some(entry) = *place
+                        && (entry.global || regime_matches)
+                        && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)
+                        && !(nth > 0 && wrong!(PageFlushLeavesOtherPlaces))
+                    {
+                        *place = None;
+                        evicted += 1;
+                    }
                 }
             }
             if bank.large.may_have(va) {
@@ -397,9 +421,10 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
             let Some(entries) = bank.entries.as_deref_mut() else {
                 continue;
             };
-            for slot in entries.iter_mut() {
+            for (at, slot) in entries.iter_mut().enumerate() {
                 if let Some(entry) = *slot
                     && !entry.global
+                    && !(at % PLACES > 0 && wrong!(SpaceFlushLeavesOtherPlaces))
                 {
                     *slot = None;
                     evicted += 1;
@@ -621,6 +646,45 @@ mod tests {
                 assert_eq!(gone, 1, "it forgot a large page of 1 << {leaf_shift}");
                 assert_eq!(tlb.probe(1, va, LeafAccess::Read, 0), None);
             }
+        }
+    }
+
+    /// Pieces of one large page, in every place that they share. A flush names another piece.
+    #[test]
+    fn a_flush_of_a_large_page_reaches_every_place() {
+        let mut tlb: PhysicalTlb<u16, u8, (), 4> = PhysicalTlb::default();
+        let piece = |nth: usize| GuestVa::new((1 << 30) + ((nth * SETS) << 12) as u64);
+        let accesses = [LeafAccess::Read, LeafAccess::Write, LeafAccess::Execute];
+        for access in accesses {
+            for va in (0..PLACES).map(piece) {
+                assert_eq!(tlb.probe(1, va, access, 0), None);
+                assert!(tlb.fill_with_leaf(va, access, 0, Gpa(va.raw()), (), 30, false));
+            }
+            // One more would throw out the first.
+            for va in (0..PLACES).map(piece) {
+                assert_eq!(tlb.probe(1, va, access, 0), Some(Gpa(va.raw())));
+            }
+        }
+        let beside = GuestVa::new((1 << 30) + 0x5000);
+        let gone = tlb.evict_va(beside, VaMatch::Low56, |_| true);
+        assert_eq!(gone, PLACES * ACCESSES);
+    }
+    /// The same page again takes its own place, and no other page's.
+    #[test]
+    fn a_page_is_in_one_place_only() {
+        let mut tlb: PhysicalTlb<u16, u8, (), 4> = PhysicalTlb::default();
+        let page = |nth: usize| GuestVa::new((nth * SETS) as u64 * 4096);
+        let _ = tlb.probe(1, page(0), LeafAccess::Read, 0);
+        for nth in 0..PLACES {
+            tlb.fill_with_attr(page(nth), LeafAccess::Read, 0, Gpa(0x1000), ());
+        }
+        for output in [Gpa(0x2000), Gpa(0x3000)] {
+            tlb.fill_with_attr(page(1), LeafAccess::Read, 0, output, ());
+            assert_eq!(tlb.probe(1, page(1), LeafAccess::Read, 0), Some(output));
+        }
+        assert_eq!(tlb.evict_va(page(1), VaMatch::Low56, |_| true), 1);
+        for nth in [0, 2, 3] {
+            assert!(tlb.probe(1, page(nth), LeafAccess::Read, 0).is_some());
         }
     }
 
