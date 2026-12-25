@@ -10,7 +10,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
+    Alert, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
+    Top,
 };
 use carrick_wire::{check, must, stop};
 use core::{iter, mem, ptr};
@@ -701,12 +702,21 @@ pub(crate) struct Unborn<S: Sys> {
     at_its_end: Option<Signal>,
     /// To its parent, by the time when the fork began.
     sent_to_many: signal::SentToMany,
+    /// It hears [`BEGINS`].
+    has_to_begin: bool,
 }
 impl<S: Sys> Unborn<S> {
     pub(crate) fn member(&self) -> &Ref<Member<S>> {
         &self.member
     }
+    /// It has something to do before its program's first instruction, and hears so.
+    pub(crate) fn begins_with_an_alert(&mut self) {
+        self.has_to_begin = true
+    }
 }
+/// What a child hears that has something to do before its program begins. It's told in the hold in which the child comes, so it
+/// can't be too late, whatever its parent does next. The other alert is that of `signal/state.rs`.
+pub(crate) const BEGINS: Alert = Alert::new(2);
 /// Whose thread that is, if there is one with this number. Before slice 4 a process has only its first thread.
 pub(crate) fn process_of(thread: Tid) -> Option<Pid> {
     Pid::new(thread.get()).filter(|process| Tid::first_of(*process) == thread)
@@ -963,6 +973,7 @@ impl<S: Sys> Member<S> {
                 place,
                 at_its_end,
                 sent_to_many,
+                has_to_begin: false,
             }),
             Err(why) => {
                 if !wrong!(NoMemoryKeepsTheNumber) {
@@ -993,6 +1004,7 @@ impl<S: Sys> Member<S> {
             place,
             at_its_end,
             sent_to_many,
+            has_to_begin,
         } = child;
         let pid = member.pid;
         let look = |at: &mut At<'_, _>| match self.signals.sent_to_many(at) == sent_to_many {
@@ -1011,6 +1023,9 @@ impl<S: Sys> Member<S> {
         }
         let done = self.family.known.with(at, |known, at| {
             let forked = ready.commit(at, look)?;
+            if has_to_begin && !wrong!(TheChildWritesTooLate) {
+                forked.thread.post(at, BEGINS)
+            }
             let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked));
             self.children
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group));

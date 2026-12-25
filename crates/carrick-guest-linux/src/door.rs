@@ -19,6 +19,9 @@ pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(TheChildWritesTooLate) {
+        process::begins(cx, me)
+    }
     // As on a Linux that was built without it: unimplemented(2). It's no gap in carrick, so nobody counts it.
     if cx.regs().feature().is_some_and(|its| is_off(me, its)) {
         return cx.regs().answer(Errno::ENOSYS.into());
@@ -61,6 +64,7 @@ where
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
+        Call::Vfork => answer(process::vfork(cx, me)),
         Call::Execve => passed.to(|args| exec::execve(cx, me, args)),
         Call::Wait4 => passed.to(|args| process::wait4(cx, me, args)),
         Call::Waitid => passed.to(|args| process::waitid(cx, me, args)),

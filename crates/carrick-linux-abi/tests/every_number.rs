@@ -111,7 +111,7 @@ mod libcs {
         let more = [];
         #[cfg(target_arch = "x86_64")]
         let more = same! { host:
-            SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork,
+            SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork, SYS_VFORK SYS_vfork,
             SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp, SYS_OPEN SYS_open,
             SYS_READLINK SYS_readlink, SYS_STAT SYS_stat, SYS_LSTAT SYS_lstat, SYS_ACCESS SYS_access,
             SYS_TIME SYS_time,

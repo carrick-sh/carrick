@@ -236,15 +236,45 @@ impl WaitsFor {
     }
 }
 /// What clone(2) is to make. Linux doesn't look at the upper half of the register: it made a child with bit 32 set, and with bit
-/// 63 (6.12, x86-64). Nobody reads more of it yet than whether it's a fork, and what the child sends when it ends.
+/// 63 (6.12, x86-64). Nobody reads more of it yet than what a fork needs, also that of a C library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloneFlags(u32);
 impl CloneFlags {
     /// `CSIGNAL`: the byte with the signal.
     const SIGNAL: u32 = 0xff;
-    /// A process of its own, and nothing else but [`at_its_end`](CloneFlags::at_its_end).
+    /// `CLONE_VM`
+    const SAME_MEMORY: u32 = 0x100;
+    /// `CLONE_VFORK`
+    const PARENT_WAITS: u32 = 0x4000;
+    /// `CLONE_PARENT_SETTID`
+    const TELLS_THE_PARENT: u32 = 0x10_0000;
+    /// `CLONE_CHILD_CLEARTID`: when the child ends, its number is taken out of its memory, for whoever else has that.
+    const CLEARS_THE_NUMBER: u32 = 0x20_0000;
+    /// `CLONE_CHILD_SETTID`
+    const TELLS_THE_CHILD: u32 = 0x100_0000;
+    /// A process with a memory of its own, and nothing else but [`at_its_end`](CloneFlags::at_its_end) and who is told its
+    /// number. glibc's `fork` asks for that. The child has memory of its own, so nobody takes its number out of that when it
+    /// ends: set_tid_address(2).
     pub const fn is_a_fork(self) -> bool {
-        self.0 & !CloneFlags::SIGNAL == 0
+        const BESIDE: u32 = CloneFlags::SIGNAL
+            | CloneFlags::TELLS_THE_PARENT
+            | CloneFlags::CLEARS_THE_NUMBER
+            | CloneFlags::TELLS_THE_CHILD;
+        self.0 & !BESIDE == 0
+    }
+    /// A process in its parent's memory, whose parent waits until it lets go of that, and nothing else but
+    /// [`at_its_end`](CloneFlags::at_its_end). vfork(2) says that it is this with SIGCHLD. glibc's `posix_spawn` asks for it too, with
+    /// a stack for the child.
+    pub const fn is_a_vfork(self) -> bool {
+        self.0 & !CloneFlags::SIGNAL == CloneFlags::SAME_MEMORY | CloneFlags::PARENT_WAITS
+    }
+    /// Its number goes into its parent's memory.
+    pub const fn tells_the_parent(self) -> bool {
+        self.0 & CloneFlags::TELLS_THE_PARENT != 0
+    }
+    /// Its number goes into its own memory, before its first instruction.
+    pub const fn tells_the_child(self) -> bool {
+        self.0 & CloneFlags::TELLS_THE_CHILD != 0
     }
     /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: Linux makes that child
     /// too, up to 7.0. 7.3 answers EINVAL. `fork` asks for SIGCHLD.

@@ -150,6 +150,7 @@ These work:
 | `execve` | both | It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. |
 | `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
+| `vfork` | x86-64 | All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
 | `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
 | `getpid` | both | All of it |
@@ -161,7 +162,7 @@ These work:
 | `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |
 | `getsid` | both | All of it |
 | `sched_yield` | both | All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside |
-| `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
+| `set_tid_address` | both | It answers, and doesn't keep the address. Only beside a `vfork` can anybody see that: below, "A child in its parent's memory" |
 | `exit` | both | All of it. A process has only one thread |
 | `exit_group` | both | All of it |
 

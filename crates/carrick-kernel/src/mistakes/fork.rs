@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     /// so these are the fewest that always show.
     AForkTakesFiveMore => ["carrick-ladder a_fork_costs_exactly_this"
         says "in the machine's whole life, and 1004 are the most"];
+    /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
+    ALentSpaceIsACopy => ["carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"

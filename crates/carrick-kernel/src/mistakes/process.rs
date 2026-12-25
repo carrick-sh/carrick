@@ -66,6 +66,11 @@ carrick_wire::mistakes! {
         "carrick-ladder nothing_is_left_after_two_thousand_children"
             says "what a process has after 1000 children, on 1 CPUs (exec)",
         "carrick-ladder nothing_is_left_of_two_thousand_old_programs" says "often: not as on Linux"];
+    /// A child ends in its parent's memory, and doesn't give it back. The parent sleeps for ever.
+    AnExitKeepsTheLoan => ["carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended"];
+    /// The same when it becomes another program.
+    AnExecKeepsTheLoan => ["carrick-ladder vfork::an_execve_gives_the_memory_back"
+        says "the new program and its parent run beside each other"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
         says "failed: halt 0 (done="];

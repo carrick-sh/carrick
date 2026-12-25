@@ -87,6 +87,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Execve,
     Call::Clone,
     Call::Fork,
+    Call::Vfork,
     Call::Wait4,
     Call::Waitid,
     Call::Getpid,
@@ -360,12 +361,14 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("clocks"),
     linux("dumpable"),
+    linux("forks_like_glibc"),
     linux("getppid"),
     linux("futex_wake"),
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
     linux("no_new_privs"),
+    linux("onememory"),
     linux("openat"),
     linux("prlimit64"),
     linux("robust_list"),
@@ -374,6 +377,7 @@ pub const MANUALS: &[Spec] = &[
     linux("sched_getaffinity"),
     linux("sigaltstack"),
     linux("users"),
+    linux("vforks"),
     linux("wait4"),
 ];
 
@@ -956,6 +960,7 @@ const SLICE_2: &[Case] = &[
         brings: &["dumpable"],
         ..Case::plain("dumpable")
     },
+    Case::plain("forks_like_glibc"),
     Case::plain("getppid"),
     Case::plain("futex_wake"),
     Case::plain("getrandom"),
@@ -965,6 +970,7 @@ const SLICE_2: &[Case] = &[
         brings: &["no_new_privs"],
         ..Case::plain("no_new_privs")
     },
+    Case::plain("onememory"),
     Case::plain("openat"),
     Case::plain("prlimit64"),
     Case {
@@ -993,6 +999,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("sched_getaffinity"),
     Case::plain("sigaltstack"),
     Case::plain("users"),
+    Case::plain("vforks"),
     Case::plain("wait4"),
     Case {
         name: "wait4-after-exec",

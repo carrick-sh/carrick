@@ -1247,18 +1247,33 @@ impl Room {
 
 ---
 
-### 3.11 glibc's `fork`, clocks, users and small calls (D)
+### 3.11 glibc's `fork`, `vfork`, clocks, users and small calls (D)
 
 *Files:* `carrick-guest-linux/src/{process.rs,args.rs,start.rs}` and one line in `linux.rs` for the `fork`; `clock.rs`, `users.rs` and `machine.rs` (all new) and `start.rs` for the rest; `carrick-linux-abi`'s flags of `clone`.
 
-**glibc's `fork` comes first,** as a pull request of its own that lands before 3.1. It can begin as soon as #4775 has landed. glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
+**glibc's `fork` comes first,** as a pull request of its own that lands before 3.1 (#4910). glibc calls `clone` with SIGCHLD, `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, no stack and a place *(traced)*. What clone(2) wants of the two flags:
 
 - **`CLONE_CHILD_SETTID`:** the child has its own number at that place in *its* memory before its program goes on. The parent's memory doesn't change. A bad place is no error: the child is there, and nobody hears of it. `PlaceInTheChild` in `args.rs` is made for this, and has nobody who writes there yet *(code)*.
-- **How.** The parent puts the place into the child's `start::OfThread`. In the hold in which the family's `commit` makes the child known, it posts the child an alert of its own, `BEGINS`, beside 2.7's `SIGNAL`. A thread looks at its alerts before its program's first instruction (`may_go_on` in `thread.rs`), and `LinuxThread::attention` then takes the place out and writes there. So the child does it itself, on its own page, with its own copy at the first write. The core needs nothing new. `ThreadRole::begins` won't do, because only the first thread of a launch gets it *(code: `role.rs`)*.
-- **`CLONE_CHILD_CLEARTID`:** when the thread ends, the word becomes 0, but only if somebody else has the same memory (set_tid_address(2)). Nobody has that before slice 4. So it's accepted, and nothing is kept, as `set_tid_address` does today *(code: `start.rs`)*.
-- Every other flag stays unwritten. That includes what `posix_spawn` and `vfork` use, which slice 4 brings.
+- **How.** The parent puts the place into the child's `process::OfThread`. In the hold in which the family's `commit` makes the child known, it posts the child an alert of its own, `BEGINS`, beside 2.7's `SIGNAL`. A thread looks at its alerts before its program's first instruction (`may_go_on` in `thread.rs`), and `LinuxThread::attention` then takes the place out and writes there. So the child does it itself, on its own page, with its own copy at the first write. The core needs nothing new. `ThreadRole::begins` won't do, because only the first thread of a launch gets it *(code: `role.rs`)*.
+- **`CLONE_CHILD_CLEARTID`:** when the thread ends, the word becomes 0, but only if somebody else has the same memory (set_tid_address(2)). Only `vfork` makes that possible before slice 4. So it's accepted, and nothing is kept, as `set_tid_address` does today *(code: `start.rs`)*.
+- **`CLONE_PARENT_SETTID`:** the same number in the parent's memory, once the copy is made and before the child can run. So a child in the same memory (3.4, `vfork`) finds it at its first look. Real Linux had it there 5,000 times of 5,000, and clone(2) only promises it before the call is back. glibc's `fork` doesn't ask for it, but its yardstick does. A bad place is no error here either.
+- Every other flag stays unwritten, but for `vfork`'s, which come next.
 
-*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; a child that is killed before it writes. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceStopsTheFork`. The row of `clone` in `docs/linux.md` changes.
+*Tests:* `forks_like_glibc`; `the_child_knows_its_number_first`, where the child's first instruction reads that word; `a_bad_place_is_no_error`; `a_child_is_killed_before_it_knows_its_number`. What is left in memory that both have is a case of its own, `forks_like_glibc-shared`, and waits for 3.4. *Planted:* `TheParentGetsTheNumber`, `TheChildWritesTooLate`, `ABadPlaceEndsTheChild`, `ABadPlaceRefusesTheFork`, `TheParentHearsNoNumber`. The row of `clone` in `docs/linux.md` changes.
+
+**`vfork` comes second,** as a pull request of its own, on top of the first. Without it no shell of Debian's runs `cat file`: dash asks for `vfork` for each simple command in the foreground *(traced)*. It was slice 4's.
+
+- **Which calls.** `vfork` (58) on x86-64, and `clone` with `CLONE_VM`, `CLONE_VFORK` and a last signal on both CPUs, with a stack or without. arm64 has only the second. glibc's `posix_spawn`, `system` and `popen` ask for `clone3` first, and at ENOSYS for the same flags with a stack *(traced)*.
+- **The form.** The child gets a count on the same `Space`. Nothing is copied, so each sees what the other writes, maps and does to the heap. Descriptors, what is said about signals, the umask and the limits are copies, as with `fork`. Whether there may be a core file (`PR_SET_DUMPABLE`) belongs to the memory on Linux, so the space keeps it, and the two have it together *(record)*. The child's process keeps a `Loan` beside its space. There are two ways to let go of a space, `execve`'s commit and the last thread's end, and both give the loan back afterwards.
+- **Who sleeps.** The thread that made the call, at a gate of its own, and no process. So slice 4 keeps all of this: one thread sleeps and its siblings run, and each may lend the space to a child of its own.
+- **What ends the sleep.** The child is through, or the parent is killed. A signal that would end the parent is such a kill. One that the parent would take itself waits until the child is through, as on Linux *(asked)*.
+- **Nothing can fail once the child is known.** The loan is made in the hold that puts the child into its container, after the look for a kill. Before that a failure leaves no child, and the space as it was.
+- **Two programs in one memory at once.** If A lends to B, B lends to C, and somebody kills B, then A goes on while C is still there *(asked)*. So a `Space` must hold whatever two programs do to it on two CPUs, long before there are threads. Only their own bytes may be a mess. `onememory` and a test on the fake CPU try each pair of: a touch, a copy by the kernel, `mmap` over it, `munmap`, `mprotect`, `brk`, `fork` and `vfork`.
+- **On arm64 no flush asks who is in the space.** All spaces have one id, and a CPU drops that id's translations when it goes to another space. A flush (`vae1is`, or `aside1is` for many pages) goes to every CPU of the inner shareable domain, and `dsb ish` waits for them before a page or a table is given back *(code: `start_flush`, `finish_flush`)*. So a second program in the space is nothing new to it. On a Mac that rests on Hypervisor.framework, which passes the flushes on to the hardware or does the same itself. We can't read that, so `onememory` and `tests/space.rs`, with several CPUs in one space, ask it.
+- **What `vfork` doesn't promise.** There is only one memory, so it isn't refused for how much two of them could need, as `fork` is.
+- **Left out,** both in `docs/linux.md`: the word of `set_tid_address` and `CLONE_CHILD_CLEARTID`, which Linux clears if a process ends while another one has the same memory; and a stop while the parent sleeps, which is slice 5's.
+
+*Tests:* `vforks` and `onememory` against real Linux on both CPUs. On the fake CPU `fake_linux/vfork.rs`: a kill and "no memory" at each place, an end of the container in the middle, and nothing left behind. A loom model, `model/lends.rs`: the child leaves or becomes another program beside a kill of its parent. *Planted:* `ALentSpaceIsACopy`, `AnExitKeepsTheLoan`, `AnExecKeepsTheLoan`, `TheLenderGoesOn`, `AVforkPromisesTwice`.
 
 **Then the small calls:**
 

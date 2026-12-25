@@ -47,11 +47,45 @@ fn what_a_fork_asks_of_clone() {
         (65, true, None),
         (255, true, None),
         (SIGCHLD | VM, false, Some(17)),
+        // glibc's `fork`, and the same without a signal.
+        (0x120_0011, true, Some(17)),
+        (0x120_0000, true, None),
+        (0x10_0000, true, None),
+        (0x120_0011 | VM, false, Some(17)),
+        // `CLONE_SETTLS`, `CLONE_PIDFD`
+        (0x8_0000, false, None),
+        (0x1000, false, None),
     ] {
         let flags = CloneFlags::from_any_arg(raw);
         assert_eq!(flags.is_a_fork(), is_one, "{raw:#x}");
+        assert!(!flags.is_a_vfork(), "{raw:#x}");
         let sends = sends.and_then(Signal::new);
         assert_eq!(flags.at_its_end(), sends, "at the end of {raw:#x}");
+        // `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID`
+        let tells = [raw & 0x10_0000, raw & 0x100_0000].map(|bit| bit != 0);
+        let says = [flags.tells_the_parent(), flags.tells_the_child()];
+        assert_eq!(says, tells, "who is told of {raw:#x}");
+    }
+}
+/// vfork(2): `CLONE_VM`, `CLONE_VFORK` and SIGCHLD.
+#[test]
+fn what_a_vfork_asks_of_clone() {
+    for (raw, is_one) in [
+        (0x4111, true),
+        (0x4100, true),
+        (0x4100 | 10, true),
+        (1 << 32 | 0x4111, true),
+        // Without the one, the parent's memory is a copy, and without the other nobody waits.
+        (0x4011, false),
+        (0x111, false),
+        // A thread. `CLONE_FILES`. `CLONE_CHILD_SETTID`.
+        (0x4111 | 0x1_0000, false),
+        (0x4111 | 0x400, false),
+        (0x4111 | 0x100_0000, false),
+    ] {
+        let flags = CloneFlags::from_any_arg(raw);
+        assert_eq!(flags.is_a_vfork(), is_one, "{raw:#x}");
+        assert!(!flags.is_a_fork(), "{raw:#x}")
     }
 }
 #[test]

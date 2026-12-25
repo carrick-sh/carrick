@@ -5,6 +5,7 @@
 //! |---|---|---|
 //! | make everything that can fail | [`Cx::fork`] | nobody can see the child. Drop it |
 //! | may it be there at all? | [`ForkReady::commit`] asks the personality, which holds its family's lock | as above |
+//! | it has its parent's space, if that lends it | the same call, once nothing can fail | as in the next step |
 //! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
@@ -29,6 +30,8 @@ pub struct ForkReady<'a, S: Sys> {
     child: Ref<Thread<S>>,
     /// Its place in the container.
     place: Vacant<ThreadId, Ref<Process<S>>, S>,
+    /// It has its parent's space, and no copy.
+    borrows: bool,
 }
 /// Both halves of a child that is in its container and will run, for the family that it belongs to.
 ///
@@ -56,9 +59,34 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(AForkTakesFiveMore) {
             self.turns_for_nothing(5)
         }
+        self.child_with(child, goes, change, false)
+    }
+    /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
+    /// on the space.
+    ///
+    /// Whoever commits it then waits for that: [`has_it_back`](Cx::has_it_back). Both are on one stack, so the program can't go on
+    /// beside its child.
+    pub fn lend(
+        &mut self,
+        child: Roles<S>,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+    ) -> Result<ForkReady<'a, S>, NoFork> {
+        self.child_with(child, |_| false, change, true)
+    }
+    fn child_with(
+        &mut self,
+        child: Roles<S>,
+        goes: impl Fn(&Part) -> bool,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs),
+        borrows: bool,
+    ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
-        let space = self.space.duplicate(&mut self.at, &self.me, goes)?;
+        let space = if borrows && !wrong!(ALentSpaceIsACopy) {
+            self.space.share()
+        } else {
+            self.space.duplicate(&mut self.at, &self.me, goes)?
+        };
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
             None
@@ -83,6 +111,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             parent: self.thread(),
             child,
             place,
+            borrows,
         })
     }
 }
@@ -110,6 +139,7 @@ impl<S: Sys> ForkReady<'_, S> {
             parent,
             child,
             place,
+            borrows,
         } = self;
         match look(at) {
             Err(_) if wrong!(RefusalIsIgnored) => {}
@@ -127,6 +157,9 @@ impl<S: Sys> ForkReady<'_, S> {
             #[cfg(carrick_planted)]
             if wrong!(OnlyTheFirstForks) && !census.is_the_first(parent) {
                 return Err(Killed::for_nothing());
+            }
+            if borrows {
+                process.borrows(at, parent)
             }
             census.add(at, place, &child);
             Ok(())

@@ -11,7 +11,11 @@ use carrick_sync::{
     RwMutex, TablesL, Top, Until,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
-use core::{iter, mem, ptr::null};
+use core::{
+    iter, mem,
+    ptr::null,
+    sync::atomic::{AtomicU8, Ordering::Relaxed},
+};
 
 pub struct Space<S: Sys> {
     /// Whoever changes what is mapped, or copies it, has this all the while. So nobody else changes it in between, though
@@ -22,6 +26,8 @@ pub struct Space<S: Sys> {
     /// because they have to live as long as it does.
     root: <S::A as Arch>::Root,
     tables: Locked<Tables<S>, TablesL, S>,
+    /// The whole space's [`Mark`].
+    mark: AtomicU8,
 }
 /// What is mapped where, and the pages there. No two mappings overlap.
 struct Layout<S: Sys> {
@@ -98,7 +104,8 @@ impl Step {
 /// Three addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
 /// nothing here. A copy of the space has the same.
 pub type Notes = Option<[UserVa; 3]>;
-/// What a personality keeps with a mapping. It means nothing here, but two mappings with different ones never become one.
+/// What a personality keeps with a mapping, or with a whole space. It means nothing here, but two mappings with different ones never
+/// become one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mark(pub u8);
 type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
@@ -1009,11 +1016,12 @@ impl<S: Sys> Pooled for Space<S> {
 impl<S: Sys> Space<S> {
     /// An empty one.
     pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
-        Space::with_notes(at, None)
+        Space::with_notes(at, None, Mark::default())
     }
     fn with_notes<H: MaySleep>(
         at: &mut At<'_, H>,
         notes: Notes,
+        Mark(mark): Mark,
     ) -> Result<Ref<Space<S>>, NoMemory> {
         let memory = S::memory();
         let table = memory.frames.take(at)?;
@@ -1026,8 +1034,18 @@ impl<S: Sys> Space<S> {
             layout: RwMutex::new(Layout::new()),
             tables: Locked::new(Tables::new(table)),
             root,
+            mark: AtomicU8::new(mark),
         };
         Ref::new(at, &memory.spaces, space)
+    }
+    /// The space's own mark. A new space has the default one, and a copy has what this one has at that moment. It needs no lock,
+    /// so also somebody may ask who is being killed. Nothing else hangs on it, so it needs no order either.
+    pub fn mark(&self) -> Mark {
+        Mark(self.mark.load(Relaxed))
+    }
+    /// Everybody in the space has this one from now on.
+    pub fn set_mark(&self, Mark(to): Mark) {
+        self.mark.store(to, Relaxed)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks
@@ -1717,7 +1735,12 @@ impl<S: Sys> Space<S> {
         goes: Goes<'_>,
     ) -> Result<Ref<Space<S>>, NoFork> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
-        let new = Space::with_notes(at, notes)?;
+        let mark = if wrong!(ACopyHasTheFirstMark) {
+            Mark::default()
+        } else {
+            self.mark()
+        };
+        let new = Space::with_notes(at, notes, mark)?;
         #[cfg(carrick_planted)]
         if wrong!(AForkFlushesAlone) || wrong!(ForksGoTogether) {
             let theirs = self.share_in_two_holds(at, me, goes)?;

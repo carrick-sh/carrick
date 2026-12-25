@@ -3,12 +3,13 @@ use crate::{
     First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble,
     drain::catch_up,
     drain_here,
+    process::Lent,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{NoMemory, Pooled, Ref, Space, Sys, TouchError, UserRange};
 use carrick_sync::{
-    Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
+    Alert, Alerts, At, AtomPtr, Current, Drain, Gate, Keep, Killed, Law, Level, Locked, MembersL,
     ObjectL, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
@@ -35,6 +36,8 @@ pub struct Thread<S: Sys> {
     /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
     /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
     pub(crate) space: S::Ptr<Space<S>>,
+    /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
+    pub(crate) lent: Gate<Lent, ObjectL, S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -101,6 +104,7 @@ impl<S: Sys> Thread<S> {
             program,
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
+            lent: Gate::new(Lent(false)),
             errand: Errand::new(),
         }
     }

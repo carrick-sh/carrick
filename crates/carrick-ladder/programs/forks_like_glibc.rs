@@ -5,7 +5,8 @@
 //! finds its number in its own memory, and the parent doesn't. What glibc's child does before `main` goes on rests on that word.
 //!
 //! The page leaves open what a bad address does, whether the child sees what `CLONE_PARENT_SETTID` tells its parent, and whether the
-//! word is cleared if nobody else has the memory. Real Linux has answered that.
+//! word is cleared if nobody else has the memory. Real Linux has answered that. With `shared` it asks what is left in memory that both
+//! have.
 
 mod shared;
 use shared::*;
@@ -130,6 +131,8 @@ fn each_flag() {
         }
         say(words, code_of(child));
     }
+}
+fn shared() {
     // In memory that both have, the parent sees what the child has been told, and what is left once it has gone.
     for (words, flags) in [
         (&b"shared, only to be told "[..], CHILD_SETTID),
@@ -208,9 +211,15 @@ fn bad_addresses() {
     say(b"    written there ", changed_where_one_may_only_read());
 }
 
-fn main(_: Start) {
-    as_glibc_does();
-    each_flag();
-    its_parent_is_told();
-    bad_addresses();
+fn main(start: Start) {
+    match start.part {
+        b"" => {
+            as_glibc_does();
+            each_flag();
+            its_parent_is_told();
+            bad_addresses();
+        }
+        b"shared" => shared(),
+        _ => no_such_part(),
+    }
 }

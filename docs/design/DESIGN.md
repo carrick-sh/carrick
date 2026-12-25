@@ -910,7 +910,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Stop if* `files` needs something that only Linux wants.
 
 **Slice 4. Threads.**
-- *Built:* `clone`, futexes, timers, time slices, stealing, `exit_group`, exec beside siblings, vfork.
+- *Built:* `clone`, futexes, timers, time slices, stealing, `exit_group`, exec beside siblings, vfork from one of several threads.
 - *Faked:* `kill` accepts only SIGKILL.
 - *Must pass:* rows 10 to 13 and 18 to 20; S2, S5, S6, S7; S8 with a pipe; S9 without signals; N3, N5, N7, N8.
 - *Measured:* contended locks on the real scheduler, with a Go allocation benchmark.

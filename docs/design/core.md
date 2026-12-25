@@ -329,7 +329,7 @@ let (index, got) = cx.wait_any(&mut set, until)?;
 | Kernel mutex, layout lock | lock state (FIFO) | free, or shared and compatible | the holder |
 | Host reply | the socket, page or pending call | its own state says so | the CPU that drains the reply |
 | Exec draining siblings | `Members` | I am the only member | each `leave` |
-| vfork parent | one flag | the child has let go of the space | the child, giving back its `Loan` |
+| vfork parent | one flag of the thread that made the call | the child has let go of the space | the child, giving back its `Loan` |
 | Host queue full | the slot pool | a slot is free | whoever frees one |
 | Out of memory | the shortage list | enough pages came free | `bury`, on any CPU |
 | **Fork meeting an exit** | — | **There is no such wait.** They share one short spinlock | — |
@@ -693,7 +693,7 @@ A zombie keeps its pid record and its group until it is reaped, so `kill(-pgid)`
 
 The signal check means `kill(-pgid, SIGKILL)` can't miss the child. The sender walks the group under the same lock, so either the child is in the group, or the parent has the signal.
 
-**vfork** puts a `Loan { space, done }` in the child. It can't be dropped, only given back, which opens the parent's gate. The child has two ways to let go of its space, exec and exit. Both return the old space by value, so both must deal with the loan.
+**vfork** puts a `Loan` beside the child's space. It names the thread that made the call. It can't be dropped, only given back, which opens that thread's gate. The child has two ways to let go of its space, exec and exit. Both return the old space by value, so both must deal with the loan.
 
 **Exec:** build the whole new space and a private descriptor table. Then `narrow`. Then, as the only thread: commit the space, move the pid if a sibling had it, reset handlers, close `CLOEXEC` descriptors, `reopen`. One thing can still fail after `narrow`: another *process* that shares the descriptor table grew it meanwhile, and there's no memory to copy the rest. The process then dies, as there's nothing to go back to.
 

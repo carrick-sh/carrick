@@ -182,6 +182,8 @@ carrick_wire::mistakes! {
     /// What a personality keeps with a space, such as where a heap begins and ends, isn't in its copy.
     ACopyHasNoNotes => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
         says "a program's heap begins when the program is loaded"];
+    /// A process that may not leave a core file has a child that may.
+    ACopyHasTheFirstMark => ["carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
     /// Nobody can say of a mapping whether a page of it has ever been touched.
     ATouchLeavesNoTrace => ["carrick-ladder rows::alike_neighbours_are_one" says "one that is in use",
         "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];

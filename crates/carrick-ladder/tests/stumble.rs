@@ -474,8 +474,10 @@ enum Came {
 /// ends, whichever call that is.
 fn without_memory(call: Call) -> &'static [Came] {
     match call {
-        // ENOMEM is in the manuals: clone(2), poll(2).
-        Call::Clone | Call::Fork | Call::Execve | Call::Poll | Call::Ppoll => &[Came::Refused],
+        // ENOMEM is in the manuals: clone(2), poll(2). `vfork` is a `clone`.
+        Call::Clone | Call::Fork | Call::Vfork | Call::Execve | Call::Poll | Call::Ppoll => {
+            &[Came::Refused]
+        }
         // dup(2) has it too. For `fcntl` and `pipe2` the manuals don't, but a new number takes the same memory there. All of
         // them get that first, and then the program's own mistakes come before a lack of it. So a call that
         // fails anyway, or that copies a number over itself, says what it always says.
@@ -575,7 +577,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 71] = [
+const AFTER: [(&str, &[End]); 74] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -636,9 +638,12 @@ const AFTER: [(&str, &[End]); 71] = [
     ("subshell", &[exits(0), exits(1)]),
     // They say how each child has ended, or what a call has answered, and go on.
     ("clocks", &[exits(0), exits(1)]),
+    ("forks_like_glibc", &[exits(0), exits(1)]),
     ("kill", &[exits(0), exits(1)]),
     ("futex_wake", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
+    ("onememory", &[exits(0), exits(1)]),
+    ("vforks", &[exits(0), exits(1)]),
     ("openat", &[exits(0), exits(1)]),
     // They say how each child has ended, and go on. With an argument the last thing is always 5.
     ("kills", &[exits(0), exits(1)]),
@@ -713,8 +718,9 @@ impl Ran {
             Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
                 Came::NotStarted
             }
-            Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
-            Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
+            // A child writes its own number before its program begins, and needs a copy of that page: `CLONE_CHILD_SETTID`.
+            Doing::Begins | Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Begins | Doing::Fault | Doing::Call(_) if was_ended => Came::EndedBefore,
             Doing::Call(number) => {
                 let answers = came == [same(Noted::Answered)];
                 let mut may = without_memory(call(number)).iter().copied();

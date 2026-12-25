@@ -113,6 +113,15 @@ impl<S: Sys> Its<S> {
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
+    /// As `vfork` asks.
+    pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
+        let child = self.member.expects(&mut cx.at, Some(Signal::SIGCHLD));
+        let child = child.ok().expect("there is memory");
+        let roles = self.kin.roles(&mut cx.at, child.member().clone(), program);
+        let ready = cx.lend(roles.expect("there is memory"), |_| ()).ok();
+        let ready = ready.expect("there is memory");
+        Ready { ready, child }
+    }
     pub fn commit(&self, at: &mut At<'_, Top>, child: Ready<'_, S>) -> Result<Pid, NotNow> {
         let Ready { ready, child } = child;
         self.member.commit(at, ready, child)
