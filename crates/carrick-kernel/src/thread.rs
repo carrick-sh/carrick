@@ -1,12 +1,13 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     First, Kernel, Kill, Launch, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    process::Lent,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
-use carrick_mem::{NoMemory, Pooled, Ref, Space, Sys, TouchError, UserRange};
+use carrick_mem::{NoMemory, Note, Pooled, Ref, Space, Sys, TouchError, UserRange};
 use carrick_sync::{
-    Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Keep, Killed, Law, Level, Locked,
+    Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
@@ -33,10 +34,14 @@ pub struct Thread<S: Sys> {
     /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
     /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
     pub(crate) space: S::Ptr<Space<S>>,
+    /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
+    pub(crate) lent: Gate<Lent, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
     pub(crate) wants_memory: S::U64,
     /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
     pub(crate) has_fault: S::U64,
+    /// Whether its program ends because it was refused a page.
+    pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -86,11 +91,13 @@ impl<S: Sys> Law for NotYet<S> {
 }
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
+        // The model needs this first: its `unused_stack` says why.
+        let stack = (self.kernel.sched.unused_stack)(self.seat());
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
         );
-        if let Some(stack) = (self.kernel.sched.unused_stack)(self.seat())
+        if let Some(stack) = stack
             && !wrong!(UnusedStackIsLost)
         {
             S::memory().stacks.give(at, stack)
@@ -112,8 +119,10 @@ impl<S: Sys> Thread<S> {
             program,
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
+            lent: Gate::new(Lent(false)),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
+            note: Note::default(),
             errand: Errand::new(),
         }
     }
@@ -385,7 +394,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             );
             S::memory().frames.check_all_is_back();
             check(
-                !self.space.is_ending(),
+                !self.thread.note.is_here(),
                 "PAGE: a program goes on, and it was refused a page",
             );
             trace::<S>(Event::EnterUser, self.regs.pc(), 0);
@@ -502,7 +511,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
         space.leave(thread, &mut at);
-        program.process.last_out(at, thread.id());
+        program.process.last_out(at, thread);
     }
 }
 

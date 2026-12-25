@@ -10,6 +10,7 @@ use carrick_linux_abi::Status;
 use carrick_wire::wrong;
 use std::{
     ffi::CString,
+    fmt::Display,
     thread,
     time::{Duration, Instant},
 };
@@ -28,28 +29,33 @@ pub fn watched(machine: Machine) -> Machine {
 /// Until something is so that the kernel tells nobody, such as that every CPU sleeps. A test looks into the machine's memory for that.
 ///
 /// If the machine stops meanwhile, this hears of it at once. It never says that something hasn't come, if there's nobody left whom
-/// it could come from: the error is what the kernel has said (#5006). A machine that goes on for longer than `limit` is ended here,
-/// and the error says how it stood.
-pub fn until(
+/// it could come from: the error is what the kernel has said (#5006). `is_late` says for how long or since when the machine has gone on
+/// for nothing, once that is too much: [`within`], or a [`GetsOn`](crate::gets_on::GetsOn). Then it is ended here, and the error
+/// says how it stood.
+pub fn until<Late: Display>(
     machine: &Machine,
-    limit: Duration,
+    mut is_late: impl FnMut() -> Option<Late>,
     mut ready: impl FnMut() -> bool,
 ) -> Result<(), String> {
-    let since = Instant::now();
     while !ready() {
-        let is_late = since.elapsed() > limit;
-        if (is_late || !wrong!(NobodyLooksWhetherItRuns))
+        let late = is_late();
+        if (late.is_some() || !wrong!(NobodyLooksWhetherItRuns))
             && let Some(why) = machine.over_by_now()
         {
             return Err(last_words(why));
         }
-        if is_late {
+        if let Some(late) = late {
             let why = last_words(machine.give_up());
-            return Err(format!("nothing came in {limit:?}, and {why}"));
+            return Err(format!("the machine still ran {late}. {why}"));
         }
         thread::yield_now()
     }
     Ok(())
+}
+/// For [`until`]: from now on it may take so long.
+pub fn within(limit: Duration) -> impl FnMut() -> Option<String> {
+    let since = Instant::now();
+    move || (since.elapsed() > limit).then(|| format!("after {limit:?}"))
 }
 /// What a machine says that is no good any more: the kernel's own words, if there are any.
 pub fn last_words(why: Error) -> String {

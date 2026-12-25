@@ -1,0 +1,36 @@
+# Which planted mistakes does our own arm64 CPU miss? Only a Mac notices those (#4682). It runs on the commit
+# that somebody names. Once the list on `main` is whole, it runs each night there too (#4994). It runs the code of that commit, so it has no secrets and no cache.
+name: soft-mistakes
+run-name: "soft arm64 mistakes at ${{ inputs.commit || github.sha }}"
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit to try, with all its 40 digits
+        required: true
+        type: string
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  soft-mistakes:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
+    steps:
+      # Never write an input into a command itself: a shell would read it.
+      - run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "this is no commit with all its 40 digits: $COMMIT" >&2; exit 1; }
+        env:
+          COMMIT: ${{ inputs.commit || github.sha }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/mistakes.sh soft-arm64 ${{ matrix.part }}

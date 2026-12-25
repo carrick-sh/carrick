@@ -10,7 +10,7 @@ use carrick_arch::{KernelStack, PAGE};
 use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel, build_kernel_as};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    run::{until, watched},
+    run::{until, watched, within},
     toy::{MARK, TOY},
 };
 use carrick_wire::{Cursor, bytes_of, index};
@@ -80,7 +80,7 @@ fn whoever_waits_hears_that_the_machine_has_stopped() {
             }
             false
         };
-        let heard = until(&machine, Duration::from_secs(4), never);
+        let heard = until(&machine, within(Duration::from_secs(4)), never);
         let took = stopped.expect("it has looked").elapsed();
         let says = "the kernel gives up: STACK: a thread used more than 12 KiB of its stack: ";
         let why = heard.expect_err("nobody can say that it has come");

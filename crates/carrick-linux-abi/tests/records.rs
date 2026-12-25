@@ -99,14 +99,14 @@ fn length<T, Field>(_: fn(&T) -> &Field) -> usize {
 }
 /// Where the `libc` crate has a field, how long it is there, and what we have put into it.
 macro_rules! places {
-    ($libc:ty, $ours:expr, { $($field:ident = $value:expr,)+ }) => {{
+    ($libc:ty, $ours:expr, { $($($field:ident).+ = $value:expr,)+ }) => {{
         let ours = $ours;
         let bytes = bytes_of(&ours);
         assert_eq!(bytes.len(), size_of::<$libc>(), stringify!($libc));
         let mut rest = bytes.to_vec();
         $(
-            let at = offset_of!($libc, $field);
-            let len = length(|record: &$libc| &record.$field);
+            let at = offset_of!($libc, $($field).+);
+            let len = length(|record: &$libc| &record.$($field).+);
             let mut from = Cursor::starting(bytes, at).unwrap();
             let there: u64 = match len {
                 2 => from.take::<u16>().unwrap().into(),
@@ -114,7 +114,7 @@ macro_rules! places {
                 8 => from.take().unwrap(),
                 len => panic!("{len} bytes"),
             };
-            assert_eq!(there, $value, "{} at {at}", stringify!($field));
+            assert_eq!(there, $value, "{} at {at}", stringify!($($field).+));
             rest[at..at + len].fill(0);
         )+
         assert!(rest.iter().all(|byte| *byte == 0), "something else is there: {rest:?}");
@@ -166,6 +166,85 @@ fn each_field_is_where_the_libc_crate_has_it() {
     let mut info = [0u8; size_of::<SigInfo>()];
     Writer::new(&mut info[at..]).put(&what).unwrap();
     places!(libc::siginfo_t, info, { si_signo = 17, si_errno = 0, si_code = 2, });
+}
+
+/// `STATX_BASIC_STATS`
+const BASIC: u32 = 0x7ff;
+/// What `stat` says too, and 0 for all the rest.
+#[test]
+fn statx_says_the_same_in_another_shape() {
+    places!(libc::statx, Statx::from(info()), {
+        stx_mask = BASIC.into(), stx_dev_major = 0, stx_dev_minor = 1, stx_ino = 2, stx_mode = 3,
+        stx_nlink = 4, stx_uid = 5, stx_gid = 6, stx_rdev_major = 0, stx_rdev_minor = 7, stx_size = 8,
+        stx_blksize = 9, stx_blocks = 10, stx_atime.tv_sec = 11, stx_atime.tv_nsec = 12,
+        stx_mtime.tv_sec = 13, stx_mtime.tv_nsec = 14, stx_ctime.tv_sec = 15, stx_ctime.tv_nsec = 16,
+    });
+}
+/// A name in a folder, and each part of what is before it.
+#[test]
+fn a_folders_entry_is_linuxs() {
+    let folder = File::open(env!("CARGO_MANIFEST_DIR")).expect("our own");
+    let mut room = [0u64; 512];
+    let len = ask(
+        host::SYS_GETDENTS64,
+        [folder.as_raw_fd() as u64, place(&mut room), 4096],
+    );
+    let all = bytes_of(&room);
+    let mut rest = &all[..len.expect("a list") as usize];
+    let mut kinds = Vec::new();
+    while !rest.is_empty() {
+        let at = |at| Cursor::starting(rest, at).expect("a whole entry");
+        let (inode, next): (Inode, u64) = (at(0).take().unwrap(), at(8).take().unwrap());
+        let (len, kind): (u16, u8) = (at(16).take().unwrap(), at(18).take().unwrap());
+        let name = CStr::from_bytes_until_nul(&rest[19..])
+            .expect("a name")
+            .count_bytes();
+        assert_eq!(EntryHead::whole(name), len.into(), "for a name of {name}");
+        let kind = match kind {
+            libc::DT_DIR => FileKind::Folder,
+            libc::DT_REG => FileKind::File,
+            other => panic!("what is of kind {other}?"),
+        };
+        let next = Position::new(next).expect("a place");
+        let ours = EntryHead::new(inode, next, name, kind).expect("a short name");
+        assert_eq!(bytes_of(&ours), &rest[..size_of::<EntryHead>()]);
+        kinds.push(kind);
+        rest = &rest[usize::from(len)..]
+    }
+    assert!(kinds.contains(&FileKind::File) && kinds.contains(&FileKind::Folder));
+}
+/// In a mode, and in a list of a folder. Whatever else a mode says is no kind.
+#[test]
+fn each_kind_is_linuxs() {
+    let all = [
+        (libc::S_IFIFO, libc::DT_FIFO, FileKind::Pipe),
+        (libc::S_IFCHR, libc::DT_CHR, FileKind::Characters),
+        (libc::S_IFDIR, libc::DT_DIR, FileKind::Folder),
+        (libc::S_IFBLK, libc::DT_BLK, FileKind::Blocks),
+        (libc::S_IFREG, libc::DT_REG, FileKind::File),
+        (libc::S_IFLNK, libc::DT_LNK, FileKind::Link),
+    ];
+    for bits in 0..16 {
+        let mode = bits << 12;
+        let is = all.iter().find(|(linux, ..)| *linux == mode);
+        let is = is.map(|(.., kind)| *kind);
+        for rights in [0, 0o644, 0o7777] {
+            assert_eq!(Mode(mode | rights).kind(), is, "{mode:#o} with {rights:o}");
+            let more = [1 << 16, 1 << 31].map(|more| Mode(mode | rights | more).kind());
+            assert_eq!(more, [None; 2], "{mode:#o} and more than a mode")
+        }
+    }
+    for (_, linux, kind) in all {
+        let head = EntryHead::new(Inode(1), Position::START, 1, kind).expect("a short name");
+        assert_eq!(bytes_of(&head)[18], linux, "{kind:?} in a list");
+    }
+}
+#[test]
+fn a_device_without_hardware_has_a_number_of_its_own() {
+    for nr in [0, 1, 0xff, 0x100, 0x101, 0xf_ffff] {
+        let Device(ours) = Device::unnamed(nr);
+        assert_eq!(ours, libc::makedev(0, nr as u32), "{nr:#x}");
+    }
 }
 
 /// The `libc` crate hasn't got the first one. What it says is a setting of the machine: hwclock(8).
@@ -233,6 +312,27 @@ fn a_files_record_is_linuxs() {
         let fd = file.as_raw_fd() as u64;
         let stat: <Host as Cpu>::Stat = whole(|to| ask(host::SYS_FSTAT, [fd, to]));
         assert_eq!(bytes_of(&stat), bytes_of(&<Host as Cpu>::Stat::from(ours)));
+
+        let (empty, flags) = (at(&0_u8), libc::AT_EMPTY_PATH as u64);
+        let (theirs, _) = writes(|to| ask(host::SYS_STATX, [fd, empty, flags, BASIC.into(), to]));
+        let filled: u32 = Cursor::new(&theirs).take().unwrap();
+        // On some file systems that don't write down when a file was read (`noatime`), Linux leaves that one out.
+        assert_eq!((filled | libc::STATX_ATIME) & BASIC, BASIC);
+        // It says more than we do: which of the fields it has filled, attributes, and when the file was made. And behind the
+        // device is what we leave out, such as the number of the mount.
+        const END: usize = offset_of!(libc::statx, stx_dev_minor) + 4;
+        const MORE: [Range<usize>; 4] = [
+            0..4,
+            offset_of!(libc::statx, stx_attributes)..offset_of!(libc::statx, stx_nlink),
+            offset_of!(libc::statx, stx_attributes_mask)..offset_of!(libc::statx, stx_atime),
+            offset_of!(libc::statx, stx_btime)..offset_of!(libc::statx, stx_ctime),
+        ];
+        let same = [&theirs, bytes_of(&Statx::from(ours))].map(|all| {
+            let mut all = all[..END].to_vec();
+            MORE.into_iter().for_each(|more| all[more].fill(0));
+            all
+        });
+        assert_eq!(same[0], same[1], "statx");
         kinds.push(linux.mode() & libc::S_IFMT);
     }
     use libc::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG};

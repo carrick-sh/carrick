@@ -73,6 +73,19 @@ fn it_goes_on_with_a_run_that_somebody_else_has_started() {
     assert_eq!(ran.wrote("taken"), "the log of x86-64\nthe log of arm64\n");
 }
 
+/// Whoever has asked somebody else to start one doesn't know its number.
+#[test]
+fn it_finds_the_run_about_this_commit() {
+    let ran = Ran::ask(&["--run"], "");
+    assert!(ran.is_well, "{}", ran.said);
+    let asked = ran.wrote("asked");
+    assert!(!asked.contains("workflow run"), "it started another");
+    let ours = format!("last) == \"{HERE}\")] | .[0].id // empty");
+    let searches = asked.lines().filter(|line| line.contains(&ours));
+    assert_eq!(searches.count(), 2, "it wasn't there at first: {asked}");
+    assert_eq!(ran.wrote("taken"), "the log of x86-64\nthe log of arm64\n");
+}
+
 /// The records of another commit may be of other programs, or of ours run in another way.
 #[test]
 fn a_run_about_another_commit_is_refused() {
@@ -124,6 +137,7 @@ fn whatever_stops_it_says_what_to_do() {
         (&["openat", "rename"], "never answers", "--run 777"),
         (&["opneat"], "", "nobody has that one"),
         (&["--run", "x"], "", "no number of a run"),
+        (&["--run"], "nobody asked", "tells of no run about"),
         (&["--runs"], "", "what is --runs?"),
         (&[], "", "which programs?"),
     ] {

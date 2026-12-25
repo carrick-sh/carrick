@@ -38,6 +38,8 @@ calls! {
     Clone,
     /// Only x86-64 has it.
     Fork,
+    /// Only x86-64 has it.
+    Vfork,
     Execve,
     Wait4,
     Waitid,
@@ -191,6 +193,7 @@ pub mod x86_64 {
         SYS_GETPID = 39 => Getpid,
         SYS_CLONE = 56 => Clone,
         SYS_FORK = 57 => Fork,
+        SYS_VFORK = 58 => Vfork,
         SYS_EXECVE = 59 => Execve,
         SYS_EXIT = 60 => Exit,
         SYS_WAIT4 = 61 => Wait4,
