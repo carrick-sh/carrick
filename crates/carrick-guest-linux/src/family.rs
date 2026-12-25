@@ -614,6 +614,15 @@ impl<S: Sys> Known<S> {
     }
 }
 
+/// What a process says about itself that counts when somebody ends.
+#[derive(Clone, Copy)]
+enum Says {
+    /// Whether it wants orphans.
+    Orphans(Orphans),
+    /// What it wants to hear when its parent ends.
+    ItsParent(AtItsParentsEnd),
+}
+
 /// The children of a process that has ended go to its heir, dead or alive, in the order in which they had come. If there is none any more,
 /// nobody will ever wait for them.
 ///
@@ -1116,28 +1125,30 @@ impl<S: Sys> Member<S> {
     }
     /// Whether orphans from below come here from now on: PR_SET_CHILD_SUBREAPER(2const).
     pub(crate) fn gets_orphans(&self, at: &mut At<'_, Top>, orphans: Orphans) {
-        self.says(
-            at,
-            |itself| itself.orphans = orphans,
-            wrong!(WantsOrphansHalfway),
-        )
+        self.says(at, Says::Orphans(orphans))
     }
     /// It wants this signal when its parent ends: PR_SET_PDEATHSIG(2const). If that has ended already, nobody sends it one.
     pub(crate) fn hears_of_its_parent(&self, at: &mut At<'_, Top>, signal: AtItsParentsEnd) {
-        let says = |itself: &mut Itself| itself.at_its_parents_end = signal;
-        self.says(at, says, wrong!(WantsASignalHalfway))
+        self.says(at, Says::ItsParent(signal))
     }
     /// It says something about itself that counts when somebody ends.
     ///
     /// On real Linux whoever ends leaves its children in one step. Here it may be in the middle of that. It has chosen by who wanted them at
     /// first, and some of them have had their signal. So this helps it to its end, and comes after it.
-    fn says(&self, at: &mut At<'_, Top>, mut what: impl FnMut(&mut Itself), halfway: bool) {
+    fn says(&self, at: &mut At<'_, Top>, what: Says) {
+        let halfway = match what {
+            Says::Orphans(_) => wrong!(WantsOrphansHalfway),
+            Says::ItsParent(_) => wrong!(WantsASignalHalfway),
+        };
         loop {
             let hold = (self.family.known).with(at, |known, at| {
                 if known.leaving.is_some() && !halfway {
                     return Some(known.goes_on(at, self));
                 }
-                self.about.itself(at, &mut what);
+                self.about.itself(at, |itself| match what {
+                    Says::Orphans(orphans) => itself.orphans = orphans,
+                    Says::ItsParent(signal) => itself.at_its_parents_end = signal,
+                });
                 None
             });
             if hold.is_none() {
