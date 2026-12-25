@@ -146,6 +146,16 @@ pub struct Ring {
     slots: [AtomicU32; SLOTS],
 }
 impl Ring {
+    /// How many have been sent, and nobody has taken them yet. Only to show it to somebody: it may have changed already.
+    ///
+    /// Bare: a count of numbers in the ring.
+    pub fn waiting(&self) -> u32 {
+        if wrong!(NothingLiesInARing) {
+            return 0;
+        }
+        let head = self.head.load(Relaxed);
+        self.tail.load(Relaxed).wrapping_sub(head)
+    }
     fn ends(&self) -> Ends<'_, AtomicU32> {
         Ends {
             tail: &self.tail,

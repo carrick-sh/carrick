@@ -13,6 +13,14 @@ use std::ffi::CString;
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
 
+/// The test that runs [`alone`](carrick_bare::alone) waits for this machine from now on, and that is a step. If it never ends, it says
+/// what everybody waited for.
+pub fn watched(machine: Machine) -> Machine {
+    let watched = machine.watched();
+    carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
+    carrick_bare::step();
+    machine
+}
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
 }

@@ -94,9 +94,9 @@ impl Step {
         self.from.pages == Pages(SLOTS) && !wrong!(AnEvenMoveGoesPageByPage)
     }
 }
-/// Two addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
+/// Three addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
 /// nothing here. A copy of the space has the same.
-pub type Notes = Option<[UserVa; 2]>;
+pub type Notes = Option<[UserVa; 3]>;
 /// What a personality keeps with a mapping. It means nothing here, but two mappings with different ones never become one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mark(pub u8);
@@ -720,6 +720,14 @@ impl<S: Sys> Front<S> {
     /// The first block that is there, from this one on.
     fn block_from(&self, nr: BlockNr) -> Option<BlockNr> {
         self.blocks.starting_at(&nr).map(|(nr, _)| *nr)
+    }
+    /// The first page that is there, from the start of this range on.
+    fn lowest(&self, range: VaRange) -> Option<UserVa> {
+        let mut turns = Turns(Some(range), SLOTS);
+        let is_there = |va: &UserVa| self.slot(*va).frame().is_some();
+        iter::from_fn(|| turns.next(self))
+            .flat_map(each_page)
+            .find(is_there)
     }
     fn add(&mut self, nr: BlockNr, room: BlockRoom<S>, list: List<S>) {
         let block = Block {
@@ -2292,6 +2300,19 @@ impl<S: Sys> Mappings<'_, S> {
             let mut all = layout.each().map(|(start, mapping)| mapping.part(start));
             all.find(|part| like(part))
         })
+    }
+    /// The lowest page of `range` that the space has: somebody has touched it, or had before a fork. It looks at each page below
+    /// that, but not where nobody has touched any of 2 MiB.
+    pub fn lowest_page(
+        &self,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+        range: VaRange,
+    ) -> Option<UserVa> {
+        let space = self.space;
+        space
+            .layout
+            .read(at, me, |layout, _| layout.front.lowest(range))
     }
     /// Whatever was in `range` is gone, and this is there. It takes addresses, and no memory for pages: each comes with its
     /// first touch, and is all zeros.

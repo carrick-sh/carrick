@@ -22,6 +22,8 @@ carrick_wire::mistakes! {
     /// Its files are closed, but what that leaves behind waits until its parent has heard.
     ClosesAfterTheStatus => ["carrick-ladder a_childs_output_closes_beside_its_parent"
         says "is still open for the host"];
+    /// A child has ended, and its parent still hears where its robust list was.
+    TheDeadKeepTheirList => ["carrick-ladder a_call_about_a_relative_finds_it" says "how the parent ended"];
     /// A process ends with very many open files, and its CPU hears nothing until all are closed.
     AnEndNeverPauses => ["carrick-ladder an_end_with_many_files_looks_at_the_clock"
         says "the parent goes on before the sleeper"];
