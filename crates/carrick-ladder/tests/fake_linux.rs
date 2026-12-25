@@ -24,6 +24,9 @@ use carrick_linux_abi::{
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
+#[path = "fake_linux/vfork.rs"]
+mod vfork;
+
 use std::{
     hint::spin_loop,
     mem,
@@ -157,6 +160,7 @@ const RT_SIGPENDING: u64 = 127;
 const DUP: u64 = 32;
 const GETPID: u64 = 39;
 const CLONE: u64 = 56;
+const VFORK: [u64; 3] = [58, 0, 0];
 const EXECVE: u64 = 59;
 const WAIT4: u64 = 61;
 const GETRANDOM: u64 = 318;
@@ -302,6 +306,11 @@ impl Family {
     }
     fn forks(&mut self, child: Begin, number: u32) {
         self.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+        self.back(child, number)
+    }
+    /// It lends its memory to this child, and goes on here once the child, which has this number, has let go of the memory.
+    fn lends(&mut self, call: [u64; 3], child: Begin, number: u32) {
+        self.0.push(Step::Call(call));
         self.back(child, number)
     }
     /// It waits for this one, or for [`ANY`], and has to get that number.
@@ -2498,6 +2507,8 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// half. That part grows by one for each mapping, and by two for each 2 MiB in which the program has touched a page.
 /// Nobody has touched [`OWN`] yet: with that page there would be two more.
 const PLACES: u32 = 30;
+/// `vfork` copies no mapping and no page table.
+const PLACES_OF_A_VFORK: u32 = 20;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -2612,9 +2623,14 @@ impl ShortThread {
             self.fails_at(cx, imm)
         });
         all.give_back(&mut cx.at);
+        let want = if cx.regs().call[1] == SIGCHLD {
+            PLACES
+        } else {
+            PLACES_OF_A_VFORK
+        };
         assert_eq!(
             places,
-            (1 << PLACES) - 1,
+            (1 << want) - 1,
             "a fork finds no memory at these places: {places:b}"
         )
     }
@@ -3001,7 +3017,11 @@ fn promises_are_kept_as_a_list_says() {
                 14 | 15 => {
                     all.asks([CLONE, SIGCHLD, 0], Errno::ENOMEM.into());
                     refused[2] += 1;
-                    said.push("no fork".into())
+                    // But there may be a child in this memory: nobody promises more for that.
+                    number += 1;
+                    all.lends(VFORK, child, number);
+                    all.waits_for_one_that(number, (CHILD << 8).into());
+                    said.push("no fork, but a vfork".into())
                 }
                 _ => {}
             }

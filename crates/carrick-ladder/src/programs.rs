@@ -317,11 +317,13 @@ pub const MANUALS: &[Spec] = &[
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
+    linux("onememory"),
     linux("prlimit64"),
     linux("robust_list"),
     linux("rt_sigaction"),
     linux("rt_sigprocmask"),
     linux("sigaltstack"),
+    linux("vforks"),
     linux("wait4"),
 ];
 
@@ -697,6 +699,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case::plain("onememory"),
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",
@@ -717,6 +720,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("rt_sigaction"),
     Case::plain("rt_sigprocmask"),
     Case::plain("sigaltstack"),
+    Case::plain("vforks"),
     Case::plain("wait4"),
     Case {
         name: "wait4-clones",
