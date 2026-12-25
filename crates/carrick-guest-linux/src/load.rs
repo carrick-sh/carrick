@@ -274,8 +274,9 @@ pub(crate) fn will_have(stack: &FirstStack<'_>) -> Result<Counted, StartError> {
     all.adds(its, rights, a_stack(Promise::Waived));
     Ok(all)
 }
-/// On Linux a program's first stack has a page for each that its strings are in, and 32 below them. That is so whatever else it
-/// finds there *(record: `prlimit64-memory`)*.
+/// On Linux a program's first stack has a page for each that its strings are in, and 32 below them *(record: `prlimit64-memory`)*. The
+/// pointers to its strings lie there, 8 bytes for each, however short the string is. If they need more than those 32, the stack has as many
+/// as it needs. (Asked on Linux 6.12. It begins at a random place there, which is a page more or less, so that is no record.)
 fn begins_at(range: VaRange, stack: &FirstStack<'_>) -> UserVa {
     const BELOW: usize = 32;
     let strings = if wrong!(LongStringsAreOnePage) {
@@ -283,7 +284,12 @@ fn begins_at(range: VaRange, stack: &FirstStack<'_>) -> UserVa {
     } else {
         stack.strings().div_ceil(PAGE)
     };
-    let pages = Pages(strings.saturating_add(BELOW));
+    let needs = if wrong!(PointersTakeNoPages) {
+        0
+    } else {
+        stack.len().div_ceil(PAGE)
+    };
+    let pages = Pages(strings.saturating_add(BELOW).max(needs));
     let begins = UserVa::new(range.end().saturating_sub(pages.bytes()));
     begins.map_or(range.start, |begins| begins.max(range.start))
 }

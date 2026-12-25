@@ -23,7 +23,9 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, StartError};
+use carrick_wire::{
+    Count, End, HostError, How, News, PersonalityName, Request, StartError, bytes_of,
+};
 use std::{
     hint::spin_loop,
     mem,
@@ -3205,71 +3207,89 @@ fn a_new_program_has_its_own_heap() {
         stop(host)
     })
 }
-/// Of a new program count its code, what it may write to, and 33 pages of its stack. If its process may
-/// not have that much, `execve` is ENOMEM, and the old program goes on. On Linux the old one has gone by then, so SIGSEGV ends the
-/// process: docs/linux.md. What counts besides, `prlimit64 memory` asks.
+/// Of a new program count its code, what it may write to, and its stack: 33 pages if there is little on it, and all that is in use if its
+/// arguments need more. If its process may not have that much, `execve` is ENOMEM, and the old program goes on. On Linux the old one has
+/// gone by then, so SIGSEGV ends the process: docs/linux.md. What counts besides, `prlimit64 memory` asks.
 #[test]
 fn a_new_program_fits_into_its_limits() {
     const PAGES: u64 = PAGE as u64;
     /// `file` gives it these pages to write to, and one for its code.
     const DATA: u64 = 1 + (MOST as u64).div_ceil(PAGES) + 1;
-    const ALL: u64 = 1 + DATA + 33;
     const NEW_ONE: u64 = OWN + 16;
     const ANYTHING: u64 = u64::MAX;
-    // The new program has the old one's limits. So it knows that it didn't start before they were large enough.
-    let mut other = Family::new();
-    let begins = other.here();
-    for (what, most) in [(Resource::AddressSpace, ALL), (Resource::Data, DATA)] {
-        other.does(limit(what.number(), 0, GIVES));
-        other.finds(&[most * PAGES, ANYTHING])
-    }
-    // What was counted from its file is what it has: there is no page left, and with one more there is just that one.
-    let place = [1 << 28, PAGE as u32];
-    let [read, write] = [1, 3];
-    other.maps(place, read, 0, false);
-    let one_more = |other: &mut Family, what: Resource, most: u64| {
-        other.puts(&[(most + 1) * PAGES, ANYTHING]);
-        other.does(limit(what.number(), TAKES, 0))
-    };
-    one_more(&mut other, Resource::AddressSpace, ALL);
-    other.maps(place, write, 0, false);
-    other.maps(place, read, 0, true);
-    one_more(&mut other, Resource::Data, DATA);
-    other.maps(place, write, 0, true);
-    other.ends();
-    let other = file(&[], &other.0, begins.0);
-
-    let mut all = Family::new();
-    let begins = all.here();
-    all.0.push(Step::Store(NEW_ONE + 8, ANYTHING));
-    let may_have = |all: &mut Family, addresses: u64, data: u64| {
-        for (what, most) in [(Resource::AddressSpace, addresses), (Resource::Data, data)] {
-            all.0.push(Step::Store(NEW_ONE, most));
-            let new = u32::try_from(NEW_ONE).expect("half a register");
-            all.does(limit(what.number(), new, 0))
+    /// Empty ones. Their zeros take 8 pages and the pointers 64. What else there is on a stack fits into one more.
+    const MANY: usize = 32 << 10;
+    /// The list of arguments comes behind it.
+    const PATH: &[u8] = b"/other\0\0";
+    const LIST: u64 = FAR + PATH.len() as u64;
+    let calls = |arguments: usize, stack: u64| {
+        let all_of_it = 1 + DATA + stack;
+        // The new program has the old one's limits. So it knows that it didn't start before they were large enough.
+        let mut other = Family::new();
+        let begins = other.here();
+        for (what, most) in [(Resource::AddressSpace, all_of_it), (Resource::Data, DATA)] {
+            other.does(limit(what.number(), 0, GIVES));
+            other.finds(&[most * PAGES, ANYTHING])
         }
+        // What was counted from its file is what it has: there is no page left, and with one more there is just that one.
+        let place = [1 << 28, PAGE as u32];
+        let [read, write] = [1, 3];
+        other.maps(place, read, 0, false);
+        let one_more = |other: &mut Family, what: Resource, most: u64| {
+            other.puts(&[(most + 1) * PAGES, ANYTHING]);
+            other.does(limit(what.number(), TAKES, 0))
+        };
+        one_more(&mut other, Resource::AddressSpace, all_of_it);
+        other.maps(place, write, 0, false);
+        other.maps(place, read, 0, true);
+        one_more(&mut other, Resource::Data, DATA);
+        other.maps(place, write, 0, true);
+        other.ends();
+        let other = file(&[], &other.0, begins.0);
+
+        let mut all = Family::new();
+        let begins = all.here();
+        all.0.push(Step::Store(NEW_ONE + 8, ANYTHING));
+        let may_have = |all: &mut Family, addresses: u64, data: u64| {
+            for (what, most) in [(Resource::AddressSpace, addresses), (Resource::Data, data)] {
+                all.0.push(Step::Store(NEW_ONE, most));
+                let new = u32::try_from(NEW_ONE).expect("half a register");
+                all.does(limit(what.number(), new, 0))
+            }
+        };
+        for (addresses, data) in [
+            (all_of_it * PAGES - 1, ANYTHING),
+            (ANYTHING, DATA * PAGES - 1),
+        ] {
+            may_have(&mut all, addresses, data);
+            all.asks([EXECVE, FAR, LIST], Errno::ENOMEM.into())
+        }
+        may_have(&mut all, all_of_it * PAGES, DATA * PAGES);
+        all.asks([EXECVE, FAR, LIST], ().into());
+        // The path, and then a pointer to its zero for each argument.
+        let zero = FAR + PATH.len() as u64 - 1;
+        let far = [PATH, &bytes_of(&zero).repeat(arguments), bytes_of(&0_u64)].concat();
+        let first = file(&far, &all.0, begins.0);
+        let files = [
+            File::unnamed(&first),
+            File {
+                path: c"/other",
+                ..File::unnamed(&other)
+            },
+        ];
+        linux_files(Features::default(), &files)
     };
-    for (addresses, data) in [(ALL * PAGES - 1, ANYTHING), (ANYTHING, DATA * PAGES - 1)] {
-        may_have(&mut all, addresses, data);
-        all.asks([EXECVE, FAR, 0], Errno::ENOMEM.into())
-    }
-    may_have(&mut all, ALL * PAGES, DATA * PAGES);
-    all.asks([EXECVE, FAR, 0], ().into());
-    let first = file(b"/other\0", &all.0, begins.0);
-    let files = [
-        File::unnamed(&first),
-        File {
-            path: c"/other",
-            ..File::unnamed(&other)
-        },
-    ];
-    let payload = linux_files(Features::default(), &files);
     alone("a_new_program_fits_into_its_limits", || {
         let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
-        slow.serve(&mut host, |_, _| ());
-        let last = slow.news.last();
-        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        for (ran, (arguments, stack)) in (1..).zip([(0, 33), (MANY, 73)]) {
+            launch_as(&mut host, LINUX, ran, [0; 3], &calls(arguments, stack));
+            slow.serve(&mut host, |_, _| ());
+            let (last, well) = (slow.news.last(), Some(&(ran, EXITED)));
+            assert_eq!(
+                last, well,
+                "how the new program ended, with {arguments} arguments"
+            );
+        }
         stop(host)
     })
 }

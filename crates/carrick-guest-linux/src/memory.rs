@@ -721,7 +721,8 @@ fn and_all_below<S: Sys>(
 ) -> Result<VaRange, Errno> {
     let its = |part: &Part| part.range.end() > range.start.get() && is_its_own(part);
     let first = all.find(at, me, its);
-    let first = first.filter(|first| first.range.start.get() < range.end());
+    let first = first
+        .filter(|first| first.range.start.get() < range.end() || wrong!(AHoleBelongsToTheNextOne));
     let first = first.ok_or(Errno::ENOMEM)?;
     if !Kept::of(&first).grows_down {
         return Err(Errno::EINVAL);

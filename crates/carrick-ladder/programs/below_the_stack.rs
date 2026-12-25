@@ -96,4 +96,8 @@ fn main(_: Start) {
         mprotect(stack, 4, 5, down),
     );
     say(b"  and from above it ", mprotect(stack, 2, 3, down));
+    say(
+        b"  only the hole below that page ",
+        mprotect(stack, 4, 1, down),
+    );
 }
