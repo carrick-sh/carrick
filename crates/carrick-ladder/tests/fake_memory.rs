@@ -36,12 +36,12 @@ use std::{
     array,
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    hint, iter, mem,
+    iter, mem,
     ops::Range,
     ptr::null_mut,
     rc::Rc,
     sync::{
-        LazyLock, Mutex,
+        Condvar, LazyLock, Mutex,
         atomic::{
             AtomicPtr, AtomicU32,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -2549,6 +2549,44 @@ impl Does {
         has
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Childs,
+    Parents,
+    Over,
+}
+/// Two CPUs that do one thing after the other, thousands of times. Whoever waits sleeps. If it computed instead, a busy host would let
+/// it do so for a whole time slice at each turn, while the other one can't begin.
+struct Turns {
+    now: Mutex<Turn>,
+    changed: Condvar,
+}
+impl Turns {
+    const fn new() -> Turns {
+        Turns {
+            now: Mutex::new(Turn::Childs),
+            changed: Condvar::new(),
+        }
+    }
+    fn goes_to(&self, to: Turn) {
+        *self.now.lock().expect("a panic ends the process") = to;
+        self.changed.notify_one()
+    }
+    fn until(&self, may: impl Fn(Turn) -> bool) -> Turn {
+        let now = self.now.lock().expect("a panic ends the process");
+        let now = self.changed.wait_while(now, |now| !may(*now));
+        *now.expect("a panic ends the process")
+    }
+    /// For the parent's CPU. It waits for its turn, and there may be none any more.
+    fn is_the_parents(&self) -> bool {
+        self.until(|now| now != Turn::Childs) == Turn::Parents
+    }
+    /// For the child's CPU: the parent does all that it was asked, and then this goes on.
+    fn parents(&self) {
+        self.goes_to(Turn::Parents);
+        self.until(|now| now == Turn::Childs);
+    }
+}
 /// A child changes pages of a list that its parent has too. In the middle of it, at each of the kernel's looks at a frame in
 /// turn, the parent does something with the same list on another CPU, from its first step to its last. Neither sees what the
 /// other one did, and nothing stays behind.
@@ -2557,35 +2595,18 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
     use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
     /// What the parent is to do, with its space. It leaves the space here again.
     static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
-    /// Whose turn it is.
-    static TURN: AtomicU32 = AtomicU32::new(CHILDS);
-    const CHILDS: u32 = 0;
-    const PARENTS: u32 = 1;
-    const OVER: u32 = 2;
+    static TURN: Turns = Turns::new();
     fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
         f(&mut ASKED.lock().expect("a panic ends the process"))
-    }
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
-    fn parents_turn() {
-        TURN.store(PARENTS, Release);
-        until(|now| now == CHILDS);
     }
     alone("a_parent_comes_in_at_any_look_of_its_child", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now != CHILDS) != OVER {
+                while TURN.is_the_parents() {
                     let (does, space) = asked(Option::take).expect("it was asked");
                     let left = does.does(cx, space.expect("it hasn't ended"), 2);
                     asked(|asked| *asked = Some((does, left)));
-                    TURN.store(CHILDS, Release)
+                    TURN.goes_to(Turn::Childs)
                 }
                 return;
             }
@@ -2641,14 +2662,14 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                                 let may = !OneEach::has_the_memory();
                                 came.set(Some(may));
                                 if may {
-                                    parents_turn()
+                                    TURN.parents()
                                 }
                             }
                         };
                         let (child, _) = at_look(n, comes, || childs.does(cx, child, 3));
                         match came.get() {
                             Some(true) => met += 1,
-                            Some(false) | None => parents_turn(),
+                            Some(false) | None => TURN.parents(),
                         }
                         let parent = asked(Option::take).and_then(|(_, space)| space);
                         for (who, space, want) in [
@@ -2670,7 +2691,7 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                     }
                 }
             }
-            TURN.store(OVER, Release);
+            TURN.goes_to(Turn::Over);
             println!("the parent came in the middle {met} times");
             assert!(met > 100, "it came only {met} times")
         })
@@ -3365,22 +3386,9 @@ fn a_family_on_several_cpus() {
 fn a_parent_comes_in_while_its_child_finds_no_memory() {
     use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
     static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
-    static TURN: AtomicU32 = AtomicU32::new(0);
+    static TURN: Turns = Turns::new();
     fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
         f(&mut ASKED.lock().expect("a panic ends the process"))
-    }
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
-    fn parents_turn() {
-        TURN.store(1, Release);
-        until(|now| now == 0);
     }
     /// Whether it was done. If not, there was no memory.
     fn tries(
@@ -3430,11 +3438,11 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
     alone("a_parent_comes_in_while_its_child_finds_no_memory", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now != 0) != 2 {
+                while TURN.is_the_parents() {
                     let (does, space) = asked(Option::take).expect("it was asked");
                     let left = does.does(cx, space.expect("it hasn't ended"), 2);
                     asked(|asked| *asked = Some((does, left)));
-                    TURN.store(0, Release)
+                    TURN.goes_to(Turn::Childs)
                 }
                 return;
             }
@@ -3481,7 +3489,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                                         let may = !OneEach::has_the_memory();
                                         came.set(Some(may));
                                         if may {
-                                            parents_turn()
+                                            TURN.parents()
                                         }
                                     }
                                 };
@@ -3502,7 +3510,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                                     "what the child has, done: {done}: {name}"
                                 );
                                 if came.get() != Some(true) {
-                                    parents_turn()
+                                    TURN.parents()
                                 }
                                 let parent = asked(Option::take).and_then(|(_, space)| space);
                                 let its =
@@ -3541,7 +3549,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                 }
                 println!("a child that {childs:?} asks for up to {most} frames")
             }
-            TURN.store(2, Release);
+            TURN.goes_to(Turn::Over);
             println!("met {met}, refused {refused}, refused and done all the same {spared}");
             assert!(
                 met > 100 && refused > 100,
