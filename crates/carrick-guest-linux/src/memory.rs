@@ -545,7 +545,7 @@ fn source_of<S: Sys, C: Cpu>(
         .as_ref()
         .is_some_and(|source| kind == MapKind::Shared && source.most.write);
     // There are no large pages, low or not.
-    let has_to_be_low = flags.has_to_be_low() && !is_large;
+    let has_to_be_low = flags.has_to_be_low() && (!is_large || wrong!(LargePagesMayBeLow));
     if flags.grows_down() || may_go || has_to_be_low || writes_to_a_file {
         return Err(Early::Unwritten.into());
     }

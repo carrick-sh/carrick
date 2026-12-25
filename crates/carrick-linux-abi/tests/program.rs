@@ -392,7 +392,6 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
     }
 }
 
-/// What real Linux does with the same files. Each is a whole program that ends with 7.
 /// Linux says the same: `an_interpreter_is_named_as_on_linux` in `tests/stack.rs`.
 #[test]
 fn the_first_interpreter_counts() {
@@ -423,6 +422,7 @@ fn a_name_that_was_cut_off_runs_nothing() {
         assert_eq!(name, want, "{letters} letters");
     }
 }
+/// What real Linux does with the same files. Each is a whole program that ends with 7.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

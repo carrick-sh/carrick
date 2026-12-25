@@ -57,6 +57,9 @@ carrick_wire::mistakes! {
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
     /// Large pages without a file may begin near the end of all numbers, as small ones may.
     LargePagesGoOnForEver => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(75)"];
+    /// A program asks for large pages that have to be low, and hears that nobody has written that. There are none at all.
+    LargePagesMayBeLow => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 1, 262242, "] only_on "x86_64";
     /// Nobody has written shared memory, files and large pages that grow downwards. On Linux that's a mistake of the program.
     AnyMemoryGrows => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 258, 3, 0, Errno(22))",
         "carrick-ladder cases_that_run_already" says "mapflags: not as on Linux"];
