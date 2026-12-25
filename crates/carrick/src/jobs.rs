@@ -537,7 +537,6 @@ impl Board {
         }
         let ended = question.stop();
         if !wrong!(NobodyHurries) {
-            // What a program has started may go on after it, and still write.
             self.now().let_go(&ended);
         }
         let goes_on = |now: &mut Now| now.over.is_none();

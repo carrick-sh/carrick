@@ -471,8 +471,8 @@ impl Running {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
-    /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
-    /// still write.
+    /// or where this process's own goes. So this waits for whoever reads that. What it has started is over
+    /// by then too: the program is process 1 of its container, and the rest ends with it, as in Docker.
     ///
     /// If its input is [`Stdin::Piped`] and nobody has taken that, the program finds its end now.
     ///
@@ -482,7 +482,7 @@ impl Running {
         self.end_input();
         self.board.ended(self.job)
     }
-    /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
+    /// Ends the program, wherever it is, and all that it has started. If it's over already, nothing happens.
     ///
     /// Returns once the kernel has done it. [`wait`](Running::wait) says what became of the program: it was killed, or
     /// it had ended by itself before that, whichever was first.
@@ -525,8 +525,7 @@ impl Running {
     /// taken the pipe. This reads both pipes meanwhile, however much that is, and keeps all of it in this process's memory.
     /// For a program that may print without a limit, take [`Stdio::Captured`], which has one.
     ///
-    /// It returns once the program is over, or the machine. If something that the program has started still has its
-    /// output, nobody waits for that, and what it writes from then on is refused.
+    /// It returns once the program is over, and all that it has started, or the machine.
     ///
     /// For pipes this needs two descriptors of its own. If the host has none, that's [`Error::Host`], and the output is
     /// lost: this has gone then, as if you had dropped it. Whoever may run out of them takes the pipes and reads them.
