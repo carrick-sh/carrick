@@ -1,8 +1,8 @@
 {
   "program": "packs",
   "arch": "x86_64",
-  "program_sha256": "88827769a240ee10333ae5d736cdd803ae48eef3b239fe4be392e121a7a68354",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "4889f3d2127e8d373b513482e8e473b83d1b39ffcefc680f35d962f2ea793224",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 2
