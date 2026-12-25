@@ -1,6 +1,6 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Last, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
+    About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     Vacant,
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock},
@@ -8,8 +8,8 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
-    At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Locked, MaySleep, MayWaitForever, Mutex,
-    RwMutex, TablesL, Top, Until,
+    At, ChangeL, Current, Drain, Ended, Killed, LayoutL, Level, Locked, MaySleep, MayWaitForever,
+    Mutex, RwMutex, TablesL, Top, Until,
 };
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{iter, mem, ptr::null, sync::atomic};
@@ -1083,13 +1083,15 @@ impl<S: Sys> Space<S> {
         };
         Ref::new(at, &memory.spaces, space)
     }
-    /// Its program was refused a page, and ends of it.
-    pub(crate) fn ends(&self) {
-        self.last.ends()
+    /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
+    /// CPU, is no program.
+    pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {
+        self.last.one_more(at)
     }
-    /// Is its program about to end because it was refused a page? Then it asks for no more memory, and never goes on.
-    pub fn is_ending(&self) -> bool {
-        self.last.is_noted()
+    /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
+    /// is next in line for memory then waits until this space has been taken apart, but only if no other program has it.
+    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
+        self.last.one_less(at, note)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks

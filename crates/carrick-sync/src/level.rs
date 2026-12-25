@@ -50,7 +50,7 @@ pub type Drain = Rank<25>;
 // Spinlocks from here on.
 /// A personality's families of processes.
 pub type FamilyL = Rank<30>;
-/// What a personality has to tell a process.
+/// What a personality has to tell a process, and what it says of one to others.
 pub type SignalsL = Rank<40>;
 /// Who is in a container. It comes before `MembersL`, because ending a container ends every process in it.
 pub type ContainerL = Rank<45>;

@@ -107,10 +107,40 @@ pub struct Test {
     pub name: String,
     /// Its file and line.
     pub at: String,
+    pub of: Program,
     /// It's there if all of these hold.
     there: Vec<String>,
     /// It's ignored if one of these does.
-    ignored: Vec<String>,
+    ignored: Vec<Ignore>,
+}
+/// The program that cargo builds a test into, with those beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Program {
+    /// `cargo test --lib` runs it.
+    Library,
+    /// It's in `src/main.rs` or in `src/bin`.
+    Binary,
+    /// `tests/stumble.rs` is `stumble`, with all its modules.
+    Tests(String),
+}
+/// Why a test is ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ignore {
+    /// Where that is so.
+    when: String,
+    /// The reason beside it, if somebody wrote one.
+    pub why: Option<String>,
+}
+impl Ignore {
+    /// `ignore = "a reason"`, or only `ignore`.
+    fn new(when: &str, said: &str) -> Ignore {
+        let why = said.split_once('=').map(|(_, why)| why.trim());
+        let why = why.map(|why| why.trim_matches('"').to_owned());
+        Ignore {
+            when: when.to_owned(),
+            why: why.filter(|why| !why.is_empty()),
+        }
+    }
 }
 impl Test {
     /// Has this build such a test?
@@ -118,11 +148,15 @@ impl Test {
         self.there.iter().all(|it| holds(it, on))
     }
     fn runs(&self, on: Build) -> bool {
-        let is_ignored = self.ignored.iter().any(|it| holds(it, on));
-        self.is_there(on) && (!is_ignored || wrong!(AnIgnoredTestRuns))
+        self.is_there(on) && (self.ignored_on(on).is_none() || wrong!(AnIgnoredTestRuns))
+    }
+    /// Why this build has it and doesn't run it.
+    pub fn ignored_on(&self, on: Build) -> Option<&Ignore> {
+        let mut its = self.ignored.iter().filter(|it| holds(&it.when, on));
+        its.next().filter(|_| self.is_there(on))
     }
     /// Without its package.
-    fn path(&self) -> &str {
+    pub fn path(&self) -> &str {
         self.name.split_once(' ').map_or("", |(_, path)| path)
     }
 }
@@ -132,7 +166,7 @@ impl Test {
 struct Attributes {
     is_test: bool,
     there: Vec<String>,
-    ignored: Vec<String>,
+    ignored: Vec<Ignore>,
     path: Option<String>,
 }
 impl Attributes {
@@ -145,13 +179,13 @@ impl Attributes {
                 .push(condition.trim().trim_end_matches(',').into())
         } else if let Some(condition) = within("cfg_attr(") {
             if let [condition, then @ ..] = &parts(condition)[..]
-                && then.iter().any(|it| it.starts_with("ignore"))
+                && let Some(said) = then.iter().find(|it| it.starts_with("ignore"))
             {
-                self.ignored.push((*condition).into())
+                self.ignored.push(Ignore::new(condition, said))
             }
         } else if attribute.starts_with("ignore") {
             // That always holds.
-            self.ignored.push("all()".into())
+            self.ignored.push(Ignore::new("all()", attribute))
         } else if let Some(path) = attribute.strip_prefix("path = ") {
             self.path = Some(path.trim_matches('"').into())
         }
@@ -163,6 +197,7 @@ struct Module {
     indent: Option<usize>,
     /// `a::b::`
     path: String,
+    of: Program,
     /// Where the files of its own modules are.
     folder: PathBuf,
     /// Its file belongs to somebody else, who says `#[path = ..]` here.
@@ -181,18 +216,27 @@ pub fn tests_in(root: &Path) -> io::Result<Vec<Test>> {
             let Some(name) = package.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let mut files = vec![package.join("src/lib.rs"), package.join("src/main.rs")];
-            files.append(&mut entries(&package.join("src/bin"))?);
+            let mut files = vec![
+                (package.join("src/lib.rs"), Program::Library),
+                (package.join("src/main.rs"), Program::Binary),
+            ];
+            let binaries = entries(&package.join("src/bin"))?.into_iter();
+            files.extend(binaries.map(|file| (file, Program::Binary)));
             for test in entries(&package.join("tests"))? {
-                files.push(test.join("main.rs"));
-                files.push(test)
+                let Some(name) = test.file_stem().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let of = Program::Tests(name.to_owned());
+                files.push((test.join("main.rs"), of.clone()));
+                files.push((test, of))
             }
-            for file in files {
+            for (file, of) in files {
                 if file.is_file() && file.extension().is_some_and(|it| it == "rs") {
                     let folder = file.parent().unwrap_or(root).to_owned();
                     let whole = Module {
                         indent: None,
                         path: String::new(),
+                        of,
                         folder,
                         is_borrowed: false,
                         there: Vec::new(),
@@ -290,6 +334,7 @@ fn read(
                     true => now.path.clone(),
                     false => format!("{}{name}::", now.path),
                 },
+                of: now.of.clone(),
                 folder: now.folder.join(name),
                 is_borrowed: now.is_borrowed || path.is_some(),
                 there,
@@ -317,6 +362,7 @@ fn read(
             all.push(Test {
                 name: format!("{package} {}{name}", now.path),
                 at: format!("{}:{number}", file.display()),
+                of: now.of.clone(),
                 there,
                 ignored,
             })
