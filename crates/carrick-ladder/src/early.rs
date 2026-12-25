@@ -312,7 +312,7 @@ const SLICE_4: Early = Early {
         linux("getrusage"),
         linux("nanosleep"),
         linux("rt_sigprocmask"),
-        linux("sched_getaffinity"),
+        linux("sched_setaffinity"),
         linux("wait4"),
     ],
     cases: &[
@@ -432,21 +432,21 @@ const SLICE_4: Early = Early {
             args: &["threads"],
             ..Case::plain("rt_sigprocmask")
         },
-        Case::plain("sched_getaffinity"),
+        Case::plain("sched_setaffinity"),
         Case {
-            name: "sched_getaffinity-exec",
+            name: "sched_setaffinity-exec",
             args: &["exec"],
-            ..Case::plain("sched_getaffinity")
+            ..Case::plain("sched_setaffinity")
         },
         Case {
-            name: "sched_getaffinity-others",
+            name: "sched_setaffinity-others",
             args: &["others"],
-            ..Case::plain("sched_getaffinity")
+            ..Case::plain("sched_setaffinity")
         },
         Case {
-            name: "sched_getaffinity-threads",
+            name: "sched_setaffinity-threads",
             args: &["threads"],
-            ..Case::plain("sched_getaffinity")
+            ..Case::plain("sched_setaffinity")
         },
         // Together with `getrusage`.
         Case {

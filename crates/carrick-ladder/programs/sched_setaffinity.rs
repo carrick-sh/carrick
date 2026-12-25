@@ -4,10 +4,10 @@
 //! sched_setaffinity(2) and sched_getaffinity(2): the CPUs that a thread may run on. Real Linux says what the page leaves open: which
 //! mistake wins, and what it makes of a set with CPUs that aren't there.
 //!
-//! - `sched_getaffinity` asks about the calls themselves.
-//! - `sched_getaffinity others` asks about a child, and about nobody.
-//! - `sched_getaffinity threads` asks whether that is a thread's own.
-//! - `sched_getaffinity exec` asks what a new program has of it.
+//! - `sched_setaffinity` asks about the calls themselves.
+//! - `sched_setaffinity others` asks about a child, and about nobody.
+//! - `sched_setaffinity threads` asks whether that is a thread's own.
+//! - `sched_setaffinity exec` asks what a new program has of it.
 //!
 //! How many CPUs there are, and how long the kernel's set is, are the machine's business. So this asks only for the lowest one that it
 //! may have, and whether two sets are the same. It needs two, and has to begin with every one that it may ever have. If somebody has

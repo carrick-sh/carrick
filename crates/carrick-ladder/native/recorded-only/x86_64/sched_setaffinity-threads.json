@@ -1,5 +1,5 @@
 {
-  "program": "sched_getaffinity",
+  "program": "sched_setaffinity",
   "arch": "x86_64",
   "program_sha256": "a703ed0f47672c95fb672ed97af17a3196a5c3e96ddde225fecb65de9e30476e",
   "args": [
