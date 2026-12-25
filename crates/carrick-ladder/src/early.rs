@@ -60,6 +60,7 @@ pub const CPUS_DIFFER: &[&str] = &[
     "clocks-older",
     "clone-old",
     "clone-old-signals",
+    "context-rights",
     "epoll-old",
     "eventfd2-old",
     "getitimer-alarm",
@@ -437,6 +438,7 @@ const SLICE_5: Early = Early {
         linux("abort"),
         linux("clock_nanosleep"),
         linux("clone"),
+        linux("context"),
         linux("epoll"),
         linux("epoll_sets"),
         linux("eventfd2"),
@@ -489,6 +491,17 @@ const SLICE_5: Early = Early {
             name: "clone-signals",
             args: &["signals"],
             ..Case::plain("clone")
+        },
+        Case::plain("context"),
+        Case {
+            name: "context-calls",
+            args: &["calls"],
+            ..Case::plain("context")
+        },
+        Case {
+            name: "context-rights",
+            args: &["rights"],
+            ..Case::plain("context")
         },
         Case::plain("epoll"),
         Case {
