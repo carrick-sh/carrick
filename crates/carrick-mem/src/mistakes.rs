@@ -362,8 +362,8 @@ carrick_wire::mistakes! {
         says "a child sees a write without the one before it"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
-        "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody forks a space that somebody else has",
-        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody forks a space that somebody else has"];
+        "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",
+        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody else changes or forks this space"];
     /// Its unfinished child still has some of the lists when somebody else may have the space's list again.
     AFailedForkKeepsTheLists => [
         "carrick-ladder a_page_comes_as_a_fork_is_killed" says "PAGE: a shared list has a page that may be written",
