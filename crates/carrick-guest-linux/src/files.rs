@@ -456,7 +456,9 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Place(_) => return Err(Errno::EBADF.into()),
         What::Stream(_) | What::Reading(_) | What::Writing(_) => return Err(Errno::ESPIPE.into()),
     }
-    args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
+    if !wrong!(AnyLengthWillDo) {
+        args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
+    }
     let _: Advice = args.advice.read()?;
     Ok(())
 }

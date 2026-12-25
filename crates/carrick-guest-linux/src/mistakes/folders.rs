@@ -13,6 +13,8 @@ carrick_wire::mistakes! {
         says "an entry is as long as its name needs"];
     /// Somebody seeks while a program lists a large folder, and one answer has a name twice.
     AListGoesOnElsewhere => ["carrick-guest-linux folders::tests::a_seek_in_the_middle_ends_a_list" says "a name twice in one answer"];
+    /// The same, but only if the seek comes while others have their turn, and not during a copy.
+    ASeekInThePauseIsMissed => ["carrick-guest-linux folders::tests::a_seek_in_the_pause_ends_a_list" says "a name twice in one answer"];
     /// However many names a folder has, all of them are copied before anybody else gets a turn or a kill is heard.
     AListNeverBreathes => ["carrick-guest-linux folders::tests::a_long_list_is_killed" says "it goes on and on"];
 }

@@ -64,6 +64,9 @@ pub(crate) fn getdents64<S: Sys>(
                 if cx.breathe().is_err() {
                     return Err(Early::Dying);
                 }
+                if wrong!(ASeekInThePauseIsMissed) {
+                    last = Some(next.with(&mut cx.at, |next, _| next.0))
+                }
                 continue;
             }
             End::NoMore => return Ok(ByteCount::capped(done)),

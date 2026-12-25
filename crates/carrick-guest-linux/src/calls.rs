@@ -37,7 +37,7 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
 /// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is in the
 /// upper half of the call's own, where Linux doesn't look. If nothing is there, it's how long a set of signals is, for `ppoll`.
-/// But with [`WHOLE`] there the second number is one argument.
+/// But with [`WHOLE`] or [`THIRD_IS_WHOLE`] there the second number is one argument.
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -51,6 +51,7 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let args = match n >> 32 {
             WHOLE => [half(one), two, one >> 32, 0, 0, 0],
+            THIRD_IS_WHOLE => [half(one), 0, two, one >> 32, 0, 0],
             fifth => {
                 let fifth = if fifth == 0 { 8 } else { fifth };
                 [half(one), one >> 32, half(two), two >> 32, fifth, 0]
@@ -81,11 +82,18 @@ impl LinuxRegs for FakeRegs {
         Word::from(self.sp)
     }
 }
-/// No program has a place there, so it's never a fifth argument.
+/// No program has a place there, so these are never a fifth argument.
 const WHOLE: u64 = 1;
+const THIRD_IS_WHOLE: u64 = 2;
 /// lseek(2) from the start, also to where 32 bits don't lead.
 pub(crate) fn seek_far(fd: u32, to: u64) -> Step {
     Step::Call([u64::from(SYS_LSEEK) | WHOLE << 32, fd.into(), to])
+}
+/// posix_fadvise(2) from the start on, also about a length that has no 32 bits, or is less than 0.
+pub(crate) fn advise(fd: u32, len: i64, advice: u32) -> Step {
+    let fd_and_advice = u64::from(fd) | u64::from(advice) << 32;
+    let n = u64::from(SYS_FADVISE64) | THIRD_IS_WHOLE << 32;
+    Step::Call([n, fd_and_advice, len.cast_unsigned()])
 }
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
