@@ -1,0 +1,30 @@
+{
+  "program": "half_there",
+  "arch": "x86_64",
+  "program_sha256": "8f230f46c3321c9436d4ed9d3a4fedfa217bb6a556e2f44a875f746d1d77aa1b",
+  "args": [
+    "x86"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 64,
+  "stdout_sha256": "a8916c26512597430ef3071cf6487a3bb1a4f73a00068b8768effe0a9210df78",
+  "stdout": "time ....... -14\narch_prctl, where a segment begins ....... -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0cccdb9f22be70f5864fe01a03b802b2b285ff5c8d3e1f56ebafcc300ae02a13",
+    "noticed": [
+      1,
+      9,
+      11,
+      158,
+      201
+    ],
+    "unnoticed": []
+  }
+}

@@ -348,6 +348,7 @@ pub const MANUALS: &[Spec] = &[
     linux("forks_like_glibc"),
     linux("getppid"),
     linux("getrandom"),
+    linux("half_there"),
     linux("kill"),
     linux("mprotect"),
     linux("no_new_privs"),
@@ -942,6 +943,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("forks_like_glibc"),
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case::plain("half_there"),
+    Case {
+        name: "half_there-x86",
+        args: &["x86"],
+        ..Case::plain("half_there")
+    },
     Case::plain("kill"),
     Case::plain("mprotect"),
     Case {

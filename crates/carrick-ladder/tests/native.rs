@@ -163,7 +163,14 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    let known = ["maps", "mappings", "null", "descriptors", "clocks-older"];
+    let known = [
+        "maps",
+        "mappings",
+        "null",
+        "descriptors",
+        "clocks-older",
+        "half_there-x86",
+    ];
     assert_eq!(differ, known);
 }
 

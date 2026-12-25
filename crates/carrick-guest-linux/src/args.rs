@@ -20,8 +20,8 @@ use crate::linux::Early;
 use carrick_arch::{PAGE, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd,
-    Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitsFor, Word,
+    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Gives, Iovec, Many,
+    PollFd, Refusal, Rlimit, SigInfo, ToGroup, WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -484,12 +484,12 @@ impl<T: Record> Place<T> {
         let back = PlaceToPut(Place { range, what });
         Ok((self.get(cx)?, back))
     }
-    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied> {
-        self.copy(cx, |mut to, at, me| {
-            sent(record, |from| to.put(at, me, from))
-        })
+    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied>
+    where
+        T: Gives,
+    {
+        give(cx, self.range.ok_or(NotCopied::Fault)?, record)
     }
-    /// Both ways, so that a page without memory ends the program both times.
     fn copy<S: Sys, R>(
         &self,
         cx: &mut Cx<'_, S>,
@@ -514,7 +514,7 @@ impl Place<SigInfo> {
     /// One part of it, so many bytes behind its start.
     ///
     /// Bare: an offset in bytes, which the record has worked out itself.
-    fn put_part<S: Sys, P: Record>(
+    fn put_part<S: Sys, P: Gives>(
         &self,
         cx: &mut Cx<'_, S>,
         at: usize,
@@ -524,10 +524,28 @@ impl Place<SigInfo> {
         let whole = self.range.ok_or(NotCopied::Fault)?;
         let (_, from_there) = must(whole.split_at(at), INSIDE);
         let (its, _) = must(from_there.split_at(size_of::<P>()), INSIDE);
-        let mut to = Transfer::new(&cx.space, its);
-        let done = sent(part, |from| to.put(&mut cx.at, &cx.me, from));
-        done.map_err(|why| not_copied(cx, why))
+        give(cx, its, part)
     }
+}
+/// As Linux does it: whole numbers, one after the other, or byte by byte. So if the end of the record has no place, the program may have
+/// what comes before.
+fn give<S: Sys, T: Gives>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+    record: T,
+) -> Result<(), NotCopied> {
+    let mut to = Transfer::new(&cx.space, range);
+    let whole = size_of::<T::Whole>();
+    let done = sent(record, |from| {
+        if whole == 1 {
+            return to.put(&mut cx.at, &cx.me, from);
+        }
+        (0..size_of::<T>()).step_by(whole).try_for_each(|n| {
+            let number = must(from.part(n, whole), "a number is inside of its record");
+            to.put_whole(&mut cx.at, &cx.me, &number)
+        })
+    });
+    done.map_err(|why| not_copied(cx, why))
 }
 /// Why a program's bytes weren't copied. Whoever has this needn't do anything more: if the program can't go on, it has
 /// been ended.
@@ -614,16 +632,14 @@ pub(crate) fn tell_what_poll_found<S: Sys>(
     for one in all {
         let (this, later) = must(rest.split_at(size_of::<PollFd>()), SHORT);
         let (_, found) = must(this.split_at(AT), SHORT);
-        let mut to = Transfer::new(&cx.space, found);
-        let done = sent(one.revents, |from| to.put(&mut cx.at, &cx.me, from));
-        done.map_err(|why| not_copied(cx, why))?;
+        give(cx, found, one.revents)?;
         rest = later
     }
     Ok(())
 }
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);
-impl<T: Record> PlaceToPut<T> {
+impl<T: Gives> PlaceToPut<T> {
     pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied> {
         self.0.put(cx, record)
     }
@@ -651,7 +667,7 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
 pub struct PlaceInTheChild<T> {
     place: Place<T>,
 }
-impl<T: Record> PlaceInTheChild<T> {
+impl<T: Gives> PlaceInTheChild<T> {
     /// Only for the child itself. Anybody else would write into their own memory.
     pub(crate) fn put_as_the_child<S: Sys>(
         self,
