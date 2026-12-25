@@ -7,17 +7,23 @@
 ))]
 use carrick::{Crash, Error, LaunchSpec, Machine, System};
 use carrick_arch::{KernelStack, PAGE};
-use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_as};
+use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel, build_kernel_as};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    run::watched,
+    run::{until, watched},
     toy::{MARK, TOY},
 };
 use carrick_wire::{Cursor, bytes_of, index};
-use std::{iter, sync::LazyLock};
+use std::{
+    iter,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(30);
+/// It looks at every stack whenever nobody has anything to do.
+static CHECKED: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// As the kernel that ships, which never looks: only the page below a stack is left to notice anything.
 static ORDINARY: LazyLock<Vec<u8>> =
     LazyLock::new(|| build_kernel_as(GUEST_PROFILE, "carrick-ladder", "kernel-test"));
@@ -50,6 +56,40 @@ fn deep(way: Way) -> LaunchSpec {
 /// It never gets to its first instruction, and sleeps for ever.
 fn sleeps() -> LaunchSpec {
     LaunchSpec::new(TOY, Vec::new())
+}
+
+/// A test may wait for something that a machine tells nobody. If the machine stops meanwhile, it hears so at once, with the kernel's own
+/// words. It used to go on until its time was over, and then say that something hadn't come (#5006).
+#[test]
+fn whoever_waits_hears_that_the_machine_has_stopped() {
+    LazyLock::force(&CHECKED);
+    alone(LIMIT, || {
+        let machine = machine(&CHECKED);
+        let sleeper = machine.run(sleeps()).expect("a launch");
+        let (mut looks, mut stopped) = (0, None);
+        let never = || {
+            looks += 1;
+            if stopped.is_none() {
+                // Somebody waits already, and now it goes wrong. The program itself ends well: the kernel looks at the stacks once
+                // both CPUs have nothing to do.
+                let program = machine.run(deep(Way::Step(12 << 10))).expect("a launch");
+                drop(program.wait());
+                let over = sleeper.loaded().expect_err("a thread went too deep");
+                assert!(matches!(over, Error::Kernel(_)), "{over:?}");
+                stopped = Some(Instant::now());
+            }
+            false
+        };
+        let heard = until(&machine, Duration::from_secs(4), never);
+        let took = stopped.expect("it has looked").elapsed();
+        let says = "the kernel gives up: STACK: a thread used more than 12 KiB of its stack: ";
+        let why = heard.expect_err("nobody can say that it has come");
+        assert!(why.starts_with(says), "{why}");
+        assert!(
+            looks == 1 && took < Duration::from_secs(1),
+            "it heard that the machine has stopped only after {took:?}, and looked {looks} times"
+        );
+    })
 }
 
 /// How many pages of the machine's memory have many marks. A thread that goes down in small steps leaves hundreds in each.

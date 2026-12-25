@@ -119,6 +119,12 @@ impl Machine {
     pub fn counts(&self) -> [u64; Count::ALL] {
         self.0.link.counts()
     }
+    /// Why this machine is no more, and `None` as long as it runs. For a test that looks into its memory for something that the
+    /// kernel tells nobody: that would never come, and nobody would wake the test.
+    #[doc(hidden)]
+    pub fn over_by_now(&self) -> Option<Error> {
+        self.0.board.over_by_now()
+    }
     /// For a test that has something happen in the kernel that hardly ever does. `None` in every build but one with
     /// `--cfg carrick_planted`.
     #[doc(hidden)]
