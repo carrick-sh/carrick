@@ -17,6 +17,15 @@ use core::mem;
 pub(crate) struct OfProcess<S: Sys> {
     all: Locked<Signals<S>, SignalsL, S>,
 }
+/// A handler should run now. It has a count of its own, or nobody could tell it from a call that isn't written.
+pub(super) fn misses_a_handler<S: Sys>() {
+    let what = if wrong!(AMissedHandlerIsACall) {
+        Count::UnknownCall
+    } else {
+        Count::HandlerMissed
+    };
+    S::count(what)
+}
 /// Until slice 4 a process has one thread, so what is a thread's is in here once.
 struct Signals<S: Sys> {
     actions: Actions<S>,
@@ -129,7 +138,7 @@ impl<S: Sys> Signals<S> {
     fn a_handler_would_run(&mut self, signal: Signal) {
         let its = wrong!(OnlySigchldsHandlerCounts) && signal != Signal::SIGCHLD;
         if self.has_handler(signal) && !its {
-            S::count(Count::UnknownCall)
+            misses_a_handler::<S>()
         }
     }
     /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one

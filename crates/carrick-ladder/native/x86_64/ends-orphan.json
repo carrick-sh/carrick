@@ -1,0 +1,32 @@
+{
+  "program": "ends",
+  "arch": "x86_64",
+  "program_sha256": "5613b9c5628a28e343152324a2e3bcc9529ed75fd9d27c3586036e9bb60db0d9",
+  "args": [
+    "orphan",
+    "2000"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 42,
+  "stdout_sha256": "e0ec65b6dec7ad6d3dc97b06168b4928b50c03754a4d8cbb852077127e0b8abd",
+  "stdout": "processes that ended as they should: 4000\n",
+  "stderr_bytes": 262144,
+  "stderr_sha256": "bbc8ebfd227b3f23120d70b1c50a876feba0d88adeef171cae533cece250b413",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      112,
+      293
+    ],
+    "unnoticed": []
+  }
+}

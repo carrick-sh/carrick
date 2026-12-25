@@ -7,7 +7,7 @@ use crate::{
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
+    Images, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
 };
 use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
@@ -17,6 +17,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, VmFd};
 use std::{
+    arch::x86_64::_rdtsc,
     io,
     num::{NonZeroU32, NonZeroU64},
     ptr::{NonNull, null},
@@ -28,6 +29,7 @@ use std::{
             fence,
         },
     },
+    time::SystemTime,
 };
 
 pub struct Kvm {
@@ -134,9 +136,11 @@ impl Backend for Kvm {
         let reach = 1 << model.physical_bits();
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
+        let hz = NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).expect("not zero"));
         let facts = HostFacts {
-            counter_hz: NonZeroU64::from(khz)
-                .saturating_mul(NonZeroU64::new(1000).expect("not zero")),
+            counter_hz: hz,
+            // SAFETY: every x86-64 has it. Each CPU of the guest reads the host's own, because `KvmCpu` sets no offset.
+            wall: wall_at_zero(SystemTime::now(), Ticks(unsafe { _rdtsc() }), hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),

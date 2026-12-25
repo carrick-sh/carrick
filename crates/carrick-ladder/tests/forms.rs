@@ -1,5 +1,5 @@
-//! Every case of slice 2 on carrick, in every form that a program can have: as process 1, and as a child of it. A case that is
-//! new on the list is here by itself.
+//! Every case of slice 2 on carrick, in every form that a program can have: as process 1, as a child of it, and as a child
+//! that has become the program. A case that is new on the list is here by itself.
 //!
 //! Some of them still ask for something that nobody has written. Those can't do what they do on Linux, so nobody compares them.
 //! Once somebody writes what they lack, they are compared too. `UNFINISHED` in `src/programs.rs` names them.
@@ -53,9 +53,11 @@ enum Did {
 fn all_did(form: Form) -> &'static [(&'static str, Did)] {
     static AS_PROCESS_1: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
     static AS_A_CHILD: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
+    static AFTER_AN_EXEC: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
     let did = match form {
         Form::First => &AS_PROCESS_1,
         Form::Child => &AS_A_CHILD,
+        Form::Execed => &AFTER_AN_EXEC,
     };
     did.get_or_init(|| {
         let (tell, all) = channel();
@@ -82,11 +84,11 @@ fn host() -> TargetArch {
 }
 /// `rewrite` has 64 MiB, and it writes to all of them while its child still has the old pages. That's 128 MiB of its own, and with
 /// what the kernel needs it takes 146 on KVM. `exitfork` never waits for its 2,000 children. Mostly few live at once, but if the
-/// other CPU stands still, all may, and that's 354 MiB.
+/// other CPU stands still, all may, and on KVM it needs up to 156 MiB then.
 fn memory_for(case: &Case) -> u64 {
     match case.name {
         "rewrite" => 160 << 20,
-        "exitfork" => 512 << 20,
+        "exitfork" => 256 << 20,
         _ => 128 << 20,
     }
 }
@@ -112,7 +114,7 @@ fn does(case: &Case) -> Result<Did, String> {
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
     let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
-    let unwritten = counts.kernel[Count::UnknownCall as usize];
+    let unwritten = gaps(|what| counts.kernel[what as usize]);
     if unwritten > without {
         return Ok(Did::Unwritten);
     }
@@ -125,6 +127,10 @@ fn does(case: &Case) -> Result<Did, String> {
     let did = digest(case, &output)?;
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
+}
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(count: impl Fn(Count) -> u64) -> u64 {
+    count(Count::UnknownCall) + count(Count::HandlerMissed)
 }
 fn says(why: impl Debug) -> String {
     format!("{why:?}")
@@ -152,7 +158,7 @@ fn watches(
         if now != turns {
             (turns, last) = (now, Instant::now());
         }
-        if !killed && machine.count_so_far(Count::UnknownCall) > without {
+        if !killed && gaps(|what| machine.count_so_far(what)) > without {
             program.kill().map_err(says)?;
             killed = true
         }
@@ -180,12 +186,16 @@ mod every_form_of_every_program {
     fn as_a_child() {
         all_as_on_linux(Form::Child)
     }
+    #[test]
+    fn after_an_exec() {
+        all_as_on_linux(Form::Execed)
+    }
 }
 /// The list of those that lack something is exactly right, for each form. A program that had all that it asks for still has it, and
 /// one that has it now leaves the list, or nobody would notice if it lost it again.
 #[test]
 fn no_unwritten_case() {
-    for form in [Form::First, Form::Child] {
+    for form in Form::ALL {
         let listed: BTreeSet<_> = unfinished(host(), form).collect();
         let those = |which: fn(&Did) -> bool| -> BTreeSet<_> {
             let all = all_did(form).iter().filter(|(_, did)| which(did));
