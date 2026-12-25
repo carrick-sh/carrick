@@ -25,6 +25,8 @@ const VALIDATE: u32 = 3;
 const DROPPABLE: u32 = 8;
 const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
+/// `MAP_32BIT`. On arm64 it's a bit that means nothing.
+const LOW: u32 = 0x40;
 const GROWSDOWN: u32 = 0x100;
 const UNKNOWN: u32 = 0x200;
 const LOCKED: u32 = 0x2000;
@@ -130,6 +132,9 @@ fn a_mistake_with_a_file_is_linuxs() {
             (0, P, READ, LARGE, NULL, -1, Errno::EOVERFLOW),
             (0, P, READ, LARGE & !PRIVATE, NULL, -1, Errno::EOVERFLOW),
             (FREE, P, READ, LARGE | IF_FREE, NULL, -1, Errno::EEXIST),
+            // There are none, and none that have to be low either.
+            (0, P, READ, LARGE, NULL, 0, Errno::ENOMEM),
+            (0, P, READ, LARGE | LOW, NULL, 0, Errno::ENOMEM),
             (FREE, P, READ, LARGE | FIXED, NULL, -512, Errno::EOVERFLOW),
             // The place comes first of all.
             (0, 2 * P, READ, PRIVATE | FIXED, FILE, -1, Errno::EPERM),
