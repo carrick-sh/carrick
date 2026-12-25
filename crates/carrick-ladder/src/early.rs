@@ -126,6 +126,7 @@ const SLICE_3: Early = Early {
         three("mapfixed"),
         three("mapfixedfork"),
         three("mmaptrimprotect"),
+        linux("mmap"),
         three("mmapv8align"),
         linux("moves"),
         linux("mprotect"),
@@ -183,6 +184,17 @@ const SLICE_3: Early = Early {
         Case::plain("mapfixed"),
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
+        Case::plain("mmap"),
+        Case {
+            name: "mmap-limits",
+            args: &["limits"],
+            ..Case::plain("mmap")
+        },
+        Case {
+            name: "mmap-descriptors",
+            args: &["descriptors"],
+            ..Case::plain("mmap")
+        },
         Case::plain("mmapv8align"),
         Case::plain("moves"),
         Case {
