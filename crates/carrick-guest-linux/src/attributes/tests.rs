@@ -204,7 +204,7 @@ fn linux_said_it_of_each_file() {
                 };
                 assert!(same, "{way}({path}) isn't {want:?}: {said:?}");
                 // `Statx` says that itself, so the kernel and this test could be wrong together.
-                let promises = len == STAT || said.starts_with(&BASIC.to_le_bytes());
+                let promises = len == STAT || said.starts_with(bytes_of(&BASIC));
                 assert!(promises, "{way}({path}) has filled: {:?}", &said[..4]);
                 let through = if way.contains("itself") || !path.starts_with("/link") {
                     path
