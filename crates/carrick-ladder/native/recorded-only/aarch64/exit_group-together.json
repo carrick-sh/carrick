@@ -1,0 +1,38 @@
+{
+  "program": "exit_group",
+  "arch": "aarch64",
+  "program_sha256": "23c8a33a180386e4ad4b00de0d9e5a2f424629655fe26e2ec11b7df61f6b73d8",
+  "args": [
+    "together"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 541,
+  "stdout_sha256": "9a101777e5f609660b608a9a50821c67cf5c5a9229691c2b733cb9246a2a4202",
+  "stdout": "one says 7, and another one 8\n  so often one of the two counts 25\n  so often it ends otherwise 0\none says 7, and another one leaves with 9\n  so often 7 counts 25\n  so often 8 0\n  so often it ends otherwise 0\none says 7, and another one makes threads\n  so often 7 counts 25\n  so often 8 0\n  so often it ends otherwise 0\none says 7, and another one makes processes\n  so often 7 counts 25\n  so often 8 0\n  so often it ends otherwise 0\none says 7, and another one maps memory\n  so often 7 counts 25\n  so often 8 0\n  so often it ends otherwise 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2a28eb2c435d2fd5e4be3d7a7d90fdb4463f5d8f75ab28e35500471c2f8091c5",
+    "noticed": [
+      64,
+      98,
+      124,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [],
+    "sometimes": [
+      215
+    ]
+  }
+}

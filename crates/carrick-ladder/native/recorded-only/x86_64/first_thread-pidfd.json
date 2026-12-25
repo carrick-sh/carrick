@@ -1,0 +1,42 @@
+{
+  "program": "first_thread",
+  "arch": "x86_64",
+  "program_sha256": "b4cdbaf110baf5b56bb06ee7c4330bfa6bb65bbbdb3d385dd6e0a8674b69503c",
+  "args": [
+    "pidfd"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 104,
+  "stdout_sha256": "ceabc4ae19674a62561fec69bf1933bda3dc7c29d20542478a988feabc7907cd",
+  "stdout": "a descriptor for the process\n  there is one 1\n  poll 0\n  the last one has gone. poll 1\n    its end 1280\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "824e558b1569920519404a07c84cf5d28377040a55486b4ad6b27b6b2b10f79f",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      56,
+      61,
+      202,
+      218,
+      247,
+      271,
+      293,
+      434
+    ],
+    "unnoticed": []
+  }
+}

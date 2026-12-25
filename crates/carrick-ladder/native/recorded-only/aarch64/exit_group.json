@@ -1,0 +1,42 @@
+{
+  "program": "exit_group",
+  "arch": "aarch64",
+  "program_sha256": "23c8a33a180386e4ad4b00de0d9e5a2f424629655fe26e2ec11b7df61f6b73d8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1728,
+  "stdout_sha256": "a5e88a18e8d0be5b4cf1a4c2fe5e261ade525b2e26fa43e744adb0a39977d4f9",
+  "stdout": "`exit_group` with 7\n  the first thread\n    its end 1792\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\n  another one\n    its end 1792\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\na write to nowhere\n  the first thread\n    its end 11\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\n  another one\n    its end 11\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\nit sends SIGKILL to its process\n  the first thread\n    its end 9\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\n  another one\n    its end 9\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\nit sends SIGTERM\n  the first thread\n    its end 15\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\n  another one\n    its end 15\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\nits parent sends SIGKILL\n    before that, a wait says 0\n    its end 9\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\nits parent sends SIGTERM\n    before that, a wait says 0\n    its end 15\n    another wait says -10\n    nobody has its end of a pipe any more 0\n    nobody counts any more 1\na thread says 9 with `exit`\n  so many others are there 6\n  so many sleep at the futex 1\n  its parent waits, and nothing has happened 0\n  then the first one says 8 with `exit_group` 2048\n200 threads sleep\n  one more says 7 1792\n  their parent kills them 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "50438f28bd4aa92c97121cd4817270f348c6228c876661374b85f084b1e05bf5",
+    "noticed": [
+      25,
+      57,
+      59,
+      63,
+      64,
+      98,
+      101,
+      113,
+      124,
+      129,
+      131,
+      167,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
