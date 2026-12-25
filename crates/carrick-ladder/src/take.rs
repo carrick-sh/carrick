@@ -5,6 +5,7 @@
 //! pass what the tests want of a committed one, and only our own lists say which files there can be.
 
 use crate::{
+    ask::{Sum, WORDS},
     early::SLICES,
     native::{
         Linux, NativeRecord, Refused, early_record_in, early_record_path, first_diff_line,
@@ -41,12 +42,32 @@ fn arch_of(name: &str) -> Option<TargetArch> {
     all.find(|arch| arch.name() == name)
 }
 
+/// What the tests that ask Linux say about it all, in the end.
+pub fn words(log: &str) -> impl Iterator<Item = &str> {
+    log.lines()
+        .filter_map(|line| Some(line.split_once(WORDS)?.1.trim_end()))
+}
+
 /// Puts every new record of a log into this folder, as `native` has them, and says which files these are. If one of them
-/// doesn't fit, it writes none.
+/// doesn't fit, it writes none. It is an error too if nobody asked Linux there, or if it lacks one that a test speaks of.
 pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
     let mut new = from_log(log)?;
-    if new.is_empty() {
-        return Err("the log has no new record".into());
+    let sums = words(log).filter_map(Sum::read);
+    let (asked, says) = sums.fold((0, 0), |(asked, new), sum| {
+        (asked + sum.asked, new + sum.new)
+    });
+    // A job that took too long has records and no sum.
+    let has = log
+        .lines()
+        .filter(|line| line.contains(MISSING) || line.contains(EARLY))
+        .count();
+    if asked == 0 && has == 0 && !wrong!(NobodyWasAsked) {
+        return Err("the log has no new record, and nobody asked Linux there".into());
+    }
+    if has < says {
+        return Err(format!(
+            "the log should have {says} new records, and has {has}"
+        ));
     }
     let mut wrong = Vec::new();
     for (path, record) in &mut new {
@@ -58,7 +79,8 @@ pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
                 let changed = changes(&old, record);
                 if !changed.is_empty() {
                     wrong.push(format!(
-                        "{}: Linux says something else than this record.\n{}",
+                        "{}: Linux says something else than this record. If you have changed the program and mean that, delete \
+                         the record and take the run again.\n{}",
                         at.display(),
                         changed.join("\n")
                     ))
@@ -363,6 +385,25 @@ mod tests {
             assert_eq!(all_in(&folder), BTreeMap::from(want));
         }
         refused("nothing\n", &folder, "no new record");
+        // Somebody asked, and Linux said what the records say. Or there should be more than there is.
+        let says = |same, asked, new| {
+            let sum = Sum { same, asked, new };
+            format!("2026-12-24T15:29:51.3490678Z {WORDS}aarch64: {sum}\r\n")
+        };
+        assert_eq!(take(&says(3, 3, 0), &folder), Ok(Vec::new()));
+        assert_eq!(words(&says(3, 3, 0)).count(), 1);
+        refused(&says(0, 0, 0), &folder, "nobody asked Linux there");
+        refused(
+            &says(2, 3, 1),
+            &folder,
+            "should have 1 new records, and has 0",
+        );
+        refused(
+            &(log.clone() + &says(0, 3, 3)),
+            &folder,
+            "should have 3 new records, and has 2",
+        );
+        take(&(log + &says(1, 3, 2)), &folder).expect("both are there");
     }
 
     #[test]

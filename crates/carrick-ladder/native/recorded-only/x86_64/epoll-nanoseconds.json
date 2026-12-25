@@ -1,0 +1,44 @@
+{
+  "program": "epoll",
+  "arch": "x86_64",
+  "program_sha256": "cd0ec6c737246967c77b4941678698bfec16da1d2c3339a47a70f99039e835e8",
+  "args": [
+    "nanoseconds"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1298,
+  "stdout_sha256": "20f43741fc7965d549c826dbca68926932cfc6ee132e48fbb1e28a4ffdc63f6b",
+  "stdout": "its list is empty\n  no time 0\n  a nanosecond 0\n    so much time has passed 1\n  20 milliseconds 0\n    so much time has passed 1\n  1.001 seconds 0\n    so much time has passed 1\na child writes: for ever 1\n  for 5\n    events 1\nsomething is there\n  no time 1\na time that there isn't\n  -1 second -22\n    and the events nowhere -22\n    and a set nowhere -22\n  the smallest number of seconds -22\n    and the events nowhere -22\n    and a set nowhere -22\n  -1 nanosecond -22\n    and the events nowhere -22\n    and a set nowhere -22\n  10^9 nanoseconds -22\n    and the events nowhere -22\n    and a set nowhere -22\n  as many as there are, less one 1\n    and the events nowhere -14\n    and a set nowhere -14\na time at a wrong address\n  nowhere -14\n    and room for 0 -14\n    and a set of length 4 -14\n  in the kernel -14\n    and room for 0 -14\n    and a set of length 4 -14\nother mistakes\n  room for 0 -22\n  the events nowhere -14\n  a set nowhere -14\n  a set of length 4 -22\n  no set, and length 4 1\nSIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n  no time 0\n    heard 0\n    blocked 1\n      10\nSIGUSR1 comes again and again, with SA_RESTART\n  for ever -4\n  1,000 seconds -4\n    there are still so many seconds 1000\n      nanoseconds 5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2f1cf091cbf80e17b22a42cca74d7e536e7ddaf4051a0a1a1f3a52bb792d1b80",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      35,
+      39,
+      56,
+      61,
+      62,
+      228,
+      233,
+      291,
+      293,
+      441
+    ],
+    "unnoticed": []
+  }
+}

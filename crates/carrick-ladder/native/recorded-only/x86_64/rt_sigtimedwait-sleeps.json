@@ -1,11 +1,11 @@
 {
   "program": "rt_sigtimedwait",
   "arch": "x86_64",
-  "program_sha256": "9c02cb051780f25d39252da8598d71681fd9677d3eff5023e57d41aff4627604",
+  "program_sha256": "49746e395677e0c38ca800a5f9a326a1c4a2bc47fa82b2d07271f99c01f7e412",
   "args": [
     "sleeps"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
