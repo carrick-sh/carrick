@@ -94,6 +94,7 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
         )
         .env("CARGO_LINES", &lines)
         .env("RUSTFLAGS", "")
+        .env_remove("RUSTDOCFLAGS")
         .env("FAIL_AT", fail_at.to_string())
         .status()
         .unwrap();
@@ -101,10 +102,17 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
     (done, lines.lines().map(str::to_owned).collect())
 }
 
-/// Everything that the script asks for: as the tree is, and with the planted mistakes.
+/// What the script asks for beside `clippy`: all documentation, and no warning in it.
+const DOCS: &str = " docs -D warnings doc --locked --workspace --no-deps";
+/// Everything that the script asks `clippy` for: as the tree is, and with the planted mistakes.
 static CALLS: LazyLock<[Vec<String>; 2]> = LazyLock::new(|| {
-    let (done, lines) = script(0);
+    let (done, mut lines) = script(0);
     assert!(done.success(), "{done}");
+    assert_eq!(
+        lines.pop().as_deref(),
+        Some(DOCS),
+        "the last line is for the documentation"
+    );
     let (planted, ordinary): (Vec<_>, Vec<_>) = lines
         .into_iter()
         .partition(|line| line.starts_with("--cfg carrick_planted "));
@@ -295,7 +303,8 @@ fn every_crate_is_linted_as_it_says() {
 /// A finding that doesn't stop the script is one that nobody sees.
 #[test]
 fn every_line_can_fail() {
-    for n in 1..=CALLS.iter().map(Vec::len).sum() {
+    // And the one for the documentation.
+    for n in 1..=CALLS.iter().map(Vec::len).sum::<usize>() + 1 {
         let (done, lines) = script(n);
         let what = &lines[n - 1];
         assert!(!done.success(), "the script passes when this fails: {what}");
@@ -325,7 +334,12 @@ fn a_library_explains_its_names() {
 #[test]
 fn every_crate_takes_the_lints() {
     for krate in fs::read_dir(root().join("crates")).unwrap() {
-        let manifest = krate.unwrap().path().join("Cargo.toml");
+        let krate = krate.unwrap().path();
+        // The Finder of a Mac leaves a `.DS_Store` in each folder that somebody looks into.
+        if !krate.is_dir() {
+            continue;
+        }
+        let manifest = krate.join("Cargo.toml");
         let text = fs::read_to_string(&manifest).unwrap();
         let takes = text.contains("\n[lints]\nworkspace = true\n");
         assert!(takes, "{}", manifest.display());

@@ -33,6 +33,7 @@ test = false
 carrick-arch.workspace = true
 carrick-bare.workspace = true
 carrick-elf.workspace = true
+carrick-files.workspace = true
 carrick-guest-linux.workspace = true
 carrick-kernel.workspace = true
 carrick-linux-abi.workspace = true

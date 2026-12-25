@@ -13,9 +13,10 @@ fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::plant::{
-        Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
-        left_to_nobody, listed, run_built, test_uses_vm, watch,
+        PARTS, Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
+        left_to_nobody, listed, part, run_built, share, test_uses_vm, watch,
     };
+    use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
         carrick_bare::mistakes::MISTAKES,
         carrick_cpu_arm64::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
+        carrick_files::mistakes::MISTAKES,
         carrick_guest_linux::mistakes::MISTAKES,
         carrick_kernel::mistakes::MISTAKES,
         carrick_kvm::mistakes::MISTAKES,
@@ -70,15 +72,21 @@ fn main() -> ExitCode {
         .collect();
     let mut wrong = forgotten(&have_a_list, &all);
     wrong.append(&mut misplaced(LANES, &all));
+    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
+    let steps = steps.expect("what CI does");
+    wrong.append(&mut left_to_nobody(&all, &steps));
+    let tests = tests_in(&root).expect("our own tests");
+    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
+    wrong.append(&mut missing_somewhere(&tests, &all));
 
-    let everything = all.clone();
     let asked = env::args().nth(1);
     let lane = LANES
         .iter()
         .find(|lane| asked.as_deref() == Some(lane.name));
+    let half = asked.as_deref().and_then(part);
     match asked.as_deref() {
         None => {}
-        Some(_) if lane.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
+        Some(_) if lane.is_some() || half.is_some() || asked.as_deref() == Some(ARM_LINUX) => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") => {
             print!("{}", listed(&all));
@@ -109,7 +117,7 @@ fn main() -> ExitCode {
             let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
             let lanes = lanes.join(", ");
             eprintln!(
-                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), or nothing at all, and not {other:?}"
+                "mistakes.sh knows `list`, `miri`, `{ARM_LINUX}`, a lane ({lanes}), a part as `1/{PARTS}`, or nothing at all, and not {other:?}"
             );
             return ExitCode::FAILURE;
         }
@@ -120,6 +128,9 @@ fn main() -> ExitCode {
     all.retain(|mistake| !on_arm_linux || mistake.only_on == Some(ARM_LINUX));
     let whole = all.len();
     all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
+    let all = share(all, half);
+    let only = lane.map(|lane| format!("lane {}", lane.name));
+    let only = only.or_else(|| Some(format!("part {}", half.and(asked.as_deref())?)));
 
     let cpu = if on_arm_linux {
         ARM_LINUX
@@ -199,9 +210,6 @@ fn main() -> ExitCode {
     let wall = started.elapsed();
 
     report.errors.append(&mut wrong);
-    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
-    let steps = steps.expect("what CI does");
-    report.errors.extend(left_to_nobody(&everything, &steps));
 
     let mut slowest = report.took.clone();
     slowest.sort_by(|a, b| b.wall.cmp(&a.wall).then_with(|| a.name.cmp(b.name)));
@@ -295,25 +303,29 @@ fn main() -> ExitCode {
             "\nQUICK     {name} says `only_waits`, and ended after {took:.1?}, not {WAITS:?} or more."
         );
     }
-    outcome(whole, lane.map(|lane| (lane.name, all.len())), &report)
+    outcome(
+        whole,
+        only.as_deref().map(|only| (only, all.len())),
+        &report,
+    )
 }
 
-/// What is wrong, and the sum. The last line is the same for every way to run, but for a single lane: whoever looks
+/// What is wrong, and the sum. The last line is the same for every way to run, but for a single lane or part: whoever looks
 /// for a whole run mustn't take that for one.
 #[cfg(carrick_planted)]
 fn outcome(
     whole: usize,
-    lane: Option<(&str, usize)>,
+    only: Option<(&str, usize)>,
     report: &carrick_ladder::plant::Report,
 ) -> ExitCode {
     for error in &report.errors {
         eprintln!("\n{error}");
     }
-    match lane {
+    match only {
         None => println!("\nOf {whole}: {report}"),
-        Some((lane, tried)) => println!(
-            "\nNOT A WHOLE RUN, only the lane {lane}: {tried} of {whole} mistakes. {} noticed, {} left out for another \
-             CPU, {} wrong. The other {} belong to other lanes, and a landing tries them.",
+        Some((only, tried)) => println!(
+            "\nNOT A WHOLE RUN, only the {only}: {tried} of {whole} mistakes. {} noticed, {} left out for another \
+             CPU, {} wrong. The other {} belong to others, and a landing tries them.",
             report.noticed.len(),
             report.left_out.len(),
             report.errors.len(),

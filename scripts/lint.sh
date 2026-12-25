@@ -63,3 +63,5 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     lint --no-deps --target $target $(as personality) -- $guest $door -W clippy::disallowed_types
     lint --no-deps --target $target $(as kernel) -- $guest -W clippy::disallowed_types
 done
+# The documentation too. A link that leads nowhere, or to something private, is an error only here.
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
