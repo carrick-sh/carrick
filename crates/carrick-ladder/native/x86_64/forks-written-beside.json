@@ -1,0 +1,31 @@
+{
+  "program": "forks",
+  "arch": "x86_64",
+  "program_sha256": "9c457841ee370bfc71ca0016b34d4c6a8ac024b3f15cf942da0e3609ab9c885d",
+  "args": [
+    "100",
+    "1",
+    "written-beside"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 70,
+  "stdout_sha256": "efcf3ad86eb6fde57c6da493a4dc03b08e24f59d3fb2821dc6b343b71d4a9b13",
+  "stdout": "children that came and went: 100\nwrites that its pages have seen: 356\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
+}

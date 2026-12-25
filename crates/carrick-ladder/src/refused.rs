@@ -48,6 +48,7 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 /// `reads_input` is another matter. `refuses` puts the null device where its input is. All records name the `refuses` that they
 /// were taken with, so they'd all have to be taken again if it learnt to leave an input alone.
 pub const NOT_ASKED_YET: &[&str] = &[
+    "another",
     "carries",
     "mappings",
     "mappings-child",
@@ -240,8 +241,8 @@ pub const EXCEPTIONS: &[Exception] = &[
     Exception {
         name: "openat",
         call: both(257, 56),
-        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these two off",
-        whose: Cases(&["regroup", "regroup-ignored"]),
+        why: "openat: it opens nothing but `/proc`, and carrick says ENOSYS there too. Slice 3 brings that, and takes these off",
+        whose: Cases(&["another", "regroup", "regroup-ignored"]),
     },
     Exception {
         name: "pipe2",

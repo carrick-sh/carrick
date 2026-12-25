@@ -13,22 +13,23 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
+    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace, wall_at_zero,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
-    SlotId, SlotTable, Span, Stumbling, index, wrong,
+    SlotId, SlotTable, Span, Stumbling, Ticks, index, wrong,
 };
 use std::{
     collections::TryReserveError,
     hint, io,
+    num::NonZeroU64,
     ops::Range,
     os::fd::AsRawFd,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// What no correct kernel does. Whoever gets it stops the machine first, and lets go of the reply after
@@ -129,6 +130,15 @@ impl Link {
     /// How often a CPU came back from the guest.
     pub fn exits(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.entries().exits)
+    }
+    /// What everybody waits for just now, a line for each thing. For people, when somebody gives up: a CPU that goes on may have
+    /// changed all of it already.
+    pub fn stands(&self) -> Vec<String> {
+        let mut all = self.board.stands();
+        if let Some(wire) = self.wire.get() {
+            all.extend(wire.stands())
+        }
+        all
     }
     /// Exact once every CPU has left.
     pub fn counts(&self) -> [u64; Count::ALL] {
@@ -352,6 +362,59 @@ impl Wire {
             let_the_kernel_look();
             self.slot(slot).answer(reply);
         }
+    }
+    /// What the kernel has asked for and we haven't answered, what lies in the rings, and what each CPU has noted last.
+    fn stands(&self) -> Vec<String> {
+        /// How many of a CPU's notes tell enough.
+        const NOTES: usize = 12;
+        let table = &self.table().slots;
+        let out = table.iter().zip(&self.out).enumerate();
+        let out = out.filter(|(_, (_, out))| out.load(Relaxed));
+        let mut all: Vec<_> = out
+            .map(|(n, (slot, _))| match slot.asked() {
+                Ok(what) => format!("we owe the kernel an answer in slot {n}: {what:?}"),
+                Err(BadSlot) => format!("we owe the kernel an answer in slot {n}"),
+            })
+            .collect();
+        let notes = trace(&self.ram, &self.record);
+        // The boot record says what the wall clock was when the CPUs' counter was 0. A note from just now would say the same of it, and an
+        // older one says a later time, by its age. If somebody has set the clock since the machine began, the ages are wrong by that
+        // much, and may be negative.
+        let now = SystemTime::now();
+        let hz = NonZeroU64::new(self.record.counter_hz).unwrap_or(NonZeroU64::MIN);
+        let age = |time| {
+            let zero = wall_at_zero(now, Ticks(time), hz);
+            zero.0.saturating_sub(self.record.wall.0) / 1_000
+        };
+        let latest = notes.iter().flatten().map(|note| note.time).max();
+        let youngest = latest.map(age).unwrap_or_default();
+        let from = if wrong!(AgesCountFromTheLastNote) {
+            youngest
+        } else {
+            0
+        };
+        let age = |time| age(time).saturating_sub(from);
+        all.push(match latest {
+            Some(time) => format!(
+                "the last note of all is {}us old: {time:#x}, by a counter that makes {hz} ticks a second",
+                age(time)
+            ),
+            None => "no CPU has noted anything".into(),
+        });
+        for (cpu, notes) in (0..self.record.cpus).zip(&notes) {
+            let rings = self.rings(CpuId(cpu));
+            let (requests, answers) = (rings.outbox.waiting(), rings.replies.waiting());
+            let mut line = format!(
+                "cpu {cpu}: {requests} requests that we haven't taken, {answers} answers that it hasn't taken. Its last notes, and how old they are:"
+            );
+            for note in notes.iter().rev().take(NOTES).rev() {
+                let (event, thread, about) = (note.event, note.thread, note.about);
+                let us = age(note.time);
+                line += &format!(" {us}us {event:?}(thread {thread}, {about:#x})")
+            }
+            all.push(line)
+        }
+        all
     }
     /// Nothing, once every CPU has left.
     fn with_vm<R>(&self, f: impl FnOnce(&Vm) -> R) -> Option<R> {

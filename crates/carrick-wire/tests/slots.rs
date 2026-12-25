@@ -4,11 +4,12 @@
 //! every one.
 use carrick_bare::{AtLeast, Meeting};
 use carrick_wire::{
-    BadSlot, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS, SlotId,
-    SlotTable, Span, StartError, StreamId, Verb,
+    BadSlot, CpuRings, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS,
+    SlotId, SlotTable, Span, StartError, StreamId, Verb,
 };
 use std::{
     hint::black_box,
+    mem::offset_of,
     sync::{
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
@@ -401,6 +402,34 @@ fn a_full_ring_loses_nothing_as_its_numbers_wrap() {
     assert_eq!(ring.pop(), Ok(None));
     let now = [tail, head].map(|number| number.load(Relaxed));
     assert_eq!(now, [SLOTS as u32 / 2; 2]);
+}
+
+/// Whoever gives up on a machine shows how many lie in each ring, so that has to be right for both, also while the numbers wrap.
+#[test]
+fn a_ring_says_how_many_nobody_has_taken() {
+    let mut memory = Memory::new();
+    let racy = memory.racy();
+    let rings = &table(&racy).cpus[0];
+    let replies = OUTBOX + offset_of!(CpuRings, replies);
+    for (ring, at) in [(&rings.outbox, OUTBOX), (&rings.replies, replies)] {
+        for before in [0, !0, 1 << 31] {
+            for number in [at, at + 128] {
+                let number: &AtomicU32 = racy.view(number).unwrap();
+                number.store(before, Relaxed);
+            }
+            let mut waiting = vec![ring.waiting()];
+            for slot in [SlotId(5), SlotId(6)] {
+                let _ = ring.push(slot);
+                waiting.push(ring.waiting())
+            }
+            for slot in [SlotId(5), SlotId(6)] {
+                assert_eq!(ring.pop(), Ok(Some(slot)));
+                waiting.push(ring.waiting())
+            }
+            let want = [0, 1, 2, 1, 0];
+            assert_eq!(waiting, want, "nobody has taken them, from {before} on");
+        }
+    }
 }
 
 /// The other side can write what it likes. The worst that comes out is a slot that is there, or a refusal.

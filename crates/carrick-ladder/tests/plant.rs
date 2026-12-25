@@ -2,12 +2,14 @@
 #[path = "plant/stub.rs"]
 mod stub;
 
+use carrick_ladder::folder::Folder;
 use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of, forgotten,
-    left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids, parse_test_list,
-    run_built, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, PARTS, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of,
+    forgotten, left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids,
+    parse_test_list, part, run_built, share, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
+use carrick_ladder::sources::{Build, missing_somewhere, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
     collections::BTreeSet,
@@ -448,6 +450,152 @@ fn what_no_step_of_ci_tries_is_reported() {
     assert!(error.contains("mistakes.sh aarch64-linux"), "{error}");
     let there = format!("{there}      - run: scripts/mistakes.sh aarch64-linux\n");
     assert!(left_to_nobody(&arm, &there).is_empty());
+}
+
+/// A repository with one package, whose only file of tests is this.
+fn with_tests(text: &str) -> Folder {
+    let root = Folder::new("sources").expect("a folder");
+    let tests = root.join("crates/p/tests");
+    fs::create_dir_all(&tests).expect("a folder in it");
+    fs::write(tests.join("t.rs"), text).expect("a file in that");
+    root
+}
+
+/// `a_signal_may_come_before_the_end` was one (#4912). An ordinary build ignores it, and the runner runs only what a mistake names.
+#[test]
+fn a_test_that_nobody_runs_is_named() {
+    // Our own reader reads this file too, and shall take none of these for a test of ours.
+    let text = [
+        "#[test]",
+        "fn everybody_runs_it() {}",
+        "#[test]",
+        "#[ignore = \"it only measures\"]",
+        "fn a_person_runs_it() {}",
+        "mod within {",
+        "    #[test]",
+        "    #[cfg_attr(",
+        "        any(debug_assertions, not(carrick_planted)),",
+        "        ignore = \"only a planted build can do that\"",
+        "    )]",
+        "    pub fn needs_a_mistake() {}",
+        "}",
+        "#[cfg(all(carrick_planted, target_os = \"macos\"))]",
+        "#[test]",
+        "fn is_there_only_then() {}",
+        "#[cfg(all(carrick_planted, debug_assertions))]",
+        "#[test]",
+        "fn a_release_lacks_it() {}",
+    ];
+    let root = with_tests(&text.join("\n"));
+    let tests = tests_in(&root).expect("one file");
+    let lost = |all: &[Planted], steps: &str| run_by_nobody(&tests, all, steps);
+    let errors = lost(&[], "# - run: cargo test within::needs_a_mistake");
+    assert_eq!(errors.len(), 3, "nobody misses it: {errors:?}");
+    let first = "crates/p/tests/t.rs:12: only a planted build runs `p within::needs_a_mistake`";
+    assert!(errors[0].starts_with(first), "{errors:?}");
+    assert!(errors[1].contains("`p is_there_only_then`"), "{errors:?}");
+    assert!(errors[2].contains("`p a_release_lacks_it`"), "{errors:?}");
+
+    // A mistake or a step of CI for each.
+    let named = [planted(
+        "a::B",
+        &[
+            Witness {
+                test: "p is_there_only_then",
+                says: SAYS,
+            },
+            Witness {
+                test: "p a_release_lacks_it",
+                says: SAYS,
+            },
+        ],
+    )];
+    let run = "- run: cargo test --release -p p --test t within::needs_a_mistake";
+    let planted = "  env:\n    RUSTFLAGS: --cfg carrick_planted";
+    assert_eq!(lost(&named, &format!("{run}\n{planted}")), [""; 0]);
+    let of_another = run.replace("-p p", "-p q");
+    for step in [
+        run.into(),
+        format!("{run}\n- run: another\n{planted}"),
+        format!("{of_another}\n{planted}"),
+        // The test is ignored unless it's a release.
+        format!("{}\n{planted}", run.replace(" --release", "")),
+    ] {
+        let errors = lost(&named, &step);
+        assert_eq!(errors.len(), 1, "that step doesn't run it:\n{step}");
+    }
+}
+
+/// `TwoIsAYes` named one that only Linux has, and a Mac said so after 18 minutes (#4917). Any machine can say it at once.
+#[test]
+fn a_test_that_a_mac_lacks_is_named() {
+    const TEST: &[Witness] = &[Witness {
+        test: "p asks_linux",
+        says: SAYS,
+    }];
+    let errors = |text: &str, only_on| {
+        let mistake = Planted {
+            only_on,
+            ..planted("a::B", TEST)
+        };
+        let tests = tests_in(&with_tests(text)).expect("one file");
+        assert_eq!(tests.len(), 1, "{tests:?}");
+        missing_somewhere(&tests, &[mistake])
+    };
+    let of_linux = "#![cfg(target_os = \"linux\")]\n#[test]\nfn asks_linux() {}\n";
+    assert_eq!(
+        errors(of_linux, None),
+        [
+            "crates/p/tests/t.rs:3: `p asks_linux` doesn't run on macos with aarch64, and a::B needs it there"
+        ],
+        "nobody misses it"
+    );
+    // The runner on a Mac tries these too, and never those for x86-64.
+    assert_eq!(errors(of_linux, Some("aarch64")).len(), 1);
+    assert_eq!(errors(of_linux, Some("x86_64")), [""; 0]);
+    assert_eq!(errors(of_linux, Some("aarch64-linux")), [""; 0]);
+    for (its_own, missing) in [
+        ("#[cfg(target_os = \"linux\")]", 1),
+        (
+            "#[cfg_attr(not(target_os = \"linux\"), ignore = \"needs Linux\")]",
+            1,
+        ),
+        ("#[cfg(unix)]", 0),
+        // The runner's build has them.
+        ("#[cfg(debug_assertions)]", 0),
+        ("#[cfg(not(debug_assertions))]", 2),
+        // The runner has a planted build.
+        ("#[cfg_attr(not(carrick_planted), ignore = \"\")]", 0),
+        ("#[ignore = \"it only measures\"]", 2),
+    ] {
+        let text = format!("#[test]\n{its_own}\nfn asks_linux() {{}}\n");
+        assert_eq!(errors(&text, None).len(), missing, "{its_own}");
+    }
+}
+
+/// The compiler and we read the same tests in this very program, wherever its modules are.
+#[test]
+fn whoever_reads_finds_what_the_compiler_finds() {
+    let here = env::current_exe().expect("this program");
+    let compiled = list_tests(&here, LONG).expect("its tests");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let all = tests_in(&root).expect("our own tests");
+    let on = if cfg!(target_os = "macos") {
+        Build::MAC
+    } else if cfg!(target_arch = "x86_64") {
+        Build::KVM
+    } else {
+        Build::ARM_LINUX
+    };
+    let ours = |at: &str| at.contains("tests/plant.rs:") || at.contains("tests/plant/");
+    let read = all
+        .iter()
+        .filter(|test| ours(&test.at) && test.is_there(on));
+    let read: BTreeSet<_> = read
+        .filter_map(|test| test.name.strip_prefix("carrick-ladder "))
+        .collect();
+    let compiled: BTreeSet<_> = compiled.iter().map(|name| &name[..]).collect();
+    assert_eq!(read, compiled, "the compiler has other tests");
 }
 
 /// Whoever moves the lists compares this before and after. So nothing may be missing from it.
@@ -1267,4 +1415,66 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed, ["w::Both"]);
     assert_eq!(report.hardly_waited, []);
+}
+
+/// CI runs the parts side by side. A mistake that is in none of them would never be tried, and a part without a machine neither.
+#[test]
+fn every_mistake_is_in_one_part() {
+    const fn of(test: &'static str) -> Witness {
+        Witness { test, says: SAYS }
+    }
+    const ONE: &[Witness] = &[of("p one")];
+    const TWO: &[Witness] = &[of("p two")];
+    const THREE: &[Witness] = &[of("p three"), of("p one")];
+    const FOUR: &[Witness] = &[of("p four")];
+    let all = [
+        planted("a::A", ONE),
+        planted("a::B", ONE),
+        planted("a::C", TWO),
+        planted("a::D", THREE),
+        planted("a::E", ONE),
+        planted("a::F", FOUR),
+        planted("a::G", TWO),
+    ];
+    let names_in = |part| -> Vec<_> {
+        let its = share(all.to_vec(), part);
+        its.iter().map(|mistake| mistake.name).collect()
+    };
+    let parts: Vec<_> = (0..PARTS).map(|part| names_in(Some(part))).collect();
+    for Planted { name, .. } in all {
+        let times = parts.iter().flatten().filter(|it| **it == name).count();
+        assert_eq!(
+            times, 1,
+            "mistake {name} is tried {times} times instead of once"
+        );
+    }
+    // Every part runs a test with nothing planted before it plants a mistake for it. So one test is in one part.
+    for same in [&["a::A", "a::B", "a::E"][..], &["a::C", "a::G"]] {
+        let has = |part: &&Vec<_>| same.iter().any(|name| part.contains(name));
+        let parts = parts.iter().filter(has).count();
+        assert_eq!(parts, 1, "{same:?} have one test, and {parts} parts");
+    }
+    assert!(parts.iter().all(|part| !part.is_empty()), "{parts:?}");
+    assert_eq!(names_in(None).len(), all.len(), "a run without parts");
+    let names: Vec<_> = (1..=PARTS).map(|n| format!("{n}/{PARTS}")).collect();
+    for (nr, name) in names.iter().enumerate() {
+        assert_eq!(part(name), Some(nr));
+    }
+    let after = format!("{}/{PARTS}", PARTS + 1);
+    for none in ["", "1", "0/2", "core", &after] {
+        assert_eq!(part(none), None, "{none:?} is no part");
+    }
+    let checks = include_str!("../../../.github/workflows/checks.yml");
+    let (_, job) = checks
+        .split_once("\n  mistakes:\n")
+        .expect("the job `mistakes`");
+    let job = job.split("\n\n").next().expect("its lines");
+    for line in [
+        format!("        part: [{}]", names.join(", ")),
+        "      - run: scripts/mistakes.sh ${{ matrix.part }}".into(),
+        // One part has a step more. With another number of parts, none would have it.
+        format!("      - if: matrix.part == '{PARTS}/{PARTS}'"),
+    ] {
+        assert!(job.lines().any(|it| it == line), "it has no `{line}`");
+    }
 }
