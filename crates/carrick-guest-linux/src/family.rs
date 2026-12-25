@@ -11,12 +11,12 @@ use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{
     Group, Pid, Sees, Session, Signal, SignalSet, Status, Tid, ToGroup, WaitOptions, Whom,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
+use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
     Alert, At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State,
     Top,
 };
-use carrick_wire::{check, must, stop};
+use carrick_wire::{InARow, check, must, stop};
 use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
@@ -99,7 +99,7 @@ impl<S: Sys> Pooled for Family<S> {
     }
 }
 struct Known<S: Sys> {
-    people: Map<Pid, Number<S>, S>,
+    people: Map<Pid, Number<S>, S, Row<Pid>>,
     /// The number that was given out last.
     last: Pid,
     /// Whoever is just leaving children behind.
@@ -256,19 +256,23 @@ const IS_A_NUMBER: &str = "a number is from 1 to the highest";
 
 impl<S: Sys> Known<S> {
     /// The next one that nobody has, and no group and no session either. `None` if all are taken.
-    fn takes_a_number(&mut self, place: Vacant<Pid, Number<S>, S>) -> Option<Pid> {
-        let mut next = self.last;
-        for _ in 0..HIGHEST {
-            let after = next.get().saturating_add(1);
-            let after = if after > HIGHEST { AND_THEN } else { after };
-            next = must(Pid::new(after), IS_A_NUMBER);
-            if self.people.get(&next).is_none() || wrong!(TwoHaveOneNumber) {
-                self.people.insert(place, next, Number::new());
-                self.last = next;
-                return Some(next);
-            }
-        }
-        None
+    ///
+    /// It's one way down the map, or two after the highest number, however many are taken. Every CPU may be waiting meanwhile.
+    fn takes_a_number(&mut self, place: Vacant<Pid, Number<S>, S, Row<Pid>>) -> Option<Pid> {
+        let free_from = |number: Pid| {
+            let free = if wrong!(TwoHaveOneNumber) {
+                Some(number)
+            } else {
+                self.people.lowest_free(number)
+            };
+            free.filter(|free| free.get() <= HIGHEST)
+        };
+        let and_then = must(Pid::new(AND_THEN), IS_A_NUMBER);
+        let next = self.last.after().and_then(free_from);
+        let next = next.or_else(|| free_from(and_then))?;
+        self.people.insert(place, next, Number::new());
+        self.last = next;
+        Some(next)
     }
     /// It belongs wherever its parent does at this moment, and this says where. The first process begins a session.
     fn begins(

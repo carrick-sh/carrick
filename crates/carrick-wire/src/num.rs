@@ -26,7 +26,8 @@ pub const fn low_byte(n: u64) -> u8 {
     n as u8
 }
 
-/// A number of a row in which they are given out, the lowest free one first, as descriptors are.
+/// A number of a row in which they are given out: always the lowest one that is free, from some number on. For a descriptor that's where the
+/// program wants it, and for a process it's right after the last one.
 pub trait InARow: Copy + Ord {
     /// The one right after it. `None` after the last that there can be.
     fn after(self) -> Option<Self>;
