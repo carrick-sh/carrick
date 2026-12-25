@@ -1,6 +1,6 @@
 //! Who is who: processes, threads and groups. credentials(7).
 use crate::{Errno, Fd, FromAnyArg, FromArg, Signal, Word, call::only_here::OnlyHere};
-use carrick_wire::{low_half, record, wrong};
+use carrick_wire::{InARow, low_half, record, wrong};
 
 /// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
 ///
@@ -27,6 +27,11 @@ impl Pid {
     /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+impl InARow for Pid {
+    fn after(self) -> Option<Pid> {
+        Pid::new(self.0.saturating_add(1))
     }
 }
 
@@ -264,8 +269,8 @@ impl CloneFlags {
     pub const fn tells_the_child(self) -> bool {
         self.0 & CloneFlags::TELLS_THE_CHILD != 0
     }
-    /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: real Linux makes that
-    /// child too (`programs/clones.rs`). `fork` asks for SIGCHLD.
+    /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: Linux makes that child
+    /// too, up to 7.0. 7.3 answers EINVAL. `fork` asks for SIGCHLD.
     pub const fn at_its_end(self) -> Option<Signal> {
         Signal::new(self.0 & CloneFlags::SIGNAL)
     }

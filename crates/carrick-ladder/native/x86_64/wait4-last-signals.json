@@ -1,7 +1,7 @@
 {
   "program": "wait4",
   "arch": "x86_64",
-  "program_sha256": "c17c97600f0e7e543a3b344be8a0a0ecc3e2260f59c8665b14c71a066c48fbe2",
+  "program_sha256": "630d9db78b98e4520a875e7db8ab8f7aa99ca879a7e0f83bf03b41e8682ef6fb",
   "args": [
     "last-signals"
   ],
@@ -10,14 +10,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1064,
-  "stdout_sha256": "5e5235707fac7930353b5a1fe71c949719238f21b250358fc3fac58ff0eaca29",
-  "stdout": "a parent waits, and its child ends with a signal for it\n  signal 15\n    how that has ended 1\n    the status 15\n    and the child 256\n  signal 10\n    how that has ended 1\n    the status 10\n    and the child 256\n  signal 9\n    how that has ended 1\n    the status 9\n    and the child 256\n  signal 64\n    how that has ended 1\n    the status 64\n    and the child 256\n  signal 18\n    how that has ended 1\n    the status 1792\n    and the child 256\n  signal 23\n    how that has ended 1\n    the status 1792\n    and the child 256\n  signal 17\n    how that has ended 1\n    the status 1792\n    and the child 256\na parent ignores it, and sleeps in a wait for the child\n  1\n    the status 768\nboth are held back. One is ignored, and the child leaves an orphan\n  these wait 2\n      10\n      17\n  the child 1\n    the status 1024\n  the orphan 1280\nboth are ignored\n  these wait 0\n  a child 1\n    the status 1536\n  one with SIGCHLD -10\n  these wait 1\n      10\nprocess 1 of a container has no handler, and lives\n  1\n    the status 2048\n  1\n    the status 2048\n  1\n    the status 2048\n",
+  "stdout_bytes": 1168,
+  "stdout_sha256": "fff9f9539732b11c557ad23697816e6b2d6ae38ee061d86b3091ee7ead5e60f3",
+  "stdout": "a parent waits, and its child ends with a signal for it\n  signal 15\n    how that has ended 1\n    the status 15\n    and the child 256\n  signal 10\n    how that has ended 1\n    the status 10\n    and the child 256\n  signal 9\n    how that has ended 1\n    the status 9\n    and the child 256\n  signal 64\n    how that has ended 1\n    the status 64\n    and the child 256\n  signal 18\n    how that has ended 1\n    the status 1792\n    and the child 256\n  signal 23\n    how that has ended 1\n    the status 1792\n    and the child 256\n  signal 17\n    how that has ended 1\n    the status 1792\n    and the child 256\na parent ignores it, and sleeps in a wait for the child\n  1\n    the status 768\nSIGCHLD is held back, and a child ends without a signal\n  these wait 0\n  the child 1\n    the status 512\nboth are held back. One is ignored, and the child leaves an orphan\n  these wait 2\n      10\n      17\n  the child 1\n    the status 1024\n  the orphan 1280\nboth are ignored\n  these wait 0\n  a child 1\n    the status 1536\n  one with SIGCHLD -10\n  these wait 1\n      10\nprocess 1 of a container has no handler, and lives\n  1\n    the status 2048\n  1\n    the status 2048\n  1\n    the status 2048\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "17a888ad259883a494aaa2907fe30406bcf99c43083ac7a78dca39aabdafbbb0",
     "noticed": [
       0,
       1,

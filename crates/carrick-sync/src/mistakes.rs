@@ -223,8 +223,11 @@ carrick_wire::mistakes! {
     MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
         says "a thread sleeps for ever"];
     /// Whoever waits for a sleeping lock can't be killed there.
-    MutexHidesAKill => ["carrick-sync model::locks::many::mutex_killed_while_it_is_held"
-        says "a thread sleeps for ever"];
+    MutexHidesAKill => [
+        "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
+            says "a thread sleeps for ever",
+        "carrick-ladder a_kill_ends_the_wait_for_a_new_right"
+            says "a write waited for all of a change, and had been killed"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
     /// Whoever finds a lock left to somebody else takes it.
@@ -345,6 +348,9 @@ carrick_wire::mistakes! {
     /// One round of the drain list, without what the errands added.
     DrainsOnce => ["carrick-sync model::objects::many::object_before_idle"
         says "O7: a CPU went on with something left to do"];
+    /// Whoever wants to know when the list is empty hears it before the first errand has run.
+    TheEndComesFirst => ["carrick-ladder a_touch_waits_for_an_unmap"
+        says "no memory, and some was on its way back"];
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];

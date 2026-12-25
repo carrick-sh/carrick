@@ -331,7 +331,7 @@ let (index, got) = cx.wait_any(&mut set, until)?;
 | Exec draining siblings | `Members` | I am the only member | each `leave` |
 | vfork parent | one flag | the child has let go of the space | the child, giving back its `Loan` |
 | Host queue full | the slot pool | a slot is free | whoever frees one |
-| Out of memory | the shortage list | enough pages came free | `bury`, on any CPU |
+| Out of memory | the lock of the free frames | a frame came free, or each CPU that had memory on its drain list has emptied that and no refused program still ends | `bury`, on any CPU |
 | **Fork meeting an exit** | — | **There is no such wait.** They share one short spinlock | — |
 
 A TLB flush isn't here. The machine layer spins for the other CPUs, and they answer from an interrupt wherever they are.
@@ -534,7 +534,7 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
   - `Reserved`
   - `Shared(Ref<MemObject>, offset)`
   - `Private(Option<(Ref<MemObject>, offset)>)`
-- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are two addresses for the personality.
+- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are three addresses for the personality.
 
 A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.
 
@@ -599,6 +599,8 @@ If memory runs out, drop the half-made child. The parent needs no repair, becaus
 **File pages.** A fill is a host operation owned by the page's slot. If the thread that asked is killed, the page still arrives and is kept. Write-back is owned by the object, and `fsync` waits for "clean" on it.
 
 **TLB flush** is the machine layer's. The core decides what to flush, holds the pages until it's done, and never waits for one under a spinlock.
+
+**Who hears that there is no memory** (#4964). Whoever finds no free frame gets in line, and whatever comes back goes to that line in order. Only the first in line can be refused. That happens once each CPU that had memory on its drain list when it became the first has emptied that list. A page fault that is refused ends its program. Then nobody else is refused until that program's memory is back. So one program ends where one is enough. The end needs no memory and waits for nobody, so everybody's wait ends. A call or a launch that is refused may go on without the memory, so nobody waits for its end. A kill isn't waited for either (SLICE2.md, 2.1).
 
 **Out of memory.** Holding no lock, the core frees clean file pages. If that isn't enough, it picks a victim (10.3) and waits, killably, for pages to come free. Fork is the one operation that can't know its needs beforehand. On a shortage it drops the half-made child, lets go of the lock, waits in the same way, and starts again.
 

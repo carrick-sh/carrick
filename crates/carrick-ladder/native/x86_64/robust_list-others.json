@@ -1,7 +1,7 @@
 {
   "program": "robust_list",
   "arch": "x86_64",
-  "program_sha256": "c558c2cc6306bbac8a9c91a321ff184ed1eb065932545ed5e5c2392023c1eadc",
+  "program_sha256": "0a2948143bd94d63d39d3bbb90e85ac4298bd550406f7e52fac32f86ebbf3df0",
   "args": [
     "others"
   ],
@@ -10,14 +10,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 632,
-  "stdout_sha256": "babc906547b2f0b17decc3eeb9a50fcf1b56bd05c3522c5ac5b12e174adc6d78",
-  "stdout": "a new child, about its parent 0\n  it is the parent's list 1\n  its length 24\nit sets one 0\nthe parent, about its child 0\n  it is the child's list 1\n  its length 24\n  about itself 0\n  its own list is as before 1\n  about its child, which is gone -3\n    the list 1515870810\n    its length 1515870810\na thread that isn't there -3\n    the list 1515870810\n    its length 1515870810\nthe largest number for a thread -3\n    the list 1515870810\n    its length 1515870810\na negative number -3\n    the list 1515870810\n    its length 1515870810\nthe lowest number -3\n    the list 1515870810\n    its length 1515870810\n  and no place to write to -3\n",
+  "stdout_bytes": 1179,
+  "stdout_sha256": "46958ca3e281cc84c6fcdc8c7d1b468d33b45b7eeb9a3c6031880f6581c06102",
+  "stdout": "a new child, about its parent 0\n  it is the parent's list 1\n  its length 24\nit sets one 0\nthe parent, about its child 0\n  it is the child's list 1\n  its length 24\n  about itself 0\n  its own list is as before 1\n  about its child, which has ended 0\n    the list 0\n    its length 24\n  about its child, which is gone -3\n    the list 1515870810\n    its length 1515870810\na child leaves no core dump, and asks about itself 0\n    the list 0\n    its length 24\n  by its number 0\n    the list 0\n    its length 24\n  about its parent, which leaves one 0\n    the list 0\n    its length 24\n  its parent, about the child -1\n    the list 1515870810\n    its length 1515870810\n    and no place to write to -1\n  when the child leaves one 0\n    the list 0\n    its length 24\n  when it leaves none, and has ended -1\n    the list 1515870810\n    its length 1515870810\na thread that isn't there -3\n    the list 1515870810\n    its length 1515870810\nthe largest number for a thread -3\n    the list 1515870810\n    its length 1515870810\na negative number -3\n    the list 1515870810\n    its length 1515870810\nthe lowest number -3\n    the list 1515870810\n    its length 1515870810\n  and no place to write to -3\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "eaa560befdc95f36e58607c0724874fccef5e79edc5bf256f69142649f7a1a75",
     "noticed": [
       0,
       1,
@@ -25,6 +25,8 @@
       39,
       56,
       61,
+      157,
+      247,
       273,
       274,
       293

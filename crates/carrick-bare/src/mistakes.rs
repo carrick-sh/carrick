@@ -8,9 +8,22 @@ carrick_wire::mistakes! {
     AnInstructionLeaves => ["carrick-bare every_instruction_ends_in_the_kernel" says "broken(the guest"];
     /// A program's call reaches the host's bell. The host answers it, and the guest goes on as if nothing had happened.
     AProgramRings => ["carrick-bare every_instruction_ends_in_the_kernel" says "a program rang the host's bell"];
+    /// A reader ends its copies and begins the next while somebody asks about it. What it gets then counts for the old ones, so
+    /// nobody waits until it has noticed that its pages have gone (#4979).
+    AnOldNumberWillDo => ["carrick-bare flush_waits_for_readers"
+        says "a reader has gone on, and its old copies count"];
     /// Our own arm64 CPU has no longer than a real one before a test counts as hanging.
     OurOwnCpuIsAsFast => ["carrick-bare host::tests::only_our_own_arm64_cpu_has_longer" says "how much longer"];
     /// A test that never ends doesn't say how far it got.
     NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
         says "nobody hears how far it got"];
+    /// It says how many tests have passed before it, and counts those that never had to wait for it.
+    OthersCountToo => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
+        says "Tests that passed before it: "];
+    /// Nor what its machine was doing.
+    NobodyAsksTheMachine => ["carrick-bare host::tests::whoever_never_ends_says_what_its_machine_does"
+        says "nobody hears what it does"];
+    /// The machine hangs while somebody asks it, and what it had said until then goes with it.
+    WhatWasSaidIsLost => ["carrick-bare host::tests::whoever_is_asked_may_hang_too"
+        says "what was said before is lost"];
 }

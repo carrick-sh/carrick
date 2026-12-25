@@ -16,9 +16,6 @@ carrick_wire::mistakes! {
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4: not as on Linux"];
-    /// A program wants a child that sends SIGTERM when it ends. It gets one, and never hears of its end.
-    AnyLastSignalWillDo => ["carrick-ladder a_child_with_another_last_signal_is_unwritten"
-        says "how the parent ended"];
     /// glibc's `fork` wants the child to find its number in its own memory. The parent writes it, and so it's in the parent's.
     TheParentGetsTheNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
@@ -54,7 +51,8 @@ carrick_wire::mistakes! {
     AYieldKeepsTheCpu => ["carrick-ladder a_yield_costs_exactly_this" says "100 rounds of yield on 1 CPUs"];
     /// `clone` makes a child that sends nothing when it ends. Its parent's plain wait gets it all the same.
     EveryCloneIsAFork => [
-        "carrick-ladder a_child_that_sends_nothing_is_as_on_linux" says "what carrick says",
+        "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
+        "carrick-ladder a_child_that_doesnt_send_sigchld_is_as_on_linux" says "what carrick says",
         "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
     /// `setpgid` for somebody who is no child of the caller says EPERM, as if the group were wrong. Linux says ESRCH.
     AStrangerIsForbidden => ["carrick-ladder groups_and_sessions_as_on_linux" says "groups: not as on Linux"];

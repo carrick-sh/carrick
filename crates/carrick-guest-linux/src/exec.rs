@@ -11,7 +11,7 @@
 //! | how many strings there are, and how long the path is | E2BIG |
 //! | the strings, from the environment's last back to the first argument | EFAULT, E2BIG |
 //! | what is in the file | ENOEXEC |
-//! | memory for the new program | ENOMEM |
+//! | memory for the new program, and whether the process may have so much | ENOMEM |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
 //! old one, with an argument in it, ends the old one, as in every call. [`AccessError::NoMemory`] is the same for both, so
@@ -35,11 +35,12 @@ use crate::{
     arguments,
     files::close_for_exec,
     linux::{Early, LinuxThread},
-    load::{Loader, Steps, first_stack, parse, place},
+    load::{Loader, Steps, first_stack, parse, place, will_have},
+    memory::Most,
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BEHIND, Errno, File, Limit, Payload, Resource, Told};
+use carrick_linux_abi::{BEHIND, Errno, File, FirstStack, Limit, Payload, Resource, Told};
 use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
@@ -143,7 +144,7 @@ where
         args: args.args.read(),
         env: args.env.read(),
     };
-    let stack = me.process.start.limit(&mut cx.at, Resource::Stack).soft;
+    let stack = me.about().limit(&mut cx.at, Resource::Stack).soft;
     // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {
@@ -154,22 +155,49 @@ where
     if wrong!(ClosesTooEarly) {
         close_for_exec(by.cx, me)?
     }
-    new_program(&mut by, &file, &lists, told)
+    let most = Most::for_the_caller(by.cx, me);
+    new_program(&mut by, &file, &lists, told, most)
 }
-/// All of the new program, in a space that nobody runs in yet.
+/// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
+/// all.
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     file: &File<'_>,
     lists: &Lists,
     told: Told,
+    most: Most,
 ) -> Result<(Ref<Space<S>>, Start), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let program = parse::<S>(file.bytes).map_err(not_started)?;
     let stack = first_stack(by.cx, told, file.path, &program).map_err(not_started)?;
+    let asked = fits(&stack, most);
+    if wrong!(ItIsBroughtAllTheSame) {
+        let _too_early = bring(by, &stack, &mut Again::new(lists, told))?;
+    }
+    asked?;
+    bring(by, &stack, &mut Again::new(lists, told))
+}
+/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
+fn fits(stack: &FirstStack<'_>, most: Most) -> Result<(), Early> {
+    let all = will_have(stack).map_err(not_started)?;
+    if all.may_begin(most) {
+        Ok(())
+    } else {
+        Err(Errno::ENOMEM.into())
+    }
+}
+fn bring<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    stack: &FirstStack<'_>,
+    strings: &mut Again<'_>,
+) -> Result<(Ref<Space<S>>, Start), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
-    let start = place(&space, by, &stack, &mut Again::new(lists, told));
+    let start = place(&space, by, stack, strings);
     let start = start.map_err(|why| match why {
         Failed::New(_) if wrong!(TheNewOnesNeedEndsTheOld) => {
             not_copied(by.cx, AccessError::NoMemory).into()

@@ -20,9 +20,14 @@ use carrick_mem::{Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
-    PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index,
+    PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index, wrong,
 };
-use std::{collections::BTreeMap, ffi::CStr, mem, ops::Range};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::CStr,
+    mem,
+    ops::Range,
+};
 
 pub const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
@@ -425,7 +430,8 @@ pub fn are_whole(all: &[u8]) -> bool {
         .all(|got| lines.iter().any(|line| got == line))
 }
 /// A host that is as slow as one can be: it takes bytes only when the kernel sleeps, and no more than `most` at
-/// a time. It answers the rest at once.
+/// a time. Before those it answers a report, also only then. There is one slot for reports, and the answer goes to the CPU that sent
+/// it. So until that one has taken it, no other job can say that it's over. It answers the rest at once.
 pub struct Slow {
     most: usize,
     /// What it has got from each stream that is open.
@@ -434,6 +440,8 @@ pub struct Slow {
     pub closed: Vec<Vec<u8>>,
     /// Of which job.
     pub news: Vec<(u32, News)>,
+    /// What each `Recv` gets, one after the other. A stream's end comes once there is nothing left.
+    pub input: VecDeque<Vec<u8>>,
     /// What it hasn't answered.
     sends: Vec<(StreamId, Asked)>,
     /// How many there ever were.
@@ -448,6 +456,7 @@ impl Slow {
             open: BTreeMap::new(),
             closed: Vec::new(),
             news: Vec::new(),
+            input: VecDeque::new(),
             sends: Vec::new(),
             sent: 0,
             longest: 0,
@@ -468,13 +477,21 @@ impl Slow {
         mut keeps: impl FnMut(&Slow, &Request) -> bool,
     ) -> Vec<Asked> {
         let mut kept = Vec::new();
+        let mut report = None;
         loop {
             if let Some(asked) = host.next_request() {
                 if keeps(self, &asked.request) {
                     kept.push(asked)
+                } else if let Request::Report { job, news } = asked.request
+                    && !wrong!(AReportIsAnsweredAtOnce)
+                {
+                    self.news.push((job.0, news));
+                    report = Some(asked)
                 } else {
                     self.take(host, asked)
                 }
+            } else if let Some(report) = report.take() {
+                host.answer(report, DONE)
             } else if !self.sends.is_empty() {
                 self.take_bytes(host)
             } else {
@@ -503,6 +520,12 @@ impl Slow {
             self.take(host, asked)
         }
     }
+    /// The only one that is out, once the kernel has nothing else to do. Without an answer.
+    pub fn keep_the_recv(&mut self, host: &mut Host) -> Asked {
+        let mut all = self.keep(host, |_, request| matches!(request, Request::Recv { .. }));
+        assert_eq!(all.len(), 1, "how often it asks for bytes");
+        all.remove(0)
+    }
     pub fn take(&mut self, host: &mut Host, asked: Asked) {
         match asked.request {
             Request::Open { stream, .. } => {
@@ -514,7 +537,18 @@ impl Slow {
                 return self.sends.push((stream, asked));
             }
             Request::Report { job, news } => self.news.push((job.0, news)),
-            Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
+            Request::Recv { stream, .. } if host.is_closing(stream) => {
+                return host.answer(asked, refused(HostError::Closed));
+            }
+            Request::Recv { room, .. } => {
+                let mut some = self.input.pop_front().unwrap_or_default();
+                let rest = some.split_off(some.len().min(room as usize));
+                if !rest.is_empty() {
+                    self.input.push_front(rest)
+                }
+                return host.brings(asked, &some);
+            }
+            Request::NextCommand { .. } => unreachable!("only the host's own part sees that"),
         }
         host.answer(asked, DONE)
     }

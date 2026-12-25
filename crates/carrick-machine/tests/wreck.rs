@@ -2,6 +2,7 @@
 use carrick_machine::*;
 use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, Cursor, Event, TraceRing};
 use std::{
+    fmt::Write,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering::*},
@@ -149,6 +150,7 @@ fn a_crash_is_read_after_the_halt() {
         why: "halt 1".to_owned(),
         crashes: crashes(&ram, &record()),
         registers: registers.into_inner().unwrap(),
+        stood: Vec::new(),
     };
     let [crash] = &wreck.crashes[..] else {
         panic!("one CPU died: {wreck}");
@@ -168,6 +170,7 @@ fn a_wreck_says_that_it_has_no_registers() {
         why: "nobody answers".to_owned(),
         crashes: Vec::new(),
         registers: Vec::new(),
+        stood: Vec::new(),
     };
     let want = "nobody answers\nnobody read the registers";
     assert_eq!(wreck.to_string(), want);
@@ -191,6 +194,27 @@ fn last_words_may_be_anything() {
     let all = words.text.len();
     assert_eq!(first.why, format!("first{}", "\0".repeat(all - 5)));
     assert_eq!(last.why, "x\u{fffd}y");
+}
+
+/// A kernel's words can be longer than its record. What is left out is no part of them.
+#[test]
+fn last_words_are_cut() {
+    let ram = ram();
+    for (more, cpu) in [("bcd", CpuId(0)), ("b", CpuId(1)), ("", CpuId(2))] {
+        let left: &CrashRecord = own(&ram, record().crash, cpu);
+        let most = left.text.len();
+        let first = "a".repeat(most - 1);
+        let mut words = left.last_words();
+        let all_of_it = write!(words, "{first}{more}").is_ok();
+        assert_eq!(all_of_it, more.len() < 2, "{more:?} is left out");
+        let read = || left.text_len.load(Relaxed) as usize;
+        assert_eq!(read(), 0, "nobody reads them before they are whole");
+        words.end();
+        let there: String = (first + more).chars().take(most).collect();
+        assert_eq!(read(), there.len(), "how many bytes are there");
+        let died = crashes(&ram, &record());
+        assert_eq!(died.last().expect("it has died").why, there);
+    }
 }
 
 /// It may be on its way to a terminal, or into a file that somebody reads line by line.

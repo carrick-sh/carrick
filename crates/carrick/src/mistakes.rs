@@ -45,9 +45,22 @@ carrick_wire::mistakes! {
     ACloseMayForgetSome => [
         "carrick jobs::tests::a_close_says_how_many_came_before_it" says "2 have come, and it says 1",
         "carrick a_malformed_slot_stops_the_machine" says "closing after more than it says: the machine went on"];
-    /// The host forgets to count a `Recv`. Then it stops a kernel that has counted right.
+    /// The host forgets to count a `Recv`. Then it waits for one that has come long ago.
     ARecvDoesntCount => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
-        says "after an `Open` and a `Recv`"];
+        says "it waits after an `Open` and a `Recv`"];
+    /// The kernel closes an input and then asks for more, and the host does as if it had counted that one.
+    ARecvAfterTheLast => ["carrick jobs::tests::a_close_beside_a_recv_that_copies"
+        says "a `Recv` that the `Close` didn't count"];
+    /// The same for an input. There it's no mistake of the kernel's: its `Recv` may be in another CPU's outbox.
+    AnInputClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_waits_for_a_recv_that_is_still_to_come"
+        says "the stream is gone, and a `Recv` is to come"];
+    /// The host has seen every request of an input, and answered it. It waits for one more, which never comes.
+    ACloseWaitsForAnAnswerOnItsWay => ["carrick jobs::tests::an_input_closes_at_once_or_waits_or_is_nonsense"
+        says "0 are missing"];
+    /// The host is just bringing bytes for a program, and the kernel hears first that the stream is closed.
+    TheCloseIsAnsweredFirst => ["carrick jobs::tests::a_close_beside_a_recv_that_copies" says "nobody told it"];
+    /// The free part of a ring goes on where the ring begins, and nothing comes there.
+    OnlyToTheEndOfTheRing => ["carrick jobs::tests::bytes_that_are_here_already" says "left: (1, 10, None)"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
     KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.
@@ -85,6 +98,13 @@ carrick_wire::mistakes! {
     /// small enough may even go, behind a gap.
     TriesAllThatIsRefused => ["carrick reactor::tests::once_let_go_one_try_is_enough"
         says "copies for a pipe that is full"];
+    /// Somebody gives up on a machine, and nobody knows what everybody waited for.
+    NobodySaysHowItStood => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says"];
+    /// Whoever gives up hears how much older each note is than the last one. If all CPUs have slept for half a minute, that looks
+    /// like a machine that was busy just now.
+    AgesCountFromTheLastNote => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "the last note is as old as that"];
+    /// A test that may hang watches its machine, and the machine lives for as long as the test.
+    AWatchKeepsTheMachine => ["carrick shutdown_joins_every_thread" says "after the last clone went"];
     /// The machine ends just when somebody has made room in a pipe, and the host doesn't look again.
     TheEndTrustsTheLastTry => ["carrick reactor::tests::the_end_tries_once_more" says "there was room, and it's lost"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.
@@ -150,6 +170,44 @@ carrick_wire::mistakes! {
     AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"] only_waits 0;
     /// A pipe is full, and its thread asks again and again whether there is room.
     PipesNeverSleep => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
+    /// Nobody has written yet what a program wants to read, and the thread asks again and again.
+    AnInputNeverSleeps => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
+    /// Our end of a program's input blocks. So one that waits for its bytes holds up every other pipe.
+    EmptyPipeStopsEverybody => ["carrick reactor::tests::an_empty_pipe_stops_nobody_else" says "nobody answers"] only_waits 1;
+    /// Somebody has written at last, and nobody looks.
+    DryForEver => ["carrick reactor::tests::an_empty_pipe_stops_nobody_else" says "nobody answers"] only_waits 1;
+    /// The kernel has closed a program's input, and whoever writes there isn't told.
+    TheInputStaysOpen => ["carrick reactor::tests::a_hang_up_cuts_a_recv" says "somebody still has it"];
+    /// A program waits for the end of an input that nobody has taken, and `wait` waits for the program.
+    NobodyEndsTheInput => ["carrick whoever_waits_ends_the_input" says "it is still waiting for the kernel"] only_waits 0;
+    /// A read of this process's input hangs, and the kernel waits for it though the program has gone.
+    AHangingReadHoldsTheMachine => ["carrick tap::tests::a_read_that_hangs_can_be_cut" says "nobody answers"] only_waits 1;
+    /// It hangs when the machine is over, and `shutdown` says that all is well.
+    AHangingReadInSilence => ["carrick tap::tests::a_read_that_hangs_is_no_secret" says "nobody hears that it hangs"];
+    /// Something was read for a program that has gone meanwhile, and nobody else gets it.
+    AKillTakesTheInput => ["carrick tap::tests::a_read_that_hangs_can_be_cut" says "whose bytes they are"];
+    /// It doesn't fit into the next program's ring, and what is over is thrown away.
+    TheRestIsLost => ["carrick tap::tests::the_rest_comes_in_pieces" says "left:"];
+    /// Somebody types a line when our program is over, and we take it from whoever reads next.
+    TakesWhatNobodyWants => ["carrick tap::tests::a_wait_can_be_cut" says "it's left alone"];
+    /// The kernel hears that an input is closed, and then that it has got bytes.
+    TheCloseOvertakesTheBytes => ["carrick tap::tests::a_close_comes_after_the_bytes" says "left:"];
+    /// The kernel has its bytes and has asked for more, when it closes an input. Nobody answers that, and the machine never stops.
+    ACloseSeesOnlyTheFirst => ["carrick tap::tests::a_close_cuts_whoever_asked_again" says "nobody answers the second one"];
+    /// Two requests wait for bytes of one input when it is closed, and only the first one is answered.
+    ACloseCutsOne => ["carrick tap::tests::a_close_cuts_all_that_wait" says "left: (3, 0, None)"];
+    /// A second `Recv` of an input comes beside the first, and the host takes it.
+    TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
+        "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];
+    /// A program is over, and what it was lent stays open until the kernel's `Close`.
+    TheEndLeavesItLent => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent" says "it still waits"];
+    /// The host cuts a `Recv` at a program's end, and another CPU's `Close` is answered before that one.
+    TheEndForgetsTheClose => ["carrick jobs::tests::a_close_beside_the_end_of_the_program" says "nobody told it"];
+    /// What waited at the end is answered, and a `Recv` that comes later is served.
+    ALateRecvIsServed => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent"
+        says "it is closed by now"];
+    /// Bytes are read into a program's memory, and a soft CPU doesn't hear of it. It goes on with code that isn't there any more.
+    AReadTellsNobody => ["carrick link::tests::whoever_listens_hears_what_is_read" says "who hears of it"];
     /// So does the thread that writes to this process's own output, if that never blocks.
     LentNeverSleeps => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
     /// What the kernel sent just before it broke is thrown away, though there is room for it.

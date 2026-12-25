@@ -11,7 +11,7 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{launch, launch_file, on_carrick, on_linux},
+    run::{launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
@@ -48,7 +48,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
@@ -537,7 +537,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Wait4
         | Call::Waitid
         | Call::Pipe
-        | Call::Pipe2 => {
+        | Call::Pipe2
+        | Call::SchedGetaffinity => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
@@ -559,6 +560,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
         Call::SchedYield => false,
+        // Nobody becomes somebody else.
+        Call::Getuid
+        | Call::Geteuid
+        | Call::Getgid
+        | Call::Getegid
+        | Call::Setuid
+        | Call::Setgid => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
@@ -589,15 +597,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Ioctl
         | Call::Mremap
         | Call::Madvise
-        | Call::Getuid
-        | Call::Geteuid
-        | Call::Getgid
-        | Call::Getegid
-        | Call::Setuid
-        | Call::Setgid
         | Call::ClockGettime
         | Call::ClockGetres
-        | Call::SchedGetaffinity
         | Call::Sysinfo
         | Call::Unknown(_) => false,
     }

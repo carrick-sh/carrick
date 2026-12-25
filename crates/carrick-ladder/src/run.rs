@@ -4,7 +4,7 @@ use crate::{
     programs::{Case, Form, ProgramKind, Spec, TargetArch, brought, committed_bytes, named},
     toy::TOY,
 };
-use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
+use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
 use carrick_linux::{Features, File, Program};
 use carrick_linux_abi::Status;
 use carrick_wire::wrong;
@@ -13,6 +13,14 @@ use std::ffi::CString;
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
 
+/// The test that runs [`alone`](carrick_bare::alone) waits for this machine from now on, and that is a step. If it never ends, it says
+/// what everybody waited for.
+pub fn watched(machine: Machine) -> Machine {
+    let watched = machine.watched();
+    carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
+    carrick_bare::step();
+    machine
+}
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
 }
@@ -40,7 +48,10 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
-    with_output(LaunchSpec::from(started(case)))
+    with_output(LaunchSpec {
+        stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
+        ..started(case).into()
+    })
 }
 /// What process 1 is then, and what lies beside it.
 fn started(case: &Case) -> Program {

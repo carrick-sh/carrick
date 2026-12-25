@@ -4,7 +4,7 @@ use carrick_arch::*;
 use carrick_wire::Racy;
 use core::{
     ptr::{NonNull, null_mut},
-    sync::atomic::AtomicPtr,
+    sync::atomic::{AtomicPtr, fence},
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -193,29 +193,52 @@ static WAIT_SPACE: AtomicU64 = AtomicU64::new(0);
 static WAIT_READY: AtomicU32 = AtomicU32::new(0);
 static WAIT_STOP: AtomicU32 = AtomicU32::new(0);
 static WAIT_READERS_DONE: AtomicU32 = AtomicU32::new(0);
-/// Where each reader copies to.
+/// Where each reader's first copy goes.
 static WAIT_COPIES: [AtomicPtr<u8>; carrick_wire::MAX_CPUS] =
     [const { AtomicPtr::new(null_mut()) }; carrick_wire::MAX_CPUS];
-/// The pages that go are all the same frame. With this many, a copy of them takes longer than the first CPU needs to
-/// notice it and to flush. On an Apple M4 a single one was never cut short (#4609).
+/// The pages that go are all the same frame. There are this many so that a reader spends its time in the middle of them, and
+/// little of it between two copies.
 const WAIT_GOES: usize = 8;
 const WAIT_ALL: usize = (1 + WAIT_GOES) * PAGE;
 
 #[repr(C, align(64))]
 struct SeqCell(AtomicU64);
-/// Even = outside `read_user`, odd = inside `read_user`. One cache line per reader avoids false
-/// sharing on high CPU counts.
+/// Odd while this reader copies, one copy after the other, and even while it looks at what it has got. One cache line per
+/// reader avoids false sharing on high CPU counts.
 static WAIT_SEQS: [SeqCell; carrick_wire::MAX_CPUS] =
     [const { SeqCell(AtomicU64::new(0)) }; carrick_wire::MAX_CPUS];
 static WAIT_SNAP: [AtomicU64; carrick_wire::MAX_CPUS] =
     [const { AtomicU64::new(0) }; carrick_wire::MAX_CPUS];
+/// What [`WAIT_SEQS`] says of a reader. Each time it begins to copy, that's another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyNr(u64);
+impl CopyNr {
+    fn of(reader: usize) -> CopyNr {
+        CopyNr(WAIT_SEQS[reader].0.load(SeqCst))
+    }
+    fn copies(self) -> bool {
+        self.0 & 1 == 1
+    }
+}
 
-/// The first word that this reader gets from the pages that go. All zero until it does.
+/// The first word that this reader gets from the pages that go. Zero until it does.
 fn first_that_goes(reader: usize) -> &'static AtomicU64 {
     let copy = WAIT_COPIES[reader].load(Acquire);
     // SAFETY: the reader has left it there before it was ready, and nobody frees it. Everybody writes there by whole
     // atomic words, or in the CPU layer's own copy.
     unsafe { &*copy.add(PAGE).cast() }
+}
+/// Whether this reader copies the pages that go, and has got something from them. Then it goes on until they have gone.
+///
+/// The number alone doesn't say what a reader has got, and the word doesn't say in which copies. The reader can go on to its
+/// next ones between two looks, and then the word isn't of the number (#4979). So the number has to be the same before and
+/// after. A test puts something in between with `meanwhile`.
+fn has_some(reader: usize, meanwhile: impl FnOnce(CopyNr)) -> Option<CopyNr> {
+    let nr = CopyNr::of(reader);
+    meanwhile(nr);
+    let has = first_that_goes(reader).load(Acquire) != 0;
+    let is_still = carrick_bare::an_old_number_will_do() || CopyNr::of(reader) == nr;
+    (nr.copies() && has && is_still).then_some(nr)
 }
 fn fill_frame(frame: Frame, word: u64) {
     // SAFETY: frame holds PAGE bytes and all accesses here are atomic u64 words.
@@ -223,17 +246,21 @@ fn fill_frame(frame: Frame, word: u64) {
     for slot in words {
         slot.store(word, Relaxed);
     }
-    core::sync::atomic::fence(Release);
+    fence(Release);
 }
 
-/// The others copy a page that stays and then [`WAIT_GOES`] pages of one frame, again and again. The first CPU unmaps
-/// those, flushes and poisons the frame. Nobody gets them back until every copy that had begun is over, or a late read
-/// of the old frame could find the new one (#4422, #4457).
+/// The others copy a page that stays and then [`WAIT_GOES`] pages of one frame. The first CPU unmaps those, flushes and
+/// poisons the frame. Nobody gets them back until every copy that had begun is over, or a late read of the old frame could
+/// find the new one (#4422, #4457).
 ///
-/// In each round it unmaps them once it sees the first word from there in somebody's copy. So that CPU remembers the
-/// page, and is in the middle of them, unless it's very quick. `out[2]` says how many copies ended in the middle of a
-/// page: the flush took it from under them. At a page's end, a copy may just find that the next one is gone or not
-/// there yet.
+/// A reader that has begun copies again and again, and only stops once the pages have gone. In each round the first CPU waits
+/// until each reader has got something from there, and so remembers the first of the pages. So every flush meets every reader at
+/// it, however fast either of them is. With one copy at a time, all of them were over before the interrupt came (#4949).
+///
+/// Before the first round, a reader goes on to its next copies just as the first CPU asks what it's doing.
+///
+/// `out[1]` says how often a reader had something from the pages as they went, and `out[2]` how many copies ended in the
+/// middle of a page: the flush took it from under them.
 pub fn waits_for_readers(cx: &mut Cx) {
     assert!(
         cx.cpus >= 2,
@@ -251,11 +278,12 @@ pub fn waits_for_readers(cx: &mut Cx) {
         let goes: [_; WAIT_GOES] =
             core::array::from_fn(|n| space.entry(user(WAIT_VA_SECOND + (n * PAGE) as u64)));
         let map = |what: Entry| {
+            // The first page comes last. So whoever finds that one finds them all.
             goes.iter()
+                .rev()
                 .for_each(|pte| pte.store(Pte::encode(what), Release))
         };
-        map(Entry::Page(frames[0], RO));
-        A::publish_entries();
+        // The tables are there now, and the pages aren't yet.
         let shared = new_bytes(size_of::<Space>()).cast::<Space>();
         // SAFETY: fresh memory of its own, which nobody frees.
         unsafe { shared.write(space) };
@@ -270,20 +298,41 @@ pub fn waits_for_readers(cx: &mut Cx) {
             start: user(WAIT_VA_SECOND),
             pages: Pages(WAIT_GOES),
         };
-        let readers = cx.cpus as usize;
+        let cpus = cx.cpus as usize;
+        // Each reader, and where its number stands while the first CPU waits for it.
+        let readers = || WAIT_SNAP.iter().enumerate().take(cpus).skip(1);
+        let mut has_gone_on = false;
+        while !has_gone_on {
+            let has = has_some(1, |nr| {
+                if !nr.copies() {
+                    return;
+                }
+                // It gets nothing, so these copies end by themselves.
+                while CopyNr::of(1) == nr {
+                    core::hint::spin_loop();
+                }
+                map(Entry::Page(frames[0], RO));
+                A::publish_entries();
+                while first_that_goes(1).load(Acquire) == 0 {
+                    core::hint::spin_loop();
+                }
+                has_gone_on = true
+            });
+            assert_eq!(has, None, "a reader has gone on, and its old copies count");
+        }
         for round in 0..rounds {
             let old = frames[(round & 1) as usize];
             let new = frames[((round + 1) & 1) as usize];
             fill_frame(new, GOOD_WORD);
             loop {
-                let mut in_the_middle = false;
-                for id in 1..readers {
-                    let s = WAIT_SEQS[id].0.load(SeqCst);
-                    WAIT_SNAP[id].store(s, Relaxed);
-                    // It clears this word before each copy, and says after that that it has begun.
-                    in_the_middle |= s & 1 == 1 && first_that_goes(id).load(Acquire) != 0;
+                let mut all_copy = true;
+                for (id, now) in readers() {
+                    match has_some(id, |_| ()) {
+                        Some(CopyNr(nr)) => now.store(nr, Relaxed),
+                        None => all_copy = false,
+                    }
                 }
-                if in_the_middle {
+                if all_copy {
                     break;
                 }
                 core::hint::spin_loop();
@@ -292,18 +341,19 @@ pub fn waits_for_readers(cx: &mut Cx) {
             A::flush(space.root(), range).wait();
             // Poison immediately after `wait()` returns: any reader still using a stale TLB entry
             // for `old` sees `0xaa` instead of `0x55`. Hold the pages absent until every in-flight
-            // reader exits `read_user` so remapping `new` cannot hide a late read of `old`.
+            // reader has stopped copying, so remapping `new` cannot hide a late read of `old`.
             fill_frame(old, POISON_WORD);
-            for id in 1..readers {
-                let before = WAIT_SNAP[id].load(Relaxed);
-                if before & 1 == 1 {
-                    while WAIT_SEQS[id].0.load(Acquire) == before {
-                        core::hint::spin_loop();
-                    }
+            for (id, then) in readers() {
+                let its_copies = CopyNr(then.load(Relaxed));
+                while CopyNr::of(id) == its_copies {
+                    core::hint::spin_loop();
                 }
             }
-            map(Entry::Page(new, RO));
-            A::publish_entries();
+            // After the last round they stay away, or a reader that had begun would never stop.
+            if round + 1 < rounds {
+                map(Entry::Page(new, RO));
+                A::publish_entries();
+            }
             cx.shared.out[0].store(u64::from(round + 1), Relaxed);
             cx.record_done(round + 1);
         }
@@ -321,47 +371,69 @@ pub fn waits_for_readers(cx: &mut Cx) {
             core::hint::spin_loop();
         };
         space.activate();
-        // A stack has no room for it (rule STACK).
-        let buf = new_bytes(WAIT_ALL);
-        let there = NonNull::new(buf).expect("the window isn't at zero");
-        // SAFETY: nobody frees it, and only this CPU has it.
-        let copy = unsafe { Racy::new(there, WAIT_ALL) };
+        // A stack has no room for them (rule STACK).
+        let bufs = [new_bytes(WAIT_ALL), new_bytes(WAIT_ALL)];
+        let copies = bufs.map(|buf| {
+            let there = NonNull::new(buf).expect("the window isn't at zero");
+            // SAFETY: nobody frees it, and only this CPU has it.
+            unsafe { Racy::new(there, WAIT_ALL) }
+        });
+        let word_of = |copy: usize, at: usize| {
+            let word = copies[copy].view::<AtomicU64>(at).unwrap();
+            word.load(Relaxed)
+        };
+        let is_good = |copy: usize, copied: usize| {
+            for at in (PAGE..copied & !7).step_by(8) {
+                let word = word_of(copy, at);
+                assert_eq!(
+                    word, GOOD_WORD,
+                    "cpu {}: saw stale word {word:#x}, {at} bytes into a copy of {copied}",
+                    cx.cpu.0
+                );
+            }
+            if copied > PAGE && copied & 7 != 0 {
+                let byte: u8 = copies[copy].read(copied - 1).unwrap();
+                assert_eq!(
+                    byte, GOOD_BYTE,
+                    "cpu {}: saw stale byte {byte:#x} at the end of {copied}",
+                    cx.cpu.0
+                );
+            }
+        };
         let seq = &WAIT_SEQS[cx.cpu.0 as usize].0;
-        WAIT_COPIES[cx.cpu.0 as usize].store(buf, Release);
+        WAIT_COPIES[cx.cpu.0 as usize].store(bufs[0], Release);
         let first = first_that_goes(cx.cpu.0 as usize);
-        let (mut full_reads, mut cut) = (0u64, 0u64);
+        let (mut met, mut cut) = (0u64, 0u64);
         WAIT_READY.fetch_add(1, AcqRel);
         while WAIT_STOP.load(Acquire) == 0 {
             cx.follow_first();
             let before = seq.load(Relaxed);
             first.store(0, Relaxed);
             seq.store(before + 1, SeqCst);
-            // SAFETY: as many bytes from there on are in the user half, and `buf` has room for them.
-            let left = unsafe { A::read_user(buf, user(WAIT_VA_FIRST), WAIT_ALL) };
+            // Whoever sees a word of these copies sees their number too.
+            fence(Release);
+            let mut whole = 0usize;
+            let copied = loop {
+                // SAFETY: as many bytes from there on are in the user half, and `bufs` has room for them.
+                let left = unsafe { A::read_user(bufs[whole % 2], user(WAIT_VA_FIRST), WAIT_ALL) };
+                // A page that should have gone may never go. Then its poison is here.
+                if left != 0 || word_of(whole % 2, WAIT_ALL - 8) != GOOD_WORD {
+                    break WAIT_ALL - left;
+                }
+                whole += 1;
+                cx.follow_first();
+            };
             seq.store(before + 2, SeqCst);
-            let copied = WAIT_ALL - left;
-            if copied > PAGE {
-                full_reads += 1;
-                cut += u64::from(left % PAGE != 0);
-                for i in 0..(copied - PAGE) / 8 {
-                    let word = copy.view::<AtomicU64>(PAGE + i * 8).unwrap().load(Relaxed);
-                    assert_eq!(
-                        word, GOOD_WORD,
-                        "cpu {}: saw stale word {word:#x}, word {i} of the pages that go (left={left})",
-                        cx.cpu.0
-                    );
-                }
-                if copied & 7 != 0 {
-                    let byte: u8 = copy.read(copied - 1).unwrap();
-                    assert_eq!(
-                        byte, GOOD_BYTE,
-                        "cpu {}: saw stale byte {byte:#x} at the end (left={left})",
-                        cx.cpu.0
-                    );
-                }
+            // The poison stays until this CPU has stopped. So if a copy had some, each whole one after it has some too, and it's
+            // enough to look at the last whole one, and at what has come after that.
+            if whole > 0 {
+                is_good((whole - 1) % 2, WAIT_ALL)
             }
+            is_good(whole % 2, copied);
+            met += u64::from(whole > 0 || copied > PAGE);
+            cut += u64::from(copied % PAGE != 0);
         }
-        cx.shared.out[1].fetch_add(full_reads, Relaxed);
+        cx.shared.out[1].fetch_add(met, Relaxed);
         cx.shared.out[2].fetch_add(cut, Relaxed);
         cx.record_done(rounds);
         WAIT_READERS_DONE.fetch_add(1, AcqRel);

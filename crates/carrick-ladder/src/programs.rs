@@ -7,7 +7,9 @@
 use crate::{early, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -50,6 +52,13 @@ pub const WRITTEN: &[Call] = &[
     Call::Prlimit64,
     Call::Umask,
     Call::Uname,
+    Call::Getuid,
+    Call::Geteuid,
+    Call::Getgid,
+    Call::Getegid,
+    Call::Setuid,
+    Call::Setgid,
+    Call::SchedGetaffinity,
     Call::Execve,
     Call::Clone,
     Call::Fork,
@@ -240,6 +249,8 @@ pub const TAKES: Spec = linux("takes");
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
 pub const REFUSES: Spec = linux("refuses");
+/// Makes the one call that `refuses` needs too. A test looks whether it's still refused and heard, and carrick never runs it.
+pub const SENDS: Spec = linux("sends");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
@@ -288,6 +299,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("groups"),
     linux("packs"),
     linux("regroup"),
+    linux("another"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -315,17 +327,23 @@ pub const CHILDREN: &[Spec] = &[
 ///    For a later slice that is `early::the_records_are_what_linux_says`.
 /// 5. `programs_from_the_manuals` in `tests/children.rs` then runs it on carrick by itself.
 pub const MANUALS: &[Spec] = &[
+    linux("after_echild"),
+    linux("below_the_stack"),
     linux("dumpable"),
     linux("forks_like_glibc"),
     linux("getppid"),
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
+    linux("no_new_privs"),
     linux("prlimit64"),
+    linux("reads_input"),
     linux("robust_list"),
     linux("rt_sigaction"),
     linux("rt_sigprocmask"),
+    linux("sched_getaffinity"),
     linux("sigaltstack"),
+    linux("users"),
     linux("wait4"),
 ];
 
@@ -390,6 +408,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &TAKES,
         &START,
         &REFUSES,
+        &SENDS,
         &SURROUNDINGS,
         &TIMES,
         &NOTHING,
@@ -429,7 +448,29 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
     pub brings: &'static [&'static str],
+    pub input: Input,
     pub form: Form,
+}
+/// What a program finds on its descriptor 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Input {
+    /// The null device.
+    #[default]
+    Nothing,
+    /// So many bytes through a pipe, and then the end. Each byte is its place modulo 251, which is a prime. So one that is lost,
+    /// doubled or moved shows, also if a whole page or a whole ring is.
+    Counted(u32),
+}
+impl Input {
+    pub fn bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Input::Nothing => None,
+            Input::Counted(count) => Some((0..=250).cycle().take(count as usize).collect()),
+        }
+    }
+    pub(crate) fn is_nothing(&self) -> bool {
+        *self == Input::Nothing
+    }
 }
 impl Case {
     /// Without arguments or an environment.
@@ -440,6 +481,7 @@ impl Case {
             args: &[],
             env: &[],
             brings: &[],
+            input: Input::Nothing,
             form: Form::First,
         }
     }
@@ -454,7 +496,7 @@ impl Case {
     /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few. Whether the
     /// child has become the program makes no difference.
     pub fn recorded_as(&self) -> Case {
-        let how = |case: &Case| (case.program, case.args, case.env);
+        let how = |case: &Case| (case.program, case.args, case.env, case.input);
         let mut own = OTHERWISE_IN_A_CHILD.iter();
         let own = own.find(|own| self.form != Form::First && how(own) == how(self));
         own.copied().unwrap_or(self.as_a(Form::First))
@@ -685,6 +727,19 @@ pub fn recorded(arch: TargetArch) -> impl Iterator<Item = Case> {
     let first = first.filter(move |case| !depends_on_the_cpu(case));
     first.chain(slice_2(arch).chain(otherwise_in_a_child(arch)).copied())
 }
+/// All that `tests/native.rs` asks real Linux about, but for a child of process 1, which has a test of its own there. Each case as
+/// process 1, and each of slice 2 once more after an `execve`: that one says what a child says that was the program from its start.
+pub fn asked_of_linux(arch: TargetArch) -> Vec<Case> {
+    let first = |case: &Case| case.form == Form::First;
+    let mut cases: Vec<_> = recorded(arch).filter(first).collect();
+    if arch == TargetArch::X86_64 {
+        cases.push(Case::plain("limits"))
+    }
+    if !wrong!(NobodyAsksAfterAnExec) {
+        cases.extend(slice_2(arch).map(|case| case.as_a(Form::Execed)))
+    }
+    cases
+}
 const SLICE_2: &[Case] = &[
     Case::plain("first_child"),
     Case {
@@ -806,6 +861,10 @@ const SLICE_2: &[Case] = &[
         args: &["ignored"],
         ..Case::plain("regroup")
     },
+    Case {
+        brings: &["another"],
+        ..Case::plain("another")
+    },
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
@@ -852,6 +911,8 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
+    Case::plain("after_echild"),
+    Case::plain("below_the_stack"),
     Case {
         brings: &["dumpable"],
         ..Case::plain("dumpable")
@@ -861,6 +922,10 @@ const SLICE_2: &[Case] = &[
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case {
+        brings: &["no_new_privs"],
+        ..Case::plain("no_new_privs")
+    },
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",
@@ -868,9 +933,18 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("prlimit64")
     },
     Case {
+        name: "prlimit64-memory",
+        args: &["memory"],
+        ..Case::plain("prlimit64")
+    },
+    Case {
         name: "prlimit64-others",
         args: &["others"],
         ..Case::plain("prlimit64")
+    },
+    Case {
+        input: Input::Counted(200_000),
+        ..Case::plain("reads_input")
     },
     Case::plain("robust_list"),
     Case {
@@ -880,8 +954,16 @@ const SLICE_2: &[Case] = &[
     },
     Case::plain("rt_sigaction"),
     Case::plain("rt_sigprocmask"),
+    Case::plain("sched_getaffinity"),
     Case::plain("sigaltstack"),
+    Case::plain("users"),
     Case::plain("wait4"),
+    Case {
+        name: "wait4-after-exec",
+        args: &["after-exec"],
+        brings: &["wait4"],
+        ..Case::plain("wait4")
+    },
     Case {
         name: "wait4-clones",
         args: &["clones"],
@@ -971,7 +1053,7 @@ impl Lacks {
         }
     }
 }
-/// Cases of slice 2 that ask for something that nobody has written. `no_unwritten_case` in `tests/forms.rs` wants exactly these. So
+/// Cases of slice 2 that ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
 /// whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed. If it lacks
 /// something in one form or on one CPU only, it says so here. Slice 2 closes when nothing is left.
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
@@ -979,36 +1061,68 @@ pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static
     let names = slice_2(arch).map(|case| case.name);
     names.filter(move |name| lacks(UNFINISHED, name, arch, form) || stays == Some(*name))
 }
-/// Cases that make a call that nobody has written, and say the same without it. And how often they make it. Whoever writes that call
-/// takes the case off here.
-const DOES_WITHOUT: &[(&str, u64)] = &[];
-/// How many calls that nobody has written this case can make, and still say what it says on Linux.
-pub fn does_without(case: &Case) -> u64 {
-    let its = DOES_WITHOUT.iter().find(|(name, _)| *name == case.name);
-    its.map_or(0, |(_, calls)| *calls)
+/// What became of a case.
+pub enum Did {
+    /// The same as on real Linux.
+    TheSame,
+    /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
+    Otherwise(String),
+    /// It has asked for something that nobody has written, and that it needs.
+    Unwritten,
 }
+/// All that is wrong with them at once, so that nothing hides anything else. `listed` has to name exactly those that lack something.
+/// A program that had all that it asked for still has it, and one that has it now leaves the list, or nobody would notice if it lost
+/// it again.
+pub fn findings(all: &[(&'static str, Did)], listed: &BTreeSet<&str>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (name, did) in all {
+        match (did, listed.contains(name)) {
+            (Did::Otherwise(how), _) => findings.push(format!("{name}: {how}")),
+            (Did::Unwritten, false) => {
+                findings.push(format!("{name}: unwritten calls, and not on `UNFINISHED`"))
+            }
+            (Did::TheSame, true) => findings.push(format!(
+                "{name}: one of those that have all that they ask for, so take it off `UNFINISHED`"
+            )),
+            (Did::Unwritten, true) | (Did::TheSame, false) => {}
+        }
+    }
+    if wrong!(OneFindingHidesTheOthers) {
+        findings.truncate(1)
+    }
+    findings
+}
+/// Cases that make a call that nobody has written, and say the same without it. And where they do, and how often they make it. Whoever
+/// writes that call takes the case off here.
+const DOES_WITHOUT: &[(&str, Lacks, u64)] = &[
+    // `openat`: they are `ON_ONE` too, and that has the reason. Slice 3 writes it, and takes these off. In a child they say that they
+    // have to be process 1, and end.
+    ("another", Lacks::As(Form::First), 60),
+    ("regroup", Lacks::As(Form::First), 52),
+    ("regroup-ignored", Lacks::As(Form::First), 24),
+];
+/// How many calls that nobody has written this case makes in its form, and still says what it says on Linux.
+pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
+    let its =
+        |(name, place, _): &&(&str, Lacks, u64)| *name == case.name && place.is_so(arch, case.form);
+    DOES_WITHOUT
+        .iter()
+        .find(its)
+        .map_or(0, |(.., calls)| *calls)
+}
+/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
+/// one CPU it does as soon as they run, and with two it only nearly always does. So `openat` is the one call that they do without.
+pub const ON_ONE: &[&str] = &["another", "regroup", "regroup-ignored"];
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);
     list.iter().any(its)
 }
-const UNFINISHED: &[(&str, Lacks)] = &[
-    ("waits", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("regroup", Lacks::As(Form::First)),
-    ("regroup-ignored", Lacks::As(Form::First)),
-    ("clones", Lacks::Everywhere),
-    ("prlimit64-each", Lacks::Everywhere),
-    ("prlimit64-others", Lacks::Everywhere),
-    ("robust_list-others", Lacks::Everywhere),
-    ("wait4-clones-usr1", Lacks::Everywhere),
-    // In a child it says that it has to be process 1, and ends.
-    ("wait4-last-signals", Lacks::As(Form::First)),
-];
+const UNFINISHED: &[(&str, Lacks)] = &[("waits", Lacks::Everywhere), ("clones", Lacks::Everywhere)];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say that they have
-/// to be process 1.
+/// its own for that. `after_echild`, `another`, `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say
+/// that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -1043,6 +1157,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "packs-in-a-child",
         ..Case::plain("packs").in_a_child()
+    },
+    Case {
+        name: "another-in-a-child",
+        ..Case::plain("another").in_a_child()
     },
     Case {
         name: "groups-in-a-child",
@@ -1086,6 +1204,10 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "after_echild-in-a-child",
+        ..Case::plain("after_echild").in_a_child()
     },
     Case {
         name: "wait4-last-signals-in-a-child",
@@ -1382,7 +1504,7 @@ fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, ffi::OsStr};
+    use std::ffi::OsStr;
 
     /// Those that no case has on a CPU where they should lack something, and those that are there twice.
     fn for_nothing(list: &[(&'static str, Lacks)]) -> Vec<&'static str> {
@@ -1422,6 +1544,24 @@ mod tests {
         ];
         assert_eq!(all, want, "what forks is told")
     }
+    #[test]
+    fn no_finding_hides_another() {
+        let otherwise = || Did::Otherwise("it says something else".into());
+        let all = [
+            ("lost", Did::Unwritten),
+            ("known", Did::Unwritten),
+            ("finished", Did::TheSame),
+            ("fine", Did::TheSame),
+            ("wrong", otherwise()),
+            ("wrong-and-listed", otherwise()),
+        ];
+        let listed = BTreeSet::from(["known", "finished", "wrong-and-listed"]);
+        let findings = findings(&all, &listed);
+        let names = findings.iter().filter_map(|it| it.split(':').next());
+        let names: Vec<_> = names.collect();
+        let wanted = ["lost", "finished", "wrong", "wrong-and-listed"];
+        assert_eq!(names, wanted, "somebody isn't named: {findings:#?}");
+    }
     /// A name without a case would stay for ever, because nothing runs that could take it off.
     #[test]
     fn whoever_is_unfinished_is_a_case() {
@@ -1440,6 +1580,30 @@ mod tests {
             ("forks", Lacks::As(Form::Child)),
         ];
         assert_eq!(for_nothing(&made_up), ["ctrel0", "forks"])
+    }
+    /// Whoever takes a form off that list would see nothing: each case that is still there agrees with its record.
+    #[test]
+    fn linux_is_asked_about_each_case() {
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let asked = asked_of_linux(arch);
+            let missing = |form| {
+                let cases = slice_2(arch).map(move |case| case.as_a(form));
+                let missing = cases.filter(|case| !asked.contains(case));
+                missing.map(|case| case.name).collect::<Vec<_>>()
+            };
+            for form in [Form::First, Form::Execed] {
+                assert_eq!(
+                    missing(form),
+                    [""; 0],
+                    "nobody asks Linux about these, {form:?} on {}",
+                    arch.name()
+                )
+            }
+            // `limits` too, whose record depends on the CPU.
+            let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+            let missing: Vec<_> = first.filter(|case| !asked.contains(case)).collect();
+            assert_eq!(missing, [], "nobody asks Linux about these programs");
+        }
     }
     #[test]
     fn a_case_may_lack_something_in_one_place() {

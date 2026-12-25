@@ -2,7 +2,7 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Sys,
-    frames::{Run, may_run_out},
+    frames::{Got, Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
@@ -126,17 +126,20 @@ impl<S: Sys> Heap<S> {
         if !wrong!(APieceComesUnasked) {
             may_run_out::<S>()?
         }
-        let spare = self.spare(size).with(at, |spare, _| {
-            let piece = spare.pieces.pop()?;
-            spare.out += 1;
-            let page = from.frame_at(piece);
-            spare.whole -= usize::from(!from.is_shared(page));
-            from.share(page);
-            Some(piece)
-        });
-        let piece = match spare {
+        let piece = match self.spare_piece(at, from, size) {
             Some(piece) => piece,
-            None => self.cut(at, from, size)?,
+            None => {
+                // It may have waited for what was on its way back, and that was a piece.
+                let again = |at: &mut At<'_, H>| {
+                    (!wrong!(NobodyLooksForAPieceAgain))
+                        .then(|| self.spare_piece(at, from, size))
+                        .flatten()
+                };
+                match from.take_one_or(at, again)? {
+                    Got::Run(run) => self.cut(at, from, size, run),
+                    Got::Instead(piece) => piece,
+                }
+            }
         };
         // SAFETY: it was spare, and now it's ours.
         unsafe { check_poison(piece, size.bytes()) };
@@ -147,14 +150,30 @@ impl<S: Sys> Heap<S> {
             from: PhantomData,
         })
     }
-    /// A new page. One piece is for the caller, and the others are spare.
+    fn spare_piece<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &Frames<S>,
+        size: Size,
+    ) -> Option<NonNull<u8>> {
+        self.spare(size).with(at, |spare, _| {
+            let piece = spare.pieces.pop()?;
+            spare.out += 1;
+            let page = from.frame_at(piece);
+            spare.whole -= usize::from(!from.is_shared(page));
+            from.share(page);
+            Some(piece)
+        })
+    }
+    /// This new page. One piece is for the caller, and the others are spare.
     fn cut<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
         from: &Frames<S>,
         size: Size,
-    ) -> Result<NonNull<u8>, NoMemory> {
-        let frame = from.take_run(at, 0)?.into_first();
+        run: Run<S>,
+    ) -> NonNull<u8> {
+        let frame = run.into_first();
         let page = S::A::window(frame);
         // SAFETY: a new page, and nobody else's.
         unsafe { poison(page, PAGE) };
@@ -172,7 +191,7 @@ impl<S: Sys> Heap<S> {
                 unsafe { spare.pieces.push(page.add(i)) }
             }
         });
-        Ok(page)
+        page
     }
     /// # Safety
     /// `piece` came from `take` with the same size, and nobody uses it any more.
@@ -267,7 +286,7 @@ impl<S: Sys> Drop for Piece<S> {
                 errand,
                 size: self.size,
             });
-            S::drain_list(|list| list.push(dead.cast()))
+            on_its_way::<S>(dead.cast())
         }
     }
 }

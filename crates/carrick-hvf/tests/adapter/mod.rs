@@ -442,6 +442,7 @@ fn a_dead_cpu_shows_its_registers() {
         why: "it halted".to_owned(),
         crashes: Vec::new(),
         registers: vec![(CpuId(0), RegisterFile(registers))],
+        stood: Vec::new(),
     };
     let mut want = "it halted\ncpu 0 registers:".to_owned();
     for n in 0..=30 {

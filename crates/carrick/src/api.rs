@@ -2,7 +2,7 @@
 use crate::{
     backend::{self, Vm},
     images::{Images, Place},
-    jobs::{Board, Theirs},
+    jobs::{Board, Launched, Theirs},
     link::Link,
     lock,
     reactor::read_until,
@@ -18,9 +18,9 @@ use std::{
     borrow::Cow,
     fmt,
     fs::File,
-    io::{self, PipeReader},
+    io::{self, PipeReader, PipeWriter},
     mem::take,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -44,8 +44,8 @@ impl System {
 ///
 /// After a `fork`, the child has none of its threads. All that the child may do is become another program. Until
 /// then it has both ends of each [`Stdio::Piped`]. So somebody who has taken one finds its end only after that, and
-/// if they drop it, the program hears of that only after that. Nothing else waits for the child. Once
-/// [`Running::wait`] has returned, all that will ever come from the program is in the pipe.
+/// if they drop it, the program hears of that only after that. The same goes for [`Stdin::Piped`], and there the
+/// program may wait for the end of its input. Nothing else waits for the child. Once [`Running::wait`] has returned, all that will ever come from the program is in the pipe.
 #[derive(Clone)]
 pub struct Machine(Arc<Up>);
 struct Up {
@@ -78,10 +78,12 @@ impl Machine {
         let what = what.into();
         let image = what.image.as_deref();
         let image = image.map(|file| self.image_at(file)).transpose()?;
-        let (job, output) = self.0.board.launch(&what, image)?;
+        let new = self.0.board.launch(what, image)?;
+        let Launched { job, stdin, output } = new;
         Ok(Running {
             board: self.0.board.clone(),
             job,
+            stdin: Mutex::new(stdin),
             output,
         })
     }
@@ -135,13 +137,22 @@ impl Machine {
         self.shutdown_counted(grace).map(drop)
     }
     /// Ends a machine that no longer answers, without asking its kernel. Whoever waits for something in it, on
-    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing.
+    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing, and what everybody waited for ([`Wreck::stood`]).
     ///
     /// Nothing here does this by itself, however long it takes. If there should be a limit, call it from a
     /// thread of your own when the time is up. A thread that hangs in a write to what this process has lent goes
     /// once somebody takes it, as with [`ShutdownError::Stuck`].
     pub fn give_up(&self) -> Error {
         self.0.end_now("the embedder has given up on it".into())
+    }
+    /// For a test that may hang. It doesn't keep the machine.
+    #[doc(hidden)]
+    pub fn watched(&self) -> Watched {
+        if wrong!(AWatchKeepsTheMachine) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            std::mem::forget(self.0.clone());
+        }
+        Watched(Arc::downgrade(&self.0))
     }
     /// For exact tests.
     #[doc(hidden)]
@@ -159,10 +170,37 @@ impl Machine {
         })
     }
 }
+/// A machine, for as long as somebody else has it.
+#[doc(hidden)]
+pub struct Watched(Weak<Up>);
+impl Watched {
+    /// What everybody waits for, without asking anybody to do anything. Then as [`Machine::give_up`], which may hang too, if a CPU
+    /// doesn't leave.
+    pub fn gives_up(&self, mut says: impl FnMut(String)) {
+        let Some(up) = self.0.upgrade() else {
+            return says("the machine has gone".into());
+        };
+        says(up.link.stands().join("\n"));
+        let why = Machine(up).give_up();
+        let Error::Kernel(wreck) = &why else {
+            return says(why.to_string());
+        };
+        // How it stood has been said.
+        let mut wreck = Wreck::clone(wreck);
+        wreck.stood.clear();
+        says(wreck.to_string())
+    }
+}
 impl Up {
     /// Without asking the kernel. This is why, unless there is a better reason.
     fn end_now(&self, why: String) -> Error {
-        self.board.note_late(why);
+        // Before anybody is kicked, or answers.
+        let stood = if wrong!(NobodySaysHowItStood) {
+            Vec::new()
+        } else {
+            self.link.stands()
+        };
+        self.board.note_late(why, stood);
         if !wrong!(GivingUpWaitsForTheKernel) {
             self.link.kick_all();
         }
@@ -315,7 +353,9 @@ pub struct LaunchSpec {
     pub personality: PersonalityName,
     /// Only the personality can read it.
     pub payload: Vec<u8>,
-    /// Its descriptor 1, if it is a Linux program.
+    /// Its descriptor 0, if it is a Linux program.
+    pub stdin: Stdin,
+    /// Its descriptor 1.
     pub stdout: Stdio,
     /// Its descriptor 2.
     pub stderr: Stdio,
@@ -335,11 +375,50 @@ impl LaunchSpec {
         LaunchSpec {
             personality,
             payload,
+            stdin: Stdin::Null,
             stdout: Stdio::Null,
             stderr: Stdio::Null,
             image: None,
         }
     }
+}
+/// Where a program's input comes from. What the program has started reads from the same one, and each byte goes to whoever is
+/// first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stdin {
+    /// Nowhere. The program finds the end at once.
+    #[default]
+    Null,
+    /// These, and then the end.
+    Bytes(Vec<u8>),
+    /// A pipe, for [`Running::take_stdin`]. The program waits for what you write there, and finds the end once you drop it. If
+    /// nobody has taken it, [`Running::wait`] drops it.
+    ///
+    /// While the pipe is full, your write waits for the program. That one may wait in turn, until somebody reads what it prints: so
+    /// write on one thread, and read on another. Once neither the program nor what it has started has its input open any
+    /// more, or the machine is over, a write fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe), also one that is waiting. If the
+    /// program has run, that is so by the time that [`Running::wait`] returns. If it never started, that may take a moment longer. It
+    /// never sends a signal.
+    ///
+    /// It takes two descriptors, and what [`Stdio::Piped`] says of Macs goes for this one too: if another process has got your end,
+    /// the program finds the end of its input only once that one is over.
+    Piped,
+    /// This process's own standard input, as it is when the program is launched. Each byte goes to whoever is first: this program,
+    /// another one of any machine, or somebody else who reads it.
+    ///
+    /// While no program wants any, it's left alone. But once one does, all that is there goes to it, up to 64 KiB. What it hasn't
+    /// read by its end is lost.
+    ///
+    /// Once [`Running::wait`] has returned, nothing more is taken for this program. That goes for anybody who goes on after its end
+    /// with the same input too: they still get what had come by then, and after that an error.
+    ///
+    /// If somebody else reads the same input at that moment, a thread of ours may already be in a read. What that brings is for the next
+    /// program of this machine that inherits the same input. Without one, it's lost. It's also lost if your standard input is another file
+    /// by then, and the same happens there. And if the read has brought no bytes but the end, such as a Ctrl-D, the next program doesn't
+    /// hear of that.
+    ///
+    /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
+    Inherit,
 }
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +460,8 @@ pub struct Running {
     /// Not the machine: nobody has to let go of this for the machine to stop.
     board: Arc<Board>,
     job: JobId,
+    /// Until somebody takes it, or waits for the program's end.
+    stdin: Mutex<Option<PipeWriter>>,
     /// Standard output and error.
     output: [Theirs; 2],
 }
@@ -390,15 +471,18 @@ impl Running {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
-    /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
-    /// still write.
+    /// or where this process's own goes. So this waits for whoever reads that. What it has started is over
+    /// by then too: the program is process 1 of its container, and the rest ends with it, as in Docker.
+    ///
+    /// If its input is [`Stdin::Piped`] and nobody has taken that, the program finds its end now.
     ///
     /// There is no limit. [`Machine::give_up`] on another thread ends the wait, and the machine with it. To end only the
     /// program, there is [`kill`](Running::kill).
     pub fn wait(&self) -> Result<End, Error> {
+        self.end_input();
         self.board.ended(self.job)
     }
-    /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
+    /// Ends the program, wherever it is, and all that it has started. If it's over already, nothing happens.
     ///
     /// Returns once the kernel has done it. [`wait`](Running::wait) says what became of the program: it was killed, or
     /// it had ended by itself before that, whichever was first.
@@ -411,6 +495,16 @@ impl Running {
     /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
+    }
+    /// Nobody writes any more what the program reads, unless somebody has taken that.
+    fn end_input(&self) {
+        if !wrong!(NobodyEndsTheInput) {
+            drop(lock(&self.stdin).take())
+        }
+    }
+    /// What you write there is the program's standard input, if that is [`Stdin::Piped`] and nobody has it yet.
+    pub fn take_stdin(&mut self) -> Option<PipeWriter> {
+        lock(&self.stdin).take()
     }
     /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends once the program has
     /// let go of it, and all that it has started, or with the machine.
@@ -431,8 +525,7 @@ impl Running {
     /// taken the pipe. This reads both pipes meanwhile, however much that is, and keeps all of it in this process's memory.
     /// For a program that may print without a limit, take [`Stdio::Captured`], which has one.
     ///
-    /// It returns once the program is over, or the machine. If something that the program has started still has its
-    /// output, nobody waits for that, and what it writes from then on is refused.
+    /// It returns once the program is over, and all that it has started, or the machine.
     ///
     /// For pipes this needs two descriptors of its own. If the host has none, that's [`Error::Host`], and the output is
     /// lost: this has gone then, as if you had dropped it. Whoever may run out of them takes the pipes and reads them.
@@ -440,6 +533,7 @@ impl Running {
         if wrong!(NobodyReadsAndNobodyKnows) {
             self.wait()?;
         }
+        self.end_input();
         let pipes = self.output.each_mut().map(Theirs::reader);
         let [stdout, stderr] = if pipes.iter().any(Option::is_some) {
             let over = self.board.when_over(self.job).map_err(Error::Host)?;
@@ -651,7 +745,7 @@ impl std::error::Error for Error {
 #[derive(Debug)]
 pub enum ShutdownError {
     /// The machine has stopped, and its memory is free. But a thread is still in a write to what this process has
-    /// lent, because nobody has taken it in time. The thread ends as soon as somebody does. Without any `grace` this
+    /// lent, because nobody has taken it in time, or in a read because somebody else was faster. The thread ends as soon as somebody does. Without any `grace` this
     /// may only mean that the write isn't over yet.
     Stuck(Vec<Lent>),
     /// It didn't stop because it was asked to: it was stopped before, or broke down.
@@ -660,6 +754,12 @@ pub enum ShutdownError {
 impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ShutdownError::Stuck(all) if all.contains(&Lent::Stdin) => {
+                write!(
+                    f,
+                    "the machine has stopped, but a thread still hangs in our {all:?}"
+                )
+            }
             ShutdownError::Stuck(all) => {
                 write!(
                     f,
@@ -691,7 +791,7 @@ impl std::error::Error for ShutdownError {
 ))]
 mod tests {
     use super::*;
-    use crate::jobs::Pipe;
+    use crate::{jobs::Pipe, stdio::OwnOutput};
     use carrick_bare::{
         HangLimit,
         peer::{COMMAND_LEN, Step, data},
@@ -825,8 +925,8 @@ mod tests {
         alone(|| {
             for (of, name) in [
                 (None, "carrick pipes"),
-                (Some(Lent::Stdout), "carrick Stdout"),
-                (Some(Lent::Stderr), "carrick Stderr"),
+                (Some(OwnOutput::Stdout), "carrick Stdout"),
+                (Some(OwnOutput::Stderr), "carrick Stderr"),
             ] {
                 eprintln!("{name}:");
                 let machine = machine();
@@ -1152,7 +1252,8 @@ mod tests {
                 board.report(job, News::Loaded).expect("it was launched");
                 board.report(job, over).expect("it was loaded");
                 assert_eq!(board.sizes(), [0, 0, 1]);
-                board.close(StreamId(9), 1).expect("it is open");
+                let reply = crate::link::fake::Kernel::new().reply_to(1);
+                assert!(board.close(StreamId(9), 1, reply).is_ok(), "it is open");
                 assert_eq!(board.sizes(), [0, 0, 0]);
             }
             machine.shutdown(Duration::ZERO).expect("it stops");

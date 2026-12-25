@@ -1,8 +1,11 @@
 //! From the first instruction to the kernel, the ways in and out of user mode, and [`Arch`].
 mod arm;
+mod bytes;
 mod crash;
 
-use crate::{Extra, Pte, Regs, pte, trap};
+pub(crate) use bytes::clear_by_words;
+
+use crate::{Extra, Pte, Regs, pte, trap, zeros::ZeroBlock};
 use arm::{read, write};
 use carrick_arch::*;
 use carrick_wire::{BootRecord, MAX_CPUS, REACH, arm64, check, must, stop, wrong};
@@ -38,6 +41,8 @@ struct Cpu {
     trap_stack: u64,
     /// This CPU's address in the interrupt controller.
     affinity: AtomicU64,
+    /// Its `DCZID_EL0`: what a [`ZeroBlock`] is here. No kernel thread changes its CPU while it clears.
+    zeros: AtomicU64,
 }
 static CPUS: [Cpu; MAX_CPUS] = {
     let mut all = [const {
@@ -45,6 +50,7 @@ static CPUS: [Cpu; MAX_CPUS] = {
             head: CpuHead::new(CpuId(0)),
             trap_stack: 0,
             affinity: AtomicU64::new(0),
+            zeros: AtomicU64::new(ZeroBlock::PROHIBITED),
         }
     }; MAX_CPUS];
     let mut id = 0;
@@ -161,7 +167,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
-    carrick_wire::plant(record.planted);
+    let planted = carrick_wire::plant(record.planted);
     fill_own_stacks(CpuId(id));
     crash::holds(
         record
@@ -181,6 +187,10 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots",
     );
+    crash::holds(
+        planted,
+        "a mistake is planted, and this kernel was built without any",
+    );
     // Programs may use the vector registers, the counter, and nothing else of this kind. The
     // kernel may never touch their memory by accident.
     write!("cpacr_el1", 3 << 20);
@@ -193,6 +203,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         write!("s3_3_c9_c14_0", 0);
     }
     write!("tpidrro_el0", 0);
+    here().zeros.store(read!("dczid_el0"), Relaxed);
     // SAFETY: the kernel touches programs' memory only with instructions made for it.
     unsafe { asm!(".arch_extension pan", "msr pan, #1; isb") };
     // Drop the boot table from `TTBR0_EL1` before `init_memory` runs `tlbi vmalle1`, so plain
@@ -226,7 +237,13 @@ extern "C" fn on_kernel_fault(frame: u64) -> u64 {
     )]
     // SAFETY: the assembler wrote the table, and nothing changes it.
     let table = unsafe { core::slice::from_raw_parts(start.cast::<[u64; 2]>(), len) };
-    match table.iter().find(|row| row[0] == pc) {
+    let row = table.iter().position(|row| row[0] == pc);
+    let row = match row {
+        // As if none of its turn's words had gone.
+        Some(0..16) if wrong!(ARefusedTurnIsForgotten) => Some(0),
+        row => row,
+    };
+    match row.and_then(|row| table.get(row)) {
         Some(row) => row[1],
         None => die(frame, read!("sp_el0")),
     }
@@ -523,6 +540,14 @@ unsafe impl Arch for Arm64 {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         window(frame.start())
+    }
+    unsafe fn clear(first: Frame, pages: Pages) {
+        match ZeroBlock::of(here().zeros.load(Relaxed)) {
+            // SAFETY: the caller's.
+            Some(block) => unsafe { bytes::clear_by_blocks(first, pages, block) },
+            // SAFETY: the caller's.
+            None => unsafe { clear_by_words(first, pages) },
+        }
     }
 
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {

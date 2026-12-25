@@ -53,6 +53,37 @@ fn serve(host: &mut Host, slow: &mut Slow) {
     slow.serve(host, |_, _| ())
 }
 
+/// The tests' [slow host](Slow) answers a report only when nothing else goes on. So a program has come to the place where a test
+/// holds it before its CPU has that answer, as it may on a busy machine. A test that forgets this fails in every run.
+///
+/// The program computes on its way there, for long enough that a faster answer would find the CPU.
+#[test]
+fn a_report_is_answered_last() {
+    alone("a_report_is_answered_last", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // Requests that the kernel has sent, and hasn't seen an answer to.
+        let open = |host: &Host| {
+            let counts = host.counts();
+            counts[Count::Request as usize] - counts[Count::Reply as usize]
+        };
+        const COMPUTES: Step = Step::Repeat {
+            back: 1,
+            times: 100_000,
+        };
+        let steps = [Step::Load(WAIT), COMPUTES, Step::Load(HERE), LEAVE];
+        host.hold(HERE);
+        launch(&mut host, 1, [0; 3], &code(&steps));
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        assert_eq!(slow.news, [(1, News::Loaded)]);
+        assert_eq!(open(&host), 2, "the report, and the question for a command");
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        assert_eq!(open(&host), 1, "the question for a command");
+        stop(host)
+    })
+}
 /// A load that waits for ever holds up nobody, and a kill reaches it. The toy says that its code is bad then, and
 /// the host hears what really happened.
 #[test]
@@ -1323,7 +1354,9 @@ fn no_memory_for_a_launch_is_reported() {
         );
         // Without room for its payload, a launch still gets its job, or nobody could say so. Without room for its job,
         // it has its payload. So each time it has got something.
-        let each = (1..all).collect();
+        // But for the last place, where it wants 128 bytes for a mapping. It has given as many back earlier, so they are on its own
+        // CPU's drain list, and it waits for them (#4964).
+        let each = (1..all - 1).collect();
         assert_eq!(places, each, "how much it had got each time that it failed");
         stop(tight.host)
     })

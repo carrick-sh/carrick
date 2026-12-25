@@ -2,7 +2,10 @@
 use super::{Arm64, here, window};
 use carrick_arch::{Arch, CpuId, Gpa, HaltCode};
 use carrick_wire::{BootRecord, CrashRecord, wrong};
-use core::sync::atomic::{AtomicU64, Ordering::*};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 static RECORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) fn init(record: &BootRecord) {
@@ -20,12 +23,14 @@ pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
     for (to, value) in mine.site.iter().zip(site) {
         to.store(value, Relaxed);
     }
-    for (to, byte) in mine.text.iter().zip(text.bytes()) {
-        to.store(byte, Relaxed);
-    }
+    let mut words = mine.last_words();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "what doesn't fit is left out"
+    )]
+    let _ = words.write_str(text);
     // Last, so that a reader can tell what is whole.
-    mine.text_len
-        .store(u32::try_from(text.len()).unwrap_or(u32::MAX), Release);
+    words.end()
 }
 /// A law about what the CPU layer finds before it calls the kernel. The kernel file's panic handler doesn't know
 /// yet where its words go, so `check` would lose them.

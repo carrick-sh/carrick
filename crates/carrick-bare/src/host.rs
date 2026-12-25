@@ -18,7 +18,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
-        mpsc::{RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -156,48 +156,125 @@ pub fn zeros(len: u64) -> [File; 2] {
 /// Runs one test at a time, because a Mac's process has one machine at a time. If the test never ends, this
 /// panics after `limit`, and says how far it got.
 pub fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
-    static ONE: Mutex<Passed> = Mutex::new(Passed {
-        tests: 0,
-        hangs: false,
-        longest: Duration::ZERO,
-    });
-    let mut passed = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    *steps() = Steps {
-        done: 0,
-        last: None,
-    };
-    let begin = Instant::now();
-    let (tell, news) = channel();
-    let test = thread::spawn(move || {
-        test();
-        let _ = tell.send(());
-    });
-    if let Err(RecvTimeoutError::Timeout) = news.recv_timeout(limit.time()) {
-        let (limit, steps) = (limit.time(), *steps());
-        let said = format!("{steps}. {passed}");
-        passed.hangs = true;
-        panic!("after {limit:?} it is still waiting for the kernel. {said}")
-    }
-    if let Err(panic) = test.join() {
-        resume_unwind(panic)
-    }
-    passed.tests += 1;
-    passed.longest = passed.longest.max(begin.elapsed());
+    TURNS.alone(limit, test)
+}
+/// Whom [`alone`] asks if the test never ends: what the machine does that it waits for. Only the latest one counts. `asks` tells each
+/// thing that it finds out at once, because it may hang too.
+pub fn if_it_hangs(asks: impl FnOnce(&mut dyn FnMut(String)) + Send + 'static) {
+    TURNS.if_it_hangs(asks)
 }
 /// The test that runs [`alone`] has come one step further. If it never ends, that tells a slow one from one that hangs.
 pub fn step() {
-    if !wrong!(NobodyCountsSteps) {
-        let mut steps = steps();
-        steps.done += 1;
-        steps.last = Some(Instant::now());
+    TURNS.step()
+}
+/// This process's. A test of the turns themselves has its own: what others do in this process mustn't count there.
+static TURNS: Turns = Turns::new();
+/// The tests that take turns, and what is known of the one whose turn it is.
+struct Turns {
+    /// Whose turn it is has this.
+    passed: Mutex<Passed>,
+    steps: Mutex<Steps>,
+    asks: Mutex<Option<Asks>>,
+}
+type Asks = Box<dyn FnOnce(&mut dyn FnMut(String)) + Send>;
+impl Turns {
+    const fn new() -> Turns {
+        Turns {
+            passed: Mutex::new(Passed {
+                tests: 0,
+                hangs: false,
+                longest: Duration::ZERO,
+            }),
+            steps: Mutex::new(Steps {
+                done: 0,
+                last: None,
+            }),
+            asks: Mutex::new(None),
+        }
+    }
+    fn alone(&self, limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+        let limit = limit.time();
+        self.run(limit, |news| news.recv_timeout(limit), test)
+    }
+    /// `ends` waits for the test's news, and says `Timeout` once the `limit` is over.
+    fn run(
+        &self,
+        limit: Duration,
+        ends: impl FnOnce(&Receiver<()>) -> Result<(), RecvTimeoutError>,
+        test: impl FnOnce() + Send + 'static,
+    ) {
+        let turns = if wrong!(OthersCountToo) { &TURNS } else { self };
+        let mut passed = turns.passed.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.steps() = Steps {
+            done: 0,
+            last: None,
+        };
+        *self.whom_to_ask() = None;
+        let begin = Instant::now();
+        let (tell, news) = channel();
+        let test = thread::spawn(move || {
+            test();
+            let _ = tell.send(());
+        });
+        if let Err(RecvTimeoutError::Timeout) = ends(&news) {
+            let steps = *self.steps();
+            let said = format!("{steps}. {passed}");
+            passed.hangs = true;
+            // In a line of its own, because a test that is only slow may start its next machine meanwhile.
+            let asks = self.whom_to_ask().take();
+            let does = match asks {
+                Some(asks) if !wrong!(NobodyAsksTheMachine) => all_in_time(asks, JOIN_WAIT.time()),
+                _ => "Nobody knows its machine".into(),
+            };
+            panic!("after {limit:?} it is still waiting for the kernel. {said}.\n{does}")
+        }
+        if let Err(panic) = test.join() {
+            resume_unwind(panic)
+        }
+        passed.tests += 1;
+        passed.longest = passed.longest.max(begin.elapsed());
+    }
+    fn if_it_hangs(&self, asks: impl FnOnce(&mut dyn FnMut(String)) + Send + 'static) {
+        *self.whom_to_ask() = Some(Box::new(asks))
+    }
+    fn whom_to_ask(&self) -> MutexGuard<'_, Option<Asks>> {
+        self.asks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn step(&self) {
+        if !wrong!(NobodyCountsSteps) {
+            let mut steps = self.steps();
+            steps.done += 1;
+            steps.last = Some(Instant::now());
+        }
+    }
+    fn steps(&self) -> MutexGuard<'_, Steps> {
+        self.steps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
-fn steps() -> MutexGuard<'static, Steps> {
-    static STEPS: Mutex<Steps> = Mutex::new(Steps {
-        done: 0,
-        last: None,
+/// What it says until then, a line for each thing.
+fn all_in_time(asks: Asks, within: Duration) -> String {
+    let (tell, news) = channel();
+    thread::spawn(move || {
+        asks(&mut |said| {
+            let _ = tell.send(said);
+        })
     });
-    STEPS.lock().unwrap_or_else(PoisonError::into_inner)
+    let until = Instant::now() + within;
+    let mut all = Vec::new();
+    loop {
+        match news.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(said) => all.push(said),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if wrong!(WhatWasSaidIsLost) {
+                    all.clear()
+                }
+                all.push("and nobody has said more in time".into());
+                break;
+            }
+        }
+    }
+    all.join("\n")
 }
 /// How far a test is.
 #[derive(Clone, Copy)]
@@ -1142,23 +1219,38 @@ mod tests {
         assert_eq!(time.as_secs(), if ours { 60 } else { 20 });
     }
 
-    /// A busy host may not let the test begin before its limit, so this doubles that until the three steps are in it.
+    /// Runs a test that never ends, and returns what is said then. Its limit is over once `test` has been through.
+    fn never_ends(turns: &'static Turns, test: impl FnOnce() + Send + 'static) -> String {
+        let (go, waits) = channel::<()>();
+        let (tell, done) = channel();
+        let limit = HangLimit::secs(60).time();
+        let run = || {
+            turns.run(
+                limit,
+                |_| done.recv_timeout(limit).and(Err(RecvTimeoutError::Timeout)),
+                move || {
+                    test();
+                    let _ = tell.send(());
+                    let _ = waits.recv();
+                },
+            )
+        };
+        let said = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        drop(go);
+        panic_message(said.expect_err("it never ends"))
+    }
+
     #[test]
     fn whoever_never_ends_says_how_far_it_got() {
+        static HERE: Turns = Turns::new();
+        HERE.alone(HangLimit::secs(60), || {});
+        // Another test of this process passes meanwhile, and that's no business of ours (#4974).
         alone(HangLimit::secs(60), || {});
-        let says = |limit| {
-            let (go, waits) = channel::<()>();
-            let test = move || {
-                (0..3).for_each(|_| step());
-                let _ = waits.recv();
-            };
-            let said = std::panic::catch_unwind(|| alone(HangLimit(limit), test));
-            drop(go);
-            panic_message(said.expect_err("it never ends"))
-        };
-        let mut all = (0..8).map(|n| says(Duration::from_millis(50 << n)));
-        let said = all.find(|said| said.contains("The last of its 3 steps was "));
-        let said = said.expect("nobody hears how far it got");
+        let said = never_ends(&HERE, || (0..3).for_each(|_| HERE.step()));
+        assert!(
+            said.contains("The last of its 3 steps was "),
+            "nobody hears how far it got: {said}"
+        );
         assert!(
             said.contains("it is still waiting for the kernel"),
             "{said}"
@@ -1168,11 +1260,65 @@ mod tests {
             "{said}"
         );
         // Now one has hung, and it might still tell of steps.
-        let next = says(Duration::from_millis(1));
+        let next = never_ends(&HERE, || {});
         assert!(
             next.contains("Some may be of an earlier test that hangs."),
             "{next}"
         );
+    }
+
+    /// Nobody tells of the end but the clock.
+    #[test]
+    fn whoever_never_ends_has_a_limit() {
+        static HERE: Turns = Turns::new();
+        let (go, waits) = channel::<()>();
+        let test = move || waits.recv().unwrap_or(());
+        let said = std::panic::catch_unwind(|| HERE.alone(HangLimit(Duration::ZERO), test));
+        drop(go);
+        let said = panic_message(said.expect_err("it never ends"));
+        assert!(said.starts_with("after 0ns it is still waiting"), "{said}");
+    }
+
+    /// The first test has no machine. The second one does, and it hears nothing of the first.
+    #[test]
+    fn whoever_never_ends_says_what_its_machine_does() {
+        static HERE: Turns = Turns::new();
+        HERE.alone(HangLimit::secs(60), || {
+            HERE.if_it_hangs(|says| says("the wrong one".into()))
+        });
+        let said = never_ends(&HERE, || {});
+        assert!(said.ends_with(".\nNobody knows its machine"), "{said}");
+        let said = never_ends(&HERE, || {
+            HERE.if_it_hangs(|says| {
+                ["one CPU sleeps", "both do"]
+                    .map(String::from)
+                    .into_iter()
+                    .for_each(says)
+            })
+        });
+        assert!(
+            said.ends_with(".\none CPU sleeps\nboth do"),
+            "nobody hears what it does: {said}"
+        );
+    }
+    /// Whoever is asked may hang as the test does, and what they said before that counts.
+    #[test]
+    fn whoever_is_asked_may_hang_too() {
+        let (go, waits) = channel::<()>();
+        let waits = std::sync::Arc::new(Mutex::new(waits));
+        let says = |within| {
+            let waits = waits.clone();
+            let asks = move |says: &mut dyn FnMut(String)| {
+                says("one CPU sleeps".into());
+                let _ = waits.lock().map(|waits| waits.recv());
+            };
+            all_in_time(Box::new(asks), within)
+        };
+        let mut all = (0..8).map(|n| says(Duration::from_millis(50 << n)));
+        let said = all.find(|said| said.starts_with("one CPU"));
+        let want = "one CPU sleeps\nand nobody has said more in time";
+        assert_eq!(said.as_deref(), Some(want), "what was said before is lost");
+        drop(go);
     }
 
     /// What the runner says at each look, for as long as `counts` has any.

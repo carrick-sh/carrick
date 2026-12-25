@@ -33,6 +33,11 @@ crate::mistakes! {
         "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
         "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
+    /// "At every place" is the same word as "there, and its thread is late". So it happens nowhere.
+    OftenIsLate => ["carrick-ladder every_wait_may_take_a_while" says "nobody has queued for what was there"];
+    /// A kernel says more than there is room for, and its record says that all of it is there.
+    WhatIsLeftOutCounts => ["carrick-machine last_words_are_cut" says "how many bytes are there"];
+
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.
     PushDecidesFirst => [
@@ -46,6 +51,10 @@ crate::mistakes! {
         "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
         "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
         "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    /// Somebody gives up on a machine, and hears that no answer was left in a ring. So no wake-up seems to be lost.
+    NothingLiesInARing => [
+        "carrick-wire a_ring_says_how_many_nobody_has_taken" says "nobody has taken them",
+        "carrick whoever_gives_up_hears_what_nobody_took" says "nobody says"];
     /// It says that there is nothing after a single look.
     PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
         says "neither found nor told"];
@@ -86,6 +95,10 @@ crate::mistakes! {
     /// A CPU without floating point says so with all ones, and that is more than enough.
     AllOnesAreALot => ["carrick-wire a_cpu_that_lacks_something_is_named" says "without floating point"];
 
+    /// A kernel was built without mistakes. Its boot record wants one, and it starts all the same.
+    NobodyHearsThatNoneIsPlanted => ["carrick-wire mistake::a_build_without_mistakes_takes_none"
+        says "nobody hears that it isn't planted"];
+
     // A packed image.
     /// A number that is too large leads behind the end of its table.
     AnyRowIsThere => ["carrick-wire what_isnt_in_the_file_isnt_found" says "there is no"];
@@ -111,4 +124,10 @@ crate::mistakes! {
         "carrick-linux whatever_is_damaged_has_an_answer" says "a slash in a name"];
     /// The head says how much text there is, and nobody asks whether that's right.
     AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
+    /// An image is longer than all that a machine keeps for images, and nobody hears of it before it's mapped.
+    AnImageHasNoLimit => ["carrick-wire a_head_says_where_everything_is" says "an image with"];
+    /// A damaged word says that anybody may run a file.
+    ANumberIsAYes => ["carrick-wire a_node_says_what_went_into_it" says "`runnable` is 2"];
+    /// A word that means nothing yet is damaged, and nobody hears of it. Once it means something, old images say anything there.
+    ASpareWordIsAnything => ["carrick-wire a_node_says_what_went_into_it" says "`spare` is 1"];
 }

@@ -441,10 +441,10 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `each_cpu_ran_a_thread`. Two threads each stay on their CPU until they have seen the other. Every row starts with that | – |
 | `a_load_that_fails_ends_the_process` | `FailedLoadStaysOpen` |
 | `a_launch_without_memory`, at each of the 12 places where one can fail. It takes all memory, and gives back so many frames, and so many pieces of the heap of one size | `LaunchLosesItsStack` |
-| `a_process_ends_in_order`: the thread's role, what that has dropped, the process's role, what that has dropped, and only then can anybody see it closed. No frame of its space is out by then, if the program never left the CPU where it ends (since T4b). Another CPU where it once slept may keep the space until it is idle or takes another program | `ThreadsErrandsWait`, `ProcessKeepsItsSpace`, `CpuKeepsADeadSpace`, `ClosedBeforeItsRoleEnds`, `ClosedBesideErrands` |
+| `a_process_ends_in_order`: the thread's role, what that has dropped, the process's role, what that has dropped, and only then can anybody see it closed. No frame of its space is out by then, if the program never left the CPU where it ends (since T4b). Another CPU where it once slept may keep the space until it is idle or takes another thread | `ThreadsErrandsWait`, `ProcessKeepsItsSpace`, `CpuKeepsADeadSpace`, `ClosedBeforeItsRoleEnds`, `ClosedBesideErrands` |
 | `a_panic_is_recorded` | `PanicHasNoThread` |
 | `nothing_is_left_after_a_program`: frames, pieces of the heap and stacks, by their counts. Every row ends with that | `StackNotGivenBack`, `APieceIsForgotten` |
-| `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |
+| `an_idle_cpu_keeps_no_space`, on the fake CPU, because there it can be placed. A program sleeps on a CPU, and goes on elsewhere, while the first CPU sleeps on. On a real CPU that was luck, and a thread of the kernel's own on that CPU now lets go of the space too (#4964) | `IdleKeepsItsSpace` |
 | `a_wait_ends_in_time_on_an_idle_cpu`, a thread's and an object's | `IdleForgetsTheAlarm`, `IdleSleepsOnErrands` |
 | `an_earlier_time_moves_the_alarm`. The CPU has slept with its alarm set for later. After a round that came too late the next one has more time, because the host may hold a CPU up. But the quickest of all the short waits must come in time, or an alarm that is always late would pass | `KeepsTheLaterAlarm` |
 | `a_busy_lock_is_left_to_whoever_waits`, on real CPUs, and the same with three others who want it. Each has two halves: the lock is held for a moment, and for 5 µs, because a CPU may be shut out in only one of them. Every CPU counts how often others have the lock again while it waits, and begins again when the host has stopped it, because no rule helps against that (#4521) | `carrick-sync`'s own `NobodyHoldsBack`, `NobodySaysANumber`, `AnybodyInLineGoesFirst`, `InLineOnlyIfItIsHeld`, `SaysItOnlyOnce`, `TakesBackAnothersNumber`, `NobodyTakesANumberBack`, `AHigherNumberStays`, `WhoeverIsNextHoldsBack`, `ANewNumberAtEachLook`, `LooksFromBeforeCount` and `TouchesAnOpenLock` are noticed in `tests/spin.rs`, where nothing is left to chance |
@@ -834,11 +834,11 @@ carrick_wire::mistakes! {
 // carrick-wire/src/mistake.rs
 pub struct Planted { pub name: &'static str, pub tests: &'static [&'static str], pub only_on: Option<&'static str> }   // `MISTAKES` in each crate
 pub fn planted() -> u32;                      // which one is on. 0 is none, and always 0 in an ordinary build
-pub fn plant(id: u32);                        // for the CPU layers' first lines, from `BootRecord::planted`, which takes the place of `_pad`
+pub fn plant(id: u32) -> bool;                // for the CPU layers' first lines, from `BootRecord::planted`, which takes the place of `_pad`. False if this build has none
 ```
 
 - **In an ordinary build there is nothing:** `wrong!` is the word `false`, and the list isn't compiled. With `--cfg carrick_planted` every hook is in the code, and at most one is on. So one build for each target covers any number of mistakes, hosted or bare.
-- **Which one is on** comes from outside. A host process reads `CARRICK_PLANTED` once, and a model's child process inherits it. A guest finds it in its boot record, because the loader puts it there. This variable exists only in that build, which nobody ships. D8's rule against environment switches stands for every other build.
+- **Which one is on** comes from outside. A host process reads `CARRICK_PLANTED` once, and a model's child process inherits it. A guest finds it in its boot record, because the loader puts it there. A kernel that was built without mistakes stops if its boot record wants one (`a_kernel_without_mistakes_says_so`). Otherwise the test would pass, and look as if it didn't notice. `NudgeWakesNobody` seemed to be missed that way. This variable exists only in that build, which nobody ships. D8's rule against environment switches stands for every other build.
 - **It holds on to the code and not to a line,** so it moves along with it. In the planted build, a hook whose name isn't in the list doesn't compile.
 - **`carrick-ladder`'s `mistakes`** goes through every list. It runs each named test with nothing planted, and it must pass. Then with the mistake: exactly one test must run, and it must fail. So these are all errors: a mistake that nobody catches, a test that was renamed, a listed mistake with no hook, and a test that is broken anyway.
 - **It builds all test programs in one go and starts them itself,** each in a process of its own that writes into a pipe of its own. A mistake is planted in one run and no other. The runs share the CPUs like this (#4551):
@@ -1214,7 +1214,7 @@ A job is an object, not a thread. Every step is a grant:
 |---|---|---|
 | Loading | `Loaded` at the process's gate | `Report Loaded`, or `NotStarted` and the reason |
 | Running | `Closed` at the same gate | |
-| Emptying | `Taken` on each of its streams: every byte written before the end | |
+| Emptying | `Taken` on each output: every byte written before the end. `LetGo` on its input: the host brings nothing more (SLICE3.md, 3.10) | |
 | Reporting | the one report slot, first come, first served | `Report Ended` |
 
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
@@ -1326,7 +1326,7 @@ pub(crate) struct Ended;                    // these never run again. Only with 
 - **A reader that the embedder has taken** is a plain pipe, and there we can't help: beside a forked child it finds no end. `Machine` says so.
 - **A lent descriptor's thread writes from a copy.** So a write that hangs holds nothing of the machine: the kernel gets its answer, and guest memory is free. Two lent files are one place if device and inode say so. On a Mac a TCP socket has neither, so two of those stay two.
 - **If standard output and error lead to the same place, they are one offer.** Then the kernel makes one stream of them, which keeps their order.
-- **`give_up` is a choice, never a timer** (charter, decision 10). It asks no kernel. Everybody who waits for something in that machine gets the same error, with what the CPUs were doing.
+- **`give_up` is a choice, never a timer** (charter, decision 10). It asks no kernel. Everybody who waits for something in that machine gets the same error, with what the CPUs were doing, and what everybody waited for at that moment: each program and each output, what the host still owes the kernel, what lies in the rings, and what each CPU had noted last, and how long ago (`Wreck::stood`). On KVM the registers also say whether the CPU slept, and which interrupts waited for it. They are read later, once everybody has been kicked, so such an interrupt may have come only since.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
 - **Every carrick thread blocks all signals** from its first moment, but for those that a thread gets for a fault of its own. That goes for the thread that Apple's library starts for a machine too. So an embedder's handlers run on the embedder's threads, and one that writes crash reports still hears of ours. The kick signal is D4.2's, and 1.3e has the refusal.
 - **A Mac can't make a pipe that is closed on exec from the start.** Whatever the embedder starts at that very moment keeps it, and a reader finds its end later. Nor does `SIGPIPE` go to the thread that writes there: our own pipes have a flag against it, and for lent ones `Stdio::Inherit` says what happens (DESIGN 4.9).
@@ -1708,6 +1708,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
 | No test notices an `open_new` that fills file by file *(found in slice 2)* | **Done** in slice 2: `a_child_gets_both_files_or_none` goes through `open_new`, and another CPU forks as soon as it can |
 | No test notices a `pipe2` that calls `open_new` twice, once for each end *(found by the review of #4780)* | **Slice 4,** when `clone` makes threads: `pipe2` beside a fork. One thread calls `pipe2`, and another one forks meanwhile, also on a real CPU. Until then no program has two threads |
+| No program gets to the wait in the middle of a long change of rights, so `every_wait_may_take_a_while` never delays it. Only the space's own tests do *(#4946)* | **Slice 4,** when `clone` makes threads: one thread gives over 512 pages their right to write back, and another one writes there meanwhile |
 | A sleeping wait for a group hears of a child that ended before, if it's moved into that group only now. On real Linux (7.0 and 6.12) it sleeps on until a signal comes *(found by the review of #4775)* | **Slice 4,** when `clone` makes threads. Only a parent may move its child, and while its one thread sleeps in a wait, nobody else can. Then a program with two threads asks that, and `ready` in `family.rs` follows it |
 | A fork that is killed while it copies its open files leaves its unfinished copy in the table *(found by the review of #4783)* | **Whoever lets a fork give way between two pieces of its copy.** Until then nothing ends it there but a lack of memory, and that takes the copy out. A copy that stays would get every later change too, and each would need memory for it. `Copying` says so |
 | Each fork that copies a table makes every change of it longer, and nothing limits how many there are *(found by the review of #4783)* | **The same change.** Until then a fork keeps its CPU, so there are never more of them than CPUs. `each_copy` has the numbers |
@@ -1768,3 +1769,35 @@ There are 564 of them, and they are our own code. #4438 sorts them by the slice 
 **Slice 1 was closed on 23 December 2026.** The final times are in 1.6b. This is what it had to show:
 
 Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Every planted mistake is caught, on each kind of CPU that can show it. No `todo!` names a piece of this slice. The idle check runs with every program and finds nothing. The counts are exact, and `calls` and `lines` take at most twice Docker's time on both. **Stop and call the architect** if the requests of a system call can't be made constant, something needs to wait that is neither a thread nor an object, or a piece needs a file that another one owns.
+
+## The end of slice 2
+
+**Closed on 2026-12-25.** 19 of 19 are shown, all on `71b45d06e3`. Section 7 of `SLICE2.md` has the list, what shows each, and the final times.
+
+**What works now, on KVM and on a Mac:**
+
+- **Ordinary static programs run,** without a library or with musl. They take memory with `mmap` and `brk` and give it back, and a page costs nothing until somebody touches it. The limits that a program sets on its memory hold.
+- **A program can have children.** `fork` copies no page before somebody writes to it. A child can become another program with `execve`. Its parent hears how it ended, and orphans go to process 1.
+- **They talk through pipes, and end each other with signals:** one process, a group, or all of them.
+- **"Not yet" and "no memory" are answers, and no crash.** The tests try both at every place in turn. A program that finds no free page waits as long as some is on its way back, but for the cases below. Two thousand children that were killed, left an orphan or became another program leave nothing behind.
+- **Each of the slice's programs says what it says on real Linux,** as process 1, as a child, and after an `execve`, but for the two cases below. `docs/linux.md` has the differences.
+
+**What stays open:**
+
+| What | Issue | When |
+|---|---|---|
+| **New memory is slow.** The first touch of 64 MiB or more takes 3.6 to 7.3 times as long as in Docker on x86-64, and 7.1 to 8.4 times on the M4. That's over our limit of twice, and whoever fills much memory notices it | #4821 | step 2, beside slice 3 |
+| **When memory is completely full, whoever asks next dies,** and not the program that uses the most, as on Linux. So a parent can die for a child that asks for more than the machine has, and its container ends with it | #4980 | slice 5 chooses who dies |
+| A program that was killed and hasn't ended yet isn't waited for. So a second one can die, although memory comes back in a moment | #4983 | slice 5, with #4980 |
+| Waiting for memory relies on a space that has only one thread. That's so today | #4985 | with the first change that lets two share one, probably `vfork` |
+| Whoever needs a piece of the kernel's heap, and not a whole page, doesn't stand in line. It can be refused while pieces are on their way back | #4967, its review | not decided |
+| **The wait for memory costs a little** (#4967). With one CPU on x86-64, `munmap` of one page takes 8.2 % longer than before, `munmap` of 64 MiB 6.2 %, and a fork whose child writes to 1,024 pages 5.4 % | #4967, its review | not decided |
+| The search for a free process number is one long hold of a lock when very many in a row are taken. It takes about four million forks to get there | #4962 | the mend comes right after the slice |
+| The test of a fork's file table notices its planted mistake only if two CPUs meet. That's nearly always so by now | #4982 | the mend comes right after the slice |
+| A signal to a group or to everybody visits every process in one hold of a lock. That hold is what makes it complete beside a fork | #4763 | when a container can limit its processes, or the lock is split |
+| A long change of memory keeps its CPU until it's over. With one CPU, not even a kill comes in between | #4965 | beginning of slice 3 |
+| Smaller findings of the second review, such as a SIGCHLD that comes too late | #4968 | most at the beginning of slice 3 |
+
+**Two cases are unfinished:** `waits` needs the CPU time that a child has used, and `clones` needs flags of `clone` that a fork doesn't use. Both come with slice 4.
+
+**What programs can't do yet:** `fork()` of glibc fails with ENOSYS. Files of an image and standard input come with slice 3, threads with slice 4. Handlers for signals are built beside slice 3 (#4825).

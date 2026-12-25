@@ -9,7 +9,7 @@ mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
 
-use carrick_arch::{Access, Arch, KernelStack, PAGE, Trap, VaRange};
+use carrick_arch::{Access, Arch, CpuId, KernelStack, PAGE, Trap, UserVa, VaRange};
 use carrick_bare::{Meeting, Shared, Stays};
 use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
@@ -21,8 +21,8 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory, NewMapping,
-    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
+    About, AccessError, Allowed, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory,
+    NewMapping, NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -36,16 +36,18 @@ use std::{
     array,
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    hint, iter, mem,
+    iter, mem,
     ptr::null_mut,
     rc::Rc,
     sync::{
-        LazyLock, Mutex,
+        Condvar, LazyLock, Mutex,
         atomic::{
             AtomicPtr, AtomicU32,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
+            fence,
         },
     },
+    thread,
     time::Instant,
 };
 
@@ -165,6 +167,7 @@ mod rows {
         a_fork_in_the_middle_of_a_touch: 100;
         a_touch_waits_for_a_fork: 100;
         a_touch_comes_between_two_pieces: 30;
+        a_write_comes_before_the_flush: 10;
         a_fork_finds_each_open_page: 20;
         what_goes_in_one_stays_in_the_other: 1;
         two_that_leave_one_list_at_once: 200;
@@ -172,6 +175,12 @@ mod rows {
         a_child_reads_before_it_has_flushed: 100;
         three_generations_in_any_order: 1;
         a_family_does_anything: 10;
+        a_read_brings_what_is_there: 2;
+        nobody_writes_through_what_a_read_brought: 5;
+        a_fork_finds_what_a_read_brought: 20;
+        a_read_stays_in_its_mapping: 20;
+        a_read_leaves_what_has_an_entry: 20;
+        a_read_beside_a_read: 50;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -1168,7 +1177,10 @@ fn a_new_page_after_a_fork_without_memory() {
                     Active::with(cx, &child, |cx, space| {
                         for at in [new, old] {
                             let was = shared_tests::read(cx, space, at).expect("it may be read");
-                            assert_eq!(was, (2, 1), "the next fork")
+                            // The first read brings the other one if it's in the same 2 MiB.
+                            let near = new.get() - old.get() < 1 << 21;
+                            let faults = u64::from(at == new || !near);
+                            assert_eq!(was, (2, faults), "the next fork")
                         }
                     });
                     true
@@ -1323,11 +1335,17 @@ impl Killer {
         let mut kill = self.comes.comes(times);
         for _ in 0..times {
             kill.wait();
-            // SAFETY: a leaked one, stored before the other CPU came there.
-            let who = unsafe { &*self.who.load(Acquire) };
-            who.kill(&mut cx.at);
+            self.kills_who_stays(cx);
             kill.come()
         }
+    }
+    /// Whoever has come as the victim. A [`Meeting`] orders no memory, so this has an order of its own, and it begins in
+    /// [`new_thread`](Victim::new_thread).
+    fn kills_who_stays(&self, cx: &mut Cx) {
+        fence(Acquire);
+        // SAFETY: a leaked one, stored before the other CPU came there.
+        let who = unsafe { &*self.who.load(Relaxed) };
+        who.kill(&mut cx.at)
     }
     fn victim(&'static self, times: u32) -> Victim {
         let stays = Rc::new(RefCell::new(self.comes.stays(times)));
@@ -1343,6 +1361,16 @@ struct Victim {
     stays: Rc<RefCell<Stays<'static>>>,
 }
 impl Victim {
+    /// A new thread on this CPU, and the next one that dies.
+    fn new_thread(&self, cx: &mut Cx) {
+        let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+        self.killer.who.store(word, Relaxed);
+        // For whoever finds this CPU at the meeting.
+        fence(Release);
+        // SAFETY: this thread's own. The one before is never used again.
+        cx.me = unsafe { Current::new(word) };
+        OneEach::runs(&cx.me)
+    }
     /// Does `f` as a thread that is killed right after `then`, before the kernel's look number `n` at a frame. Says how
     /// often it looked after that.
     fn dies<R>(
@@ -1352,22 +1380,45 @@ impl Victim {
         then: impl FnOnce() + 'static,
         f: impl FnOnce(&mut Cx) -> R,
     ) -> (R, u32) {
-        let new_thread = |cx: &mut Cx| {
-            let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
-            self.killer.who.store(word, Release);
-            // SAFETY: this thread's own. The one before is never used again.
-            cx.me = unsafe { Current::new(word) }
-        };
-        new_thread(cx);
+        self.new_thread(cx);
         let stays = self.stays.clone();
         let stay = move || {
             then();
             stays.borrow_mut().stay()
         };
         let (done, all) = at_look(n, stay, || f(cx));
-        new_thread(cx);
+        self.new_thread(cx);
         (done, all - n)
     }
+}
+/// The killer kills the thread that has come, and not one that was there before. A meeting orders no memory, and only Miri shows
+/// what that means: no x86-64 CPU does.
+#[test]
+fn a_killer_finds_whoever_stays() {
+    static KILLER: Killer = Killer::new("a kill comes while somebody stays");
+    const KILLS: u32 = 8;
+    alone("a_killer_finds_whoever_stays", || {
+        on(2, SMALL, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let mut kill = KILLER.comes.comes(KILLS);
+                for _ in 0..KILLS {
+                    kill.wait();
+                    KILLER.kills_who_stays(cx);
+                    kill.come();
+                    cx.meet()
+                }
+                return;
+            }
+            let victim = KILLER.victim(KILLS);
+            for n in 0..KILLS {
+                victim.new_thread(cx);
+                victim.stays.borrow_mut().stay();
+                cx.meet();
+                let is_killed = cx.me.word().alive().is_err();
+                assert!(is_killed, "another thread was killed, and not number {n}")
+            }
+        })
+    })
 }
 /// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
 /// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more. And the next fork is as good
@@ -1468,6 +1519,186 @@ fn a_kill_ends_a_fork_within_a_turn() {
             assert!(
                 looks > KILLS,
                 "a fork of {looks} looks, and {KILLS} places in it"
+            )
+        })
+    })
+}
+/// Another CPU kills a thread at every place of its first read in 2 MiB, which brings all pages there. The page that it asked for
+/// comes all the same, and then the read ends within one turn, which is 64 pages.
+#[test]
+fn a_kill_ends_a_read_within_a_turn() {
+    static KILLER: Killer = Killer::new("a kill comes in the middle of a read");
+    /// The way down to the last page table, that itself, and the turn's pages in the set.
+    const TURN: u32 = 3 + 1 + 1;
+    /// At last it looks for the page that it was asked for, and at that.
+    const LAST: u32 = 2;
+    const KILLS: u32 = 512 / 64 * TURN + LAST;
+    alone("a_kill_ends_a_read_within_a_turn", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                return KILLER.kills(cx, KILLS);
+            }
+            let all = pages(512, 512);
+            let parent = Active::own(cx);
+            map(cx, &parent, Some(all.start), all.pages.0, WRITE).expect("room");
+            touch(cx, &parent, all);
+            let parent = parent.leave();
+            let reads = |cx: &mut Cx, space: &Space| {
+                let done = space.resolve(&mut cx.at, &cx.me, all.start, Access::Read);
+                done.expect("it has its page, killed or not")
+            };
+            let there = || {
+                let there = |n: &u64| shared_tests::glances(pages(*n, 1).start).is_some();
+                (512..1024).filter(there).count()
+            };
+            // Twice, because the first one finds memory that nobody has had.
+            let [_, looks] = [(); 2].map(|()| {
+                let child = Active::new(shared_tests::fork(cx, &parent));
+                let ((), looks) = at_look(u32::MAX, || (), || reads(cx, &child));
+                assert_eq!(there(), 512, "pages that a read brings");
+                drop(child);
+                cx.drain();
+                looks
+            });
+            let victim = KILLER.victim(KILLS);
+            for n in 0..KILLS {
+                let child = Active::new(shared_tests::fork(cx, &parent));
+                let at = looks - KILLS + n;
+                let ((), more) = victim.dies(cx, at, || (), |cx| reads(cx, &child));
+                assert!(
+                    more <= TURN + LAST,
+                    "a read went on for {more} looks, after a kill at {at} of {looks}"
+                );
+                // All turns until then, and the one that it was in.
+                let turns = (n / TURN + 1).min(512 / 64);
+                assert_eq!(there(), turns as usize * 64, "pages, killed at {n}");
+                drop(child);
+                cx.drain()
+            }
+        })
+    })
+}
+/// One thread gives a long range the right to write back, in two pieces. In between another one writes there. The entry allows it
+/// already, but no CPU has flushed, so it sleeps until the change is over.
+struct WaitsForARight {
+    in_the_first: Meeting,
+    in_the_second: Meeting,
+    /// Whoever comes once the writer sleeps, and can kill it.
+    comes: Killer,
+}
+impl WaitsForARight {
+    const fn new() -> WaitsForARight {
+        WaitsForARight {
+            in_the_first: Meeting::new("a write comes in the first piece of a change of rights"),
+            in_the_second: Meeting::new("something else has come before the second piece is over"),
+            comes: Killer::new("somebody comes while a write waits for its right"),
+        }
+    }
+    /// All of that, on two CPUs. The third one does `meanwhile` once the writer sleeps. The change goes on when that calls what it
+    /// gets. Says to the writer what became of its write.
+    fn with(
+        &'static self,
+        cx: &mut Cx,
+        meanwhile: impl FnOnce(&mut Cx, &Space, VaRange, &mut dyn FnMut()),
+    ) -> Option<Result<(), AccessError>> {
+        let all = pages(0, 600);
+        let space = Active::shared(cx);
+        let done = match cx.cpu.0 {
+            0 => {
+                let mut first = self.in_the_first.stays(1);
+                let mut second = self.in_the_second.stays(1);
+                map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+                touch(cx, &space, all);
+                // What is behind the first piece is another mapping meanwhile, so the change asks once more there.
+                protect(cx, &space, pages(0, 512), Some(READ)).expect("it's mapped");
+                cx.meet();
+                let mut pieces = 0;
+                let done = space.change(&mut cx.at, &cx.me, |mapped, at| {
+                    mapped.protect(at, &cx.me, all, |part| {
+                        pieces += 1;
+                        match pieces {
+                            1 => first.stay(),
+                            _ => second.stay(),
+                        }
+                        let (rights, mark) = (Some(WRITE), part.mark);
+                        Some(Allowed { rights, mark })
+                    })
+                });
+                done.expect("it's mapped");
+                None
+            }
+            1 => {
+                let mut first = self.in_the_first.comes(1);
+                let writer = self.comes.victim(1);
+                writer.new_thread(cx);
+                cx.meet();
+                first.wait();
+                // First it waits for the list, and is next. Then it waits for the change.
+                let mut waits = 0;
+                let falls_asleep = || {
+                    waits += 1;
+                    match waits {
+                        1 => first.come(),
+                        _ => writer.stays.borrow_mut().stay(),
+                    }
+                    waits == 2
+                };
+                let done = OneEach::during_if(Place::FallsAsleep, falls_asleep, || {
+                    space.resolve(&mut cx.at, &cx.me, all.start, Access::Write)
+                });
+                writer.new_thread(cx);
+                Some(done)
+            }
+            _ => {
+                let mut second = self.in_the_second.comes(1);
+                let mut writer = self.comes.comes.comes(1);
+                cx.meet();
+                writer.wait();
+                meanwhile(cx, &space, all, &mut || {
+                    writer.come();
+                    second.wait();
+                    second.come()
+                });
+                None
+            }
+        };
+        cx.meet();
+        done
+    }
+}
+/// Somebody is killed there. It goes at once, and doesn't wait for the second piece.
+#[test]
+fn a_kill_ends_the_wait_for_a_new_right() {
+    static WAITS: WaitsForARight = WaitsForARight::new();
+    alone("a_kill_ends_the_wait_for_a_new_right", || {
+        on(3, 16 << 20, 0, |cx| {
+            let done = WAITS.with(cx, |cx, _, _, goes_on| {
+                WAITS.comes.kills_who_stays(cx);
+                goes_on()
+            });
+            let killed = |done: &_| matches!(done, Err(AccessError::Killed(_)));
+            assert!(
+                done.as_ref().is_none_or(killed),
+                "a write waited for all of a change, and had been killed: {done:?}"
+            )
+        })
+    })
+}
+/// A second change stands in line behind the writer, and takes the right away again. The write comes before that. If the writer only
+/// waited, let go and looked again, changes that come one after the other could keep it from its page for ever.
+#[test]
+fn whoever_waits_for_a_right_is_next() {
+    static WAITS: WaitsForARight = WaitsForARight::new();
+    alone("whoever_waits_for_a_right_is_next", || {
+        on(3, 16 << 20, 0, |cx| {
+            let done = WAITS.with(cx, |cx, space, all, goes_on| {
+                let change = || protect(cx, space, all, Some(READ));
+                let done = OneEach::during(Place::FallsAsleep, goes_on, change);
+                done.expect("it's mapped")
+            });
+            assert!(
+                done.as_ref().is_none_or(Result::is_ok),
+                "a second change came before the write that had waited for the first: {done:?}"
             )
         })
     })
@@ -1704,7 +1935,8 @@ fn a_shared_heap_shrinks_without_memory() {
                 for in_child in [false, true] {
                     let parent = Active::own(cx).leave();
                     let child = Active::with(cx, &parent, |cx, space| {
-                        begin_heap(space, &mut cx.at, &cx.me, va(START)).expect("nobody kills it");
+                        begin_heap(space, &mut cx.at, &cx.me, va(START), UserVa::LOWEST)
+                            .expect("nobody kills it");
                         let end = end_of_heap(cx, space, va(START), va(START + bytes(10)));
                         assert_eq!(end, bytes(10));
                         for page in 0..10 {
@@ -1895,6 +2127,44 @@ impl Does {
         has
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Childs,
+    Parents,
+    Over,
+}
+/// Two CPUs that do one thing after the other, thousands of times. Whoever waits sleeps. If it computed instead, a busy host would let
+/// it do so for a whole time slice at each turn, while the other one can't begin.
+struct Turns {
+    now: Mutex<Turn>,
+    changed: Condvar,
+}
+impl Turns {
+    const fn new() -> Turns {
+        Turns {
+            now: Mutex::new(Turn::Childs),
+            changed: Condvar::new(),
+        }
+    }
+    fn goes_to(&self, to: Turn) {
+        *self.now.lock().expect("a panic ends the process") = to;
+        self.changed.notify_one()
+    }
+    fn until(&self, may: impl Fn(Turn) -> bool) -> Turn {
+        let now = self.now.lock().expect("a panic ends the process");
+        let now = self.changed.wait_while(now, |now| !may(*now));
+        *now.expect("a panic ends the process")
+    }
+    /// For the parent's CPU. It waits for its turn, and there may be none any more.
+    fn is_the_parents(&self) -> bool {
+        self.until(|now| now != Turn::Childs) == Turn::Parents
+    }
+    /// For the child's CPU: the parent does all that it was asked, and then this goes on.
+    fn parents(&self) {
+        self.goes_to(Turn::Parents);
+        self.until(|now| now == Turn::Childs);
+    }
+}
 /// A child changes pages of a list that its parent has too. In the middle of it, at each of the kernel's looks at a frame in
 /// turn, the parent does something with the same list on another CPU, from its first step to its last. Neither sees what the
 /// other one did, and nothing stays behind.
@@ -1903,35 +2173,18 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
     use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
     /// What the parent is to do, with its space. It leaves the space here again.
     static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
-    /// Whose turn it is.
-    static TURN: AtomicU32 = AtomicU32::new(CHILDS);
-    const CHILDS: u32 = 0;
-    const PARENTS: u32 = 1;
-    const OVER: u32 = 2;
+    static TURN: Turns = Turns::new();
     fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
         f(&mut ASKED.lock().expect("a panic ends the process"))
-    }
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
-    fn parents_turn() {
-        TURN.store(PARENTS, Release);
-        until(|now| now == CHILDS);
     }
     alone("a_parent_comes_in_at_any_look_of_its_child", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now != CHILDS) != OVER {
+                while TURN.is_the_parents() {
                     let (does, space) = asked(Option::take).expect("it was asked");
                     let left = does.does(cx, space.expect("it hasn't ended"), 2);
                     asked(|asked| *asked = Some((does, left)));
-                    TURN.store(CHILDS, Release)
+                    TURN.goes_to(Turn::Childs)
                 }
                 return;
             }
@@ -1987,14 +2240,14 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                                 let may = !OneEach::has_the_memory();
                                 came.set(Some(may));
                                 if may {
-                                    parents_turn()
+                                    TURN.parents()
                                 }
                             }
                         };
                         let (child, _) = at_look(n, comes, || childs.does(cx, child, 3));
                         match came.get() {
                             Some(true) => met += 1,
-                            Some(false) | None => parents_turn(),
+                            Some(false) | None => TURN.parents(),
                         }
                         let parent = asked(Option::take).and_then(|(_, space)| space);
                         for (who, space, want) in [
@@ -2016,7 +2269,7 @@ fn a_parent_comes_in_at_any_look_of_its_child() {
                     }
                 }
             }
-            TURN.store(OVER, Release);
+            TURN.goes_to(Turn::Over);
             println!("the parent came in the middle {met} times");
             assert!(met > 100, "it came only {met} times")
         })
@@ -2475,7 +2728,9 @@ fn a_cut_mappings_code_is_published() {
 fn a_dropped_shootdown_still_flushes() {
     alone("a_dropped_shootdown_still_flushes", || {
         #[cfg(carrick_planted)]
-        carrick_wire::plant(carrick_mem::mistakes::ShootdownIsDropped);
+        assert!(carrick_wire::plant(
+            carrick_mem::mistakes::ShootdownIsDropped
+        ));
         on(2, 64 << 20, 1_000, |cx| {
             let row = "an_unmapped_page_is_gone_everywhere";
             assert!(space_tests::row(cx, row));
@@ -2709,22 +2964,9 @@ fn a_family_on_several_cpus() {
 fn a_parent_comes_in_while_its_child_finds_no_memory() {
     use Does::{Ends, Forks, MapsOver, Opens, UnmapsAll, UnmapsOne, Writes};
     static ASKED: Mutex<Option<(Does, Option<Ref<Space>>)>> = Mutex::new(None);
-    static TURN: AtomicU32 = AtomicU32::new(0);
+    static TURN: Turns = Turns::new();
     fn asked<R>(f: impl FnOnce(&mut Option<(Does, Option<Ref<Space>>)>) -> R) -> R {
         f(&mut ASKED.lock().expect("a panic ends the process"))
-    }
-    fn until(turn: impl Fn(u32) -> bool) -> u32 {
-        loop {
-            let now = TURN.load(Acquire);
-            if turn(now) {
-                return now;
-            }
-            hint::spin_loop()
-        }
-    }
-    fn parents_turn() {
-        TURN.store(1, Release);
-        until(|now| now == 0);
     }
     /// Whether it was done. If not, there was no memory.
     fn tries(
@@ -2774,11 +3016,11 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
     alone("a_parent_comes_in_while_its_child_finds_no_memory", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
-                while until(|now| now != 0) != 2 {
+                while TURN.is_the_parents() {
                     let (does, space) = asked(Option::take).expect("it was asked");
                     let left = does.does(cx, space.expect("it hasn't ended"), 2);
                     asked(|asked| *asked = Some((does, left)));
-                    TURN.store(0, Release)
+                    TURN.goes_to(Turn::Childs)
                 }
                 return;
             }
@@ -2825,7 +3067,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                                         let may = !OneEach::has_the_memory();
                                         came.set(Some(may));
                                         if may {
-                                            parents_turn()
+                                            TURN.parents()
                                         }
                                     }
                                 };
@@ -2846,7 +3088,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                                     "what the child has, done: {done}: {name}"
                                 );
                                 if came.get() != Some(true) {
-                                    parents_turn()
+                                    TURN.parents()
                                 }
                                 let parent = asked(Option::take).and_then(|(_, space)| space);
                                 let its =
@@ -2885,12 +3127,866 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                 }
                 println!("a child that {childs:?} asks for up to {most} frames")
             }
-            TURN.store(2, Release);
+            TURN.goes_to(Turn::Over);
             println!("met {met}, refused {refused}, refused and done all the same {spared}");
             assert!(
                 met > 100 && refused > 100,
                 "it came only {met} times, and only {refused} were refused"
             )
+        })
+    })
+}
+
+/// Each request for memory of a child's first touch is refused in turn. Then no entry is there and no frame has stayed, and the next
+/// read goes as if nothing had been.
+#[test]
+fn a_childs_first_read_without_memory() {
+    alone("a_childs_first_read_without_memory", || {
+        once(16 << 20, |cx| {
+            let all = pages(512, 512);
+            let parent = Active::own(cx);
+            map(cx, &parent, Some(all.start), 512, WRITE).expect("room");
+            for n in 0..512 {
+                shared_tests::write(cx, &parent, pages(512 + n, 1).start, n as u8 | 1).expect("w");
+            }
+            let parent = parent.leave();
+            let count = || {
+                (0..512)
+                    .filter(|n| shared_tests::glances(pages(512 + n, 1).start).is_some())
+                    .count()
+            };
+            let mut refusals = 0;
+            for access in [Access::Read, Access::Write] {
+                for kind in [Refuse::Only, Refuse::From] {
+                    for n in 0.. {
+                        let child = Active::new(shared_tests::fork(cx, &parent));
+                        cx.drain();
+                        let before = left();
+                        let (done, no) =
+                            kind(n).during(|| child.resolve(&mut cx.at, &cx.me, all.start, access));
+                        cx.drain();
+                        if no {
+                            refusals += 1;
+                            assert!(matches!(done, Err(AccessError::NoMemory)), "{done:?}");
+                            assert_eq!(left(), before, "refused {n}");
+                            assert_eq!(count(), 0, "entries, refused {n}");
+                        } else {
+                            done.expect("has all");
+                        }
+                        for p in 0..512 {
+                            let (byte, faults) =
+                                shared_tests::read(cx, &child, pages(512 + p, 1).start).expect("r");
+                            assert_eq!(byte, p as u8 | 1);
+                            let first = if no {
+                                0
+                            } else if matches!(access, Access::Write) {
+                                1
+                            } else {
+                                512
+                            };
+                            assert_eq!(faults, u64::from(p == first), "page {p} {no} {access:?}");
+                        }
+                        drop(child);
+                        cx.drain();
+                        if !no {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(refusals > 0, "nothing was refused");
+            drop(parent);
+            cx.drain();
+        })
+    })
+}
+/// Two threads each of a parent and its child, all in the same pages: they read, write, fork, unmap, and take rights away and give
+/// them back. Nobody ever sees what the other side has written, nor a page that may not be touched, and what may only be read stays.
+#[test]
+fn two_threads_each_in_the_same_pages() {
+    const ALL: usize = 576;
+    /// Always there and never writable, and never touchable.
+    const ONLY_READ: usize = 500;
+    const CLOSED: usize = 505;
+    const HOLE: usize = 510;
+    const OPS: usize = 300;
+    const ROUNDS: u32 = 8;
+    alone("two_threads_each_in_the_same_pages", || {
+        on(4, 64 << 20, ROUNDS, |cx| {
+            let at = |page: usize| pages(512 + page as u64, 1).start;
+            for round in 0..cx.rounds() {
+                let made = (cx.cpu.0 == 0).then(|| {
+                    let parent = Active::own(cx);
+                    map(cx, &parent, Some(at(0)), ALL, WRITE).expect("room");
+                    for page in 0..ALL {
+                        shared_tests::write(cx, &parent, at(page), 1).expect("w");
+                    }
+                    protect(cx, &parent, range(at(ONLY_READ), 5), Some(READ)).expect("p");
+                    protect(cx, &parent, range(at(CLOSED), 5), None).expect("p");
+                    unmap(cx, &parent, range(at(HOLE), 2)).expect("u");
+                    let parent = parent.leave();
+                    let child = Active::with(cx, &parent, shared_tests::fork);
+                    (parent, child)
+                });
+                let (parent, child) = made.unzip();
+                let parent = space_tests::from_the_first(cx, parent);
+                let child = space_tests::from_the_first(cx, child);
+                let is_child = cx.cpu.0 >= 2;
+                let changes = cx.cpu.0 % 2 == 1;
+                let tag = if is_child { 0x80 } else { 0x40 };
+                let space = if is_child { &child } else { &parent };
+                let right = |byte: u8, page: usize| {
+                    byte <= 1
+                        || byte & 0xc0 == tag
+                        || panic!("round {round}: page {page} has {byte:#x} on CPU with {tag:#x}")
+                };
+                cx.meet();
+                for _ in 0..OPS {
+                    let page = loop {
+                        let page = cx.below(ALL);
+                        if !(ONLY_READ..HOLE + 2).contains(&page) {
+                            break page;
+                        }
+                    };
+                    let what = cx.below(16);
+                    let fresh = Active::with(cx, space, |cx, space| {
+                        match what {
+                            0..=5 => {
+                                if let Ok((byte, _)) = shared_tests::read(cx, space, at(page)) {
+                                    right(byte, page);
+                                }
+                            }
+                            6..=8 => {
+                                let byte = tag | cx.below(64) as u8;
+                                let _ = shared_tests::write(cx, space, at(page), byte);
+                            }
+                            9 => {
+                                let n = cx.below(5);
+                                shared_tests::read(cx, space, at(ONLY_READ + n)).expect("r");
+                                for n in 0..5 {
+                                    let was = shared_tests::glances(at(ONLY_READ + n));
+                                    assert!(was.is_none_or(|was| was == 1), "only read: {was:?}");
+                                    assert!(
+                                        !shared_tests::dares(at(ONLY_READ + n), 0xff),
+                                        "written"
+                                    );
+                                    assert_eq!(
+                                        shared_tests::glances(at(CLOSED + n)),
+                                        None,
+                                        "closed"
+                                    );
+                                }
+                                for n in 0..2 {
+                                    assert_eq!(shared_tests::glances(at(HOLE + n)), None, "a hole");
+                                }
+                            }
+                            10 | 11 => return Some(shared_tests::fork(cx, space)),
+                            _ if changes => {
+                                let first = cx.below(ONLY_READ - 1);
+                                let n = 1 + cx.below((ONLY_READ - first).min(130));
+                                let part = range(at(first), n);
+                                match what {
+                                    12 => {
+                                        unmap(cx, space, part).expect("u");
+                                        for p in first..first + n {
+                                            assert_eq!(
+                                                shared_tests::glances(at(p)),
+                                                None,
+                                                "unmapped"
+                                            );
+                                        }
+                                        map(cx, space, Some(at(first)), n, WRITE).expect("room");
+                                    }
+                                    13 => {
+                                        protect(cx, space, part, None).expect("p");
+                                        for p in first..first + n {
+                                            assert_eq!(
+                                                shared_tests::glances(at(p)),
+                                                None,
+                                                "closed"
+                                            );
+                                        }
+                                        protect(cx, space, part, Some(WRITE)).expect("p");
+                                    }
+                                    _ => {
+                                        protect(cx, space, part, Some(READ)).expect("p");
+                                        let look = |cx: &mut Cx| {
+                                            let all: Vec<u8> = (first..first + n)
+                                                .map(|p| {
+                                                    shared_tests::read(cx, space, at(p))
+                                                        .expect("r")
+                                                        .0
+                                                })
+                                                .collect();
+                                            for p in first..first + n {
+                                                assert!(
+                                                    !shared_tests::dares(at(p), 0xff),
+                                                    "a page to read was written"
+                                                );
+                                            }
+                                            all
+                                        };
+                                        let one = look(cx);
+                                        let two = look(cx);
+                                        assert_eq!(one, two, "it changes, and nobody may write");
+                                        protect(cx, space, part, Some(WRITE)).expect("p");
+                                    }
+                                }
+                            }
+                            _ => {
+                                for p in (0..ONLY_READ).step_by(7) {
+                                    if let Some(byte) = shared_tests::glances(at(p)) {
+                                        right(byte, p);
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    });
+                    if let Some(fresh) = fresh {
+                        Active::with(cx, &fresh, |cx, space| {
+                            let first = cx.below(400);
+                            let mut had = [0; 8];
+                            for (n, had) in had.iter_mut().enumerate() {
+                                let Ok((byte, _)) = shared_tests::read(cx, space, at(first + n))
+                                else {
+                                    continue;
+                                };
+                                right(byte, first + n);
+                                *had = byte;
+                            }
+                            for (n, had) in had.into_iter().enumerate() {
+                                let Ok((byte, _)) = shared_tests::read(cx, space, at(first + n))
+                                else {
+                                    continue;
+                                };
+                                assert_eq!(byte, had, "a grandchild sees what comes later");
+                                if n % 2 == 0
+                                    && shared_tests::write(cx, space, at(first + n), 0xc0).is_ok()
+                                {
+                                    assert_eq!(shared_tests::glances(at(first + n)), Some(0xc0));
+                                }
+                            }
+                        });
+                        drop(fresh);
+                        cx.drain();
+                    }
+                }
+                drop((parent, child));
+                cx.drain();
+                cx.meet();
+                cx.drain();
+                cx.meet();
+                let left = out(Count::FrameOut, Count::FrameBack);
+                assert_eq!(left, 0, "a frame stayed behind in round {round}");
+                cx.meet();
+                cx.round_done()
+            }
+        });
+    })
+}
+
+/// CPU 1 needs memory for a page, and there is none. But others have some on the way back, and wait at a certain moment.
+struct Needs {
+    begins: AtomicU32,
+    /// 0 until it has an answer. Then 1 if it has its page, and 2 if there was no memory.
+    answer: AtomicU32,
+}
+impl Needs {
+    const fn new() -> Needs {
+        Needs {
+            begins: AtomicU32::new(0),
+            answer: AtomicU32::new(0),
+        }
+    }
+    /// All that CPU 1 does: so many tries. It has the tables for its page already, so it needs one frame.
+    fn touches(&self, cx: &mut Cx, tries: u32) {
+        let space = Active::own(cx);
+        map(cx, &space, Some(va(SOMEWHERE)), 2, WRITE).expect("room");
+        touch(cx, &space, pages(0, 1));
+        cx.drain();
+        cx.meet();
+        for _ in 0..tries {
+            while self.begins.swap(0, Acquire) == 0 {
+                thread::yield_now()
+            }
+            let done = space.resolve(&mut cx.at, &cx.me, pages(1, 1).start, Access::Write);
+            let answer = match done {
+                Ok(()) => 1,
+                Err(AccessError::NoMemory) => 2,
+                Err(why) => panic!("{why:?}"),
+            };
+            self.answer.store(answer, Release)
+        }
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet()
+    }
+    /// CPU 1 begins, and this returns once it has an answer or sleeps. Nothing wakes it by chance.
+    fn begin(&self) {
+        self.answer.store(0, Relaxed);
+        self.begins.store(1, Release);
+        while self.answer.load(Acquire) == 0 && !FakeCpu::sleeps(CpuId(1)) {
+            thread::yield_now()
+        }
+    }
+    /// Once CPU 1 has it.
+    fn answer(&self) -> u32 {
+        let begin = Instant::now();
+        loop {
+            match self.answer.load(Acquire) {
+                0 => {}
+                answer => return answer,
+            }
+            assert!(
+                begin.elapsed().as_secs() < 60,
+                "CPU 1 waits, and nothing is on its way that it could wait for"
+            );
+            thread::yield_now()
+        }
+    }
+}
+/// All that is free, for as long as somebody has this.
+fn all_frames(cx: &mut Cx) -> Vec<Counted<Fake>> {
+    cx.drain();
+    iter::from_fn(|| memory().frames.take(&mut cx.at).ok()).collect()
+}
+/// A space with so many pages, on no CPU.
+fn large(cx: &mut Cx, n: usize) -> Ref<Space> {
+    let space = Active::own(cx);
+    map(cx, &space, Some(va(SOMEWHERE)), n, WRITE).expect("room");
+    touch(cx, &space, pages(0, n));
+    space.leave()
+}
+/// CPU 0 has all memory, and gives a space of 300 pages back in this way.
+fn waits_for(name: &str, gives: impl Fn(&mut Cx, Ref<Space>, &dyn Fn()) + Sync) {
+    alone(name, || {
+        static NEEDS: Needs = Needs::new();
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                return NEEDS.touches(cx, 1);
+            }
+            let space = large(cx, 300);
+            cx.meet();
+            let all = all_frames(cx);
+            gives(cx, space, &|| NEEDS.begin());
+            cx.drain();
+            assert_eq!(NEEDS.answer(), 1, "no memory, and some was on its way back");
+            drop(all);
+            cx.drain();
+            cx.meet();
+            cx.meet();
+            nothing_is_out(cx, name)
+        })
+    })
+}
+/// `munmap` of a large mapping. Its pages are on the CPU's list, some of them for as long as the call takes.
+#[test]
+fn a_touch_waits_for_an_unmap() {
+    waits_for("a_touch_waits_for_an_unmap", |cx, space, begin| {
+        let nth = Cell::new(0);
+        let middle = || {
+            nth.set(nth.get() + 1);
+            if nth.get() == 100 {
+                begin()
+            }
+            nth.get() == 100
+        };
+        let unmaps = || unmap(cx, &space, pages(0, 300)).expect("it needs no memory");
+        OneEach::during_if(Place::Counts(Count::FrameBack), middle, unmaps)
+    })
+}
+/// The end of a process. Nothing but its space is on the list so far, and none of its pages.
+#[test]
+fn a_touch_waits_for_a_space_that_ends() {
+    waits_for("a_touch_waits_for_a_space_that_ends", |_, space, begin| {
+        drop(space);
+        begin()
+    })
+}
+/// The same a little later: the space has gone, and its pages go.
+#[test]
+fn a_touch_waits_for_the_pages_of_a_space() {
+    waits_for(
+        "a_touch_waits_for_the_pages_of_a_space",
+        |cx, space, begin| {
+            drop(space);
+            OneEach::during(Place::Counts(Count::FrameBack), begin, || cx.drain())
+        },
+    )
+}
+/// Something of its own is on the way back, and nobody else does anything. It gives that back itself, and doesn't sleep for ever.
+#[test]
+fn a_touch_waits_for_its_own_cpu() {
+    alone("a_touch_waits_for_its_own_cpu", || {
+        on(1, 16 << 20, 0, |cx| {
+            let space = large(cx, 300);
+            let all = all_frames(cx);
+            drop(space);
+            let frame = memory().frames.take(&mut cx.at);
+            assert!(frame.is_ok(), "no memory, and some was on its own list");
+            drop((frame, all));
+            cx.drain();
+            nothing_is_out(cx, "a take")
+        })
+    })
+}
+/// The same for a piece of the heap. There is no frame that could be cut, but a piece is on its way.
+#[test]
+fn a_piece_waits_for_its_own_cpu() {
+    alone("a_piece_waits_for_its_own_cpu", || {
+        on(1, 16 << 20, 0, |cx| {
+            // It cuts a page, so there are pieces.
+            let first = Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room");
+            let all = all_frames(cx);
+            let mut pieces: Vec<Bytes<Fake>> =
+                iter::from_fn(|| Bytes::new(&mut cx.at, &[0; 64]).ok()).collect();
+            assert!(pieces.pop().is_some(), "no piece was spare");
+            let piece = Bytes::<Fake>::new(&mut cx.at, &[0; 64]);
+            assert!(piece.is_ok(), "no memory, and a piece was on its own list");
+            drop((piece, pieces, all, first));
+            cx.drain();
+            nothing_is_out(cx, "a piece")
+        })
+    })
+}
+/// CPU 0 has all memory and CPU 2 nothing, and CPU 1 finds none. Whoever is there brings about the steps of a test in their order.
+struct Three {
+    needs: Needs,
+    step: Steps,
+}
+impl Three {
+    /// `first` is what CPU 0 does, and `third` what CPU 2 does. Each gets a small object, whose end brings no frame.
+    fn run(
+        &'static self,
+        name: &str,
+        tries: u32,
+        first: impl Fn(&mut Cx, Ref<Space>, Bytes<Fake>) + Sync,
+        third: impl Fn(&mut Cx, Bytes<Fake>) + Sync,
+    ) {
+        alone(name, || {
+            on(3, 16 << 20, 0, |cx| {
+                if cx.cpu.0 == 1 {
+                    return self.needs.touches(cx, tries);
+                }
+                // The other one keeps the page of the heap.
+                let [small, stays] =
+                    [(); 2].map(|()| Bytes::new(&mut cx.at, &[0; 64]).expect("room"));
+                if cx.cpu.0 == 0 {
+                    let space = large(cx, 300);
+                    cx.meet();
+                    let all = all_frames(cx);
+                    self.step.does(0, || ());
+                    first(cx, space, small);
+                    self.needs.answer();
+                    drop(all)
+                } else {
+                    cx.meet();
+                    third(cx, small)
+                }
+                drop(stays);
+                cx.drain();
+                cx.meet();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, name)
+                }
+            })
+        })
+    }
+}
+/// Whoever finds no memory waits for all that have something on their lists then. The first one is done, and nothing came of it.
+#[test]
+fn a_touch_waits_for_each_cpu() {
+    static THREE: Three = Three {
+        needs: Needs::new(),
+        step: Steps::new(),
+    };
+    let first = |cx: &mut Cx, space, _small| {
+        THREE.step.does(1, || drop(space));
+        THREE.step.does(3, || THREE.needs.begin());
+        THREE.step.does(5, || cx.drain());
+        let answer = THREE.needs.answer();
+        assert_eq!(answer, 1, "no memory, and a second CPU still had some")
+    };
+    let third = |cx: &mut Cx, small| {
+        THREE.step.does(2, || drop(small));
+        THREE.step.does(4, || cx.drain())
+    };
+    THREE.run("a_touch_waits_for_each_cpu", 1, first, third)
+}
+/// But it doesn't wait for anybody who comes later. On a busy machine there is always one, so it might wait for ever.
+#[test]
+fn a_touch_waits_for_nobody_who_comes_later() {
+    static THREE: Three = Three {
+        needs: Needs::new(),
+        step: Steps::new(),
+    };
+    let first = |cx: &mut Cx, space, small| {
+        THREE.step.does(1, || drop(small));
+        THREE.step.does(2, || THREE.needs.begin());
+        THREE.step.does(4, || cx.drain());
+        let answer = THREE.needs.answer();
+        assert_eq!(answer, 2, "nothing came back, so there is no memory");
+        THREE.step.does(5, || drop(space))
+    };
+    let third = |cx: &mut Cx, small| {
+        THREE.step.does(3, || drop(small));
+        THREE.step.after(6);
+        cx.drain()
+    };
+    THREE.run("a_touch_waits_for_nobody_who_comes_later", 1, first, third)
+}
+/// The first touch finds no memory, and by then CPU 2 has something on its list. That is what others would wait for now. The second
+/// touch comes later than that, and so does what CPU 0 gives back. So it waits for more than CPU 2.
+#[test]
+fn a_touch_waits_for_who_came_after_the_last_one() {
+    static THREE: Three = Three {
+        needs: Needs::new(),
+        step: Steps::new(),
+    };
+    let first = |cx: &mut Cx, space, small| {
+        THREE.step.does(1, || drop(small));
+        THREE.step.does(2, || THREE.needs.begin());
+        THREE.step.does(4, || cx.drain());
+        assert_eq!(THREE.needs.answer(), 2, "nothing has come back");
+        THREE.step.does(5, || drop(space));
+        THREE.step.does(6, || THREE.needs.begin());
+        THREE.step.does(8, || cx.drain());
+        assert_eq!(
+            THREE.needs.answer(),
+            1,
+            "no memory, and a CPU had some that the last touch didn't wait for"
+        )
+    };
+    let third = |cx: &mut Cx, small| {
+        THREE.step.does(3, || drop(small));
+        THREE.step.does(7, || cx.drain())
+    };
+    let name = "a_touch_waits_for_who_came_after_the_last_one";
+    THREE.run(name, 2, first, third)
+}
+/// The steps of a test that several CPUs do, in their order.
+struct Steps(AtomicU32);
+impl Steps {
+    const fn new() -> Steps {
+        Steps(AtomicU32::new(0))
+    }
+    /// Returns once `n` steps are done.
+    fn after(&self, n: u32) {
+        self.wait(|| self.0.load(Acquire) >= n)
+    }
+    /// It's the next step.
+    fn does(&self, n: u32, step: impl FnOnce()) {
+        self.after(n);
+        step();
+        self.0.store(n + 1, Release)
+    }
+    /// Returns once these CPUs sleep, or `n` steps are done: then somebody went on who should have slept.
+    fn sleep(&self, cpus: &[u32], n: u32) {
+        let sleep = || cpus.iter().all(|&cpu| FakeCpu::sleeps(CpuId(cpu)));
+        self.wait(|| sleep() || self.0.load(Acquire) >= n)
+    }
+    fn wait(&self, done: impl Fn() -> bool) {
+        let begin = Instant::now();
+        while !done() {
+            // Later than whoever waits for an answer: that one says more.
+            let late = begin.elapsed().as_secs() >= 100;
+            assert!(!late, "somebody waits for ever, after {:?}", self.0);
+            thread::yield_now()
+        }
+    }
+}
+/// What each CPU has in a test of the line. Nothing is free. What it doesn't give back stays until all are done.
+struct Drops {
+    /// Its end brings one frame.
+    frame: Option<Counted<Fake>>,
+    /// Its end brings none.
+    small: Option<Bytes<Fake>>,
+}
+/// Each CPU does `test`, and CPU 0 has all other memory meanwhile.
+fn in_line(name: &str, cpus: u32, test: impl Fn(&mut Cx, &mut Drops) + Sync) {
+    alone(name, || {
+        on(cpus, 16 << 20, 0, |cx| {
+            // One of them keeps the page of the heap.
+            let [small, stays] = [(); 2].map(|()| Bytes::new(&mut cx.at, &[0; 64]).expect("room"));
+            let frame = memory().frames.take(&mut cx.at).expect("room");
+            cx.drain();
+            cx.meet();
+            let all = (cx.cpu.0 == 0).then(|| all_frames(cx));
+            cx.meet();
+            let mut has = Drops {
+                frame: Some(frame),
+                small: Some(small),
+            };
+            test(cx, &mut has);
+            cx.meet();
+            drop((has, all, stays));
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, name)
+            }
+            cx.meet()
+        })
+    })
+}
+fn take(cx: &mut Cx) -> Option<Counted<Fake>> {
+    memory().frames.take(&mut cx.at).ok()
+}
+/// CPU 1 finds no frame. Before it's in line, whoever had something on its list then is done, and somebody else drops a frame. So
+/// only what it sees as it gets in line counts.
+#[test]
+fn whoever_gets_in_line_looks_again() {
+    static STEPS: Steps = Steps::new();
+    in_line("whoever_gets_in_line_looks_again", 3, |cx, has| {
+        match cx.cpu.0 {
+            0 => {
+                STEPS.does(0, || has.small = None);
+                STEPS.does(2, || cx.drain());
+            }
+            1 => {
+                STEPS.after(1);
+                // It has just let go of the lock under which it found none.
+                let gap = || {
+                    STEPS.does(1, || ());
+                    STEPS.after(4)
+                };
+                let frame = OneEach::during(Place::Opens, gap, || take(cx));
+                STEPS.does(4, || ());
+                assert!(frame.is_some(), "no memory, and a frame was on its way")
+            }
+            _ => {
+                STEPS.does(3, || has.frame = None);
+                STEPS.sleep(&[1], 5);
+                cx.drain()
+            }
+        }
+    })
+}
+/// Two stand in line. The first is refused, because the CPU that it waited for had no frame. By then another one had dropped some, so
+/// the next in line isn't refused with it.
+#[test]
+fn the_next_in_line_is_not_refused_too() {
+    static STEPS: Steps = Steps::new();
+    in_line(
+        "the_next_in_line_is_not_refused_too",
+        4,
+        |cx, has| match cx.cpu.0 {
+            0 => {
+                STEPS.does(0, || has.small = None);
+                STEPS.does(2, || cx.drain());
+            }
+            1 => {
+                STEPS.after(1);
+                assert!(take(cx).is_none(), "it waits for who comes later")
+            }
+            2 => {
+                STEPS.after(1);
+                STEPS.sleep(&[1], 9);
+                let frame = take(cx);
+                assert!(frame.is_some(), "the next in line was refused as well")
+            }
+            _ => {
+                STEPS.after(1);
+                STEPS.sleep(&[1, 2], 9);
+                STEPS.does(1, || has.frame = None);
+                STEPS.does(3, || cx.drain());
+            }
+        },
+    )
+}
+/// The first in line wants two neighbours, and the next one a single frame. A single frame comes back. The first one is refused, and
+/// the frame is the next one's. Whoever comes then doesn't pass them.
+#[test]
+fn a_long_run_holds_nobody_up() {
+    static STEPS: Steps = Steps::new();
+    in_line("a_long_run_holds_nobody_up", 4, |cx, has| {
+        match cx.cpu.0 {
+            0 => {
+                STEPS.does(0, || has.small = None);
+                STEPS.does(4, || cx.drain());
+            }
+            1 => {
+                STEPS.after(1);
+                let two = Array::<u64, Fake>::new().reserve(&mut cx.at, PAGE / 4);
+                assert_eq!(two, Err(NoMemory), "there were no neighbours")
+            }
+            2 => {
+                STEPS.after(1);
+                STEPS.sleep(&[1], 9);
+                let frame = take(cx);
+                assert!(frame.is_some(), "refused, because the first was too long");
+                STEPS.does(5, || ());
+            }
+            _ => {
+                STEPS.after(1);
+                STEPS.sleep(&[1, 2], 9);
+                // It's free from here on, and the first in line has no use for it.
+                STEPS.does(1, || has.frame = None);
+                STEPS.does(2, || cx.drain());
+                STEPS.does(3, || ());
+                let late = take(cx);
+                assert!(late.is_none(), "somebody passed the line");
+                STEPS.after(6)
+            }
+        }
+    })
+}
+/// CPUs 1 to 3 stand in line, and the first two are killed there. The line stays as it is, and each of them has an answer soon. What
+/// the killed ones got comes back with them.
+#[test]
+fn a_kill_holds_the_line_up_for_nobody() {
+    static STEPS: Steps = Steps::new();
+    static WHO: [AtomicPtr<Word<Fake>>; 2] = [const { AtomicPtr::new(null_mut()) }; 2];
+    static GIVES: Mutex<Vec<Counted<Fake>>> = Mutex::new(Vec::new());
+    in_line("a_kill_holds_the_line_up_for_nobody", 4, |cx, has| {
+        let cpu = cx.cpu.0;
+        if cpu == 0 {
+            STEPS.does(3, || has.small = None);
+            STEPS.sleep(&[1, 2, 3], 9);
+            for who in &WHO {
+                // SAFETY: a leaked one, stored before its CPU slept.
+                unsafe { &*who.load(Acquire) }.kill(&mut cx.at)
+            }
+            GIVES.lock().expect("nobody panicked").clear();
+            cx.drain()
+        } else {
+            if let Some(who) = WHO.get(cpu as usize - 1) {
+                who.store(std::ptr::from_ref(cx.me.word()).cast_mut(), Release)
+            }
+            STEPS.does(cpu - 1, || {
+                GIVES
+                    .lock()
+                    .expect("nobody panicked")
+                    .extend(has.frame.take())
+            });
+            STEPS.after(4);
+            (1..cpu).for_each(|before| STEPS.sleep(&[before], 9));
+            assert!(take(cx).is_some(), "CPU {cpu} was in line, and has none")
+        }
+    })
+}
+/// An unmap has taken its pages out, and waits until all CPUs have flushed. None of them is on its list yet.
+#[test]
+fn a_touch_waits_for_the_flush_of_an_unmap() {
+    waits_for(
+        "a_touch_waits_for_the_flush_of_an_unmap",
+        |cx, space, begin| {
+            let unmaps = || unmap(cx, &space, pages(0, 300)).expect("it needs no memory");
+            OneEach::during(Place::Counts(Count::Flush), begin, unmaps)
+        },
+    )
+}
+/// Whoever has just unmapped something wants memory before it has given that back. Then it does so first, and doesn't wait for itself.
+/// And once there is nothing left, it hears so.
+#[test]
+fn whoever_unmaps_waits_for_nobody_else() {
+    alone("whoever_unmaps_waits_for_nobody_else", || {
+        on(1, 16 << 20, 0, |cx| {
+            let [mine, ours] = [(); 2].map(|()| {
+                let space = Active::own(cx);
+                map(cx, &space, Some(va(SOMEWHERE)), 1, WRITE).expect("room");
+                touch(cx, &space, pages(0, 1));
+                space.leave()
+            });
+            let child = shared_tests::fork(cx, &ours);
+            let mut all = all_frames(cx);
+            let unmaps = |cx: &mut Cx, space| {
+                Active::with(cx, space, |cx, space| unmap(cx, space, pages(0, 1)))
+                    .expect("it needs no memory")
+            };
+            unmaps(cx, &mine);
+            let first = take(cx);
+            assert!(first.is_some(), "no memory, and it had just unmapped some");
+            all.extend(first);
+            all.extend(iter::from_fn(|| take(cx)));
+            // The child has this page too, so only the page tables come back.
+            unmaps(cx, &ours);
+            all.extend(iter::from_fn(|| take(cx)));
+            drop((child, ours, mine, all));
+            cx.drain();
+            nothing_is_out(cx, "an unmap")
+        })
+    })
+}
+/// So many CPUs have at most so many frames each, and there is one for each of them. So nobody is ever refused, in whatever order
+/// they come. Each lets go of them all, and only gives them back when it has to wait, or now and then.
+fn enough_for_all(name: &str, cpus: u32, each: usize) {
+    let rounds = if cfg!(miri) { 20 } else { 80_000 / cpus };
+    alone(name, || {
+        on(cpus, 16 << 20, 0, |cx| {
+            let mut has = Vec::new();
+            for _ in 0..each {
+                has.push(take(cx).expect("room"))
+            }
+            cx.meet();
+            let all = (cx.cpu.0 == 0).then(|| all_frames(cx));
+            cx.meet();
+            for round in 0..rounds {
+                has.clear();
+                if cx.below(4) == 0 {
+                    cx.drain()
+                }
+                while has.len() < each {
+                    let frame = take(cx);
+                    has.push(frame.unwrap_or_else(|| panic!("no memory in round {round}")))
+                }
+            }
+            // The others may still wait for what this one has dropped.
+            cx.drain();
+            cx.meet();
+            drop((has, all));
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, name)
+            }
+            cx.meet()
+        })
+    })
+}
+#[test]
+fn enough_for_4_cpus() {
+    enough_for_all("enough_for_4_cpus", 4, 5)
+}
+#[test]
+fn enough_for_8_cpus() {
+    enough_for_all("enough_for_8_cpus", 8, 1)
+}
+#[test]
+fn enough_for_16_cpus() {
+    enough_for_all("enough_for_16_cpus", 16, 2)
+}
+/// There is less than all of them want. Some are refused, and nobody waits for ever.
+#[test]
+fn too_little_for_16_cpus() {
+    let name = "too_little_for_16_cpus";
+    let rounds = if cfg!(miri) { 10 } else { 5_000 };
+    alone(name, || {
+        on(16, 16 << 20, 0, |cx| {
+            let own = (cx.cpu.0 < 5).then(|| take(cx).expect("room"));
+            cx.meet();
+            let all = (cx.cpu.0 == 0).then(|| all_frames(cx));
+            cx.meet();
+            drop(own);
+            for _ in 0..rounds {
+                let has = [(); 2].map(|()| take(cx));
+                drop(has);
+                if cx.below(4) == 0 {
+                    cx.drain()
+                }
+            }
+            cx.drain();
+            cx.meet();
+            drop(all);
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, name)
+            }
+            cx.meet()
         })
     })
 }
