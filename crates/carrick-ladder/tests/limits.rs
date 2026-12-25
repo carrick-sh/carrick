@@ -1,11 +1,10 @@
 //! `scripts/limits.sh` warns of a job that comes close to its limit. Nobody would notice if it stopped doing that. And
 //! `scripts/checks.sh` keeps one of them short.
 #![cfg(unix)]
-use carrick_ladder::{folder::Folder, part::not_in_one};
+use carrick_ladder::part::not_in_one;
 use std::{
     env, fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -153,10 +152,7 @@ fn our_own_workflow_lacks_nothing() {
 
 /// Here it has no machine, and says what it asks cargo for, one word on each line.
 fn asked_by(part: &str) -> Option<Vec<String>> {
-    let folder = Folder::new("no-cargo").expect("a folder");
-    let cargo = folder.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").expect("our own folder");
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("our own file");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits/no-cargo");
     let path = env::var("PATH").expect("where programs are");
     let mut sh = Command::new("sh");
     sh.arg(root().join("scripts/checks.sh")).arg(part);

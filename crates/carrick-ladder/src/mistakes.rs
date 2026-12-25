@@ -181,6 +181,8 @@ carrick_wire::mistakes! {
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// The slowest tests come in one part, and everybody waits for that one.
     TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// A test fails with nothing planted, and everybody waits until all others have run too.
+    ABrokenTestStopsNobody => ["carrick-ladder a_test_that_is_broken_anyway_ends_the_run" says "nobody runs after it"];
     /// CI starts fewer parts than there are, and nobody tries what the others have.
     APartNeedntStart => ["carrick-ladder part::tests::a_job_has_all_its_parts"
         says "one part is missing"];
