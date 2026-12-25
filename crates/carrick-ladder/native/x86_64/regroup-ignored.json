@@ -1,7 +1,7 @@
 {
   "program": "regroup",
   "arch": "x86_64",
-  "program_sha256": "5d174514fb91529480de9b29c82a276fbfa3343c3f037e613be756757505974e",
+  "program_sha256": "306e2bc284042313269b7e1cc582132cee720c2f279379c0baff1dc21304add1",
   "args": [
     "ignored"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "by_sha256": "a969aaf80d852a192334faa1b82c0636a4bfc5ed8256358df00b8f6516acde4e",
     "noticed": [
       0,
       1,
