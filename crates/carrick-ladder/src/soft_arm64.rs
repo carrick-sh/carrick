@@ -26,37 +26,19 @@ pub struct Part {
     /// Packages whose unit tests belong there too: they start a machine, or are about this CPU's hang limits.
     pub libraries: &'static [&'static str],
 }
-/// Every test in them passes there. All of them take over 20 minutes, so each part has a machine of its own.
+/// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
 pub const RUN: [Part; 7] = [
     Part {
-        files: &[
-            ladder("copies"),
-            ladder("kernel"),
-            ladder("kernel_exec"),
-            ladder("kernel_family"),
-            ladder("kernel_idle_check"),
-            ladder("ladder"),
-            ladder("load"),
-            ladder("memory"),
-        ],
-        long: &[],
+        files: &[ladder("kernel"), ladder("kernel_exec"), ladder("line")],
+        long: &[(ladder("children"), "storm")],
         libraries: &[],
     },
     Part {
-        files: &[
-            ladder("embedder"),
-            ladder("exec"),
-            ladder("kernel_programs"),
-            ladder("kernel_threads"),
-            ladder("linux"),
-            ladder("shared"),
-        ],
-        long: &[],
-        libraries: &[],
-    },
-    Part {
-        files: &[ladder("code"), ladder("line"), ladder("space")],
-        long: &[],
+        files: &[ladder("space")],
+        long: &[(
+            ladder("children"),
+            "nothing_is_left_after_two_thousand_children",
+        )],
         libraries: &[],
     },
     Part {
@@ -65,38 +47,52 @@ pub const RUN: [Part; 7] = [
         libraries: &[],
     },
     Part {
-        files: &[ladder("forms")],
+        files: &[ladder("load"), ladder("shared")],
         long: &[],
         libraries: &[],
     },
     Part {
-        files: &[],
-        long: &[
-            (ladder("children"), "storm"),
-            (
-                ladder("children"),
-                "nothing_is_left_after_two_thousand_children",
-            ),
-        ],
-        libraries: &[],
-    },
-    Part {
         files: &[
-            ladder("stumble"),
+            ladder("copies"),
+            ladder("ladder"),
             TestFile {
                 package: "carrick",
                 name: "machine",
             },
+        ],
+        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
+        libraries: &["carrick", "carrick-bare"],
+    },
+    Part {
+        // Without its long ones, `forms` has only the programs as process 1.
+        files: &[
+            ladder("exec"),
+            ladder("forms"),
+            ladder("kernel_programs"),
             TestFile {
                 package: "carrick-bare",
                 name: "arm64",
             },
         ],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[
+            ladder("code"),
+            ladder("embedder"),
+            ladder("kernel_family"),
+            ladder("kernel_idle_check"),
+            ladder("kernel_threads"),
+            ladder("linux"),
+            ladder("memory"),
+            ladder("stumble"),
+        ],
         long: &[(
             ladder("forms"),
             "every_form_of_every_program::after_an_exec",
         )],
-        libraries: &["carrick", "carrick-bare"],
+        libraries: &[],
     },
 ];
 /// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
@@ -213,6 +209,7 @@ pub fn chosen(number: Option<&str>) -> Option<&'static [Part]> {
 pub fn left_out(file: TestFile) -> Vec<&'static str> {
     let long = RUN.iter().flat_map(|part| part.long);
     let its = long.filter(|&&(of, _)| of == file).map(|&(_, test)| test);
+    let its = its.filter(|&test| !(wrong!(ALongTestRunsTwice) && test == "storm"));
     let lost = wrong!(ALongTestIsLost).then_some("thousand");
     its.chain(lost).collect()
 }

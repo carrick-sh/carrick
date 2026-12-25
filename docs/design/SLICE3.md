@@ -621,7 +621,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 | `MAP_PRIVATE` with `PROT_WRITE`, open for reading | works |
 | any of these mistakes, and too much memory as well | the mistake |
 
-The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs. **The limits on memory come next, and then the promise** that shared memory needs *(records: `mmap-limits`, `mmap`)*: if a limit says no, what was at a fixed place stays, and if there is no promise to be had, it's gone. So `may_map` of #4890 belongs between `Wanted::source` and `shared`. Shared memory counts for `RLIMIT_AS` and never for `RLIMIT_DATA`. A page of a file that is the program's own counts for both, once it may be written.
+The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs. **The limits on memory come next, and then the promise** that shared memory needs *(records: `mmap-limits`, `mmap`)*: if a limit says no, what was at a fixed place stays, and if there is no promise to be had, it's gone. So `may_map` stands between `Wanted::source` and `shared`. Shared memory counts for `RLIMIT_AS` and never for `RLIMIT_DATA`. A page of a file that is the program's own counts for both, once it may be written.
 
 `MAP_DENYWRITE` is ignored, as mmap(2) says. The loader of glibc sets it *(traced)*. `/dev/null` with ENODEV is what I saw, but not every device is like that.
 
@@ -631,7 +631,7 @@ The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork` and `mmap` pass. The last three need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmap limits` waits for #4890. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmap` and `mmap limits` pass. The last four need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 
@@ -935,7 +935,7 @@ pub enum Leaves { Nothing, Zeros }
 - **Over a hole** `madvise` says ENOMEM, and has done its work on both sides *(#4701)*.
 - **Neighbours that are alike are one mapping already.** 2.2 joins them at each change (`is_like` and `join` in `space.rs`, #4710), and 3.4 says when two over a file are alike. So `relocate` and `extend` take a range inside *one* mapping, and nothing here joins. A range over two, or over a hole, is EFAULT if it gets longer or goes to a place. As long as before, or shorter, it's fine: nothing moves, and the pages behind the new end go. If nothing is at the old place, the new one keeps what it has *(record: `moves`)*.
 - **Shared memory of zeros, over a fork:** 3.4 has the pages, and this piece the call, `MAP_SHARED | MAP_ANONYMOUS`.
-- **`RLIMIT_DATA` and `RLIMIT_AS`.** The space keeps two sums: pages that may be written, and all pages. `mmap`, `brk`, `mprotect` and `mremap` ask for them inside `Space::change`, before they change anything, so no sum is old. #4701 has what counts: `mprotect` too for the first, and reserved memory without rights for the second. Shared memory is never data *(record: `mmap-limits`)*. The limits are Linux's, and so is the comparison. The space only says the sums.
+- **`RLIMIT_DATA` and `RLIMIT_AS`.** `mmap`, `brk`, `mprotect` and `execve` hold them already (`SLICE2.md`, 2.2), and shared memory counts for the addresses and not for the data *(records: `mmap-limits` and `prlimit64-memory-more`)*. This piece brings `mremap`, which asks as `mmap` does.
 
 *Tests:* #4701's list, one for each line. A model: random `map`, `unmap`, `protect`, `relocate`, `extend` and `forget` against a map from pages to bytes, on the fake CPU, with a second CPU that reads. *Planted:* `AMoveForgetsTheFlush`, `AMoveCopies`, `AGrownPartIsOld`, `DontneedForgetsTheFile`, `AHoleStopsTheRest`, `ProtectIsntCounted`.
 

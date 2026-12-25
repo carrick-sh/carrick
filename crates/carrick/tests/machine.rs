@@ -7,7 +7,7 @@
 ))]
 use carrick::*;
 use carrick_bare::{
-    HangLimit, build_kernel,
+    HangLimit, build_kernel, if_it_hangs,
     peer::{COMMAND_LEN, PERSONALITY, Step, data},
 };
 use carrick_wire::{
@@ -38,9 +38,11 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
-    builder(KERNEL.clone())
-        .start(LIMIT.time() / 2)
-        .expect("a machine")
+    let machine = builder(KERNEL.clone()).start(LIMIT.time() / 2);
+    let machine = machine.expect("a machine");
+    let watched = machine.watched();
+    if_it_hangs(move |says| watched.gives_up(says));
+    machine
 }
 fn builder(kernel: Vec<u8>) -> Builder {
     Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
@@ -842,6 +844,35 @@ fn a_program_may_go_on_for_a_while() {
         let program = second.run(good().end()).unwrap();
         program.wait().unwrap();
         second.shutdown(LIMIT.time() * 100).unwrap();
+    });
+}
+
+/// The first CPU leaves two answers in its ring, and a request that the host hears nothing of. The other one computes for ever. It
+/// said that the program has loaded only after that, so all of it is there once we hear so.
+#[test]
+fn whoever_gives_up_hears_what_nobody_took() {
+    alone(|| {
+        let machine = machine();
+        let (stream, offer) = (StreamId(2), Offer(1));
+        let asks = script()
+            .ask(5, Request::Open { stream, offer })
+            .ask(6, send_all(2, span(0, 1)))
+            .ring()
+            .step(Step::LATE, 2, &[])
+            .ask(7, send_all(2, span(0, 1)));
+        let all = asks.on(1).loaded(1).step(Step::LATE, 99, &[]);
+        let program = machine.run(all.end()).unwrap();
+        program.loaded().unwrap();
+        let says = machine.give_up().to_string();
+        for part in [
+            "cpu 0: 1 requests that we haven't taken, 2 answers that it hasn't taken",
+            "cpu 1: 0 requests that we haven't taken, ",
+            "stream 2 of program 1, to memory: open, and 0 pieces are being written",
+            "output 2 of program 1, to memory: the kernel hasn't opened it",
+            "the kernel doesn't ask for the next command",
+        ] {
+            assert!(says.contains(part), "nobody says {part:?}: {says}");
+        }
     });
 }
 

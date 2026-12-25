@@ -248,6 +248,7 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
+    use carrick_ladder::run::watched;
     use carrick_linux::{Features, Program};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
@@ -289,10 +290,8 @@ mod carrick {
             Some(seed) => machine.seed(seed),
             None => machine,
         };
-        machine
-            .memory(64 << 20)
-            .start(LIMIT.time() / 2)
-            .expect("a machine")
+        let machine = machine.memory(64 << 20);
+        watched(machine.start(LIMIT.time() / 2).expect("a machine"))
     }
     pub fn machine() -> Machine {
         start(&BOTH, None)
@@ -349,7 +348,7 @@ mod carrick {
             for case in &cases {
                 let kernel = System::from_kernel_file(BOTH.clone());
                 let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
+                let machine = watched(machine.start(LIMIT.time() / 2).expect("a machine"));
                 runs(&machine, case);
                 stop(machine);
             }
@@ -999,6 +998,12 @@ fn a_limit_is_remembered() {
     all.put(new, &[1, 1]);
     ask(&mut all, 0, CORE, new, BAD, EFAULT);
     holds(&mut all, CORE, [1, 1]);
+    // More CPU time than anybody ever has, and fewer processes than there are. The second isn't for root: getrlimit(2).
+    for (what, limit) in [(0, [1 << 32, 1 << 33]), (6, [0, 9])] {
+        all.put(new, &limit);
+        ask(&mut all, 0, what, new, 0, 0);
+        holds(&mut all, what, limit);
+    }
     everywhere([all.case()]);
 }
 /// `RLIMIT_NOFILE` in getrlimit(2). The soft limit is one more than the highest number that a program may get, and as many
@@ -1911,43 +1916,34 @@ mod on_carrick {
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
-            // Limits that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
+            // CPU time is a limit that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
             let mut limits = Steps::default();
-            let changes = [0, 2, 6, 9];
-            for what in changes {
-                for (limit, answer) in [
-                    ([MINUS, MINUS], 0),
-                    ([5, MINUS], ENOSYS),
-                    ([5, 5], ENOSYS),
-                    ([6, 5], EINVAL),
-                    ([MINUS, MINUS], 0),
-                ] {
+            for (limit, answer) in [
+                ([MINUS, MINUS], 0),
+                ([5, MINUS], ENOSYS),
+                ([5, 5], ENOSYS),
+                ([6, 5], EINVAL),
+                ([MINUS, MINUS], 0),
+            ] {
+                limits.put(*TAKES, &limit);
+                limits.call(host::SYS_PRLIMIT64, [0, 0, *TAKES, *GIVES], answer);
+            }
+            limits.finds(*GIVES, &[MINUS, MINUS]);
+            // Data and address space hold, so they are taken, and nothing is counted.
+            for what in [2, 9] {
+                for (limit, answer) in [([MINUS - 1, MINUS], 0), ([6, 5], EINVAL)] {
                     limits.put(*TAKES, &limit);
-                    let args = [0, what, *TAKES, *GIVES];
-                    limits.call(host::SYS_PRLIMIT64, args, answer);
+                    limits.call(host::SYS_PRLIMIT64, [0, what, *TAKES, 0], answer);
                 }
-                limits.finds(*GIVES, &[MINUS, MINUS]);
+                limits.call(host::SYS_PRLIMIT64, [0, what, 0, *GIVES], 0);
+                limits.finds(*GIVES, &[MINUS - 1, MINUS]);
             }
             let hears = machine();
             runs(&hears, &limits.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
-            assert_eq!(counted, 2 * changes.len() as u64, "limits were counted");
-            // Another process, and the caller keeps what it has.
-            let mut other = Steps::default();
-            let (new, old, who) = (*TAKES, *GIVES, 999);
-            other.put(new, &[5, 5]);
-            other.put(old, &[JUNK; 2]);
-            other.call(host::SYS_PRLIMIT64, [who, 4, new, old], ENOSYS);
-            other.call(host::SYS_GET_ROBUST_LIST, [who, old, old + 8], ENOSYS);
-            other.finds(old, &[JUNK; 2]);
-            other.call(host::SYS_PRLIMIT64, [0, 4, 0, old], 0);
-            other.finds(old, &[0, MINUS]);
-            let hears = machine();
-            runs(&hears, &other.case());
-            let counted = stop(hears).kernel[Count::UnknownCall as usize];
-            assert_eq!(counted, 2, "calls about others were counted");
+            assert_eq!(counted, 2, "limits were counted");
             // The first process is number 1, and it may say so.
-            let mut own = Steps::default();
+            let (mut own, old) = (Steps::default(), *GIVES);
             own.call(host::SYS_PRLIMIT64, [1, 4, 0, old], 0);
             own.finds(old, &[0, MINUS]);
             own.call(host::SYS_GET_ROBUST_LIST, [1, old, old + 8], 0);

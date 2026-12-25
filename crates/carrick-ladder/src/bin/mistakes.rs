@@ -14,7 +14,7 @@ fn main() -> ExitCode {
     use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::plant::{
         PARTS, Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
-        is_in, left_to_nobody, listed, part, run_built, test_uses_vm, watch,
+        left_to_nobody, listed, part, run_built, share, test_uses_vm, watch,
     };
     use carrick_ladder::sources::{missing_somewhere, run_by_nobody, tests_in};
     use carrick_wire::Planted;
@@ -128,8 +128,7 @@ fn main() -> ExitCode {
     all.retain(|mistake| !on_arm_linux || mistake.only_on == Some(ARM_LINUX));
     let whole = all.len();
     all.retain(|mistake| lane.is_none_or(|lane| lane.plants(mistake)));
-    let mut place = 0..;
-    all.retain(|_| half.is_none_or(|half| place.next().is_some_and(|place| is_in(half, place))));
+    let all = share(all, half);
     let only = lane.map(|lane| format!("lane {}", lane.name));
     let only = only.or_else(|| Some(format!("part {}", half.and(asked.as_deref())?)));
 

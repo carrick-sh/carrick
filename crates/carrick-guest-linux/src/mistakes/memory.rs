@@ -56,6 +56,37 @@ carrick_wire::mistakes! {
     ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
     /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
     AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
+    /// A limit refuses a large page, but only when what was at that place is gone.
+    LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A program has set a limit on its memory, and gets more all the same.
+    MemoryHasNoLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The soft limit on data is 0, and nothing can be written. Linux goes by the hard one then.
+    NoDataIsNone => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The first stack counts as data, as every other private page does that can be written.
+    AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// Memory that others see counts as data too.
+    SharedMemoryIsData => ["carrick-guest-linux memory::what_is_data::only_private_memory_is_data" says "whether this is data",
+        "carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// `mmap` makes shared memory, and doesn't keep that it is. So the next call counts it as data.
+    NobodyKeepsThatItIsShared => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// A limit refuses a mapping, and what was at that place is gone. On Linux it stays.
+    ALimitMakesRoomFirst => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
+    AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A program begins with a long string, and its stack counts as if that were a short one.
+    LongStringsAreOnePage => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The addresses that we keep free below a stack count too. On Linux nothing is mapped there.
+    WhatIsKeptFreeCounts => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
+    /// A mapping takes the place of another one, and both count.
+    WhatGivesWayStillCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// The heap goes back, and nobody looks whether it's still longer than it may be. On Linux it stays then.
+    AHeapOnlyGrowsIntoItsLimit => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
+    /// A heap may be as long as it is, and can't get shorter, because all of the program's data together is over the limit.
+    ASmallerHeapIsNewData => ["carrick-ladder a_limit_stops_no_stack_and_no_smaller_heap" says "how the parent ended"];
+    /// A program becomes another one, which has more memory than its limits allow.
+    ANewProgramMayHaveAnything => ["carrick-ladder a_new_program_fits_into_its_limits" says "how the new program ended"];
+    /// Pages that a program could only read can be written from now on, and nobody counts them.
+    OnlyNewDataCounts => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
 }
