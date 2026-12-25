@@ -1,7 +1,7 @@
 {
   "program": "targets",
   "arch": "aarch64",
-  "program_sha256": "1f3bb97bec61b8f296fede99ed5019364ebfc46eeda313c7d49571a89b4b684a",
+  "program_sha256": "bfcf793eed7a3749d14397a17f4b199c3e4d42ebba49c954fea7ea2bf6c1ecd0",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

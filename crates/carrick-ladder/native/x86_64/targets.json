@@ -1,8 +1,8 @@
 {
   "program": "targets",
   "arch": "x86_64",
-  "program_sha256": "44e84ddbedc304a0ee46572993840ead5d3594954b58b727cbee0fceaa077410",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "57db1e8e7d867b71b6edfcc68e7b9df777c20769b774d91d7b86060a90163137",
+  "kernel": "7.0.0-1018-aws",
   "status": {
     "kind": "exited",
     "code": 0

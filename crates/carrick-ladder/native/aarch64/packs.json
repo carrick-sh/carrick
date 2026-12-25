@@ -1,7 +1,7 @@
 {
   "program": "packs",
   "arch": "aarch64",
-  "program_sha256": "7c2eefd0bccf2f102d1c166ae421ce1889781bde685d25aa2b562e8699758d52",
+  "program_sha256": "ce48d3c77e2718181fedb6daa10061587d70c0bbd1708f331cda533412cbdd5b",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
