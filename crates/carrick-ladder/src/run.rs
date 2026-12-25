@@ -24,6 +24,14 @@ use std::{
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
 
+/// The test that runs [`alone`](carrick_bare::alone) waits for this machine from now on, and that is a step. If it never ends, it says
+/// what everybody waited for.
+pub fn watched(machine: Machine) -> Machine {
+    let watched = machine.watched();
+    carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
+    carrick_bare::step();
+    machine
+}
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
 }
@@ -171,7 +179,6 @@ pub fn start(image: Image, first: &First<'_>, args: &[CString], env: &[CString])
 
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name.
 pub fn launch_case(case: &Case) -> LaunchSpec {
-    let mut runs = *case;
     if wrong!(OneNeverEnds) {
         match case.name {
             "first_child" => return launch(named("toy_spins"), &[]),
@@ -179,27 +186,36 @@ pub fn launch_case(case: &Case) -> LaunchSpec {
             _ => {}
         }
     }
+    with_output(LaunchSpec::from(started(case)))
+}
+/// What process 1 is then, and all that its image has.
+fn started(case: &Case) -> Container {
+    let mut runs = *case;
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
     }
-    let image = kept(case.name, runs.form, || {
-        let brings = case.brings.iter().filter(|name| **name != case.program);
-        let brings = brings.map(|name| {
-            let (runs, bytes) = brought(name, host()).expect("its file is committed");
-            let name = name.to_string();
-            InRoot { name, runs, bytes }
-        });
-        let own = runs.file(host()).expect("its files are committed");
-        let own = self::runs(case.program, own);
-        iter::once(own).chain(brings).collect()
-    });
-    let args = iter::once(format!("/{}", case.program));
-    let args = args.chain(case.args.iter().map(|arg| arg.to_string()));
+    if runs.form == Form::Execed && wrong!(NobodyBecomesAProgram) {
+        runs.form = Form::Child;
+    }
+    let image = kept(case.name, runs.form, || files(&runs));
     let env = case.env.iter().map(|one| text(one)).collect();
-    with_output(LaunchSpec::from(Container {
+    Container {
         env,
-        ..Container::new(image).command(args)
-    }))
+        ..Container::new(image).command(runs.started())
+    }
+}
+/// What lies at `/` then. Its own file comes first.
+fn files(case: &Case) -> Vec<InRoot> {
+    let path = case.started().swap_remove(0);
+    let name = path.trim_start_matches('/');
+    let own = case.file(host()).expect("its files are committed");
+    let beside = case.beside_it().filter(|its| *its != name);
+    let beside = beside.map(|name| {
+        let (runs, bytes) = brought(name, host()).expect("its file is committed");
+        let name = name.to_string();
+        InRoot { name, runs, bytes }
+    });
+    iter::once(runs(name, own)).chain(beside).collect()
 }
 fn text(text: &str) -> CString {
     CString::new(text).expect("no zeros")
@@ -209,7 +225,7 @@ pub fn digest(case: &Case, output: &Output) -> Result<RunDigest, String> {
     let ended = status(output.end);
     let ended = match case.form {
         Form::First => ended,
-        Form::Child => native::status(ended)?,
+        Form::Child | Form::Execed => native::status(ended)?,
     };
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     Ok(RunDigest::of(ended, out, err))
@@ -252,4 +268,31 @@ pub fn status(end: End) -> RecordStatus {
 /// What it does on real Linux. `tests/native.rs` asks Linux again, whenever it runs on one.
 pub fn on_linux(spec: &Spec) -> NativeRecord {
     record_of(&Case::plain(spec.name), host()).expect("its record")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::programs::slice_2;
+
+    /// In a child and after an `execve` a case says the same. So only this notices if there is no `execve`.
+    #[test]
+    fn a_program_after_an_exec_is_another_ones_child() {
+        let runs_it = file(named("runs_it"));
+        for case in slice_2(host()) {
+            let case = case.as_a(Form::Execed);
+            let begins = started(&case);
+            let text = |text: &CString| text.to_str().expect("our own names").to_owned();
+            let args: Vec<_> = begins.args.iter().map(text).collect();
+            let program = format!("/{}", case.program);
+            assert_eq!(args[..2], ["/runs_it", &program]);
+            assert_eq!(args[2..], *case.args);
+            let there = files(&case);
+            assert_eq!(there[0].name, "runs_it");
+            assert!(there[0].bytes == runs_it, "{} begins as itself", case.name);
+            let its_own = there.iter().find(|file| file.name == case.program);
+            let its_own = its_own.expect("the program lies beside it");
+            assert!(its_own.runs && its_own.bytes == file(case.spec()))
+        }
+    }
 }

@@ -13,7 +13,7 @@ use carrick_linux_abi::{
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
 use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
-use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
+use carrick_sync::{At, Drain, Law, Level, Locked, Mutex, ObjectL, PositionL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
 
@@ -37,7 +37,9 @@ pub(crate) enum What<S: Sys> {
     Writing(Writing<S>),
     /// Something in an image, and where the next read of it begins.
     File(Node<S>, Locked<Next, ObjectL, S>),
-    Folder(Node<S>, Locked<Next, ObjectL, S>),
+    /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
+    /// on Linux: [`in_turn`](crate::folders::in_turn).
+    Folder(Node<S>, Mutex<Next, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
     Place(Node<S>),
 }

@@ -41,8 +41,8 @@ use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
-    programs::{Case, LINUX, ProgramKind, TargetArch, slice_2},
-    run::{launch, launch_case, status},
+    programs::{Case, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2},
+    run::{launch, launch_case, status, watched},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -108,18 +108,15 @@ const AT_NIGHT: &[&str] = &["getrandom"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init", "kills", "packs", "strikes", "targets"];
-/// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
-/// one CPU it does as soon as they run, and with two it only nearly always does.
-const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-/// `orphans` and its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and
+/// `orphans` and its crowd want a word from each child too, and so does `another`. `regroup` waits until its child has one of its own. In `packs` and
 /// `targets` process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers
 /// write, and holds the writing end itself.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
+    "another", "costs-pipe", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
     "sleepers", "targets", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
@@ -127,10 +124,6 @@ const NEVER_END: &[&str] = &[
 const NOT_YET: &[&str] = &[
     // Threads, and a wait with a signal to its caller.
     "clones", "waits",
-    // What no program needs yet: a child that ends with another signal, limits that nobody holds, and what belongs to another
-    // process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1",
-    "wait4-last-signals",
 ];
 
 /// A program, and all that each run of it needs.
@@ -178,7 +171,7 @@ fn machine(cpus: u32) -> Machine {
     // all are there. On KVM it needs between 152 and 156 MiB then.
     let memory = u64::from(cpus) * (256 << 20);
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT.time() / 4).expect("a machine")
+    watched(machine.start(LIMIT.time() / 4).expect("a machine"))
 }
 
 /// One machine, and what it had when nobody had run in it yet.
@@ -545,7 +538,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 58] = [
+const AFTER: [(&str, &[End]); 63] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -553,6 +546,8 @@ const AFTER: [(&str, &[End]); 58] = [
     ("manyfiles", &[exits(0), exits(1)]),
     ("null", &[exits(0)]),
     ("pingpong", &[exits(0), exits(1)]),
+    // Its children say how each of their steps has gone, and 2 is for one that should have gone well.
+    ("another", &[exits(0), exits(1), exits(2)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),
@@ -575,12 +570,16 @@ const AFTER: [(&str, &[End]); 58] = [
     ("forksnapshot", &[exits(0), exits(101), ABORTS]),
     ("mmaprecl", &[exits(0), exits(101), ABORTS]),
     ("mmapzerofill", &[exits(0), exits(101), ABORTS]),
-    // They ask what `dup` or a child does, and that is one of the answers.
+    // They ask what `dup`, a child or a call for memory does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
+    ("prlimit64-memory", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
     ("wait4-clones", &[exits(0), exits(1)]),
+    ("wait4-clones-usr1", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
     ("wait4-ignored", &[exits(0), exits(1)]),
+    ("wait4-after-exec", &[exits(0), exits(1)]),
+    ("wait4-last-signals", &[exits(0), exits(1)]),
     ("wait4-options", &[exits(0), exits(1)]),
     // It counts those that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),

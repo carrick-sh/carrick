@@ -261,6 +261,35 @@ fn an_open_device_is_the_file_that_was_there() {
     )
 }
 
+/// `st_dev` is what tells files of two images apart that have the same number, such as their roots. In one image it's the same for all.
+#[test]
+fn each_image_is_a_device() {
+    alone("attributes::tests::each_image_is_a_device", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let (root, file) = (texts.at("/"), texts.at("/folder/a"));
+        let write = call(SYS_WRITE, [1, TO, STAT]);
+        let steps = [root, file].map(|path| [call(SYS_STAT, [path, TO]), write]);
+        let steps = program(&steps.concat(), &texts.0);
+        let mut devices = Vec::new();
+        for (job, which) in (1..).zip(["the first image", "the second image"]) {
+            let (out, _) = runs_in(&mut host, tree(), job, &steps);
+            let (said, rest) = out.as_chunks::<{ STAT as usize }>();
+            assert!(rest.is_empty());
+            let device =
+                |stat: &[u8; STAT as usize]| carrick_wire::Cursor::new(stat).take::<Device>();
+            let [root, file] = said else {
+                panic!("two answers")
+            };
+            assert_eq!(device(root), device(file), "all of {which}");
+            let own = device(root).expect("a device");
+            assert!(!devices.contains(&own), "{which} is the device {own:?} too");
+            devices.push(own)
+        }
+        stop(host)
+    })
+}
+
 /// Each mode from 0 to 7: 1 is to run it, 2 to write it, 4 to read it. Linux 6.12.115 said all of these, on a root that can only be
 /// read. 8 is EINVAL for each, whatever is there.
 #[test]
@@ -375,6 +404,32 @@ fn which_mistake_comes_first() {
             ("empty", stat(FILE, empty, 0), missing),
             ("empty, and it may", stat(FILE, empty, EMPTY_PATH), 0),
             ("null, and it may", stat(FILE, NULL, EMPTY_PATH), 0),
+            // Linux 7.0 doesn't look at the flag in these: #4936.
+            (
+                "empty, and an unknown flag",
+                stat(FILE, empty, EMPTY_PATH | 1),
+                invalid,
+            ),
+            (
+                "null, and another one",
+                stat(FILE, NULL, EMPTY_PATH | 0x400),
+                invalid,
+            ),
+            (
+                "statx: empty, and that",
+                statx(FILE, empty, EMPTY_PATH | 0x400, BASIC, TO),
+                invalid,
+            ),
+            (
+                "statx: null, and that",
+                statx(FILE, NULL, EMPTY_PATH | 0x400, BASIC, TO),
+                invalid,
+            ),
+            (
+                "statx: not open, and that",
+                statx(MISSING, empty, EMPTY_PATH | 0x400, BASIC, TO),
+                invalid,
+            ),
             ("null", stat(FILE, NULL, 0), fault),
             ("the folder", stat(CWD, empty, EMPTY_PATH), 0),
             ("not open", stat(MISSING, empty, EMPTY_PATH), bad),

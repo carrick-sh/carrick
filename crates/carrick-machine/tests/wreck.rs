@@ -149,6 +149,7 @@ fn a_crash_is_read_after_the_halt() {
         why: "halt 1".to_owned(),
         crashes: crashes(&ram, &record()),
         registers: registers.into_inner().unwrap(),
+        stood: Vec::new(),
     };
     let [crash] = &wreck.crashes[..] else {
         panic!("one CPU died: {wreck}");
@@ -168,6 +169,7 @@ fn a_wreck_says_that_it_has_no_registers() {
         why: "nobody answers".to_owned(),
         crashes: Vec::new(),
         registers: Vec::new(),
+        stood: Vec::new(),
     };
     let want = "nobody answers\nnobody read the registers";
     assert_eq!(wreck.to_string(), want);

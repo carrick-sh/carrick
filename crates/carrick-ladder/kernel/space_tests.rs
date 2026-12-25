@@ -6,7 +6,7 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
 use carrick_bare::{AtLeast, Meeting};
-use carrick_guest_linux::{begin_heap, move_heap};
+use carrick_guest_linux::{Most, begin_heap, move_heap};
 use carrick_ladder::{
     one_each::{Cpu, OneEach, Place},
     toy::allow,
@@ -1435,7 +1435,7 @@ fn places_that_come_and_go(cx: &mut Cx) {
     }
     // The heap gives back what it doesn't need any more.
     let start = va(1 << 40);
-    begin_heap(&space, &mut cx.at, &cx.me, start).expect("nobody kills it");
+    begin_heap(&space, &mut cx.at, &cx.me, start, UserVa::LOWEST).expect("nobody kills it");
     for len in [1 << 22, 0, 1 << 24, 0] {
         end_of_heap(cx, &space, start, va(start.get() + len));
         if len > 0 {
@@ -1482,7 +1482,7 @@ fn places_that_come_and_go(cx: &mut Cx) {
 }
 /// How many bytes the heap has once its end has been asked to be there.
 pub fn end_of_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
-    let end = move_heap(space, &mut cx.at, &cx.me, Some(to));
+    let end = move_heap(space, &mut cx.at, &cx.me, Some(to), Most::ANYTHING);
     end.expect("nobody kills it").get() - start.get()
 }
 /// The end goes anywhere, and the program takes pages of its heap away, maps others there and changes their rights.
@@ -1493,7 +1493,7 @@ pub fn the_heap_grows_and_shrinks(cx: &mut Cx) {
     let place = |page: usize| va(start.get() + (page * PAGE) as u64);
     for _ in 0..cx.rounds() {
         let space = Active::own(cx);
-        begin_heap(&space, &mut cx.at, &cx.me, start).expect("nobody kills it");
+        begin_heap(&space, &mut cx.at, &cx.me, start, UserVa::LOWEST).expect("nobody kills it");
         // Behind the last page there is something else, and it stays.
         map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
         let mut end = 0_usize;
@@ -1579,7 +1579,7 @@ fn a_long_heap(cx: &mut Cx) {
     let place = |page: usize| va(start.get() + bytes(page));
     let Pages(all) = OneEach::memory().frames.all();
     let space = Active::own(cx);
-    begin_heap(&space, &mut cx.at, &cx.me, start).expect("nobody kills it");
+    begin_heap(&space, &mut cx.at, &cx.me, start, UserVa::LOWEST).expect("nobody kills it");
     map(cx, &space, Some(place(PAGES)), 1, READ).expect("room");
     assert_eq!(end_of_heap(cx, &space, start, place(1)), bytes(1));
     let one = pieces(cx);
@@ -1981,6 +1981,9 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
 /// 64 pages and their page tables go in one piece, with one flush. So more go in turns, and fewer go together, whatever
 /// mappings they are of. Here the last three page tables go too, because nothing else is in the space.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
+    let frames_out = || out(Count::FrameOut, Count::FrameBack);
+    // The counters don't know the heap's own pages. To take every frame there is does, but it takes long.
+    let free = (cx.cpu.0 == 0).then(|| free_frames(cx));
     for _ in 0..cx.rounds() {
         // Only one CPU does anything, because the flushes of all are counted.
         if cx.cpu.0 == 0 {
@@ -1998,7 +2001,8 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 map(cx, &space, Some(all.start), 1, WRITE).expect("room");
                 touch(cx, &space, range(all.start, 1));
                 unmap(cx, &space, range(all.start, 1)).expect("a whole one");
-                let free = free_frames(cx);
+                cx.drain();
+                let had = frames_out();
                 for n in 0..mappings {
                     let at = va((1 << 21) + (n * pages * PAGE) as u64);
                     map(cx, &space, Some(at), pages, WRITE).expect("room");
@@ -2009,12 +2013,19 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
                 let flushes = OneEach::counts()[Count::Flush as usize] - before;
                 assert_eq!(flushes, turns, "{mappings} times {pages} pages");
                 cx.drain();
-                assert_eq!(free_frames(cx), free, "frames, once they are gone");
+                assert_eq!(frames_out(), had, "frames, once they are gone");
                 drop(space);
             }
         }
         cx.drain();
         cx.round_done()
+    }
+    if let Some(free) = free {
+        let kept = free - free_frames(cx);
+        assert!(
+            kept < 10,
+            "{kept} frames are still out, and the heap may have cut some"
+        );
     }
 }
 /// Two spaces have other pages at the same place, and one after the other gets a new space's. On real CPUs all of

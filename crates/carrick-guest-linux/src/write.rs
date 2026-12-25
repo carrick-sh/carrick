@@ -106,6 +106,10 @@ fn send_all<S: Sys>(
         What::Null(_) => return Ok(ByteCount::capped(len)),
         What::Stream(to) => to,
         What::Writing(end) => {
+            #[cfg(carrick_planted)]
+            if wrong!(AByteTakesFourMore) {
+                cx.turns_for_nothing(4)
+            }
             let until = |at: &mut At<'_, _>| file.waits(at);
             let writer = signal::Writer::new(cx, me);
             let nobody = |at: &mut At<'_, _>| writer.finds_nobody(at);

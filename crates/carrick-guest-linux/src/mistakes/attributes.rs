@@ -6,4 +6,7 @@ carrick_wire::mistakes! {
     LstatFollows => ["carrick-guest-linux attributes::tests::linux_said_it_of_each_file" says "lstat(/link)"];
     /// `test -w /dev/null` says no, and some scripts then throw nothing away.
     ADeviceIsOnTheRoot => ["carrick-guest-linux attributes::tests::linux_said_who_may_what" says "/null"];
+    /// Two containers from two images have files with the same device and the same number, so a program that sees both takes two
+    /// different files for one.
+    AllImagesAreOneDevice => ["carrick-guest-linux attributes::tests::each_image_is_a_device" says "the second image"];
 }

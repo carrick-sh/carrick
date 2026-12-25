@@ -13,7 +13,7 @@
 //! | what is in the file | ENOEXEC, or EIO if the image is damaged there |
 //! | who runs a script: `chain.rs` | E2BIG, then as for the file itself, and ELOOP |
 //! | who loads the program: `chain.rs` | as for the file itself, but EIO if it's too short, and ELIBBAD if it's no program |
-//! | memory for the new program | ENOMEM |
+//! | memory for the new program, and whether the process may have so much | ENOMEM |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
 //! old one, with an argument in it, ends the old one, as in every call. [`AccessError::NoMemory`] is the same for both, so
@@ -39,6 +39,7 @@ use crate::{
     files::close_for_exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
+    memory::{self, Most},
     paths::{Path, Place, path_of, walk_end},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
@@ -110,7 +111,7 @@ where
         args: args.args.read(),
         env: args.env.read(),
     };
-    let stack = me.process.start.limit(&mut cx.at, Resource::Stack).soft;
+    let stack = me.about().limit(&mut cx.at, Resource::Stack).soft;
     // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {
@@ -123,7 +124,18 @@ where
         close_for_exec(by.cx, me)?
     }
     let mut strings = Again::new(&lists, given.told);
-    new_program(&mut by, me, &from, file, path.text(), given, &mut strings)
+    let new = new_program(&mut by, me, &from, file, path.text(), given, &mut strings)?;
+    fits(cx, me, &new.space)?;
+    Ok(new)
+}
+/// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
+fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
+    let most = Most::for_the_caller(cx, me);
+    if memory::fits(new, &mut cx.at, &cx.me, most)? {
+        Ok(())
+    } else {
+        Err(Errno::ENOMEM.into())
+    }
 }
 fn file_at<S: Sys>(
     by: &mut Steps<'_, '_, S>,
@@ -154,7 +166,7 @@ where
     };
     strings.leaves_out(chain.takes_away());
     if wrong!(ANameComesTooEarly) {
-        me.start.is_called(&mut by.cx.at, chain.name)
+        me.about().is_called(&mut by.cx.at, chain.name)
     }
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, given.told, path, strings);

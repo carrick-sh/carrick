@@ -10,7 +10,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
-    run::{image_of, launch_case, launch_file, loaded_by, runs, status, without_code},
+    run::{image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code},
 };
 use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
@@ -36,7 +36,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {
@@ -141,6 +141,19 @@ fn a_child_becomes_another_program() {
             }
             stop(machine);
         }
+    })
+}
+/// What an exec changes for the process's parent. That one can't move it to another group any more: setpgid(2). And a plain wait
+/// sees it from then on, also one that sleeps already, if it was a "clone" child before.
+///
+/// Only on one CPU, as with `regroup` in `tests/children.rs`: `programs/another.rs` asks `/proc` whether somebody sleeps or has ended,
+/// and carrick has none yet. With one CPU nobody else runs before process 1 sleeps.
+#[test]
+fn what_an_exec_is_to_the_parent() {
+    alone(|| {
+        let machine = machine(1);
+        as_on_linux(&machine, case("another"));
+        stop(machine);
     })
 }
 /// Every mistake that a call can make, which of two is found, and how much there may be of everything. None of these calls

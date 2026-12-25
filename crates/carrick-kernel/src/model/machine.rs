@@ -150,6 +150,8 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
             may_run: may_run::<ONE>,
             unused_stack,
             give_way: |_| unreachable!("nobody here has a turn to give"),
+            #[cfg(carrick_planted)]
+            turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
             // The idle check doesn't run here. If it did, it would stop for want of these.
             checks: None,
