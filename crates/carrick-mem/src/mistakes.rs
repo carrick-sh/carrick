@@ -87,6 +87,9 @@ carrick_wire::mistakes! {
         says "no memory, and a space was on its way",
         "carrick-kernel model::memory::one::a_cpu_still_has_the_space"
             says "no memory, and a space was on its way"];
+    /// A program was refused a page, and is alone in its space. The space has the only note, and the program's stack comes back a moment
+    /// after that.
+    TheThreadPassesItsNoteOn => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
     /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
     /// the last.
     TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"

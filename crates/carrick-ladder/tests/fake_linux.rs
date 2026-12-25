@@ -2575,6 +2575,111 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         stop(host)
     })
 }
+/// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
+/// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to
+/// wait for the frames of the stacks.
+///
+/// The program's CPU stops in between: it has told the parent of the end, and is about to wake that one's CPU.
+#[test]
+fn an_end_waits_for_the_stack_too() {
+    const HAVE_STACKS: u64 = SECOND;
+    const WANTS: u64 = SECOND + 8;
+    const BEGINS: u64 = WANTS + 8;
+    const WORD: u64 = BEGINS + 8;
+    /// So many programs have a stack each, and are all there at once. The thief is the last of the 15.
+    const STACKS: u32 = 14;
+    /// So many frames there are for everything, once those have ended. One program touches too many pages. The other one needs more than
+    /// this, and fewer than there are with eight stacks.
+    const FRAMES: u32 = 20;
+    const TOO_MANY: u32 = 50;
+    const MORE: u32 = FRAMES + 16;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    const OTHER: u32 = 2;
+    const FIRST_OF_THEM: u32 = 3;
+    const CHILD: u32 = FIRST_OF_THEM + STACKS;
+    let touches = |all: &mut Family, many: u32| {
+        let steps = (0..many).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+        all.0.extend(steps)
+    };
+    let mut all = Family::new();
+    let other = all.here();
+    all.comes_to(WANTS);
+    touches(&mut all, MORE);
+    all.ends();
+    let child = all.here();
+    all.comes_to(FIRST);
+    touches(&mut all, TOO_MANY);
+    all.ends();
+    // One in the memory of the other, and each sleeps until the next one has ended.
+    let ends = all.here();
+    all.ends();
+    let have_stacks = all.here();
+    all.0.push(Step::Call(VFORK));
+    all.back(ends, 0);
+    let times = (STACKS - 2).into();
+    all.0.push(Step::Repeat { back: 2, times });
+    all.moves(WRITE, [4, 8], WORD, bytes(8));
+    all.comes_to(HAVE_STACKS);
+    all.ends();
+    let begins = all.here();
+    // It may be its CPU that hears of the thief, and only once it goes on.
+    all.comes_to(BEGINS);
+    all.maps([PLACE, TOO_MANY * LEN], 3, 0, true);
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(other, OTHER);
+    all.forks(have_stacks, FIRST_OF_THEM);
+    // Then those are all there, and the next number is the child's.
+    all.moves(READ, [3, 8], WORD, bytes(8));
+    all.forks(child, CHILD);
+    // From here on that page is its own, and a wait needs no memory for it.
+    all.0.push(Step::Store(WORD, 0));
+    all.waits_for_one_that(CHILD, SIGKILL);
+    all.waits_for_a_good_one(OTHER);
+    // Until nobody is left.
+    all.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+    let n = Answer::from(Errno::ECHILD).register();
+    all.0.push(Step::Until { back: 1, n });
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone("an_end_waits_for_the_stack_too", || {
+        let (mut host, mut slow) = (with_a_thief(5), Slow::new(PAGE));
+        let holds = [BEGINS, FIRST, HAVE_STACKS, WANTS, HERE];
+        holds.into_iter().for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, BEGINS);
+        let takes = [Step::Load(HERE), Step::Call([TAKE_AWAY, FRAMES.into(), 0])];
+        launch(&mut host, 2, [0; 3], &code(&takes));
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(BEGINS);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 4, "all are there: {:x?}", host.held());
+        host.let_go(HAVE_STACKS);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(HERE);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        assert_eq!(held.len(), 2, "memory is taken: {held:x?}");
+        let its = held.iter().find(|(_, at)| *at == FIRST);
+        let (its, _) = *its.expect("the child is about to fill memory");
+        host.hold_waker(its);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let stops = held.iter().any(|(cpu, at)| *cpu == its && *at != FIRST);
+        assert!(stops, "it is about to wake its parent: {held:x?}");
+        host.let_go(WANTS);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go_waker(its);
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "a stack was on its way back");
+        launch(&mut host, 3, [0; 3], &code_of_a_gift());
+        slow.serve(&mut host, |_, _| ());
+        stop(host)
+    })
+}
 /// What the parent does once its child has been refused a page and hasn't heard it yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Then {
