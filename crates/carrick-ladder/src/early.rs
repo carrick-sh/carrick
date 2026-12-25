@@ -120,6 +120,7 @@ const SLICE_3: Early = Early {
         three("etchostnamefile"),
         three("execfatalstatus"),
         three("execvenonutf8"),
+        linux("fchdir"),
         three("forkserial"),
         linux("forks_like_glibc"),
         three("hugepage"),
@@ -171,6 +172,7 @@ const SLICE_3: Early = Early {
         Case::plain("etchostnamefile"),
         Case::plain("execfatalstatus"),
         Case::plain("execvenonutf8"),
+        Case::plain("fchdir"),
         Case::plain("forkserial"),
         // Only so does the parent write between two forks.
         Case {

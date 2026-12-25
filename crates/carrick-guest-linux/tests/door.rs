@@ -114,7 +114,7 @@ const SLICE: [&str; 7] = [
     // And this one in slice 3. A part of it came with signals: SLICE2.md, 2.7.
     "prctl",
     // Slice 3: files by their paths.
-    "open openat lseek pread64 chdir getcwd readlink readlinkat",
+    "open openat lseek pread64 chdir fchdir getcwd readlink readlinkat",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 8] = [
@@ -144,7 +144,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (60, 52));
+    assert_eq!((slice.len(), on_arm.len()), (61, 53));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

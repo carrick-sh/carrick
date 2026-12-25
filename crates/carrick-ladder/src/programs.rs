@@ -54,6 +54,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Lseek,
     Call::Pread64,
     Call::Chdir,
+    Call::Fchdir,
     Call::Getcwd,
     Call::Readlink,
     Call::Readlinkat,

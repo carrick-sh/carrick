@@ -480,6 +480,7 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Readv
         | Call::Pread64
         | Call::Lseek
+        | Call::Fchdir
         | Call::Close
         | Call::CloseRange
         | Call::Fstat

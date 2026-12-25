@@ -1,4 +1,4 @@
-//! open(2), and the other calls that only have to know where a path leads: chdir(2), getcwd(2), readlink(2).
+//! open(2), and the other calls that only have to know where a path leads: chdir(2), fchdir(2), getcwd(2), readlink(2).
 //!
 //! The root can't be written yet (slice 6). So nothing is made here, and whoever wants to write hears EROFS.
 use crate::{
@@ -10,7 +10,8 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     paths::{
-        Found, Last, Path, Wanted, Wants, Who, early, find, may, path_of, walk_end, way_to, what_is,
+        Found, Last, Path, There, Wanted, Wants, Who, early, find, may, node_of, path_of, walk_end,
+        way_to, what_is,
     },
 };
 use carrick_arch::Arch;
@@ -254,8 +255,33 @@ pub(crate) fn chdir<S: Sys>(
 ) -> Result<(), Early> {
     let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
     let found = find(cx, me, RelativeTo::WorkingFolder, path, Last::Follow)?;
-    let there = found.there()?;
-    if there.attr.kind != Kind::Folder {
+    goes_into(cx, me, found.there()?)
+}
+arguments! {
+    pub(crate) struct FchdirArgs { fd: Fd | EBADF }
+}
+/// fchdir(2): the same with a folder that is open, however it was opened. After `O_PATH` too.
+pub(crate) fn fchdir<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FchdirArgs,
+) -> Result<(), Early> {
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    if matches!(file.what(), What::Place(_)) && wrong!(APlaceIsNoFolderToGoTo) {
+        return Err(Errno::EBADF.into());
+    }
+    let node = node_of(&file).ok_or(Errno::ENOTDIR)?;
+    let attr = node.attr(&mut cx.at, &cx.me, Until::default());
+    let attr = attr.map_err(|why| early(cx, me, why, Errno::ENOTDIR))?;
+    goes_into(cx, me, There { node, attr })
+}
+/// The process is there from now on, if that is a folder that it may go through.
+fn goes_into<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    there: There<S>,
+) -> Result<(), Early> {
+    if there.attr.kind != Kind::Folder && !wrong!(AProcessCanBeInAFile) {
         return Err(Errno::ENOTDIR.into());
     }
     may(Who::Root, &there.attr, Wanted::RUN)?;

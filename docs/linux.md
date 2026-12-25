@@ -86,6 +86,7 @@ These work:
 | `lseek` | both | All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR` |
 | `pread64` | both | All of it |
 | `chdir` | both | All of it |
+| `fchdir` | both | All of it |
 | `getcwd` | both | All of it |
 | `readlink` | x86-64 | All of it |
 | `readlinkat` | both | All of it |
