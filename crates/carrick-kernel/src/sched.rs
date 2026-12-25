@@ -784,16 +784,23 @@ pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
 unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     // SAFETY: the caller's.
     let thread = unsafe { (*seat).thread::<A>().as_ref() };
-    // The kernel itself never uses these registers. So only a program can miss them.
-    let mut extra = None;
-    if !thread.space.load(Relaxed).is_null() {
-        A::save_extra(extra.insert(A::Extra::default()))
+    if thread.space.load(Relaxed).is_null() {
+        // SAFETY: the caller's.
+        unsafe { leave::<A>(seat, left) }
+    } else {
+        // SAFETY: the caller's.
+        unsafe { leave_with_extra::<A>(seat, left) }
     }
+}
+/// # Safety
+/// As for [`leave`].
+#[inline(never)]
+unsafe fn leave_with_extra<A: Arch>(seat: *const Seat, left: Left) {
+    let mut extra = A::Extra::default();
+    A::save_extra(&mut extra);
     // SAFETY: the caller's.
     unsafe { leave::<A>(seat, left) }
-    if let Some(extra) = extra
-        && !wrong!(ExtraStaysBehind)
-    {
+    if !wrong!(ExtraStaysBehind) {
         A::load_extra(&extra)
     }
 }
@@ -1145,6 +1152,11 @@ impl<A: Arch> Desk<A> {
         let checks = must(kernel.sched.checks.as_ref(), "only a checked build looks");
         let all = self.queue.with(at, |queue, _| queue.all);
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
+        let mut last = 0;
+        let deep = kernel_stacks::<A>().words_of_the_deepest(&mut idle.at(), &mut |_, _| ());
+        if deep > 12 << 10 {
+            kernel_stacks::<A>().words_of_the_deepest(&mut idle.at(), &mut |deep, word| if word >> 32 == 0xffff_8001 && word != last { last = word; trace::<Real<A>>(Event::Idle, word, deep as u64) });
+        }
         if let Err(Finding(what)) = audit(&mut idle, checks, each(all)) {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
@@ -1152,6 +1164,7 @@ impl<A: Arch> Desk<A> {
         if let Some(test) = stumbling()
             && kernel.is_empty(&mut idle.at())
         {
+            test.why(deep as u64);
             test.is_quiet()
         }
     }
@@ -1388,3 +1401,5 @@ mod tests {
         put(&mut queue, &thread);
     }
 }
+
+fn kernel_stacks<A: Arch>() -> &'static carrick_mem::Stacks<Real<A>> { &Real::<A>::memory().stacks }

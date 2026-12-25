@@ -551,6 +551,8 @@ impl Stumbling {
         }
     }
     /// Every CPU is idle, and nothing is left of any program.
+    pub fn why(&self, bits: u64) { self.there.store(bits, Release) }
+    pub fn why_not(&self) -> u64 { self.there.load(Acquire) }
     pub fn is_quiet(&self) {
         self.quiet.store(self.launches.load(Relaxed), Release)
     }
