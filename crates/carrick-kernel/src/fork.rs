@@ -49,6 +49,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
+        #[cfg(carrick_planted)]
+        if wrong!(AForkTakesFiveMore) {
+            self.turns_for_nothing(5)
+        }
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
         let space = self.space.duplicate(&mut self.at, &self.me)?;

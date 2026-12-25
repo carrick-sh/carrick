@@ -20,7 +20,7 @@ use carrick_mem::{Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
-    PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index,
+    PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index, wrong,
 };
 use std::{collections::BTreeMap, ffi::CStr, mem, ops::Range};
 
@@ -425,7 +425,8 @@ pub fn are_whole(all: &[u8]) -> bool {
         .all(|got| lines.iter().any(|line| got == line))
 }
 /// A host that is as slow as one can be: it takes bytes only when the kernel sleeps, and no more than `most` at
-/// a time. It answers the rest at once.
+/// a time. Before those it answers a report, also only then. There is one slot for reports, and the answer goes to the CPU that sent
+/// it. So until that one has taken it, no other job can say that it's over. It answers the rest at once.
 pub struct Slow {
     most: usize,
     /// What it has got from each stream that is open.
@@ -468,13 +469,21 @@ impl Slow {
         mut keeps: impl FnMut(&Slow, &Request) -> bool,
     ) -> Vec<Asked> {
         let mut kept = Vec::new();
+        let mut report = None;
         loop {
             if let Some(asked) = host.next_request() {
                 if keeps(self, &asked.request) {
                     kept.push(asked)
+                } else if let Request::Report { job, news } = asked.request
+                    && !wrong!(AReportIsAnsweredAtOnce)
+                {
+                    self.news.push((job.0, news));
+                    report = Some(asked)
                 } else {
                     self.take(host, asked)
                 }
+            } else if let Some(report) = report.take() {
+                host.answer(report, DONE)
             } else if !self.sends.is_empty() {
                 self.take_bytes(host)
             } else {
