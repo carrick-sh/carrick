@@ -116,9 +116,14 @@ carrick_wire::mistakes! {
     /// A program that another one should become is that one's child from its start. It says the same, without any `execve`.
     NobodyBecomesAProgram => ["carrick-ladder run::tests::a_program_after_an_exec_is_another_ones_child" says "begins as itself"];
     /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
-    AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
+    AFinishedOneStaysListed => ["carrick-ladder every_form_of_every_program::as_process_1" says "have all that they ask for"];
+    /// A run of all programs says only the first thing that is wrong.
+    OneFindingHidesTheOthers => ["carrick-ladder programs::tests::no_finding_hides_another" says "somebody isn't named"];
     /// A name on that list has no case. No test could ever take it off, so the slice would never close.
     ANameWithoutACase => ["carrick-ladder programs::tests::whoever_is_unfinished_is_a_case" says "no case has these names"];
+    /// Nobody asks real Linux what a program says after an `execve`. The test that asks stays green, because all others agree.
+    NobodyAsksAfterAnExec => ["carrick-ladder programs::tests::linux_is_asked_about_each_case"
+        says "nobody asks Linux about these, Execed"];
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
@@ -161,10 +166,14 @@ carrick_wire::mistakes! {
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
     /// The part with its file leaves a test out, and no other part has it.
     ALongTestIsLost => ["carrick-ladder every_long_test_runs_once" says "left out, and in no part"];
+    /// The part with a long test's file runs it too. That costs minutes, and nobody hears of it.
+    ALongTestRunsTwice => ["carrick-ladder every_long_test_runs_once" says "runs with its file too"];
     /// No part of a run in parts tries a mistake, and each part is green.
-    APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times, and not once"];
+    APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
+    /// A step of CI counts as one that runs a test, though its build ignores it.
+    AnyStepWillDo => ["carrick-ladder a_test_that_nobody_runs_is_named" says "that step doesn't run it"];
     /// A file of tests says at its top that it's only for Linux, and nobody reads that. So a mistake may need one of them on a Mac.
     AWholeFileIsEverywhere => ["carrick-ladder a_test_that_a_mac_lacks_is_named" says "nobody misses it"];
     /// A test in a module is read as one beside it. So no list names it as we do, and whatever is wrong with it stays unseen.

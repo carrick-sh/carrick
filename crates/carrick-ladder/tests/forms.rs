@@ -14,17 +14,16 @@ use carrick::{Machine, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
-    programs::{Case, Form, ON_ONE, TargetArch, does_without, slice_2, unfinished},
+    programs::{Case, Did, Form, ON_ONE, TargetArch, does_without, findings, slice_2, unfinished},
     run::{digest, launch_case},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
 use std::{
-    collections::BTreeSet,
     fmt::Debug,
     io::{self, Write},
     sync::{
-        LazyLock, OnceLock,
+        LazyLock,
         mpsc::{Receiver, RecvTimeoutError, channel},
     },
     thread,
@@ -40,44 +39,25 @@ const LIMIT: HangLimit = HangLimit::secs(3_600);
 /// How often somebody looks whether a program has asked for what isn't there.
 const LOOKS: Duration = Duration::from_millis(20);
 
-/// What became of a case.
-enum Did {
-    /// The same as on real Linux.
-    TheSame,
-    /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
-    Otherwise(String),
-    /// It has asked for something that nobody has written, and that it needs.
-    Unwritten,
-}
-/// All of them, each once, however many tests ask.
-fn all_did(form: Form) -> &'static [(&'static str, Did)] {
-    static AS_PROCESS_1: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
-    static AS_A_CHILD: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
-    static AFTER_AN_EXEC: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
-    let did = match form {
-        Form::First => &AS_PROCESS_1,
-        Form::Child => &AS_A_CHILD,
-        Form::Execed => &AFTER_AN_EXEC,
-    };
-    did.get_or_init(|| {
-        let (tell, all) = channel();
-        carrick_bare::alone(LIMIT, move || {
-            LazyLock::force(&KERNEL);
-            let (begin, mut ran, mut longest) = (Instant::now(), 0, (Duration::ZERO, ""));
-            for &case in slice_2(host()).filter(|case| !too_slow_here(case)) {
-                let since = Instant::now();
-                let did = does(&Case { form, ..case }).unwrap_or_else(Did::Otherwise);
-                longest = longest.max((since.elapsed(), case.name));
-                ran += 1;
-                tell.send((case.name, did)).expect("somebody asks")
-            }
-            // So each log says how near they come to `HANGS`, also if all is well: this isn't `eprintln!`, which a test keeps.
-            let (all, (time, name)) = (begin.elapsed(), longest);
-            let said = format!("{form:?}: {ran} cases in {all:.1?}, and {name} took {time:.1?}");
-            writeln!(io::stderr(), "{said}").expect("a log")
-        });
-        all.iter().collect()
-    })
+/// All of them, one after the other.
+fn all_did(form: Form) -> Vec<(&'static str, Did)> {
+    let (tell, all) = channel();
+    carrick_bare::alone(LIMIT, move || {
+        LazyLock::force(&KERNEL);
+        let (begin, mut ran, mut longest) = (Instant::now(), 0, (Duration::ZERO, ""));
+        for &case in slice_2(host()).filter(|case| !too_slow_here(case)) {
+            let since = Instant::now();
+            let did = does(&Case { form, ..case }).unwrap_or_else(Did::Otherwise);
+            longest = longest.max((since.elapsed(), case.name));
+            ran += 1;
+            tell.send((case.name, did)).expect("somebody asks")
+        }
+        // So each log says how near they come to `HANGS`, also if all is well: this isn't `eprintln!`, which a test keeps.
+        let (all, (time, name)) = (begin.elapsed(), longest);
+        let said = format!("{form:?}: {ran} cases in {all:.1?}, and {name} took {time:.1?}");
+        writeln!(io::stderr(), "{said}").expect("a log")
+    });
+    all.iter().collect()
 }
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -167,17 +147,19 @@ fn watches(
     Ok(())
 }
 
-/// Whatever has all that it asks for does what it does on real Linux.
+/// Whatever has all that it asks for does what it does on real Linux, and `UNFINISHED` names the others. One test for each form
+/// says both, because each run takes minutes, and our own arm64 CPU has them on three machines.
 mod every_form_of_every_program {
     use super::*;
 
     fn all_as_on_linux(form: Form) {
-        let wrong = all_did(form).iter().filter_map(|(name, did)| match did {
-            Did::Otherwise(how) => Some(format!("{name}: {how}")),
-            Did::TheSame | Did::Unwritten => None,
-        });
-        let wrong: Vec<_> = wrong.collect();
-        assert!(wrong.is_empty(), "not as on Linux:\n{}", wrong.join("\n"))
+        let listed = unfinished(host(), form).collect();
+        let wrong = findings(&all_did(form), &listed);
+        assert!(
+            wrong.is_empty(),
+            "{form:?}, not as on Linux:\n{}",
+            wrong.join("\n")
+        )
     }
     #[test]
     fn as_process_1() {
@@ -190,27 +172,5 @@ mod every_form_of_every_program {
     #[test]
     fn after_an_exec() {
         all_as_on_linux(Form::Execed)
-    }
-}
-/// The list of those that lack something is exactly right, for each form. A program that had all that it asks for still has it, and
-/// one that has it now leaves the list, or nobody would notice if it lost it again.
-#[test]
-fn no_unwritten_case() {
-    for form in Form::ALL {
-        let listed: BTreeSet<_> = unfinished(host(), form).collect();
-        let those = |which: fn(&Did) -> bool| -> BTreeSet<_> {
-            let all = all_did(form).iter().filter(|(_, did)| which(did));
-            all.map(|(name, _)| *name).collect()
-        };
-        let again = &those(|did| matches!(did, Did::Unwritten)) - &listed;
-        assert!(
-            again.is_empty(),
-            "{form:?}: unwritten calls, and not on `UNFINISHED`: {again:#?}"
-        );
-        let finished = &those(|did| matches!(did, Did::TheSame)) & &listed;
-        assert!(
-            finished.is_empty(),
-            "{form:?}: these have all that they ask for, so take them off `UNFINISHED`: {finished:#?}"
-        )
     }
 }

@@ -212,6 +212,10 @@ fn every_long_test_runs_once() {
             runs(None).contains(&file),
             "no part has the rest of {file:?}"
         );
+        assert!(
+            left_out(file).contains(&test),
+            "{test} has a part, and runs with its file too"
+        );
         let (_, text) = (files.iter().find(|(it, _)| *it == file)).expect("a file");
         let name = test.rsplit("::").next().expect("a name");
         assert!(
