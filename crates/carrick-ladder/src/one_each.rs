@@ -47,6 +47,8 @@ pub enum Place {
     /// It has asked for a frame, and hears that there is none.
     #[cfg(not(target_os = "none"))]
     Refused,
+    /// This CPU begins to copy to or from a program's memory by itself. Only a fake one says so.
+    Copies,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -178,7 +180,7 @@ impl OneEach {
         body()
     }
     /// This CPU has come to `place`.
-    fn here_is(place: Place) {
+    pub(crate) fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
         let all = here().then.get();
         // SAFETY: only this CPU. And it's out of there before anything else runs.

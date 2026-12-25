@@ -12,7 +12,9 @@ use carrick_ladder::one_each::{Cpu, OneEach, Place};
 use carrick_mem::{AccessError, Allowed, MapError, NoFork, Ref};
 use carrick_wire::Count;
 use core::{
-    array, iter,
+    array,
+    cell::Cell,
+    iter,
     sync::atomic::{
         AtomicU32,
         Ordering::{Acquire, SeqCst},
@@ -1132,17 +1134,22 @@ fn whoever_writes_first_copies(cx: &mut Cx) {
 }
 /// The kernel writes into two shared pages, and another thread wants to fork when the first one is copied. It has to
 /// wait until the bytes are there. So each page is copied once, however often somebody forks.
+///
+/// The fork is over before the CPU goes on copying. If the bytes of the first page weren't there yet, that page would have two owners
+/// again by then, and the kernel would have to copy it once more. A real CPU doesn't say when it begins, so there the fork may
+/// come later.
 fn a_fork_beside_a_copy(cx: &mut Cx) {
     static FORK: Meeting = Meeting::new("a fork waits while the kernel repairs a page for a copy");
+    static OVER: Meeting = Meeting::new("the fork is over, and the copy goes on");
     /// In the first page.
     const FIRST: usize = 1024;
     const LEN: usize = FIRST + 100;
     let space = Active::shared(cx).leave();
     let at = place(1).get() - FIRST as u64;
-    let mut forks = (cx.cpu.0 == 0).then(|| FORK.comes(cx.rounds()));
-    let mut copies = (cx.cpu.0 == 1).then(|| FORK.stays(cx.rounds()));
+    let mut forks = (cx.cpu.0 == 0).then(|| [&FORK, &OVER].map(|one| one.comes(cx.rounds())));
+    let mut copies = (cx.cpu.0 == 1).then(|| [&FORK, &OVER].map(|one| one.stays(cx.rounds())));
     for _ in 0..cx.rounds() {
-        if let Some(waits) = &mut forks {
+        if let Some([waits, over]) = &mut forks {
             let first = Active::with(cx, &space, |cx, space| {
                 map(cx, space, Some(place(0)), 2, WRITE).expect("room");
                 put(cx, space, at, &mut [1; LEN]).expect("it may be written");
@@ -1152,6 +1159,7 @@ fn a_fork_beside_a_copy(cx: &mut Cx) {
             waits.wait();
             let has_to = Place::HasToWait;
             let second = OneEach::during(has_to, &mut || waits.come(), || fork(cx, &space));
+            over.come();
             cx.meet();
             for (child, new) in [(first, false), (second, true)] {
                 let mut was = [0; LEN];
@@ -1165,14 +1173,33 @@ fn a_fork_beside_a_copy(cx: &mut Cx) {
                 )
             }
         }
-        if let Some(waits) = &mut copies {
+        if let Some([waits, over]) = &mut copies {
             cx.meet();
             let before = OneEach::counts()[Count::PageCopied as usize];
             Active::with(cx, &space, |cx, space| {
                 let copied = Place::Counts(Count::PageCopied);
-                let done = OneEach::during(copied, &mut || waits.stay(), || {
-                    put(cx, space, at, &mut [2; LEN])
+                let [has_copied, is_over] = [const { Cell::new(false) }; 2];
+                let stays = || {
+                    waits.stay();
+                    has_copied.set(true)
+                };
+                // Not when it begins for the first time, before the kernel has repaired anything.
+                let mut goes_on = || {
+                    if has_copied.get() {
+                        over.stay();
+                        is_over.set(true)
+                    }
+                    is_over.get()
+                };
+                let done = OneEach::during(copied, stays, || {
+                    OneEach::during_if(Place::Copies, &mut goes_on, || {
+                        put(cx, space, at, &mut [2; LEN])
+                    })
                 });
+                if cfg!(target_os = "none") {
+                    goes_on();
+                }
+                assert!(is_over.get(), "a fake CPU says when it begins to copy");
                 assert_eq!(done, Ok(()));
                 let after = OneEach::counts()[Count::PageCopied as usize];
                 assert_eq!(after - before, 2, "copies of two pages");
