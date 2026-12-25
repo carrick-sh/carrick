@@ -190,7 +190,7 @@ fn main() -> ExitCode {
     let mut only = Vec::new();
     if let Some(commit) = &since {
         let left = could - all.len();
-        if !try_all {
+        if left > 0 {
             only.push(format!("change since {commit}"))
         }
         match reached.values().flatten().next() {
