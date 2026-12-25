@@ -1,7 +1,7 @@
 {
   "program": "clock_nanosleep",
   "arch": "aarch64",
-  "program_sha256": "3d7e73ca8c7a0eed20119613368382c3d7fccb2da269ee54ece9208ded7b606d",
+  "program_sha256": "e42565107a33a5c81045b93653c8efb531c9867ad0c4d072ee589057bb3395b0",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "dd56c55dd272c4602a9abe8788ad019975262312ed2f448d94406f0c3a664f36",
+    "by_sha256": "f22ae01c23e75f3e249c824ef78e8c74022eb4c0fbc1e20d817846ea74c7c56f",
     "noticed": [
       64,
       98,

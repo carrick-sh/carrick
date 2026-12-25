@@ -1,7 +1,7 @@
 {
   "program": "clock_nanosleep",
   "arch": "aarch64",
-  "program_sha256": "3d7e73ca8c7a0eed20119613368382c3d7fccb2da269ee54ece9208ded7b606d",
+  "program_sha256": "e42565107a33a5c81045b93653c8efb531c9867ad0c4d072ee589057bb3395b0",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "088039f5ecaeafd9a3626f68a23bee32afcc6f4b0e9b5f9eeac43050305fb244",
+    "by_sha256": "d18ff89084e77f59e306b72b27302886c42235e469e68c9673cf09d62ffc8b0a",
     "noticed": [
       64,
       113,

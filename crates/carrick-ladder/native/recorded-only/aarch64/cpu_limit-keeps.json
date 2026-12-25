@@ -1,0 +1,43 @@
+{
+  "program": "cpu_limit",
+  "arch": "aarch64",
+  "program_sha256": "7d01dfb92ad92f87dd6093331f3851c8e35a63a28ba26f26f50b0f2daddf5cb9",
+  "args": [
+    "keeps"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 634,
+  "stdout_sha256": "2b43069293ff654cabc53d0289cbfd4ccf758e0e93176c16edb3f89dfacf5b73",
+  "stdout": "1 second and 2, after more than the first\n  signal 24\n    after so many seconds 1\n    code 128\n    from the process 0\n    now the soft limit is 2\n    the hard one 2\n  it ends with 9\n    after so many seconds 2\n1 second, and a child after more than half of it\n  the soft limit of its child is 1\n  it ends with 24\n    after so many seconds 1\n  its parent goes on after that\n  it ends with 0\n    after so many seconds 1\n1 second and 2, and another program after more than half of the first\n  signal 24\n    after so many seconds 1\n    code 128\n    from the process 0\n    now the soft limit is 2\n    the hard one 2\n  it goes on after that\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "05e97aa50003b19737a6f64eb23ed886575c8090bbf80f5bcc84feb81cb01b79",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      102,
+      103,
+      134,
+      167,
+      220,
+      221,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}

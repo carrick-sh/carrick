@@ -330,6 +330,9 @@ impl<S: Sys> Stream<S> {
             // A pipe's page comes out whole or not at all.
             n -= n % PAGE
         }
+        if matches!(copied, Err(AccessError::NoMemory)) && wrong!(NoMemoryCountsTheRest) {
+            n = before.min(there.iter().map(|span| index(span.len.into())).sum())
+        }
         if wrong!(AKilledCopyKeepsTheTurn) {
             me.word().alive().map_err(Ended::Killed)?
         }
