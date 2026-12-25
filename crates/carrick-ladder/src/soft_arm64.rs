@@ -1,9 +1,13 @@
 //! Which tests with a machine run on arm64 Linux, where our own CPU is the only one. The program `soft-arm64` runs them,
 //! and `tests/soft_arm64.rs` looks that each such file has its place here.
 
-use crate::{facts, programs::Case};
+use crate::{
+    facts,
+    programs::Case,
+    sources::{Build, Program, Test},
+};
 use carrick_wire::wrong;
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 /// A file of tests, and the package that it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,45 +107,34 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
     "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
 )];
 
-const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
-/// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
-/// these that runs: then it goes from this list.
-pub const IGNORED: [(TestFile, &str, &str); 7] = [
-    (ladder("moves"), "moves_in_time", "it only measures"),
-    (ladder("space"), "touches_in_time", "it only measures"),
-    (
-        ladder("stumble"),
-        "a_kill_ends_an_exec_at_each_wait",
-        NEEDS_PLACES,
-    ),
-    (
-        ladder("stumble"),
-        "a_signal_may_come_before_the_end",
-        NEEDS_PLACES,
-    ),
-    (
-        ladder("stumble"),
-        "every_wait_may_take_a_while",
-        NEEDS_PLACES,
-    ),
-    (
-        ladder("stumble"),
-        "memory_may_run_out_anywhere",
-        NEEDS_PLACES,
-    ),
-    (
-        ladder("stumble"),
-        "whatever_is_taken_has_a_place",
-        NEEDS_PLACES,
-    ),
-];
+/// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.
+///
+/// # Errors
+/// If one has none.
+pub fn ignored<'a>(
+    tests: &'a [Test],
+    package: &str,
+    of: &Program,
+) -> Result<BTreeSet<&'a str>, String> {
+    let its = (tests.iter())
+        .filter(|test| test.name.split(' ').next() == Some(package) && test.of == *of)
+        .filter_map(|test| Some((test, test.ignored_on(Build::ARM_LINUX)?)));
+    its.map(|(test, ignore)| match ignore.why {
+        None if !wrong!(NobodySaysWhy) => Err(format!(
+            "{}: arm64 Linux ignores `{}`, and nobody says why. Write `ignore = \"the reason\"`",
+            test.at, test.name
+        )),
+        _ => Ok(test.path()),
+    })
+    .collect()
+}
 
 /// What a file of tests has said about them.
 #[derive(Debug, Default)]
 pub struct Said {
     passed: u32,
     ignored: u32,
-    names: Vec<String>,
+    names: BTreeSet<String>,
 }
 impl Said {
     /// Reads the next line of its output.
@@ -151,7 +144,7 @@ impl Said {
             (line.strip_prefix("test ")).and_then(|it| it.split_once(" ... "))
             && (end == "ignored" || end.starts_with("ignored, "))
         {
-            self.names.push(name.to_owned())
+            self.names.insert(name.to_owned());
         }
         // `test result: ok. 12 passed; 0 failed; 1 ignored; ...`
         for sum in
@@ -162,22 +155,15 @@ impl Said {
             self.ignored += number(" ignored").unwrap_or(0);
         }
     }
-    /// How many tests have passed, if that is all of them but for those in [`IGNORED`]. A file without any for this CPU
-    /// would be green too, and would say nothing.
-    pub fn passed(&self, package: &str, name: &str) -> Result<u32, String> {
-        let mut names: Vec<_> = self.names.iter().map(String::as_str).collect();
-        names.sort_unstable();
+    /// How many tests have passed, if that is all of them but these, which [`ignored`] has found. One that a macro makes isn't
+    /// among them, so it may not be ignored. A file without any test for this CPU would be green too, and would say nothing.
+    pub fn passed(&self, may: &BTreeSet<&str>) -> Result<u32, String> {
+        let names: BTreeSet<_> = self.names.iter().map(String::as_str).collect();
         if names.len() != self.ignored as usize {
             return Err(format!("it ignores {}, and names {names:?}", self.ignored));
         }
-        let its = |file: TestFile| file.package == package && file.name == name;
-        let mut may: Vec<_> = (IGNORED.into_iter())
-            .filter(|&(file, ..)| its(file))
-            .map(|(_, test, _)| test)
-            .collect();
-        may.sort_unstable();
-        if names != may {
-            return Err(format!("it ignores {names:?}, and `IGNORED` has {may:?}"));
+        if names != *may && !wrong!(AnyoneMayBeIgnored) {
+            return Err(format!("it ignores {names:?}, and its source {may:?}"));
         }
         match self.passed {
             0 => Err("it has no tests for this CPU".to_owned()),

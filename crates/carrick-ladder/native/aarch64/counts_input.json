@@ -1,0 +1,28 @@
+{
+  "program": "counts_input",
+  "arch": "aarch64",
+  "program_sha256": "45f0d8ea4094f4b5a6114ac5cfb08c397778682e3c405ded93b92c207f180d76",
+  "input": {
+    "Counted": 200000
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 326,
+  "stdout_sha256": "1d489974553b7d74def4f16fd3026dfd5b3272fdc50732cf6abf4f6cf64fcdfe",
+  "stdout": "nobody reads, until so many are there\n  so many 1\n    and it only got more 1\n  so many 4096\n    and it only got more 1\n  so many 32768\n    and it only got more 1\n  so many 61440\n    and it only got more 1\nafter a read of 1000\n  it reads 1000\n  not more than 1000 less are there 1\nto the end\n  all came 1\n  so many are there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "731b8d2284eea0df604ba3e3e179419d35d4aac30223f30d9e338af007db5aaa",
+    "noticed": [
+      29,
+      63,
+      64
+    ],
+    "unnoticed": []
+  }
+}

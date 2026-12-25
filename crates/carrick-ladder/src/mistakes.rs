@@ -1,5 +1,10 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A machine is stuck if a program takes long, whatever it does meanwhile. On a busy host some take very long.
+    ASlowMachineIsStuck => ["carrick-ladder gets_on::tests::a_slow_machine_isnt_stuck" says "it gets on"];
+    /// A program makes calls again and again, and a test waits for it for ever.
+    ItMayCallForEver => ["carrick-ladder gets_on::tests::nobody_waits_for_ever"
+        says "it calls again and again"];
     /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
     OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
         says "that isn't what it did"];
@@ -130,6 +135,10 @@ carrick_wire::mistakes! {
     /// A case that lacks something in one form counts as unfinished in the other one too.
     OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
         says "assertion `left == right` failed"];
+    /// A test is ignored on arm64 Linux with no word about it, and the only job that has such a CPU is green.
+    NobodySaysWhy => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says why"];
+    /// That job is green whatever its tests ignore.
+    AnyoneMayBeIgnored => ["carrick-ladder only_those_that_say_why_may_be_ignored" says "nobody says a word"];
     /// A case that is too slow for our own arm64 CPU is gone, and its name still stands there.
     ASlowOneIsNoCase => ["carrick-ladder whoever_is_too_slow_is_a_case" says "no case has these names"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
@@ -219,6 +228,8 @@ carrick_wire::mistakes! {
     ASliceHasNoList => ["carrick-ladder every_case_is_on_a_list" says "nobody runs these"];
     /// The tool that takes the lists apart loses a case, and that one is never run again.
     ACaseGetsLost => ["carrick-ladder every_entry_gets_into_a_file" says "no list of cases has"];
+    /// It loses the last row of each table of `docs/linux.md`.
+    ARowGetsLost => ["carrick-ladder every_row_becomes_an_entry" says "not as in entries.txt"];
     /// An ignored test counts as one that runs. So nobody misses one that only a planted build runs, and that no mistake names.
     AnIgnoredTestRuns => ["carrick-ladder a_test_that_nobody_runs_is_named" says "nobody misses it"];
     /// A step of CI counts as one that runs a test, though its build ignores it.

@@ -46,7 +46,39 @@ pub enum FileKind {
     File = 0o100_000,
     Link = 0o120_000,
 }
+impl FileKind {
+    const ALL: [FileKind; 6] = [
+        FileKind::Pipe,
+        FileKind::Characters,
+        FileKind::Folder,
+        FileKind::Blocks,
+        FileKind::File,
+        FileKind::Link,
+    ];
+    /// `d_type` in getdents64(2): the four bits of a mode that say its kind, by themselves.
+    ///
+    /// Bare: a number in a record.
+    pub(crate) const fn in_a_list(self) -> u8 {
+        match self {
+            FileKind::Pipe => 1,
+            FileKind::Characters => 2,
+            FileKind::Folder => 4,
+            FileKind::Blocks => 6,
+            FileKind::File => 8,
+            FileKind::Link => 10,
+        }
+    }
+}
 impl Mode {
+    /// `None` if there is no such kind, or if it has more than the 16 bits of a mode.
+    pub fn kind(self) -> Option<FileKind> {
+        let mode = if wrong!(AModeHasMoreBits) {
+            Mode(self.0 & 0o177_777)
+        } else {
+            self
+        };
+        FileKind::ALL.into_iter().find(|kind| mode.is_a(*kind))
+    }
     /// Who may do what is as it was: twelve bits. Whatever kind the mode had before, it has this one now.
     #[must_use]
     pub const fn of_a(self, kind: FileKind) -> Mode {

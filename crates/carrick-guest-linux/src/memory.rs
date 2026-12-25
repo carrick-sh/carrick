@@ -553,7 +553,7 @@ impl<S: Sys> Wanted<S> {
         let object = match file.what() {
             What::File(node, _) => Some(node.object(&mut cx.at)),
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF),
-            What::Null
+            What::Null(_)
             | What::Input(_)
             | What::Output(_)
             | What::Reading(_)

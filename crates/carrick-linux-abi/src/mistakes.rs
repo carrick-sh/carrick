@@ -153,8 +153,19 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
+    ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
+    /// A program asks `fstatat` of a descriptor with a flag that nobody knows, and doesn't hear that. Linux 7.0 is like this, and 6.12
+    /// isn't.
+    AnEmptyPathTakesAnyFlag => ["carrick-guest-linux attributes::tests::which_mistake_comes_first" says "empty, and an unknown flag"];
+    /// A program can give advice that nobody knows, and hears that all is well.
+    AnyAdviceIsGood => ["carrick-linux-abi there_are_six_kinds_of_advice" says "advice 0x6"];
+    /// A mode with more bits than there are seems to be a good one, and a program gets all of them.
+    AModeHasMoreBits => ["carrick-linux-abi a_mode_has_no_more_bits" says "0o300644"];
     /// A file from before 1970 seems to be from after it, by a second or two.
     TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
+    /// `statx` says that it knows when a file was made, and gives 1970.
+    AMaskPromisesMore => ["carrick-guest-linux attributes::tests::linux_said_it_of_each_file" says "has filled: "];
     /// The limit that holds can be above the one that it can't go over.
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.

@@ -21,15 +21,22 @@ mod to_facts;
 const LISTS: &str = include_str!("to_facts/lists.txt");
 /// What becomes of them.
 const FILES: &str = include_str!("to_facts/files.txt");
+/// A small `docs/linux.md`, with its tables.
+const TABLES: &str = include_str!("to_facts/tables.txt");
+/// What becomes of that.
+const ENTRIES: &str = include_str!("to_facts/entries.txt");
 const LADDER: &str = "crates/carrick-ladder";
+const PAGE: &str = "docs/linux.md";
 
 fn write(root: &Path, name: &str, text: &str) {
     let file = root.join(LADDER).join(name);
     fs::create_dir_all(file.parent().expect("a folder")).expect("our own folder");
     fs::write(file, text).expect("our own file");
 }
-/// Puts these lists into a folder, and a source for each program.
+/// Puts these lists into a folder, with a source for each program, and a page with tables.
 fn lists(root: &Path, all: &str) {
+    fs::create_dir_all(root.join("docs")).expect("our own folder");
+    fs::write(root.join(PAGE), TABLES).expect("our own file");
     for file in all.split("==== ").skip(1) {
         let (name, text) = file.split_once('\n').expect("a name");
         write(root, name, text)
@@ -70,6 +77,59 @@ fn every_entry_gets_into_a_file() {
     );
     for kind in Kind::ALL {
         gather(&folder.join(LADDER), kind).unwrap_or_else(|why| panic!("{why}"));
+    }
+}
+
+#[test]
+fn every_row_becomes_an_entry() {
+    let folder = Folder::new("to-facts").expect("a folder");
+    lists(&folder, LISTS);
+    // Once for the tables, and then for a page that has none any more.
+    for _ in 0..2 {
+        to_facts::convert(&folder).unwrap_or_else(|why| panic!("{why}"));
+        let now = fs::read_to_string(folder.join(PAGE)).expect("our own file");
+        assert!(now == ENTRIES, "not as in entries.txt:\n{now}");
+    }
+}
+/// A page that it doesn't understand stays, and so do the lists.
+#[test]
+fn a_row_that_it_doesnt_know_stops_it() {
+    for (lacks, instead, says) in [
+        (
+            "| `write` | both |",
+            "| `write` | arm64 |",
+            "other columns than its table:  | `write` | arm64 | All of it |",
+        ),
+        (
+            "| It comes later | Nobody waits |",
+            "| It comes later |",
+            "other columns than its table:  | **The signal at the end**",
+        ),
+        (
+            "| **`rseq`** | ENOSYS |",
+            "| **`rseq`** | ENOSYS",
+            "what row is this?",
+        ),
+        ("code yet:", "code:", "what is this about the other calls?"),
+        (
+            "**Every other call answers ENOSYS.** For",
+            "For",
+            "this line about the other calls is left:  - On both CPUs: `faccessat`",
+        ),
+    ] {
+        assert!(TABLES.contains(lacks), "{lacks}");
+        let folder = Folder::new("to-facts").expect("a folder");
+        lists(&folder, LISTS);
+        let page = TABLES.replacen(lacks, instead, 1);
+        fs::write(folder.join(PAGE), &page).expect("our own file");
+        let said = to_facts::convert(&folder).expect_err(&format!("{instead} is no news to it"));
+        assert!(said.contains(says), "{instead}: {said}");
+        let now = fs::read_to_string(folder.join(PAGE)).expect("our own file");
+        assert!(now == page, "it has changed the page");
+        assert_eq!(
+            names(&folder.join(LADDER), Kind::Programs).expect("none"),
+            [""; 0]
+        );
     }
 }
 
@@ -185,7 +245,7 @@ impl Repo {
         assert!(good, "git {args:?}: {said}");
     }
     fn commit(&self, what: &str) {
-        self.git(&["add", LADDER]);
+        self.git(&["add", LADDER, PAGE]);
         self.git(&["commit", "-q", "-m", what]);
     }
     fn tool(&self, args: &[&str]) -> (bool, String) {
@@ -206,6 +266,11 @@ impl Repo {
         let text = fs::read_to_string(self.path(name)).expect("our own file");
         assert_eq!(text.matches(lacks).count(), 1, "{lacks}");
         fs::write(self.path(name), text.replace(lacks, instead)).expect("our own file");
+    }
+    fn change_page(&self, lacks: &str, instead: &str) {
+        let text = fs::read_to_string(self.0.join(PAGE)).expect("our own file");
+        assert_eq!(text.matches(lacks).count(), 1, "{lacks}");
+        fs::write(self.0.join(PAGE), text.replace(lacks, instead)).expect("our own file");
     }
     /// A program and a call that carrick has now, on the old lists: at the place where everybody adds theirs.
     fn add_to_lists(&self, name: &str, call: &str) {
@@ -262,6 +327,18 @@ fn a_branch_with_lists_comes_over() {
     git.args(["merge", "-q", "pipes"]);
     assert!(!repo.run(git).0, "then nobody needs the tool");
     repo.git(&["merge", "--abort"]);
+    // Both change the page too, in rows that touch each other, and each has written one of the calls without code.
+    repo.change_page("From a pipe.", "From a pipe and a file.");
+    repo.change_page("`faccessat`, `statx`", "`statx`");
+    repo.commit("read has files");
+    repo.git(&["checkout", "-q", "pipes"]);
+    repo.change_page(
+        "| `write` | both | All of it |",
+        "| `write` | both | Only to a pipe |",
+    );
+    repo.change_page("`faccessat`, `statx`", "`faccessat`");
+    repo.commit("write has no files");
+    repo.git(&["checkout", "-q", "main"]);
 
     repo.tool_works(&["lists"]);
     repo.git(&["commit", "-q", "-m", "files instead of lists"]);
@@ -285,6 +362,11 @@ fn a_branch_with_lists_comes_over() {
         for name in ["pipe", "poll", "times", "dup"] {
             repo.has_both(name)
         }
+        let page = fs::read_to_string(repo.0.join(PAGE)).expect("the page");
+        let read = "- **`read`:** From a pipe and a file.";
+        assert!(page.contains(read), "{here} and {other}: {page}");
+        let write = "- **`write`:** Only to a pipe.\n";
+        assert!(page.contains(write), "{here} and {other}: {page}");
         let kills = fs::read_to_string(repo.path("programs/facts/kills.rs"));
         assert!(kills.expect("its file").contains("kills-abort"));
     }
@@ -324,6 +406,19 @@ fn a_branch_that_has_landed_has_nothing_to_bring() {
         !good && said.contains("has all of this branch already"),
         "{said}"
     );
+}
+
+/// The words are compared without the tool, so a mistake in it can't hide itself.
+#[test]
+fn a_page_that_has_lost_a_word_is_noticed() {
+    let repo = Repo::new();
+    repo.tool_works(&["lists"]);
+    repo.git(&["commit", "-q", "-m", "files instead of lists"]);
+    repo.tool_works(&["words", "main~1", "main"]);
+    repo.change_page("Linux takes more", "Linux takes");
+    repo.commit("a word less");
+    let (good, said) = repo.tool(&["words", "main~2", "main"]);
+    assert!(!good && said.contains("doesn't say the same"), "{said}");
 }
 
 /// It would mix what somebody has just written with what it writes itself.
