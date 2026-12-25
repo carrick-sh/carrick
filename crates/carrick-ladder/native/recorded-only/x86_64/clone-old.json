@@ -1,0 +1,43 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "eedad8b7ae9825a58b1e7542aa77bea1af12d9c32e80aa1ca17dc192678e2186",
+  "args": [
+    "old"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 390,
+  "stdout_sha256": "98818dc74cfccc9e1d285007320db6a3e4491b99ca9856bf36d1847a8efe59e2",
+  "stdout": "vfork. Its child takes a while, and closes a descriptor\n  what it has written is there 1\n  the answer is its number 1\n  this is its parent 1\n  it ends with 768\n    waiting 1\n      17\n  the descriptor is still there 5\nits child kills itself\n  it was ready to 1\n  it ends with 9\nits child runs another program after a while\n  it's through with this one 1\n  it hasn't ended 0\n  it ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b40c0d884793beca355794ec4df42d2ba2c08627587218f1fc56fc3cf92ecd4a",
+    "noticed": [
+      0,
+      1,
+      3,
+      14,
+      35,
+      39,
+      58,
+      59,
+      61,
+      62,
+      110,
+      127,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}

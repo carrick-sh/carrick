@@ -1,11 +1,11 @@
 {
   "program": "rt_sigaction",
   "arch": "x86_64",
-  "program_sha256": "2bc3f6c13725e82a33cbb2759cc9541009ff39c99bc593302adda9c6263e87e8",
+  "program_sha256": "7a538abdb71a40b1e054711a683997be075f7020e436e9c48e8e3763d9104ede",
   "args": [
     "children"
   ],
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ba40c27c6c011828ece2df88e5354b2633b77be298b4e687be877aa62f00c3c7",
+    "by_sha256": "95ccb0df38c652a36e63f188bc8e4ec18a2f8a363d1b617122b4cca469f492e6",
     "noticed": [
       0,
       1,

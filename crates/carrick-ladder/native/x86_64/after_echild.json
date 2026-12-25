@@ -1,7 +1,7 @@
 {
   "program": "after_echild",
   "arch": "x86_64",
-  "program_sha256": "9de3fb5cf2e10f0824b7146509bb2e063938b6411548ffa9f347d681fb8fb3ef",
+  "program_sha256": "44693452a2fd25459c500e2025b870c392c74fea99999534af91ea02361a68cc",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8b6f50d426689b81d125928e7b79a54861862eb45b2ec34f970717fde6fc1391",
+    "by_sha256": "55d5d51db67b84a38d39fe9fdc31a4d1a08e49331dfd288ea190daead00a8a7a",
     "noticed": [
       0,
       1,

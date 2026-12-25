@@ -1,0 +1,44 @@
+{
+  "program": "sigpipe",
+  "arch": "aarch64",
+  "program_sha256": "45961e473cbe865d929c16d0708de9176458a54c86bd5432ec1e951d8c9a772d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1193,
+  "stdout_sha256": "772fa80d65e91021255728a96fd592c02a946ab48e12b07f81fd5373c18d1592",
+  "stdout": "SIGPIPE\n  by default, a child ends with 13\n  it's ignored -32\n    once more -32\n  it's blocked -32\n    waiting 1\n      13\n    ignored now, so waiting 0\n  a handler -32\n    heard 1\n    signal 13\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\n  a handler with SA_RESTART -32\n    heard 1\n    signal 13\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\nnobody can read. What is written, and how many signals come\n  nothing 0\n    signals 0\n  a byte -32\n    signals 1\n  a page -32\n    signals 1\n  8 bytes from nowhere -32\n    signals 1\n  nothing from nowhere 0\n    signals 0\n  8 bytes of the kernel -14\n    signals 0\n  with O_NONBLOCK -32\n    signals 1\n  writev -32\n    signals 1\nsomebody can read still\n  a second descriptor of this process 8\n  a child 8\n  the child has gone -32\n    signals 1\nit was full before, and nobody can read any more\n  with O_NONBLOCK, and somebody can -11\n  nobody can -32\n    signals 1\na write waits, and the last one who could read goes\n  the pipe was full before -32\n    signals 1\n  it has written a part 1\n    signals 1\ntwo children wait\n  a write has the error 32\n  a write has the error 32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2f79b3916a69f986678d6a2502e84ed73f64934e54b6b0ceb86ced9fe6734975",
+    "noticed": [
+      23,
+      25,
+      57,
+      59,
+      63,
+      64,
+      66,
+      73,
+      113,
+      124,
+      134,
+      135,
+      136,
+      172,
+      174,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

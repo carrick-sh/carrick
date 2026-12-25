@@ -1,0 +1,23 @@
+{
+  "program": "fork_signals",
+  "arch": "x86_64",
+  "program_sha256": "41c4c8c01dd4b3bef13189b88d68373791fe08fa2fd250c6bc3fd42e2e6a3a48",
+  "args": [
+    "often"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 132,
+  "stdout_sha256": "fa1d76c186b7cecd6f42ac2e5986df2be5b09b496000688e71e48fa23ea2649b",
+  "stdout": "a parent forks 50 times, and signals come to it all the time\n  children that have heard one of them 0\n  a signal has ended a fork 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
