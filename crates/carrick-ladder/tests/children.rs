@@ -600,7 +600,7 @@ fn storm() {
 }
 
 /// Each asks one call, or a family of them, what its manual page promises. Those that still lack something are on the list that
-/// `no_unwritten_case` in `tests/forms.rs` looks after, so here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
+/// `every_form_of_every_program` looks after, so here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {

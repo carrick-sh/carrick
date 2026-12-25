@@ -969,7 +969,7 @@ impl Lacks {
         }
     }
 }
-/// Cases of slice 2 that ask for something that nobody has written. `no_unwritten_case` in `tests/forms.rs` wants exactly these. So
+/// Cases of slice 2 that ask for something that nobody has written. `every_form_of_every_program` wants exactly these. So
 /// whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed. If it lacks
 /// something in one form or on one CPU only, it says so here. Slice 2 closes when nothing is left.
 pub fn unfinished(arch: TargetArch, form: Form) -> impl Iterator<Item = &'static str> {
