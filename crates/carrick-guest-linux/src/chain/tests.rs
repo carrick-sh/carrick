@@ -292,10 +292,17 @@ fn a_mistake_on_the_way_leaves_the_old_program() {
     .map(|(name, path)| (name, wants(path)));
     let nobody_wants = wants(b"/there_is/nothing\0");
     let on_the_program = interpreter(FileKind::FIXED, CODE, PAGE, &shows(&[]));
-    let nested: Vec<_> = (1..=7)
-        .map(|nth| match nth {
-            1 => (String::from("/deep/1"), String::from("#!/good\n")),
-            _ => (format!("/deep/{nth}"), format!("#!/deep/{}\n", nth - 1)),
+    // Each runs the one before it. The first of these runs a program, and the first of the others wants one that isn't there.
+    let nested: Vec<_> = [("", "/good"), ("lost_", "/there_is/nothing")]
+        .into_iter()
+        .flat_map(|(name, last)| {
+            (1..=7).map(move |nth| match nth {
+                1 => (format!("/deep/{name}1"), format!("#!{last}\n")),
+                _ => (
+                    format!("/deep/{name}{nth}"),
+                    format!("#!/deep/{name}{}\n", nth - 1),
+                ),
+            })
         })
         .collect();
     let mut files: Vec<(&str, About, &[u8])> = vec![
@@ -356,6 +363,9 @@ fn a_mistake_on_the_way_leaves_the_old_program() {
         ("/only_a_line", Errno::ENOEXEC),
         ("/deep/6", Errno::ELOOP),
         ("/deep/7", Errno::ELOOP),
+        // Of the sixth somebody still looks for the interpreter, and of the seventh nobody does.
+        ("/deep/lost_6", Errno::ENOENT),
+        ("/deep/lost_7", Errno::ELOOP),
         ("/to_a_dynamic_one", Errno::ENOENT),
         // Two mistakes, and the first on the way counts.
         ("/nobodys_script", Errno::EACCES),
@@ -383,6 +393,60 @@ fn a_mistake_on_the_way_leaves_the_old_program() {
             }
             assert_eq!(answers.len(), rows.len() + 1);
             assert_eq!(said, texts.0, "its own memory");
+            stop(host)
+        },
+    )
+}
+
+/// A path without a `/` in front begins where the caller is, and not in the root or where the script is. That goes for a script's
+/// interpreter as for a program's.
+///
+/// Linux says the same: `a_relative_interpreter_is_where_the_caller_is` in `carrick-linux-abi`.
+#[test]
+fn a_relative_interpreter_is_where_the_caller_is() {
+    /// It says so many bytes.
+    fn says(len: u32) -> Vec<u8> {
+        let steps = [
+            far(SYS_WRITE, 1, LAST_PAGE, [len, 0]),
+            call(SYS_EXIT_GROUP, [0]),
+        ];
+        interpreter(FileKind::MOVABLE, 0, PAGE, &code(&steps))
+    }
+    let (roots, deep, wants) = (says(1), says(2), wants(b"who\0"));
+    alone(
+        "chain::tests::a_relative_interpreter_is_where_the_caller_is",
+        move || {
+            let image = || {
+                tree(&[
+                    ("/who", RUNS, &roots),
+                    ("/deep/who", RUNS, &deep),
+                    ("/deep/script", RUNS, b"#!who\n"),
+                    ("/deep/program", RUNS, &wants),
+                ])
+            };
+            let mut host = boot_on(1);
+            let mut job = 0;
+            for (folder, len) in [(c"/", 1), (c"/deep", 2)] {
+                for (name, path) in [("script", c"/deep/script"), ("program", c"/deep/program")] {
+                    let features = Features::default();
+                    let first = First {
+                        path,
+                        folder,
+                        features,
+                    };
+                    let launch = linux_first(&first, &[c"zero"], &[], &[]);
+                    let mut texts = Texts::default();
+                    let [to, path] = [folder, path].map(|one| texts.at(one.to_str().unwrap()));
+                    let steps = [call(SYS_CHDIR, [to]), call(SYS_EXECVE, [path, 0, 0])];
+                    let execve = linux_files(features, &[File::unnamed(&file(&steps, &texts.0))]);
+                    for (how, what) in [("a launch", launch), ("an execve", execve)] {
+                        job += 1;
+                        let (said, _) = runs_in(&mut host, image(), job, &what);
+                        let folder = folder.to_str().unwrap();
+                        assert_eq!(said.len(), len, "{how} of a {name} in {folder}")
+                    }
+                }
+            }
             stop(host)
         },
     )

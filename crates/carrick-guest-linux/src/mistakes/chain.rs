@@ -8,6 +8,10 @@ carrick_wire::mistakes! {
     AScriptsStringsAreFree => ["carrick-guest-linux chain::tests::a_scripts_strings_count_too" says "right: [0, -7, 3, 0, 3]"];
     /// One more script can run another one than on Linux.
     SixScripts => ["carrick-guest-linux chain::tests::a_mistake_on_the_way_leaves_the_old_program" says "/deep/6, which is"];
+    /// The sixth script is one too many whatever its first line says, so nobody hears that the file which it names isn't there.
+    NobodyLooksBehindTheSixth => ["carrick-guest-linux chain::tests::a_mistake_on_the_way_leaves_the_old_program" says "/deep/lost_6, which is"];
+    /// A script or a program names its interpreter without a `/` in front, and that is looked for in the root, wherever the caller is.
+    AnInterpreterIsFromTheRoot => ["carrick-guest-linux chain::tests::a_relative_interpreter_is_where_the_caller_is" says "script in /deep"];
     /// Whoever runs a script finds the name that its caller gave it among its arguments, behind the script's path.
     AScriptKeepsItsFirstArgument => ["carrick-guest-linux chain::tests::a_script_is_run_by_another_file" says "\"/plain\", \"zero\", \"more\""];
 }

@@ -305,9 +305,13 @@ fn a_moved_program_hears_where_it_is() {
 mod linux {
     use super::*;
     use std::{
-        fs,
+        env, fs,
         io::{self, Write},
-        os::{fd::AsRawFd, unix::process::ExitStatusExt},
+        os::{
+            fd::AsRawFd,
+            unix::{fs::symlink, process::ExitStatusExt},
+        },
+        process,
     };
 
     fn on_linux(file: &[u8], args: &[&CStr], env: &[&CStr]) -> Stack {
@@ -791,6 +795,39 @@ mod linux {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A path without a `/` in front begins where the caller is, for a script's interpreter as for a program's.
+    #[test]
+    fn a_relative_interpreter_is_where_the_caller_is() {
+        let all = env::temp_dir().join(format!("carrick-relative-{}", process::id()));
+        let folder = |name| all.join(name);
+        let programs = [ends(8), ends(9)].map(|bytes| nameless(&bytes));
+        for (name, program) in ["one", "two"].into_iter().zip(&programs) {
+            fs::create_dir_all(folder(name)).unwrap();
+            // A link, so that nobody writes to a program that has a name.
+            let to = path_of(program).into_string().unwrap();
+            symlink(to, folder(name).join("who")).unwrap();
+        }
+        let mut real = Vec::new();
+        for (kind, file) in [
+            ("a script", b"#!who\n".to_vec()),
+            ("a program", wants(&[b"who\0"])),
+        ] {
+            for place in ["one", "two", ""] {
+                let end = run_in(&folder(place), &file, &[c"p"], &[]);
+                let end = end.map(|(ended, _)| ended.code().unwrap_or(-1));
+                let end = end.map_err(|why| why.raw_os_error().unwrap());
+                real.push((kind, place, end))
+            }
+        }
+        fs::remove_dir_all(&all).unwrap();
+        let linux = [("one", Ok(8)), ("two", Ok(9)), ("", Err(libc::ENOENT))];
+        let want: Vec<_> = ["a script", "a program"]
+            .into_iter()
+            .flat_map(|kind| linux.map(|(place, end)| (kind, place, end)))
+            .collect();
+        assert_eq!(real, want);
     }
 
     /// The strings that a script puts in front count like the others, and what the first argument took is free again. That comes

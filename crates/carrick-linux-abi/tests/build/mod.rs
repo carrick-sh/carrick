@@ -13,6 +13,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::process::{CommandExt, ExitStatusExt},
     },
+    path::Path,
     process::{Command, ExitStatus},
     ptr,
 };
@@ -107,6 +108,16 @@ pub fn path_of(file: &File) -> CString {
 /// process that another test starts at that moment would be in the way.
 #[cfg(target_os = "linux")]
 pub fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(ExitStatus, Vec<u8>)> {
+    run_in(Path::new("."), file, args, env)
+}
+/// The same for a caller who is in this folder.
+#[cfg(target_os = "linux")]
+pub fn run_in(
+    folder: &Path,
+    file: &[u8],
+    args: &[&CStr],
+    env: &[&CStr],
+) -> io::Result<(ExitStatus, Vec<u8>)> {
     let (program, mut out) = (nameless(file), nameless(&[]));
     let path = path_of(&program);
 
@@ -122,6 +133,7 @@ pub fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(ExitStatus
     };
     let lists = [list(args), list(env)];
     let mut command = Command::new("the file");
+    command.current_dir(folder);
     command.stdout(out.try_clone().unwrap());
     // SAFETY: these only ask Linux for something, which is all that a new process may do before it runs another
     // file. The alarm goes on after the exec, so a program that never ends is noticed. And `Command` itself would

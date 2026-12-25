@@ -63,10 +63,14 @@ fn interpreter_at<S: Sys>(
 ) -> Result<Node<S>, WalkEnd> {
     let path = by.with(|at, _| Path::of(at, &[path]))?;
     let path = path.ok_or(Errno::EACCES)?;
-    if wrong!(AnyInterpreterWillDo) {
-        return Ok(walk(by, from.clone(), &path, Last::Follow)?.there()?.node);
+    let mut from = from.clone();
+    if wrong!(AnInterpreterIsFromTheRoot) {
+        from.folder = from.root.clone()
     }
-    look_up(by, from.clone(), &path)
+    if wrong!(AnyInterpreterWillDo) {
+        return Ok(walk(by, from, &path, Last::Follow)?.there()?.node);
+    }
+    look_up(by, from, &path)
 }
 
 /// The strings that a new program gets from whoever starts it.
@@ -129,6 +133,9 @@ where
                 self.puts(by, given, path.to_bytes())?;
             }
             self.runs(by, given, &script)?;
+            if wrong!(NobodyLooksBehindTheSixth) && scripts == MOST_SCRIPTS {
+                return Err(Errno::ELOOP.into());
+            }
             file = interpreter_at(by, from, script.interpreter)?;
             scripts = scripts.saturating_add(1);
         }
