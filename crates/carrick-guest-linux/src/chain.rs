@@ -14,7 +14,7 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
 use carrick_files::{Kind, Node};
-use carrick_linux_abi::{Errno, Script, ThreadName, Told, Wanted, path_of_interpreter};
+use carrick_linux_abi::{Errno, Program, Script, ThreadName, Told, Wanted, path_of_interpreter};
 use carrick_mem::{Array, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
 use core::{ffi::CStr, iter::once};
@@ -277,9 +277,18 @@ where
         return Err(Errno::EIO.into());
     }
     // If it wants an interpreter too, nobody looks at that.
-    let is_program = other.program();
-    is_program.or(Err(Errno::ELIBBAD))?;
+    let program = other.program().or(Err(Errno::ELIBBAD))?;
+    if wrong!(AnInterpreterStartsInItsCode) && !starts_in_its_code(&program) {
+        return Err(Errno::ELIBBAD.into());
+    }
     Ok(Some(other))
+}
+/// Nobody has to care, as on Linux.
+fn starts_in_its_code(program: &Program<'_>) -> bool {
+    program.parts().any(|part| {
+        let there = part.pages.start.get()..part.pages.end();
+        part.rights.is_some_and(|rights| rights.execute) && there.contains(&program.entry.get())
+    })
 }
 /// Where a program says which one loads it.
 fn named_by<S: Sys>(file: &Opened<S>) -> Result<Option<FileRange>, NotRun>

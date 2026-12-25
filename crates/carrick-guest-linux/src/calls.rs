@@ -290,6 +290,16 @@ pub(crate) fn answers_of(
     job: u32,
     starts: impl FnOnce(&mut Host),
 ) -> (Vec<u8>, Vec<i64>) {
+    let (said, answers, end) = ends_with(host, job, starts);
+    assert_eq!(end, ENDED);
+    (said, answers)
+}
+/// The same for one that may end in any way. The last is how.
+pub(crate) fn ends_with(
+    host: &mut Host,
+    job: u32,
+    starts: impl FnOnce(&mut Host),
+) -> (Vec<u8>, Vec<i64>, News) {
     let mut slow = Slow::new(ROOM);
     starts(host);
     // The host hasn't opened it yet, so it gets no bytes.
@@ -297,9 +307,12 @@ pub(crate) fn answers_of(
     slow.serve(host, |_, _| ());
     slow.take(host, open);
     slow.serve(host, |_, _| ());
-    assert_eq!(slow.news.last(), Some(&(job, ENDED)));
+    let Some((its, end)) = slow.news.pop() else {
+        panic!("nobody has said how it ended")
+    };
+    assert_eq!(its, job, "who has ended");
     let answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
-    (slow.closed.remove(0), answers)
+    (slow.closed.remove(0), answers, end)
 }
 
 pub(crate) const F_SETFL: u32 = 4;

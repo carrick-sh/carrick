@@ -153,6 +153,9 @@ where
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
     strings.leaves_out(chain.takes_away());
+    if wrong!(ANameComesTooEarly) {
+        me.start.is_called(&mut by.cx.at, chain.name)
+    }
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, given.told, path, strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;

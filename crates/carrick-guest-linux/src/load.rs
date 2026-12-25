@@ -189,7 +189,14 @@ fn put_somewhere<'a, S: Sys>(
                 all.gap(at, me, room).ok_or(MapError::NoMemory)
             })
         })?;
-        its = its.moved_to(gap.start).ok_or(StartError::NoMemory)?
+        // There is room for all of its parts. So it's the file's own mistake: it starts too far behind them.
+        its = its
+            .moved_to(gap.start)
+            .ok_or(if wrong!(AnOddFileIsNoMemory) {
+                StartError::NoMemory
+            } else {
+                StartError::BadProgram
+            })?
     }
     put_parts(space, by, file, &its)?;
     Ok(its)
