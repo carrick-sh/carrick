@@ -36,7 +36,7 @@ const STUCK: Duration = Duration::from_secs(20);
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
     ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image",
-    ".globl read_clock, take_turns, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
+    ".globl read_clock, take_turns, take_turns_here, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
     "halt_with_registers:",
@@ -136,8 +136,11 @@ global_asm!(
     "or rax, rdx",
     "mov [rdi], rax",
     "out 0x14, eax",
-    // CPU 0 has the even turns, and CPU 1 the odd ones. Each compares the counter with the latest that anybody has read.
+    // CPU 0 has the even turns, and CPU 1 the odd ones. Each keeps the smallest step from what the other has just read to what it
+    // reads itself. `Steps` has the words at RDI. The host's threads call this too,
+    // under the second name.
     "take_turns:",
+    "take_turns_here:",
     "2: mov rax, [rdi]",
     "and eax, 1",
     "cmp rax, rsi",
@@ -146,12 +149,17 @@ global_asm!(
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
-    "cmp rax, [rdi + 8]",
-    "jae 3f",
-    "inc qword ptr [rdi + 16]",
-    "3: mov [rdi + 8], rax",
-    "inc qword ptr [rdi]",
-    "jmp 2b",
+    "mov rdx, rax",
+    "sub rdx, [rdi + 8]",
+    "mov [rdi + 8], rax",
+    "cmp rdx, [rdi + 8 * rsi + 16]",
+    "jge 3f",
+    "mov [rdi + 8 * rsi + 16], rdx",
+    "3: inc qword ptr [rdi]",
+    "mov rax, [rdi]",
+    "cmp rax, [rdi + 32]",
+    "jb 2b",
+    "ret",
     // For each (function, index) from the first word on, until a function of all ones.
     "read_cpuid:",
     "mov eax, [rdi]",
@@ -209,6 +217,9 @@ unsafe extern "C" {
     static read_hidden_msr: u8;
     static on_gp: u8;
 }
+unsafe extern "sysv64" {
+    fn take_turns_here(words: *const AtomicU64, mine: u64);
+}
 macro_rules! at {
     // SAFETY: only its address is taken.
     ($program:ident) => {
@@ -253,6 +264,8 @@ struct Machine {
     facts: HostFacts,
     rings: Arc<Rings>,
     cpus: CpuCount,
+    /// Where the first two CPUs stay, if it matters.
+    cores: Option<[Core; 2]>,
 }
 impl Drop for Machine {
     fn drop(&mut self) {
@@ -288,6 +301,7 @@ impl Machine {
             facts,
             rings,
             cpus: config(cpus).cpus,
+            cores: None,
         };
         assert!(
             (&raw const guest_end as usize) - (&raw const guest as usize) <= 4096,
@@ -375,7 +389,13 @@ impl Machine {
             let (vm, roster, entry) = (self.kvm.clone(), roster.clone(), entry.clone());
             let (stops, over, done, failed) =
                 (stops.clone(), over.clone(), done.clone(), failed.clone());
+            let core = self
+                .cores
+                .and_then(|cores| cores.get(seat.id().0 as usize).copied());
             thread::spawn(move || {
+                if let Some(core) = core {
+                    core.stay()
+                }
                 let _done = done;
                 let vm_kick = vm.clone();
                 run_cpu(vm, roster, seat, &entry, &|cpu, stop| {
@@ -911,17 +931,103 @@ fn a_host_that_refuses_the_beginning_gets_no_cpu() {
     };
     thread::scope(|scope| scope.spawn(refused).join()).unwrap_or_else(|why| resume_unwind(why))
 }
-/// They take turns, and each reads the counter after the other has. A turn takes longer than a hundred ticks, so a difference as small as
-/// that doesn't show.
+/// One of the host's CPUs.
+#[derive(Clone, Copy, Debug)]
+struct Core(usize);
+impl Core {
+    /// Those that this thread may use.
+    fn all() -> Vec<Core> {
+        // SAFETY: Linux fills in the set, and it's as long as it says.
+        let set = unsafe {
+            let mut set: libc::cpu_set_t = zeroed();
+            assert_eq!(libc::sched_getaffinity(0, size_of_val(&set), &mut set), 0);
+            set
+        };
+        // SAFETY: each number is within the set.
+        let may = |core: &usize| unsafe { libc::CPU_ISSET(*core, &set) };
+        let all = 0..libc::CPU_SETSIZE as usize;
+        all.filter(may).map(Core).collect()
+    }
+    /// This thread runs nowhere else from now on.
+    fn stay(self) {
+        // SAFETY: a set with one of the numbers that Linux gave, and it's as long as it says.
+        let set = unsafe {
+            let mut set: libc::cpu_set_t = zeroed();
+            libc::CPU_SET(self.0, &mut set);
+            libc::sched_setaffinity(0, size_of_val(&set), &set)
+        };
+        assert_eq!(set, 0, "{self:?}: {}", std::io::Error::last_os_error());
+    }
+}
+/// The smallest steps that two CPUs saw while they read the counter by turns: from the second one's reading to the first
+/// one's, and back. If the second CPU's counter is ahead, that is in both numbers: its step is longer by it, and the first
+/// one's is shorter.
+#[derive(Debug)]
+struct Steps {
+    to_first: i64,
+    to_second: i64,
+}
+impl Steps {
+    const TURNS: u64 = 20_000;
+    /// The words of `take_turns` before anybody has had a turn. Both CPUs go on until there have been so many.
+    fn begin(until: u64) -> [u64; 5] {
+        [0, 0, i64::MAX as u64, i64::MAX as u64, until]
+    }
+    fn end([_, _, first, second, _]: [u64; 5]) -> Steps {
+        Steps {
+            to_first: first as i64,
+            to_second: second as i64,
+        }
+    }
+    fn in_a_machine(cores: [Core; 2]) -> Steps {
+        let words = [0, 8, 16, 24, 32].map(|at| DATA + at);
+        let mut m = Machine::new(2);
+        m.cores = Some(cores);
+        for (at, word) in words.into_iter().zip(Steps::begin(u64::MAX)) {
+            m.set(at, word)
+        }
+        m.while_running(at!(take_turns), |all| {
+            all.wait("the CPUs' turns", || m.get(DATA) >= Steps::TURNS);
+        });
+        Steps::end(words.map(|at| m.get(at)))
+    }
+    fn on_the_host(cores: [Core; 2]) -> Steps {
+        let words = Steps::begin(Steps::TURNS).map(AtomicU64::new);
+        thread::scope(|all| {
+            for (mine, core) in (0..).zip(cores) {
+                let words = &words;
+                all.spawn(move || {
+                    core.stay();
+                    // SAFETY: they are its words, and all of them are atomic. It keeps to the convention for calls.
+                    unsafe { take_turns_here(words.as_ptr(), mine) }
+                });
+            }
+        });
+        Steps::end(words.map(AtomicU64::into_inner))
+    }
+    /// Nobody can take a turn in less than no time. So a step there on one side and a step back on the other make up two turns,
+    /// and what the CPUs differ by cancels out. If the sum is below 0, the two sides differ, however busy the host is.
+    fn may_differ_as(&self, other: &Steps) -> bool {
+        self.to_first + other.to_second >= 0 && self.to_second + other.to_first >= 0
+    }
+}
+/// Each CPU of the host has its turns with the next one, and then two CPUs of a machine have theirs in the same place. The
+/// counters of some hosts differ a little, and no machine can hide it: 75 ticks on one of GitHub's (#5028). But a machine adds
+/// nothing. A difference that is shorter than two turns, a few hundred ticks, doesn't show here:
+/// `every_cpu_begins_at_the_same_tick` has those. This needs a host with two CPUs that lets a thread choose one of them, and
+/// fails without.
 #[test]
-fn two_cpus_never_see_time_go_back() {
-    const TURNS: u64 = 10_000;
-    let m = Machine::new(2);
-    m.while_running(at!(take_turns), |all| {
-        all.wait("the CPUs' turns", || m.get(DATA) >= TURNS);
-    });
-    let [_, latest, backwards] = [0, 8, 16].map(|at| m.get(DATA + at));
-    assert_eq!(backwards, 0, "time went back, and at last it was {latest}");
+fn two_cpus_differ_as_the_hosts_do() {
+    let cores = Core::all();
+    assert!(cores.len() > 1, "this needs two CPUs, and has {cores:?}");
+    let mut wrong = String::new();
+    for pair in cores.array_windows() {
+        let [host, ours] = [Steps::on_the_host(*pair), Steps::in_a_machine(*pair)];
+        if !ours.may_differ_as(&host) {
+            wrong += &format!("\non {pair:?}\n  the machine: {ours:?}\n  the host: {host:?}");
+        }
+    }
+    assert!(wrong.is_empty(), "the machine's CPUs differ{wrong}");
 }
 /// It's as fast as the machine says.
 #[test]
