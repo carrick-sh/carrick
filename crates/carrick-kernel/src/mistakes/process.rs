@@ -3,7 +3,8 @@ carrick_wire::mistakes! {
     /// What a thread's role has dropped is still there when its process's role ends, and so is the program's memory.
     ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 13924"];
     /// A process is over, and its space isn't.
-    ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order"
+        says "LEAVE: a space goes, and a program still has it"];
     /// Somebody sees that a process is closed, and its role hasn't ended.
     ClosedBeforeItsRoleEnds => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// Somebody sees that a process is closed, and what its role has dropped is still there.
@@ -92,7 +93,7 @@ carrick_wire::mistakes! {
         says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
-        says "failed: halt 0 (done="];
+        says "LEAVE: a space goes, and a program still has it"];
     /// A program has become another one, and its process could never have a second thread again.
     NobodyMissesAReopen => ["carrick-ladder a_process_has_to_be_reopened"
         says "failed: halt 0 (done="];

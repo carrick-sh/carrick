@@ -191,8 +191,8 @@ where
     let change = |copy: &mut _| *copy = regs;
     let ready = roles.and_then(|roles| {
         Ok(match memory {
-            Memory::Copied => cx.fork(roles, promises, change)?,
-            Memory::Lent => cx.lend(roles, change)?,
+            Memory::Lent if !wrong!(AVforkPromisesTwice) => cx.lend(roles, change)?,
+            Memory::Lent | Memory::Copied => cx.fork(roles, promises, change)?,
         })
     });
     let ready = match ready {
