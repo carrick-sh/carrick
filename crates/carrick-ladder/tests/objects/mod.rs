@@ -6,7 +6,7 @@ use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, Wa
 use carrick_mem::Leaves;
 use carrick_sync::Until;
 use shared_tests::{fork, glances, read, write};
-use space_tests::{ALL, extend, get, put, relocate};
+use space_tests::{ALL, extend, first_in, get, map_again, put, relocate};
 use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
 
 mod random;
