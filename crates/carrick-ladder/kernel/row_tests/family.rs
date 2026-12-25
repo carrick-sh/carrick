@@ -215,6 +215,7 @@ static KEEPS: AtomicBool = AtomicBool::new(false);
 static KEPT: AtomicBool = AtomicBool::new(false);
 /// Who has run so far, a digit for each time.
 static ORDER: AtomicU32 = AtomicU32::new(0);
+const NOT_HEARD: &str = "a time has come, and the loop goes on without a look at the clock";
 /// The program that loops in the kernel has been killed.
 static IS_KILLED: AtomicBool = AtomicBool::new(false);
 
@@ -316,22 +317,31 @@ impl Kin {
             cx.give_way()
         }
     }
-    /// Each time it drops an object, which goes at the next drain point. The first two times nobody waits for this
-    /// CPU: a change of threads would be a drain point too. The third time the first thread does, and kills us.
+    /// Each time it drops an object, which goes at the next drain point. The second time a clock still has that one, and its
+    /// time has come. Until then nobody waits for this CPU: a change of threads would be a drain point too, and a look at the
+    /// clock. The third time the first thread does, and kills us. Then another time comes only as the process ends.
     fn loops(&self, cx: &mut Cx<'_, Machine>) {
         for time in 0..3 {
             if time == 2 {
                 turn().with(&mut cx.at, |turn, _| turn.0 = FIRST)
             }
-            drop(new_bell(&mut cx.at, bells(), false));
+            RANG.store(time != 1, Relaxed);
+            let bell = new_bell(&mut cx.at, bells(), false);
+            if time == 1 {
+                ring_at(&mut cx.at, &bell, Machine::clock(), Cpu::now())
+            }
+            drop(bell);
             let killed = cx.breathe().is_err();
+            assert!(RANG.load(Relaxed), "{NOT_HEARD}");
             assert_eq!(
                 bells().live(),
                 0,
                 "what the loop has dropped is still there"
             );
             if killed {
-                return;
+                let bell = new_bell(&mut cx.at, bells(), false);
+                RANG.store(false, Relaxed);
+                return ring_at(&mut cx.at, &bell, Machine::clock(), Cpu::now());
             }
             let goes_on = IS_KILLED.load(Relaxed);
             assert!(!goes_on, "the loop of a killed program goes on")
@@ -360,32 +370,6 @@ impl Personality<Machine> for Kin {
                 calls,
             },
         )?)
-    }
-    /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        match Kins::read(&what.payload).0 {
-            Kins::KeepsItsCpu => {
-                KEPT.store(true, Release);
-                spin_until(|| !KEEPS.load(Relaxed))
-            }
-            Kins::First => self.takes_turns(cx, 1),
-            Kins::Second => self.takes_turns(cx, 2),
-            Kins::Third => self.takes_turns(cx, 3),
-            Kins::Loops => self.loops(cx),
-            Kins::Keeps
-            | Kins::Changes
-            | Kins::Forks
-            | Kins::IsKilledAsItForks
-            | Kins::KillsItsChild
-            | Kins::GivesUp
-            | Kins::HasNoMemory
-            | Kins::LeavesAChild
-            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
-            Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
-                unreachable!("they are children, and nobody launches one")
-            }
-        }
-        Err(StartError::BadProgram)
     }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         Ok(())
@@ -660,6 +644,32 @@ impl Pooled for KinThread {
     }
 }
 impl ThreadRole<Machine> for KinThread {
+    /// A program that has done all it does here says that it never loaded.
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+        match self.does {
+            Kins::KeepsItsCpu => {
+                KEPT.store(true, Release);
+                spin_until(|| !KEEPS.load(Relaxed))
+            }
+            Kins::First => self.kin.takes_turns(cx, 1),
+            Kins::Second => self.kin.takes_turns(cx, 2),
+            Kins::Third => self.kin.takes_turns(cx, 3),
+            Kins::Loops => self.kin.loops(cx),
+            Kins::Keeps
+            | Kins::Changes
+            | Kins::Forks
+            | Kins::IsKilledAsItForks
+            | Kins::KillsItsChild
+            | Kins::GivesUp
+            | Kins::HasNoMemory
+            | Kins::LeavesAChild
+            | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
+            Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
+                unreachable!("they are children, and nobody launches one")
+            }
+        }
+        Err(StartError::BadProgram)
+    }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         match cx.regs().call() {
             [PASS, ..] => match self.does {
@@ -707,7 +717,11 @@ impl Pooled for KinProcess {
 }
 impl ProcessRole<Machine> for KinProcess {
     /// A child that sleeps needs a while for this. Whoever doesn't wait for it is earlier.
-    fn ending(&self, _: &mut LastOut<'_, Machine>, end: End) {
+    fn ending(&self, last: &mut LastOut<'_, Machine>, end: End) {
+        if self.does == Kins::Loops {
+            last.pauses();
+            assert!(RANG.load(Relaxed), "{NOT_HEARD}")
+        }
         if self.does == Kins::ForksForEver {
             FORKER.store(end.how as u32, Relaxed)
         }

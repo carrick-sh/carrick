@@ -11,7 +11,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -582,12 +582,24 @@ impl<S: Sys> Files<S> {
             ControlFlow::Continue(())
         })
     }
-    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
-    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
-        let all = self
+    /// For a process's last thread: its files go before its parent hears of its end. It needs no memory. One short hold takes
+    /// them all out, and then they are closed without the lock, from the highest number down, as on Linux. A file that has
+    /// several ends with the last of them, so here its lowest one counts. On Linux its highest one does.
+    pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) -> Closing<S> {
+        let table = self
             .table
             .with(at, |table, _| mem::replace(table, Table::new()));
-        drop(all)
+        Closing(table.all.apart())
+    }
+}
+/// What a process had open at its end. What is left goes with this.
+pub(crate) struct Closing<S: Sys>(Apart<Fd, Entry<S>, S, Row<Fd>>);
+impl<S: Sys> Closing<S> {
+    /// Closes one stretch of them. If there may be more, the caller has to [pause](carrick_kernel::LastOut::pauses) before the
+    /// next one.
+    pub(crate) fn goes_on(&mut self) -> bool {
+        let most = Files::<S>::IN_ONE_STRETCH;
+        self.0.by_ref().take(most).map(drop).count() == most
     }
 }
 /// Why nothing has changed.

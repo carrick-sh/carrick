@@ -294,15 +294,6 @@ where
     ) -> Result<Roles<S>, StartError> {
         Ok(self.roles(at, what.stdio.clone(), what.image)?)
     }
-    /// Without any code it waits for ever, as a load does whose file never comes.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        if what.payload.is_empty() {
-            // Somebody has killed it. This isn't what the host should hear of that.
-            let never = self.never.wait(&mut cx.at, &cx.me, (), Until::default());
-            return never.or(Err(StartError::BadProgram));
-        }
-        load_code(cx, &what.payload)
-    }
     /// Nothing of its own waits.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
@@ -578,6 +569,18 @@ impl<S: Sys> ThreadRole<S> for ToyThread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
+    /// Without any code it waits for ever, as a load does whose file never comes.
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        if what.payload.is_empty() {
+            // Somebody has killed it. This isn't what the host should hear of that.
+            let never = self
+                .toy
+                .never
+                .wait(&mut cx.at, &cx.me, (), Until::default());
+            return never.or(Err(StartError::BadProgram));
+        }
+        load_code(cx, &what.payload)
+    }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         let range = range_of(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));

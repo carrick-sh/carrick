@@ -81,6 +81,12 @@ carrick_wire::mistakes! {
     WaitsStandStillMeanwhile => [
         "carrick-guest-linux family::tests::leaving_is_one_step" says "what process 1 sees",
         "carrick-ladder two_parents_end_at_the_same_moment" says "nobody is there"];
+    /// A process leaves an orphan to the first one, and a piece of the heap stays for each that has done so.
+    WhoeverLeavesAnOrphanStays => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "what a process has after 1000 children, on 1 CPUs (orphan)"];
+    /// A signal ends a process, and a piece of the heap stays for each that ends like that.
+    WhoeverIsKilledStays => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "what a process has after 1000 children, on 1 CPUs (kill)"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => [
         "carrick-ladder the_first_child" says "a number is still taken",

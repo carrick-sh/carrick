@@ -1979,7 +1979,8 @@ mod on_carrick {
             let counted = |cases: &[Case]| {
                 let machine = machine();
                 cases.iter().for_each(|case| runs(&machine, case));
-                stop(machine).kernel[Count::UnknownCall as usize]
+                let counts = stop(machine).kernel;
+                [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
             };
             let with = [(Signal::SIGSEGV, "read:0"), (Signal::SIGILL, "undefined")]
                 .map(|(signal, word)| fault_with(signal, HANDLER, 0, word, signal));
@@ -1994,7 +1995,7 @@ mod on_carrick {
                 counted(&faults_without_a_handler()),
                 counted(&[parent.case()]),
             ];
-            assert_eq!(got, [2, 0, 1], "handlers were counted");
+            assert_eq!(got, [[0, 2], [0, 0], [0, 1]], "handlers were counted");
         })
     }
     /// What a program has before it has asked for anything, as the records in `native` say of real Linux: see
