@@ -121,7 +121,7 @@ fn new_mappings() {
     }
     title(b"  for all three, and");
     say(b"    no length ", map(0, 0, ALL, OWN));
-    say(b"    too long ", map(0, 1 << 47, ALL, OWN));
+    say(b"    too long ", map(0, 1 << 49, ALL, OWN));
     say(b"    more than there is ", map(0, 1 << 45, ALL, OWN));
     say(
         b"    neither private nor shared ",

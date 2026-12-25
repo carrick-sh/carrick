@@ -1,9 +1,9 @@
 {
   "program": "new_code",
   "arch": "x86_64",
-  "program_sha256": "23f2f0a32c2557f507502c122983886b8852bf8d095015c28cece7a4fa1ba133",
+  "program_sha256": "87136c9395bfc039e10388f7145e114d853baf8d406607aec236f9d937c2a395",
   "brings": {
-    "new_code": "23f2f0a32c2557f507502c122983886b8852bf8d095015c28cece7a4fa1ba133"
+    "new_code": "87136c9395bfc039e10388f7145e114d853baf8d406607aec236f9d937c2a395"
   },
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b827cd1fa996f6c52a90acbb34b5c59f9d238a23d4d725d80e7f3e054cbb9371",
+    "by_sha256": "71cf7392542c60d49fc785aea33edeef0dd965ddc5af441ebcf81a91959e12e5",
     "noticed": [
       1,
       3,
