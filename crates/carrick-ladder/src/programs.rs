@@ -38,6 +38,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Getrandom,
     Call::ArchPrctl,
     Call::Prctl,
+    Call::Futex,
     Call::RtSigaction,
     Call::RtSigprocmask,
     Call::RtSigpending,
@@ -333,6 +334,7 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("dumpable"),
     linux("getppid"),
+    linux("futex_wake"),
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
@@ -733,6 +735,7 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("dumpable")
     },
     Case::plain("getppid"),
+    Case::plain("futex_wake"),
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),

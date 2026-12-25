@@ -516,6 +516,7 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::SetTidAddress
         | Call::SetRobustList
         | Call::GetRobustList
+        | Call::Futex
         | Call::Rseq
         | Call::Prlimit64
         | Call::Getrandom
@@ -544,7 +545,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 57] = [
+const AFTER: [(&str, &[End]); 58] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -596,6 +597,7 @@ const AFTER: [(&str, &[End]); 57] = [
     ("subshell", &[exits(0), exits(1)]),
     // They say how each child has ended, or what a call has answered, and go on.
     ("kill", &[exits(0), exits(1)]),
+    ("futex_wake", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
     ("openat", &[exits(0), exits(1)]),
     // They say how each child has ended, and go on. With an argument the last thing is always 5.

@@ -127,6 +127,7 @@ These work:
 | `tkill` | both | The same, for one thread. A process has only one |
 | `tgkill` | both | The same |
 | `sigaltstack` | both | It remembers the stack, and gives it back. No handler runs on it yet |
+| `futex` | both | Only `FUTEX_WAKE`, with `FUTEX_PRIVATE_FLAG` or without. It answers 0, because nobody can wait yet. Any other operation is ENOSYS, and counted as unknown. The C library wakes others in programs with one thread too, and ends the program if it hears ENOSYS |
 | `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
 | `get_robust_list` | both | About the caller only. ENOSYS for any other process |
 | `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
@@ -348,6 +349,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **Alignment checks on x86-64** | A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address |
 | **What a program can ask about its start** | The auxiliary vector has no `AT_MINSIGSTKSZ`, nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2` |
 | **`poll` on an output that nobody reads** | If it's full, `poll` says that it can be written. Linux doesn't. Both say `POLLERR`, and no `write` waits |
+| **A wake where nobody can write** | `FUTEX_WAKE` without `FUTEX_PRIVATE_FLAG` answers 0 in a page of the program's own memory that it can only read. Linux 6.12 says EFAULT. Nobody can have a lock there |
 | **An answer that is half in a bad address** | `wait4` with its status, and `get_robust_list` with the length, answer EFAULT and may have written the first bytes. Linux leaves them alone ([#4721](https://github.com/carrick-sh/carrick/issues/4721)) |
 | **`getrandom` into a bad address on arm64** | The program gets every byte before the bad address. Linux may stop a few bytes earlier |
 | **All files are on one file system** | `stat` says the same device for each of them, and nothing can be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only |

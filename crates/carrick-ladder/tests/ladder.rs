@@ -593,6 +593,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
+        | Call::Futex
         | Call::Rseq
         | Call::Prlimit64
         | Call::Getrandom

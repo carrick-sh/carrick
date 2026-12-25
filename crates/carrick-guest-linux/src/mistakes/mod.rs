@@ -8,6 +8,7 @@ mod exec;
 mod family;
 mod files;
 mod folders;
+mod futex;
 mod launch;
 mod linux;
 mod load;
@@ -31,6 +32,7 @@ carrick_wire::mistakes_of!(
     family,
     files,
     folders,
+    futex,
     launch,
     linux,
     load,
