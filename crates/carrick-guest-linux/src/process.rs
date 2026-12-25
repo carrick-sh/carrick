@@ -8,7 +8,8 @@ use crate::{
     arguments,
     family::{Belongs, Got, Member, NoChild, NotNow, Stays, Wants},
     linux::{Early, LinuxThread},
-    memory, signal,
+    memory,
+    signal::{self, Cut, waits},
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -68,7 +69,7 @@ fn no_child<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NoChild) -> Ea
     match why {
         NoChild::NoMemory => NoMemory.into(),
         NoChild::NoNumber => Errno::EAGAIN.into(),
-        NoChild::Signal => signal::ends_it(cx, me),
+        NoChild::Signal => signal::comes_first(cx, me),
     }
 }
 
@@ -212,7 +213,7 @@ where
     let done = member.commit(&mut cx.at, ready, child);
     let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
-        NotNow::Signal => signal::ends_it(cx, me),
+        NotNow::Signal => signal::comes_first(cx, me),
     })?;
     #[cfg(carrick_planted)]
     if let Some(place) = place {
@@ -271,11 +272,14 @@ fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result
     if wrong!(WaitTakesMemory) {
         carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
     }
-    let got = me.process.family.member.waits(&mut cx.at, &cx.me, wants);
+    let member = &me.process.family.member;
+    let got = waits(cx, me, Cut::Restarts, |cx| {
+        Ok(member.waits(&mut cx.at, &cx.me, wants)?)
+    });
     if got.is_ok() && wrong!(AWaitForgetsTheSignal) {
         cx.me.word().take_attention();
     }
-    got.map_err(|why| signal::ended(cx, me, why))
+    got
 }
 arguments! {
     pub(crate) struct WaitidArgs {

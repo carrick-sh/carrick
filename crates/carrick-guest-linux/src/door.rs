@@ -41,6 +41,12 @@ where
             Errno::ENOSYS.into()
         }
         Err(Early::Dying) => return,
+        Err(Early::Again) => {
+            if !wrong!(ACallIsntMadeAgain) {
+                cx.regs().again()
+            }
+            return;
+        }
     };
     S::notes(Noted::Answered);
     cx.regs().answer(answer)

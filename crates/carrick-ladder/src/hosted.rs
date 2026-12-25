@@ -91,6 +91,9 @@ impl LinuxRegs for FakeRegs {
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register()
     }
+    fn again(&mut self) {
+        self.pc = self.pc.wrapping_sub(Step::LEN)
+    }
     fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
         if let Some(top) = stack.top() {
             self.sp = top

@@ -79,6 +79,9 @@ impl LinuxRegs for FakeRegs {
         self.call[0] = a.register();
         ANSWERS.lock().unwrap().push(a.register().cast_signed())
     }
+    fn again(&mut self) {
+        self.pc = self.pc.wrapping_sub(Step::LEN)
+    }
     fn moves_to(&mut self, _: ChildStack) -> Result<(), Errno> {
         unreachable!("no program here forks")
     }

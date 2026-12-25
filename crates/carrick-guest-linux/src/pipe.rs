@@ -24,7 +24,8 @@ use crate::{
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
-    signal, write,
+    signal::{self, NotYet},
+    write,
 };
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, StreamEnd};
@@ -447,7 +448,7 @@ impl From<NoMemory> for PipeEnd {
 }
 impl PipeEnd {
     /// What the call answers. If the program has no memory for its own buffer, this ends it.
-    pub(crate) fn early<S: Sys>(self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
+    pub(crate) fn early<S: Sys>(self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> NotYet {
         match self {
             PipeEnd::Refused(why) => why.into(),
             PipeEnd::Ended(why) => write::early(cx, me, why),
@@ -606,15 +607,11 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 /// `F_GETPIPE_SZ` in fcntl(2). Both ends say the same.
-pub(crate) fn size<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    file: &OpenFile<S>,
-) -> Result<PipeSize, Early> {
+pub(crate) fn size<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> Result<PipeSize, Early> {
     let pipe = pipe_of(file)?;
     let size = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.size;
     let size = pipe.turn.with(&mut cx.at, &cx.me, Until::default(), size);
-    size.map_err(|why| PipeEnd::from(why).early(cx, me))
+    size.map_err(|why| NotYet::from(why).without_a_signal())
 }
 /// `F_SETPIPE_SZ`. Linux 7.0 (x86-64) says EBADF before it looks at the size, and what is in the pipe counts in whole pages. If
 /// the pipe grows, a writer that sleeps goes on.
@@ -634,7 +631,8 @@ pub(crate) fn set_size<S: Sys>(
         now.moves_into(ring)?;
         Ok(Turn::Ends(Rest::Nothing))
     });
-    turn.map(|_| size).map_err(|why| why.early(cx, me))
+    turn.map(|_| size)
+        .map_err(|why| why.early(cx, me).without_a_signal())
 }
 fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&Pipe<S>, Early> {
     match file.what() {
