@@ -1065,29 +1065,35 @@ impl Board {
         for (id, job) in &now.jobs {
             all.push(format!("program {id}: {:?}", job.state));
         }
-        let to = |to: &To| match to {
-            To::Memory(_) => "memory",
-            To::Thread(Way::Pipe(..)) => "a pipe",
-            To::Thread(Way::Lent(..)) => "a file of this process",
-            To::Program(_) => "the program itself",
+        let place = |to: &To| match to {
+            To::Memory(_) => "to memory",
+            To::Thread(Way::Pipe(..)) => "to a pipe",
+            To::Thread(Way::Lent(..)) => "to a file of this process",
+            To::Program(input) => input.from.is_from(),
         };
         for (id, sink) in &now.offers {
-            let (job, to) = (sink.job.0, to(&sink.to));
+            let (job, place) = (sink.job.0, place(&sink.to));
             let what = match sink.to {
                 To::Program(_) => "input",
                 To::Memory(_) | To::Thread(_) => "output",
             };
             all.push(format!(
-                "{what} {id} of program {job}, to {to}: the kernel hasn't opened it"
+                "{what} {id} of program {job}, {place}: the kernel hasn't opened it"
             ))
         }
         for (id, sink) in &now.streams {
-            let (job, to, sending) = (sink.job.0, to(&sink.to), sink.sending);
+            let (job, place, sending) = (sink.job.0, place(&sink.to), sink.sending);
             if let To::Program(input) = &sink.to {
                 let waits = if input.out.load(Relaxed) {
                     ", and the kernel waits for bytes"
                 } else {
                     ""
+                };
+                // A `Close` waits for them too.
+                let in_hand = match input.busy {
+                    0 => String::new(),
+                    1 => ", and a thread has a request in hand".to_owned(),
+                    busy => format!(", and {busy} threads have a request in hand"),
                 };
                 let closing = match &input.closing {
                     Some((after, _)) => {
@@ -1099,7 +1105,7 @@ impl Board {
                     None => String::new(),
                 };
                 all.push(format!(
-                    "stream {id} of program {job}, to {to}: open{waits}{closing}"
+                    "stream {id} of program {job}, {place}: open{waits}{in_hand}{closing}"
                 ));
                 continue;
             }
@@ -1109,7 +1115,7 @@ impl Board {
                 ""
             };
             all.push(format!(
-                "stream {id} of program {job}, to {to}: open, and {sending} pieces are being written{closing}"
+                "stream {id} of program {job}, {place}: open, and {sending} pieces are being written{closing}"
             ))
         }
         let asks = if now.asking.is_some() {
@@ -1810,6 +1816,10 @@ mod tests {
             is_open(&board),
             "the `Close` has its answer, and the `Recv` hasn't"
         );
+        let stands = board.stands().join("\n");
+        let why = "from a file of this process: open, and a thread has a request in hand, \
+                   and the kernel wants to close it after 2 requests, of which 2 have come";
+        assert!(stands.contains(why), "nobody says {why:?}: {stands}");
         drop(held);
         assert!(ends.hears());
         assert_eq!(kernel.hears(), (1, 0, CLOSED));

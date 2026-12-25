@@ -1100,11 +1100,11 @@ fn whoever_gives_up_hears_how_an_input_stands() {
         for (script, part) in [
             (
                 script(),
-                "input 1 of program 1, to the program itself: the kernel hasn't opened it",
+                "input 1 of program 1, from a pipe: the kernel hasn't opened it",
             ),
             (
                 asks.ring(),
-                "stream 4 of program 1, to the program itself: open, and the kernel waits for bytes, \
+                "stream 4 of program 1, from a pipe: open, and the kernel waits for bytes, \
                  and the kernel wants to close it after 3 requests, of which 2 have come",
             ),
         ] {

@@ -27,6 +27,14 @@ impl Source {
     pub fn bytes(all: Vec<u8>) -> Source {
         Source::Bytes(Mutex::new(Rest { all, gone: 0 }))
     }
+    /// For people who ask what a program waits for.
+    pub fn is_from(&self) -> &'static str {
+        match self {
+            Source::Bytes(_) => "from memory",
+            Source::Pipe(..) => "from a pipe",
+            Source::Lent(..) => "from a file of this process",
+        }
+    }
     /// The kernel has one of these out at a time.
     pub fn recv(&self, room: Room) {
         match self {
