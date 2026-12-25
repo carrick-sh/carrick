@@ -42,7 +42,7 @@ fn each_has_the_others_words(cpus: u32) {
     all.waits_for_nobody();
     all.ends();
     let mut one = OneByOne::on(linux_with(cpus));
-    assert_eq!(one.gaps_of(&all, begins), 0, "nothing here is unwritten");
+    assert_eq!(one.gaps_of(&all, begins), Gaps::NONE, "nothing here is unwritten");
     stop(one.host)
 }
 /// The child is held at a place, and everybody else does what they can meanwhile. The parent can do nothing.

@@ -1152,7 +1152,7 @@ mod tests {
                 board.report(job, News::Loaded).expect("it was launched");
                 board.report(job, over).expect("it was loaded");
                 assert_eq!(board.sizes(), [0, 0, 1]);
-                board.close(StreamId(9)).expect("it is open");
+                board.close(StreamId(9), 1).expect("it is open");
                 assert_eq!(board.sizes(), [0, 0, 0]);
             }
             machine.shutdown(Duration::ZERO).expect("it stops");

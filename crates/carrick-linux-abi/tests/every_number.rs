@@ -94,6 +94,13 @@ mod libcs {
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
             SYS_DUP3 SYS_dup3, SYS_PIPE2 SYS_pipe2, SYS_PRLIMIT64 SYS_prlimit64,
             SYS_GETRANDOM SYS_getrandom, SYS_RSEQ SYS_rseq, SYS_CLOSE_RANGE SYS_close_range,
+            SYS_CLOCK_GETRES SYS_clock_getres, SYS_CLOCK_GETTIME SYS_clock_gettime,
+            SYS_FACCESSAT SYS_faccessat, SYS_FACCESSAT2 SYS_faccessat2, SYS_FADVISE64 SYS_fadvise64,
+            SYS_GETDENTS64 SYS_getdents64, SYS_GETEGID SYS_getegid, SYS_GETEUID SYS_geteuid, SYS_GETGID SYS_getgid,
+            SYS_GETUID SYS_getuid, SYS_IOCTL SYS_ioctl, SYS_MADVISE SYS_madvise, SYS_MREMAP SYS_mremap,
+            SYS_NEWFSTATAT SYS_newfstatat,
+            SYS_SCHED_GETAFFINITY SYS_sched_getaffinity, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
+            SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo,
         };
         // On arm64 the crate hasn't got these either.
         #[cfg(target_arch = "aarch64")]
@@ -102,6 +109,7 @@ mod libcs {
         let more = same! { host:
             SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork, SYS_VFORK SYS_vfork,
             SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp,
+            SYS_STAT SYS_stat, SYS_LSTAT SYS_lstat, SYS_ACCESS SYS_access,
         };
         let all = [&both[..], &more[..]].concat();
         for (name, ours, theirs) in &all {
