@@ -58,6 +58,8 @@ pub const UNHEARD: &[Unheard] = &[
     until_5("epoll-signals"),
     until_5("fork_signals-often"),
     until_5("futex-pi-signals"),
+    until_5("nanosleep-signals"),
+    until_5("nanosleep-stopped"),
     until_5("poll-signals"),
     until_5("rt_sigaction-handler"),
     until_5("rt_sigtimedwait-sleeps"),
