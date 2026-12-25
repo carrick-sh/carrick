@@ -9,7 +9,7 @@ use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Keep, Killed, Law, Level, Locked,
     MembersL, ObjectL, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
+use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
@@ -68,6 +68,12 @@ impl<S: Sys> Copied<S> {
 }
 impl<S: Sys> Pooled for Copied<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// A new program finds the state that its CPU has after a reset. A function of its own, because everything that a thread ever does
+/// is on top of its caller, and the state would stay there (STACK).
+#[inline(never)]
+fn fresh_extra<A: Arch>() {
+    A::load_extra(&Default::default())
 }
 /// Here until the thread begins.
 struct NotYet<S: Sys>(Option<Begin<S>>);
@@ -274,6 +280,10 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
+    ///
+    /// Never a part of its caller. The state is large, and the caller would keep the room for it until it's done. `execve` goes
+    /// very deep after this (STACK).
+    #[inline(never)]
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
         let mut extra = Default::default();
         S::A::save_extra(&mut extra);
@@ -342,7 +352,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             drop(payload)
         }
         if !wrong!(NewProgramSeesOldVectors) {
-            S::A::load_extra(&Default::default())
+            fresh_extra::<S::A>()
         }
         let process = self.process();
         process.has_loaded(&mut self.at, loaded).is_ok()
@@ -443,7 +453,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(TouchError::NoMemory) => {
                         // Only a test wants that. Somebody else ends the process just before this thread can.
-                        while self.thread.errand.is_late() && self.breathe().is_ok() {}
+                        while self.thread.errand.is_late(Stumble::NoMemory)
+                            && self.breathe().is_ok()
+                        {}
                         let process = &self.program.process;
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);
