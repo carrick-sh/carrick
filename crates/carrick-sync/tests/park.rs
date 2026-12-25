@@ -49,6 +49,12 @@ impl AtomU64 for Slow {
         }
         was
     }
+    fn set_bits(&self, bits: u64, o: Ordering) {
+        self.0.fetch_or(bits, o);
+    }
+    fn clear_bits(&self, bits: u64, o: Ordering) {
+        self.0.fetch_and(!bits, o);
+    }
 }
 struct Lock;
 impl RawLock for Lock {

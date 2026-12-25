@@ -5,6 +5,7 @@
 )]
 use crate::{
     NoMemory, Sys,
+    frames::on_its_way,
     heap::Size,
     live::{Links, List, Live},
 };
@@ -222,7 +223,12 @@ impl Common {
                 }
                 // SAFETY: `push` doesn't sleep. The object is on no list of errands, because it was still in
                 // use, and it stays until its errand has run.
-                unsafe { S::drain_list(|list| list.push(errand)) }
+                unsafe {
+                    if wrong!(OnlyFramesAreOnTheirWay) {
+                        return S::drain_list(|list| list.push(errand));
+                    }
+                    on_its_way::<S>(errand)
+                }
             },
             live: AtomicUsize::new(0),
         }

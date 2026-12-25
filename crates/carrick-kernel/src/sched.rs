@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
-    OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
+    AlarmIs, At, Clock, CpuL, Current, Drain, DrainList, Keep, Law, Level, Locked, MaySleep,
+    MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, check, must, stop, stumbling,
@@ -169,6 +169,25 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Space<Self>>) -> R) -> Option<R> {
+        let seat = Desk::<A>::here().seat.get()?;
+        // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
+        let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+        // SAFETY: only the thread changes it, and its count on the space stays as long as it's there.
+        let space = unsafe { thread.space.load(Relaxed).as_ref() };
+        check(
+            !space.is_some_and(Space::is_ending),
+            "PAGE: a program that ends for want of memory asks for more",
+        );
+        let or_ends = space.filter(|_| thread.has_fault.load(Relaxed) != 0);
+        thread.wants_memory.store(1, Relaxed);
+        // SAFETY: its own word.
+        let done = f(&unsafe { Current::new(thread.word()) }, or_ends);
+        if !wrong!(MemoryStaysInFront) {
+            thread.wants_memory.store(0, Relaxed);
+        }
+        Some(done)
     }
     fn is_about(what: Doing) {
         if cfg!(carrick_planted)
@@ -1005,6 +1024,7 @@ impl<A: Arch> Desk<A> {
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
             let first = self.cpu.catch_up(at);
+            self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.
                 if wrong!(WhoGoesOnForgetsTheOthers) {
@@ -1145,6 +1165,10 @@ impl<A: Arch> Desk<A> {
             unsafe { self.cpu.enter(space) }
         } else if wrong!(TheKernelsOwnThreadGivesItBack) {
             drop(self.cpu.space.take())
+        } else if !wrong!(TheKernelsOwnThreadKeepsASpace) {
+            // Its program may end elsewhere meanwhile. The memory would stay with this CPU then, on no list, and nobody would
+            // wait for it.
+            self.cpu.leave_space();
         }
         trace::<Real<A>>(Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.
