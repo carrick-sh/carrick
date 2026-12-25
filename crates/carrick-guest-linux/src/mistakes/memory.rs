@@ -52,6 +52,8 @@ carrick_wire::mistakes! {
     /// What is only open for writing can be mapped, and then read.
     AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// A process that has all the addresses that it may have hears of that, although the file is what is wrong.
+    TheLimitsComeBeforeTheFile => ["carrick-guest-linux memory::tests::a_limit_comes_after_a_files_mistakes" says "anywhere, and at a place"];
     /// Somebody who may never write to a shared file hears that there is no memory.
     ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
     /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.

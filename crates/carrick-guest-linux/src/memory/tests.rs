@@ -12,7 +12,7 @@ use carrick_ladder::{
     hosted::{ROOM, Slow, launch_linux_in, stop},
 };
 use carrick_linux_abi::{Errno, x86_64::*};
-use carrick_wire::{End, How, News};
+use carrick_wire::{End, How, News, bytes_of};
 use std::vec::Vec;
 
 const P: u32 = PAGE as u32;
@@ -147,6 +147,59 @@ fn a_mistake_with_a_file_is_linuxs() {
     })
 }
 
+/// A process has as many addresses as it may have. It still hears first what is wrong with a file, and of the limit only if nothing is.
+/// Whatever was at a fixed place stays.
+#[test]
+fn a_limit_comes_after_a_files_mistakes() {
+    const RLIMIT_AS: u32 = 9;
+    const FOLDER: u32 = 4;
+    alone(
+        "memory::tests::a_limit_comes_after_a_files_mistakes",
+        || {
+            let mut texts = Texts::default();
+            let (file, folder) = (texts.at("/numbers"), texts.at("/folder"));
+            texts.0.resize(64, 0);
+            let one_page = DATA + 64;
+            texts.0.extend([PAGE as u64; 2].iter().flat_map(bytes_of));
+            let steps = [
+                call(SYS_OPEN, [file, 0]),
+                call(SYS_OPEN, [folder, 0]),
+                maps(FREE, P, READ, PRIVATE | FIXED, FILE, 1),
+                call(SYS_PRLIMIT64, [0, RLIMIT_AS, one_page, 0]),
+            ];
+            let all = [
+                (WRITE, SHARED, FILE, 0, Errno::EACCES),
+                (WRITE, SHARED, FOLDER, 0, Errno::EACCES),
+                (READ, PRIVATE, FOLDER, 0, Errno::ENODEV),
+                (READ, PRIVATE, NULL, 0, Errno::ENODEV),
+                (READ, SHARED, NULL_TO_WRITE, 0, Errno::EACCES),
+                (READ, 0, FILE, 0, Errno::EINVAL),
+                (READ, PRIVATE, FILE, -2, Errno::EOVERFLOW),
+                (READ, PRIVATE, FILE, 0, Errno::ENOMEM),
+                (READ, SHARED, FILE, 0, Errno::ENOMEM),
+            ];
+            let calls = all.iter().flat_map(|&(rights, flags, fd, from, _)| {
+                [(0, flags), (FREE, flags | FIXED)]
+                    .map(|(at, flags)| maps(at, P, rights, flags, fd, from))
+            });
+            let still_there = call(SYS_WRITE, [OUT, FREE, 8]);
+            let steps: Vec<_> = steps
+                .into_iter()
+                .chain(calls)
+                .chain([still_there])
+                .collect();
+            let mut host = boot_on(1);
+            let payload = program(&steps, &texts.0);
+            let (out, answers) = runs_in(&mut host, numbers(1280), 1, &payload);
+            assert_eq!(answers[..4], [3, 4, i64::from(FREE), 0], "before the calls");
+            for (one, both) in all.iter().zip(answers[4..].chunks(2)) {
+                assert_eq!(both, [no(one.4); 2], "anywhere, and at a place: {one:?}")
+            }
+            assert_eq!(words(&out), [512], "what was there stays");
+            stop(host)
+        },
+    )
+}
 /// The kernel copies to and from a file's pages for the program. It goes the same way as the program itself: a page is copied
 /// before anybody writes there, and nothing is behind the last one. The file stays as it is, and it stays when it's closed.
 #[test]

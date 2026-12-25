@@ -527,6 +527,19 @@ impl<S: Sys> Wanted<S> {
         })
     }
 }
+/// What a new mapping shows of its file, if it has one.
+fn source_of<S: Sys, C: Cpu>(
+    file: Option<Wanted<S>>,
+    (flags, kind): (MapFlags<C>, MapKind),
+    rights: Option<Rights>,
+    first: PageNr,
+) -> Result<Option<Source<S>>, Denied> {
+    match file {
+        Some(file) => file.source((flags, kind), rights, first).map(Some),
+        None if flags.is_special() || kind == MapKind::Droppable => Err(Early::Unwritten.into()),
+        None => Ok(None),
+    }
+}
 /// Memory that programs share: whoever is forked after this, and whoever forked them.
 ///
 /// There has to be enough for all of it at once, whatever its rights are, and what it takes the place of doesn't count *(asked
@@ -625,13 +638,13 @@ where
         }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
-        let source = match file {
-            Some(file) => Some(file.source((flags, kind), rights, PageNr(offset.0.0 as u64))?),
-            None if flags.is_special() || kind == MapKind::Droppable => {
-                return Err(Early::Unwritten.into());
-            }
-            None => None,
-        };
+        let nothing_is_promised = Promise::NotYet.into();
+        if wrong!(TheLimitsComeBeforeTheFile)
+            && !may_map(all, at, who, most, range, rights, nothing_is_promised)
+        {
+            return Err(Errno::ENOMEM.into());
+        }
+        let source = source_of(file, (flags, kind), rights, PageNr(offset.0.0 as u64))?;
         let promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
