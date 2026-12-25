@@ -49,7 +49,7 @@ pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
 /// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
-pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork"];
+pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork", "mmap"];
 
 /// The cases to which Linux says something else on arm64 than on x86-64. Five ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
@@ -130,6 +130,7 @@ const SLICE_3: Early = Early {
         three("mapfixed"),
         three("mapfixedfork"),
         three("mmaptrimprotect"),
+        linux("mmap"),
         three("mmapv8align"),
         linux("moves"),
         linux("mprotect"),
@@ -187,6 +188,12 @@ const SLICE_3: Early = Early {
         Case::plain("mapfixed"),
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
+        Case::plain("mmap"),
+        Case {
+            name: "mmap-descriptors",
+            args: &["descriptors"],
+            ..Case::plain("mmap")
+        },
         Case::plain("mmapv8align"),
         Case::plain("moves"),
         Case {

@@ -1,0 +1,35 @@
+{
+  "program": "mmap",
+  "arch": "x86_64",
+  "program_sha256": "154ca31f17bd8fdc0f542fcc23605f2c15d5406b277cc0527744163d059879ad",
+  "args": [
+    "descriptors"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 649,
+  "stdout_sha256": "4645697f207ae14942aa7cb1a5b68e933982b6699ccb4ecbf7def5a2cb10159b",
+  "stdout": "to read:\n  a file 0\n  a file that is only named -9\n  a folder -19\n  a pipe's end to read -19\n  a pipe's end to write -13\n  nothing -9\nshared, and to write:\n  a file that is open to read -13\n  a folder -13\n  a pipe's end to read -13\n  a pipe's end to write -13\na file that is open to read:\n  to write, and its own 0\n  shared, and to read 0\n  and then to write -13\n  written to its own: 119\n  the file has 127\noffsets:\n  behind the end of a file 0\n  what is there: -\n  inside a page of a file -22\n  inside a page of nothing -22\n  the last page that a file could have 0\n  one behind that -75\n  the last page of all, of a pipe -19\n  one behind that -75\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}
