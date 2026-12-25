@@ -103,6 +103,12 @@ impl<S: Sys> Requests<S> {
         let asked = |commands: &mut Commands| matches!(commands, Commands::Asked);
         self.commands.with(at, |commands, _| asked(commands)) && self.no_other_is_out(at)
     }
+    pub(crate) fn why(&self, at: &mut At<'_, Drain>) -> u64 {
+        let commands = self.commands.with(at, |c, _| match c { Commands::Unasked(_) => 1u64, Commands::Asked => 2, Commands::Come(..) => 3 });
+        let reports = self.reports.with(at, |r, _| u64::from(r.is_here()));
+        let ids = self.ids.with(at, |ids, _| ids.0.iter().map(|w| u64::from(w.count_ones())).sum::<u64>());
+        commands | reports << 4 | ids << 8
+    }
     fn no_other_is_out(&self, at: &mut At<'_, Drain>) -> bool {
         let reports = self.reports.with(at, |reports, _| reports.is_here());
         let none = |ids: &mut Ids| ids.0.iter().all(|word| *word == 0);

@@ -275,6 +275,10 @@ impl<S: Sys> Kernel<S> {
     }
     /// Has everything gone that any program ever had? Then the control thread is alone, and waits for its next command.
     /// For when every CPU is idle.
+    pub(crate) fn why(&self, at: &mut At<'_, Drain>) -> u64 {
+        1 << 56 | (self.processes.live() as u64 & 0xff) | (self.containers.live() as u64 & 0xff) << 8 | (self.jobs.live() as u64 & 0xff) << 16
+            | (self.threads.live() as u64 & 0xff) << 24 | self.requests.why(at) << 32
+    }
     pub(crate) fn is_empty(&self, at: &mut At<'_, Drain>) -> bool {
         self.processes.live() + self.containers.live() + self.jobs.live() == 0
             && self.threads.live() == 1
