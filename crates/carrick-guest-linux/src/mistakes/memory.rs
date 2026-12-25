@@ -108,7 +108,11 @@ carrick_wire::mistakes! {
         "carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended",
         "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
     /// Its data becomes code. Only memory that is both at once is refused.
-    DataBecomesCode => ["carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    DataBecomesCode => [
+        "carrick-guest-linux memory::tests::a_file_brings_no_new_code" says "step 10: ",
+        "carrick-ladder programs_from_the_manuals" says "new_code: not as on Linux"];
+    /// It wants to write to code that a pipe shall bring, and hears that it gets no new code. A pipe brings nothing at all.
+    NewCodeComesBeforeTheFile => ["carrick-guest-linux memory::tests::a_file_brings_no_new_code" says "step 7: "];
     /// It becomes another program, and that one has a part that it can write to and run.
     ANewProgramBringsNewCode => ["carrick-ladder a_new_program_brings_no_new_code" says "how the new program ended"];
     /// A process gets no new code in the memory that it has, and that goes with its `execve`. The new program could be written and run, and

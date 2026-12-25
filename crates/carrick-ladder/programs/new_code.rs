@@ -27,6 +27,7 @@ const ALL: u64 = READ | WRITE | EXEC;
 const PROT_GROWSDOWN: u64 = 1 << 24;
 const PROT_GROWSUP: u64 = 1 << 25;
 
+const SHARED: u64 = 0x1;
 const PRIVATE: u64 = 0x2;
 const FIXED: u64 = 0x10;
 const ANONYMOUS: u64 = 0x20;
@@ -134,6 +135,7 @@ fn new_mappings() {
     );
     say(b"    a place inside a page ", map(1, ONE, ALL, OWN | FIXED));
     say(b"    a large page ", map(0, 2 << 20, ALL, OWN | HUGETLB));
+    say(b"    shared ", map(0, ONE, ALL, SHARED | ANONYMOUS));
     in_a_child(|| {
         limit(RLIMIT_MEMLOCK, ONE);
         say(
@@ -152,16 +154,6 @@ fn new_mappings() {
     say(b"    in its place ", map(there, ONE, ALL, OWN | FIXED));
     see(b"    it is still there: ", there, 1);
 }
-/// What a pipe has against a mapping comes first.
-fn others_memory() {
-    const SHARED: u64 = 1;
-    let pipe = Pipe::new().reader();
-    let of_a_pipe = call(MMAP, [0, ONE, ALL, PRIVATE, pipe.0, 0]);
-    say(b"a pipe has no pages, for all three ", of_a_pipe);
-    let shared = map(0, ONE, ALL, SHARED | ANONYMOUS);
-    say(b"memory that it shares, for all three ", shared);
-}
-
 fn other_rights(code: u64, data: u64, both: u64) {
     title(b"other rights for code that was there before");
     for (words, rights) in [
@@ -244,7 +236,6 @@ fn main(start: Start) {
             let [code, data, both] = [READ | EXEC, READ | WRITE, ALL].map(|may| pages(4, may));
             say(b"no new code from now on ", prctl([SET_MDWE, 1]));
             new_mappings();
-            others_memory();
             other_rights(code, data, both);
             holes(code, data);
             no_data();

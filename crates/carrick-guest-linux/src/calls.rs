@@ -34,8 +34,8 @@ use std::{sync::Mutex, vec, vec::Vec};
 /// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
-/// A step has room for two numbers, and a call has up to six arguments. So each number is two of them, and the fifth is
-/// how long a set of signals is, which only `ppoll` looks at. What the first two have above their lower half is with the
+/// A step has room for two numbers, and a call has up to six arguments. So each number is two of them. The fifth is 0, but `ppoll`
+/// hears there how long a set of signals is. What the first two have above their lower half is with the
 /// call's number: see [`far`]. Only `mmap` has six: see [`maps`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
@@ -57,13 +57,17 @@ impl LinuxRegs for FakeRegs {
             above(47) | one >> 32,
             half(two),
             two >> 32,
-            8,
+            0,
             0,
         ];
-        if low_half(n) == SYS_MMAP {
-            let pages = i64::from((two >> 16) as i16);
-            args[4] = two >> 8 & 0xff;
-            args[5] = (pages * PAGE as i64).cast_unsigned()
+        match low_half(n) {
+            SYS_MMAP => {
+                let pages = i64::from((two >> 16) as i16);
+                args[4] = two >> 8 & 0xff;
+                args[5] = (pages * PAGE as i64).cast_unsigned()
+            }
+            SYS_PPOLL => args[4] = 8,
+            _ => {}
         }
         carrick_linux_abi::x86_64::call(half(n), args.map(Arg::new))
     }
@@ -594,11 +598,11 @@ fn another_operation_of_prctl_is_counted() {
             (call(SYS_PRCTL, [4, 0]), 0),
             (call(SYS_PRCTL, [3]), 0),
             (call(SYS_PRCTL, [4, 2]), no(Errno::EINVAL)),
-            // The flag that huge pages can have. Its fifth argument has to be 0, and it's an 8 for every call here.
-            (call(SYS_PRCTL, [41, 1, 2]), no(Errno::EINVAL)),
+            // The flag that huge pages can have. What is behind it has to be 0.
+            (call(SYS_PRCTL, [41, 1, 2, 1]), no(Errno::EINVAL)),
             // The same goes for new rights.
-            (call(SYS_PRCTL, [38, 1]), no(Errno::EINVAL)),
-            (call(SYS_PRCTL, [39]), no(Errno::EINVAL)),
+            (call(SYS_PRCTL, [38, 1, 1]), no(Errno::EINVAL)),
+            (call(SYS_PRCTL, [39, 1]), no(Errno::EINVAL)),
         ];
         let steps = [&others[..], &written.map(|(step, _)| step)].concat();
         let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));

@@ -692,9 +692,13 @@ where
         }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
+        let is_new_code = no_new_code && !is_old_code(rights, None);
+        if is_new_code && wrong!(NewCodeComesBeforeTheFile) {
+            return Err(Errno::EACCES.into());
+        }
         let source = file.map(|file| file.source((flags, kind), rights, PageNr(offset.0.0 as u64)));
         let source = source.transpose()?;
-        if no_new_code && !is_old_code(rights, None) {
+        if is_new_code {
             return Err(Errno::EACCES.into());
         }
         if source.is_none() && (flags.is_special() || kind == MapKind::Droppable) {
