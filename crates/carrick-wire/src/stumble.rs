@@ -53,7 +53,8 @@ pub enum Noted {
     NoPage,
     /// This thread's process was ended because there was no memory.
     Ended,
-    /// This thread's process was to be ended because there was no memory, and somebody else had ended it before.
+    /// This thread's process was to be ended because there was no memory for what the thread wanted, and somebody else had ended it
+    /// before.
     EndedBefore,
     /// This thread's call has answered that there is no memory, and that was so. A call may say ENOMEM about something else,
     /// and that is no note.
@@ -279,7 +280,7 @@ pub enum Spots {
     },
     /// There, once.
     At(Place),
-    /// There, once. If a page of the program is missing for that, its thread goes on only once somebody else has ended its process.
+    /// There, once. If that's a page fault, its thread goes on only once somebody else has ended its process. A call doesn't wait.
     Late(Place),
     /// There, and at every place that anybody comes to after that.
     From(Place),
@@ -645,8 +646,9 @@ mod build {
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {
-            let is_an_answer = matches!(what, Noted::Refused | Noted::Answered);
-            if is_an_answer && !self.lacked.load(Relaxed) {
+            // These are only about what it lacks, and not about anything that comes later.
+            let is_about_it = matches!(what, Noted::EndedBefore | Noted::Refused | Noted::Answered);
+            if is_about_it && !self.lacked.load(Relaxed) {
                 return;
             }
             if let Some(here) = stumbling() {

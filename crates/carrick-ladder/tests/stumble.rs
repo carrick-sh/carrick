@@ -1113,36 +1113,46 @@ fn memory_may_run_out_anywhere() {
 /// There is no memory for a page of a child, and before the child can end for that, its parent's signal has ended it. The parent
 /// can't tell. `carries` kills its last 400 children one after another at some moment, so that happens to them by chance too.
 ///
-/// Each of these children has a while before its signal comes, but a slow one may never get to its place.
+/// Once a child is at its place, it waits for the signal. But the signal may come before it's there, and then the run says nothing.
+/// So it's another child's turn, until each signal has come first once. The last children have the longest time.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_signal_may_come_before_the_end() {
+    const LAST: u32 = 409;
+    const TRIES: u32 = 40;
     carrick_bare::alone(LIMIT, || {
         let all = Program::all(|name| name == "carries");
         let [program] = &all[..] else {
             panic!("there is one `carries`")
         };
         let mut test = Stumbles::new(2);
-        let mut came_of_it = BTreeMap::new();
-        // SIGTERM ends the even ones, and SIGKILL the odd ones. The first thing that any of them does is a write to its stack.
-        for who in (300..=409).step_by(9) {
-            let place = Spots::Late(Place {
-                who,
-                errand: 1,
-                step: 0,
+        // These end the children by turns.
+        for (signal, last) in [("SIGKILL", LAST), ("SIGTERM", LAST - 1)] {
+            let mut late = 0;
+            // The first thing that a child does is a write to its stack.
+            let came_first = (0..TRIES).any(|n| {
+                let place = Spots::Late(Place {
+                    who: last - 2 * n,
+                    errand: 1,
+                    step: 0,
+                });
+                let budget = &mut Budget::of_one_in(1);
+                let came = test.stumble(program, Stumble::NoMemory, place, budget);
+                let came = came.unwrap_or_else(|why| panic!("{signal}: {why}"));
+                match came {
+                    Came::EndedBefore => true,
+                    Came::Missed => {
+                        late += 1;
+                        false
+                    }
+                    other => panic!("{signal} should have come first, and it was {other:?}"),
+                }
             });
-            let budget = &mut Budget::of_one_in(1);
-            let came = test.stumble(program, Stumble::NoMemory, place, budget);
-            let came = came.unwrap_or_else(|why| panic!("thread {who}: {why}"));
-            *came_of_it.entry((came, who % 2)).or_insert(0) += 1
-        }
-        println!("{came_of_it:?}");
-        for (signal, odd) in [("SIGTERM", 0), ("SIGKILL", 1)] {
-            let has_come = came_of_it.contains_key(&(Came::EndedBefore, odd));
-            assert!(has_come, "{signal} never came first: {came_of_it:?}")
+            assert!(came_first, "{signal}: none of {TRIES} children was in time");
+            println!("{signal} came first, and {late} children were late for it")
         }
     })
 }

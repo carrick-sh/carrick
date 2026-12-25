@@ -33,6 +33,9 @@ carrick_wire::mistakes! {
     /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once, and finds some.
     NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere"
         says "nobody has said that this may come of it"];
+    /// Somebody else has ended the process first, and the kernel doesn't say that a want of memory came second.
+    NobodySaysItCameSecond => ["carrick-ladder a_signal_may_come_before_the_end"
+        says "nobody has said that this may come of it"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
