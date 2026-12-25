@@ -332,6 +332,7 @@ pub const MANUALS: &[Spec] = &[
     linux("getrandom"),
     linux("kill"),
     linux("mprotect"),
+    linux("openat"),
     linux("prlimit64"),
     linux("robust_list"),
     linux("rt_sigaction"),
@@ -889,6 +890,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("getrandom"),
     Case::plain("kill"),
     Case::plain("mprotect"),
+    Case::plain("openat"),
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",
