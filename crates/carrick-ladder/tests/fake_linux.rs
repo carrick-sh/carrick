@@ -1057,20 +1057,22 @@ fn a_bad_place_is_no_error() {
         assert_eq!(gaps_of(&all, begins), 0, "nothing here is unwritten")
     })
 }
-/// A child is killed before it has written its number: it's held on its way to the place until its parent waits for its end. It ends as
-/// any other, and never comes to its program. The place goes with it: the machine finds that nothing is left.
+/// A child is killed before it has written its number: it stands at the place when its parent sends the kill, and goes on only once
+/// that waits for its end. It ends as any other, and never comes to its program. The place goes with it: the machine finds that nothing
+/// is left.
 #[test]
 fn a_child_is_killed_before_it_knows_its_number() {
     let mut all = Family::new();
     let begins = all.here();
     all.forks_like_glibc(WRONG, 2, [0, GIVES]);
+    all.comes_to(SECOND);
     all.asks([KILL, 2, SIGKILL], ().into());
     all.waits_for_one_that(2, SIGKILL);
     all.waits_for_nobody();
     all.ends();
     alone("a_child_is_killed_before_it_knows_its_number", || {
         let mut one = OneByOne::on(linux_with(2));
-        let (end, unwritten) = one.goes_through(&all, begins, &[GIVES.into()]);
+        let (end, unwritten) = one.goes_through(&all, begins, &[SECOND, GIVES.into()]);
         assert_eq!(end, EXITED, "how the parent ended");
         assert_eq!(unwritten, 0, "nothing here is unwritten");
         stop(one.host)
