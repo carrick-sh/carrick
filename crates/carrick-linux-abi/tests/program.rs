@@ -402,7 +402,7 @@ fn the_first_interpreter_counts() {
     };
     let segments = [load(RX, P, AT + P, P, P), named(P, 9), named(P + 16, 5)];
     let file = program(AT + P, &segments, 1);
-    let program = parse(&file, OURS).ok().expect("a good one");
+    let program = parse(&file, OURS).expect("a good one");
     let there = program.interpreter().expect("no mistake");
     let there = there.map(|there| (there.from().0, there.len()));
     assert_eq!(there, Some((P, 9)), "where the name is");
