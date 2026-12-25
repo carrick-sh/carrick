@@ -1,0 +1,17 @@
+growsup_inside=-22
+gd_noguard_unmap=0
+gd_noguard_mprot=-12
+gd_noguard_hole_r=-11
+exec_st_4k=2
+exec_st_128k=2
+exec_st_1m=2
+brk_lim2_to3=0
+brk_lim2_to2=0
+brk_lim2_to1=1
+mprot_nopt_child_st=0
+mprot_nopt_parent_ok=1
+exec_data0_ret=-2
+exec_data0_old_ok=1
+xfer_read_none=-14
+xfer_write_none=-14
+stack_hole_ok=1

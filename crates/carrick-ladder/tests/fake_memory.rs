@@ -21,7 +21,7 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Map, MapError, Mapped, Mark, Memory,
     NewMapping, NoFork, NoMemory, Pool, Pooled, Ref, Sys, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
@@ -3989,4 +3989,189 @@ fn too_little_for_16_cpus() {
             cx.meet()
         })
     })
+}
+
+/// Review: `each` frames for each CPU, and `short` fewer than that in all.
+fn storm(name: &str, cpus: u32, each: usize, short: usize, rounds: u32, mixed: bool) {
+    alone(name, || {
+        static NONE: AtomicU32 = AtomicU32::new(0);
+        static WAITED: AtomicU32 = AtomicU32::new(0);
+        on(cpus, 16 << 20, 0, |cx| {
+            // It keeps the page of the heap.
+            let stays = mixed.then(|| Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room"));
+            cx.meet();
+            let mut hoard = vec![];
+            if cx.cpu.0 == 0 {
+                hoard = all_frames(cx);
+                let some = cpus as usize * each - short;
+                hoard.truncate(hoard.len() - some);
+                cx.drain();
+            }
+            cx.meet();
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (u64::from(cx.cpu.0) + 1).wrapping_mul(0x1234_5678_9ABC_DEF1);
+            let mut random = move |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 20) as usize % n
+            };
+            let mut has = vec![];
+            for round in 0..rounds {
+                while has.len() < each {
+                    match memory().frames.take(&mut cx.at) {
+                        Ok(frame) => has.push(frame),
+                        Err(NoMemory) => {
+                            NONE.fetch_add(1, Relaxed);
+                            assert!(short > 0, "CPU {} round {round}: no memory, and it has {}", cx.cpu.0, has.len());
+                            has.clear();
+                            break;
+                        }
+                    }
+                }
+                let keeps = random(each);
+                has.truncate(keeps);
+                if mixed && random(3) == 0 {
+                    drop(Bytes::<Fake>::new(&mut cx.at, &[1; 64]));
+                }
+                if mixed && random(5) == 0 {
+                    drop(Buffer::<Fake>::new(&mut cx.at, 3));
+                }
+                if random(4) == 0 {
+                    cx.drain()
+                }
+                WAITED.fetch_add(1, Relaxed);
+            }
+            drop(has);
+            drop(stays);
+            cx.drain();
+            cx.meet();
+            drop(hoard);
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                println!("{name}: {} rounds, {} without memory", WAITED.load(Relaxed), NONE.load(Relaxed));
+                nothing_is_out(cx, name)
+            }
+        })
+    })
+}
+#[test]
+fn review_enough_for_all_4() {
+    storm("review_enough_for_all_4", 4, 5, 0, 100_000, false)
+}
+#[test]
+fn review_one_each_8() {
+    storm("review_one_each_8", 8, 1, 0, 50_000, false)
+}
+#[test]
+fn review_enough_for_all_16() {
+    storm("review_enough_for_all_16", 16, 3, 0, 20_000, false)
+}
+#[test]
+fn review_too_few_4() {
+    storm("review_too_few_4", 4, 5, 3, 100_000, true)
+}
+#[test]
+fn review_too_few_16() {
+    storm("review_too_few_16", 16, 3, 20, 2_000, true)
+}
+
+/// CPU 1 finds no frame, and CPU 0 has one on its list. Before CPU 1 queues, CPU 0 gives that back, takes it again, and drops
+/// another one. So at each moment one frame is on its way back or free.
+#[test]
+fn review_gap() {
+    alone("review_gap", || {
+        static STEP: AtomicU32 = AtomicU32::new(0);
+        let until = |n| while STEP.load(Acquire) < n { std::thread::yield_now() };
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 0 {
+                let mut all = all_frames(cx);
+                drop(all.pop());
+                STEP.store(1, Release);
+                until(2);
+                cx.drain();
+                all.push(memory().frames.take(&mut cx.at).expect("it has just come back"));
+                drop(all.swap_remove(0));
+                STEP.store(3, Release);
+                until(4);
+                cx.drain();
+                cx.meet();
+                drop(all);
+                cx.drain();
+                cx.meet()
+            } else {
+                until(1);
+                let gap = || { STEP.store(2, Release); until(3) };
+                let begun = Cell::new(false);
+                let frame = OneEach::during(Place::Opens, gap, || {
+                    begun.set(true);
+                    // CPU 0 drains only once we sleep or have an answer.
+                    OneEach::during(Place::FallsAsleep, || STEP.store(4, Release), || memory().frames.take(&mut cx.at))
+                });
+                STEP.store(4, Release);
+                assert!(frame.is_ok(), "no memory, and a frame was on its way back all the time");
+                drop(frame);
+                cx.drain();
+                cx.meet();
+                cx.meet()
+            }
+        })
+    })
+}
+
+/// Review: each CPU has one piece of the heap, and there is one for each. No frame is free, and no other piece.
+fn piece_storm(name: &str, cpus: u32, rounds: u32) {
+    alone(name, || {
+        static NONE: AtomicU32 = AtomicU32::new(0);
+        on(cpus, 16 << 20, 0, |cx| {
+            let mut mine = Some(Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room"));
+            cx.meet();
+            let mut hoard = vec![];
+            let mut fill = vec![];
+            if cx.cpu.0 == 0 {
+                hoard = all_frames(cx);
+                while let Ok(piece) = Bytes::<Fake>::new(&mut cx.at, &[0; 64]) {
+                    fill.push(piece)
+                }
+                cx.drain();
+            }
+            cx.meet();
+            for _ in 0..rounds {
+                mine = None;
+                if cx.below(4) == 0 {
+                    cx.drain()
+                }
+                match Bytes::<Fake>::new(&mut cx.at, &[0; 64]) {
+                    Ok(piece) => mine = Some(piece),
+                    Err(_) => {
+                        NONE.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            drop(mine);
+            cx.drain();
+            cx.meet();
+            drop((hoard, fill));
+            cx.drain();
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, name);
+                let none = NONE.load(Relaxed);
+                assert_eq!(none, 0, "no memory, and a piece was free or on its way each time, of {}", rounds * cpus)
+            }
+            cx.meet()
+        })
+    })
+}
+#[test]
+fn review_pieces_2() {
+    piece_storm("review_pieces_2", 2, 100_000)
+}
+#[test]
+fn review_pieces_4() {
+    piece_storm("review_pieces_4", 4, 50_000)
+}
+#[test]
+fn review_pieces_16() {
+    piece_storm("review_pieces_16", 16, 5_000)
 }

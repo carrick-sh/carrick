@@ -1,0 +1,2 @@
+STEADY_FAIL iter=710 end=End { how: OutOfMemory, code: 0 } dt=2ms out= err=
+TWO_CONT with_oom=false steady=999/1000 fail=1 steady_ms(min/avg/max)=1/2/17 oom_c(ok/kill/err)=0/0/0 total_ms=2904 counts=(0,0,0)
