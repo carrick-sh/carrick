@@ -955,7 +955,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 - **No page is copied, and none is counted.** A page that a child has too stays shared, without the right to write.
 - **Several mappings in one call** *(version)* would be a loop of `relocate` inside one `change`. Nothing here rules it out.
 
-**How long a move takes, and a kill waits.** No hold of a spinlock is longer than 6,000 steps, and `random_moves_keep_every_byte` checks that (`STEPS_IN_ONE_HOLD`). But a kill waits for all of step 2. A program on one CPU of a Ryzen 7950X3D (4.2 GHz, KVM) has measured moves like these, the best of five:
+**How long a move takes, and a kill waits.** No hold of a spinlock is longer than 6,000 steps, and `random_moves_keep_every_byte` checks that (`STEPS_IN_ONE_HOLD`). But a kill waits for all of step 2. Others don't: it gives way after each 2 MiB, as every long change does (#4965), unless its program has been killed. A program on one CPU of a Ryzen 7950X3D (4.2 GHz, KVM) has measured moves like these, the best of five:
 
 | What moves | Linux 6.12, same place in 2 MiB | Linux, elsewhere | Here, same place | Here, elsewhere | Here with #4946, same place | and elsewhere |
 |---|---|---|---|---|---|---|
@@ -998,8 +998,11 @@ In this order. Nothing has changed after any of these answers. On Linux somethin
 /// The pages in `range` go, and what is mapped stays, as touched as it was. The next touch finds what the mapping begins with. Holes
 /// don't matter. Without memory nothing has changed.
 pub fn forget(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: VaRange) -> Result<(), MapError>;
-/// As before, but `goes` says of each mapping whether the copy has it too.
-pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn(&Part) -> bool) -> Result<Ref<Space<S>>, NoFork>;
+/// As before, but `goes` says of each mapping whether the copy has it too, or that there may not be memory for it once more.
+pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl FnMut(&Part) -> Goes) -> Result<Ref<Space<S>>, NoFork>;
+/// Goes from mapping to mapping, as far as each lies in `range`, until `does` says that it's enough. It may change the one that it hears
+/// of. The others have a turn in between, and a kill ends it.
+pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: VaRange, does: impl FnMut(&mut Self, &mut At<'_, ChangeL>, &Part) -> Result<ControlFlow<()>, MapError>) -> Result<(), MapError>;
 ```
 
 **`forget` is `unmap` without the mappings.** It takes the lists that it needs before anything changes, as `Becomes::Empty` does, which `mremap` uses for its new place. A forgotten page has to go in any case, because the mapping still reaches it, while `unmap` may leave it in a list that a child has too. So without memory for a list it's EAGAIN. No mapping is cut, so the list of mappings needs no memory. The pieces, the flushes and the time to hear a kill are those of `unmap`.
@@ -1011,7 +1014,7 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 **`DONTFORK` is a bit in Linux's `Mark`.** So neighbours with and without it stay apart, a moved or longer mapping has it too, and `DOFORK` joins them again, all as on Linux *(asked)*. `madvise` sets it with `protect`, giving the rights that are there. So no entry changes, and nobody flushes *(code)*. `duplicate` asks `goes` about each mapping, so the neutral side doesn't learn what the bit means. What else follows:
 
 - *A block that no mapping of the child reaches doesn't come along,* or the child would keep its memory in use. In a block that has both kinds, the parent's page stays in the list. No mapping of the child reaches it, and whatever comes there later begins empty. `map` and `extend` see to that already, because a heap that has shrunk can leave such pages too.
-- *Such a mapping promises nothing for the child.* `can_be_promised_twice` leaves it out.
+- *Such a mapping promises nothing for the child.* `goes_to_a_child` answers for each mapping, in the one round that the fork makes anyway: it goes along (`Goes::Too`), it stays (`Goes::StaysHere`), or more would be promised than there is (`Goes::NoMemory`).
 - *The parent copies such a page at its next write, if it's in a block that the child has.* Linux doesn't. No program sees it unless a device writes to that memory, and there is none.
 
 **The order** *(records and asked)*:
@@ -1078,7 +1081,8 @@ pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn
 | Which advice there is, and that only the low half of the number counts | `what_the_advice_of_madvise_says` | `AnyAdviceWillDo`, `AdviceHasTwoHalves` |
 | The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `cases_that_run_already` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
 | What is behind the last page of a program's addresses is a hole too | `cases_that_run_already` with `advice` | `NobodyHearsOfTheEnd` |
-| A kill between two mappings ends `madvise` | none yet: nothing can hold it there. Once #4965 is in, it can give way at `Sys::pauses`, and a test holds it at that place. This belongs to the merge of the two | none yet |
+| A kill between two mappings ends `madvise`, and those behind it stay as they were. It gives way after 64 of them. `Mappings::each_in` does both for whoever changes one mapping after another, and the test kills it in such a pause | `a_kill_in_a_pause_ends_a_long_change`, `a_long_change_gives_way_after_each_two_mib`, `a_kill_ends_a_long_change`, `a_long_change_gives_way` | `AWalkIsDeaf`, `AWalkKeepsItsCpu` |
+| A move gives way after 2 MiB, while it gets its lists, while the pages move, and while it gives up. A kill in the first of these leaves everything where it was, and in the second it goes on to its end | the same four, `a_kill_in_a_pause_doesnt_halve_a_move`, `a_long_move_that_gives_up_gives_way` | `AMoveGetsReadyInOneGo`, `AMoveKeepsItsCpu`, `GivingUpKeepsItsCpu` |
 | A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `cases_that_run_already` with `advice stays` | `AChildGetsWhatStays` |
 | No memory is promised for it either. `DONTNEED` keeps a promise | `a_promise_is_for_one_mapping` | `WhatStaysIsPromisedToo` |
 

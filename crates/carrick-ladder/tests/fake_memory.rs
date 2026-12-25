@@ -2933,16 +2933,19 @@ enum Long {
     Searched,
     /// It goes from mapping to mapping, as `madvise` does. A change of one would hear a kill by itself, so this makes none.
     Walked,
+    /// The pages go, and the mapping stays: `MADV_DONTNEED`.
+    Forgotten,
     /// To a place where no page table fits as it is. The first half of the time goes into lists for that.
     Moved,
 }
 impl Long {
-    const ALL: [Long; 6] = [
+    const ALL: [Long; 7] = [
         Long::Unmapped,
         Long::Replaced,
         Long::Closed,
         Long::Searched,
         Long::Walked,
+        Long::Forgotten,
         Long::Moved,
     ];
     /// Where a move goes.
@@ -2950,7 +2953,7 @@ impl Long {
     /// It gives way after so many pages or mappings, if there are more.
     fn in_one(self) -> usize {
         match self {
-            Long::Unmapped | Long::Replaced | Long::Closed | Long::Moved => 512,
+            Long::Unmapped | Long::Replaced | Long::Closed | Long::Forgotten | Long::Moved => 512,
             Long::Searched => 256,
             Long::Walked => 64,
         }
@@ -2967,7 +2970,9 @@ impl Long {
     /// Where the page of this number is. With a hole between any two mappings, or they would be one.
     fn page(self, n: usize) -> u64 {
         match self {
-            Long::Unmapped | Long::Replaced | Long::Closed | Long::Moved => n as u64,
+            Long::Unmapped | Long::Replaced | Long::Closed | Long::Forgotten | Long::Moved => {
+                n as u64
+            }
             Long::Searched | Long::Walked => 2 * n as u64,
         }
     }
@@ -2982,7 +2987,13 @@ impl Long {
         } else {
             let all = pages(0, much);
             map(cx, &space, Some(all.start), much, WRITE).expect("room");
-            touch(cx, &space, all)
+            touch(cx, &space, all);
+            if let Long::Forgotten = self {
+                for page in 0..much as u64 {
+                    let at = pages(page, 1).start.get();
+                    space_tests::put(cx, &space, at, &mut [7]).expect("it's there")
+                }
+            }
         }
         cx.drain();
         space
@@ -3008,6 +3019,7 @@ impl Long {
                 assert_eq!(met, much as u64, "each of them once");
                 Ok(())
             }),
+            Long::Forgotten => space_tests::forget(cx, space, all),
             Long::Moved => {
                 let to = pages(Long::TO, much);
                 space_tests::relocate(cx, space, all, to, Leaves::Nothing)
@@ -3042,7 +3054,7 @@ fn a_long_change_gives_way_after_each_two_mib() {
                     let what = format!("{how:?}, {much} in all: {went:?}");
                     let pauses = how.pauses(much);
                     assert_eq!(went.len(), pauses, "how often it gives way: {what}");
-                    if let Long::Unmapped | Long::Replaced = how {
+                    if let Long::Unmapped | Long::Replaced | Long::Forgotten = how {
                         let mut gone = (1..).map(|n: usize| (n * piece) as u64);
                         let all = went.iter().all(|went| *went >= gone.next().expect("more"));
                         assert!(all, "pages that are free at each pause: {what}")
@@ -3238,6 +3250,9 @@ fn a_kill_in_a_pause_ends_a_long_change() {
                 // SAFETY: as above.
                 cx.me = unsafe { Current::new(word) };
                 let is_there = |cx: &mut Cx, page: usize| {
+                    if let Long::Forgotten = how {
+                        return byte(cx, &space, how.page(page)) == Some(7);
+                    }
                     let part = first_in(cx, &space, pages(how.page(page), 1));
                     part.is_some_and(|part| part.rights == Some(WRITE))
                 };
