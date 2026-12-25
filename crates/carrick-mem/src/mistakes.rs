@@ -365,8 +365,9 @@ carrick_wire::mistakes! {
         "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
         "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
     /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
-    ATouchGoesOnBesideAFork => ["carrick-ladder rows::a_child_sees_one_moment"
-        says "a child sees a write without the one before it"];
+    ATouchGoesOnBesideAFork => [
+        "carrick-ladder rows::a_child_sees_one_moment" says "a child sees a write without the one before it",
+        "carrick-ladder vfork::a_long_fork_in_a_lent_memory_gives_way" says "who has a CPU after"];
     /// A fork has no memory, or is killed, and still says that it's under way.
     AFailedForkIsNeverOver => [
         "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody else changes or forks this space",

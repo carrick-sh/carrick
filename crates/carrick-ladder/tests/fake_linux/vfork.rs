@@ -243,6 +243,124 @@ fn ends_while_it_is_lent(cpus: u32) {
     slow.serve(&mut host, |_, _| ());
     stop(host)
 }
+/// Three programs are in one memory. The first sleeps in `vfork`, and its child forks, which takes more than one piece. In the middle
+/// of that others get its CPU, and just then the third one writes to two pages that nobody has touched: the first where the fork has
+/// been already, the second where it comes only later.
+///
+/// On Linux a child has the memory as it was at one moment. So it never has the second write without the first. Here the writer waits
+/// until the fork is over, and the child has neither. It goes on after that, though the forking one still has the first one's memory.
+/// And the first one sleeps until that is given back, and then has both writes.
+#[test]
+fn a_long_fork_in_a_lent_memory_gives_way() {
+    const WRITER: u64 = SECOND;
+    const FORKS: u64 = SECOND + 8;
+    const GETS_THE_CPU: u64 = SECOND + 16;
+    const HAS_FORKED: u64 = SECOND + 24;
+    const HAS_WRITTEN: u64 = SECOND + 32;
+    const GOES_ON: u64 = SECOND + 40;
+    // A piece of a fork has 64 steps. First each mapping takes one: the program has about 50. Then a child gets the pages of each block
+    // in one step. So the first block goes with the first piece, and the last with the second.
+    const PAIRS: u64 = 22;
+    const BLOCKS: u32 = 20;
+    const BLOCK: u32 = 2 << 20;
+    const MANY: u32 = 0x9000_0000;
+    let block = |n: u32| u64::from(MANY + n * BLOCK);
+    let [early, late] = [0, BLOCKS - 1].map(|n| block(n) + PAGE as u64);
+    let mut all = Family::new();
+    let waits_for_a_cpu = all.here();
+    all.comes_to(GETS_THE_CPU);
+    all.ends();
+    let copy = all.here();
+    all.finds_at(early, 0);
+    all.finds_at(late, 0);
+    all.ends();
+    let forks = all.here();
+    all.comes_to(FORKS);
+    all.waits_for_nobody();
+    all.forks(waits_for_a_cpu, 6);
+    all.forks(copy, 7);
+    all.comes_to(HAS_FORKED);
+    all.waits_for_a_good_one(6);
+    all.waits_for_a_good_one(7);
+    all.ends();
+    let writes = all.here();
+    all.comes_to(WRITER);
+    all.0.push(Step::Store(early, 1));
+    all.0.push(Step::Store(late, 1));
+    all.comes_to(HAS_WRITTEN);
+    all.ends();
+    let middle = all.here();
+    all.lends(VFORK, writes, 4);
+    all.ends();
+    let killer = all.here();
+    all.comes_to(FIRST);
+    all.does([KILL, 3, SIGKILL]);
+    all.ends();
+    let begins = all.here();
+    all.forks(killer, 2);
+    all.maps([MANY, BLOCKS * BLOCK], WRITES, 0, true);
+    (0..BLOCKS).for_each(|n| all.0.push(Step::Store(block(n), 1)));
+    // Anywhere, and each with other rights than its neighbours, or they would be one.
+    for may in [READS, WRITES] {
+        const PRIVATE_ANONYMOUS: u32 = 0x22;
+        let len = with_a_fourth(PAGE as u32, PRIVATE_ANONYMOUS);
+        all.0.push(Step::Call([MMAP, with_a_third(0, may), len]))
+    }
+    let times = PAIRS - 1;
+    all.0.push(Step::Repeat { back: 2, times });
+    // Whoever kills the one in the middle leaves this one and the writer in one memory.
+    all.lends(VFORK, middle, 3);
+    all.lends(VFORK, forks, 5);
+    all.comes_to(GOES_ON);
+    all.finds_at(early, 1);
+    all.finds_at(late, 1);
+    all.waits_for_one_that(3, SIGKILL);
+    for child in [2, 4, 5] {
+        all.waits_for_a_good_one(child)
+    }
+    all.waits_for_nobody();
+    all.ends();
+    // Lets go of the first, and then both CPUs are held at these.
+    let steps = [
+        (FIRST, vec![WRITER, FORKS]),
+        // The fork isn't over, or it would be the forking one that is held.
+        (FORKS, vec![WRITER, GETS_THE_CPU]),
+        // The writer waits, and that lets the fork go on.
+        (WRITER, vec![GETS_THE_CPU, HAS_FORKED]),
+        (GETS_THE_CPU, vec![HAS_FORKED, HAS_WRITTEN]),
+        (HAS_FORKED, vec![HAS_WRITTEN, GOES_ON]),
+        (HAS_WRITTEN, vec![GOES_ON]),
+        (GOES_ON, vec![]),
+    ];
+    alone("vfork::a_long_fork_in_a_lent_memory_gives_way", || {
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
+        let places = [
+            FIRST,
+            WRITER,
+            FORKS,
+            GETS_THE_CPU,
+            HAS_FORKED,
+            HAS_WRITTEN,
+            GOES_ON,
+        ];
+        places.iter().for_each(|&at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        for (at, then) in steps {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ());
+            let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            held.sort();
+            assert_eq!(held, then, "who has a CPU after {at:#x}")
+        }
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "how the first one ended"
+        );
+        stop(host)
+    })
+}
 /// There is no memory for a child that needs none of its own: the parent hears ENOMEM each time, and doesn't sleep. In the end there is
 /// enough. It needs less than a fork's child, because nobody copies a mapping or a page table.
 #[test]
