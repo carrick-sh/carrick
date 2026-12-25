@@ -7,16 +7,20 @@ use crate::{
     Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, poison},
     heap::{Heap, Room},
+    list::SLOTS,
+    space::AT_ONCE,
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, low_byte, must, order, wrong,
+    Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
+    wrong,
 };
 use core::{
     alloc::Layout,
     array,
     cell::Cell,
+    iter,
     marker::PhantomData,
     mem::{self, ManuallyDrop},
     ops::{Range, RangeInclusive},
@@ -193,6 +197,58 @@ struct Table {
     out: u64,
 }
 
+/// Frames side by side, each of which has come back by itself. In one word, because a list that goes needs one for each place at
+/// worst.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Neighbours(
+    /// Bare until #4616: ten bits say how many there are, and the others are the first one's number.
+    u64,
+);
+impl Neighbours {
+    const MANY: u64 = 1 << 10;
+    fn new(Frame(first): Frame, Pages(many): Pages) -> Neighbours {
+        let many = many as u64;
+        check(many < Neighbours::MANY, "no more than a list has places");
+        Neighbours(first * Neighbours::MANY + many)
+    }
+    fn first(self) -> Frame {
+        Frame(self.0 / Neighbours::MANY)
+    }
+    fn many(self) -> Pages {
+        Pages(index(self.0 % Neighbours::MANY))
+    }
+    /// All of them.
+    fn each(self) -> impl Iterator<Item = Frame> {
+        let Frame(first) = self.first();
+        (first..first + self.many().0 as u64).map(Frame)
+    }
+    /// With this one too, if it's the next.
+    fn and(self, frame: Frame) -> Option<Neighbours> {
+        let Pages(many) = self.many();
+        let is_next = self.first().0 + many as u64 == frame.0;
+        (is_next && !wrong!(EachFrameGoesByItself))
+            .then(|| Neighbours::new(self.first(), Pages(many + 1)))
+    }
+    /// In runs of 2ⁿ, each aligned to its own size, because only such a run can be free.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    fn runs(self) -> impl Iterator<Item = (Frame, u8)> {
+        let (Frame(mut next), mut left) = (self.first(), self.many().0 as u64);
+        iter::from_fn(move || {
+            let n = left.checked_ilog2()?.min(next.trailing_zeros());
+            let n = low_byte(n.into()).min(LARGEST);
+            let first = Frame(next);
+            next += 1 << n;
+            left -= 1 << n;
+            if wrong!(NeighboursLoseTheirRest) {
+                left = 0
+            }
+            Some((first, n))
+        })
+    }
+}
+
 /// Who has the frames of a run that goes out.
 #[derive(Clone, Copy)]
 enum Owners {
@@ -315,12 +371,11 @@ impl<S: Sys> Frames<S> {
     }
     /// Those that nobody has taken are free again when this returns. Nobody else has ever heard of them, so they need no drain point.
     pub(crate) fn give_back<H: MaySleep>(&self, at: &mut At<'_, H>, mut unused: Singles<S>) {
-        let (Frame(first), left) = (unused.next, mem::take(&mut unused.left));
-        if left == 0 {
+        let unused = Neighbours::new(unused.next, Pages(mem::take(&mut unused.left)));
+        if unused.many() == Pages(0) {
             return;
         }
-        let each = || (first..first + left as u64).map(Frame);
-        for frame in each() {
+        for frame in unused.each() {
             check(
                 self.let_go(frame),
                 "PAGE: a frame that nobody took has two owners",
@@ -329,12 +384,7 @@ impl<S: Sys> Frames<S> {
             // SAFETY: that was the only count.
             unsafe { poison(S::A::window(frame), PAGE) }
         }
-        self.free.with(at, |free, _| {
-            for frame in each() {
-                self.give(free, frame, 0)
-            }
-            free.came_back(left as u64, left as u64)
-        })
+        self.free.with(at, |free, _| self.give_all(free, unused))
     }
     /// 2ⁿ neighbours, already zeroed, aligned to their own size. `NoMemory` if there aren't that many
     /// side by side.
@@ -489,6 +539,12 @@ impl<S: Sys> Frames<S> {
             n += 1;
         }
         self.link(free, first, n)
+    }
+    /// All of these are free. Each had an owner of its own.
+    fn give_all(&self, free: &mut FreeFrames, all: Neighbours) {
+        all.runs().for_each(|(first, n)| self.give(free, first, n));
+        let many = all.many().0 as u64;
+        free.came_back(many, many)
     }
     /// Bare until #4616: how long a run is, as a power of two.
     fn link(&self, free: &mut FreeFrames, first: Frame, n: u8) {
@@ -759,12 +815,102 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         next: Cell::new(None),
         run: give_back::<S>,
     };
-    let dead = S::A::window(first).cast::<Dead>();
+    // SAFETY: the caller's, and the errand comes first.
+    unsafe { leave_errand::<S, _>(first, Dead { errand, first, n }) }
+}
+/// Puts it into the frame, for this CPU's next drain point.
+///
+/// # Safety
+/// Nobody uses the frame, and `dead` begins with its errand.
+unsafe fn leave_errand<S: Sys, T>(frame: Frame, dead: T) {
+    const { laid_out(size_of::<T>() <= PAGE) };
+    let place = S::A::window(frame).cast::<T>();
     // SAFETY: the caller's. A frame is aligned, and large enough. `push` doesn't sleep.
     unsafe {
-        dead.write(Dead { errand, first, n });
-        S::drain_list(|list| list.push(dead.cast()))
+        place.write(dead);
+        S::drain_list(|list| list.push(place.cast()))
     }
+}
+/// One less has each of the `pages`, which are those of a list that nobody has any more. The frames that nobody else has go back at
+/// this CPU's next drain point, and the list's own after them.
+///
+/// Most are side by side, because new memory comes in groups. So they go back as neighbours, and nobody looks at a frame to give
+/// it back, but at the first one. What there is to say stands in the list's own frame, which has a word for each place.
+///
+/// # Safety
+/// The last count of `list` has gone. Its places are read only through `pages`, in their order, and each just before its page comes
+/// out. So nobody reads one again after a word was written there. Each page is a count that goes with this.
+pub(crate) unsafe fn bury_list<S: Sys>(list: Frame, pages: impl Iterator<Item = Frame>) {
+    /// It's in the first frame that goes.
+    #[repr(C)]
+    struct Dead {
+        errand: Errand,
+        list: Frame,
+        /// Bare: a count of [`Neighbours`].
+        many: usize,
+    }
+    unsafe fn give_back<S: Sys>(dead: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        #[expect(clippy::disallowed_methods, reason = "what `bury_list` wrote there")]
+        // SAFETY: it was written below, and an errand runs once.
+        let Dead { list, many, .. } = unsafe { dead.cast::<Dead>().read() };
+        // SAFETY: nobody uses that frame.
+        unsafe { poison(dead.cast(), PAGE) };
+        if wrong!(AListGoesBeforeItsPages) {
+            // SAFETY: none. That's the mistake.
+            unsafe { poison(S::A::window(list), PAGE) }
+        }
+        let all = S::A::window(list).cast::<Neighbours>();
+        #[expect(clippy::disallowed_methods, reason = "what `bury_list` wrote there")]
+        // SAFETY: so many were written, and nobody else has the list's frame until it's buried below.
+        let all = unsafe { slice::from_raw_parts(all.as_ptr(), many) };
+        let frames = &S::memory().frames;
+        let in_one_hold = if wrong!(AllGoInOneHold) {
+            SLOTS
+        } else {
+            AT_ONCE
+        };
+        for some in all.chunks(in_one_hold) {
+            frames.free.with(at, |free, _| {
+                some.iter().for_each(|all| frames.give_all(free, *all))
+            })
+        }
+        // SAFETY: that was the last look at it.
+        unsafe { bury::<S>(list, 0) }
+    }
+    let frames = &S::memory().frames;
+    let words = S::A::window(list).cast::<Neighbours>();
+    let (mut many, mut last, mut first) = (0, None::<Neighbours>, None);
+    for frame in pages {
+        if !frames.let_go(frame) && !wrong!(WhatOthersHaveGoesToo) {
+            continue;
+        }
+        S::count(Count::FrameBack);
+        if first.is_none() {
+            first = Some(frame)
+        } else {
+            // SAFETY: that was its last count. The first one is filled later, because the errand is there.
+            unsafe { poison(S::A::window(frame), PAGE) }
+        }
+        let joined = last.and_then(|last| last.and(frame));
+        if joined.is_none() {
+            many += 1
+        }
+        let now = joined.unwrap_or(Neighbours::new(frame, Pages(1)));
+        // SAFETY: at most as many as pages have come out, and those places have been read.
+        unsafe { words.add(many - 1).write(now) }
+        last = Some(now)
+    }
+    S::count(Count::FrameBack);
+    let Some(first) = first else {
+        // SAFETY: the caller's.
+        return unsafe { bury::<S>(list, 0) };
+    };
+    let errand = Errand {
+        next: Cell::new(None),
+        run: give_back::<S>,
+    };
+    // SAFETY: that was the frame's last count, and the errand comes first.
+    unsafe { leave_errand::<S, _>(first, Dead { errand, list, many }) }
 }
 
 /// One count on a frame of RAM. The last one gives the frame back at the next drain point.
@@ -789,19 +935,6 @@ impl<S: Sys> Counted<S> {
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
     }
-    /// One less has it. If that was the last one, the frame goes back, and `before` that somebody may see to what is in it.
-    pub(crate) fn let_go(self, before: impl FnOnce(Frame)) {
-        let frame = self.into_frame();
-        if S::memory().frames.let_go(frame) {
-            before(frame);
-            S::count(Count::FrameBack);
-            if wrong!(TheLastCountForgetsTheFrame) {
-                return;
-            }
-            // SAFETY: that was the last count.
-            unsafe { bury::<S>(frame, 0) }
-        }
-    }
     /// # Safety
     /// `frame` came from `into_frame`, and this is that count's only use.
     pub(crate) unsafe fn from_frame(frame: Frame) -> Counted<S> {
@@ -821,10 +954,16 @@ impl<S: Sys> Clone for Counted<S> {
     }
 }
 impl<S: Sys> Drop for Counted<S> {
+    /// One less has it. If that was the last one, the frame goes back.
     fn drop(&mut self) {
-        // SAFETY: the count goes with this, and nobody uses it again.
-        let count = unsafe { Counted::<S>::from_frame(self.frame) };
-        count.let_go(|_| ())
+        if S::memory().frames.let_go(self.frame) {
+            S::count(Count::FrameBack);
+            if wrong!(TheLastCountForgetsTheFrame) {
+                return;
+            }
+            // SAFETY: that was the last count.
+            unsafe { bury::<S>(self.frame, 0) }
+        }
     }
 }
 

@@ -338,6 +338,18 @@ carrick_wire::mistakes! {
     /// Whoever unmaps all of a block that another space has too makes a list of its own for it, or leaves the pages there.
     NoBlockGoesWhole => ["carrick-ladder rows::what_goes_in_one_stays_in_the_other"
         says "lists of its own"];
+    /// A block that no other space has goes in pieces of 64 pages, with a flush for each.
+    OnlyASharedBlockGoesWhole => ["carrick-ladder rows::a_block_goes_in_one" says "flushes"];
+    /// The frames of a list aren't given back as neighbours, but one by one.
+    EachFrameGoesByItself => ["carrick-ladder rows::a_block_goes_in_one" says "side by side"];
+    /// The lock on free memory is held until all frames of a list are back, wherever they lie.
+    AllGoInOneHold => ["carrick-ladder rows::a_block_goes_in_one" says "here and there"];
+    /// Neighbours come back, and only the first run of them is free again.
+    NeighboursLoseTheirRest => ["carrick-ladder rows::a_block_goes_in_one" says "PAGE: a frame got lost"];
+    /// A list goes with all its pages, also those that another list names.
+    WhatOthersHaveGoesToo => ["carrick-ladder rows::a_block_goes_in_one" says "which the child had too"];
+    /// The frame of a list is filled before anybody has read there which frames come back.
+    AListGoesBeforeItsPages => ["carrick-ladder rows::a_block_goes_in_one" says "this frame isn't ours to count"];
     /// A block goes whole, and its page table stays, with nothing in it.
     APageTableStays => ["carrick-ladder rows::what_goes_in_one_stays_in_the_other"
         says "frames for that"];

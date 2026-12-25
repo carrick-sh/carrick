@@ -18,6 +18,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "new_pages_stay_in_their_place" => alone(cx, new_pages_stay_in_their_place),
         "new_code_comes_page_by_page" => alone(cx, new_code_comes_page_by_page),
         "new_pages_go_back_one_by_one" => alone(cx, new_pages_go_back_one_by_one),
+        "a_block_goes_in_one" => alone(cx, a_block_goes_in_one),
         "a_child_has_new_pages_of_its_own" => alone(cx, a_child_has_new_pages_of_its_own),
         "somebody_is_there_before_new_pages" => somebody_is_there_before_new_pages(cx),
         _ => return false,
@@ -231,6 +232,95 @@ fn new_pages_go_back_one_by_one(cx: &mut Cx) {
     unmap(cx, &space, range(place(0), PAGES)).expect("it's mapped");
     cx.drain();
     assert_eq!(is_out(), before, "all are gone")
+}
+/// 2 MiB in which nothing else is mapped go as one, whatever is there: one flush for each. If something else stays in there, it's one
+/// flush for 64 pages.
+///
+/// Their frames go back as one too, after an unmap and at the end of a space. If they lie side by side, the lock on free memory is held
+/// as often as for a single page. If they lie here and there, others get it after 64 of them. And what another space still has
+/// stays there.
+fn a_block_goes_in_one(cx: &mut Cx) {
+    // From which page on, how many, and how many flushes.
+    for (first, len, flushes) in [
+        (0, BLOCK, 1),
+        (BLOCK, BLOCK, 1),
+        (0, 3 * BLOCK, 3),
+        (0, BLOCK - 1, 8),
+        (1, 2 * BLOCK - 1, 8 + 1),
+    ] {
+        for over in [false, true] {
+            cx.drain();
+            let space = Active::own(cx);
+            map(cx, &space, Some(place(0)), 3 * BLOCK, WRITE).expect("room");
+            touch_all(cx, &space, 0..3 * BLOCK);
+            let costs = takes(cx, |cx| {
+                if over {
+                    map(cx, &space, Some(place(first)), len, WRITE).expect("room");
+                } else {
+                    unmap(cx, &space, range(place(first), len)).expect("it's mapped")
+                }
+                0
+            });
+            assert_eq!(
+                costs[3], flushes,
+                "flushes for {len} pages from {first} on, over them: {over}"
+            );
+            let stays = (0..first).chain(first + len..3 * BLOCK);
+            assert!(
+                there(0..3 * BLOCK).eq(stays),
+                "what is there without {len} pages from {first} on, over them: {over}"
+            )
+        }
+    }
+    for ends in [false, true] {
+        let mut holds = |pages: &mut dyn Iterator<Item = usize>| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(place(0)), BLOCK, WRITE).expect("room");
+            touch_all(cx, &space, pages);
+            cx.drain();
+            if ends {
+                drop(space.leave())
+            } else {
+                unmap(cx, &space, range(place(0), BLOCK)).expect("it's mapped")
+            }
+            let mut holds = 0;
+            let counts = || {
+                holds += 1;
+                false
+            };
+            OneEach::during_if(Place::Opens, counts, || cx.drain());
+            holds
+        };
+        let one = holds(&mut (0..1));
+        assert_eq!(
+            holds(&mut (0..BLOCK)),
+            one,
+            "for pages side by side, at the end of a space: {ends}"
+        );
+        // The next frame comes for the page before. So no two of them are neighbours in this order.
+        assert_eq!(
+            holds(&mut (0..BLOCK).rev()),
+            one + 7,
+            "for pages here and there, at the end of a space: {ends}"
+        )
+    }
+    // The child has a list of its own, with a page of its own and 7 that are its parent's too.
+    let parent = Active::own(cx);
+    map(cx, &parent, Some(place(0)), BLOCK, WRITE).expect("room");
+    touch_all(cx, &parent, 0..8);
+    let child = fork(cx, &parent);
+    let parent = parent.leave();
+    Active::with(cx, &child, |cx, child| {
+        write(cx, child, place(0), 99).expect("it may be written");
+        unmap(cx, child, range(place(0), BLOCK)).expect("it's mapped")
+    });
+    cx.drain();
+    Active::with(cx, &parent, |cx, parent| {
+        for page in 0..8 {
+            let (byte, _) = read(cx, parent, place(page)).expect("it may be read");
+            assert_eq!(byte, page as u8 | 1, "page {page}, which the child had too")
+        }
+    })
 }
 /// A child goes on in new memory where its parent stopped. What it gets is its own, and so is what the parent gets after that.
 fn a_child_has_new_pages_of_its_own(cx: &mut Cx) {

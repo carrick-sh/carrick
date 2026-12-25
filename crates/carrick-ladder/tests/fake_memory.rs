@@ -204,6 +204,7 @@ mod rows {
         new_pages_stay_in_their_place: 5;
         new_code_comes_page_by_page: 5;
         new_pages_go_back_one_by_one: 5;
+        a_block_goes_in_one: 1;
         a_child_has_new_pages_of_its_own: 20;
         somebody_is_there_before_new_pages: 50;
     }
@@ -2369,8 +2370,19 @@ fn a_kill_ends_a_change_within_a_turn() {
         Replaced,
         Closed,
     }
-    const ALL: [How; 3] = [How::Unmapped, How::Replaced, How::Closed];
+    /// What is done, and whether something else is mapped in the same 2 MiB, before the range and behind it. If nothing is, all 2 MiB
+    /// go in one piece.
+    const ALL: [(How, bool); 5] = [
+        (How::Unmapped, true),
+        (How::Replaced, true),
+        (How::Closed, true),
+        (How::Unmapped, false),
+        (How::Replaced, false),
+    ];
     const LEN: usize = 1000;
+    fn pages(first: u64, n: usize) -> VaRange {
+        crate::pages(8 + first, n)
+    }
     alone("a_kill_ends_a_change_within_a_turn", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
@@ -2378,8 +2390,14 @@ fn a_kill_ends_a_change_within_a_turn() {
             }
             // Two long mappings, a hundred short ones that nobody has touched, and a long one.
             let shorts = |page: usize| (600..700).contains(&page);
-            let before = |cx: &mut Cx| {
+            let before = |cx: &mut Cx, has_neighbours: bool| {
                 let space = Active::own(cx);
+                if has_neighbours {
+                    let place = crate::pages(0, 1).start;
+                    map(cx, &space, Some(place), 8, RUN).expect("room");
+                    let behind = pages(LEN as u64, 1).start;
+                    map(cx, &space, Some(behind), 8, RUN).expect("room");
+                }
                 for (first, len, rights) in [(0, 300, WRITE), (300, 300, READ), (700, 300, WRITE)] {
                     let at = pages(first, 1).start;
                     map(cx, &space, Some(at), len, rights).expect("room");
@@ -2406,8 +2424,8 @@ fn a_kill_ends_a_change_within_a_turn() {
                 first_in(cx, space, pages(page as u64, 1)).map(|part| part.rights)
             };
             let victim = KILLER.victim(KILLS * ALL.len() as u32);
-            for how in ALL {
-                let space = before(cx);
+            for (how, has_neighbours) in ALL {
+                let space = before(cx, has_neighbours);
                 let was: Vec<_> = (0..LEN).map(|page| is(cx, &space, page)).collect();
                 let (done, looks) = at_look(u32::MAX, || (), || change(cx, &space, how));
                 assert_eq!(done, Ok(()));
@@ -2418,11 +2436,12 @@ fn a_kill_ends_a_change_within_a_turn() {
                     How::Replaced => Some(Some(RUN)),
                     How::Closed => Some(None),
                 };
-                // A change of rights has longer pieces.
-                let turn = ROOMS + EACH * if matches!(how, How::Closed) { 512 } else { 64 };
+                // A change of rights has longer pieces, too.
+                let is_long = matches!(how, How::Closed) || !has_neighbours;
+                let turn = ROOMS + EACH * if is_long { 512 } else { 64 };
                 let (mut most, mut ends) = (0, Vec::new());
                 for n in 0..KILLS {
-                    let space = before(cx);
+                    let space = before(cx, has_neighbours);
                     let at = looks / KILLS * n;
                     let (done, more) = victim.dies(cx, at, || (), |cx| change(cx, &space, how));
                     let killed = matches!(done, Err(MapError::Killed(_)));
@@ -2451,9 +2470,10 @@ fn a_kill_ends_a_change_within_a_turn() {
                 assert!(ends.is_sorted());
                 ends.dedup();
                 println!(
-                    "{how:?}: at most {most} looks of {looks} after a kill, and it ended at {ends:?}"
+                    "{how:?}, with neighbours: {has_neighbours}: at most {most} looks of {looks} after a kill, and it ended at {ends:?}"
                 );
-                assert!(cfg!(miri) || ends.iter().any(|end| shorts(*end)))
+                // What goes in pieces of 2 MiB never ends there.
+                assert!(cfg!(miri) || !has_neighbours || ends.iter().any(|end| shorts(*end)))
             }
         })
     })

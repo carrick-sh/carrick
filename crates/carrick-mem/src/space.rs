@@ -422,8 +422,8 @@ impl<S: Sys> Layout<S> {
     /// flushed once, so there it's as many as a block has, and it lets go of the list less often. Where nobody has touched
     /// anything, a piece is as long as that goes on.
     ///
-    /// A block that [goes whole](Layout::goes_whole) is a piece of its own, whatever is in it. In between, a new mapping would
-    /// have the old one's pages.
+    /// A block that [goes whole](Layout::goes_whole) is a piece of its own, whatever is in it. If another space has its list too, it
+    /// can't be more than one: in between, a new mapping would have the old one's pages.
     fn piece(&self, range: VaRange, to: &Becomes<'_, S>) -> Piece {
         let (mut left, pages_go) = match to {
             Becomes::Free | Becomes::New(_) => (AT_ONCE, true),
@@ -465,10 +465,12 @@ impl<S: Sys> Layout<S> {
         }
         part(end)
     }
-    /// Another space has the list of this block too, and nothing is mapped there but in `range`. If all that goes, the block
-    /// goes, and its list with it, as it is. Nobody needs a list of their own for that, so it takes no memory.
+    /// Nothing is mapped in this block but in `range`. If all that goes, the block goes, and its list with it, as it is. So nobody
+    /// looks at the pages while the list of mappings is held, and one flush does for all of them. If another space has the list
+    /// too, nobody needs one of their own for that, so it takes no memory.
     fn goes_whole(&self, nr: BlockNr, range: VaRange) -> bool {
-        if !self.front.is_shared(nr) || wrong!(NoBlockGoesWhole) {
+        let stays = wrong!(OnlyASharedBlockGoesWhole) && !self.front.is_shared(nr);
+        if stays || wrong!(NoBlockGoesWhole) {
             return false;
         }
         let is_free = |start: Option<UserVa>, end: u64| {

@@ -626,7 +626,7 @@ impl Timed {
         rounds.into_iter().chain(mib).chain(then).collect()
     }
     /// The same without a round, if it has much memory: it starts, writes to all of that for the first time, and ends. That is over at
-    /// once. So a turn has as many starts as write to [10 GiB](Timed::IN_A_TURN) in all, which takes Docker more than a second. 1 MiB is
+    /// once. So a turn has as many starts as write to 10 GiB in all, which takes Docker more than a second. 1 MiB is
     /// there as fast as the program starts, so nobody could tell that by itself.
     pub fn first_touch(&self) -> Option<Timed> {
         let none = Rounds(if wrong!(TheFirstTouchForksToo) { 1 } else { 0 });

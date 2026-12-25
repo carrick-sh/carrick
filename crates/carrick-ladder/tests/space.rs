@@ -142,6 +142,10 @@ fn new_code_comes_page_by_page() {
     passes("new_code_comes_page_by_page", 200);
 }
 #[test]
+fn a_block_goes_in_one() {
+    passes("a_block_goes_in_one", 20);
+}
+#[test]
 fn new_pages_go_back_one_by_one() {
     passes("new_pages_go_back_one_by_one", 200);
 }
