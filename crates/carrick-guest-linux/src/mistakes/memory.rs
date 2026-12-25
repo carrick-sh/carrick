@@ -36,8 +36,6 @@ carrick_wire::mistakes! {
     ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There is no large page, and what was at that place is still there. On Linux it's gone.
     LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
-    /// A limit refuses a large page, but only when what was at that place is gone.
-    LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// There isn't enough memory for shared memory, and `mmap` says nothing.
     SharedMemoryPromisesNothing => ["carrick-guest-linux memory::tests::a_mistake_with_shared_memory_is_linuxs"
         says "too much, whatever its rights are",
@@ -54,10 +52,16 @@ carrick_wire::mistakes! {
     /// What is only open for writing can be mapped, and then read.
     AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// Large pages without a file may begin near the end of all numbers, as small ones may.
+    LargePagesGoOnForEver => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(75)"];
+    /// A process that has all the addresses that it may have hears of that, although the file is what is wrong.
+    TheLimitsComeBeforeTheFile => ["carrick-guest-linux memory::tests::a_limit_comes_after_a_files_mistakes" says "anywhere, and at a place"];
     /// Somebody who may never write to a shared file hears that there is no memory.
     ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
     /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
     AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
+    /// A limit refuses a large page, but only when what was at that place is gone.
+    LargePagesComeBeforeTheLimits => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
     /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
     OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
     /// A program has set a limit on its memory, and gets more all the same.
@@ -67,7 +71,12 @@ carrick_wire::mistakes! {
     /// The first stack counts as data, as every other private page does that can be written.
     AStackIsData => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// Memory that others see counts as data too.
-    SharedMemoryIsData => ["carrick-guest-linux memory::what_is_data::only_private_memory_is_data" says "whether this is data"];
+    SharedMemoryIsData => ["carrick-guest-linux memory::what_is_data::only_private_memory_is_data" says "whether this is data",
+        "carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// `mmap` makes shared memory, and doesn't keep that it is. So the next call counts it as data.
+    NobodyKeepsThatItIsShared => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
+    /// A limit refuses a mapping, and what was at that place is gone. On Linux it stays.
+    ALimitMakesRoomFirst => ["carrick-ladder cases_that_run_already" says "mmap-limits: not as on Linux"];
     /// All of the first stack's addresses count from the start. On Linux they do once the program has come so far down.
     AStackCountsWhole => ["carrick-ladder programs_from_the_manuals" says "prlimit64-memory: not as on Linux"];
     /// A program begins with a long string, and its stack counts as if that were a short one.

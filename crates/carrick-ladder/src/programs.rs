@@ -1100,7 +1100,7 @@ pub fn does_without(case: &Case, arch: TargetArch) -> u64 {
         .map_or(0, |(.., calls)| *calls)
 }
 /// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
-/// one CPU it does as soon as they run, and with two it only nearly always does.
+/// one CPU it does as soon as they run, and with two it only nearly always does. So they do without what they would open there.
 pub const ON_ONE: &[&str] = &["another", "regroup", "regroup-ignored"];
 fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bool {
     let its = |(one, place): &(&str, Lacks)| *one == name && place.is_so(arch, form);

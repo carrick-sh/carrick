@@ -428,6 +428,10 @@ fn an_argument_goes_while_it_is_copied() {
                     &[],
                 ),
             ]) {
+                // Miri needs minutes for each.
+                if cfg!(miri) && job > 1 {
+                    break;
+                }
                 let mut slow = Slow::new(ROOM);
                 launch_linux(&mut host, job, [0; 3], &first);
                 slow.serve(&mut host, |_, _| ());

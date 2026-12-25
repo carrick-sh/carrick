@@ -45,6 +45,10 @@ fn a_part_shows_its_file() {
             ("the second of them", RW, 2 * PAGE, PAGE + 2 * HALF, 0),
             ("the second, only read", R, 2 * PAGE, PAGE + 2 * HALF, 0),
         ]) {
+            // Miri needs most of a minute for each. The sixth is the first that copies a page.
+            if cfg!(miri) && job > 6 {
+                break;
+            }
             let mut pages = code(&[
                 call(SYS_WRITE, [1, DATA + at as u32, 1]),
                 call(SYS_EXIT_GROUP, [0]),

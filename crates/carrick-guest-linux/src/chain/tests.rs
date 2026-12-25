@@ -568,6 +568,10 @@ fn an_interpreter_gets_its_base() {
             ("one that wants 2 MiB", FileKind::MOVABLE, 0, LARGE),
             ("one with a place", FileKind::FIXED, 0x70_0000, PAGE),
         ] {
+            // Miri needs minutes for each.
+            if cfg!(miri) && job > 0 {
+                break;
+            }
             let ld = interpreter(kind, its_place, align, &shows);
             let image = || tree(&[("/ld", RUNS, &ld), ("/wants", RUNS, &program)]);
             for what in both_ways("/wants", &["zero"], &[]) {
