@@ -196,6 +196,7 @@ jobs:
           a_heap_that_doesnt_add_up_is_named
           a_stack_in_use_is_measured_too
           a_map_keeps_its_order
+          a_killer_finds_whoever_stays
           rows::two_cpus_break_one_page
           rows::parent_and_child_write_at_once
           rows::two_forks_of_one_space
