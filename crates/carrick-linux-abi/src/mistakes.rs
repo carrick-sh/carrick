@@ -63,7 +63,7 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
     /// `prctl` takes anything where it wants a 0. A later Linux may mean something by it.
     NobodyWantsAZero => [
-        "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "at place 1",
+        "carrick-linux-abi a_process_can_only_say_no_to_new_rights" says "0x1 behind it",
         "carrick-ladder programs_from_the_manuals" says "no_new_privs: not as on Linux"];
     /// A child gets a signal at its parent's end that only its parent has asked for.
     AChildGetsItsParentsSignal => [
