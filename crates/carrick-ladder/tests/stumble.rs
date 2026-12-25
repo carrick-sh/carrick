@@ -439,8 +439,10 @@ enum Came {
 /// ends, whichever call that is.
 fn without_memory(call: Call) -> &'static [Came] {
     match call {
-        // ENOMEM is in the manuals: clone(2), poll(2).
-        Call::Clone | Call::Fork | Call::Execve | Call::Poll | Call::Ppoll => &[Came::Refused],
+        // ENOMEM is in the manuals: clone(2), poll(2). `vfork` is a `clone`.
+        Call::Clone | Call::Fork | Call::Vfork | Call::Execve | Call::Poll | Call::Ppoll => {
+            &[Came::Refused]
+        }
         // dup(2) has it too. For `fcntl` and `pipe2` the manuals don't, but a new number takes the same memory there. All of
         // them get that first, and then the program's own mistakes come before a lack of it. So a call that
         // fails anyway, or that copies a number over itself, says what it always says.

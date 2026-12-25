@@ -256,29 +256,35 @@ fn the_middle_is_killed() {
         lives: Pipe::new(),
     };
     LINE.store(&raw const line as u64, SeqCst);
-    // It has a copy of this memory, so the number comes through a pipe.
     let number = Pipe::new();
-    let killer = fork();
-    if killer == 0 {
-        let middle = number.reader().take() as u64;
-        line.here.reader().take();
-        must(call(KILL, [middle, SIGKILL]));
+    let first = fork();
+    if first == 0 {
+        // The number of the middle one goes to the program itself, which has a copy of this memory.
+        NUMBER.store(number.writer().0, SeqCst);
+        let middle = child(How::WithAStack, says_who_it_is, 0);
+        // If the middle one had no number to give, the program hears that now, and doesn't wait for it.
+        Writer(NUMBER.load(SeqCst)).close();
+        say(b"  the first one goes on, and finds ", word());
+        WORD.store(8, SeqCst);
+        say(b"  the middle has ended with ", end_of(middle).into());
+        line.goes_on.writer().give(1);
+        let lives = line.lives.reader();
+        say(b"  the last one finds ", lives.take());
+        lives.wait();
         exit(0)
     }
-    NUMBER.store(number.writer().0, SeqCst);
-    let middle = child(How::WithAStack, says_who_it_is, 0);
-    say(b"  the first one goes on, and finds ", word());
-    WORD.store(8, SeqCst);
-    say(b"  the middle has ended with ", end_of(middle).into());
-    ended(killer, 0);
-    line.goes_on.writer().give(1);
-    let lives = line.lives.reader();
-    say(b"  the last one finds ", lives.take());
-    lives.wait()
+    // If anything here fails, this program ends, and with it its container and all who still wait in there.
+    let middle = number.reader().take() as u64;
+    line.here.reader().take();
+    // The first one waits until nobody can write there any more.
+    line.goes_on.close();
+    line.lives.close();
+    must(call(KILL, [middle, SIGKILL]));
+    ended(first, 0)
 }
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 extern "C" fn says_who_it_is(_: u64) {
-    Writer(NUMBER.load(SeqCst)).give(call(GETPID, []));
+    Writer(NUMBER.load(SeqCst)).give(must(call(GETPID, [])) as i64);
     lends_again(0)
 }
 /// Its path, for a child.

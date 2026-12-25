@@ -52,6 +52,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Execve,
     Call::Clone,
     Call::Fork,
+    Call::Vfork,
     Call::Wait4,
     Call::Waitid,
     Call::Getpid,

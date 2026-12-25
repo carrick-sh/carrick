@@ -15,7 +15,7 @@ use carrick_ladder::{
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
-use carrick_linux_abi::{Call, FileCommand, FromArg, aarch64, x86_64};
+use carrick_linux_abi::{Call, CloneFlags, FileCommand, FromArg, aarch64, x86_64};
 use carrick_wire::{Count, How, Out};
 use std::{
     env,
@@ -557,7 +557,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::SchedYield => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
-        Call::Clone | Call::Fork => false,
+        // But a child of `vfork` is in this memory and on this stack. It makes all calls that are left, and then its parent finds none.
+        Call::Vfork => true,
+        Call::Clone => CloneFlags::from_any_arg(args[0]).is_a_vfork(),
+        Call::Fork => false,
         // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
         Call::Kill | Call::Tkill | Call::Tgkill => false,
         // The mask and the actions are its own, and it never asks for them.
