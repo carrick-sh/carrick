@@ -49,7 +49,7 @@ pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
 /// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
-pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork", "mmap"];
+pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork", "mmap", "mmap-limits"];
 
 /// The cases to which Linux says something else on arm64 than on x86-64. Five ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
@@ -139,6 +139,7 @@ const SLICE_3: Early = Early {
         linux("newfstatat"),
         three("openempty"),
         linux("prctl"),
+        linux("prlimit64"),
         three("recursionguard"),
         three("rlimitasdata"),
         three("rlimitnofile"),
@@ -231,6 +232,11 @@ const SLICE_3: Early = Early {
             args: &["memory"],
             ..Case::plain("prctl")
         },
+        Case {
+            name: "prlimit64-memory-more",
+            args: &["memory-more"],
+            ..Case::plain("prlimit64")
+        },
         Case::plain("recursionguard"),
         Case::plain("rlimitasdata"),
         Case::plain("rlimitnofile"),
@@ -281,6 +287,8 @@ const fn with_an_owner(case: &'static str) -> Later {
         why: LOCKS_WITH_AN_OWNER,
     }
 }
+/// This slice also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit
+/// is refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[
