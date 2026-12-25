@@ -2480,3 +2480,57 @@ fn a_child_that_ends_first() {
 fn a_parent_hears_the_low_byte() {
     two_children([0x1234, u32::MAX], false)
 }
+
+/// Review of #4965.
+#[test]
+fn review_long_changes() {
+    include!("/var/tmp/r4965/body.rs")
+}
+fn review_cases() -> Vec<Case> {
+    include!("/var/tmp/r4965/cases.rs")
+}
+/// All at once, on few CPUs, and some are killed.
+#[test]
+fn review_many_at_once() {
+    use ::carrick::{Machine, System};
+    use std::time::{Duration, Instant};
+    carrick::alone(|| {
+        for cpus in [std::env::var("CPUS").unwrap().parse::<u32>().unwrap()] {
+            let t0 = Instant::now();
+            let kernel = System::from_kernel_file(carrick::BOTH.clone());
+            let machine = Machine::builder(kernel).cpus(cpus).memory(1 << 30).start(Duration::from_secs(60)).expect("a machine");
+            let all = review_cases();
+            let slowest = std::sync::Mutex::new(Duration::ZERO);
+            let hit = std::sync::atomic::AtomicU32::new(0);
+            for round in 0..3 {
+                println!("{cpus} CPUs, round {round} at {:?}", t0.elapsed());
+                std::thread::scope(|scope| {
+                    for case in &all {
+                        scope.spawn(|| carrick::runs(&machine, case));
+                    }
+                    for n in 0..24u64 {
+                        let (all, machine, slowest, hit) = (&all, &machine, &slowest, &hit);
+                        scope.spawn(move || {
+                            let case = &all[n as usize % all.len()];
+                            let running = machine.run(carrick::spec(&FILE, case)).expect("it runs");
+                            std::thread::sleep(Duration::from_millis(60 + n * 137 % 1900));
+                            let began = Instant::now();
+                            running.kill().expect("a kill");
+                            let Ok(end) = running.wait() else { return };
+                            let took = began.elapsed();
+                            if end != carrick_wire::End::from(exited(0)) {
+                                hit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let mut slowest = slowest.lock().unwrap();
+                                *slowest = took.max(*slowest)
+                            }
+                        });
+                    }
+                });
+            }
+            println!("{cpus} CPUs: {hit:?} of 72 killed in time, the slowest end took {slowest:?}");
+            println!("stops at {:?}", t0.elapsed());
+            carrick::stop(machine);
+            println!("stopped at {:?}", t0.elapsed());
+        }
+    })
+}
