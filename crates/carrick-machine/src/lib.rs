@@ -22,7 +22,7 @@ pub use wreck::*;
 
 pub use carrick_elf::Machine;
 use carrick_wire::wrong;
-pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue, WallTime};
+pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue, Ticks, WallTime};
 use std::{
     io,
     num::{NonZeroU64, NonZeroU128},
@@ -116,7 +116,7 @@ pub struct HostFacts {
 
 /// What the wall clock said when the counter was 0, if it says `now` at `ticks`. Perhaps nobody had a wall clock then. It's
 /// only what a guest adds to its own counter.
-pub fn wall_at_zero(now: SystemTime, ticks: u64, hz: NonZeroU64) -> WallTime {
+pub fn wall_at_zero(now: SystemTime, ticks: Ticks, hz: NonZeroU64) -> WallTime {
     const SECOND: u128 = Duration::from_secs(1).as_nanos();
     let since = |later: Duration| i128::try_from(later.as_nanos()).unwrap_or(i128::MAX);
     let now = match now.duration_since(SystemTime::UNIX_EPOCH) {
@@ -124,7 +124,7 @@ pub fn wall_at_zero(now: SystemTime, ticks: u64, hz: NonZeroU64) -> WallTime {
         Err(before) => since(before.duration()).saturating_neg(),
     };
     // Less than 2⁶⁴ times 2³⁰, so it fits.
-    let runs = u128::from(ticks).saturating_mul(SECOND) / NonZeroU128::from(hz);
+    let runs = u128::from(ticks.0).saturating_mul(SECOND) / NonZeroU128::from(hz);
     let runs = i128::try_from(runs).unwrap_or(i128::MAX);
     let then = if wrong!(TheCounterBeganNow) {
         now

@@ -86,7 +86,7 @@ mod libcs {
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
             SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
             SYS_WAIT4 SYS_wait4,
-            SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask,
+            SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask, SYS_PRCTL SYS_prctl,
             SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,
             SYS_SETPGID SYS_setpgid, SYS_GETPGID SYS_getpgid, SYS_SETSID SYS_setsid, SYS_GETSID SYS_getsid,
             SYS_TKILL SYS_tkill, SYS_TGKILL SYS_tgkill, SYS_RT_SIGPENDING SYS_rt_sigpending, SYS_SET_TID_ADDRESS SYS_set_tid_address,
@@ -98,7 +98,7 @@ mod libcs {
             SYS_FACCESSAT SYS_faccessat, SYS_FACCESSAT2 SYS_faccessat2, SYS_FADVISE64 SYS_fadvise64,
             SYS_GETDENTS64 SYS_getdents64, SYS_GETEGID SYS_getegid, SYS_GETEUID SYS_geteuid, SYS_GETGID SYS_getgid,
             SYS_GETUID SYS_getuid, SYS_IOCTL SYS_ioctl, SYS_MADVISE SYS_madvise, SYS_MREMAP SYS_mremap,
-            SYS_NEWFSTATAT SYS_newfstatat, SYS_PRCTL SYS_prctl,
+            SYS_NEWFSTATAT SYS_newfstatat,
             SYS_SCHED_GETAFFINITY SYS_sched_getaffinity, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo,
         };

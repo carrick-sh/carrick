@@ -7,7 +7,7 @@ use crate::{
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram, wall_at_zero,
+    Images, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
 };
 use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
@@ -140,7 +140,7 @@ impl Backend for Kvm {
         let facts = HostFacts {
             counter_hz: hz,
             // SAFETY: every x86-64 has it. Each CPU of the guest reads the host's own, because `KvmCpu` sets no offset.
-            wall: wall_at_zero(SystemTime::now(), unsafe { _rdtsc() }, hz),
+            wall: wall_at_zero(SystemTime::now(), Ticks(unsafe { _rdtsc() }), hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),

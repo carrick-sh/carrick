@@ -100,6 +100,7 @@ These work:
 | `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
+| `prctl` | both | Only `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
 | `rt_sigprocmask` | both | All of it |
 | `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
@@ -133,7 +134,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `prctl`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
+- On both CPUs: `clock_getres`, `clock_gettime`, `faccessat`, `faccessat2`, `fadvise64`, `getdents64`, `getegid`, `geteuid`, `getgid`, `getuid`, `ioctl`, `madvise`, `mremap`, `newfstatat`, `rseq`, `sched_getaffinity`, `setgid`, `setuid`, `statx`, `sysinfo`
 - Only on x86-64: `access`, `lstat`, `stat`
 
 ## Container images
@@ -268,6 +269,7 @@ any time.
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
+| **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
 | **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 

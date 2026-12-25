@@ -3,7 +3,7 @@ use crate::{HvfCpu, check};
 use applevisor_sys::*;
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Kick, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram, wall_at_zero,
+    Images, Kick, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{
@@ -304,9 +304,9 @@ fn ask(what: unsafe extern "C" fn(*mut u32) -> hv_return_t) -> Result<u32, Creat
 }
 /// What the guest's counter says. Each of its CPUs has an offset of 0.
 #[expect(deprecated, reason = "the replacement is one more crate, for one call")]
-fn ticks() -> u64 {
+fn ticks() -> Ticks {
     // SAFETY: always allowed.
-    unsafe { libc::mach_absolute_time() }
+    Ticks(unsafe { libc::mach_absolute_time() })
 }
 /// The guest reads the same counter as this process, which macOS calls Mach time.
 #[expect(deprecated, reason = "the replacement is one more crate, for one call")]

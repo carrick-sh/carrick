@@ -140,10 +140,10 @@ impl<S: Sys> LinuxThread<S> {
             files: _,
             pipe: _,
             memory: _,
-            // Its limits stay: getrlimit(2).
-            start: _,
+            start,
         } = &**process;
         member.signals.begin_again(at);
+        start.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)
     }
@@ -191,13 +191,6 @@ where
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
         Ok(self.roles(at, process, thread)?)
-    }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let program = parse::<S>(payload.program.bytes)?;
-        let start = first_program(cx, &payload, &program)?;
-        *cx.regs() = UserRegs::start(start.pc, start.sp);
-        Ok(())
     }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -257,6 +250,13 @@ where
         let (process, thread) = (cx.process().clone(), cx.thread().clone());
         let member = &self.process.family.member;
         member.runs_on(&mut cx.at, Forked { process, thread })
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let program = parse::<S>(payload.program.bytes)?;
+        let start = first_program(cx, &payload, &program)?;
+        *cx.regs() = UserRegs::start(start.pc, start.sp);
+        Ok(())
     }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {

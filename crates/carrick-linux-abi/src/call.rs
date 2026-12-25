@@ -109,6 +109,7 @@ calls! {
     SetRobustList,
     GetRobustList,
     Rseq,
+    Prctl,
     Prlimit64,
     Getrandom,
     Uname,
@@ -123,7 +124,6 @@ calls! {
     ClockGetres,
     SchedGetaffinity,
     Sysinfo,
-    Prctl,
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.

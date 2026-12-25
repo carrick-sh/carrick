@@ -815,7 +815,10 @@ impl Board {
             To::Program(_) => 1,
             To::Memory(_) | To::Thread(_) => 0,
         };
-        if missing(after, come) > most && !wrong!(ClosesBeforeAllHasCome) {
+        let missing = missing(after, come);
+        let too_early = missing > most && !wrong!(ClosesBeforeAllHasCome);
+        // More have come than the kernel knows of.
+        if too_early || missing < 0 && !wrong!(ACloseMayForgetSome) {
             let why = format!(
                 "closes stream {} after {after} requests, and {come} have come",
                 stream.0
@@ -868,10 +871,24 @@ impl Board {
                 Ok(sink) => sink,
                 Err(why) => return bad(why, room),
             };
+            if wrong!(ARecvDoesntCount) {
+                sink.asked = sink.asked.wrapping_sub(1)
+            }
+            let come = sink.come();
             let To::Program(input) = &mut sink.to else {
                 let why = format!("asks for bytes of stream {}, which is an output", stream.0);
                 return bad(why, room);
             };
+            if let Some((after, _)) = &input.closing
+                && missing(*after, come) < 0
+                && !wrong!(ARecvAfterTheLast)
+            {
+                let why = format!(
+                    "asks for bytes of stream {}, which it has closed after {after} requests",
+                    stream.0
+                );
+                return bad(why, room);
+            }
             let only = OnlyOne::of(&input.out);
             if only.is_none() && !wrong!(TwoRecvsAtOnce) {
                 let why = format!(
@@ -1419,17 +1436,21 @@ mod tests {
         assert_eq!(board.now().streams.len(), 0);
     }
 
-    /// It says how many requests came before it, and one may still be on its way. The host mustn't forget the stream then.
+    /// It says how many requests came before it. If one is still on its way, the host mustn't forget the stream. And if more have
+    /// come, the kernel has lost count.
     #[test]
     fn a_close_says_how_many_came_before_it() {
         let stream = StreamId(2);
-        for (come, after, missing) in [
+        for (come, after, wrong) in [
             (1, 1, false),
             (2, 2, false),
             (1, 2, true),
             (3, 5, true),
-            // The kernel's number has wrapped, and the host's hasn't yet.
+            (2, 1, true),
+            (1, 0, true),
+            // The kernel's number has wrapped, and the host's hasn't yet. Then the other way round.
             (u32::MAX, 0, true),
+            (0, u32::MAX, true),
             (0, 0, false),
         ] {
             let board = board();
@@ -1443,10 +1464,27 @@ mod tests {
             board.now().streams.insert(stream.0, sink);
             let closed = board.close(stream, after, Kernel::new().reply_to(1));
             let what = format!("{come} have come, and it says {after}");
-            assert_eq!(closed.is_err(), missing, "{what}");
+            assert_eq!(closed.is_err(), wrong, "{what}");
             let known = board.now().streams.contains_key(&stream.0);
-            assert_eq!(known, missing, "{what}");
+            assert_eq!(known, wrong, "{what}");
         }
+
+        // The host counts each kind of request itself.
+        let (board, kernel, offer) = (board(), Kernel::new(), Offer(3));
+        let sink = Sink {
+            job: JOB,
+            to: To::Program(Input::new(Source::bytes(Vec::new()))),
+            sending: 0,
+            closing: false,
+            asked: 0,
+        };
+        board.now().offers.insert(offer.0, sink);
+        board.open(INPUT, offer).expect("somebody offers it");
+        let room = kernel.stream(1, 16).room(0, 16);
+        assert!(board.recv(INPUT, room).is_ok());
+        let closed = board.close(INPUT, 2, kernel.reply_to(2));
+        assert!(closed.is_ok());
+        assert!(!is_open(&board), "it waits after an `Open` and a `Recv`");
     }
 
     const INPUT: StreamId = StreamId(2);
@@ -1526,10 +1564,38 @@ mod tests {
             is_open(&board),
             "the `Close` has its answer, and the `Recv` hasn't"
         );
+        // Its `Close` was to be the last. The first `Recv` is out no more once its answer is on its way, so that's not what is wrong.
+        let state = || {
+            let now = board.now();
+            let sink = &now.streams[&INPUT.0];
+            let To::Program(input) = &sink.to else {
+                panic!("it's an input")
+            };
+            (sink.asked, input.out.load(Relaxed))
+        };
+        while state().1 {
+            thread::yield_now()
+        }
+        let room = kernel.stream(3, 64).room(0, 64);
+        let one_more = Waits::new(&board, move |board| {
+            board.recv(INPUT, room).err().map(|bad| bad.why)
+        });
+        while state().0 == 3 {
+            thread::yield_now()
+        }
         drop(held);
+        let why = one_more.hears();
+        let why = why.expect("a `Recv` that the `Close` didn't count");
+        assert_eq!(
+            why,
+            "asks for bytes of stream 2, which it has closed after 2 requests"
+        );
         assert!(brings.hears());
-        assert_eq!(kernel.hears(), (2, 5, None));
-        assert_eq!(kernel.hears(), (1, 0, None));
+        let mut heard = [(); 3].map(|()| kernel.hears());
+        // The one that is refused has a thread of its own. The other two come in this order.
+        heard.sort_by_key(|(slot, ..)| *slot == 3);
+        let unanswered = Some(HostError::Unanswered);
+        assert_eq!(heard, [(2, 5, None), (1, 0, None), (3, 0, unanswered)]);
         assert!(!is_open(&board));
     }
     /// Each `Recv` gets as much as it has room for, around the end of the ring too. Then the end, as often as somebody asks.

@@ -41,6 +41,16 @@ carrick_wire::mistakes! {
     /// A stream is closed while a request about it is still on its way, and the host forgets it all the same.
     ClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
         says "1 have come, and it says 2"];
+    /// The kernel closes a stream and has forgotten a request about it, and nobody tells it.
+    ACloseMayForgetSome => [
+        "carrick jobs::tests::a_close_says_how_many_came_before_it" says "2 have come, and it says 1",
+        "carrick a_malformed_slot_stops_the_machine" says "closing after more than it says: the machine went on"];
+    /// The host forgets to count a `Recv`. Then it waits for one that has come long ago.
+    ARecvDoesntCount => ["carrick jobs::tests::a_close_says_how_many_came_before_it"
+        says "it waits after an `Open` and a `Recv`"];
+    /// The kernel closes an input and then asks for more, and the host does as if it had counted that one.
+    ARecvAfterTheLast => ["carrick jobs::tests::a_close_beside_a_recv_that_copies"
+        says "a `Recv` that the `Close` didn't count"];
     /// The same for an input. There it's no mistake of the kernel's: its `Recv` may be in another CPU's outbox.
     AnInputClosesBeforeAllHasCome => ["carrick jobs::tests::a_close_waits_for_a_recv_that_is_still_to_come"
         says "the stream is gone, and a `Recv` is to come"];
@@ -181,7 +191,7 @@ carrick_wire::mistakes! {
     ACloseCutsOne => ["carrick tap::tests::a_close_cuts_all_that_wait" says "left: (3, 0, None)"];
     /// A second `Recv` of an input comes beside the first, and the host takes it.
     TwoRecvsAtOnce => ["carrick jobs::tests::a_second_recv_beside_the_first" says "two are out at once",
-        "carrick two_recvs_at_once_stop_the_machine" says "it is still waiting for the kernel"] only_waits 0;
+        "carrick a_wrong_word_about_an_input_stops_the_machine" says "asking twice: the machine went on"];
     /// A program is over, and what it was lent stays open until the kernel's `Close`.
     TheEndLeavesItLent => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent" says "it still waits"];
     /// What waited at the end is answered, and a `Recv` that comes later is served.

@@ -570,6 +570,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Nobody has written these.
         Call::Umask
         | Call::ArchPrctl
+        | Call::Prctl
         | Call::SetRobustList
         | Call::GetRobustList
         | Call::Rseq
@@ -598,7 +599,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::ClockGetres
         | Call::SchedGetaffinity
         | Call::Sysinfo
-        | Call::Prctl
         | Call::Unknown(_) => false,
     }
 }

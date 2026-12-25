@@ -325,7 +325,12 @@ fn a_library_explains_its_names() {
 #[test]
 fn every_crate_takes_the_lints() {
     for krate in fs::read_dir(root().join("crates")).unwrap() {
-        let manifest = krate.unwrap().path().join("Cargo.toml");
+        let krate = krate.unwrap().path();
+        // The Finder of a Mac leaves a `.DS_Store` in each folder that somebody looks into.
+        if !krate.is_dir() {
+            continue;
+        }
+        let manifest = krate.join("Cargo.toml");
         let text = fs::read_to_string(&manifest).unwrap();
         let takes = text.contains("\n[lints]\nworkspace = true\n");
         assert!(takes, "{}", manifest.display());
