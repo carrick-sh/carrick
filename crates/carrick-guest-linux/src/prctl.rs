@@ -135,6 +135,8 @@ fn one_of<T: FromArg>(value: Arg) -> Result<T, Errno> {
     value.read(Errno::EINVAL)
 }
 /// They mean nothing yet.
+///
+/// Bare: how many there are.
 fn zeros<const N: usize>(args: [Arg; N]) -> Result<(), Errno> {
     args.into_iter()
         .try_for_each(|arg| one_of::<Zero>(arg).map(|_| ()))

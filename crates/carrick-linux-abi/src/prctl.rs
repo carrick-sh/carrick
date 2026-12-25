@@ -39,7 +39,7 @@ impl Itself {
             late_at_first: self.late,
             new_code: match self.new_code {
                 NewCode::NeverHere if !wrong!(ItsChildrenMayNotEither) => NewCode::May,
-                its => its,
+                its @ (NewCode::May | NewCode::Never | NewCode::NeverHere) => its,
             },
             ..self
         };

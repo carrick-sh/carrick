@@ -100,8 +100,6 @@ struct Known<S: Sys> {
     /// Whoever is just leaving children behind.
     leaving: Option<Leaving<S>>,
     /// Some process has asked for a signal at its parent's end. This never goes back: without it, nobody has to look for one.
-    ///
-    /// Bare: a yes or a no.
     some_want_a_signal: bool,
 }
 impl<S: Sys> Law for Known<S> {
