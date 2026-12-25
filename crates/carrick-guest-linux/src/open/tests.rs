@@ -456,14 +456,18 @@ fn without_an_image_no_path_leads_anywhere() {
             let (root, file) = (texts.at("/"), texts.at("file"));
             let steps = [
                 call(SYS_OPEN, [root, 0]),
-                call(SYS_OPENAT, [NOBODY, file, 0]),
+                call(SYS_OPENAT, [HERE, file, 0]),
                 call(SYS_CHDIR, [root]),
                 call(SYS_GETCWD, [DATA, 100]),
                 call(SYS_READLINK, [file, DATA, 100]),
+                // No descriptor, and one that is no folder.
+                call(SYS_OPENAT, [NOBODY, file, 0]),
+                call(SYS_OPENAT, [1, file, 0]),
             ];
             let mut host = boot_on(1);
             let (_, answers) = runs_in(&mut host, None, 1, &program(&steps, &texts.0));
-            assert_eq!(answers, [no(Errno::ENOENT); 5]);
+            assert_eq!(answers[..5], [no(Errno::ENOENT); 5]);
+            assert_eq!(answers[5..], [Errno::EBADF, Errno::ENOTDIR].map(no));
             stop(host)
         },
     )

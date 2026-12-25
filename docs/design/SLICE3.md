@@ -658,7 +658,7 @@ pub(crate) struct Wanted { pub read: bool, pub write: bool, pub run: bool }
 
 /// A root, and a folder to begin in.
 pub(crate) struct Place<S: Sys> { pub root: Node<S>, pub folder: Node<S> }
-/// The process's own `Place`, under one lock. `None` without an image, and then every path is ENOENT.
+/// The process's own `Place`, under one lock. `None` without an image, and then nothing is at any path (ENOENT).
 pub(crate) struct OfProcess<S: Sys>(Option<Locked<Place<S>, ObjectL, S>>);
 ```
 

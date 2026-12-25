@@ -157,13 +157,13 @@ fn begin<S: Sys>(
     to: RelativeTo,
     path: &Path<S>,
 ) -> Result<Place<S>, Errno> {
-    // Without an image nothing is there.
-    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT)?;
+    // Without an image nothing is there. But a descriptor that is none is heard of first.
+    let place = me.process.paths.now(&mut cx.at).ok_or(Errno::ENOENT);
     if path.is_absolute() && !wrong!(TheDescriptorIsAlwaysAsked) {
-        return Ok(place);
+        return place;
     }
     let fd = match to {
-        RelativeTo::WorkingFolder => return Ok(place),
+        RelativeTo::WorkingFolder => return place,
         RelativeTo::Descriptor(fd) => fd,
         RelativeTo::Nothing => return Err(Errno::EBADF),
     };
@@ -176,7 +176,7 @@ fn begin<S: Sys>(
             return Err(Errno::ENOTDIR);
         }
     };
-    Ok(Place { folder, ..place })
+    Ok(Place { folder, ..place? })
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
 pub(crate) fn early<S: Sys>(
