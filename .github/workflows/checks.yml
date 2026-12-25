@@ -73,11 +73,19 @@ jobs:
       # The bare guest has to link, not only type-check.
       - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
 
+  # In two parts, because one after the other they came close to the limit. The second is whatever the first leaves
+  # out, so that a new crate is always in one of them.
   checks:
     needs: what
     if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crates:
+          - -p carrick-ladder
+          - --workspace --exclude carrick-sync --exclude carrick-ladder
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,15 +102,15 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
-      # The job `sync` has the one that is left out.
+      # The job `sync` has the crate that both parts leave out.
       # Go on after a failure: a test file may be red only because a record is missing, and a later
       # one prints that record.
-      - run: cargo test --locked --workspace --exclude carrick-sync --all-targets --no-fail-fast
+      - run: cargo test --locked ${{ matrix.crates }} --all-targets --no-fail-fast
         env:
           CARRICK_PART: elsewhere
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
-      - run: cargo test --locked --workspace --doc
+      - run: cargo test --locked ${{ matrix.crates }} --doc
         env:
           RUSTC_BOOTSTRAP: 1
       # What machine this was, and what its KVM had to say.
@@ -124,6 +132,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-sync --all-targets
+      - run: cargo test --locked -p carrick-sync --doc
+        env:
+          RUSTC_BOOTSTRAP: 1
 
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
