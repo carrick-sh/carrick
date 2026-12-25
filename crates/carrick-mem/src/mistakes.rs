@@ -43,13 +43,17 @@ carrick_wire::mistakes! {
         says "no memory, and a piece was on its own list"];
     /// Two CPUs have something on their lists, and whoever waits goes on after the first one.
     TheFirstToGiveWillDo => ["carrick-ladder a_touch_waits_for_each_cpu"
-        says "a second CPU still had some"];
+        says "a second CPU still had some",
+        "carrick-kernel model::memory::many::three_cpus_and_a_frame_for_each"
+            says "no memory, and nobody had more than one frame"];
     /// Whoever finds no frame notes who has something on the way, lets go of the lock, and then gets in line with that.
     NotesBeforeItsInLine => ["carrick-ladder whoever_gets_in_line_looks_again"
         says "no memory, and a frame was on its way"];
     /// Whoever becomes the first in line is refused with the last one, though somebody has had something on the way since.
     TheNextOneIsRefusedToo => ["carrick-ladder the_next_in_line_is_not_refused_too"
-        says "the next in line was refused as well"];
+        says "the next in line was refused as well",
+        "carrick-kernel model::memory::many::two_cpus_and_a_frame_for_each"
+            says "no memory, and nobody had more than one frame"];
     /// Whoever comes takes a free frame, though others stand in line.
     PassesTheLine => ["carrick-ladder a_long_run_holds_nobody_up" says "somebody passed the line"];
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
@@ -60,10 +64,10 @@ carrick_wire::mistakes! {
         says "PAGE: a CPU goes on, and memory is still on its way there"];
     /// Whoever waits for memory goes on once no CPU has any on its list. On a busy machine that may never be.
     WaitsUntilNobodyGives => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
-        says "nothing is on its way that it could wait for"] only_waits 2;
+        says "nothing is on its way that it could wait for"];
     /// A CPU has given all back, and there was no frame. Whoever waits for one doesn't hear of that.
     NobodySaysThatAllIsBack => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
-        says "nothing is on its way that it could wait for"] only_waits 2;
+        says "nothing is on its way that it could wait for"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.
