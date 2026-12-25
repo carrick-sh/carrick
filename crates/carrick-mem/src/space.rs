@@ -1086,6 +1086,7 @@ impl<S: Sys> Front<S> {
         let slots = slots.and_then(|slots| slots.get_mut(place(turn.start)..));
         let mut took = false;
         for slot in slots.into_iter().flatten().take(turn.pages.0) {
+            S::step();
             if slot.frame().is_some() {
                 Front::replace(slot, PageSlot::empty(), out);
                 took = true
@@ -1279,6 +1280,10 @@ impl<S: Sys> Space<S> {
             let first = layout.first_in(range).map(|(_, mapping)| mapping.clone());
             first.filter(|_| wrong!(AnObjectWaitsForTheOthers))
         });
+        #[cfg(carrick_planted)]
+        if wrong!(AForgetKeepsTheLock) && matches!(to, Becomes::Forgotten) {
+            self.entries_go(at, me, range)
+        }
         let mut old = Shootdown::new(self);
         let done = self.go_on(at, me, range, &mut to, &mut old);
         if flushes_later(&done) {
@@ -1627,6 +1632,20 @@ impl<S: Sys> Space<S> {
             tables.change(front.turn(turn), to, out)
         })
     }
+    /// For the mistakes: all entries for these pages go in one hold of the lock on the page tables. Nothing else is wrong with it.
+    #[cfg(carrick_planted)]
+    fn entries_go(&self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: VaRange) {
+        let mut old = Shootdown::new(self);
+        self.layout.write(at, me, |layout, at| {
+            let mut turns = Turns(Some(range), AT_ONCE);
+            self.tables.with(at, |tables, _| {
+                while let Some(turn) = turns.next(&layout.front) {
+                    tables.change(layout.front.turn(turn), To::Gone, &mut old)
+                }
+            });
+            old.release(at)
+        })
+    }
     /// What is mapped in `moves.from`, a part of one mapping, is at `moves.to` from now on, with its pages.
     ///
     /// Until the first page moves it can fail, and a kill stops it. Then the old place is as it was, and at the new one there is
@@ -1646,6 +1665,10 @@ impl<S: Sys> Space<S> {
         })?;
         match self.make_ready(at, me, &moves, leaves) {
             Ok(rooms) => {
+                #[cfg(carrick_planted)]
+                if wrong!(AMoveKeepsTheLock) {
+                    self.entries_go(at, me, moves.from)
+                }
                 self.move_pages(at, me, &moves, moves.from);
                 self.arrive(at, me, moves, leaves, rooms);
                 Ok(())
@@ -1856,8 +1879,11 @@ impl<S: Sys> Space<S> {
             }
             layout.put(&mut rooms, to.start, new);
             layout.join(to.end(), &mut rooms);
-            // Not before that: the new place may be in the same block as the old one.
-            self.give_back(at, layout, from, &mut old);
+            // A step gives back each block that it empties. What is left are those with a page that [no mapping had
+            // reached](Rooms::lists) before. Not before that: the new place may be in the same block as the old one.
+            if !wrong!(AMoveLeavesItsBlocks) {
+                self.give_back(at, layout, from, &mut old)
+            }
             layout.moves = None;
             old.release(at)
         })

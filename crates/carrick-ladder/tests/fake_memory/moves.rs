@@ -5,7 +5,7 @@ use crate::{
     move_tests::{BLOCK, byte as numbered, fill, moved},
     space_tests::{extend, forget, relocate},
 };
-use carrick_mem::Leaves;
+use carrick_mem::{Leaves, STEPS_IN_ONE_HOLD};
 
 /// What a page is: whether anybody may write there, and its byte. Or nothing is mapped.
 type Page = Option<(bool, u8)>;
@@ -382,6 +382,80 @@ fn nothing_old_is_seen_again() {
                     break;
                 }
             }
+            nothing_is_out(cx, "all that")
+        })
+    })
+}
+
+/// The same old page in a block where only a page that nobody has touched is still mapped. That one moves away, so no mapping reaches into
+/// the block any more. It goes, and as much is in use as if the old page had gone at once.
+#[test]
+fn a_block_that_nobody_reaches_goes() {
+    const FIRST: usize = 2 * BLOCK;
+    alone("moves::a_block_that_nobody_reaches_goes", || {
+        once(16 << 20, |cx| {
+            let mut in_use = |has_memory: bool| {
+                let space = Active::own(cx);
+                map(cx, &space, Some(here((FIRST, 1)).start), 2, WRITE).expect("room");
+                fill(cx, &space, FIRST + 1, 1);
+                let child = shared_tests::fork(cx, &space);
+                let more = if has_memory { u32::MAX } else { 0 };
+                let (gone, no) =
+                    Refuse::From(more).during(|| unmap(cx, &space, here((FIRST + 1, 1))));
+                assert_eq!((gone, no), (Ok(()), !has_memory));
+                drop(child);
+                let to = here((4 * BLOCK, 1));
+                relocate(cx, &space, here((FIRST, 1)), to, Leaves::Nothing).expect("room");
+                cx.drain();
+                let in_use = left();
+                drop(space);
+                nothing_is_out(cx, "all that");
+                in_use
+            };
+            let [with, without] = [true, false].map(&mut in_use);
+            assert_eq!(without, with, "in use after the last mapping has gone")
+        })
+    })
+}
+
+/// A move and a forget go over 13 blocks, and each page there has been touched. That's more than one hold of a spinlock may take. A step is a
+/// page, an entry of a page table or one of a map.
+#[test]
+fn no_hold_is_too_long() {
+    const LEN: usize = 13 * BLOCK;
+    const LIMIT: u64 = STEPS_IN_ONE_HOLD as u64;
+    const _: () = assert!(LEN as u64 > LIMIT);
+    alone("moves::no_hold_is_too_long", || {
+        once(48 << 20, |cx| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(here((0, LEN)).start), LEN, WRITE).expect("room");
+            fill(cx, &space, 0, LEN);
+            // Once as whole blocks, and once page by page.
+            let places = [0, 14 * BLOCK, 28 * BLOCK + 5];
+            for to in places.windows(2) {
+                let [from, to] = [to[0], to[1]].map(|first| here((first, LEN)));
+                let (done, steps) =
+                    Fake::longest_hold(|| relocate(cx, &space, from, to, Leaves::Nothing));
+                println!("a move holds a lock for {steps} steps at most");
+                assert_eq!(done, Ok(()));
+                assert!(
+                    steps <= LIMIT,
+                    "too many steps in one hold of a move: {steps}"
+                )
+            }
+            let (done, steps) = Fake::longest_hold(|| forget(cx, &space, here((places[2], LEN))));
+            println!("a forget holds one for {steps}");
+            assert_eq!(done, Ok(()));
+            assert!(
+                steps <= LIMIT,
+                "too many steps in one hold of a forget: {steps}"
+            );
+            assert_eq!(
+                byte(cx, &space, places[2] as u64),
+                Some(0),
+                "it's forgotten"
+            );
+            drop(space);
             nothing_is_out(cx, "all that")
         })
     })

@@ -54,7 +54,7 @@ carrick_wire::mistakes! {
     /// `madvise` goes over a hole, and the program doesn't hear of it.
     AHoleTakesAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
     /// `madvise` stops at a hole, and nothing behind it hears the advice.
-    AHoleStopsTheAdvice => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
+    AHoleStopsTheAdvice => ["carrick-ladder cases_that_run_already" says "advice-stays: not as on Linux"];
     /// `madvise` goes past the end of a program's addresses, and says nothing.
     NobodyHearsOfTheEnd => ["carrick-ladder cases_that_run_already" says "advice: not as on Linux"];
     /// A mapping refuses the advice, and a hole before that is what the program hears of.

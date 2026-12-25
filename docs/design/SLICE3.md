@@ -958,7 +958,7 @@ So **each layer is first read into a tree of its own, and that is laid over what
 - **No page is copied, and none is counted.** A page that a child has too stays shared, without the right to write.
 - **Several mappings in one call** *(version)* would be a loop of `relocate` inside one `change`. Nothing here rules it out.
 
-**How long a move takes, and a kill waits.** No hold of a spinlock is longer than 6,000 steps, and `random_moves_keep_every_byte` checks that (`STEPS_IN_ONE_HOLD`). But a kill waits for all of step 2. Others don't: it gives way after each 2 MiB, as every long change does (#4965), unless its program has been killed. A program on one CPU of a Ryzen 7950X3D (4.2 GHz, KVM) has measured moves like these, the best of five:
+**How long a move takes, and a kill waits.** No hold of a spinlock is longer than 6,000 steps (`STEPS_IN_ONE_HOLD`). `no_hold_is_too_long` checks that with a move and an `madvise` over 13 blocks: each page and each entry of a page table that a hold goes over is a step, as each entry of a map is. But a kill waits for all of step 2. Others don't: it gives way after each 2 MiB, as every long change does (#4965), unless its program has been killed. A program on one CPU of a Ryzen 7950X3D (4.2 GHz, KVM) has measured moves like these, the best of five:
 
 | What moves | Linux 6.12, same place in 2 MiB | Linux, elsewhere | Here, same place | Here, elsewhere | Here with #4946, same place | and elsewhere |
 |---|---|---|---|---|---|---|
@@ -1067,6 +1067,8 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 | A touch at any moment of a move finds the page, never zeros or a hole, and one of another page waits for one block at most | `a_touch_at_any_look_of_a_move`, `a_touch_beside_a_move` | `ATouchMeetsAMove`, `AMoveKeepsTheList` |
 | A child keeps what it had, and a write at either side stays there | `a_child_keeps_what_its_parent_moves` | `ASharedListIsChanged` (was there already) |
 | Without memory the old place is as it was, at each place where some is asked for | `a_move_without_memory`, `memory_may_run_out_anywhere` with `again` | `AMoveBeginsTooEarly` |
+| No hold of a spinlock takes more than 6,000 steps, however long a move or an `madvise` is | `no_hold_is_too_long` | `AMoveKeepsTheLock`, `AForgetKeepsTheLock` |
+| A block goes with its last mapping, also if a page is still there that no mapping reached | `a_block_that_nobody_reaches_goes` | `AMoveLeavesItsBlocks` |
 | A move that gives up gives back the blocks that it has brought to the new place | `a_move_that_gives_up_leaves_no_block` | `GivingUpLeavesItsBlocks` |
 | A kill leaves all or nothing, and is heard before the first page moves | `a_kill_leaves_no_half_moved_mapping` | `AKillHalvesAMove`, `AMoveIsDeaf` |
 | A move takes no frame for pages, no copy, and one flush for each 2 MiB. After it nobody faults | `a_move_costs_exactly_this` | `AnEvenMoveGoesPageByPage`, `AMoveDropsTheEntries` |

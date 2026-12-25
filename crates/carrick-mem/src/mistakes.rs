@@ -717,6 +717,13 @@ carrick_wire::mistakes! {
     /// The same while it makes everything ready.
     AMoveGetsReadyInOneGo => [
         "carrick-ladder a_long_change_gives_way_after_each_two_mib" says "how often it gives way: Moved"];
+    /// All entries of a move go in one hold of the lock on the page tables, however long it is. So every other CPU may wait for that.
+    AMoveKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a move"];
+    /// The same for pages that are forgotten.
+    AForgetKeepsTheLock => ["carrick-ladder moves::no_hold_is_too_long" says "too many steps in one hold of a forget"];
+    /// The last mapping leaves a block with a page that no mapping reached any more. The block stays, and nobody ever needs it.
+    AMoveLeavesItsBlocks => ["carrick-ladder moves::a_block_that_nobody_reaches_goes"
+        says "in use after the last mapping has gone"];
     /// The same when it has found no memory, and takes back what it has brought.
     GivingUpKeepsItsCpu => ["carrick-ladder moves::a_long_move_that_gives_up_gives_way"
         says "how often a move gives way while it gives up"];
