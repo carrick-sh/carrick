@@ -15,7 +15,7 @@
 //! The file may be damaged, so nobody gets a number out of it unchecked. A [`Piece`] is inside the file, and only a check
 //! makes one.
 use crate::{Record, WallTime, bytes_of, check, filled, laid_out, numbered, record, wrong};
-use core::{fmt, mem::offset_of};
+use core::{fmt, mem::offset_of, num::NonZeroU32};
 
 /// Raise it whenever the same files would give other bytes. That is so with another layout, but also if carrick puts other
 /// files of its own over each image, if [`OwnerBytes`] mean something else, or if a rule for layers is mended.
@@ -30,15 +30,18 @@ const MAGIC: u64 = 0x006b_6369_7272_6163;
 pub const PAGE: u64 = 4096;
 /// The whole file is a multiple of this, because it's mapped into the machine with large pages.
 pub const BLOCK: u64 = 2 << 20;
-/// All images of one machine have this much room together.
+/// All images of one machine have this much room together. So none is longer.
 pub const MOST: u64 = 16 << 30;
 
 record! {
     /// A node's place in its table, plus 1. The root is 1, and 0 is no node.
     pub struct NodeNr(u32);
-    /// A name's place in its table, plus 1. 0 is no name.
-    pub struct NameNr(u32);
+    /// A [`NameNr`] in a record. 0 is no name.
+    struct NameOrNone(u32);
 }
+/// A name's place in its table, plus 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NameNr(NonZeroU32);
 impl NodeNr {
     pub const ROOT: NodeNr = NodeNr(1);
     /// The next one in the table. `None` if there can't be more.
@@ -51,11 +54,25 @@ impl NodeNr {
     }
 }
 impl NameNr {
-    const NONE: NameNr = NameNr(0);
-    pub const FIRST: NameNr = NameNr(1);
+    pub const FIRST: NameNr = NameNr(NonZeroU32::MIN);
+    /// `None` for 0, because no name has that number.
+    ///
+    /// Bare: this makes it a number of its own.
+    pub fn new(nr: u32) -> Option<NameNr> {
+        NonZeroU32::new(nr).map(NameNr)
+    }
     /// The next one in the table. `None` if there can't be more.
     pub fn next(self) -> Option<NameNr> {
         self.0.checked_add(1).map(NameNr)
+    }
+    /// Bare: how many names come before it in the table.
+    fn before(self) -> u32 {
+        self.0.get().saturating_sub(1)
+    }
+}
+impl From<Option<NameNr>> for NameOrNone {
+    fn from(nr: Option<NameNr>) -> NameOrNone {
+        NameOrNone(nr.map_or(0, |nr| nr.0.get()))
     }
 }
 
@@ -126,7 +143,7 @@ record! {
         at: u64,
         modified: WallTime,
         /// What a folder is called.
-        own: NameNr,
+        own: NameOrNone,
         spare: u32,
         owner: OwnerBytes,
     }
@@ -276,7 +293,7 @@ pub struct Sizes {
     pub data: u64,
 }
 impl PackedHead {
-    /// `None` if a number is too large for the file.
+    /// `None` if the file would be longer than [`MOST`].
     pub fn new(sizes: Sizes) -> Option<PackedHead> {
         let nodes = Table {
             at: size_of::<PackedHead>() as u64,
@@ -289,6 +306,9 @@ impl PackedHead {
         let text = names.end(size_of::<PackedName>())?;
         let data = (text.checked_add(sizes.text)?).checked_next_multiple_of(PAGE)?;
         let len = (data.checked_add(sizes.data)?).checked_next_multiple_of(BLOCK)?;
+        if !may_be_so_long(len) {
+            return None;
+        }
         Some(PackedHead {
             magic: MAGIC,
             version: VERSION,
@@ -321,7 +341,8 @@ impl PackedHead {
     /// `len` is how long the file really is. Every word of the head follows from the others and from that, so a head with
     /// one wrong word is never taken.
     pub fn tables(&self, len: u64) -> Result<Tables, BadImage> {
-        let (data, blocks) = (self.data.at, len.is_multiple_of(BLOCK));
+        let data = self.data.at;
+        let may_be = len.is_multiple_of(BLOCK) && may_be_so_long(len);
         let follows = Some(data) == self.text.end(1) || wrong!(AnyTextIsLongEnough);
         // A part that would end behind every number has no end, and nothing begins there.
         let word = if self.magic != MAGIC {
@@ -330,7 +351,7 @@ impl PackedHead {
             "the version"
         } else if self.spare != 0 {
             "the spare word"
-        } else if self.len != len || !blocks {
+        } else if self.len != len || !may_be {
             "the length"
         } else if self.nodes.at != size_of::<PackedHead>() as u64 {
             "where the nodes begin"
@@ -356,6 +377,13 @@ impl PackedHead {
     }
 }
 
+/// Whoever writes an image and whoever reads it ask the same.
+///
+/// Bare: a count of bytes, as the packed file has it.
+fn may_be_so_long(len: u64) -> bool {
+    len <= MOST || wrong!(AnImageHasNoLimit)
+}
+
 /// Where everything is in an image whose head is right. All else in the file is checked here, each time that somebody
 /// asks. `None` is always a damaged file.
 ///
@@ -376,7 +404,7 @@ impl Tables {
     }
     /// Where the [`PackedName`] with this number is.
     pub fn name(&self, nr: NameNr) -> Option<Piece> {
-        self.names.entry::<PackedName>(nr.0)
+        self.names.entry::<PackedName>(nr.0.get())
     }
     /// Where the bytes of a name are: as many as a name can have. What they are, only [`Name::new`] can say.
     pub fn text(&self, name: &PackedName) -> Option<Piece> {
@@ -396,6 +424,11 @@ impl Tables {
         if is_root && kind != Kind::Folder && !wrong!(AnythingIsTheRoot) {
             return None;
         }
+        let yes_or_no = node.runnable <= 1 || wrong!(ANumberIsAYes);
+        let nothing_spare = node.spare == 0 || wrong!(ASpareWordIsAnything);
+        if !(yes_or_no && nothing_spare) {
+            return None;
+        }
         Some(match kind {
             Kind::File => {
                 let bytes = self.data.bytes(node.at, node.size)?;
@@ -405,7 +438,7 @@ impl Tables {
             Kind::Folder => {
                 let end = node.at.checked_add(node.size)?;
                 let inside = end <= self.names.many;
-                let own = (node.own != NameNr::NONE).then_some(node.own);
+                let own = NameNr::new(node.own.0);
                 let above = (NodeNr::ROOT..nr).contains(&node.parent)
                     || is_root && node.parent == NodeNr::ROOT
                     || wrong!(AnyFolderIsAbove);
@@ -468,7 +501,7 @@ impl Folder {
     /// Its name number `place`, counted from 0. They are sorted by their bytes. `None` behind the last one.
     pub fn name(&self, place: u32) -> Option<NameNr> {
         let before = self.first.checked_add(place)?;
-        (place < self.many).then_some(NameNr(before.checked_add(1)?))
+        NameNr::new(before.checked_add(1)?).filter(|_| place < self.many)
     }
 }
 
@@ -492,7 +525,7 @@ impl PackedNode {
             size,
             at,
             modified: facts.modified,
-            own: NameNr::NONE,
+            own: None.into(),
             spare: 0,
             owner: facts.owner,
         }
@@ -518,13 +551,8 @@ impl PackedNode {
     ) -> PackedNode {
         PackedNode {
             parent,
-            own: own.unwrap_or(NameNr::NONE),
-            ..PackedNode::new(
-                Kind::Folder,
-                facts,
-                first.0.saturating_sub(1).into(),
-                many.into(),
-            )
+            own: own.into(),
+            ..PackedNode::new(Kind::Folder, facts, first.before().into(), many.into())
         }
     }
     pub fn facts(&self) -> Facts {

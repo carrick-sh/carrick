@@ -1,0 +1,29 @@
+{
+  "program": "below_the_stack",
+  "arch": "x86_64",
+  "program_sha256": "ce03c517e877c7f47feb2abbcdf95d58c7f8093ee0110e3aab159edc9675f343",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2353,
+  "stdout_sha256": "ad63463e9565d710e845231b1de07fcc2602c0a71112561009b9b120e642ae68",
+  "stdout": "BELOW A STACK\nPROT_READ and PROT_WRITE\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own -12\n    a child writes to that one 0\n    and to the next 0\n  how far the stack has grown 0\nPROT_NONE\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own -12\n    a child writes to that one 0\n    and to the next 0\n  how far the stack has grown 0\nPROT_READ and PROT_GROWSDOWN\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own 0\n    a child writes to that one 11\n    and to the next 0\n  how far the stack has grown 0\nPROT_NONE and PROT_GROWSDOWN\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own 0\n    a child writes to that one 11\n    and to the next 0\n  how far the stack has grown 0\nPROT_READ and PROT_GROWSUP\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own -12\n    a child writes to that one 0\n    and to the next 0\n  how far the stack has grown 0\nTHE SAME, ONCE 1 MIB BELOW IT HAS BEEN UNMAPPED\nPROT_READ and PROT_WRITE\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own -12\n    a child writes to that one 0\n    and to the next 0\n  how far the stack has grown 0\nPROT_NONE\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own -12\n    a child writes to that one 0\n    and to the next 0\n  how far the stack has grown 0\nPROT_READ and PROT_GROWSDOWN\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own 0\n    a child writes to that one 11\n    and to the next 0\n  how far the stack has grown 0\nPROT_NONE and PROT_GROWSDOWN\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own 0\n    a child writes to that one 11\n    and to the next 0\n  how far the stack has grown 0\nPROT_READ and PROT_GROWSUP\n  the page below the stack -12\n  three pages below it -12\n  four pages below it, and one of its own -12\n    a child writes to that one 0\n    and to the next 0\n  how far the stack has grown 0\nA PAGE OF ITS OWN, THREE BELOW THE STACK\n  PROT_GROWSDOWN, from below that page on -22\n  and from above it 0\n  only the hole below that page -12\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      10,
+      11,
+      56,
+      61,
+      157
+    ],
+    "unnoticed": []
+  }
+}

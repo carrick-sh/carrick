@@ -211,6 +211,13 @@ carrick_wire::mistakes! {
     NobodyHearsOfADeadOrphan => [
         "carrick-guest-linux family::tests::leaving_is_one_step" says "whether SIGCHLD has come",
         "carrick-ladder an_orphan_that_had_ended_is_heard" says "how the parent ended"];
+    /// Process 1 has `SA_NOCLDWAIT`, and a parent leaves it children that have ended. No SIGCHLD comes for them, though it comes on Linux.
+    TheRestAreNeverHeard => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "whether SIGCHLD has come",
+        "carrick-ladder programs_from_the_manuals" says "after_echild: not as on Linux"];
+    /// The same, and each of them sends its own SIGCHLD as it goes, also after a wait has said that nobody is left. A program that has
+    /// waited for all of its children, and then waits for a signal, hears one that means nothing.
+    EachOfTheRestIsHeard => ["carrick-guest-linux family::tests::leaving_is_one_step" says "whether SIGCHLD has come after []"];
     /// Process 1 begins to ignore SIGCHLD while a parent is leaving it children that have ended. Those that it had by then stay.
     IgnoredHalfwayStays => ["carrick-guest-linux family::tests::leaving_is_one_step" says "whose number is taken"];
     /// Process 1 gets an orphan and SIGCHLD for it while its first parent is still leaving. There is nobody yet for whom it could wait.
