@@ -1,7 +1,7 @@
 {
   "program": "inherits",
   "arch": "aarch64",
-  "program_sha256": "0b1cabdf6d9930af89f69e69376479615cc3fda8b7e98fa787016eab550cf792",
+  "program_sha256": "ad0e7af21c78ffd07966cc49db11f29e06de65cfa696eb673b77bc2d57c8428b",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "by_sha256": "8e4452d1321b8c75b5e983770bd313435645c6586fb9017b5da610a36d241bdc",
     "noticed": [
       64,
       220,
