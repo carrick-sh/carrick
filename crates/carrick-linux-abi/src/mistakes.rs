@@ -123,4 +123,8 @@ carrick_wire::mistakes! {
     EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
     /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
     TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
+    /// A process sets 2 for whether it may leave a core file, which only Linux itself may, and doesn't hear EINVAL.
+    TwoIsAYes => [
+        "carrick-linux-abi a_process_may_leave_a_core_or_not" says "0x2",
+        "carrick-ladder programs_from_the_manuals" says "dumpable: not as on Linux"];
 }

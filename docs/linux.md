@@ -98,6 +98,7 @@ These work:
 | `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
+| `prctl` | both | Only `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE`: whether the process may leave a core file. 0 and 1, and anything else is EINVAL. A child has what its parent has, and after `execve` it is 1. Nobody writes a core file yet, whatever it says. Every other operation is EINVAL and is counted, also those that Linux knows |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
 | `rt_sigprocmask` | both | All of it |
 | `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |

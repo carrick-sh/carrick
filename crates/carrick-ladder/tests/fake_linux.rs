@@ -173,6 +173,7 @@ const GET_ROBUST_LIST: u64 = 274;
 const DUP3: u64 = 292;
 const PIPE2: u64 = 293;
 const PRLIMIT64: u64 = 302;
+const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const SIGCHLD: u64 = 17;
 const WAITID: u64 = 247;
@@ -1001,7 +1002,8 @@ fn an_orphan_that_had_ended_is_heard() {
     })
 }
 /// SIGQUIT ends a process, and it may leave a core file: `RLIMIT_CORE`. Linux writes one and says so in the status, core(5), and
-/// we do neither. So that is counted. Nobody counts a process that may not leave one, or a signal that never does.
+/// we do neither. So that is counted. Nobody counts a process that may not leave one, by its limit or because it said so, or a
+/// signal that never does.
 #[test]
 fn a_core_that_nobody_writes_is_counted() {
     const NOWHERE: u64 = 8;
@@ -1010,11 +1012,12 @@ fn a_core_that_nobody_writes_is_counted() {
     let segv = Signal::SIGSEGV.get().into();
     alone("a_core_that_nobody_writes_is_counted", || {
         let mut one = OneByOne::new();
-        let got = [0, u64::MAX].map(|longest| {
+        let got = [(0, 1), (u64::MAX, 1), (u64::MAX, 0)].map(|(longest, may)| {
             let fault = (Step::Load(NOWHERE), segv);
             [sends(SIGQUIT), sends(SIGTERM), fault].map(|(ends, status)| {
                 let mut all = Family::new();
                 let child = all.here();
+                all.asks([PRCTL, 4, may], ().into());
                 all.0.push(ends);
                 all.ends();
                 let begins = all.here();
@@ -1026,7 +1029,7 @@ fn a_core_that_nobody_writes_is_counted() {
                 one.gaps_of(&all, begins)
             })
         });
-        assert_eq!(got, [[0, 0, 0], [1, 0, 1]], "cores were counted");
+        assert_eq!(got, [[0, 0, 0], [1, 0, 1], [0, 0, 0]], "cores were counted");
         stop(one.host)
     })
 }
