@@ -4063,6 +4063,60 @@ fn a_touch_waits_for_the_pages_of_a_space() {
         },
     )
 }
+/// A program and its child have one list for their pages, and the program makes one of its own. Meanwhile the child ends. So the old
+/// list goes at the copy, after a look at each of its places. No page goes with it, and no flush came before it. So only whoever
+/// drops the list can say that something is on its way.
+#[test]
+fn a_touch_waits_for_a_list_that_goes_at_a_copy() {
+    static NEEDS: Needs = Needs::new();
+    static STEPS: Steps = Steps::new();
+    static CHILD: Mutex<Option<Ref<Space>>> = Mutex::new(None);
+    let name = "a_touch_waits_for_a_list_that_goes_at_a_copy";
+    let test = |cx: &mut Cx| {
+        if cx.cpu.0 == 1 {
+            return NEEDS.touches(cx, 1);
+        }
+        if cx.cpu.0 == 2 {
+            cx.meet();
+            STEPS.after(1);
+            let child = CHILD.lock().expect("nobody panicked").take();
+            drop(child.expect("the parent has made one"));
+            // What the child had alone is free then, and CPU 1 mustn't find that.
+            let all = all_frames(cx);
+            STEPS.does(1, || ());
+            STEPS.after(3);
+            drop(all)
+        } else {
+            let space = large(cx, 300);
+            *CHILD.lock().expect("nobody panicked") = Some(shared_tests::fork(cx, &space));
+            cx.meet();
+            let mut all = all_frames(cx);
+            // One is for the new list, and one for the page.
+            all.truncate(all.len() - 2);
+            cx.drain();
+            let child_ends = || {
+                STEPS.does(0, || ());
+                STEPS.after(2)
+            };
+            let write = || space.resolve(&mut cx.at, &cx.me, pages(0, 1).start, Access::Write);
+            let goes = || OneEach::during(Place::Counts(Count::FrameBack), || NEEDS.begin(), write);
+            let done = OneEach::during(Place::Counts(Count::ListCopied), child_ends, goes);
+            done.expect("it has the memory");
+            cx.drain();
+            let answer = NEEDS.answer();
+            assert_eq!(answer, 1, "no memory, and a list was on its way back");
+            STEPS.does(2, || ());
+            drop((space, all))
+        }
+        cx.drain();
+        cx.meet();
+        cx.meet();
+        if cx.cpu.0 == 0 {
+            nothing_is_out(cx, name)
+        }
+    };
+    alone(name, || on(3, 16 << 20, 0, test))
+}
 /// Something of its own is on the way back, and nobody else does anything. It gives that back itself, and doesn't sleep for ever.
 #[test]
 fn a_touch_waits_for_its_own_cpu() {

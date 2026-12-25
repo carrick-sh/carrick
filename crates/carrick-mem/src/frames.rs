@@ -1163,6 +1163,11 @@ pub(crate) unsafe fn bury_list<S: Sys>(list: Frame, pages: impl Iterator<Item = 
         // SAFETY: that was the last look at it.
         unsafe { bury::<S>(list, 0) }
     }
+    // Up to 512 pages leave their owner below, one after the other, and they are on this CPU's list only at the end. Most lists come out
+    // of a block that was flushed, and whoever did that has said so already. But one also goes at a copy, without a flush.
+    if !wrong!(AListTellsNobody) {
+        gives_soon::<S>()
+    }
     let frames = &S::memory().frames;
     let words = S::A::window(list).cast::<Neighbours>();
     let (mut many, mut last, mut first) = (0, None::<Neighbours>, None);
