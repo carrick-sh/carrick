@@ -5,6 +5,7 @@
 //! pass what the tests want of a committed one, and only our own lists say which files there can be.
 
 use crate::{
+    ask::WORDS,
     early::SLICES,
     native::{
         Linux, NativeRecord, Refused, early_record_in, early_record_path, first_diff_line,
@@ -41,12 +42,18 @@ fn arch_of(name: &str) -> Option<TargetArch> {
     all.find(|arch| arch.name() == name)
 }
 
+/// What the tests that ask Linux say about it all, in the end.
+pub fn words(log: &str) -> impl Iterator<Item = &str> {
+    log.lines()
+        .filter_map(|line| Some(line.split_once(WORDS)?.1.trim_end()))
+}
+
 /// Puts every new record of a log into this folder, as `native` has them, and says which files these are. If one of them
-/// doesn't fit, it writes none.
+/// doesn't fit, it writes none. It is an error too if nobody asked Linux there.
 pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
     let mut new = from_log(log)?;
-    if new.is_empty() {
-        return Err("the log has no new record".into());
+    if new.is_empty() && words(log).next().is_none() {
+        return Err("the log has no new record, and nobody asked Linux there".into());
     }
     let mut wrong = Vec::new();
     for (path, record) in &mut new {
@@ -58,7 +65,8 @@ pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
                 let changed = changes(&old, record);
                 if !changed.is_empty() {
                     wrong.push(format!(
-                        "{}: Linux says something else than this record.\n{}",
+                        "{}: Linux says something else than this record. If you have changed the program and mean that, delete \
+                         the record and take the run again.\n{}",
                         at.display(),
                         changed.join("\n")
                     ))
@@ -363,6 +371,10 @@ mod tests {
             assert_eq!(all_in(&folder), BTreeMap::from(want));
         }
         refused("nothing\n", &folder, "no new record");
+        // Somebody asked, and Linux said what the records say.
+        let fine = format!("2026-12-24T15:29:51.3490678Z {WORDS}aarch64: all is well\r\n");
+        assert_eq!(take(&fine, &folder), Ok(Vec::new()));
+        assert_eq!(words(&fine).collect::<Vec<_>>(), ["aarch64: all is well"]);
     }
 
     #[test]

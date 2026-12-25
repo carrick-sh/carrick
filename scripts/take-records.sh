@@ -1,8 +1,9 @@
 #!/bin/sh
 # Takes the new records of real Linux out of a run on GitHub and puts them into this tree: `take-records.sh RUN`.
 #
-# Whoever adds or changes a program has no record of it yet. So GitHub's machines ask Linux: the jobs `records`, `checks`
-# and `native-arm64` print each new record, and fail. Then this fetches them. Look at what they say, and commit them.
+# Whoever adds or changes a program has no record of it yet. `ask-linux.sh` gets one, and calls this. If the pull request's
+# checks have run already, its records are in their log too: the jobs `records`, `checks` and `native-arm64` print each new one,
+# and fail. Then this fetches them. Look at what they say, and commit them.
 #
 # It writes nothing at all if
 # - Linux says something else than a record that is here. If you mean that, delete the old record first.
@@ -26,7 +27,7 @@ echo "run $run is of $branch at $commit, by $who" >&2
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 jobs=$(gh api --paginate "$repo/actions/runs/$run/jobs?per_page=100" \
-    --jq '.jobs[] | select(.name | test("^(native-arm64|checks|records)( |$)")) | "\(.id) \(.status) \(.name)"')
+    --jq '.jobs[] | select(.name | test("^(native-arm64|checks|records|ask)( |$)")) | "\(.id) \(.status) \(.name)"')
 [ -n "$jobs" ] || { echo "run $run has no job that asks Linux" >&2; exit 1; }
 while read -r id status name; do
     if [ "$status" = completed ]; then
