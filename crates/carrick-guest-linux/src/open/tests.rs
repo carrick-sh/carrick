@@ -170,7 +170,8 @@ const FILE: u32 = 3;
 const NOWHERE: u32 = 8;
 
 /// Each case has two mistakes, or something that would be one elsewhere. The one that open(2) looks for first is the answer:
-/// its flags, its path's text, a free number, where it begins, each name, and what is there.
+/// its flags, its path's text, a free number, where it begins, each name, and what is there. That is Linux 6.12's order, and
+/// 6.12.115 has said so. 7.0.14 looks for the number before the text. Carrick does as 6.12 for now.
 #[test]
 fn the_first_mistake_wins() {
     const CREAT: u32 = 0o100;
