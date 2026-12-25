@@ -29,7 +29,9 @@ carrick_wire::mistakes! {
     /// A program has said that it leaves no core file, and one is counted that nobody writes.
     ACoreThatNobodyWants => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
     /// A program asks `prctl` for something that nobody has written, and nobody hears of that.
-    AnotherOperationIsNoGap => ["carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick"];
+    AnotherOperationIsNoGap => [
+        "carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick",
+        "carrick-ladder cases_that_run_already" says "prctl: not as on Linux"];
     /// A new program has a robust list, where the old one had it.
     ARobustListStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// A new program is called as the old one was.

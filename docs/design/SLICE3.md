@@ -648,7 +648,7 @@ The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork` and `mmap` pass. The last three need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmap limits` waits for #4890. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork` and `mmap` pass. `cases_that_run_already` in `tests/slice3.rs` holds them to it, each in the image that its record comes from. `mmap descriptors` runs there too, and still differs. `mmap limits` waits for #4890. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 

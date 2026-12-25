@@ -1,5 +1,5 @@
-//! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass, and nothing runs the others on
-//! carrick.** All that we have of those is what real Linux says to each, so that a slice finds its yardstick ready.
+//! Programs of slices that aren't done. **Only those in [`RUN_ALREADY`] are known to pass.** Of the others we have what real Linux says to
+//! each, so that a slice finds its yardstick ready. `tests/slice3.rs` runs those of slice 3 on carrick, and wants that they still differ.
 //!
 //! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
 //! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
@@ -67,9 +67,54 @@ pub const SLICES: &[Early] = &[
     SLICE_5,
 ];
 
-/// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `cases_that_run_already` in
-/// `tests/children.rs` holds it to that. They have no image, so a case that opens a file can't be here.
-pub const RUN_ALREADY: &[&str] = &["mapfixed", "mapfixedfork", "mmap"];
+/// The slices whose cases all run on carrick, whatever comes of it: `tests/slice3.rs`. It says itself when one does what Linux does. For
+/// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
+pub const TRIED: &[u8] = &[3];
+/// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
+/// of them in its image, and holds it to that. Of all others it wants that they still miss a call.
+pub const RUN_ALREADY: &[&str] = &[
+    "accessx",
+    "closedstdio",
+    "devnullseek",
+    "etchostnamefile",
+    "execfatalstatus",
+    "execvenonutf8",
+    "forkserial",
+    "forkserial-dirty",
+    "mapfixed",
+    "mapfixedfork",
+    "mmap",
+    "mprotect-file",
+    "newfstatat",
+    "openempty",
+    "recursionguard",
+    "rlimitnofile",
+    "rosharedbus",
+    "selfhostnameresolve",
+    "sigaltstack-exec",
+    "escape",
+    "first_file",
+    "lists-ours",
+    "mapfile",
+    "paths",
+    "paths-all",
+    "paths-older",
+    "readfile",
+    "readonly",
+    "readonly-access",
+    "scripts",
+    "scripts-programs",
+    "starts-few",
+    "starts",
+    "whatfiles",
+    "whatfiles-lists",
+    "whatfiles-others",
+    "debian-true",
+    "debian-lists",
+    "alpine-true",
+    "alpine-demonstration",
+    "alpine-lists",
+];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
 pub const CPUS_DIFFER: &[&str] = &[
@@ -349,22 +394,32 @@ const SLICE_3_FILES: Early = Early {
         part("whatfiles-others", "whatfiles", &["others"]),
     ],
     not_ready: &[],
-    later: &[],
+    later: &[Later {
+        case: "readonly-running",
+        until: Until::Slice(6),
+        why: "somebody runs that program, and Linux says ETXTBSY. Carrick says EROFS on purpose, until files can be written",
+    }],
 };
 
-/// A line for an image's own shell. It finds what Docker gives to a container's first program.
-const fn shell(name: &'static str, line: &'static [&'static str; 2]) -> Case {
+/// What Docker gives to a container's first program.
+const FROM_DOCKER: &[&str] = &[
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root",
+];
+/// A program of the image, with these arguments.
+const fn theirs(name: &'static str, path: &'static str, args: &'static [&'static str]) -> Case {
     Case {
         name,
         is_ours: false,
-        args: line,
-        env: &[
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "HOSTNAME=carrick",
-            "HOME=/root",
-        ],
-        ..Case::plain("bin/sh")
+        args,
+        env: FROM_DOCKER,
+        ..Case::plain(path)
     }
+}
+/// A line for an image's own shell.
+const fn shell(name: &'static str, line: &'static [&'static str; 2]) -> Case {
+    theirs(name, "bin/sh", line)
 }
 const fn somebodys(name: &'static str, path: &'static str) -> Case {
     Case {

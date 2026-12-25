@@ -2,7 +2,7 @@
 //! real Linux says to each: `src/early.rs`.
 
 use carrick_ladder::{
-    early::{self, Early, Image, Later, SLICES, Until},
+    early::{self, Early, Image, Later, SLICES, TRIED, Until},
     native::{
         Linux, RecordError, Taken, compare_run, early_record_of, early_record_path, record_of,
         refuses_sha256,
@@ -293,8 +293,10 @@ fn a_lost_call_is_seen() {
 
 /// Once carrick has written every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
 /// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
+/// A slice in `tried` has a test that runs its cases, and that knows better.
 fn have_to_pass_now(
     all: &[Early],
+    tried: &[u8],
     arch: TargetArch,
     ours: &BTreeSet<u32>,
     calls_of: impl Fn(&Case) -> Vec<u32>,
@@ -306,7 +308,7 @@ fn have_to_pass_now(
     let mut now = Vec::new();
     for early in all {
         let cases = early.has_to_pass(all, arch);
-        if all_are_here(&cases) {
+        if !tried.contains(&early.slice) && all_are_here(&cases) {
             let names: Vec<_> = cases.iter().map(|case| case.name).collect();
             now.push(format!("slice {}: {}", early.slice, names.join(" ")))
         }
@@ -331,7 +333,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             .into_iter()
             .map(|(case, now)| (case.name, now))
             .collect();
-        let have_to = have_to_pass_now(SLICES, arch, &ours, |case| {
+        let have_to = have_to_pass_now(SLICES, TRIED, arch, &ours, |case| {
             let record = early_record_of(case, arch, &taken[case.name]).expect("its record");
             let refused = record.refused.expect("nobody has refused it anything");
             match case.is_ours {
@@ -403,8 +405,12 @@ fn whoever_has_all_its_calls_has_to_pass() {
     ];
     for &(ours, want) in HAVE_TO {
         let has: BTreeSet<u32> = ours.iter().copied().collect();
-        let now = have_to_pass_now(TWO, TargetArch::X86_64, &has, calls_of);
+        let now = have_to_pass_now(TWO, &[], TargetArch::X86_64, &has, calls_of);
         assert_eq!(now, want, "carrick has {ours:?}");
+        // A test runs all of slice 3, but for the cases that wait.
+        let now = have_to_pass_now(TWO, &[3], TargetArch::X86_64, &has, calls_of);
+        let rest: Vec<_> = want.iter().filter(|name| **name != THREE).collect();
+        assert_eq!(now.iter().collect::<Vec<_>>(), rest, "carrick has {ours:?}");
     }
 }
 
@@ -426,7 +432,9 @@ fn a_case_for_later_keeps_no_slice_early() {
             let its = TargetArch::ALL.into_iter().any(its);
             assert!(its, "slice {} has no case {case}: {why}", early.slice);
             if let Until::Slice(slice) = until {
-                let comes = SLICES.iter().any(|other| other.slice == *slice);
+                // A slice behind all of these has no list yet. Whoever makes that finds the case here.
+                let comes = SLICES.iter().any(|other| other.slice == *slice)
+                    || SLICES.iter().all(|other| other.slice < *slice);
                 assert!(
                     comes && *slice > early.slice,
                     "{case} has waited for slice {slice}, and that isn't early any more: {why}"

@@ -227,7 +227,7 @@ fn linux(features: Features, image: Image, name: &str, args: &[&str]) -> LaunchS
         ..Container::new(image).command(args)
     }))
 }
-fn with_output(launch: LaunchSpec) -> LaunchSpec {
+pub(crate) fn with_output(launch: LaunchSpec) -> LaunchSpec {
     LaunchSpec {
         stdout: ALL,
         stderr: ALL,
