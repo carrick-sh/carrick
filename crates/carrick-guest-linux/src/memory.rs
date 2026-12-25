@@ -611,21 +611,8 @@ where
         }
         let kind = flags.kind().ok_or(Errno::EINVAL)?;
         let is_private = kind == MapKind::Private;
-        let source = match file {
-            Some(_) if flags.is_special_for_a_file() => return Err(Early::Unwritten.into()),
-            Some(file) => {
-                let source = file.source(kind, rights, PageNr(offset.0.0 as u64))?;
-                if !is_private && source.most.write {
-                    // No file of an image is open for writing. Slice 6 has others.
-                    return Err(Early::Unwritten.into());
-                }
-                Some(source)
-            }
-            None if flags.is_special() || kind == MapKind::Droppable => {
-                return Err(Early::Unwritten.into());
-            }
-            None => None,
-        };
+        let first = PageNr(offset.0.0 as u64);
+        let source = source_of(file, flags, kind, rights, first)?;
         let over_a_file = is_private && source.is_some();
         let kept = |promise: Promise| Kept {
             is_shared: !is_private,
@@ -690,6 +677,35 @@ where
         // It's a file, so it can't be of another kind.
         Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })
+}
+/// What a new mapping shows of its file, if it has one.
+fn source_of<S: Sys>(
+    file: Option<Wanted<S>>,
+    flags: MapFlags<CpuOf<S>>,
+    kind: MapKind,
+    rights: Option<Rights>,
+    first: PageNr,
+) -> Result<Option<Source<S>>, Denied>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let Some(file) = file else {
+        let is_special = flags.is_special() || kind == MapKind::Droppable;
+        return if is_special {
+            Err(Early::Unwritten.into())
+        } else {
+            Ok(None)
+        };
+    };
+    if flags.is_special_for_a_file() {
+        return Err(Early::Unwritten.into());
+    }
+    let source = file.source(kind, rights, first)?;
+    if kind != MapKind::Private && source.most.write {
+        // No file of an image is open for writing. Slice 6 has others.
+        return Err(Early::Unwritten.into());
+    }
+    Ok(Some(source))
 }
 /// Where a new mapping goes. EEXIST if somebody has the place, and the program only wants it if it's free. ENOMEM if there is no gap
 /// for it.

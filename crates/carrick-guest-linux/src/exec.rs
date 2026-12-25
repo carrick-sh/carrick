@@ -124,9 +124,7 @@ where
         close_for_exec(by.cx, me)?
     }
     let mut strings = Again::new(&lists, given.told);
-    let new = new_program(&mut by, me, &from, file, path.text(), given, &mut strings)?;
-    fits(cx, me, &new.space)?;
-    Ok(new)
+    new_program(&mut by, me, &from, file, path.text(), given, &mut strings)
 }
 /// Whether this process may have so much memory: `RLIMIT_AS` and `RLIMIT_DATA`.
 fn fits<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, new: &Space<S>) -> Result<(), Early> {
@@ -171,6 +169,7 @@ where
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, given.told, path, strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
+    fits(by.cx, me, &space)?;
     let name = chain.name;
     Ok(New { space, start, name })
 }
