@@ -506,7 +506,20 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     where
         T: Prompt,
     {
-        self.wait_promptly(at, me, want, Goes::here::<P>())
+        self.wait_prompt_after(at, me, want, |_| ())
+    }
+    /// The same, but `first` runs before anything else, in the lock hold that looks and queues.
+    pub fn wait_prompt_after<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        want: T::Want,
+        first: impl FnOnce(&mut T),
+    ) -> T::Got
+    where
+        T: Prompt,
+    {
+        self.wait_promptly(at, me, want, Goes::here::<P>(), first)
     }
     /// `goes` as for `wait_for`.
     pub(crate) fn wait_promptly<H: MaySleep>(
@@ -515,6 +528,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         me: &Current<'_, P>,
         want: T::Want,
         goes: Goes,
+        first: impl FnOnce(&mut T),
     ) -> T::Got
     where
         T: Prompt,
@@ -524,7 +538,10 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         } else {
             Alerts::NONE
         };
-        let veto = |_: &mut T, _: &mut At<'_, L>| Ok::<_, Infallible>(());
+        let veto = |state: &mut T, _: &mut At<'_, L>| {
+            first(state);
+            Ok::<_, Infallible>(())
+        };
         let Ok(r) = self.wait_for(at, me, want, None, accept, goes, veto);
         must(r.ok(), "I8: a prompt wait ended without its result")
     }
