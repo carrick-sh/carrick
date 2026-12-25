@@ -1129,11 +1129,13 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 |---|---|---|
 | What an `execve` changes for the parent: `setpgid` says EACCES, and the end sends SIGCHLD | #4852 | a merge with `main`, arm64's record of `another`, and what `another` does as a child and without memory |
 | Every program has been refused each of its calls on real Linux, and `NOT_ASKED_YET` is gone (#4823) | #4848 | all records made again on GitHub. It lands after all pieces that bring a program |
-| A fork with 64 MiB takes at most twice as long as in Docker (#4800) | step 2, on the branch `slice2/4800-step2` | step 1 is in. Then somebody has to measure again: before both steps it took 9 times as long |
+| A fork with 64 MiB takes at most twice as long as in Docker (#4800) | step 2 is #4915, and #4912 comes before it, because of `carries` | step 1 is in. Before both steps it took 9 times as long. The author of step 2 has measured half of Docker's time on x86-64, and on the M4 nobody has measured yet |
 | The timed programs on the code that closes the slice, on x86-64 and on the M4 | no pull request | a run of `against-docker` on each. `rewrite` has no number from its final form anywhere |
 | Nothing is left after 2,000 children that were killed, left an orphan or became another program | #4918 | the records of `ends` without each of its calls, a run on both CPUs, a review |
 | In the storm, a kill and an `execve` meet the other calls too, and often enough | #4918 | the same for `storm`. #4918 also says which tests show what three names of this plan meant that nobody wrote |
 | The third form: each program after an `execve` | #4919 | a run on both CPUs. A program that says something else there on real Linux needs a record and a reason |
+| A parent once waited 30 seconds for its child, and nobody knows why (#4885) | no pull request yet, it comes after #4852 | a test that never ends reports what it was doing, and a guard for a kernel that is built without planted mistakes. If it hasn't come back by then, this is enough: not explained, and it reports itself now |
+| A review of the whole kernel, on the code that closes the slice | no pull request | the director starts it once that code is final |
 
 **It would be good to have, and doesn't hold the slice up:** #4890 takes four more cases off `UNFINISHED`. It waits for #4852.
 
