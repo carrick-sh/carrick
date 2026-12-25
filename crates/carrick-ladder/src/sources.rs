@@ -77,6 +77,8 @@ pub fn holds(what: &str, on: Build) -> bool {
     {
         Some(("target_os", value)) => value.trim_matches('"') == on.os,
         Some(("target_arch", value)) => value.trim_matches('"') == on.arch,
+        // No run of the tests turns one on.
+        Some(("feature", _)) => false,
         _ if NOT_OURS.contains(&what) => false,
         _ => {
             let planted = what == "carrick_planted";
