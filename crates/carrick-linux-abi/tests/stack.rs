@@ -1024,13 +1024,17 @@ mod linux {
 
             let ours = parse(&interpreter, OURS).ok().unwrap();
             assert_eq!(ours.room().is_some(), moves, "{name}");
+            // On arm64 Linux has 48 bits for a program, and carrick has 47 on both CPUs. So it may lie there where nothing can be here, and
+            // ours goes to a place of its own.
+            let place = if moves { 0x5555_0000_0000 } else { 0 };
             let ours = if moves {
-                ours.moved_to(UserVa::new(base).unwrap()).unwrap()
+                ours.moved_to(UserVa::new(place).unwrap()).unwrap()
             } else {
                 ours
             };
-            assert_eq!(ours.moved(), Word::from(base), "{name}");
-            assert_eq!(ours.entry.get(), began, "{name}: where it begins");
+            assert_eq!(ours.moved(), Word::from(place), "{name}");
+            let begins = ours.entry.get() - place;
+            assert_eq!(begins, began - base, "{name}: where it begins");
 
             let told = Told {
                 args: 2,
@@ -1046,15 +1050,10 @@ mod linux {
                 this_cpu_can(),
             );
             let stack = stack.read();
-            for key in [
-                AuxKey::PHDR,
-                AuxKey::PHENT,
-                AuxKey::PHNUM,
-                AuxKey::BASE,
-                AuxKey::ENTRY,
-            ] {
+            for key in [AuxKey::PHDR, AuxKey::PHENT, AuxKey::PHNUM, AuxKey::ENTRY] {
                 assert_eq!(stack.aux[&key.0], real.aux[&key.0], "{name}: {key:?}");
             }
+            assert_eq!(stack.aux[&AuxKey::BASE.0], place, "{name}: where it is");
             assert_eq!(
                 real.aux[&AuxKey::ENTRY.0],
                 AT + P,
