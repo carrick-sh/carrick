@@ -893,7 +893,7 @@ mod tests {
     fn the_first_touch_is_said_by_itself() {
         let turns = |docker, carrick| {
             let mut docker = in_docker(run(docker));
-            docker.huge.given = 160 * 32;
+            docker.huge.given = 320 * 32;
             [Turn {
                 docker,
                 carrick: on_carrick(run(carrick)),
@@ -901,28 +901,28 @@ mod tests {
         };
         let timed = TIMED.iter().find(|timed| timed.name == "forks-64-mib");
         let timed = timed.and_then(Timed::first_touch).expect("it has memory");
-        assert_eq!(timed.starts, Starts(160));
+        assert_eq!(timed.starts, Starts(320));
         let whole = judge(&turns(4650, 2470), Some(Rounds(10_000)));
         assert_eq!(whole.answer, Answer::Good);
         let touch = |docker, carrick| whole.first_touch(&timed, &turns(docker, carrick));
-        let slow = touch(1600, 11_840);
+        let slow = touch(3200, 23_680);
         assert_eq!(
             slow.to_string(),
-            "  Docker:  1.600s, from 1.600s to 1.600s
-  carrick: 11.840s, from 11.840s to 11.840s
+            "  Docker:  3.200s, from 3.200s to 3.200s
+  carrick: 23.680s, from 23.680s to 23.680s
   7.40 times Docker's median
-  CPU time in Docker:  3.200s, from 3.200s to 3.200s
-  CPU time on carrick: 23.680s, from 23.680s to 23.680s
+  CPU time in Docker:  6.400s, from 6.400s to 6.400s
+  CPU time on carrick: 47.360s, from 47.360s to 47.360s
   CPU time that Docker didn't get: 0.000ns, from 0.000ns to 0.000ns
   CPU time that carrick didn't get: 0.000ns, from 0.000ns to 0.000ns
   TOO SLOW: each turn alone took at least 7.40 times as long as one in Docker
   The rounds alone, by the medians: 4.640s in Docker and 2.396s on carrick, 0.52 times"
         );
         assert_eq!(slow.answer(), Answer::TooSlow);
-        assert_eq!(touch(1600, 3200).answer(), Answer::Good);
+        assert_eq!(touch(3200, 6400).answer(), Answer::Good);
         assert_eq!(touch(900, 900).answer(), Answer::NoMeasure, "too short");
         // With so few rounds the noise is larger than they are.
-        let says = touch(752_000, 400_000).to_string();
+        let says = touch(1_504_000, 800_000).to_string();
         assert!(
             says.ends_with("0.000ns in Docker and 0.000ns on carrick, nobody knows how many times")
         );

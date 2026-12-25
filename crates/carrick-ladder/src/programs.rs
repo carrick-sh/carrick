@@ -626,8 +626,8 @@ impl Timed {
         rounds.into_iter().chain(mib).chain(then).collect()
     }
     /// The same without a round, if it has much memory: it starts, writes to all of that for the first time, and ends. That is over at
-    /// once. So a turn has as many starts as write to 10 GiB in all, which takes Docker more than a second. 1 MiB is
-    /// there as fast as the program starts, so nobody could tell that by itself.
+    /// once. So a turn has as many starts as write to 20 GiB in all, which takes Docker more than a second: 10 GiB were
+    /// there in 0.7. 1 MiB is there as fast as the program starts, so nobody could tell that by itself.
     pub fn first_touch(&self) -> Option<Timed> {
         let none = Rounds(if wrong!(TheFirstTouchForksToo) { 1 } else { 0 });
         let memory = self.memory.filter(|memory| memory.mib >= HUGE_FROM)?;
@@ -643,7 +643,7 @@ impl Timed {
         })
     }
     /// In MiB.
-    const IN_A_TURN: u32 = 10 << 10;
+    const IN_A_TURN: u32 = 20 << 10;
 }
 /// What `forks` writes if it has done all of this.
 pub fn forks_says(rounds: u32, memory: Memory) -> String {
@@ -1498,19 +1498,19 @@ mod tests {
         let all: Vec<_> = with_memory.collect();
         let want = [
             ["forks-1-mib", "45000 1", ""],
-            ["forks-64-mib", "20000 64", "160 times 0 64"],
+            ["forks-64-mib", "20000 64", "320 times 0 64"],
             [
                 "forks-64-mib-written",
                 "20000 64 written",
-                "160 times 0 64 written",
+                "320 times 0 64 written",
             ],
             [
                 "forks-64-mib-written-beside",
                 "3000 64 written-beside",
-                "160 times 0 64 written-beside",
+                "320 times 0 64 written-beside",
             ],
-            ["forks-512-mib", "6000 512", "20 times 0 512"],
-            ["forks-64-mib-read", "8000 64 read", "160 times 0 64 read"],
+            ["forks-512-mib", "6000 512", "40 times 0 512"],
+            ["forks-64-mib-read", "8000 64 read", "320 times 0 64 read"],
         ];
         assert_eq!(all, want, "what forks is told")
     }
