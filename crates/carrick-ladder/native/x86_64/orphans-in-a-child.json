@@ -1,8 +1,8 @@
 {
   "program": "orphans",
   "arch": "x86_64",
-  "program_sha256": "27b37f4c3f963eb137faa4457ae2bcee18470f0e6f2ffc488a7cd86205902fd2",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "4a721c4a58871f3f7d56841b47a5aeadc1d2b7ff10363fc8d74047137123ad45",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 1

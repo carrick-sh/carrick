@@ -145,8 +145,9 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Linux says the same on both CPUs, but for these three. `O_LARGEFILE` has another number on each, only arm64 looks away
-/// from an address's top byte, and only x86-64 has `dup2` and `poll`.
+/// Linux says the same on both CPUs, but for these four. `O_LARGEFILE` has another number on each, only arm64 looks away
+/// from an address's top byte, and only x86-64 has `dup2` and `poll`. The lowest address that a program may map is 65536 on
+/// x86-64 and 32768 on arm64: `mmap_min_addr` in proc_sys_vm(5), as Debian and Ubuntu build it.
 #[test]
 fn both_cpus_say_the_same() {
     use carrick_ladder::{native::record_of, programs::TargetArch};
@@ -160,7 +161,7 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, ["maps", "null", "descriptors"]);
+    assert_eq!(differ, ["maps", "mappings", "null", "descriptors"]);
 }
 
 /// The old carrick's programs that `docs/design/linux-tests.md` gives a slice.
@@ -487,7 +488,8 @@ fn times_says_what_a_program_did() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            programs::{LINUX, TIMES, TargetArch, committed_path},
+            cpus::{CpuNumber, Known, TwoCpus},
+            programs::{self, TIMES, TargetArch, committed_path},
             times::Run,
         };
         use std::{
@@ -499,6 +501,11 @@ fn times_says_what_a_program_did() {
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
+        // Nobody is tied here. It only has to find two that Linux counts for.
+        let two = TwoCpus {
+            numbers: [0, 1].map(CpuNumber),
+            known: Known::ShareNothing,
+        };
         let time = |program: &Path| {
             let mut times = Command::new(committed_path(&TIMES, arch));
             times.arg(program);
@@ -507,15 +514,18 @@ fn times_says_what_a_program_did() {
         let read = |ran: Output| {
             assert!(ran.status.success(), "{ran:?}");
             let words = String::from_utf8(ran.stdout).expect("text");
-            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+            Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"))
         };
-        for (program, status, bytes) in [
-            ("hello", RecordStatus::Exited(7), 19),
-            ("fault", RecordStatus::Signalled(11), 0),
+        // `forks` wants a number, and says it. Without one it ends with 2.
+        let said = "children that came and went: 3\n".len() as u64;
+        for (program, args, status, bytes) in [
+            ("hello", &[][..], RecordStatus::Exited(7), 19),
+            ("fault", &[], RecordStatus::Signalled(11), 0),
+            ("forks", &["3"], RecordStatus::Exited(0), said),
+            ("forks", &[], RecordStatus::Exited(2), 0),
         ] {
-            let spec = LINUX.iter().find(|spec| spec.name == program);
-            let program = committed_path(spec.expect(program), arch);
-            let run = read(time(&program).output().expect("Linux runs it"));
+            let program = committed_path(programs::named(program), arch);
+            let run = read(time(&program).args(args).output().expect("Linux runs it"));
             assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
         }
         let nothing = time(Path::new("/no/such/program")).output();
@@ -547,7 +557,7 @@ fn times_says_what_a_program_did() {
         let mut words = String::new();
         let output = cat.stdout.as_mut().expect("its output");
         output.read_to_string(&mut words).expect("text");
-        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let run = Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"));
         let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));
