@@ -5,7 +5,7 @@ use core::{
     time::Duration,
 };
 
-/// A point on the machine's counter, which every CPU and the host share.
+/// A point on the machine's counter, which all its CPUs share. It's 0 when the machine begins.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticks(pub u64);

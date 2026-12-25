@@ -32,4 +32,7 @@ carrick_wire::mistakes! {
     /// Whoever reads a wreck finds no interrupt for the CPU that nobody woke.
     WaitingInterruptsAreHidden => ["carrick-kvm a_dead_cpu_shows_its_interrupts"
         says "it never shows"] only_on "x86_64";
+    /// The counters of all other CPUs begin with the host's. A program goes on at another CPU, and time jumps.
+    OnlyTheFirstCpuBegins => ["carrick-kvm two_cpus_never_see_time_go_back"
+        says "time went back"] only_on "x86_64";
 }

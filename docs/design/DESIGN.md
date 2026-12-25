@@ -197,7 +197,7 @@ pub enum Verb { Launch, Kill, Stop }  pub enum News { Loaded, NotStarted(StartEr
 
 // stop.rs and num.rs, slice 1
 pub const fn stop(law: &'static str) -> !;  pub const fn check(ok: bool, law: &'static str);  pub const fn laid_out(ok: bool);  pub fn must<T>(there: Option<T>, law: &'static str) -> T;
-pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its own `Instant` for the same thing
+pub struct Ticks(pub u64);  // the machine's one counter, which is 0 when it begins. `carrick-sync` had its own `Instant` for the same thing
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```
 

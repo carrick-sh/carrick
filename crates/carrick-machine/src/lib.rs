@@ -5,6 +5,7 @@
 //! interrupts or kicks. Everything else is bytes in RAM.
 #![deny(clippy::todo)]
 
+mod counter;
 mod kick;
 mod loader;
 #[cfg(carrick_planted)]
@@ -14,6 +15,7 @@ mod roster;
 #[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod wreck;
 
+pub use counter::{Counter, HostTicks};
 pub use kick::{AlreadyListening, Kick};
 pub use loader::*;
 pub use ram::*;
@@ -103,7 +105,7 @@ pub trait Bell: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct HostFacts {
     pub counter_hz: NonZeroU64,
-    /// [`wall_at_zero`], from the counter that the guest reads.
+    /// [`Counter::wall_at_zero`].
     pub wall: WallTime,
     /// As much as the guest's physical addresses can reach.
     pub max_ram: u64,

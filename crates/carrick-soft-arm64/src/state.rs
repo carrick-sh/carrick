@@ -194,22 +194,32 @@ impl CounterSource {
             hosts: false,
         }
     }
-    /// The host's own `CNTVCT_EL0`, which translated code reads by itself.
+    /// The host's own `CNTVCT_EL0`, less what that said when the machine began. Translated code reads it by itself.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub const fn host() -> Self {
+    pub const fn host(began: carrick_machine::HostTicks) -> Self {
         Self {
             hosts: true,
-            ..Self::provider(crate::machine::ticks, 0)
+            ..Self::provider(host_count, began.0)
         }
     }
-    pub(crate) const fn is_the_hosts(self) -> bool {
-        self.hosts
+    /// What translated code takes from the host's counter, or 0 if it has to ask the handler. The handler is right about any
+    /// counter, so it's also right if the host's was at 0 then.
+    ///
+    /// Bare: a number for the frame of a block.
+    pub(crate) const fn hosts_offset(self) -> u64 {
+        if self.hosts { self.offset } else { 0 }
     }
 
     /// The virtual count now, if this source is live.
     pub fn count(self) -> Option<u64> {
         self.read.map(|read| read().wrapping_sub(self.offset))
     }
+}
+
+/// Bare: what [`CounterSource::provider`] takes.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn host_count() -> u64 {
+    crate::machine::host_ticks().0
 }
 
 impl CpuState {

@@ -1770,6 +1770,28 @@ fn the_wall_clock_is_the_hosts() {
     })
 }
 
+/// `CLOCK_MONOTONIC` is 0 when the machine starts, however long the host has been running. So it is for a second machine.
+#[test]
+fn a_machines_clock_begins_with_it() {
+    carrick::alone(|| {
+        for _ in 0..2 {
+            let before = Instant::now();
+            let machine = carrick::machine();
+            let look = Look::new(|case| {
+                let got = carrick::run(&machine, carrick::spec(&FILE, case)).expect("it runs");
+                got.stdout.bytes
+            });
+            carrick::stop(machine);
+            let (says, most) = (look.since_zero, look.after.1 - before);
+            // The host's two clocks may differ by a little.
+            assert!(
+                (Duration::from_nanos(1)..=most.mul_f64(1.01)).contains(&says),
+                "it began earlier: it says {says:?}, and the machine is {most:?} old at most"
+            );
+        }
+    })
+}
+
 /// Three that aren't there, and one that is, because Linux takes only the low half of a number.
 fn unknown() -> Case {
     let numbered = |n| Call { n, ..good(5, 5) };
