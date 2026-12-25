@@ -1123,37 +1123,39 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 
 ## 7. The end of slice 2
 
-**Not closed yet.** As of batch 51 (#4917, 2026-12-25) these are missing. Whoever lands one of them moves its line to the second table, with what showed it. When the first table is empty, the slice is closed.
+**Not closed yet.** This list has 19 lines. As of 2026-12-25, with batch 51 on `main`, 4 are open, 6 are on their way and 9 are shown. When all are shown, the slice is closed.
 
-| Missing | Where | What it takes |
-|---|---|---|
-| What an `execve` changes for the parent: `setpgid` says EACCES, and the end sends SIGCHLD | #4852 | a merge with `main`, arm64's record of `another`, and what `another` does as a child and without memory |
-| Every program has been refused each of its calls on real Linux, and `NOT_ASKED_YET` is gone (#4823) | #4848 | all records made again on GitHub. It lands after all pieces that bring a program |
-| A fork with 64 MiB takes at most twice as long as in Docker (#4800) | step 2 is #4915, and #4912 comes before it, because of `carries` | step 1 is in. Before both steps it took 9 times as long. The author of step 2 has measured half of Docker's time on x86-64, and on the M4 nobody has measured yet |
-| The timed programs on the code that closes the slice, on x86-64 and on the M4 | no pull request | a run of `against-docker` on each. `rewrite` has no number from its final form anywhere |
-| Nothing is left after 2,000 children that were killed, left an orphan or became another program | #4918 | the records of `ends` without each of its calls, a run on both CPUs, a review |
-| In the storm, a kill and an `execve` meet the other calls too, and often enough | #4918 | the same for `storm`. #4918 also says which tests show what three names of this plan meant that nobody wrote |
-| The third form: each program after an `execve` | #4919 | a run on both CPUs. A program that says something else there on real Linux needs a record and a reason |
-| A parent once waited 30 seconds for its child, and nobody knows why (#4885) | no pull request yet, it comes after #4852 | a test that never ends reports what it was doing, and a guard for a kernel that is built without planted mistakes. If it hasn't come back by then, this is enough: not explained, and it reports itself now |
-| A review of the whole kernel, on the code that closes the slice | no pull request | the director starts it once that code is final |
+**The list is frozen** (owner, 2026-12-25). Only a wrong result, a crash or a hang, a security hole, or something that this plan already demands gets onto it. Everything else becomes an issue of its own.
+
+*Open* has no pull request yet. *On its way* has one, and it isn't on `main`. *Shown* names the commit and the run. Whoever lands something changes its line. What is shown has to be shown once more on the code that closes the slice.
+
+| | What has to be true | State | What is missing, or how it was shown |
+|---|---|---|---|
+| 1 | After an `execve`, `setpgid` says EACCES to the parent, and the child's end sends SIGCHLD | on its way: #4852 | a merge with `main`, arm64's record of `another`, and what `another` does as a child and without memory |
+| 2 | Every program has been refused each of its calls on real Linux, and `NOT_ASKED_YET` is gone (#4823) | on its way: #4848 | all records made again on GitHub. It lands after all pieces that bring a program |
+| 3 | A fork with 64 MiB takes at most twice as long as in Docker (#4800) | on its way: #4915, and #4912 before it, because of `carries` | step 1 is in, and before it the fork took 9 times as long. With #4915 it took 0.34 and 0.43 times as long in two runs on x86-64, in a virtual machine. On the M4 nobody has measured yet |
+| 4 | A child that reads its parent's 64 MiB takes at most twice as long as in Docker (#4821) | open | it takes 64 to 66 times as long on x86-64 (`forks-64-mib-read`, two runs, with #4915). Step 1 of #4821 mends that: a read brings all pages of its 2 MiB that are there already. It's being written on the branch `slice2/4821-a-read-brings-what-is-there`, without a pull request so far |
+| 5 | The timed programs take at most twice as long as in Docker, on the code that closes the slice, on x86-64 and on the M4 | open | a run of `against-docker` on each. `rewrite` has no number from its final form anywhere |
+| 6 | Nothing is left after 2,000 children that were killed, left an orphan or became another program | on its way: #4918 | a run on this head, and one on a Mac. It passed on KVM before the last merge with `main` |
+| 7 | In the storm, a kill and an `execve` meet the other calls too, and often enough | on its way: #4918 | the same. #4918 also says which tests show what three names of this plan meant that nobody wrote |
+| 8 | Each program does after an `execve` what it does on real Linux: the third form | on its way: #4919 | a run on this head. On real Linux no program says anything else there, on both CPUs |
+| 9 | No test hangs without a reason that we know: a parent once waited 30 seconds for its child (#4885) | open | no pull request yet, it comes after #4852: a test that never ends reports what it was doing, and a guard for a kernel that is built without planted mistakes. If it hasn't come back by then, this is enough: not explained, and it reports itself now |
+| 10 | The whole kernel has been reviewed, on the code that closes the slice | open | the director starts it once that code is final |
+| 11 | Every test above passes on KVM x86-64 and on the M4, with at least two CPUs | shown: `04524fe365`, [run 51694548431](https://github.com/carrick-sh/carrick/actions/runs/51694548431) | GitHub's run is green, and all 1,835 tests passed on the M4 |
+| 12 | `prctl` answers for core files, and `signals`, `packs`, `strikes` and `targets` lack nothing any more | shown: `04524fe365`, the same run | #4899. None of them is on `UNFINISHED` any more, and `no_unwritten_case` agrees |
+| 13 | The listed programs and ours agree with their records, but for the unfinished ones | shown: `04524fe365`, the same run | `every_form_of_every_program`: 97 cases as process 1 and as a child, on x86-64. arm64 has a few more |
+| 14 | No program meets an unwritten case that nobody knows of | shown: `04524fe365`, the same run | `no_unwritten_case`: exactly those on `UNFINISHED` do |
+| 15 | Every planted mistake is caught | shown: `04524fe365`, the same run | GitHub's `mistakes`: of 1,162 1,101 noticed, no error. The other 61 belong to another CPU or to Miri, and have jobs of their own. On the M4: 1,029 |
+| 16 | No `todo!` names a piece of this slice | shown: `04524fe365`, by hand, no run | those that are left name slices 3, 4 and 5 |
+| 17 | The idle check finds nothing | shown: `04524fe365`, the same run | each machine of these tests runs it, and one that finds something ends as a failure |
+| 18 | The counts are exact | shown: `04524fe365`, the same run | `a_fork_costs_exactly_this` and `a_pipe_costs_exactly_this` |
+| 19 | Memory may run out, and a wait may take a while, at every place | shown: `04524fe365`, the same run | `memory_may_run_out_anywhere` and `every_wait_may_take_a_while` (2.8) |
+
+**This stays open after the slice:** the first touch of new memory takes 4 to 6 times as long as in Docker. That's over our limit of twice, and slice 2 closes without it. Step 2 of #4821 mends it, beside slice 3.
 
 **It would be good to have, and doesn't hold the slice up:** #4890 takes four more cases off `UNFINISHED`. It waits for #4852.
 
-**This has to be true, and is.** What rests on batch 51's runs has to be shown once more on the code that closes the slice:
-
-| What has to be true | How it was shown |
-|---|---|
-| Every test above passes on KVM x86-64 and on the M4, with at least two CPUs | Batch 51, `04524fe365`: [GitHub's run](https://github.com/carrick-sh/carrick/actions/runs/51694548431) is green, and all 1,835 tests passed on the M4 |
-| `prctl` answers for core files, and `signals`, `packs`, `strikes` and `targets` lack nothing any more | #4899, in batch 51. None of them is on `UNFINISHED` any more, and `no_unwritten_case` agrees in those runs |
-| The listed programs and ours agree with their records, but for the unfinished ones | `every_form_of_every_program`, in batch 51's runs: 97 cases as process 1 and as a child, on x86-64. arm64 has a few more |
-| No program meets an unwritten case that nobody knows of | `no_unwritten_case`: exactly those on `UNFINISHED` do |
-| Every planted mistake is caught | GitHub's `mistakes`: of 1,162 1,101 noticed, no error. The other 61 belong to another CPU or to Miri, and have jobs of their own. On the M4: 1,029 |
-| No `todo!` names a piece of this slice | Looked for by hand in batches 50 and 51. Those that are left name slices 3, 4 and 5 |
-| The idle check finds nothing | Each machine of these tests runs it, and one that finds something ends as a failure |
-| The counts are exact | `a_fork_costs_exactly_this` and `a_pipe_costs_exactly_this` |
-| Memory may run out, and a wait may take a while, at every place | `memory_may_run_out_anywhere` and `every_wait_may_take_a_while` (2.8) |
-
-**The times so far.** All are at most twice Docker's, and none is from the code that closes the slice:
+**The times so far** of the plan's three timed programs. Those that there are, are at most twice Docker's, and none is from the code that closes the slice:
 
 | Program | x86-64, in a virtual machine (`e45d590102`) | M4 (`e915856f7a`) |
 |---|---|---|
