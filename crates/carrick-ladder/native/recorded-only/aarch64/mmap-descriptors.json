@@ -1,0 +1,39 @@
+{
+  "program": "mmap",
+  "arch": "aarch64",
+  "program_sha256": "d4e23e840a087e10dc9ff0cac427fd85b62f3d1583cc194d3d17578d0769a21d",
+  "args": [
+    "descriptors"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1045,
+  "stdout_sha256": "f4982016f85947cf14fdb143905104fa41ef4a36394482c0fc7e8853cbc2e6f8",
+  "stdout": "to read:\n  a file 0\n  a file that is only named -9\n  a folder -19\n  a pipe's end to read -19\n  a pipe's end to write -13\n  nothing -9\nshared, and to write:\n  a file that is open to read -13\n  a folder -13\n  a pipe's end to read -13\n  a pipe's end to write -13\na file that is open to read:\n  to write, and its own 0\n  shared, and to read 0\n  and then to write -13\n  written to its own: 119\n  the file has 127\noffsets:\n  behind the end of a file 0\n  what is there: -\n  inside a page of a file -22\n  inside a page of nothing -22\n  the last page that a file could have 0\n  one behind that -75\n  the last page of all, of a pipe -19\n  one behind that -75\nno page is left that could be written:\n  a file's, and its own -12\n  the same only to read 0\n  and then to write -12\n  a file's, shared, and to read 0\nno address is left:\n  a file, over 2 pages and a hole -12\n  a file that is open to read, shared, and to write -13\n  a folder -19\n  nothing -9\n  one page behind the last that a file could have -75\n  what was there: a\n  a file in place of the 2 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a4a0595067edd654ee225559b5280904a0d0a4203d236a60a0a237fee166c58b",
+    "noticed": [
+      56,
+      57,
+      59,
+      64,
+      215,
+      220,
+      222,
+      226,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}

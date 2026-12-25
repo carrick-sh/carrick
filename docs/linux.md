@@ -103,7 +103,7 @@ These work:
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
-| `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
+| `mmap` | both | Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE` for memory without a file, with `MAP_GROWSDOWN` or `MAP_32BIT`, and for a file with `MAP_SYNC`, or with a flag that `MAP_SHARED_VALIDATE` doesn't know. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
 | `munmap` | both | All of it |
 | `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
@@ -348,6 +348,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **A process ends, and a pipe has several of its numbers** | Its files close from the highest number down, as on Linux. One with several closes at its lowest number. On Linux it closes at its highest, before all that lie in between. A program can tell only if it hears the end of one pipe and then looks at another one without waiting | Each number is closed once, and a file closes with the last of them |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
+| **`MAP_HUGETLB` with a second mistake** | Both sides refuse these three, each with another answer *(Linux 6.12)*. An offset whose end doesn't fit into 64 bits is EOVERFLOW on Linux, and nothing changes. carrick says ENOMEM, or EINVAL if the offset is inside a large page, and what was at a fixed place is gone. With `MAP_SHARED_VALIDATE` it's the other way round: Linux says ENOMEM or EINVAL by the same rule, and what was at a fixed place is gone, while carrick says EINVAL and leaves it. A hint below 2 MiB is EPERM on Linux, and carrick doesn't mind the hint | Each is a program's own mistake, and it hears of it either way. Linux's order comes from its pool of large pages, which carrick doesn't have |
 | **A mapping that a program has only read, and may no longer write to** | It still counts as memory that the program may want to write to, as if it had written there. So `mprotect` can always make it writable again, but `fork` answers ENOMEM if the mapping is longer than the machine's memory. No memory is set aside for it: a later write can still find none. Linux does the same if the read used a large page. Otherwise it stops counting the mapping: then `fork` works, and `mprotect` may answer ENOMEM. This matters only for a mapping longer than all memory, for example two neighbours that were made writable one by one and have become one | On Linux it depends on `transparent_hugepage`, on what the program asked for with `madvise`, and on the place that was read. Here it's always the same |
 | **The 1 MiB below the stack** | For `mmap` it counts as mapped, so `MAP_FIXED_NOREPLACE` there answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close. `mprotect` finds nothing there, as on Linux | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
@@ -393,15 +394,15 @@ Nobody has chosen these for good. Don't rely on them.
 | **A `read` that stops early** | It does at a hole in its memory, or if a signal ends its process while it copies more than 1 MiB. If another process reads through the same descriptor meanwhile, the bytes behind that place are passed over, and neither gets them. The other one can also hear that the file has ended while there are bytes left. On Linux it reads them. If it seeks meanwhile to just where this read would have ended, the next read still begins where this one stopped |
 | **Links in a folder like `/tmp`** | Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux |
 | **Writing to a program that runs** | Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written |
-| **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does |
+| **A damaged image** | Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there |
 | **One file for output and errors, opened twice** | With `Stdio::Inherit` and `>f 2>f`, all of both is in the file, in order. On Linux one overwrites the other |
 
 ## Missing, and often wanted
 
 - **Files.** A program can read the files of an image, but no program can start with one yet, and it
   can't write any. There is no `/proc` or `/tmp`.
-- **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
-  and a child gets a copy of that.
+- **Shared memory with a name.** A program shares memory only with its children. There is no
+  `memfd_create`, no `/dev/shm`, and no System V shared memory.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
   thread.
 - **Signals.** A program can send them, hold them back and ignore them, but it can't catch

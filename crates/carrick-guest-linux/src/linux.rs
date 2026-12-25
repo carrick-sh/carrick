@@ -290,6 +290,8 @@ where
 fn signal(t: Trouble) -> Signal {
     match t {
         Trouble::Memory { .. } => Signal::SIGSEGV,
+        // mmap(2), "SIGBUS".
+        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
         Trouble::Cpu(fault) => match fault {
             UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
             UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
