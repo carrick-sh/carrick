@@ -891,6 +891,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("sigaltstack"),
     Case::plain("wait4"),
     Case {
+        name: "wait4-after-exec",
+        args: &["after-exec"],
+        brings: &["wait4"],
+        ..Case::plain("wait4")
+    },
+    Case {
         name: "wait4-clones",
         args: &["clones"],
         ..Case::plain("wait4")

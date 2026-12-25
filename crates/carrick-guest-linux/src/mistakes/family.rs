@@ -165,7 +165,9 @@ carrick_wire::mistakes! {
         "carrick-kernel model::exits::one::an_exec_beside_the_parents_end"
             says "a child becomes another program that isn't its parent's"];
     /// A child whose parent asked for no signal becomes another program, and a plain wait still doesn't see it.
-    AnotherProgramSendsTheSame => ["carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program"];
+    AnotherProgramSendsTheSame => [
+        "carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program",
+        "carrick-ladder programs_from_the_manuals" says "wait4-after-exec: not as on Linux"];
     /// A child that sends nothing becomes another program while its parent is leaving, and ends. It goes back to that one as a child that
     /// still sends nothing. SIGCHLD is ignored there, and process 1 hears of the child all the same.
     TheOldProgramGoesBack => [
@@ -176,7 +178,8 @@ carrick_wire::mistakes! {
     TheOldOnesSendTheSame => [
         "carrick-guest-linux family::tests::its_parent_is_another_program" says "an old one",
         "carrick-guest-linux family::tests::groups_and_sessions" says "whether SIGCHLD has come",
-        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux"];
+        "carrick-ladder what_an_exec_is_to_the_parent" says "another: not as on Linux",
+        "carrick-ladder programs_from_the_manuals" says "wait4-after-exec: not as on Linux"];
     /// The same, and a child that comes later sends SIGCHLD too.
     EveryChildIsAnOldOne => [
         "carrick-guest-linux family::tests::its_parent_is_another_program" says "one that ended before that",
