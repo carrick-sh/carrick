@@ -20,7 +20,7 @@ carrick_wire::mistakes! {
         "carrick-ladder a_program_becomes_another" says "a CPU runs a program, and has another space than the program's"];
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
-        says "left: End { how: Exited, code: 3 }"];
+        says "a program has another's registers: End { how: Exited, code: 3 }"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;
