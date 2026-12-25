@@ -1,7 +1,8 @@
 //! Reading a kernel file and putting it into RAM. The files are made here, from typed headers.
 use carrick_elf::*;
 use carrick_machine::{
-    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LoadError, Loaded, Start, most_ram,
+    BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, LoadError, Loaded, Start, Ticks,
+    WallTime, most_ram, wall_at_zero,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
@@ -10,6 +11,7 @@ use carrick_wire::{
 use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 
 const RAM: u64 = 4 << 30;
@@ -110,6 +112,7 @@ fn kernel(load: &[(u64, Vec<u8>, u64)]) -> Vec<u8> {
 }
 const FACTS: HostFacts = HostFacts {
     counter_hz: NonZeroU64::new(1_000_000).unwrap(),
+    wall: WallTime(-5),
     max_ram: 1 << 40,
     images_base: Gpa(0x77_0000),
     images_len: 0x88_0000,
@@ -180,7 +183,7 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.record, RAM + 0x5000);
     let want = BootRecord {
         protocol: PROTOCOL,
-        bytes: 136,
+        bytes: 144,
         cpus: 3,
         ram_base: RAM,
         ram_len: LEN,
@@ -188,15 +191,44 @@ fn a_kernel_lands_where_it_says() {
         images_len: 0x88_0000,
         counter_hz: 1_000_000,
         platform: [1, 2, 3, 4],
+        wall: WallTime(-5),
         ..record
     };
     assert_eq!(record, want);
-    assert_eq!(read(&ram, entry.record, 136), bytes_of(&want));
+    assert_eq!(read(&ram, entry.record, 144), bytes_of(&want));
     assert_eq!(read(&ram, record.seed, 32), [5; 32]);
     assert_eq!(own.0, record.free_base, "nobody wanted a place");
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
     assert_eq!(registers.collect::<Vec<_>>(), [(7, 0x70), (9, 0x90)]);
+}
+
+/// A guest has no other clock than its counter, and adds this to it.
+#[test]
+fn the_wall_clock_when_the_counter_was_0() {
+    const NANOS: i128 = 1_000_000_000;
+    let hz = |hz| NonZeroU64::new(hz).unwrap();
+    let years = |n: u64| Duration::from_secs(n * 365 * 24 * 60 * 60);
+    let is_1970 = SystemTime::UNIX_EPOCH;
+    for (now, ticks, hz) in [
+        (is_1970 + years(56), 0, hz(24_000_000)),
+        (is_1970 + years(56), 24_000_000 * 86_400, hz(24_000_000)),
+        // The counter has run for longer than the clock, or somebody has set the clock wrong.
+        (is_1970, 3_000_000_000 * 100, hz(3_000_000_000)),
+        (is_1970 - years(1), 1 << 40, hz(1_000_000_000)),
+    ] {
+        let then = wall_at_zero(now, Ticks(ticks), hz);
+        let runs = i128::from(ticks) * NANOS / i128::from(hz.get());
+        let says = i128::from(then.0) + runs;
+        let is = match now.duration_since(is_1970) {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        };
+        assert_eq!(says, is, "a guest that adds its counter is wrong");
+    }
+    // A counter that makes no sense is no reason to stop.
+    let long_ago = wall_at_zero(is_1970, Ticks(u64::MAX), hz(1));
+    assert_eq!(long_ago, WallTime(i64::MIN));
 }
 
 /// A soft CPU has to hear of each byte, and once it is there. Otherwise it could go on with what was there before.

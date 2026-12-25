@@ -41,5 +41,7 @@ numbered! {
         Killed = 4,
         /// Two parts of the program share a page. Linux may run it, and we don't yet.
         SharedPage = 5,
+        /// There is no such program, or no such working folder, in the image.
+        NotFound = 6,
     }
 }
