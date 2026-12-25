@@ -35,6 +35,8 @@ const WRITE: Rights = Rights {
     write: true,
     execute: false,
 };
+/// A step moves so many bytes at most.
+const IN_A_STEP: usize = 512;
 
 /// Whoever loads a program: a thread, and its token.
 pub trait Loader<S: Sys> {
@@ -410,7 +412,21 @@ fn map_part<S: Sys>(
         ..Kept::from(promise)
     };
     let mark = kept.mark();
-    map(space, by, range, NewMapping { rights, mark, what })
+    map(space, by, range, NewMapping { rights, mark, what })?;
+    takes(by)
+}
+/// A mapping has been made, or a page copied. A program and its interpreter may have 73 parts each, and each part one page to copy
+/// and up to two mappings.
+///
+/// Each counts as much as the bytes of a page. On KVM on an x86-64 host a program with 70 more mappings took 0.33 ms longer to start
+/// and to end, and 0.56 ms if each had a page to copy too: 5 µs for a mapping, and 3 for a page.
+fn takes<S: Sys>(by: &mut impl Loader<S>) -> Result<(), StartError> {
+    for _ in 0..PAGE / IN_A_STEP {
+        if !wrong!(AProgramIsOneStretch) {
+            by.step().or(Err(StartError::Killed))?
+        }
+    }
+    Ok(())
 }
 /// From `start` up to the end of its page there are zeros. That page is the program's own from now on.
 ///
@@ -431,7 +447,8 @@ fn clear<S: Sys>(
     let to = UserRange::new(start, zeros.len()).ok_or(StartError::BadProgram)?;
     let mut to = Transfer::new(space, to);
     by.with(|at, me| to.put_bytes(at, me, zeros))
-        .map_err(no_page)
+        .map_err(no_page)?;
+    takes(by)
 }
 /// Room for the stack, away from the program and from an interpreter that has a place of its own.
 fn make_stack<S: Sys>(

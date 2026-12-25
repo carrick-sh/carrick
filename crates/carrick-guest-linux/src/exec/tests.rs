@@ -616,3 +616,75 @@ fn a_kill_ends_a_long_load() {
         stop(host)
     })
 }
+/// The same for a program of 70 parts, and for an interpreter of so many. Where a part wants zeros behind its bytes, somebody comes
+/// there and copies that page. An `execve` does it with the same code, in a space that no CPU is in yet, so nobody can be held there.
+#[test]
+fn a_kill_ends_a_program_of_many_parts() {
+    const PARTS: usize = 70;
+    /// To map a part takes eight steps, and to copy its page as many.
+    const MAPPED: usize = 2 + SOON / 8;
+    const COPIED: usize = 2 + SOON / 16;
+    const FIRST: usize = 0x1000_0000;
+    /// A part that wants zeros has so many bytes in the file.
+    const BYTES: usize = 100;
+    // Nothing is between two of them, so each stays a mapping of its own.
+    let part = |n: usize| FIRST + 2 * n * PAGE;
+    let zeros = |n: usize| (part(n) + BYTES) as u32;
+    let steps = code(&[call(SYS_EXIT_GROUP, [0])]);
+    let mut pages = steps.clone();
+    pages.resize(2 * PAGE, 0);
+    // The first part wants zeros, and so do all from that one on.
+    let many = |from: usize| {
+        let its_code = segment(FIRST as u32, 5, PAGE, steps.len(), PAGE);
+        let its_data = (1..=PARTS).map(|n| {
+            let len = if n == 1 || n >= from { BYTES } else { PAGE };
+            segment(part(n) as u32, 6, 2 * PAGE, len, PAGE)
+        });
+        let parts: Vec<_> = [its_code].into_iter().chain(its_data).collect();
+        file_as(FileKind::FIXED, FIRST as u32, &parts, &pages)
+    };
+    let mut wants = code(&[call(SYS_EXIT_GROUP, [1])]);
+    let len = wants.len();
+    wants.resize(PAGE, 0);
+    wants.extend(b"/many\0");
+    let named = Segment {
+        kind: SegmentKind::INTERPRETER,
+        ..segment(0, 4, 2 * PAGE, 6, 6)
+    };
+    let wants = file_of(&[segment(CODE, 5, PAGE, len, PAGE), named], &wants);
+    let beside = |first: &[u8], many: &[u8]| {
+        let many = File {
+            path: c"/many",
+            ..File::unnamed(many)
+        };
+        linux_files(Features::default(), &[File::unnamed(first), many])
+    };
+    let (mapped, copied) = (many(1 + MAPPED), many(1));
+    let all = [
+        ("mapping", beside(&mapped, &[]), 1 + MAPPED),
+        ("copying pages", beside(&copied, &[]), 1 + COPIED),
+        ("an interpreter", beside(&wants, &copied), 1 + COPIED),
+    ];
+    alone(
+        "exec::tests::a_kill_ends_a_program_of_many_parts",
+        move || {
+            let mut host = boot();
+            for (job, (what, program, soon)) in (1..).zip(&all) {
+                let soon = zeros(*soon);
+                let image = Packer::new();
+                let news = killed_at(&mut host, image, job, program, &[zeros(1)], soon, what);
+                assert_eq!(news, [News::NotStarted(StartError::Killed)], "{what}");
+                // Without the kill it comes there.
+                host.hold(soon.into());
+                launch_linux(&mut host, job + 10, [0; 3], program);
+                let mut slow = Slow::new(ROOM);
+                slow.serve(&mut host, |_, _| ());
+                only_one_is_at(&host, soon.into());
+                host.let_go(soon.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job + 10, News::Ended(WELL))));
+            }
+            stop(host)
+        },
+    )
+}
