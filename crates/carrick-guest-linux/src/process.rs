@@ -81,8 +81,8 @@ arguments! {
     }
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
-/// it's [`Tid::first_of`] that. Only what `fork` does is written, also glibc's, with the parent's stack or another, and with a child
-/// that sends nothing when it ends. Nobody has written another signal than SIGCHLD.
+/// it's [`Tid::first_of`] that. Only what `fork` and `vfork` do is written, also glibc's `fork`, with the parent's stack or another, and
+/// with a child that sends nothing when it ends. Nobody has written another signal than SIGCHLD.
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So nobody looks at what `put` says.
 /// The child writes `child_tid` itself, in its own memory: [`begins`].
@@ -101,7 +101,12 @@ where
     let at_its_end = flags.at_its_end();
     let is_written =
         matches!(at_its_end, None | Some(Signal::SIGCHLD)) || wrong!(AnyLastSignalWillDo);
-    if !flags.is_a_fork() || !is_written {
+    let memory = if flags.is_a_vfork() {
+        Memory::Lent
+    } else {
+        Memory::Copied
+    };
+    if !(flags.is_a_fork() || memory == Memory::Lent) || !is_written {
         return Err(Early::Unwritten);
     }
     let mut regs = cx.regs().clone();
@@ -114,13 +119,13 @@ where
     let number_goes = flags.tells_the_child().then(|| args.child_tid.read());
     #[cfg(carrick_planted)]
     if wrong!(TheParentGetsTheNumber) {
-        let child = new_process(cx, me, regs, at_its_end, None)?;
+        let child = new_process(cx, me, regs, memory, at_its_end, None)?;
         if let Some(place) = number_goes {
             let _forgotten = place.put_as_the_child(cx, Tid::first_of(child).into());
         }
         return Ok(Tid::first_of(child));
     }
-    let child = new_process(cx, me, regs, at_its_end, number_goes).map(Tid::first_of)?;
+    let child = new_process(cx, me, regs, memory, at_its_end, number_goes).map(Tid::first_of)?;
     if flags.tells_the_parent() && !wrong!(TheParentHearsNoNumber) {
         let put = args.parent_tid.read().put(cx, child.into());
         if wrong!(ABadPlaceRefusesTheFork) {
@@ -150,14 +155,34 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     let regs = cx.regs().clone();
-    new_process(cx, me, regs, Some(Signal::SIGCHLD), None)
+    let last = Some(Signal::SIGCHLD);
+    new_process(cx, me, regs, Memory::Copied, last, None)
 }
-/// A copy of this one, which goes on with `regs`, and to which the call answers 0. It finds its own number
-/// where `number_goes` says.
+/// vfork(2)
+pub(crate) fn vfork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let regs = cx.regs().clone();
+    let last = Some(Signal::SIGCHLD);
+    new_process(cx, me, regs, Memory::Lent, last, None)
+}
+/// What memory a child has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Memory {
+    /// A copy of its parent's.
+    Copied,
+    /// Its parent's own. The parent sleeps until the child has become another program, or has ended: vfork(2). Only what kills the
+    /// parent ends that sleep. A signal that it would take itself waits until then.
+    Lent,
+}
+/// A copy of this one, with a `memory` of its own or the same. It goes on with `regs`, and the call answers 0 to it. It finds its own
+/// number where `number_goes` says.
 fn new_process<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     mut regs: <S::A as Arch>::Regs,
+    memory: Memory,
     at_its_end: Option<Signal>,
     number_goes: Option<PlaceInTheChild<ChildTid>>,
 ) -> Result<Pid, Early>
@@ -165,7 +190,10 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
-    memory::can_be_promised_twice(cx)?;
+    // Nothing is promised once more if there is only one memory.
+    if memory == Memory::Copied || wrong!(AVforkPromisesTwice) {
+        memory::can_be_promised_twice(cx)?
+    }
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
@@ -173,7 +201,11 @@ where
         child.begins_with_an_alert()
     }
     let roles = me.copy(&mut cx.at, child.member(), OfThread::new(number_goes));
-    let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
+    let ready = roles.map(|roles| match memory {
+        Memory::Copied => cx.fork(roles, |copy| *copy = regs),
+        Memory::Lent => cx.lend(roles, |copy| *copy = regs),
+    });
+    let ready = match ready {
         Ok(Ok(ready)) => ready,
         failed => {
             if !wrong!(FailedForkKeepsTheNumber) {
@@ -192,10 +224,14 @@ where
         }
     };
     let done = member.commit(&mut cx.at, ready, child);
-    done.map_err(|why| match why {
+    let child = done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::ends_it(cx, me),
-    })
+    })?;
+    if memory == Memory::Lent && !wrong!(TheLenderGoesOn) {
+        cx.has_it_back()?
+    }
+    Ok(child)
 }
 arguments! {
     pub(crate) struct Wait4Args {

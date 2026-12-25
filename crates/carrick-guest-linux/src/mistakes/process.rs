@@ -39,6 +39,12 @@ carrick_wire::mistakes! {
     TheParentHearsNoNumber => [
         "carrick-ladder the_child_knows_its_number_first" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "forks_like_glibc: not as on Linux"];
+    /// A parent goes on beside its child in one memory, and on one stack.
+    TheLenderGoesOn => ["carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
+        says "a wait takes them in the order in which they came"];
+    /// A program with much memory can't make a child even in its own.
+    AVforkPromisesTwice => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
     /// Whoever has ended, its parent hears that it was process 1.
     EveryWaitSays1 => [
         "carrick-ladder storm" says "not how this one ended: 1",

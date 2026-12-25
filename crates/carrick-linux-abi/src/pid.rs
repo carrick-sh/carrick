@@ -240,6 +240,10 @@ pub struct CloneFlags(u32);
 impl CloneFlags {
     /// `CSIGNAL`: the byte with the signal.
     const SIGNAL: u32 = 0xff;
+    /// `CLONE_VM`
+    const SAME_MEMORY: u32 = 0x100;
+    /// `CLONE_VFORK`
+    const PARENT_WAITS: u32 = 0x4000;
     /// `CLONE_PARENT_SETTID`
     const TELLS_THE_PARENT: u32 = 0x10_0000;
     /// `CLONE_CHILD_CLEARTID`: when the child ends, its number is taken out of its memory, for whoever else has that.
@@ -247,14 +251,20 @@ impl CloneFlags {
     /// `CLONE_CHILD_SETTID`
     const TELLS_THE_CHILD: u32 = 0x100_0000;
     /// A process with a memory of its own, and nothing else but [`at_its_end`](CloneFlags::at_its_end) and who is told its
-    /// number. glibc's `fork` asks for that. Nobody else has the child's memory, so there is nobody for whom its number would have
-    /// to go when it ends: set_tid_address(2).
+    /// number. glibc's `fork` asks for that. The child has memory of its own, so nobody takes its number out of that when it
+    /// ends: set_tid_address(2).
     pub const fn is_a_fork(self) -> bool {
         const BESIDE: u32 = CloneFlags::SIGNAL
             | CloneFlags::TELLS_THE_PARENT
             | CloneFlags::CLEARS_THE_NUMBER
             | CloneFlags::TELLS_THE_CHILD;
         self.0 & !BESIDE == 0
+    }
+    /// A process in its parent's memory, whose parent waits until it lets go of that, and nothing else but
+    /// [`at_its_end`](CloneFlags::at_its_end). vfork(2) says that it is this with SIGCHLD. glibc's `posix_spawn` asks for it too, with
+    /// a stack for the child.
+    pub const fn is_a_vfork(self) -> bool {
+        self.0 & !CloneFlags::SIGNAL == CloneFlags::SAME_MEMORY | CloneFlags::PARENT_WAITS
     }
     /// Its number goes into its parent's memory.
     pub const fn tells_the_parent(self) -> bool {

@@ -111,8 +111,9 @@ These work:
 | `umask` | both | It remembers the mask. There are no files yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
-| `clone` | both | What `fork` does, also glibc's `fork()`, and also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`, which does nothing, because nobody else has the child's memory. ENOSYS for any other signal and for every other flag |
+| `clone` | both | What `fork` does, also glibc's `fork()`, and also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`, which does nothing (below, "A child in its parent's memory"). `CLONE_VM` with `CLONE_VFORK`, and none of those three, is `vfork`, on a stack of its own too: so do glibc's `posix_spawn`, `system` and `popen` ask when `clone3` answers ENOSYS. ENOSYS for any other signal and for every other flag |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
+| `vfork` | x86-64 | All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
 | `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
 | `getpid` | both | All of it |
@@ -124,7 +125,7 @@ These work:
 | `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |
 | `getsid` | both | All of it |
 | `sched_yield` | both | All of it. There are no time slices yet, so a program that computes and never asks for this keeps its CPU for as long as nothing comes in from outside |
-| `set_tid_address` | both | It answers, and doesn't keep the address. Nobody could see that without threads |
+| `set_tid_address` | both | It answers, and doesn't keep the address. Only beside a `vfork` can anybody see that: below, "A child in its parent's memory" |
 | `exit` | both | All of it. A process has only one thread |
 | `exit_group` | both | All of it |
 
@@ -275,6 +276,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
 | **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
 | **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing |
+| **A child in its parent's memory** | If a process ends while another one has the same memory, Linux puts a 0 at the address that `set_tid_address` or `CLONE_CHILD_CLEARTID` has named, and the other one sees it. Here the word stays as it is. That takes a child of `vfork` that calls `set_tid_address` itself, or a parent that is killed while it sleeps. And as nothing ever stops, a parent that sleeps in `vfork` can't be stopped either |
 | **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
 | **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
