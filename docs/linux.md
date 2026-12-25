@@ -111,15 +111,15 @@ These work:
 | `prlimit64` | both | It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. There are no files yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
-| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it: it still sends the signal that this asked for, or none, and a plain wait sees it only if that is SIGCHLD |
-| `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
+| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
+| `clone` | both | Only what `fork` does, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. ENOSYS for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
 | `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
-| `setpgid` | both | All of it but for one error: once a child has done an `execve`, its parent can't move it any more on Linux (EACCES), and here it still can |
+| `setpgid` | both | All of it |
 | `getpgid` | both | All of it |
 | `getpgrp` | x86-64 | All of it |
 | `setsid` | both | All of it. There are no terminals yet that the new session could leave behind |

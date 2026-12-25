@@ -302,6 +302,7 @@ impl From<Stays> for Early {
         match why {
             Stays::NotMine if wrong!(AStrangerIsForbidden) => Errno::EPERM.into(),
             Stays::NotMine => Errno::ESRCH.into(),
+            Stays::IsAnother => Errno::EACCES.into(),
             Stays::NotAllowed => Errno::EPERM.into(),
         }
     }
@@ -312,7 +313,7 @@ arguments! {
 /// setpgid(2)
 ///
 /// Linux's order: a group below 0 (EINVAL), whether that is the caller or a child of its (ESRCH), and then whether it may go
-/// there (EPERM). [`Member::moves`] has the rules.
+/// there (EPERM), or has become another program (EACCES). [`Member::moves`] has the rules.
 pub(crate) fn setpgid<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

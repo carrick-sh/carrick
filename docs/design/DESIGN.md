@@ -255,7 +255,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 **A soft CPU has to hear of every change to its memory,** because it may have translated what was there. So the soft engine names a listener with `GuestRam::listen`, once, from its `create`. `GuestRam::write` copies the host's bytes and then calls it, on the thread that wrote. For bytes that come in another way, as with `read`, `GuestRam::wrote` calls it. On hardware nobody listens. *(1.7b)*
 
-- **Before the listener returns,** no CPU finds an old translation any more, and each CPU that was running one has left it. So the listener needs two things of the engine: which pages hold code, and what each CPU is doing.
+- **Once the listener is back,** a guest that does what its architecture asks for new code runs the new bytes. On x86-64 nobody announces new code. So there no CPU finds an old translation any more, and each that was running one has left it. arm64 asks for `IC IVAU`, `DSB` and `ISB`, and until then a CPU may go on with old instructions, as a real one may. Our kernel does that for each page before a program may run it. So the listener needs to know which pages hold code, and for x86-64 also what each CPU is doing.
 - **It doesn't hold the memory,** because the memory holds the listener. So a function is enough. This was to be a trait, with a weak reference to the whole engine.
 - **A CPU that rings the doorbell counts as out** until `Bell::ring` is back. That runs on the CPU's own thread. If somebody wrote there, and the listener waited for this CPU, it would wait for ever.
 - **Nobody calls `write` or `wrote` while holding a lock** that a CPU's thread may want, because the listener waits for the CPUs.
@@ -331,7 +331,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
 | `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
 | `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
-| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does, and that is once no soft CPU still runs what was there before |
+| `GuestRam::write` and `wrote` | Called before the answer goes out. They return when the soft engine's listener does. By then no soft x86-64 CPU still runs what was there before. A soft arm64 one may, until the guest announces new code, as our kernel does before a program may run a page |
 
 ### 4.4 Waiting (`carrick-sync`)
 
@@ -862,7 +862,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | Slice | Exact counts | Timed |
 |---|---|---|
 | **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
-| **2** | A fork whose child waits for a byte and ends: 10 frames, 1 copied page, 1 copied list of pages, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
+| **2** | A fork whose child waits for a byte and ends: 10 frames, 1 copied page, 1 copied list of pages, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait, also with 1, 64 and 512 MiB in use, and with a child that reads 64 MiB. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
 | **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |

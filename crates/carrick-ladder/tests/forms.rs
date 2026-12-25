@@ -1,5 +1,5 @@
-//! Every case of slice 2 on carrick, in every form that a program can have: as process 1, and as a child of it. A case that is
-//! new on the list is here by itself.
+//! Every case of slice 2 on carrick, in every form that a program can have: as process 1, as a child of it, and as a child
+//! that has become the program. A case that is new on the list is here by itself.
 //!
 //! Some of them still ask for something that nobody has written. Those can't do what they do on Linux, so nobody compares them.
 //! Once somebody writes what they lack, they are compared too. `UNFINISHED` in `src/programs.rs` names them.
@@ -14,7 +14,7 @@ use carrick::{Machine, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{compare_run, record_of},
-    programs::{Case, Form, TargetArch, does_without, slice_2, unfinished},
+    programs::{Case, Form, ON_ONE, TargetArch, does_without, slice_2, unfinished},
     run::{digest, launch_case},
     soft_arm64::too_slow_here,
 };
@@ -53,9 +53,11 @@ enum Did {
 fn all_did(form: Form) -> &'static [(&'static str, Did)] {
     static AS_PROCESS_1: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
     static AS_A_CHILD: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
+    static AFTER_AN_EXEC: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
     let did = match form {
         Form::First => &AS_PROCESS_1,
         Form::Child => &AS_A_CHILD,
+        Form::Execed => &AFTER_AN_EXEC,
     };
     did.get_or_init(|| {
         let (tell, all) = channel();
@@ -95,10 +97,11 @@ fn does(case: &Case) -> Result<Did, String> {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // In `init` and `kills` a child computes for ever, and there are no time slices yet. So on one CPU process 1 would never get a
     // turn again. `thousand` needs 84 MiB.
-    let machine = Machine::builder(kernel).cpus(2).memory(memory_for(case));
+    let cpus = if ON_ONE.contains(&case.name) { 1 } else { 2 };
+    let machine = Machine::builder(kernel).cpus(cpus).memory(memory_for(case));
     let machine = machine.start(HANGS.time()).map_err(says)?;
     let running = machine.run(launch_case(case)).map_err(says)?;
-    let without = does_without(case);
+    let without = does_without(case, host());
     let hangs = thread::scope(|all| {
         let (over, ended) = channel();
         let (machine, program) = (&machine, &running);
@@ -184,12 +187,16 @@ mod every_form_of_every_program {
     fn as_a_child() {
         all_as_on_linux(Form::Child)
     }
+    #[test]
+    fn after_an_exec() {
+        all_as_on_linux(Form::Execed)
+    }
 }
 /// The list of those that lack something is exactly right, for each form. A program that had all that it asks for still has it, and
 /// one that has it now leaves the list, or nobody would notice if it lost it again.
 #[test]
 fn no_unwritten_case() {
-    for form in [Form::First, Form::Child] {
+    for form in Form::ALL {
         let listed: BTreeSet<_> = unfinished(host(), form).collect();
         let those = |which: fn(&Did) -> bool| -> BTreeSet<_> {
             let all = all_did(form).iter().filter(|(_, did)| which(did));
