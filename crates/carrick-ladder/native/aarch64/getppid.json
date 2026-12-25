@@ -1,7 +1,7 @@
 {
   "program": "getppid",
   "arch": "aarch64",
-  "program_sha256": "0f132d680b7fea1e5ffdf78a294f1f91039810fb89eb24e5b6ba3a895a3809a8",
+  "program_sha256": "9b8a089cbc422e3a9ef953441f4e8f099888d5c4494b69a436a1a0906077f60d",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

@@ -2,6 +2,15 @@
 carrick_wire::mistakes! {
     /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
     WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
+    /// The host names a place where no image can be, and the kernel reads there. That may be another program's memory.
+    AnImageLiesAnywhere => ["carrick-ladder an_image_is_in_its_area" says "an image that is in RAM",
+        "carrick-ladder a_launch_with_an_image_in_ram_stops_the_kernel" says "passes, and should stop"];
+    /// Two files of two images have the same numbers, and a program that compares them takes them for one file.
+    AllImagesAreOne => ["carrick-ladder each_image_has_another_number" says "one for each block of 2 MiB"];
+    /// A damaged image says that a file is longer than it is, and a program reads what comes after that.
+    APieceEndsAnywhere => ["carrick-ladder a_piece_ends_with_its_image" says "the file's bytes"];
+    /// A program maps more pages than its file has, and gets those of the next file.
+    AFileGoesOnForEver => ["carrick-ladder a_piece_ends_with_its_image" says "page 514 of 514"];
     /// Whoever walks from object to object goes on after one of another pool, on that one's list.
     WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
         says "it went on from there"];
@@ -39,6 +48,14 @@ carrick_wire::mistakes! {
     /// The same while a map is taken apart. So a file that a process had open may close too early, or never.
     ComingApartLosesASide => ["carrick-ladder collections_keep_what_they_hold"
         says "a map that comes apart loses something"];
+    /// A map is taken apart from its lowest key on. So whoever hears that a dying process has closed a pipe may still find one
+    /// open that has a higher number.
+    ApartFromTheLowest => [
+        "carrick-ladder whoever_hears_of_a_low_end_finds_the_high_one"
+            says "the high end has gone before the low one",
+        "carrick-ladder collections_keep_what_they_hold"
+            says "a map that comes apart loses something",
+    ];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
     CutLosesAPiece => [
         "carrick-ladder a_heap_that_doesnt_add_up_is_named"

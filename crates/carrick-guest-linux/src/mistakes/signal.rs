@@ -61,9 +61,13 @@ carrick_wire::mistakes! {
     /// `tgkill` names a process and a thread of another one, and the signal goes there all the same.
     AnyProcessHasTheThread => ["carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// Whoever only asks for the mask hears that it should have said how to change it.
-    HowIsAlwaysRead => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
+    HowIsAlwaysRead => [
+        "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "rt_sigprocmask: not as on Linux"];
     /// A thread takes its other stack away while it's on it.
-    TheStackInUseCanChange => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
+    TheStackInUseCanChange => [
+        "carrick-ladder another_stack_is_remembered" says "carrick's answers to",
+        "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// Somebody writes where nobody reads, and gets EPIPE but no SIGPIPE.
     NobodyHearsOfABrokenPipe => [
         "carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended",
@@ -106,6 +110,8 @@ carrick_wire::mistakes! {
     FlagsSurviveAnExec => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// A new program has another stack for its handlers, somewhere in the memory of the old one.
     TheOtherStackStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A new program can't see that the old one's other stack had `SS_AUTODISARM`.
+    AnExecForgetsAFlag => ["carrick-ladder a_new_program_has_one_flag_of_the_old_stack" says "carrick's answers to"];
     /// A new program holds back no signal, whatever the old one held back.
     AnExecHoldsNothingBack => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// A signal waits for a process that holds it back, and a new program never hears of it.

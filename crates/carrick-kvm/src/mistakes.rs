@@ -7,6 +7,13 @@ carrick_wire::mistakes! {
     /// Somebody ignores the signal, so it is free. We refuse it all the same.
     IgnoredIsInUse => ["carrick-kvm a_kick_signal_that_is_in_use_is_refused"
         says "nobody handles it"] only_on "x86_64";
+    /// KVM takes an image for memory like any other. Then only this process's own mapping refuses a write, and nobody hears
+    /// that it was one.
+    AnImageIsMemory => ["carrick-kvm an_image_can_be_read_and_run_but_not_written"
+        says "nobody says that it was a write"] only_on "x86_64";
+    /// An image was cut short, and the embedder hears only that some address is bad.
+    NobodySaysWhatIsGone => ["carrick-kvm an_image_that_was_cut_short_breaks_only_its_machine"
+        says "nobody says why"] only_on "x86_64";
     /// `sched_yield` alone, as it was. The thread waits for its turn on the CPU that refuses (#4436).
     OnlyYields => ["carrick-kvm leave::tests::a_thread_leaves_the_cpu_that_refuses"
         says "still on the CPU that refuses"] only_on "x86_64";

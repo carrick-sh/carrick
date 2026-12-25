@@ -143,6 +143,7 @@ impl<S: Sys> Crowded<S> {
                 personality: CROWDED,
                 payload: Bytes::new(&mut cx.at, &[n as u8])?.share(&mut cx.at)?,
                 stdio: [None, None, None],
+                image: None,
             };
             drop(cx.kernel().launch(&mut cx.at, ender)?)
         }
