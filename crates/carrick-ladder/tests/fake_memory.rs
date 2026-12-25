@@ -3646,7 +3646,8 @@ impl Steps {
     fn wait(&self, done: impl Fn() -> bool) {
         let begin = Instant::now();
         while !done() {
-            let late = begin.elapsed().as_secs() >= 60;
+            // Later than whoever waits for an answer: that one says more.
+            let late = begin.elapsed().as_secs() >= 100;
             assert!(!late, "somebody waits for ever, after {:?}", self.0);
             hint::spin_loop()
         }

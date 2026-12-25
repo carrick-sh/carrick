@@ -174,11 +174,11 @@ impl<A: Arch> Sys for Real<A> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
-        thread.wants_memory.store(true, Relaxed);
+        thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
         let done = f(&unsafe { Current::new(thread.word()) });
         if !wrong!(MemoryStaysInFront) {
-            thread.wants_memory.store(false, Relaxed);
+            thread.wants_memory.store(0, Relaxed);
         }
         Some(done)
     }
