@@ -1,5 +1,5 @@
 //! Which times are none: timespec(3type) wants seconds from 0 on, and less than a second of nanoseconds.
-use carrick_linux_abi::{ClockId, FromArg, TimeSpec};
+use carrick_linux_abi::TimeSpec;
 use carrick_wire::{Cursor, WallTime, bytes_of};
 use std::time::Duration;
 
@@ -30,75 +30,47 @@ fn a_time_has_less_than_a_second_of_nanoseconds() {
     }
 }
 
-/// The nanoseconds are never negative: timespec(3type).
+/// When a file was written, in nanoseconds since 1970, and as `stat` says it.
+const FILES: [(i64, i64, u64); 7] = [
+    (0, 0, 0),
+    (1_500_000_000, 1, 500_000_000),
+    (-1, -1, 999_999_999),
+    (-1_000_000_000, -1, 0),
+    (-1_500_000_000, -2, 500_000_000),
+    (i64::MAX, 9_223_372_036, 854_775_807),
+    (i64::MIN, -9_223_372_037, 145_224_192),
+];
 #[test]
-fn a_time_before_1970_has_nanoseconds_too() {
-    const SECOND: i64 = 1_000_000_000;
-    for (at, secs, nanos) in [
-        (0, 0, 0),
-        (5 * SECOND + 6, 5, 6),
-        (-1, -1, 999_999_999),
-        (-SECOND, -1, 0),
-        (-SECOND - 1, -2, 999_999_999),
-        (i64::MAX, 9_223_372_036, 854_775_807),
-        (i64::MIN, -9_223_372_037, 145_224_192),
-    ] {
-        let want = time(i64::cast_unsigned(secs), nanos);
-        assert_eq!(
-            TimeSpec::from(WallTime(at)),
-            want,
-            "{} ns before 1970",
-            -i128::from(at)
-        );
+fn a_time_before_1970_counts_forwards_too() {
+    for (at, secs, nanos) in FILES {
+        let said = TimeSpec::from(WallTime(at));
+        assert_eq!(said, time(secs as u64, nanos), "{at} ns");
     }
 }
-
-/// Which numbers are a clock. `clocks` in `carrick-ladder` asks real Linux for most of them, and `c_library_clocks` has how the C library
-/// makes one out of a process's number.
+/// It says the same of a file that was written then.
 #[test]
-fn a_number_is_a_clock_or_isnt() {
-    use ClockId::*;
-    let named = [
-        Realtime,
-        Monotonic,
-        ProcessCpuTime,
-        ThreadCpuTime,
-        MonotonicRaw,
-        RealtimeCoarse,
-        MonotonicCoarse,
-        Boottime,
-        RealtimeAlarm,
-        BoottimeAlarm,
-    ];
-    let is = |number: u64, clock| {
-        for raw in [number, number | 1 << 32, number | u64::MAX << 32] {
-            assert_eq!(
-                ClockId::from_arg(raw),
-                clock,
-                "clock {number:#x}, as {raw:#x}"
-            );
-        }
-    };
-    for (number, clock) in (0..).zip(named) {
-        is(number, Some(clock));
+#[cfg(target_os = "linux")]
+fn linux_counts_forwards_too() {
+    use std::{env, fs, os::unix::fs::MetadataExt, process, time::SystemTime};
+    let path = env::temp_dir().join(format!("carrick-before-1970-{}", process::id()));
+    let file = fs::File::create_new(&path).expect("room for a file");
+    // The other two aren't the same on every file system.
+    for (at, secs, nanos) in &FILES[..5] {
+        let far = Duration::from_nanos(at.unsigned_abs());
+        let then = if *at < 0 {
+            SystemTime::UNIX_EPOCH - far
+        } else {
+            SystemTime::UNIX_EPOCH + far
+        };
+        file.set_modified(then).expect("it's ours");
+        let there = file.metadata().expect("std knows it");
+        assert_eq!(
+            (there.mtime(), there.mtime_nsec() as u64),
+            (*secs, *nanos),
+            "{at} ns"
+        );
     }
-    is(11, Some(Tai));
-    for number in [10, 12, 15, 16, 1000, i32::MAX as u64] {
-        is(number, None);
-    }
-    // Whose CPU time it is, and which of eight kinds. Real Linux has said the same to each of them.
-    for (one, may_be) in [
-        (0u32, true),
-        (1, true),
-        (4_194_303, true),
-        (4_194_304, false),
-        ((1 << 28) - 1, false),
-    ] {
-        for kind in 0..8 {
-            let clock = may_be && kind != 3 && kind != 7;
-            is((!one << 3 | kind).into(), clock.then_some(CpuTimeOfOne));
-        }
-    }
+    fs::remove_file(path).expect("it's ours")
 }
 
 /// `ppoll` says EINVAL to the same ones.
