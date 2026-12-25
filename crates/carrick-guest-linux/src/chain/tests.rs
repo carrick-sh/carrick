@@ -3,8 +3,8 @@
 extern crate std;
 
 use crate::calls::{
-    CODE, DATA, PAGE, Texts, answers_of, boot_on, call, far, file, file_as, maps, no, runs_in,
-    segment,
+    CODE, DATA, PAGE, Texts, answers_of, boot_on, call, far, file, file_as, maps, names, no,
+    runs_in, segment,
 };
 use crate::load::tests::refused;
 use carrick_arch::UserVa;
@@ -18,7 +18,7 @@ use carrick_ladder::{
     },
 };
 use carrick_linux::{About, Contents, Gid, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_linux_abi::{AuxKey, Errno, Features, First, LINUX, x86_64::*};
+use carrick_linux_abi::{AuxKey, Errno, Features, First, LINUX, ThreadName, x86_64::*};
 use carrick_wire::{Cursor, StartError, bytes_of};
 use std::{
     collections::BTreeMap,
@@ -257,6 +257,77 @@ fn a_script_is_run_by_another_file() {
                     assert_eq!(found.env, ["ONE=1"], "{path} with {args:?}");
                     assert_eq!(found.started_as, path);
                 }
+            }
+        }
+        stop(host)
+    })
+}
+
+/// Its thread is called by the path that somebody has run: a script by its own, and a program that an interpreter loads too. An `execve`
+/// that fails changes nothing.
+///
+/// Linux 6.12 does the same. In `carrick-linux-abi`, `a_program_is_called_by_its_path` asks it.
+#[test]
+fn a_new_program_has_a_name_of_its_own() {
+    let says = |at: u32| {
+        [
+            call(SYS_PRCTL, [16, at]),
+            call(SYS_WRITE, [1, at, ThreadName::LONGEST as u32 + 1]),
+        ]
+    };
+    let own = b"called by itself\0/nothing\0/names\0";
+    let renamed = file(
+        &[
+            &[
+                call(SYS_PRCTL, [15, DATA]),
+                call(SYS_EXECVE, [DATA + 17, 0, 0]),
+            ][..],
+            &says(DATA + 100),
+            &[call(SYS_EXECVE, [DATA + 26, 0, 0])],
+        ]
+        .concat(),
+        own,
+    );
+    let tells = file(&says(DATA), &[]);
+    // It writes to the last page of its stack, because it has none of its own.
+    let loads = [
+        far(SYS_PRCTL, 16, LAST_PAGE, [0; 2]),
+        far(SYS_WRITE, 1, LAST_PAGE, [16, 0]),
+        call(SYS_EXIT_GROUP, [0]),
+    ];
+    let loads = interpreter(FileKind::MOVABLE, 0, PAGE, &code(&loads));
+    let wants = wants(b"/loads\0");
+    alone("chain::tests::a_new_program_has_a_name_of_its_own", || {
+        let image = || {
+            let mut image = tree(&[
+                ("/names", RUNS, &tells),
+                ("/more than sixteen letters", RUNS, &tells),
+                ("/deep/names", RUNS, &tells),
+                ("/loads", RUNS, &loads),
+                ("/wants", RUNS, &wants),
+                ("/script", RUNS, b"#!/names\n"),
+                ("/deep/outer", RUNS, b"#!/script x\n"),
+                ("/renamed", RUNS, &renamed),
+            ]);
+            image.link(&at("/link"), RUNS, b"script").expect("it's new");
+            image
+        };
+        let mut host = boot_on(1);
+        let mut job = 0;
+        for (path, is) in [
+            ("/names", &["names"][..]),
+            ("/more than sixteen letters", &["more than sixte"]),
+            ("//deep/./names", &["names"]),
+            ("/wants", &["wants"]),
+            ("/script", &["script"]),
+            ("/deep/outer", &["outer"]),
+            ("/link", &["link"]),
+            ("/renamed", &["called by itsel", "names"]),
+        ] {
+            for what in both_ways(path, &["zero"], &[]) {
+                job += 1;
+                let (said, _) = runs_in(&mut host, image(), job, &what);
+                assert_eq!(names(&said), is, "what {path} is called");
             }
         }
         stop(host)

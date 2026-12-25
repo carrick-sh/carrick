@@ -44,7 +44,7 @@ use crate::{
 use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_files::Node;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BEHIND, Errno, LONGEST_PATH, Limit, Resource, Told};
+use carrick_linux_abi::{BEHIND, Errno, LONGEST_PATH, Limit, Resource, ThreadName, Told};
 use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
@@ -65,7 +65,7 @@ pub(crate) fn execve<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let (space, start) = all_that_can_fail(cx, me, args)?;
+    let New { space, start, name } = all_that_can_fail(cx, me, args)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -75,7 +75,7 @@ where
     })?;
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
-    me.begin_again(&mut cx.at);
+    me.begin_again(&mut cx.at, name);
     if wrong!(AnExecForgetsItsAlert) {
         let _forgotten = cx.me.word().take_attention();
     }
@@ -90,12 +90,18 @@ where
     // The process is whole again. So this may take its time, and whoever is killed here ends as in any other call.
     close_for_exec(cx, me)
 }
+/// A program that nobody runs yet.
+struct New<S: Sys> {
+    space: Ref<Space<S>>,
+    start: Start,
+    name: ThreadName,
+}
 /// Up to the new program in its own space. The old one doesn't change.
 fn all_that_can_fail<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: ExecveArgs,
-) -> Result<(Ref<Space<S>>, Start), Early>
+) -> Result<New<S>, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
@@ -108,7 +114,7 @@ where
     // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {
-        lists.measure(&mut by, path.text(), stack)?;
+        lists.measure(&mut by, path.text(), stack).map(drop)?
     }
     let from = me.process.paths.now(&mut by.cx.at);
     let file = file_at(&mut by, me, &from, &path)?;
@@ -137,17 +143,21 @@ fn new_program<S: Sys>(
     path: &CStr,
     mut given: Given,
     strings: &mut Again<'_>,
-) -> Result<(Ref<Space<S>>, Start), Early>
+) -> Result<New<S>, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let chain = Chain::of(by, from, file, path, &mut given);
-    let chain = chain.map_err(|why| not_run(by.cx, me, why))?;
+    // It's large, and each `?` would have another copy of it on the kernel's stack.
+    let chain = match Chain::of(by, from, file, path, &mut given) {
+        Ok(chain) => chain,
+        Err(why) => return Err(not_run(by.cx, me, why)),
+    };
     strings.leaves_out(chain.takes_away());
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
     let start = chain.enter(&space, by, given.told, path, strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
-    Ok((space, start))
+    let name = chain.name;
+    Ok(New { space, start, name })
 }
 fn not_run<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NotRun) -> Early {
     match why {

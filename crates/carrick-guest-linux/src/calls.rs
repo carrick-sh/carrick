@@ -16,8 +16,8 @@ use carrick_ladder::{
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, Iovec, LINUX, SegmentBase, Word,
-    X86_64, x86_64::*,
+    Answer, Call, ChildStack, CpuCan, Errno, Feature, Features, Iovec, LINUX, SegmentBase,
+    ThreadName, Word, X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -29,7 +29,7 @@ use core::{
     ffi::CStr,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
-use std::{sync::Mutex, vec, vec::Vec};
+use std::{string::String, sync::Mutex, vec, vec::Vec};
 
 /// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
@@ -611,6 +611,39 @@ fn an_unwritten_case_is_counted() {
     })
 }
 
+/// The names that a program has written, one behind the other. Whatever is behind a zero shows.
+pub(crate) fn names(said: &[u8]) -> Vec<String> {
+    let name = |one| String::from_utf8_lossy(one).trim_end_matches('\0').into();
+    said.chunks(size_of::<ThreadName>()).map(name).collect()
+}
+/// Its zero may be the last byte before a hole, and nobody looks behind that. A name without a zero ends after 15 bytes. In
+/// `carrick-ladder`, `a_thread_is_called_as_on_linux` compares the rest with real Linux.
+#[test]
+fn a_name_ends_at_its_zero() {
+    alone("calls::a_name_ends_at_its_zero", || {
+        let mut host = boot();
+        let set = |at: u32| call(SYS_PRCTL, [15, at]);
+        // Each time, it writes what it is called now.
+        let now = [
+            call(SYS_PRCTL, [16, DATA]),
+            call(SYS_WRITE, [1, DATA, ThreadName::LONGEST as u32 + 1]),
+        ];
+        let end = DATA + PAGE as u32;
+        let mut data = vec![b'.'; PAGE];
+        data[PAGE - 20..].copy_from_slice(b"from here to a hole\0");
+        let steps: Vec<_> = [end - 5, end - 1, end - 20, end]
+            .into_iter()
+            .flat_map(|at| [&[set(at)][..], &now].concat())
+            .collect();
+        let (said, answers) = runs(&mut host, 1, &program(&steps, &data));
+        let long = "from here to a ";
+        assert_eq!(names(&said), ["hole", "", long, long]);
+        let bad = no(Errno::EFAULT);
+        assert_eq!(answers, [0, 0, 16, 0, 0, 16, 0, 0, 16, bad, 0, 16]);
+        stop(host)
+    })
+}
+
 /// They answer what Linux says of an operation that it doesn't know. But Linux knows the first four, so the kernel counts them, and
 /// those that nobody knows with them.
 #[test]
@@ -618,10 +651,18 @@ fn another_operation_of_prctl_is_counted() {
     alone("calls::another_operation_of_prctl_is_counted", || {
         let mut host = boot();
         const PDEATHSIG: u32 = 1;
-        const NAME: u32 = 15;
+        const KEEPCAPS: u32 = 8;
         const NO_NEW_PRIVS: u32 = 38;
         const SECCOMP: u32 = 21;
-        let others = [PDEATHSIG, NAME, NO_NEW_PRIVS, SECCOMP, 0, 1000, u32::MAX];
+        let others = [
+            PDEATHSIG,
+            KEEPCAPS,
+            NO_NEW_PRIVS,
+            SECCOMP,
+            0,
+            1000,
+            u32::MAX,
+        ];
         let others = others.map(|operation| call(SYS_PRCTL, [operation, DATA]));
         let written = [
             (call(SYS_PRCTL, [3]), 1),

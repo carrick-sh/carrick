@@ -12,6 +12,8 @@ carrick_wire::mistakes! {
     NobodyLooksBehindTheSixth => ["carrick-guest-linux chain::tests::a_mistake_on_the_way_leaves_the_old_program" says "/deep/lost_6, which is"];
     /// A script or a program names its interpreter without a `/` in front, and that is looked for in the root, wherever the caller is.
     AnInterpreterIsFromTheRoot => ["carrick-guest-linux chain::tests::a_relative_interpreter_is_where_the_caller_is" says "script in /deep"];
+    /// A script's process is called as the program that runs it: `sh`, and not `configure`.
+    AScriptIsCalledAsWhoRunsIt => ["carrick-guest-linux chain::tests::a_new_program_has_a_name_of_its_own" says "what /script is called"];
     /// Whoever runs a script finds the name that its caller gave it among its arguments, behind the script's path.
     AScriptKeepsItsFirstArgument => ["carrick-guest-linux chain::tests::a_script_is_run_by_another_file" says "\"/plain\", \"zero\", \"more\""];
 }

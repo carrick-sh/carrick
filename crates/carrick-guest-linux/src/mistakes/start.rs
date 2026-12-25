@@ -32,6 +32,12 @@ carrick_wire::mistakes! {
     AnotherOperationIsNoGap => ["carrick-guest-linux calls::another_operation_of_prctl_is_counted" says "gaps in carrick"];
     /// A new program has a robust list, where the old one had it.
     ARobustListStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A new program is called as the old one was.
+    ANewProgramKeepsTheOldName => ["carrick-guest-linux chain::tests::a_new_program_has_a_name_of_its_own" says "is called"];
+    /// A child has no name until it gives itself one.
+    AChildHasNoName => ["carrick-ladder a_thread_is_called_as_on_linux" says "what `prctl` says of names"];
+    /// A thread gives itself a short name, and what is behind that has to be there too. If it's a hole, that is EFAULT.
+    ANameGoesOnBehindItsZero => ["carrick-guest-linux calls::a_name_ends_at_its_zero" says "left"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => [
         "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",

@@ -815,7 +815,7 @@ pub const HEAD: usize = 4096;
 | a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP, once its interpreter has been found. execve(2) says four *(asked)* |
 | text without `#!`, or an empty file | ENOEXEC. The shell then runs it by itself |
 
-- **`AT_EXECFN` stays the script's path.** On Linux the name that `prctl` tells is the script's too *(asked)*. Nobody has written `PR_GET_NAME` yet. Whoever does sets the name in `execve` and in a launch.
+- **`AT_EXECFN` stays the script's path.** The thread's name is the script's too, and a link's or a program's in the same way: the last part of the path that somebody has run, up to 15 bytes of it *(asked)*. `execve` and a launch both take it from `Chain`, and `PR_SET_NAME` and `PR_GET_NAME` come with it. *Tests:* `a_program_is_called_by_its_path` and `a_name_is_cut_as_on_linux` ask Linux; `a_new_program_has_a_name_of_its_own` and `a_name_ends_at_its_zero` on the fake CPU; and `a_thread_is_called_as_on_linux` in the ladder, against the record of `prctl`. *Planted:* `AScriptIsCalledAsWhoRunsIt`, `TheFirstProgramHasNoName`, `ANewProgramKeepsTheOldName`, `AChildHasNoName`, `ANameWithoutItsZero`, `ANameGoesOnBehindItsZero`.
 - **What happens to the old program doesn't change.** `begin_again` closes descriptors, resets handlers (an ignored signal stays ignored), and tells the family. The working folder and the root stay.
 - **The first program of a container** goes the same way, in `load`: the walk, then `place`. If its path has no slash, `load` tries each folder of `PATH` in its environment, in their order, and takes the first where the file is there and may be run. That is what Docker does *(record: with which `PATH` if there is none, and which mistakes)*. No such program, or no such working folder, is `StartError::NotFound`. Anything that `execve` would call ENOEXEC, EACCES, EIO or ELIBBAD is `BadProgram`.
 - **The first stack.** Its 8 MiB come with #4710. #4520 has the entries that are missing. For glibc and musl on x86-64, I saw none that they can't do without *(inferred: `rseq` and the vDSO are optional, and the loader finds its own place)*. On arm64 they need #4711, which gets its builder before 3.1.
@@ -1121,7 +1121,7 @@ impl Room {
 | `setuid` `setgid` | To 0: works, because it changes nothing. Any other: unwritten. Alpine's shell and each of its small programs call both *(traced)* |
 | `sched_getaffinity` | As many bits as the machine has CPUs, and 8 as the answer. A length below 8, or not a multiple of 8, is EINVAL; nobody by that number is ESRCH *(asked)* |
 | `sysinfo` | What the machine has and what is free, in units of 1 byte |
-| `prctl` | `PR_SET_NAME` and `PR_GET_NAME`, `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 and 1; 2 is EINVAL), `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten |
+| `prctl` | `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`. An unknown one is EINVAL. The rest that Linux knows is unwritten. `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` are there since slice 2, and the name since 3.6 |
 | `rseq` | ENOSYS, and not counted (below) |
 
 - **The wall clock is as right as it was at the start.** If the host's clock is set later, or a laptop sleeps, the guest doesn't notice. The page that corrects it is slice 4's (`SLICES.md`, "No wall clock page"). For `docs/linux.md`.

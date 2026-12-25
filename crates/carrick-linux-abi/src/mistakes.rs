@@ -57,6 +57,8 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// A long name has 16 letters, and no zero behind them.
+    ANameWithoutItsZero => ["carrick-linux-abi a_name_is_cut_as_on_linux" says "sixteen letters!"];
     /// `arch_prctl` takes the thread pointer for the other one.
     FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
     /// `getrandom` gives random bytes of a kind that it doesn't know.
