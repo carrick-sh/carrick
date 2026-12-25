@@ -1,7 +1,7 @@
 {
   "program": "advice",
   "arch": "x86_64",
-  "program_sha256": "e546ad57c2100dc7c331ff4033f07a48294a90e9a2cf5c346b6f5045f8df1e0f",
+  "program_sha256": "0b9fb156dd5ac415ef1acee9346eb024f5165f23177d19dc619389dffe0d9926",
   "args": [
     "cuts"
   ],
