@@ -5,9 +5,11 @@
 //! kernel only remembers that place and tells it again. What it does with the list needs a lock, and that is futex(2).
 //!
 //! The page doesn't say what a program hears that has never set a list, whether the kernel looks at the place that it's given, nor
-//! which of two mistakes wins. Real Linux has answered that. EPERM isn't here, because whoever has the privilege doesn't hear it.
+//! which of two mistakes wins. Real Linux has answered that.
 //!
-//! Without an argument, each process only asks about itself. With `others`, a parent and its child ask about each other.
+//! Without an argument, each process only asks about itself. With `others`, a parent and its child ask about each other. One of them says
+//! for a while that it leaves no core dump, and then the other one hears EPERM. Whoever has CAP_SYS_PTRACE wouldn't, so nobody may have
+//! that here.
 
 mod shared;
 use shared::*;
@@ -220,6 +222,41 @@ fn a_child_and_its_parent() {
     say_get(b"  about its child, which is gone ", child);
     must(set(0, LEN));
 }
+/// Whoever leaves no core dump is nobody's to look at, not even for its own user: PR_SET_DUMPABLE(2const), ptrace(2).
+fn one_that_leaves_no_core_dump() {
+    let (ready, go) = (Pipe::new(), Pipe::new());
+    let parent = must(call(GETPID, []));
+    let child = fork();
+    if child == 0 {
+        let (ready, go) = (ready.writer(), go.reader());
+        no_core_dumps();
+        say_get(b"a child leaves no core dump, and asks about itself ", 0);
+        say_get(b"  by its number ", must(call(GETPID, [])));
+        say_get(b"  about its parent, which leaves one ", parent);
+        ready.give(0);
+        go.take();
+        must(call(PRCTL, [PR_SET_DUMPABLE, 1]));
+        ready.give(0);
+        go.take();
+        no_core_dumps();
+        exit(0)
+    }
+    let (ready, go) = (ready.reader(), go.writer());
+    ready.take();
+    say_get(b"  its parent, about the child ", child);
+    let nowhere = [child, NOWHERE, NOWHERE];
+    say(
+        b"    and no place to write to ",
+        call(GET_ROBUST_LIST, nowhere),
+    );
+    go.give(0);
+    ready.take();
+    say_get(b"  when the child leaves one ", child);
+    go.give(0);
+    has_ended(child);
+    say_get(b"  when it leaves none, and has ended ", child);
+    ended(child, 0);
+}
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -231,6 +268,7 @@ fn main(start: Start) {
         }
         b"others" => {
             a_child_and_its_parent();
+            one_that_leaves_no_core_dump();
             nobody_there();
         }
         _ => no_such_part(),

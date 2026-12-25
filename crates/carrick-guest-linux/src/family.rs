@@ -763,6 +763,10 @@ impl<S: Sys> Member<S> {
             known.people.get(&who)?.person.about().cloned()
         })
     }
+    /// Whether that is this process, by its number or as `None`.
+    pub(crate) fn is(&self, who: Option<Tid>) -> bool {
+        who.is_none_or(|who| process_of(who) == Some(self.pid) && !wrong!(ItsNumberIsAnother))
+    }
     fn group_now(&self, known: &Known<S>) -> Group {
         must(known.belongs(self.pid), ASKS).group
     }

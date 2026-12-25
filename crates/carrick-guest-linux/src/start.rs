@@ -128,17 +128,25 @@ arguments! {
         len: Place<Word>,
     }
 }
-/// get_robust_list(2). An `Option<Tid>` says whose, and `None` is the caller. Nobody there (ESRCH) comes before the places
-/// (EFAULT). The length goes first: if that place is bad, there is no `head` either, and if only `head` is, the length is
-/// there.
+/// get_robust_list(2). An `Option<Tid>` says whose, and `None` is the caller. Nobody there (ESRCH) and somebody who isn't to be looked
+/// at (EPERM) come before the places (EFAULT). The length goes first: if that place is bad, there is no `head` either, and if only
+/// `head` is, the length is there.
 ///
-/// Every program in the container may ask about every other one: they have the same user. Who has ended has no list any more.
+/// Every program in the container may ask about every other one, because they have the same user, unless that one leaves no core file.
+/// This holds also when it has ended. Otherwise it has no list any more then.
 pub(crate) fn get_robust_list<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: GetRobustListArgs,
 ) -> Result<(), Early> {
-    let head = about(cx, me, args.who.read()?)?.robust_list(&mut cx.at);
+    let who = args.who.read()?;
+    let its = about(cx, me, who)?;
+    let head = if me.process.family.member.is(who) {
+        its.robust_list(&mut cx.at)
+    } else {
+        let head = its.robust_list_for_another(&mut cx.at);
+        head.ok_or(Errno::EPERM)?
+    };
     let len = Word::from(size_of::<RobustList>() as u64);
     args.len.read().put(cx, len)?;
     args.head.read().put(cx, head)?;

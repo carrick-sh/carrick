@@ -121,18 +121,29 @@ impl<S: Sys> About<S> {
     pub(crate) fn robust_list(&self, at: &mut At<'_, Top>) -> Word {
         self.all.with(at, |all, _| all.robust_list)
     }
+    /// The same for another process. There is none for it if this one leaves no core file: ptrace(2), "Ptrace access mode checking". Who
+    /// has CAP_SYS_PTRACE may look on Linux, and here nobody has that.
+    pub(crate) fn robust_list_for_another(&self, at: &mut At<'_, Top>) -> Option<Word> {
+        self.all.with(at, |all, _| {
+            let may_look = all.dumpable == Dumpable::Yes || wrong!(EverybodyMayLook);
+            may_look.then_some(all.robust_list)
+        })
+    }
     pub(crate) fn sets_robust_list(&self, at: &mut At<'_, Top>, to: Word) {
         self.all.with(at, |all, _| all.robust_list = to)
     }
     /// For the next program. The limits stay: getrlimit(2). But it may leave a core file again: execve(2). Not so on Linux if it has
     /// rights that the old one hadn't, and here no program has any of its own.
     pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
-        if !wrong!(ANewProgramLeavesNoCore) {
-            self.sets_dumpable(at, Dumpable::Yes)
-        }
-        if !wrong!(ARobustListStays) {
-            self.has_no_list(at)
-        }
+        // Both at once: nobody else may see the old list because the new program lets everybody look.
+        self.all.with(at, |all, _| {
+            if !wrong!(ANewProgramLeavesNoCore) {
+                all.dumpable = Dumpable::Yes
+            }
+            if !wrong!(ARobustListStays) {
+                all.robust_list = Word::ZERO
+            }
+        })
     }
     /// The memory goes that the list was in: the process gets another program, get_robust_list(2), or has ended. Whoever asks after that
     /// hears of none (Linux 6.12, x86-64).
