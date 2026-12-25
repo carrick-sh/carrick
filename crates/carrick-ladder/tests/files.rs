@@ -711,7 +711,7 @@ fn a_read_ends_with_the_file() {
             pages: Pages(PAGES),
         };
         map_pages(&space, cx.at, cx.me, pages, WRITE).expect("room");
-        let mut reads = 0;
+        let mut reads = 0_usize;
         for size in sizes {
             let file = cx.go(&root, &size.to_string());
             assert_eq!(cx.attr(&file).expect("its size").size, size as u64);
@@ -721,7 +721,7 @@ fn a_read_ends_with_the_file() {
                 let rest = text[..size].get(from as usize..).unwrap_or_default();
                 for len in [0, 1, PART, size, size + 10, ROOM] {
                     reads += 1;
-                    if reads % EACH != 0 {
+                    if !reads.is_multiple_of(EACH) {
                         continue;
                     }
                     let should = &rest[..len.min(rest.len())];
