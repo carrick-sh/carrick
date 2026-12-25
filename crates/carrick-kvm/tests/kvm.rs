@@ -15,6 +15,8 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     mem::{MaybeUninit, zeroed},
+    ops::RangeInclusive,
+    panic::resume_unwind,
     ptr::null_mut,
     sync::{
         Arc, Mutex, PoisonError,
@@ -34,7 +36,7 @@ const STUCK: Duration = Duration::from_secs(20);
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
     ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image",
-    ".globl read_clock, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
+    ".globl read_clock, take_turns, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
     "halt_with_registers:",
@@ -134,6 +136,22 @@ global_asm!(
     "or rax, rdx",
     "mov [rdi], rax",
     "out 0x14, eax",
+    // CPU 0 has the even turns, and CPU 1 the odd ones. Each compares the counter with the latest that anybody has read.
+    "take_turns:",
+    "2: mov rax, [rdi]",
+    "and eax, 1",
+    "cmp rax, rsi",
+    "jne 2b",
+    "lfence",
+    "rdtsc",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "cmp rax, [rdi + 8]",
+    "jae 3f",
+    "inc qword ptr [rdi + 16]",
+    "3: mov [rdi + 8], rax",
+    "inc qword ptr [rdi]",
+    "jmp 2b",
     // For each (function, index) from the first word on, until a function of all ones.
     "read_cpuid:",
     "mov eax, [rdi]",
@@ -185,6 +203,7 @@ unsafe extern "C" {
     static never_ends: u8;
     static use_image: u8;
     static read_clock: u8;
+    static take_turns: u8;
     static read_cpuid: u8;
     static report_steal: u8;
     static read_hidden_msr: u8;
@@ -214,8 +233,23 @@ impl Bell for Rings {
     }
 }
 
+/// What both of the host's clocks say.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    ticks: u64,
+    wall: SystemTime,
+}
+impl Look {
+    fn new() -> Look {
+        let (ticks, wall) = (now(), SystemTime::now());
+        Look { ticks, wall }
+    }
+}
+
 struct Machine {
     kvm: Arc<Kvm>,
+    /// Before it was there, and after.
+    made: [Look; 2],
     facts: HostFacts,
     rings: Arc<Rings>,
     cpus: CpuCount,
@@ -246,9 +280,11 @@ impl Machine {
     fn with_signal(cpus: u32, kick_signal: i32) -> Machine {
         let rings = Arc::new(Rings::default());
         let own = KvmOptions { kick_signal };
+        let begins = Look::new();
         let (kvm, facts) = Kvm::create(&config(cpus), own, rings.clone()).unwrap();
         let m = Machine {
             kvm: Arc::new(kvm),
+            made: [begins, Look::new()],
             facts,
             rings,
             cpus: config(cpus).cpus,
@@ -280,6 +316,12 @@ impl Machine {
             m.handle(vector, to)
         }
         m
+    }
+    /// What the guest's counter may say, if it was read between two looks at the host's. It has been 0 while somebody made the
+    /// machine.
+    fn between(&self, before: u64, after: u64) -> RangeInclusive<u64> {
+        let [begins, made] = self.made;
+        before.saturating_sub(made.ticks)..=after - begins.ticks
     }
     fn handle(&self, vector: u64, to: u64) {
         let low = (to & 0xffff) | 8 << 16 | 0x8e << 40 | (to >> 16 & 0xffff) << 48;
@@ -453,7 +495,7 @@ fn a_dead_cpu_shows_its_registers() {
         registers.remove(at).1
     };
     let (rip, tsc) = (take("RIP"), take("TSC"));
-    assert!((before..now()).contains(&tsc), "TSC={tsc:#x}");
+    assert!(m.between(before, now()).contains(&tsc), "TSC={tsc:#x}");
     let program = at!(fill_registers)..=at!(spin);
     assert!(program.contains(&rip), "RIP={rip:#x}");
     let wreck = Wreck {
@@ -779,26 +821,112 @@ fn an_image_that_was_cut_short_breaks_only_its_machine() {
     );
 }
 
+/// The host's counter has been running for longer. A later machine begins at 0 too, whatever the first one's says by then.
 #[test]
-fn guest_and_host_read_one_clock() {
+fn a_counter_begins_with_its_machine() {
+    for _ in 0..2 {
+        let m = Machine::new(1);
+        let (mut cpu, all) = m.bind(at!(read_clock));
+        let before = now();
+        assert!(matches!(cpu.run(&all), Stop::Halted(_)));
+        let (may, says) = (m.between(before, now()), m.get(DATA));
+        assert!(
+            may.contains(&says),
+            "the guest's counter says {says}, and not one of {may:?}"
+        );
+
+        // Somebody may set the wall clock a little meanwhile.
+        const ABOUT: Duration = Duration::from_secs(1);
+        let [begins, made] = m.made;
+        let may = wall_time(begins.wall - ABOUT)..=wall_time(made.wall + ABOUT);
+        let says = m.facts.wall;
+        assert!(
+            may.contains(&says),
+            "the wall clock said {says:?} when the counter was 0, and not one of {may:?}"
+        );
+    }
+}
+/// From now on Linux refuses this thread each `ioctl` with this request, as a KVM does that doesn't know it. A filter is for the thread
+/// that asks for it, and for good: seccomp(2).
+fn is_refused(request: u32) {
+    // `struct seccomp_data` has the call's number at 0, and its second argument at 24. A jump goes over so many.
+    const CALL: u32 = 0;
+    const REQUEST: u32 = 24;
+    let step = |code: u32, over: u8, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: over,
+        k,
+    };
+    let load = |from| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, from);
+    let or_over = |over, is| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, over, is);
+    let ends = |answer| step(libc::BPF_RET | libc::BPF_K, 0, answer);
+    let mut steps = [
+        load(CALL),
+        or_over(3, libc::SYS_ioctl as u32),
+        load(REQUEST),
+        or_over(1, request),
+        ends(libc::SECCOMP_RET_ERRNO | libc::ENXIO as u32),
+        ends(libc::SECCOMP_RET_ALLOW),
+    ];
+    let filter = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // SAFETY: Linux copies the filter during the second call. Neither changes any memory.
+    let done = unsafe {
+        [
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0),
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &raw const filter,
+            ),
+        ]
+    };
+    assert_eq!(done, [0; 2], "{}", std::io::Error::last_os_error());
+}
+/// Then its CPUs wouldn't agree about the time. So there is none, and whoever wanted one hears why.
+#[test]
+fn a_host_that_refuses_the_beginning_gets_no_cpu() {
+    /// `KVM_SET_DEVICE_ATTR`.
+    const SETS_AN_ATTRIBUTE: u32 = 0x4018_aee1;
+    let m = Machine::new(2);
+    let (_roster, seats) = Roster::new(m.cpus);
+    let entry = m.entry(at!(read_clock));
+    let refused = || {
+        is_refused(SETS_AN_ATTRIBUTE);
+        for seat in seats {
+            let id = seat.id();
+            let why = m.kvm.bind(seat, &entry).err();
+            let Some(CpuError(why)) = why else {
+                panic!("{id:?}: a CPU whose counter begins anywhere")
+            };
+            let why = why.to_string();
+            assert!(
+                why.contains("KVM can't say when a CPU's counter begins"),
+                "{id:?}: {why}"
+            )
+        }
+    };
+    thread::scope(|scope| scope.spawn(refused).join()).unwrap_or_else(|why| resume_unwind(why))
+}
+/// They take turns, and each reads the counter after the other has. A turn takes longer than a hundred ticks, so a difference as small as
+/// that doesn't show.
+#[test]
+fn two_cpus_never_see_time_go_back() {
+    const TURNS: u64 = 10_000;
+    let m = Machine::new(2);
+    m.while_running(at!(take_turns), |all| {
+        all.wait("the CPUs' turns", || m.get(DATA) >= TURNS);
+    });
+    let [_, latest, backwards] = [0, 8, 16].map(|at| m.get(DATA + at));
+    assert_eq!(backwards, 0, "time went back, and at last it was {latest}");
+}
+/// It's as fast as the machine says.
+#[test]
+fn the_counter_keeps_its_speed() {
     let m = Machine::new(1);
-    let (mut cpu, all) = m.bind(at!(read_clock));
-    let before = now();
-    assert!(matches!(cpu.run(&all), Stop::Halted(_)));
-    let after = now();
-    let guest_time = m.get(DATA);
-    assert!((before..after).contains(&guest_time));
-
-    // The counter and the wall clock together say what time it is. A second is much more than two looks are apart.
-    let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let wall = wall.expect("it's later than 1970").as_nanos() as i128;
-    let runs = i128::from(guest_time) * 1_000_000_000 / i128::from(m.facts.counter_hz.get());
-    let late = wall - (i128::from(m.facts.wall.0) + runs);
-    assert!(
-        (-1_000_000_000..60_000_000_000).contains(&late),
-        "the guest's clock is late by {late} ns"
-    );
-
     let (start, ticks) = (Instant::now(), now());
     #[expect(
         clippy::disallowed_methods,

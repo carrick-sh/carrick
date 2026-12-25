@@ -4,12 +4,13 @@ use crate::{
     CpuOf, LinuxRegs, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::{Arch, UserVa, VaRange};
+use carrick_arch::{Arch, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Advice, Cpu, Errno, Length, MarkedVa, Stretch};
 use carrick_mem::{Allowed, MapError, Mappings, Part, Shows, Sys};
 use carrick_sync::{At, ChangeL, Current};
 use carrick_wire::wrong;
+use core::ops::ControlFlow;
 
 arguments! {
     pub(crate) struct MadviseArgs<C: Cpu> {
@@ -99,32 +100,25 @@ fn goes_over<S: Sys>(
         is_refused: false,
         has_a_hole: false,
     };
-    let mut next = Some(range);
-    while let Some(left) = next {
-        me.word().alive()?;
-        let Some(part) = all.first_in(at, me, left) else {
-            came.has_a_hole = true;
-            break;
-        };
+    // All before that has been asked.
+    let mut next = range.start.get();
+    let asks = |all: &mut Mappings<'_, S>, at: &mut At<'_, ChangeL>, part: &Part| {
         // What is kept free below a stack is nothing to a program.
         let is_there = part.shows != Shows::Nothing || wrong!(WhatIsKeptFreeTakesAdvice);
-        came.has_a_hole |= part.range.start > left.start || !is_there;
-        if came.has_a_hole && wrong!(AHoleStopsTheAdvice) {
-            came.upto = before(range, &part);
-            break;
-        }
-        if is_there && !takes(&part, advice) {
-            came.is_refused = true;
-            came.upto = before(range, &part);
-            break;
+        came.has_a_hole |= part.range.start.get() > next || !is_there;
+        came.is_refused = is_there && !takes(part, advice);
+        if came.is_refused || came.has_a_hole && wrong!(AHoleStopsTheAdvice) {
+            came.upto = before(range, part);
+            return Ok(ControlFlow::Break(()));
         }
         if is_there && matches!(advice, Advice::DontFork | Advice::DoFork) {
-            says_for_a_child(all, at, me, &part, advice)?
+            says_for_a_child(all, at, me, part, advice)?
         }
-        next = UserVa::new(part.range.end())
-            .filter(|start| start.get() < range.end())
-            .map(|start| VaRange::up_to(start, range.end()))
-    }
+        next = part.range.end();
+        Ok(ControlFlow::Continue(()))
+    };
+    all.each_in(at, me, range, asks).map_err(refused)?;
+    came.has_a_hole |= !came.is_refused && next < range.end();
     Ok(came)
 }
 /// What is in `range` before this mapping.
@@ -143,7 +137,7 @@ fn says_for_a_child<S: Sys>(
     me: &Current<'_, S>,
     part: &Part,
     advice: Advice,
-) -> Result<(), Early> {
+) -> Result<(), MapError> {
     let kept = Kept::of(part);
     let stays_here = advice == Advice::DontFork;
     if kept.stays_here == stays_here {
@@ -155,5 +149,5 @@ fn says_for_a_child<S: Sys>(
             mark: Kept { stays_here, ..kept }.mark(),
         })
     };
-    all.protect(at, me, part.range, says).map_err(refused)
+    all.protect(at, me, part.range, says)
 }

@@ -300,7 +300,10 @@ fn a_step(
         }
         6 | 7 if count < SPACES => {
             let gets = [Gets::WhatItMayWrite, Gets::WhatIsPrivate, Gets::All][cx.below(6).min(2)];
-            let goes = |part: &Part| gets.part(part);
+            let goes = |part: &Part| match gets.part(part) {
+                true => Goes::Too,
+                false => Goes::StaysHere,
+            };
             let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, goes));
             assert_eq!(no, new.is_err(), "a fork: {name}");
             met.refused += usize::from(no);

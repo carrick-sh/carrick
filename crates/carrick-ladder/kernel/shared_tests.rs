@@ -9,10 +9,12 @@ use crate::{
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
 use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
-use carrick_mem::{Allowed, MapError, NoFork, Ref, TouchError};
+use carrick_mem::{Allowed, Goes, MapError, NoFork, Ref, TouchError};
 use carrick_wire::Count;
 use core::{
-    array, iter,
+    array,
+    cell::Cell,
+    iter,
     sync::atomic::{
         AtomicU32,
         Ordering::{Acquire, SeqCst},
@@ -54,6 +56,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_fork_in_the_middle_of_a_touch" => a_fork_in_the_middle_of_a_touch(cx),
         "a_touch_waits_for_a_fork" => a_touch_waits_for_a_fork(cx),
         "a_touch_comes_between_two_pieces" => a_touch_comes_between_two_pieces(cx),
+        "a_child_sees_one_moment" => a_child_sees_one_moment(cx),
         "a_write_comes_before_the_flush" => a_write_comes_before_the_flush(cx),
         "a_fork_finds_each_open_page" => a_fork_finds_each_open_page(cx),
         "what_goes_in_one_stays_in_the_other" => alone(cx, what_goes_in_one_stays_in_the_other),
@@ -94,7 +97,7 @@ fn place(page: usize) -> UserVa {
     va(HERE + (page * PAGE) as u64)
 }
 pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
-    match space.duplicate(&mut cx.at, &cx.me, |_| true) {
+    match space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
@@ -142,7 +145,13 @@ fn see<const N: usize>(cx: &mut Cx, space: &Space, pages: [usize; N]) -> [u8; N]
 pub type Cost = [u64; 4];
 pub fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
     let before = OneEach::counts();
-    let faults = step(cx);
+    let mut pauses = 0;
+    let more = || {
+        pauses += 1;
+        false
+    };
+    let faults = OneEach::during_if(Place::Pauses, more, || step(cx));
+    assert_eq!(pauses, 0, "a small step gives its CPU away");
     let after = OneEach::counts();
     let more = |what: Count| after[what as usize] - before[what as usize];
     let copies = [Count::PageCopied, Count::ListCopied].map(more);
@@ -309,6 +318,26 @@ fn each_step_costs_what_it_must(cx: &mut Cx) {
         [0, 1, 0, 0],
         "a fork of pages that were written again"
     );
+
+    // A change of so little never gives its CPU away, which `cost` looks at each time.
+    let more = range(place(MANY), MANY);
+    Active::with(cx, &parent, |cx, space| {
+        map(cx, space, Some(more.start), MANY, WRITE).expect("room");
+        for page in MANY..2 * MANY {
+            write(cx, space, place(page), 7).expect("it may be written");
+        }
+        let less = cost(cx, |cx| {
+            protect(cx, space, more, Some(READ)).expect("it's mapped");
+            0
+        });
+        assert_eq!(less, [0, 1, 0, 0], "a right less");
+        let gone = cost(cx, |cx| {
+            unmap(cx, space, more).expect("it's mapped");
+            0
+        });
+        // At most 64 pages wait for one flush.
+        assert_eq!(gone, [0, 2, 0, 0], "a small mapping goes")
+    });
 }
 /// All CPUs run threads of the same program, and remember that they may only read. Its child has gone. Then all write
 /// at once. Each gets there, nobody copies, and it's flushed once.
@@ -761,6 +790,86 @@ fn two_forks_of_one_space(cx: &mut Cx) {
         cx.round_done()
     }
 }
+/// A thread forks a program with pages in so many places that it takes several pieces. Between the first two, another thread writes
+/// to the lowest page and to the highest. The fork has come to one of them, and not to the other.
+///
+/// Linux has the child's memory as it was at one moment. So the child never has the second write without the first. Whoever needs
+/// another entry waits until the fork is over, and whoever doesn't goes on.
+///
+/// The kernel's own writes into a space that no CPU has go by the page tables alone, so there it's exact. A program's CPU may still
+/// remember the right that a fork has just taken. Then both writes come before the end of the fork, and the child has both.
+fn a_child_sees_one_moment(cx: &mut Cx) {
+    static MIDDLE: Meeting = Meeting::new("a thread writes twice in the middle of a fork");
+    const LAST: usize = 15 * 512;
+    let mut forks = (cx.cpu.0 == 0).then(|| MIDDLE.stays(cx.rounds()));
+    let mut writes = (cx.cpu.0 == 1).then(|| MIDDLE.comes(cx.rounds()));
+    let space = Active::shared(cx).leave();
+    for round in 0..cx.rounds() {
+        let (up, by_the_kernel) = (round % 2 == 0, round % 4 < 2);
+        let (first, second) = if up { (0, LAST) } else { (LAST, 0) };
+        if forks.is_some() {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(place(0)), LAST + 512, WRITE).expect("room");
+                for page in (0..=LAST).step_by(512) {
+                    write(cx, space, place(page), 1).expect("it may be written");
+                }
+            })
+        }
+        cx.meet();
+        if let Some(middle) = &mut forks {
+            let mut has_stayed = false;
+            let stays = || {
+                middle.stay();
+                has_stayed = true
+            };
+            let child = OneEach::during(Place::Pauses, stays, || fork(cx, &space));
+            assert!(has_stayed, "a fork of so many pages is one piece");
+            let was = Active::with(cx, &child, |cx, space| see(cx, space, [first, second]));
+            assert_ne!(
+                was,
+                [1, 2],
+                "a child sees a write without the one before it"
+            );
+            if by_the_kernel {
+                let want = if up { [1, 1] } else { [2, 1] };
+                assert_eq!(was, want, "what a child sees of two writes")
+            }
+            cx.meet()
+        } else if let Some(middle) = &mut writes {
+            middle.wait();
+            let mut waited = false;
+            let mut come = || {
+                if !core::mem::replace(&mut waited, true) {
+                    middle.come()
+                }
+            };
+            for page in [first, second] {
+                let at = place(page);
+                OneEach::during(Place::FallsAsleep, &mut come, || {
+                    if by_the_kernel {
+                        put(cx, &space, at.get(), &mut [2]).expect("it may be written")
+                    } else {
+                        Active::with(cx, &space, |cx, space| {
+                            write(cx, space, at, 2).expect("it may be written");
+                        })
+                    }
+                })
+            }
+            if !waited {
+                middle.come()
+            }
+            cx.meet()
+        } else {
+            cx.meet()
+        }
+        cx.meet();
+        let was = Active::with(cx, &space, |cx, space| see(cx, space, [first, second]));
+        assert_eq!(was, [2, 2], "a write got lost");
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
 /// Two threads of one program write to the same shared page. The second comes when the first has copied it, but
 /// hasn't changed anything yet. There is one copy, and both have written to it.
 fn two_cpus_break_one_page(cx: &mut Cx) {
@@ -1047,17 +1156,22 @@ fn whoever_writes_first_copies(cx: &mut Cx) {
 }
 /// The kernel writes into two shared pages, and another thread wants to fork when the first one is copied. It has to
 /// wait until the bytes are there. So each page is copied once, however often somebody forks.
+///
+/// The fork is over before the CPU goes on copying. If the bytes of the first page weren't there yet, that page would have two owners
+/// again by then, and the kernel would have to copy it once more. A real CPU doesn't say when it begins, so there the fork may
+/// come later.
 fn a_fork_beside_a_copy(cx: &mut Cx) {
     static FORK: Meeting = Meeting::new("a fork waits while the kernel repairs a page for a copy");
+    static OVER: Meeting = Meeting::new("the fork is over, and the copy goes on");
     /// In the first page.
     const FIRST: usize = 1024;
     const LEN: usize = FIRST + 100;
     let space = Active::shared(cx).leave();
     let at = place(1).get() - FIRST as u64;
-    let mut forks = (cx.cpu.0 == 0).then(|| FORK.comes(cx.rounds()));
-    let mut copies = (cx.cpu.0 == 1).then(|| FORK.stays(cx.rounds()));
+    let mut forks = (cx.cpu.0 == 0).then(|| [&FORK, &OVER].map(|one| one.comes(cx.rounds())));
+    let mut copies = (cx.cpu.0 == 1).then(|| [&FORK, &OVER].map(|one| one.stays(cx.rounds())));
     for _ in 0..cx.rounds() {
-        if let Some(waits) = &mut forks {
+        if let Some([waits, over]) = &mut forks {
             let first = Active::with(cx, &space, |cx, space| {
                 map(cx, space, Some(place(0)), 2, WRITE).expect("room");
                 put(cx, space, at, &mut [1; LEN]).expect("it may be written");
@@ -1067,6 +1181,7 @@ fn a_fork_beside_a_copy(cx: &mut Cx) {
             waits.wait();
             let has_to = Place::HasToWait;
             let second = OneEach::during(has_to, &mut || waits.come(), || fork(cx, &space));
+            over.come();
             cx.meet();
             for (child, new) in [(first, false), (second, true)] {
                 let mut was = [0; LEN];
@@ -1080,14 +1195,33 @@ fn a_fork_beside_a_copy(cx: &mut Cx) {
                 )
             }
         }
-        if let Some(waits) = &mut copies {
+        if let Some([waits, over]) = &mut copies {
             cx.meet();
             let before = OneEach::counts()[Count::PageCopied as usize];
             Active::with(cx, &space, |cx, space| {
                 let copied = Place::Counts(Count::PageCopied);
-                let done = OneEach::during(copied, &mut || waits.stay(), || {
-                    put(cx, space, at, &mut [2; LEN])
+                let [has_copied, is_over] = [const { Cell::new(false) }; 2];
+                let stays = || {
+                    waits.stay();
+                    has_copied.set(true)
+                };
+                // Not when it begins for the first time, before the kernel has repaired anything.
+                let mut goes_on = || {
+                    if has_copied.get() {
+                        over.stay();
+                        is_over.set(true)
+                    }
+                    is_over.get()
+                };
+                let done = OneEach::during(copied, stays, || {
+                    OneEach::during_if(Place::Copies, &mut goes_on, || {
+                        put(cx, space, at, &mut [2; LEN])
+                    })
                 });
+                if cfg!(target_os = "none") {
+                    goes_on();
+                }
+                assert!(is_over.get(), "a fake CPU says when it begins to copy");
                 assert_eq!(done, Ok(()));
                 let after = OneEach::counts()[Count::PageCopied as usize];
                 assert_eq!(after - before, 2, "copies of two pages");
@@ -1456,6 +1590,8 @@ fn a_touch_comes_between_two_pieces(cx: &mut Cx) {
 enum Held {
     /// It is about to flush, after one piece or after two.
     BeforeTheFlush(usize),
+    /// The same, after it has met a hole. What is before the hole has its right.
+    AtAHole,
     /// In the first of two pieces, and once more in the second.
     InBothPieces,
 }
@@ -1464,9 +1600,14 @@ enum Held {
 /// again until the first thread goes on.
 fn a_write_comes_before_the_flush(cx: &mut Cx) {
     static HELD: Meeting = Meeting::new("a thread writes before the flush that its right needs");
-    use Held::{BeforeTheFlush, InBothPieces};
-    const ALL: [Held; 3] = [BeforeTheFlush(1), BeforeTheFlush(600), InBothPieces];
-    const TIMES: u32 = 4;
+    use Held::{AtAHole, BeforeTheFlush, InBothPieces};
+    const ALL: [Held; 4] = [
+        BeforeTheFlush(1),
+        BeforeTheFlush(600),
+        AtAHole,
+        InBothPieces,
+    ];
+    const TIMES: u32 = 5;
     let mut changes = (cx.cpu.0 == 0).then(|| HELD.stays(TIMES * cx.rounds()));
     let mut writes = (cx.cpu.0 == 1).then(|| HELD.comes(TIMES * cx.rounds()));
     let space = Active::shared(cx);
@@ -1474,6 +1615,7 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
         for held in ALL {
             let (pages, times) = match held {
                 BeforeTheFlush(pages) => (pages, 1),
+                AtAHole => (1, 1),
                 InBothPieces => (600, 2),
             };
             let all = range(place(0), pages);
@@ -1488,12 +1630,16 @@ fn a_write_comes_before_the_flush(cx: &mut Cx) {
             read(cx, &space, all.start).expect("it may be read");
             cx.meet();
             if let Some(there) = &mut changes {
+                let mut change = |range| {
+                    let change = || protect(cx, &space, range, Some(WRITE));
+                    OneEach::during(Place::Counts(Count::Flush), || there.stay(), change)
+                };
                 let done = match held {
-                    BeforeTheFlush(_) => {
-                        let flush = Place::Counts(Count::Flush);
-                        let change = || protect(cx, &space, all, Some(WRITE));
-                        OneEach::during(flush, || there.stay(), change)
-                    }
+                    BeforeTheFlush(_) => change(all),
+                    AtAHole => match change(range(all.start, 2)) {
+                        Err(MapError::Refused) => Ok(()),
+                        done => panic!("nothing is mapped at the second page: {done:?}"),
+                    },
                     InBothPieces => space.change(&mut cx.at, &cx.me, |mapped, at| {
                         mapped.protect(at, &cx.me, all, |part| {
                             there.stay();

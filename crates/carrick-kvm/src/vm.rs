@@ -6,8 +6,8 @@ use crate::{
 };
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
-    Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
-    Images, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig, most_ram, wall_at_zero,
+    Backend, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts,
+    HostTicks, ImageFile, Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
 use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
@@ -17,7 +17,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, VmFd};
 use std::{
-    arch::x86_64::_rdtsc,
+    arch::x86_64::{_mm_lfence, _rdtsc},
     io,
     num::{NonZeroU32, NonZeroU64},
     ptr::{NonNull, null},
@@ -29,7 +29,6 @@ use std::{
             fence,
         },
     },
-    time::SystemTime,
 };
 
 pub struct Kvm {
@@ -41,6 +40,8 @@ pub struct Kvm {
     model: CpuModel,
     /// The features of KVM's own that the guest may use.
     features: u32,
+    /// The one that every CPU of the guest reads.
+    pub(crate) counter: Counter,
     /// Transient `KVM_EXIT_FAIL_ENTRY` (reason 7) refusals seen across all CPUs of this machine.
     pub(crate) entry_refusals: AtomicU64,
     /// How often a CPU's thread went to another host CPU because of them.
@@ -137,10 +138,10 @@ impl Backend for Kvm {
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let hz = NonZeroU64::from(khz).saturating_mul(NonZeroU64::new(1000).expect("not zero"));
+        let counter = Counter::begin(host_ticks);
         let facts = HostFacts {
             counter_hz: hz,
-            // SAFETY: every x86-64 has it. Each CPU of the guest reads the host's own, because `KvmCpu` sets no offset.
-            wall: wall_at_zero(SystemTime::now(), Ticks(unsafe { _rdtsc() }), hz),
+            wall: counter.wall_at_zero(hz),
             max_ram: most_ram(reach),
             images_base: images.base(),
             images_len: images.room(),
@@ -155,6 +156,7 @@ impl Backend for Kvm {
             kicks: kicks.collect::<Result<_, _>>()?,
             model,
             features,
+            counter,
             entry_refusals: AtomicU64::new(0),
             entry_moves: AtomicU64::new(0),
             exits: AtomicU64::new(0),
@@ -285,6 +287,14 @@ impl Kvm {
     }
 }
 
+/// The host's own counter.
+fn host_ticks() -> HostTicks {
+    // SAFETY: every x86-64 has both. LFENCE keeps the read from moving before earlier work.
+    HostTicks(unsafe {
+        _mm_lfence();
+        _rdtsc()
+    })
+}
 /// How fast every CPU's counter runs. Uses the VM ioctl when `KVM_CAP_VM_TSC_CONTROL` is present,
 /// and otherwise asks a scratch vCPU so no vCPU id is consumed on `vm`.
 fn tsc_khz(kvm: &kvm_ioctls::Kvm, vm: &VmFd) -> Result<NonZeroU32, CreateError> {

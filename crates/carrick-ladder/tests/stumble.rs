@@ -528,6 +528,8 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Setgid
         | Call::ClockGettime
         | Call::ClockGetres
+        | Call::Gettimeofday
+        | Call::Time
         | Call::SchedGetaffinity
         | Call::Sysinfo
         | Call::Unknown(_) => &[],
@@ -542,7 +544,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 68] = [
+const AFTER: [(&str, &[End]); 70] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -595,6 +597,8 @@ const AFTER: [(&str, &[End]); 68] = [
     ("ends-orphan", &[exits(0), exits(1)]),
     ("ends-exec", &[exits(0), exits(1)]),
     ("ends-kill", &[exits(0), exits(1)]),
+    // It wants to be refused, and tries half as much then. How its children have ended, it doesn't ask.
+    ("refusedforks", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
@@ -604,6 +608,7 @@ const AFTER: [(&str, &[End]); 68] = [
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
     // They say how each child has ended, or what a call has answered, and go on.
+    ("clocks", &[exits(0), exits(1)]),
     ("kill", &[exits(0), exits(1)]),
     ("mprotect", &[exits(0), exits(1)]),
     ("openat", &[exits(0), exits(1)]),

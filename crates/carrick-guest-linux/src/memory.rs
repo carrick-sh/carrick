@@ -18,10 +18,10 @@ use carrick_linux_abi::{
     MoveFlags, NewRights, PageSize, Resource, Rlimit, Stretch,
 };
 use carrick_mem::{
-    Allowed, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part, Ref,
-    Shows, Source, Space, Sys,
+    Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
+    Ref, Shows, Source, Space, Sys,
 };
-use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever};
+use carrick_sync::{At, ChangeL, Current, Killed, Top};
 use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
@@ -140,27 +140,22 @@ fn is_too_much<S: Sys>(pages: Pages) -> bool {
     pages.0 > S::memory().frames.all().0 && !wrong!(PromisesWhatNeverFits)
 }
 /// A fork promises all of it once more, for each mapping by itself. Two of them may have become one since, and then that one can
-/// be too long. Linux says ENOMEM. What [stays here](Kept::stays_here) promises nothing for the child.
-///
-/// Another thread may change something between this and the fork. That does no harm: a child then has what this program had.
-pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Early> {
-    let me = &cx.me;
-    let too_long = |part: &Part| {
-        let kept = Kept::of(part);
-        let goes_too = !kept.stays_here || wrong!(WhatStaysIsPromisedToo);
-        kept.promise == Promise::Given && goes_too && is_too_much::<S>(part.range.pages)
-    };
-    let refused = cx.space.change(&mut cx.at, me, |all, at| {
-        Ok::<_, Early>(all.find(at, me, too_long))
-    })?;
-    if refused.is_some() && !wrong!(AForkPromisesNothing) {
-        return Err(Errno::ENOMEM.into());
+/// be too long. Linux says ENOMEM. What [stays here](Kept::stays_here) promises nothing for the child, which doesn't get it.
+pub(crate) fn goes_to_a_child<S: Sys>(part: &Part) -> Goes {
+    let kept = Kept::of(part);
+    let is_promised = kept.promise == Promise::Given;
+    let is_asked = !kept.stays_here || wrong!(WhatStaysIsPromisedToo);
+    if is_promised
+        && is_asked
+        && is_too_much::<S>(part.range.pages)
+        && !wrong!(AForkPromisesNothing)
+    {
+        Goes::NoMemory
+    } else if kept.stays_here && !wrong!(AChildGetsWhatStays) {
+        Goes::StaysHere
+    } else {
+        Goes::Too
     }
-    Ok(())
-}
-/// Whether a child of `fork` has this mapping too.
-pub(crate) fn a_child_has(part: &Part) -> bool {
-    !Kept::of(part).stays_here || wrong!(AChildGetsWhatStays)
 }
 fn refused(why: MapError) -> Early {
     match why {
@@ -271,8 +266,8 @@ impl Has {
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         range: VaRange,
-    ) -> Has {
-        let stack = FirstStack::of(all, at, me);
+    ) -> Result<Has, Killed> {
+        let stack = FirstStack::of(all, at, me)?;
         let mut has = Has {
             counted: Counted::NOTHING,
             there: Pages(0),
@@ -295,8 +290,8 @@ impl Has {
                 has.data_there.0 = has.data_there.0.saturating_add(there.0)
             }
             false
-        });
-        has
+        })?;
+        Ok(has)
     }
     /// So many of them, which it has already, can be written from now on. Says whether they may.
     ///
@@ -322,7 +317,7 @@ impl FirstStack {
         all: &Mappings<'_, S>,
         at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
-    ) -> FirstStack {
+    ) -> Result<FirstStack, Killed> {
         let mut stack = FirstStack {
             lowest: UserVa::LOWEST,
             begins: UserVa::LOWEST,
@@ -340,13 +335,13 @@ impl FirstStack {
                 whole = Some(VaRange::up_to(start, part.range.end()))
             }
             false
-        });
+        })?;
         if let Some(whole) = whole.filter(|_| !wrong!(AStackCountsWhole)) {
             let touched = all.lowest_page(at, me, whole);
             let at_first = at_first.unwrap_or(whole.start);
             stack.begins = touched.map_or(at_first, |touched| touched.min(at_first))
         }
-        stack
+        Ok(stack)
     }
     /// Pages that `mremap` has taken out of it still grow down, but they are a mapping like any other.
     fn has(&self, part: &Part) -> bool {
@@ -365,18 +360,21 @@ fn may_map<S: Sys>(
     range: VaRange,
     rights: Option<Rights>,
     kept: Kept,
-) -> bool {
+) -> Result<bool, Killed> {
     if most.is_anything() {
-        return true;
+        return Ok(true);
     }
-    let has = Has::of(all, at, me, range);
+    let has = Has::of(all, at, me, range)?;
     let mut more = range.pages;
     if !wrong!(WhatGivesWayStillCounts) {
         more.0 = more.0.saturating_sub(has.there.0)
     }
     let is_data = is_data(rights, kept);
     let Counted { addresses, data } = has.counted;
-    is_within(addresses, more, most.addresses) && (!is_data || is_within(data, more, most.data))
+    Ok(
+        is_within(addresses, more, most.addresses)
+            && (!is_data || is_within(data, more, most.data)),
+    )
 }
 /// Whether the process may have so many pages more that are like `part`, or it's ENOMEM. If there are none, nobody asks, not even if it
 /// has more than it may *(record: `remaps limits`)*.
@@ -390,12 +388,12 @@ fn may_have_more<S: Sys>(
     part: &Part,
     more: Pages,
     goes: VaRange,
-) -> bool {
+) -> Result<bool, Killed> {
     let is_as_long = more == Pages(0) && !wrong!(AMoveOfAsManyIsMore);
     if most.is_anything() || is_as_long || wrong!(AMoveHasNoLimit) {
-        return true;
+        return Ok(true);
     }
-    let has = Has::of(all, at, me, goes);
+    let has = Has::of(all, at, me, goes)?;
     let data_there = if wrong!(AMoveMakesRoomAsMmapDoes) {
         has.there
     } else {
@@ -404,8 +402,8 @@ fn may_have_more<S: Sys>(
     let left = |has: Pages, goes: Pages| Pages(has.0.saturating_sub(goes.0));
     let Counted { addresses, data } = has.counted;
     let is_data = is_data(part.rights, Kept::of(part));
-    is_within(left(addresses, has.there), more, most.addresses)
-        && (!is_data || is_within(left(data, data_there), more, most.data))
+    Ok(is_within(left(addresses, has.there), more, most.addresses)
+        && (!is_data || is_within(left(data, data_there), more, most.data)))
 }
 
 /// What a program may do with its heap.
@@ -418,9 +416,9 @@ const HEAP: Rights = Rights {
 /// It's two numbers that the space keeps for us, where it begins and where it ends, and no mapping: a program may take a page
 /// out of its heap, or map something else there, and the end stays where it is. A third number is `stack`: where its first stack
 /// would begin on Linux.
-pub fn begin_heap<S: Sys, H: MayWaitForever>(
+pub fn begin_heap<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, H>,
+    at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     start: UserVa,
     stack: UserVa,
@@ -438,9 +436,9 @@ pub fn begin_heap<S: Sys, H: MayWaitForever>(
 ///
 /// It also stays if the heap is longer than `most` allows, even if it wouldn't grow. Linux adds what the program's file has for
 /// its data to that: docs/linux.md.
-pub fn move_heap<S: Sys, H: MayWaitForever>(
+pub fn move_heap<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, H>,
+    at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     to: Option<UserVa>,
     most: Most,
@@ -492,7 +490,7 @@ fn fit_heap<S: Sys>(
         if free.end() > UserVa::END || all.first_in(at, me, free).is_some() {
             return Err(MapError::Refused);
         }
-        if !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into()) {
+        if !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())? {
             return Err(MapError::NoMemory);
         }
         let promise = Promise::NotYet.opens::<S>(range.pages);
@@ -504,7 +502,7 @@ fn fit_heap<S: Sys>(
         all.map(at, me, range, new)
     } else if new < old {
         if wrong!(ASmallerHeapIsNewData)
-            && !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())
+            && !may_map(all, at, me, most, range, Some(HEAP), Promise::NotYet.into())?
         {
             return Err(MapError::NoMemory);
         }
@@ -761,7 +759,7 @@ where
             ..promise.into()
         };
         let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
-        if !is_too_late && !may_map(all, at, who, most, range, rights, kept) {
+        if !is_too_late && !may_map(all, at, who, most, range, rights, kept)? {
             if wrong!(ALimitMakesRoomFirst) {
                 all.unmap(at, who, range).map_err(refused)?
             }
@@ -799,7 +797,7 @@ fn put<S: Sys>(
         kept.promise = Promise::Waived
     }
     if rights.is_some_and(|rights| rights.write) {
-        let more = not_yet_promised(all, at, me, range);
+        let more = not_yet_promised(all, at, me, range)?;
         kept.promise = kept.promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
     }
     let mark = kept.mark();
@@ -830,10 +828,10 @@ fn not_yet_promised<S: Sys>(
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
-) -> Pages {
+) -> Result<Pages, Killed> {
     let mut more = range.pages;
     if !is_too_much::<S>(more) || wrong!(WhatGoesIsPromisedToo) {
-        return more;
+        return Ok(more);
     }
     all.find(at, me, |part| {
         if Kept::of(part).promise == Promise::Given && part.range.meets(range) {
@@ -842,8 +840,8 @@ fn not_yet_promised<S: Sys>(
             more.0 = more.0.saturating_sub(had.pages.0)
         }
         false
-    });
-    more
+    })?;
+    Ok(more)
 }
 /// setrlimit(2), `RLIMIT_MEMLOCK`: how much a program without privileges may lock. Here each call is looked at by itself.
 fn may_lock(pages: Pages, most: Limit) -> Result<(), Errno> {
@@ -956,7 +954,11 @@ where
             NewRights::Unknown | NewRights::BothWays => return Err(Errno::EINVAL.into()),
         };
         let mut is_denied = false;
-        let mut has = (most.data != Limit::INFINITY).then(|| Has::of(all, at, who, range));
+        let mut has = if most.data == Limit::INFINITY {
+            None
+        } else {
+            Some(Has::of(all, at, who, range)?)
+        };
         let says = |part: &Part| {
             is_its_own(part).then_some(())?;
             is_denied = !part.can_have(rights);
@@ -1004,14 +1006,14 @@ fn and_all_below<S: Sys>(
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
-) -> Result<VaRange, Errno> {
+) -> Result<VaRange, Early> {
     let its = |part: &Part| part.range.end() > range.start.get() && is_its_own(part);
-    let first = all.find(at, me, its);
+    let first = all.find(at, me, its)?;
     let first = first
         .filter(|first| first.range.start.get() < range.end() || wrong!(AHoleBelongsToTheNextOne));
     let first = first.ok_or(Errno::ENOMEM)?;
     if !Kept::of(&first).grows_down {
-        return Err(Errno::EINVAL);
+        return Err(Errno::EINVAL.into());
     }
     if wrong!(OnlyTheseGrowDown) {
         return Ok(range);
@@ -1128,7 +1130,7 @@ where
     }
     let pages = new.pages().ok_or(Errno::ENOMEM)?;
     let goes = place.unwrap_or(NOWHERE);
-    if !may_have_more(all, at, me, most, &first, pages, goes) && !wrong!(ASecondPlaceHasNoLimit) {
+    if !may_have_more(all, at, me, most, &first, pages, goes)? && !wrong!(ASecondPlaceHasNoLimit) {
         return Err(Errno::ENOMEM.into());
     }
     let to = match place {
@@ -1177,7 +1179,7 @@ fn longer<S: Sys>(
     let part = in_one(all, at, me, its)?;
     let new = new?;
     let more = Pages(new.0.saturating_sub(its.pages.0));
-    if !may_have_more(all, at, me, most, &part, more, NOWHERE) {
+    if !may_have_more(all, at, me, most, &part, more, NOWHERE)? {
         return Err(Errno::ENOMEM.into());
     }
     Kept::of(&part)
@@ -1224,7 +1226,7 @@ where
     let is_hint = flags == MoveFlags::LeavesZeros { is_fixed: false };
     let more = Pages(to.pages.0.saturating_sub(had.0));
     let goes = if is_hint { NOWHERE } else { to };
-    if !may_have_more(all, at, me, most, &part, more, goes) {
+    if !may_have_more(all, at, me, most, &part, more, goes)? {
         return Err(Errno::ENOMEM.into());
     }
     // Unlike mmap(2), it takes no hint that is too low.

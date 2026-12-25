@@ -293,6 +293,48 @@ fn a_move_that_gives_up_leaves_no_block() {
     })
 }
 
+/// The same for a long move, which has brought very many blocks by then. While they go again, the others have a turn after each.
+#[test]
+fn a_long_move_that_gives_up_gives_way() {
+    const LEN: usize = 5 * BLOCK;
+    alone("moves::a_long_move_that_gives_up_gives_way", || {
+        once(32 << 20, |cx| {
+            let mut most = 0;
+            for n in 0.. {
+                let space = Active::own(cx);
+                map(cx, &space, Some(here((0, LEN)).start), LEN, WRITE).expect("room");
+                (0..LEN)
+                    .step_by(50)
+                    .for_each(|page| fill(cx, &space, page, 1));
+                let (is_refused, mut pauses) = (Cell::new(false), 0);
+                let then = || pauses += usize::from(is_refused.get());
+                let to = here((8 * BLOCK + 100, LEN));
+                let (done, no) = at_each_pause(then, || {
+                    Refuse::Only(n).during(|| {
+                        let says = || {
+                            is_refused.set(true);
+                            false
+                        };
+                        Fake::during_if(Place::Refused, says, || {
+                            relocate(cx, &space, here((0, LEN)), to, Leaves::Nothing)
+                        })
+                    })
+                });
+                if done.is_err() {
+                    most = most.max(pauses)
+                }
+                drop(space);
+                cx.drain();
+                if !no {
+                    break;
+                }
+            }
+            assert_eq!(most, 5, "how often a move gives way while it gives up");
+            nothing_is_out(cx, "all that")
+        })
+    })
+}
+
 /// A page goes from a list that a child has too, and there is no memory for a list of one's own. So it stays there, where nobody sees
 /// it. A mapping that gets longer up to there begins with zeros all the same, and so does the end of one that moves there.
 #[test]

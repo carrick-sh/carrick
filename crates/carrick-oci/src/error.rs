@@ -1,5 +1,6 @@
 //! What can go wrong, in words for whoever asked for the image.
 use crate::{Digest, Name, Platform};
+use carrick_linux::PackError;
 use carrick_wire::wrong;
 use std::{fmt, io, path::PathBuf};
 use ureq::http::StatusCode;
@@ -127,6 +128,9 @@ pub enum Error {
         /// What is wrong.
         why: String,
     },
+    /// All layers can be read, and yet a machine can't have these files. Carrick has a few of its own in each image, and
+    /// can't put them there if `/etc` or `/dev` is a link or a file.
+    Unpackable(PackError),
     /// There is such an image, but not for this CPU.
     NotForThisCpu {
         /// The CPU that was asked for.
@@ -203,6 +207,7 @@ impl fmt::Display for Error {
                 }
                 f.write_str(why)
             }
+            Error::Unpackable(why) => write!(f, "nobody can pack this image: {why}"),
             Error::NotForThisCpu { wanted, has } => {
                 write!(f, "there is no image for {wanted}, only for {has}")
             }

@@ -5,10 +5,11 @@ use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_mem::{Leaves, Part, Shows};
 use carrick_sync::Until;
-use shared_tests::{fork, glances, read, write};
-use space_tests::{ALL, extend, first_in, forget, get, map_again, put, relocate};
+use shared_tests::{dares, fork, glances, read, write};
+use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
 use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
 
+mod pauses;
 mod random;
 
 /// The bytes of a file whose name is one letter. No two of its pages begin alike, and no two files.

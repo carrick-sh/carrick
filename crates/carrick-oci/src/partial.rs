@@ -47,6 +47,20 @@ impl Partial {
             }
         }
     }
+    /// An empty one at this place, where nobody else may be now. So whatever is there has been left by somebody who was
+    /// killed, and it goes first.
+    fn alone(mut path: PathBuf) -> Result<(Partial, File), Error> {
+        if wrong!(HalvesPileUp) {
+            path.set_extension(std::process::id().to_string());
+        }
+        if let Err(why) = fs::remove_file(&path)
+            && why.kind() != ErrorKind::NotFound
+        {
+            return Err(disk("delete", &path)(why));
+        }
+        let file = File::create_new(&path).map_err(disk("make", &path))?;
+        Ok((Partial(Some(path)), file))
+    }
     fn path(&self) -> &Path {
         self.0.as_deref().unwrap_or(Path::new(""))
     }
@@ -160,6 +174,31 @@ pub(crate) fn write<'a>(
     }
     file.sync_all().map_err(disk("write", partial.path()))?;
     go_on(watch, Step::Checked(what))?;
+    Ok(Checked { partial, to })
+}
+
+/// A file that nobody knows anything about before it's there. Nobody may write to it once it has its name.
+///
+/// It's at `half` until then, and only one at a time may make it. `fill` gets it empty, and hears where it is.
+pub(crate) fn make<'a>(
+    half: PathBuf,
+    to: &'a Path,
+    fill: impl FnOnce(&mut File, &Path) -> Result<(), Error>,
+) -> Result<Checked<'a>, Error> {
+    let (partial, mut file) = if wrong!(HalfAPackHasAName) {
+        let file = File::create(to).map_err(disk("make", to))?;
+        (Partial(Some(to.into())), file)
+    } else {
+        Partial::alone(half)?
+    };
+    fill(&mut file, partial.path())?;
+    let done = file.metadata().and_then(|it| {
+        let mut rights = it.permissions();
+        rights.set_readonly(true);
+        file.set_permissions(rights)
+    });
+    let done = done.and_then(|()| file.sync_all());
+    done.map_err(disk("write", partial.path()))?;
     Ok(Checked { partial, to })
 }
 

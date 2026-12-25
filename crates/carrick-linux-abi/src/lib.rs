@@ -22,6 +22,7 @@
 
 mod arm64_cpu;
 mod call;
+mod clock;
 mod errno;
 mod fd;
 #[deny(
@@ -29,6 +30,7 @@ mod fd;
     reason = "an embedder sees these through `carrick-linux`"
 )]
 mod features;
+mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -46,12 +48,14 @@ pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
 };
+pub use clock::{ClockId, Seconds, TimeVal, TimeZone};
 pub use errno::{Errno, Refusal, or};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
+pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, MoveFlags,
     NewRights, PageSize, Stretch,
