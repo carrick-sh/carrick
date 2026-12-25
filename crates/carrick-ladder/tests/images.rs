@@ -38,7 +38,7 @@ const READ: Step = Step::Call([READ_FIRST, STACK, 1024]);
 /// Two images are mapped, and each program finds the file of its own, also one that has started another, or goes on twice.
 /// One without an image finds nothing.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
+#[cfg_attr(miri, ignore = "it takes Miri minutes")]
 fn each_program_reads_its_own_image() {
     alone("each_program_reads_its_own_image", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
@@ -121,7 +121,6 @@ fn on_one_cpu(test: impl Fn() + Sync) {
 }
 /// Only whole blocks in the area that the boot record keeps for images.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn an_image_is_in_its_area() {
     alone("an_image_is_in_its_area", || {
         on_one_cpu(|| {
@@ -156,7 +155,6 @@ fn mapped(image: Image) -> (Gpa, ImageBytes) {
 }
 /// So a program can tell two files of two images apart, whatever the images call them.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn each_image_has_another_number() {
     alone("each_image_has_another_number", || {
         on_one_cpu(|| {
@@ -194,14 +192,13 @@ fn the_file(image: &ImageBytes) -> (Tables, FileBytes) {
 }
 /// Whoever wants more than there is gets nothing: not what lies behind the image, and no page of another file.
 #[test]
-#[cfg_attr(miri, ignore = "Miri can't map a file")]
 #[expect(clippy::disallowed_methods, reason = "this is its test")]
 fn a_piece_ends_with_its_image() {
     alone("a_piece_ends_with_its_image", || {
         on_one_cpu(|| {
-            let long: Vec<u8> = (0..BLOCK as usize + 5000)
-                .map(|n| (n % 251) as u8)
-                .collect();
+            // A bit longer than a block.
+            let some: Vec<u8> = (0..251).collect();
+            let long = some.repeat(BLOCK as usize / some.len() + 20);
             let (_, short) = mapped(image(b"short"));
             let (at, all) = mapped(image(&long));
             let (_, file) = the_file(&all);

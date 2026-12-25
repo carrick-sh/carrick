@@ -50,4 +50,6 @@ carrick_wire::mistakes! {
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
     /// The last reader goes, and no writer hears of it.
     HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
+    /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
+    OnlyTheFirstPageIsReady => ["carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read"];
 }
