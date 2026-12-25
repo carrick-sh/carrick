@@ -197,6 +197,40 @@ fn large() {
     from_inside(place);
     round_up(place);
     too_many();
+    more_than_may_be();
+}
+/// A limit on all addresses or on data holds before the kernel makes room. So nothing is lost here, wherever the mapping begins in its
+/// file, and without a promise it's no other matter.
+fn more_than_may_be() {
+    const RLIMIT_DATA: u64 = 2;
+    const RLIMIT_AS: u64 = 9;
+    let place = must(map(0, 2 * LARGE, PRIVATE)).next_multiple_of(LARGE);
+    for (words, which) in [
+        (
+            &b"more addresses than may be, and a large page, fixed "[..],
+            RLIMIT_AS,
+        ),
+        (
+            b"more data than may be, and a large page, fixed ",
+            RLIMIT_DATA,
+        ),
+    ] {
+        may_have(which, PAGE);
+        let ours = |words: &[u8], flags, offset| {
+            let flags = PRIVATE | HUGETLB | FIXED | flags;
+            ask(words, map_from(place, LARGE, flags, offset));
+            say(b"    what was there ", write_to(place))
+        };
+        ours(words, 0, 0);
+        ours(b"  from inside one ", 0, PAGE);
+        ours(b"  without a promise ", NORESERVE, 0);
+        may_have(which, u64::MAX);
+    }
+}
+/// getrlimit(2): the soft limit is this from now on.
+fn may_have(which: u64, bytes: u64) {
+    let new = [bytes, u64::MAX];
+    must(call(PRLIMIT64, [0, which, new.as_ptr() as u64]));
 }
 /// An offset has to be a whole page of the size that the mapping has. `place` is taken.
 fn from_inside(place: u64) {

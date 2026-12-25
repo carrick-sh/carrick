@@ -9,7 +9,7 @@ mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
 
-use carrick_arch::{Access, Arch, KernelStack, PAGE, Trap, VaRange};
+use carrick_arch::{Access, Arch, KernelStack, PAGE, Trap, UserVa, VaRange};
 use carrick_bare::{Meeting, Shared, Stays};
 use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
@@ -1897,7 +1897,8 @@ fn a_shared_heap_shrinks_without_memory() {
                 for in_child in [false, true] {
                     let parent = Active::own(cx).leave();
                     let child = Active::with(cx, &parent, |cx, space| {
-                        begin_heap(space, &mut cx.at, &cx.me, va(START)).expect("nobody kills it");
+                        begin_heap(space, &mut cx.at, &cx.me, va(START), UserVa::LOWEST)
+                            .expect("nobody kills it");
                         let end = end_of_heap(cx, space, va(START), va(START + bytes(10)));
                         assert_eq!(end, bytes(10));
                         for page in 0..10 {
