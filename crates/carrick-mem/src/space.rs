@@ -242,6 +242,14 @@ impl<S: Sys> Layout<S> {
             is_ahead: false,
         }
     }
+    /// Somebody has touched a page of the mapping that starts there.
+    fn is_touched_at(&mut self, start: UserVa, access: Access) {
+        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
+        if !unnoticed && !wrong!(ATouchLeavesNoTrace) {
+            let mapping = self.mappings.get_mut(&start);
+            must(mapping, "it was there just now").is_touched = true
+        }
+    }
     /// All of them, from the lowest on, and where each starts.
     fn each(&self) -> impl Iterator<Item = (UserVa, &Mapping<S>)> {
         let mut next = UserVa::new(0);
@@ -1584,11 +1592,8 @@ impl<S: Sys> Space<S> {
             return Err(NotYet::Lacks(needs));
         }
         // Nothing can fail from here on.
-        let was_touched = mapping.is_touched;
-        let unnoticed = wrong!(AReadLeavesNoTrace) && !matches!(access, Access::Write);
-        if !was_touched && !unnoticed && !wrong!(ATouchLeavesNoTrace) {
-            let mapping = layout.mappings.get_mut(&start);
-            must(mapping, "it was there just now").is_touched = true
+        if !mapping.is_touched {
+            layout.is_touched_at(start, access)
         }
         if let Some(list) = has
             .list
@@ -1604,25 +1609,12 @@ impl<S: Sys> Space<S> {
                 }
             }
         }
-        // Before any entry says that it may run.
-        let forgets = match &does {
-            Does::Keep => false,
-            Does::Show(_) => wrong!(ImageCodeNotPublished),
-            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
-            Does::Fill(None) => wrong!(ZerosNotPublished),
-        };
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
         let was_there = matches!(does, Does::Keep);
-        let new = does.page(&mut has.page);
+        let new = does.page(&mut has.page, rights);
         if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(layout.front.slot_mut(page).share());
-        }
-        if let Some(new) = &new
-            && rights.execute
-            && !forgets
-        {
-            S::A::publish_code(new.frame())
         }
         self.replace(at, &mut layout.front, page, new, Some(rights), has);
         if is_an_images {
@@ -1780,8 +1772,22 @@ enum Does<S: Sys> {
     Fill(Option<Copied>),
 }
 impl<S: Sys> Does<S> {
-    /// The page that goes there, with its bytes. If it's one of the space's own, that is `own`.
-    fn page(self, own: &mut Option<Counted<S>>) -> Option<PageRef<S>> {
+    /// The page that goes there, with its bytes. If it's one of the space's own, that is `own`. A CPU can run what is in it, before any
+    /// entry says that it may.
+    fn page(self, own: &mut Option<Counted<S>>, rights: Rights) -> Option<PageRef<S>> {
+        let forgets = match &self {
+            Does::Keep => false,
+            Does::Show(_) => wrong!(ImageCodeNotPublished),
+            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) => wrong!(ZerosNotPublished),
+        };
+        let new = self.bytes(own)?;
+        if rights.execute && !forgets {
+            S::A::publish_code(new.frame())
+        }
+        Some(new)
+    }
+    fn bytes(self, own: &mut Option<Counted<S>>) -> Option<PageRef<S>> {
         match self {
             Does::Keep => None,
             Does::Show(its) => Some(its),
