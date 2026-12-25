@@ -1,9 +1,12 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
 use carrick_ladder::{
+    folder::Folder,
     programs::{TargetArch, slice_2},
-    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, left_out, too_slow},
-    sources::{Build, holds, inside, parts},
+    soft_arm64::{
+        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, ignored, left_out, too_slow,
+    },
+    sources::{Build, Program, Test, holds, inside, parts, tests_in},
 };
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -146,58 +149,115 @@ fn the_parts_run_everything_once() {
     }
 }
 
-/// What `stumble` said on GitHub's Arm machine.
-const STUMBLE: &str = "
-running 6 tests
-test a_kill_ends_an_exec_at_each_wait ... ignored, only a build with planted mistakes has these places
-test a_signal_may_come_before_the_end ... ignored, only a build with planted mistakes has these places
-test every_wait_may_take_a_while ... ignored, only a build with planted mistakes has these places
-test memory_may_run_out_anywhere ... ignored, only a build with planted mistakes has these places
-test whatever_is_taken_has_a_place ... ignored, only a build with planted mistakes has these places
-test whoever_runs_stumbles_too ... ok
-
-test result: ok. 1 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 27.23s
-";
+/// Four tests, and what they said on GitHub's Arm machine. One of them runs only where somebody has planted a mistake.
+const FOUR: &str = "
 #[test]
-fn only_the_listed_ones_may_be_ignored() {
-    let says = |name: &str, text: &str| {
+#[cfg_attr(not(carrick_planted), ignore = \"only a planted build has these places\")]
+fn memory_may_run_out() {}
+#[test]
+fn it_runs() {}
+mod within {
+    #[test]
+    #[ignore = \"it only measures\"]
+    fn how_long() {}
+}
+#[test]
+#[cfg_attr(target_arch = \"x86_64\", ignore = \"arm64 only\")]
+fn runs_there_too() {}
+";
+const SAID: &str = "
+running 4 tests
+test it_runs ... ok
+test memory_may_run_out ... ignored, only a planted build has these places
+test runs_there_too ... ok
+test within::how_long ... ignored, it only measures
+
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 27.23s
+";
+/// The tests of a package `p`, whose `tests/four.rs` has this text.
+fn tests_of(text: &str) -> Vec<Test> {
+    let root = Folder::new("ignored").expect("a folder");
+    let tests = root.join("crates/p/tests");
+    fs::create_dir_all(&tests).expect("our own");
+    fs::write(tests.join("four.rs"), text).expect("our own");
+    tests_in(&root).expect("one file")
+}
+#[test]
+fn only_those_that_say_why_may_be_ignored() {
+    let four = Program::Tests("four".into());
+    let tests = tests_of(FOUR);
+    let may = ignored(&tests, "p", &four).expect("each has its reason");
+    assert_eq!(
+        may.iter().collect::<Vec<_>>(),
+        [&"memory_may_run_out", &"within::how_long"]
+    );
+    let nobodys = BTreeSet::new();
+    assert_eq!(
+        ignored(&tests, "q", &four),
+        Ok(nobodys.clone()),
+        "another package"
+    );
+    assert_eq!(
+        ignored(&tests, "p", &Program::Library),
+        Ok(nobodys.clone()),
+        "another program"
+    );
+    for (reason, without) in [
+        (
+            ", ignore = \"only a planted build has these places\"",
+            ", ignore",
+        ),
+        ("#[ignore = \"it only measures\"]", "#[ignore]"),
+        ("#[ignore = \"it only measures\"]", "#[ignore = \"\"]"),
+    ] {
+        let text = FOUR.replace(reason, without);
+        assert_ne!(text, FOUR, "{reason:?} isn't there");
+        let tests = tests_of(&text);
+        let why = ignored(&tests, "p", &four).expect_err("nobody says why");
+        assert!(why.contains("nobody says why"), "{why}");
+    }
+
+    let says = |text: &str, may: &BTreeSet<&str>| {
         let mut said = Said::default();
         text.lines().for_each(|line| said.read(line));
-        said.passed("carrick-ladder", name)
+        said.passed(may)
     };
-    assert_eq!(says("stumble", STUMBLE), Ok(1));
+    assert_eq!(says(SAID, &may), Ok(2));
     let one = "test one ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured";
-    assert_eq!(says("line", one), Ok(1));
-    let another = STUMBLE.replace("memory_may_run_out_anywhere", "another");
-    let without_a_reason = one
-        .replace("... ok", "... ignored")
-        .replace("0 ignored", "1 ignored");
-    for (name, text, why) in [
+    assert_eq!(says(one, &nobodys), Ok(1));
+    let another = SAID.replace("memory_may_run_out", "a_macro_made_it");
+    for (text, may, why) in [
+        (&*another, &may, "another takes the place of one that may"),
+        (SAID, &nobodys, "that file has none that may"),
+        (one, &may, "its source says that two are ignored"),
         (
-            "stumble",
-            &*another,
-            "another takes the place of one that may",
-        ),
-        ("line", STUMBLE, "that file has none that may"),
-        (
-            "stumble",
-            one,
-            "all of them run now, so they go from the list",
-        ),
-        ("line", &without_a_reason, "it gives no reason"),
-        (
-            "line",
             &one.replace("0 ignored", "1 ignored"),
+            &nobodys,
             "it has no name",
         ),
         (
-            "line",
             "test result: ok. 0 passed; 0 failed; 0 ignored",
+            &nobodys,
             "nothing has run",
         ),
     ] {
-        assert!(says(name, text).is_err(), "{why}")
+        assert!(says(text, may).is_err(), "nobody says a word: {why}")
     }
+}
+
+/// The job says this too, but only after an hour, and only on arm64 Linux. This says it on any machine.
+#[test]
+fn whoever_is_ignored_there_says_why() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tests = tests_in(&root).expect("our own tests");
+    let mut all = 0;
+    for TestFile { package, name } in runs(None) {
+        match ignored(&tests, package, &Program::Tests(name.into())) {
+            Ok(its) => all += its.len(),
+            Err(why) => panic!("{why}"),
+        }
+    }
+    assert_ne!(all, 0, "`stumble` has some, and nobody finds them");
 }
 
 /// A long test has a part, and the part with its file leaves it out. Whoever does only one of the two loses it, or runs it twice.
