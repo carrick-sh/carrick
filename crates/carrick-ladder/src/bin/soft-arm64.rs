@@ -1,6 +1,6 @@
 //! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
 //! `soft_arm64.rs` says which. GitHub's Arm machines call it, each with the number of its part. Without one it runs all.
-use carrick_ladder::soft_arm64::{NOT_YET, Part, RUN, TestFile, chosen};
+use carrick_ladder::soft_arm64::{NOT_YET, Part, RUN, Said, TestFile, chosen};
 use std::{
     env,
     io::{BufRead, BufReader},
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
     });
     for (package, which, name) in each {
         let start = Instant::now();
-        let end = passes(package, &which);
+        let end = passes(package, &which, name);
         let said = match &end {
             Ok(tests) => format!("{tests} passed"),
             Err(why) => format!("RED: {why}"),
@@ -50,31 +50,21 @@ fn main() -> ExitCode {
     }
 }
 
-/// How many tests have passed. A file that has none for this CPU would be green too, and would say nothing. So would a test
-/// that is ignored.
-fn passes(package: &str, which: &[&str]) -> Result<u32, String> {
+/// How many tests have passed.
+fn passes(package: &str, which: &[&str], name: &str) -> Result<u32, String> {
     let mut cargo = Command::new("cargo");
     cargo.args(["test", "--locked", "-p", package]).args(which);
     let mut child =
         (cargo.stdout(Stdio::piped()).spawn()).map_err(|why| format!("cargo: {why}"))?;
-    let (mut passed, mut ignored) = (0, 0);
+    let mut said = Said::default();
     for line in BufReader::new(child.stdout.take().expect("a pipe")).lines() {
         let line = line.map_err(|why| format!("its output: {why}"))?;
         println!("{line}");
-        // `12 passed; 0 failed; 1 ignored; ...`
-        for sum in
-            (line.strip_prefix("test result: ok. ").into_iter()).flat_map(|all| all.split("; "))
-        {
-            let number = |what| Some(sum.strip_suffix(what)?.parse::<u32>().expect("a number"));
-            passed += number(" passed").unwrap_or(0);
-            ignored += number(" ignored").unwrap_or(0);
-        }
+        said.read(&line)
     }
     let end = child.wait().map_err(|why| format!("cargo: {why}"))?;
-    match (end.success(), passed) {
-        (false, _) => Err(end.to_string()),
-        (true, _) if ignored > 0 => Err(format!("it ignores {ignored} tests")),
-        (true, 0) => Err("it has no tests for this CPU".to_owned()),
-        (true, passed) => Ok(passed),
+    if !end.success() {
+        return Err(end.to_string());
     }
+    said.passed(package, name)
 }

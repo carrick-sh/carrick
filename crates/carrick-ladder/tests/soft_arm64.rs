@@ -2,7 +2,7 @@
 //! missing there, and nobody would hear of it.
 use carrick_ladder::{
     programs::{TargetArch, slice_2},
-    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, TestFile, chosen, too_slow},
+    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, too_slow},
 };
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -138,6 +138,58 @@ fn the_parts_run_everything_once() {
     let too_many = (RUN.len() + 1).to_string();
     for none in ["0", &too_many, "", "one"] {
         assert!(chosen(Some(none)).is_none(), "there is no part {none:?}")
+    }
+}
+
+/// What `stumble` said on GitHub's Arm machine.
+const STUMBLE: &str = "
+running 4 tests
+test every_wait_may_take_a_while ... ignored, only a build with planted mistakes has these places
+test memory_may_run_out_anywhere ... ignored, only a build with planted mistakes has these places
+test whatever_is_taken_has_a_place ... ignored, only a build with planted mistakes has these places
+test whoever_runs_stumbles_too ... ok
+
+test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 27.23s
+";
+#[test]
+fn only_the_listed_ones_may_be_ignored() {
+    let says = |name: &str, text: &str| {
+        let mut said = Said::default();
+        text.lines().for_each(|line| said.read(line));
+        said.passed("carrick-ladder", name)
+    };
+    assert_eq!(says("stumble", STUMBLE), Ok(1));
+    let one = "test one ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured";
+    assert_eq!(says("line", one), Ok(1));
+    let another = STUMBLE.replace("memory_may_run_out_anywhere", "another");
+    let without_a_reason = one
+        .replace("... ok", "... ignored")
+        .replace("0 ignored", "1 ignored");
+    for (name, text, why) in [
+        (
+            "stumble",
+            &*another,
+            "another takes the place of one that may",
+        ),
+        ("line", STUMBLE, "that file has none that may"),
+        (
+            "stumble",
+            one,
+            "all of them run now, so they go from the list",
+        ),
+        ("line", &without_a_reason, "it gives no reason"),
+        (
+            "line",
+            &one.replace("0 ignored", "1 ignored"),
+            "it has no name",
+        ),
+        (
+            "line",
+            "test result: ok. 0 passed; 0 failed; 0 ignored",
+            "nothing has run",
+        ),
+    ] {
+        assert!(says(name, text).is_err(), "{why}")
     }
 }
 

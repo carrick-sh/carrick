@@ -83,6 +83,78 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
     "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
 )];
 
+const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
+/// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
+/// these that runs: then it goes from this list.
+pub const IGNORED: [(TestFile, &str, &str); 4] = [
+    (ladder("space"), "touches_in_time", "it only measures"),
+    (
+        ladder("stumble"),
+        "every_wait_may_take_a_while",
+        NEEDS_PLACES,
+    ),
+    (
+        ladder("stumble"),
+        "memory_may_run_out_anywhere",
+        NEEDS_PLACES,
+    ),
+    (
+        ladder("stumble"),
+        "whatever_is_taken_has_a_place",
+        NEEDS_PLACES,
+    ),
+];
+
+/// What a file of tests has said about them.
+#[derive(Debug, Default)]
+pub struct Said {
+    passed: u32,
+    ignored: u32,
+    names: Vec<String>,
+}
+impl Said {
+    /// Reads the next line of its output.
+    pub fn read(&mut self, line: &str) {
+        // `test a_name ... ignored, a reason`
+        if let Some((name, end)) =
+            (line.strip_prefix("test ")).and_then(|it| it.split_once(" ... "))
+            && (end == "ignored" || end.starts_with("ignored, "))
+        {
+            self.names.push(name.to_owned())
+        }
+        // `test result: ok. 12 passed; 0 failed; 1 ignored; ...`
+        for sum in
+            (line.strip_prefix("test result: ok. ").into_iter()).flat_map(|it| it.split("; "))
+        {
+            let number = |what| Some(sum.strip_suffix(what)?.parse::<u32>().expect("a number"));
+            self.passed += number(" passed").unwrap_or(0);
+            self.ignored += number(" ignored").unwrap_or(0);
+        }
+    }
+    /// How many tests have passed, if that is all of them but for those in [`IGNORED`]. A file without any for this CPU
+    /// would be green too, and would say nothing.
+    pub fn passed(&self, package: &str, name: &str) -> Result<u32, String> {
+        let mut names: Vec<_> = self.names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        if names.len() != self.ignored as usize {
+            return Err(format!("it ignores {}, and names {names:?}", self.ignored));
+        }
+        let its = |file: TestFile| file.package == package && file.name == name;
+        let mut may: Vec<_> = (IGNORED.into_iter())
+            .filter(|&(file, ..)| its(file))
+            .map(|(_, test, _)| test)
+            .collect();
+        may.sort_unstable();
+        if names != may {
+            return Err(format!("it ignores {names:?}, and `IGNORED` has {may:?}"));
+        }
+        match self.passed {
+            0 => Err("it has no tests for this CPU".to_owned()),
+            passed => Ok(passed),
+        }
+    }
+}
+
 /// Cases that `tests/forms.rs` leaves out there, and there only, because each takes over 20 s in each form. None gave a wrong
 /// answer. This list may get shorter, never longer.
 const TOO_SLOW: [(&str, &str); 1] = [("getrandom", "it fills 32 MiB")];
