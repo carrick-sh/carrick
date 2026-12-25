@@ -1078,7 +1078,7 @@ impl Room {
 | **8**, the host | `epoll` and `kqueue` in place of `poll`, because there may be thousands. **The host keeps a stream's first error for every later answer.** Here nobody could see that: an input has one kind of request, and the kernel never asks again after an end | "first the call, then the registration", `Room`, `Closed` for what is cut |
 | **8** | peeking, time limits, half-closed streams, copies in one size (#4421) | |
 
-*Done when* `reads_input` passes, `sort` from the image sorts a megabyte that the embedder gives it in each of the three ways, and the count of requests is exact.
+*Done when* `reads_input` passes, and the count of requests is exact. `sort` from the image moved to 3.13 (2026-12-25), because it needs files from an image.
 
 ---
 
@@ -1142,7 +1142,7 @@ Slice 9's waits don't exist yet, so nothing would notice if somebody made them i
 
 - **The demonstration,** in the Debian and the Alpine image, on KVM and on a Mac, with two CPUs, 1,000 times, and on a busy machine. Each time the right three lines and status 0. It's `sh -c 'seq 1000 | sort -rn | head -3'`, with each image's own `sh`.
 - **The lines with one pipeline of row 25,** and row 8 without its threads (`DESIGN.md`, section 7, slice 3, "Must pass").
-- **Standard input:** `sort` from the image, with a megabyte from the embedder.
+- **Standard input:** `sort` from the image sorts a megabyte that the embedder gives it, in each of the three ways of 3.10: as bytes, through a pipe, and as this process's own input.
 - **Two containers on one image:** one is killed while the other runs. The other's output is the same, and the image's bytes too.
 - **Different code at one address,** 100,000 times: two programs take turns, with other text at the same address and other pages of the image behind it. This is the arm64 instruction cache's test.
 - **CLEAN** after 2,000 starts from the image.
@@ -1174,7 +1174,7 @@ pub const HANDLERS_RUN: bool = false;
 
 *Leaves out:* row 25's lines with a file or `&`; threads.
 
-*Done when* all of it holds on both hosts.
+*Done when* all of it holds on both hosts, `sort` with each kind of input too.
 
 ## 4. What must be decided or measured first
 
