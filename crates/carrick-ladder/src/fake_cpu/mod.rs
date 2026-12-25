@@ -166,9 +166,14 @@ impl Machine {
     /// process at once, as a kernel that stops ends its machine.
     fn new(setup: &Setup) -> &'static Machine {
         assert!((1..=MAX_CPUS as u32).contains(&setup.cpus));
+        // Miri takes all of `code` at once, and not only what somebody touches. So there, only a few images fit.
+        let reach = match cfg!(miri) {
+            true => RAM_BASE.0 + setup.ram + (64 << 20),
+            false => REACH,
+        };
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
-            images: Images::after(setup.ram, REACH).expect("room behind RAM"),
+            images: Images::after(setup.ram, reach).expect("room behind RAM"),
             stacks: OnceLock::new(),
             kept: (0..setup.ram / PAGE as u64)
                 .map(|_| AtomicBool::new(false))
