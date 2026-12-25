@@ -670,59 +670,6 @@ fn ignored_children_leave_nothing() {
         })
     })
 }
-/// Its parent ignores SIGCHLD, and is just leaving. It ends meanwhile, and it's one that sends nothing. Ignoring counts only for those
-/// that send SIGCHLD, so it stays, and process 1 waits for it.
-#[test]
-fn a_child_ends_while_its_parent_leaves() {
-    alone("family::tests::a_child_ends_while_its_parent_leaves", || {
-        one_ends_while_its_parent_leaves(Heard::ByProcess1, |_, _| {})
-    })
-}
-/// The same with one that becomes another program first, also while its parent leaves. So it sends SIGCHLD, and nobody hears of it.
-#[test]
-fn another_program_ends_while_its_parent_leaves() {
-    let name = "family::tests::another_program_ends_while_its_parent_leaves";
-    alone(name, || {
-        one_ends_while_its_parent_leaves(Heard::ByNobody, |at, one| one.begins_again(at))
-    })
-}
-#[derive(PartialEq)]
-enum Heard {
-    ByProcess1,
-    ByNobody,
-}
-fn one_ends_while_its_parent_leaves(
-    heard: Heard,
-    before: impl Fn(&mut At<'_, Top>, &Member<Fake>) + Sync,
-) {
-    first_process(|at, first| {
-        let parent = has_a_child(at, first);
-        wants_with_sigchld(at, &parent, ChildSignal::Ignored);
-        // One more than go in a hold.
-        let silent = |_| has_a_child_that_sends(at, &parent, None);
-        let children: Vec<_> = (0..=AT_ONCE).map(silent).collect();
-        let (first_one, others) = children.split_first().expect("there are some");
-        let known = &first.family.known;
-        let a_hold = |at: &mut At<'_, Top>| {
-            let hold = known.with(at, |known, at| {
-                known.leaves(at, &parent, end_of(parent.pid))
-            });
-            hold.is_done
-        };
-        assert!(!a_hold(at), "one hold is enough");
-        before(at, first_one);
-        goes(first_one, &mut at.lend(), end_of(first_one.pid));
-        while !a_hold(at) {}
-        for one in others {
-            goes(one, &mut at.lend(), end_of(one.pid))
-        }
-        let mut all = [parent.pid].to_vec();
-        all.extend((heard == Heard::ByProcess1).then_some(first_one.pid));
-        all.extend(others.iter().map(|one| one.pid));
-        gets_all(at, first, &all);
-        assert_eq!(taken(at, first), [])
-    })
-}
 /// Its first parent asked for no signal, so that one's own plain wait wouldn't have seen it. Process 1's does, whether it ended
 /// before its parent or after it (#4694, fact 3).
 #[test]
@@ -933,35 +880,38 @@ fn whoever_has_its_signal_has_another_parent() {
     })
 }
 
-/// A parent that ignores SIGCHLD ends, and its children want a signal then, which ends them. After one hold of its end some have died of that,
-/// and it's still there. On real Linux its end is one step, and nobody can die of it before. So they are children of process 1 when they
-/// die, and that one waits for each.
+/// A parent that ignores SIGCHLD ends. After one hold of that the first child has the signal that it wanted then, and the parent is still
+/// there. The child dies of it, or it kills another one first, who wants no signal and hasn't moved yet, or has. On real Linux the parent's
+/// end is one step, and nobody can end because of it before it's over. So all of them are children of process 1 when they end, and that one
+/// waits for each. It doesn't matter what they would have sent to their first parent, nor whether they became another program meanwhile.
 #[test]
-fn whoever_dies_of_its_parents_end_dies_after_it() {
-    let name = "family::tests::whoever_dies_of_its_parents_end_dies_after_it";
+fn whoever_ends_while_its_parent_leaves_comes_after_it() {
+    const ONES: [usize; 3] = [0, 1, AT_ONCE];
+    let name = "family::tests::whoever_ends_while_its_parent_leaves_comes_after_it";
     alone(name, || {
-        first_process_of_each(2, |round, at, first| {
+        first_process_of_each(2 * 2 * 2 * ONES.len(), |round, at, first| {
             let parent = has_a_child(at, first);
-            let ignores = [ChildSignal::Ignored, ChildSignal::NoZombies][round];
+            let ignores = [ChildSignal::Ignored, ChildSignal::NoZombies][round % 2];
             wants_with_sigchld(at, &parent, ignores);
-            let mut children = Vec::new();
-            for _ in 0..=AT_ONCE {
-                let child = has_a_child(at, &parent);
-                child.signals.holds_back(at, Signal::SIGTERM);
-                child.hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)));
-                children.push(child)
-            }
+            let sends = [CHLD, None][round / 2 % 2];
+            let child = |_| has_a_child_that_sends(at, &parent, sends);
+            let children: Vec<_> = (0..=AT_ONCE).map(child).collect();
+            children[0].signals.holds_back(at, Signal::SIGTERM);
+            children[0].hears_of_its_parent(at, AtItsParentsEnd(Some(Signal::SIGTERM)));
             let known = &first.family.known;
             let hold = known.with(at, |known, at| known.leaves(at, &parent, end_of(parent.pid)));
             assert!(!hold.is_done, "all of them go in one hold");
-            let has_it = |at: &mut At<'_, Top>, one: &Member<Fake>| {
-                one.signals.waiting(at).has(Signal::SIGTERM)
-            };
-            assert!(has_it(at, &children[0]), "the first one has its signal");
-            for child in &children {
-                goes(child, &mut at.lend(), end_of(child.pid));
-                let is_there = known.with(at, |known, _| known.knows(&parent));
-                assert!(!is_there, "it has died of its parent's end, and that one is there")
+            let has_it = children[0].signals.waiting(at).has(Signal::SIGTERM);
+            assert!(has_it, "the first one has its signal");
+            let one = &children[ONES[round / 8]];
+            if round / 4 % 2 == 1 {
+                one.begins_again(at)
+            }
+            goes(one, &mut at.lend(), end_of(one.pid));
+            let is_there = known.with(at, |known, _| known.knows(&parent));
+            assert!(!is_there, "a child has ended after its parent, and that one is there");
+            for other in children.iter().filter(|other| !same(other, one)) {
+                goes(other, &mut at.lend(), end_of(other.pid))
             }
             let all: Vec<_> = iter::once(&parent).chain(&children).map(|one| one.pid).collect();
             assert_eq!(taken(at, first), all, "whom process 1 can wait for");
@@ -1164,12 +1114,7 @@ struct World<'a> {
     /// Process 1 is on its way out, so nobody asks any more what it hears.
     first_leaves: bool,
     /// They have ended, and haven't all left yet. Nobody else may go.
-    ended: Vec<Ended>,
-}
-struct Ended {
-    who: Ref<Member<Fake>>,
-    /// The signals of its parents' ends that it had by then. It may have died of one.
-    had: SignalSet,
+    ended: Vec<Ref<Member<Fake>>>,
 }
 /// Whoever wants a signal at its parent's end wants one of these.
 fn of_a_parent() -> SignalSet {
@@ -1301,9 +1246,8 @@ impl<'a> World<'a> {
     /// One hold of the family's lock for `who`, which has ended. It may help somebody else in that. If anybody has left in this hold, all
     /// is done that comes after it. Says whether `who` is done.
     fn takes_a_hold(&mut self, at: &mut At<'_, Top>, who: &Ref<Member<Fake>>) -> bool {
-        if !self.ended.iter().any(|one| same(&one.who, who)) {
-            let (who, had) = (who.clone(), who.signals.waiting(at).and(of_a_parent()));
-            self.ended.push(Ended { who, had })
+        if !self.ended.iter().any(|one| same(one, who)) {
+            self.ended.push(who.clone())
         }
         let known = &self.first.family.known;
         let hold = |at: &mut At<'_, Top>, by: &Ref<Member<Fake>>| {
@@ -1315,9 +1259,8 @@ impl<'a> World<'a> {
             return is_done;
         };
         while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
-            // `who` may have lost its last child just now. Then it only goes, and helps nobody.
-            let helps = !who.children.with(at, |all, _| all.is_empty());
-            let by = if helps { who } else { &its };
+            // `who` helps, unless it's done itself.
+            let by = if is_done { &its } else { who };
             let done = hold(at, by);
             if same(by, who) {
                 is_done = done
@@ -1331,7 +1274,7 @@ impl<'a> World<'a> {
     /// Whoever isn't among the living any more has left just now. For the plain list all of its end is done with that, and process 1 has
     /// heard what it has to. Says of whose ends. `None` if nobody has left, and then it has heard nothing.
     ///
-    /// If it had a signal of its parent's end when it ended, it may have died of that. So its parent has left before it.
+    /// If it or a sibling of its has heard of their parent's end, it may have ended because of that. So the parent has left before it.
     fn who_has_gone(&mut self, at: &mut At<'_, Top>) -> Option<Vec<One>> {
         let known = &self.first.family.known;
         let has_gone = |one: &Ref<Member<Fake>>| !known.with(at, |known, _| known.knows(one));
@@ -1339,12 +1282,16 @@ impl<'a> World<'a> {
             self.hears(at, &[], false);
             return None;
         };
+        let its = *self.plain.get(self.living[gone].pid.get()).expect("it lives");
+        for one in &self.living {
+            let plain = self.plain.get(one.pid.get()).expect("it lives");
+            let heard = one.signals.waiting(at).and(of_a_parent());
+            let of_nobody = plain.parent != its.parent || heard.without(plain.heard) == SignalSet::EMPTY;
+            assert!(of_nobody, "{plain:?} knows that its parent has ended, and {} goes before that one", its.pid)
+        }
         let gone = self.living.remove(gone);
-        let ended = self.ended.iter().find(|one| same(&one.who, &gone));
-        let ended = ended.unwrap_or_else(|| panic!("{:?} goes, and it hasn't ended", gone.pid));
-        let its = self.plain.get(gone.pid.get()).expect("it lives");
-        let not_yet = ended.had.without(its.heard);
-        assert_eq!(not_yet, SignalSet::EMPTY, "the parent of {its:?} is there, and it has died of its end");
+        let had_ended = self.ended.iter().any(|one| same(one, &gone));
+        assert!(had_ended, "{:?} goes, and it hasn't ended", gone.pid);
         let told = self.plain.leaves(gone.pid.get());
         let sends = |one: &One| one.sends || one.parent != 1;
         self.hears(at, &told, told.iter().any(sends));
@@ -1873,7 +1820,7 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     let list = &all.plain.0;
     // Whoever has ended asks nothing any more.
     let can_ask = |me: &&Ref<Member<Fake>>| {
-        let ended = all.ended.iter().any(|one| same(&one.who, me));
+        let ended = all.ended.iter().any(|one| same(one, me));
         !ended && list.iter().any(|one| one.parent == me.pid.get())
     };
     let first = iter::once(&all.living[0]);
@@ -1897,7 +1844,7 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
             let got = one.parent(at);
             assert_eq!(got, Pid::new(its.parent), "whose child {:?} is", one.pid)
         }
-        let has_ended = |who| all.ended.iter().any(|one| one.who.pid.get() == who);
+        let has_ended = |who| all.ended.iter().any(|one| one.pid.get() == who);
         if has_ended(its.pid) {
             continue;
         }

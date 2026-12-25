@@ -88,13 +88,13 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "whose child has its signal",
         "carrick-kernel model::exits::many::whoever_has_its_signal_asks_for_its_parent" says "its parent, and it has its signal",
         "carrick-kernel model::exits::one::whoever_has_its_signal_asks_for_its_parent" says "its parent, and it has its signal"];
-    /// A child dies of its parent's end while that one is still leaving, and ends as its child. If that one ignores SIGCHLD, the child is
-    /// gone for good, and its new parent never hears of it.
-    ItDiesBeforeItsParent => [
-        "carrick-guest-linux family::tests::whoever_dies_of_its_parents_end_dies_after_it" says "that one is there",
-        "carrick-guest-linux family::tests::leaving_is_one_step" says "is there, and it has died of its end",
-        "carrick-kernel model::exits::many::a_child_dies_of_its_parents_end" says "3 has died of the end of 2",
-        "carrick-kernel model::exits::one::a_child_dies_of_its_parents_end" says "3 has died of the end of 2"];
+    /// Whoever has no children leaves at once, also while its parent is still leaving. One child has its signal already, and kills another
+    /// one. If the parent ignores SIGCHLD, that one is gone for good, and its new parent never hears of it.
+    AnEndOvertakesAnother => [
+        "carrick-guest-linux family::tests::whoever_ends_while_its_parent_leaves_comes_after_it" says "and that one is there",
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "knows that its parent has ended, and",
+        "carrick-kernel model::exits::many::a_child_kills_another_at_their_parents_end" says "whom it hears of, once a child knows",
+        "carrick-kernel model::exits::one::a_child_kills_another_at_their_parents_end" says "whom it hears of, once a child knows"];
     /// A child says that it wants no signal at its parent's end, while that one is just leaving. Others have theirs already, and it gets
     /// none.
     WantsASignalHalfway => [
@@ -158,11 +158,6 @@ carrick_wire::mistakes! {
             says "a fork before the parent's end, and a wait gets [2, 3, 4]",
         "carrick-kernel model::exits::one::a_fork_beside_orphans"
             says "a fork before the parent's end, and a wait gets [2, 3, 4]"];
-    /// A child that sends nothing ends while its parent is leaving. It goes back to that one as a child that sends SIGCHLD, and if that is
-    /// ignored there, nobody ever hears of it.
-    WhoGoesBackIsAnother => [
-        "carrick-guest-linux family::tests::a_child_ends_while_its_parent_leaves" says "a wait for just one",
-        "carrick-guest-linux family::tests::leaving_is_one_step" says "whose number is taken"];
     /// A signal comes to a whole group while a parent leaves process 1 its children. Those that are on their way don't get it.
     OrphansOnTheirWayAreMissed => [
         "carrick-guest-linux family::tests::a_signal_to_a_group_while_a_parent_leaves" says "who is in the group"];
@@ -268,12 +263,6 @@ carrick_wire::mistakes! {
     AnotherProgramSendsTheSame => [
         "carrick-guest-linux family::tests::another_program_is_an_ordinary_child" says "of another program",
         "carrick-ladder programs_from_the_manuals" says "wait4-after-exec: not as on Linux"];
-    /// A child that sends nothing becomes another program while its parent is leaving, and ends. It goes back to that one as a child that
-    /// still sends nothing. SIGCHLD is ignored there, and process 1 hears of the child all the same.
-    TheOldProgramGoesBack => [
-        "carrick-guest-linux family::tests::another_program_ends_while_its_parent_leaves" says "whom a wait takes"];
-    /// The same, and it was another program already. Once process 1 has it, it can still be moved.
-    WhoGoesBackIsTheOldProgram => ["carrick-guest-linux family::tests::leaving_is_one_step" says "what setpgid says to 1"];
     /// A process has a "clone" child and becomes another program. That child still sends nothing when it ends.
     TheOldOnesSendTheSame => [
         "carrick-guest-linux family::tests::its_parent_is_another_program" says "an old one",
@@ -374,6 +363,4 @@ carrick_wire::mistakes! {
     NoSignalIsSigchld => [
         "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
-    /// Process 1 gets an orphan that had ended, and hears the signal that its first parent had asked for, and no SIGCHLD.
-    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "after_echild: not as on Linux"];
 }

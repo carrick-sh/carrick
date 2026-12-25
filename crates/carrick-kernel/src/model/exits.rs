@@ -34,7 +34,8 @@ scenarios! {
     whoever_has_its_signal_asks_for_its_parent = a_signal_beside_its_parent::<ItsParent, ONE>, Some(2), Some(2);
     whoever_knows_of_a_signal_waits_for_the_parent = a_signal_beside_its_parent::<TheParent, ONE>, Some(2), Some(2);
     whoever_knows_of_a_signal_waits_for_the_orphan = a_signal_beside_its_parent::<TheOrphan, ONE>, Some(2), Some(2);
-    a_child_dies_of_its_parents_end = a_child_dies_of_its_parents_end::<ONE>, Some(2), Some(2);
+    a_child_dies_of_its_parents_end = a_child_ends_because_its_parent_has::<false, ONE>, Some(2), Some(2);
+    a_child_kills_another_at_their_parents_end = a_child_ends_because_its_parent_has::<true, ONE>, Some(2), Some(2);
     a_child_that_asks_for_a_signal = a_child_that_asks::<ONE>, Some(2), Some(2);
     a_child_that_wants_no_signal_any_more = a_child_that_wants_none::<ONE>, Some(2), Some(2);
     one_begins_to_want_orphans = one_begins_to_want_orphans::<ONE>, Some(2), Some(2);
@@ -413,34 +414,47 @@ fn a_signal_beside_its_parent<K: Knows, const ONE: bool>() {
         both_go(cx, its, child, if has_it { K::THEN } else { &[2, 3] })
     })
 }
-/// 2 ignores SIGCHLD and ends, and 3 dies of the signal that it wants then. So 2 has ended before it, and 3 is process 1's child. That one
-/// ignores nothing, and hears of both.
-fn a_child_dies_of_its_parents_end<const ONE: bool>() {
+/// 2 ignores SIGCHLD and ends, and its child 3 wants a signal then. Once that has come, 3 dies of it, or it kills 4, which is 2's child too and
+/// wants none. So 2 has ended before either of them, and process 1 hears of all. That one ignores nothing.
+fn a_child_ends_because_its_parent_has<const KILLS: bool, const ONE: bool>() {
     runs::<ONE>(|cx, its| {
-        let [parent, child] = a_parent_and_its_living_child(cx, its, AtItsParentsEnd(Some(IT)));
+        its.forks(cx, |cx, its| {
+            its.forks(cx, |cx, its| {
+                holds_back(cx, its, IT);
+                leaves_with(cx, 3)
+            });
+            if KILLS {
+                its.forks(cx, |cx, _| leaves_with(cx, 4));
+            }
+            leaves_with(cx, 2)
+        });
+        let mut children = all_but_leave::<ONE>();
+        let parent = children.remove(0);
+        let [two, three] = [2, 3].map(|number| who_is(its.member(), pid(number)));
         let ignores = SigAction {
             handler: SigAction::IGNORE,
             ..SigAction::NONE
         };
-        let two = who_is(its.member(), pid(2));
         two.signals.wants(&mut cx.at, Signal::SIGCHLD, ignores);
-        drop(two);
+        three.hears_of_its_parent(&mut cx.at, AtItsParentsEnd(Some(IT)));
         let rest = leaves_beside::<ONE>(parent);
-        if child_3(its).signals.waiting(&mut cx.at).has(IT) {
-            drop(leaves(child));
+        if !three.signals.waiting(&mut cx.at).has(IT) {
             join_all::<ONE>()
-        } else {
-            join_all::<ONE>();
-            drop(leaves(child))
         }
+        drop((two, three));
+        // The last one is whoever ends now.
+        children.into_iter().rev().map(leaves).for_each(drop);
+        join_all::<ONE>();
         drop(rest);
-        let all = [(); 2].map(|()| its.waits(cx, Whom::Everybody, at_once()));
-        assert_eq!(
-            all,
-            [2, 3].map(has_ended),
-            "whom it hears of, and 3 has died of the end of 2"
+        let mut all = vec![];
+        while let Got::Child(who, _) = its.waits(cx, Whom::Everybody, at_once()) {
+            all.push(who.get())
+        }
+        let last = if KILLS { 4 } else { 3 };
+        assert!(
+            all.iter().copied().eq(2..=last),
+            "whom it hears of, once a child knows: {all:?}"
         );
-        everybody_was_heard_of(cx, its);
         leaves_with(cx, 0)
     })
 }

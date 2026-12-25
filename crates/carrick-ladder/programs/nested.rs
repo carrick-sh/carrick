@@ -84,9 +84,19 @@ fn main(start: Start) {
     asks(b"  number 1 does ", how_many, first, || ());
     let half = how_many / 2;
     let two = |which| wants_orphans(which == 1 || which == half);
-    asks(b"  number 1 does, and one half the way up ", how_many, two, || ());
+    asks(
+        b"  number 1 does, and one half the way up ",
+        how_many,
+        two,
+        || (),
+    );
     let late = || wants_orphans(true);
-    asks(b"  number 1 says so once all are there ", how_many, nobody, late);
+    asks(
+        b"  number 1 says so once all are there ",
+        how_many,
+        nobody,
+        late,
+    );
     let no_more = || wants_orphans(false);
     asks(b"  and takes it back then ", how_many, first, no_more);
 }
