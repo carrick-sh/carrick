@@ -12,6 +12,8 @@ pub mod crash;
 #[cfg(not(target_os = "none"))]
 pub mod early;
 #[cfg(not(target_os = "none"))]
+pub mod facts;
+#[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 #[cfg(not(target_os = "none"))]
 pub mod folder;
