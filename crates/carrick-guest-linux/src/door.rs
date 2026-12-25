@@ -112,7 +112,9 @@ where
         | Call::Ioctl
         | Call::Fadvise64 => about_a_file(cx, me, call, passed),
 
-        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect => to_memory(cx, me, call, passed),
+        Call::Brk | Call::Mmap | Call::Munmap | Call::Mprotect | Call::Mremap | Call::Madvise => {
+            to_memory(cx, me, call, passed)
+        }
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(cx, me, args)),
@@ -135,9 +137,7 @@ where
 
         Call::Write => passed.to(|args| write::write(cx, me, args)),
         Call::ExitGroup => passed.to(|args| process::exit_group(cx, me, args)),
-        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which: memory, and the
-        // small ones.
-        Call::Mremap | Call::Madvise => Err(Early::Unwritten),
+        // Slice 3's, and nobody has written them yet. `docs/design/SLICE3.md` says which piece brings which.
         Call::Getuid
         | Call::Geteuid
         | Call::Getgid
@@ -256,6 +256,8 @@ where
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
+        Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
+        Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

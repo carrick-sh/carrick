@@ -1,0 +1,39 @@
+{
+  "program": "advice",
+  "arch": "x86_64",
+  "program_sha256": "0b9fb156dd5ac415ef1acee9346eb024f5165f23177d19dc619389dffe0d9926",
+  "args": [
+    "stays"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 748,
+  "stdout_sha256": "33dfe53f8a59c091f468a1da691526af6f6747b1d987f7db228b5b69b3fc2d30",
+  "stdout": "DONTFORK for the second of three pages\n  the answer 0\n  a child has a-c\n  its parent abc\n  one mremap of all -14\n  DOFORK 0\n  a child has abc\n  one mremap of all 0\nDONTFORK for two pages, and then other rights\n  the answer 0\n  there is a-\n  a child has --\nDONTFORK, and then it gets longer\n  the answer 0\n  there is a00000000\n  a child has ---------\nDONTFORK, and then it moves and leaves zeros behind\n  the answer 0\n  there is a\n  a child has -\n  at the old place there is 0\n  a child has -\nDONTFORK over a hole\n  the answer -12\n  a child has ---\nDONTFORK for shared memory\n  the answer 0\n  a child has -b\nwhat a child has there of its own\n  the answer 0\n  its first page gets longer 0\n  the child has a00\n  and its own child axy\n  the parent abc\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      3,
+      9,
+      10,
+      11,
+      25,
+      28,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
+}

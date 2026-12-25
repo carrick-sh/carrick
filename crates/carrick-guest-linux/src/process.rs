@@ -120,7 +120,7 @@ where
     let child = member.expects(&mut cx.at, at_its_end);
     let child = child.map_err(|why| no_child(cx, me, why))?;
     let roles = me.copy(&mut cx.at, child.member());
-    let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
+    let ready = match roles.map(|roles| cx.fork(roles, memory::a_child_has, |copy| *copy = regs)) {
         Ok(Ok(ready)) => ready,
         failed => {
             if !wrong!(FailedForkKeepsTheNumber) {

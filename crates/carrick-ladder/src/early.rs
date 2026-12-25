@@ -135,6 +135,15 @@ pub const RUN_ALREADY: &[&str] = &[
     "alpine-true",
     "alpine-demonstration",
     "alpine-lists",
+    "advice",
+    "advice-stays",
+    "hugepage",
+    "mmaptrimprotect",
+    "mmapv8align",
+    "mremap",
+    "mremapgrow",
+    "remaps-shared",
+    "rlimitasdata",
 ];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
@@ -229,7 +238,6 @@ const SLICE_3: Early = Early {
         three("mmaptrimprotect"),
         linux("mmap"),
         three("mmapv8align"),
-        linux("moves"),
         linux("mprotect"),
         linux("mremap"),
         three("mremapgrow"),
@@ -238,6 +246,7 @@ const SLICE_3: Early = Early {
         linux("prctl"),
         linux("prlimit64"),
         three("recursionguard"),
+        linux("remaps"),
         three("rlimitasdata"),
         three("rlimitnofile"),
         three("rosharedbus"),
@@ -254,8 +263,23 @@ const SLICE_3: Early = Early {
             ..Case::plain("advice")
         },
         Case {
+            name: "advice-cuts",
+            args: &["cuts"],
+            ..Case::plain("advice")
+        },
+        Case {
+            name: "advice-data",
+            args: &["data"],
+            ..Case::plain("advice")
+        },
+        Case {
             name: "advice-rare",
             args: &["rare"],
+            ..Case::plain("advice")
+        },
+        Case {
+            name: "advice-stays",
+            args: &["stays"],
             ..Case::plain("advice")
         },
         Case::plain("clocks"),
@@ -305,7 +329,6 @@ const SLICE_3: Early = Early {
             ..Case::plain("mmap")
         },
         Case::plain("mmapv8align"),
-        Case::plain("moves"),
         Case {
             name: "mprotect-file",
             args: &["file"],
@@ -342,6 +365,11 @@ const SLICE_3: Early = Early {
             ..Case::plain("prlimit64")
         },
         Case::plain("recursionguard"),
+        Case {
+            name: "remaps-shared",
+            args: &["shared"],
+            ..Case::plain("remaps")
+        },
         Case::plain("rlimitasdata"),
         Case::plain("rlimitnofile"),
         Case::plain("rosharedbus"),
@@ -358,7 +386,12 @@ const SLICE_3: Early = Early {
         Later {
             case: "advice-children",
             until: Until::AProgramNeedsIt,
-            why: "it asks for `DONTFORK` and `WIPEONFORK`",
+            why: "it asks for `WIPEONFORK`",
+        },
+        Later {
+            case: "advice-cuts",
+            until: Until::AProgramNeedsIt,
+            why: "advice that does nothing here doesn't cut a mapping either",
         },
         Later {
             case: "advice-rare",

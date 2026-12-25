@@ -295,6 +295,9 @@ fn programs_that_only_need_children() {
             "subshell",
             "inherits",
             "mappings-child",
+            "moves",
+            "remaps",
+            "remaps-limits",
         ] {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));

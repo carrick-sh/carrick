@@ -1,7 +1,7 @@
 {
   "program": "again",
   "arch": "x86_64",
-  "program_sha256": "143b18fa5c5d704587c515025a4cabd5cdedcaa7364c5846aef664766d9caba4",
+  "program_sha256": "aebb14bef7e00e07eb98fb3d6cf9584444ceede7d3ca6243dd9bfd2418bee9d3",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -19,6 +19,9 @@
       0,
       1,
       3,
+      9,
+      11,
+      25,
       56,
       61,
       72,

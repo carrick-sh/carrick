@@ -12,7 +12,7 @@ const FILES: [(char, usize); 2] = [('a', 6), ('b', 13)];
 const SPACES: usize = 4;
 
 /// What a mapping shows at one page.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum What {
     Zeros,
     /// Page number `.1` of the file with that name.
@@ -31,7 +31,38 @@ struct Page {
 }
 /// The first byte of each page of each piece of shared memory.
 type Objects = Vec<Vec<u8>>;
+impl What {
+    /// What comes so many pages behind it.
+    fn behind(self, pages: usize) -> What {
+        match self {
+            What::Zeros => What::Zeros,
+            What::File(name, page) => What::File(name, page + pages),
+            What::Shared(object, page) => What::Shared(object, page + pages),
+        }
+    }
+}
 impl Page {
+    /// The page that comes so many behind it in the same mapping, if nobody has touched that.
+    fn behind(&self, pages: usize) -> Page {
+        Page {
+            what: self.what.behind(pages),
+            own: None,
+            ..*self
+        }
+    }
+    /// Everybody has the same page there. Only a private one can be written to if it's a file's.
+    fn is_shared(&self) -> bool {
+        match self.what {
+            What::Zeros => false,
+            What::File(..) => !self.may_write,
+            What::Shared(..) => true,
+        }
+    }
+    /// Whether both are in one mapping, if `next` is the page behind this one.
+    fn goes_on_in(&self, next: &Page) -> bool {
+        self.what.behind(1) == next.what
+            && (self.rights, self.may_write) == (next.rights, next.may_write)
+    }
     /// `None` behind the end of a file or of shared memory.
     fn shows(&self, objects: &Objects) -> Option<u8> {
         match self.what {
@@ -61,6 +92,29 @@ impl Program {
         there[cx.below(there.len())]
     }
 }
+/// Which mappings a child has too.
+#[derive(Clone, Copy, Debug)]
+enum Gets {
+    All,
+    WhatItMayWrite,
+    WhatIsPrivate,
+}
+impl Gets {
+    fn part(self, part: &Part) -> bool {
+        match self {
+            Gets::All => true,
+            Gets::WhatItMayWrite => part.rights.is_some_and(|rights| rights.write),
+            Gets::WhatIsPrivate => part.shows != Shows::Shared,
+        }
+    }
+    fn page(self, page: &Page) -> bool {
+        match self {
+            Gets::All => true,
+            Gets::WhatItMayWrite => page.rights.is_some_and(|rights| rights.write),
+            Gets::WhatIsPrivate => !page.is_shared(),
+        }
+    }
+}
 /// How often each thing happened that makes a difference.
 #[derive(Debug, Default)]
 struct Met {
@@ -72,9 +126,19 @@ struct Met {
     faults: usize,
     writes_to_shared: usize,
     copies: usize,
+    moved: usize,
+    /// What moved is still there too, as if nobody had touched it.
+    left: usize,
+    grown: usize,
+    /// The same shared pages at a second place.
+    twice: usize,
+    /// A page of the program's own is thrown away, and its mapping stays.
+    forgotten: usize,
+    /// A child hasn't got all of it.
+    kept_back: usize,
 }
 
-/// Up to four programs of one family do anything: they map zeros, files and shared memory over each other, unmap, change rights,
+/// Up to four programs of one family do anything: they map zeros, files and shared memory over each other, unmap, move, change rights,
 /// fork, end, read and write, by themselves or through the kernel. A third of the steps finds no memory at some place, and then
 /// nothing has changed. After each step nobody sees anything but what the model says, not even a CPU that asks no kernel. Each
 /// program does the same in every run.
@@ -120,7 +184,7 @@ fn random_programs() {
                     let was = was.map(|(byte, _)| byte);
                     assert_eq!(
                         was, want,
-                        "page {place} of space {n} after program {program}"
+                        "page {place} of space {n} at the end of program {program}"
                     )
                 }
             }
@@ -137,6 +201,12 @@ fn random_programs() {
             faults,
             writes_to_shared,
             copies,
+            moved,
+            left,
+            grown,
+            twice,
+            forgotten,
+            kept_back,
         } = met;
         for n in [
             forks,
@@ -146,6 +216,12 @@ fn random_programs() {
             faults,
             writes_to_shared,
             copies,
+            moved,
+            left,
+            grown,
+            twice,
+            forgotten,
+            kept_back,
         ] {
             assert!(n > 20, "some of that has hardly happened")
         }
@@ -167,7 +243,7 @@ fn a_step(
         0 => Refuse::Only(cx.below(2) as u32),
         _ => Refuse::Only(u32::MAX),
     };
-    let kind = cx.below(16);
+    let kind = cx.below(22);
     let name = format!("{name}, kind {kind}, {len} pages from {from} on, {refuse:?}");
     let count = all.len();
     let Program { space, has } = &mut all[who];
@@ -223,12 +299,17 @@ fn a_step(
             assert_eq!(was, want, "{name}")
         }
         6 | 7 if count < SPACES => {
-            let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+            let gets = [Gets::WhatItMayWrite, Gets::WhatIsPrivate, Gets::All][cx.below(6).min(2)];
+            let goes = |part: &Part| gets.part(part);
+            let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, goes));
             assert_eq!(no, new.is_err(), "a fork: {name}");
             met.refused += usize::from(no);
             if let Ok(new) = new {
                 met.forks += 1;
-                let has = *has;
+                let was = *has;
+                let has = was.map(|page| page.filter(|page| gets.page(page)));
+                let count = |has: &[Option<Page>]| has.iter().flatten().count();
+                met.kept_back += usize::from(count(&has) < count(&was));
                 all.push(Program { space: new, has });
                 // Now both have the same lists. So this one needs lists of its own, or finds no memory for them.
                 if cx.below(2) == 0 {
@@ -238,6 +319,20 @@ fn a_step(
             }
         }
         8 if count > 1 => drop(all.swap_remove(who)),
+        16 | 17 => a_move(cx, &mut all[who], (from, len), refuse, met, &name),
+        18 => it_grows(cx, &mut all[who], len, refuse, met, &name),
+        19 => a_second_place(cx, &mut all[who], (from, len), refuse, met, &name),
+        20 | 21 => {
+            let (done, no) = refuse.during(|| forget(cx, space, here));
+            if no {
+                met.refused += 1;
+                return assert_eq!(done, Err(MapError::NoMemory), "it forgets: {name}");
+            }
+            assert_eq!(done, Ok(()), "it forgets: {name}");
+            for page in has[from..][..len].iter_mut().flatten() {
+                met.forgotten += usize::from(page.own.take().is_some())
+            }
+        }
         _ => {
             for _ in 0..1 + cx.below(6) {
                 a_touch(cx, &mut all[who], objects, refuse, met, &name)
@@ -262,6 +357,115 @@ fn an_unmap(
     assert_eq!(was, Ok(()), "{name}");
     met.spared += usize::from(no);
     has[from..][..len].fill(None)
+}
+/// So many pages go elsewhere, or that is refused.
+fn a_move(
+    cx: &mut Cx,
+    Program { space, has }: &mut Program,
+    (from, len): (usize, usize),
+    refuse: Refuse,
+    met: &mut Met,
+    name: &str,
+) {
+    let to = cx.below(PLACES);
+    let long = (len + [0, 0, 1, 5][cx.below(4)]).min(PLACES - to);
+    let leaves = [Leaves::Nothing, Leaves::Zeros][cx.below(2)];
+    let name = format!("a move to {long} pages from {to} on, {leaves:?}: {name}");
+    let [old, new] = [(from, len), (to, long)].map(|(at_n, len)| range(at(at_n), len));
+    let was = has[from..][..len].to_vec();
+    let is_one = was.windows(2).all(|two| {
+        let [Some(page), Some(next)] = two else {
+            return false;
+        };
+        page.goes_on_in(next)
+    });
+    let can = is_one && was[0].is_some() && long >= len && !old.meets(new);
+    let (done, no) = refuse.during(|| relocate(cx, space, old, new, leaves));
+    if !can {
+        return assert_eq!(done, Err(MapError::Refused), "{name}");
+    }
+    if done == Err(MapError::NoMemory) {
+        assert!(no, "nobody refused any: {name}");
+        met.refused += 1;
+        // Making room there may need memory too. Then nothing has changed at all.
+        if first_in(cx, space, new).is_none() {
+            has[to..][..long].fill(None)
+        }
+        return;
+    }
+    assert_eq!(done, Ok(()), "{name}");
+    met.moved += 1;
+    let left = |page: &Page| (leaves == Leaves::Zeros).then(|| page.behind(0));
+    for (page, was) in has[from..].iter_mut().zip(&was) {
+        *page = was.as_ref().and_then(left)
+    }
+    met.left += usize::from(leaves == Leaves::Zeros);
+    let goes_on = |n| was[0].map(|first| first.behind(n));
+    for (n, page) in has[to..][..long].iter_mut().enumerate() {
+        *page = was.get(n).copied().unwrap_or_else(|| goes_on(n))
+    }
+}
+/// The next mapping that has room behind it gets so many pages more, or as many as fit. Or it's any place, and mostly refused.
+fn it_grows(
+    cx: &mut Cx,
+    Program { space, has }: &mut Program,
+    len: usize,
+    refuse: Refuse,
+    met: &mut Met,
+    name: &str,
+) {
+    let any = 1 + cx.below(PLACES - 1);
+    let mut ends = (1..PLACES).cycle().skip(any).take(PLACES);
+    let end = ends.find(|n| has[n - 1].is_some() && has[*n].is_none());
+    let to = end.filter(|_| cx.below(4) > 0).unwrap_or(any);
+    let len = len.min(PLACES - to);
+    let can = has[to - 1].is_some() && has[to..][..len].iter().all(Option::is_none);
+    let (done, no) = refuse.during(|| extend(cx, space, range(at(to), len)));
+    let name = format!("{len} pages more from {to} on: {name}");
+    let want = match (can, no) {
+        (false, _) => Err(MapError::Refused),
+        (true, true) => Err(MapError::NoMemory),
+        (true, false) => Ok(()),
+    };
+    assert_eq!(done, want, "{name}");
+    if done.is_ok() {
+        met.grown += 1;
+        let last = has[to - 1];
+        for (n, page) in has[to..][..len].iter_mut().enumerate() {
+            *page = last.map(|last| last.behind(1 + n))
+        }
+    }
+}
+/// So many pages of a mapping are to be shown elsewhere too, also if it's shorter.
+fn a_second_place(
+    cx: &mut Cx,
+    Program { space, has }: &mut Program,
+    (from, len): (usize, usize),
+    refuse: Refuse,
+    met: &mut Met,
+    name: &str,
+) {
+    // Mostly one that can.
+    let shared = (from..PLACES).find(|n| has[*n].is_some_and(|page| page.is_shared()));
+    let from = shared.filter(|_| cx.below(4) > 0).unwrap_or(from);
+    let to = cx.below(PLACES);
+    let len = len.min(PLACES - to);
+    let its = has[from].filter(|page| page.is_shared() && !(to..to + len).contains(&from));
+    let new = range(at(to), len);
+    let (done, no) = refuse.during(|| map_again(cx, space, at(from), new));
+    let name = format!("page {from} also at {to}, {len} pages: {name}");
+    let Some(its) = its else {
+        return assert_eq!(done, Err(MapError::Refused), "{name}");
+    };
+    if no {
+        met.refused += 1;
+        return assert_eq!(done, Err(MapError::NoMemory), "{name}");
+    }
+    assert_eq!(done, Ok(()), "{name}");
+    met.twice += 1;
+    for (n, page) in has[to..][..len].iter_mut().enumerate() {
+        *page = Some(its.behind(n))
+    }
 }
 /// Somebody reads a page or writes to it.
 fn a_touch(

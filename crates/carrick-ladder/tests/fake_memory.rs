@@ -2,8 +2,14 @@
 //! only a fake one can force.
 #[path = "../kernel/cx.rs"]
 mod cx;
+#[path = "fake_memory/forgets.rs"]
+mod forgets;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "../kernel/move_tests.rs"]
+mod move_tests;
+#[path = "fake_memory/moves.rs"]
+mod moves;
 #[path = "../kernel/object_tests.rs"]
 mod object_tests;
 mod objects;
@@ -103,6 +109,7 @@ mod rows {
             memory_tests::row,
             space_tests::row,
             shared_tests::row,
+            move_tests::row,
             object_tests::row,
         ];
         let known = rows.iter().any(|row| row(cx, name));
@@ -140,6 +147,13 @@ mod rows {
         bytes_that_nobody_may_change: 100;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
+        a_moved_page_is_gone_everywhere: 1_000;
+        a_forgotten_page_is_gone_everywhere: 1_000;
+        a_move_costs_exactly_this: 5;
+        a_child_keeps_what_its_parent_moves: 5;
+        a_move_to_the_next_pages: 5;
+        a_longer_mapping_is_one: 5;
+        a_touch_beside_a_move: 100;
         the_heap_grows_and_shrinks: 40;
         a_heap_that_meets_a_mapping: 20;
         a_mapping_is_cut_anywhere: 10;
@@ -188,6 +202,7 @@ mod rows {
         one_list_has_both: 2;
         the_last_one_frees_it: 20;
         what_is_left_shows_the_same_pages: 20;
+        shared_memory_goes_elsewhere: 20;
         two_bring_one_page_at_once: 100;
         a_writer_of_shared_memory_goes_on: 99;
         a_read_brings_what_is_there: 2;
@@ -1132,7 +1147,7 @@ fn a_fork_without_memory_leaves_the_parent() {
                 unmap(cx, &space, pages(4, 1)).expect("room");
                 now(cx);
                 let flushes = Fake::counts()[Count::Flush as usize];
-                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
                 if no {
                     assert!(matches!(new, Err(NoFork::NoMemory)));
                     for page in [0, 1, 2, 3, 5, 6, 7, 8, 9] {
@@ -1171,7 +1186,8 @@ fn a_new_page_after_a_fork_without_memory() {
                     map(cx, &space, Some(old), 3 * 512, WRITE).expect("room");
                     shared_tests::write(cx, &space, old, 1).expect("it may be written");
                     now(cx);
-                    let (child, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                    let (child, no) =
+                        refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| true));
                     if !no {
                         assert!(child.is_ok());
                         return false;
@@ -1484,7 +1500,7 @@ fn a_kill_ends_a_fork_within_a_turn() {
                     cx,
                     at,
                     move || then.set(pieces()),
-                    |cx| space.duplicate(&mut cx.at, &cx.me),
+                    |cx| space.duplicate(&mut cx.at, &cx.me, |_| true),
                 );
                 // In its last turn it's as good as done.
                 let killed = matches!(new, Err(NoFork::Killed(_)));
@@ -3236,7 +3252,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                     of_write(shared_tests::write(cx, space, first(n), byte))
                 }
                 Touches => of_write(shared_tests::write(cx, space, place_of(byte), byte)),
-                Forks => match space.duplicate(&mut cx.at, &cx.me) {
+                Forks => match space.duplicate(&mut cx.at, &cx.me, |_| true) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),

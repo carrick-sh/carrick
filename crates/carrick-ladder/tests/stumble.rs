@@ -502,6 +502,10 @@ fn without_memory(call: Call) -> &'static [Came] {
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
         // mmap(2), munmap(2) and mprotect(2) have it, for a mapping more than there may be.
         Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
+        // mremap(2) too. Once all is ready for a move, only page tables can be missing, and those come with the next touch.
+        Call::Mremap => &[Came::Refused, Came::Nothing],
+        // madvise(2) calls it EAGAIN.
+        Call::Madvise => &[Came::Refused],
         // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
         Call::Brk => &[Came::Part],
         // These want none, or aren't written yet.
@@ -547,8 +551,6 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Prlimit64
         | Call::Getrandom
         | Call::Uname
-        | Call::Mremap
-        | Call::Madvise
         | Call::Getuid
         | Call::Geteuid
         | Call::Getgid
@@ -571,7 +573,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 67] = [
+const AFTER: [(&str, &[End]); 70] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -595,6 +597,9 @@ const AFTER: [(&str, &[End]); 67] = [
     // They also write to what `brk` should have given them.
     ("mappings", &[exits(0), exits(1), faults(11)]),
     ("mappings-child", &[exits(0), exits(1), faults(11)]),
+    ("moves", &[exits(0), exits(1)]),
+    ("remaps", &[exits(0), exits(1), faults(11)]),
+    ("remaps-limits", &[exits(0), exits(1)]),
     ("brkheapgrow", &[exits(0), exits(1), faults(11)]),
     // They have a code of their own for `mmap` and `munmap`.
     ("mmapanonreuse", &[exits(0), exits(43), ABORTS]),

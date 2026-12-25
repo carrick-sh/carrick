@@ -1,0 +1,33 @@
+{
+  "program": "remaps",
+  "arch": "x86_64",
+  "program_sha256": "5228715e4ea8d703d19169b29793fdc053a83affcfaf5929536c256ce8a5e5a4",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2929,
+  "stdout_sha256": "5e4c19eed85acc78a42134af4155b3fd1a5c84d16966fb6dbd1c7de0eb03b64d",
+  "stdout": "nothing is there, and the new place is wrong too\n  to itself -14\n  inside a page -14\n  too low -14\n  in the kernel's half -14\n  and it isn't unmapped, and gets longer -22\n  1 EiB is wanted -14\n  1 EiB is wanted at a place -14\ntwo pages, and the new place is wrong\n  too low -1\n  address 0 -1\n  its end is outside -22\n  it's over what is cut off -22\n  an old length of 0, and it's inside a page -22\n  an old length of 0, and it's too low -22\n  an old length of 0, and it's right -22\n  a new length that no program can have, and it's right -22\n  all is as it was ab\na very long range\n  1 EiB to a page -22\n  1 EiB to 1 EiB 0\n  and it may move 0\n  and it isn't unmapped -22\n  1 EiB to 2 EiB -14\n  two pages to 1 EiB -12\n  and they may move -12\n  all addresses to 1 EiB -22\n  to all addresses -22\n  to all but a page -12\n  all addresses to a page -22\n  all addresses to two pages, and it may move -22\n  then there is ab\nfrom two pages to one page behind the user half\n  as long 0\n  longer -14\n  longer, and it may move -14\n  shorter -22\n  shorter, and to a place -22\n  not unmapped -22\n  then there is ab\nnot unmapped, with a hint\n  inside a page -22\n  over the old place -22\n  in the kernel's half -22\n  too low -1\n  all is as it was ab\n  0, which is none 0\n  then there is 00\n  a free place, and it goes there 1\n  there is ab\n  and at the old place 00\n  a place where something is, and it goes there 0\n  there is cd\n  and at the hint ab\nto a place, and shorter: a hole is in what is cut off\n  it is there 1\n  there is ab\n  at the old place ----\nand two mappings are\n  it is there 1\n  there is ab\n  at the old place ----\na page and a byte become a page, at a place\n  it is there 1\n  there is a-\n  at the old place --\nlonger, up to a mapping that is like it\n  the answer 1\n  there is ab0d\n  all four, and one more 1\n  all five go to a place ab0d00\nlonger, and the last page of it is in another mapping\n  where it is -14\n  and it may move -14\n  and to a place -14\n  all is as it was abc\nlonger than any memory\n  one may write to it -12\n  one could, and may only read it now -12\n  one could never write to it 0\n  nobody has promised anything 0\n  to a place -12\n  at the old place ab\na page that one may only read moves as it is, and then one may write\n  it's as long at two places 1\n  to all of it -12\n  to a page of it 0\n  a hint of 32 TiB 0\na parent moves two pages that its child has too, and both write\n  the child has ab\n  and then ac\n  the parent has pb\na heap of four pages\n  it ends there 1\n  all of it, two pages longer 1\n  there is abcd00-\n  it still ends there 1\n  it can grow 0\n  and without them 1\n  two pages out of its middle: bc\n  what it has now a--d\n  it can grow 1\n  and shrink 1\n  what it has then a----\n  and grow again 1\n  what it has then a000-\na page of the first stack\n  not unmapped: s\n  at the old place 0\n  PROT_GROWSDOWN at the new place 0\n  and in a mapping of one's own -22\n  moved: 0\n  far below it -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      10,
+      11,
+      12,
+      25,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
+}

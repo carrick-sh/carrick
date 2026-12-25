@@ -36,6 +36,8 @@ pub const WRITTEN: &[Call] = &[
     Call::Mmap,
     Call::Munmap,
     Call::Mprotect,
+    Call::Mremap,
+    Call::Madvise,
     Call::Getrandom,
     Call::ArchPrctl,
     Call::Prctl,
@@ -309,6 +311,8 @@ pub const CHILDREN: &[Spec] = &[
     linux("pingpong"),
     linux("maps"),
     linux("mappings"),
+    linux("moves"),
+    linux("remaps"),
     linux("orders"),
     linux("deepstack"),
     linux("waits"),
@@ -854,6 +858,13 @@ const SLICE_2: &[Case] = &[
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("mappings"),
+    Case::plain("moves"),
+    Case::plain("remaps"),
+    Case {
+        name: "remaps-limits",
+        args: &["limits"],
+        ..Case::plain("remaps")
+    },
     Case::plain("orders"),
     Case {
         name: "mappings-child",

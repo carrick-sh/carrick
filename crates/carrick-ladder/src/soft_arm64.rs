@@ -86,6 +86,7 @@ pub const RUN: [Part; 7] = [
             ladder("kernel_threads"),
             ladder("linux"),
             ladder("memory"),
+            ladder("moves"),
             ladder("stumble"),
         ],
         long: &[(
@@ -104,7 +105,8 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
 const NEEDS_PLACES: &str = "only a build with planted mistakes has these places";
 /// Tests in the files of [`RUN`] that are ignored there, and why. Any other that is ignored turns its part red. So does one of
 /// these that runs: then it goes from this list.
-pub const IGNORED: [(TestFile, &str, &str); 5] = [
+pub const IGNORED: [(TestFile, &str, &str); 6] = [
+    (ladder("moves"), "moves_in_time", "it only measures"),
     (ladder("space"), "touches_in_time", "it only measures"),
     (
         ladder("stumble"),

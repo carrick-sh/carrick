@@ -91,7 +91,7 @@ You need the rules in `SLICES.md`, everything from here to the beginning of 3.0,
 | **3.6** | `execve` from the image: interpreter, scripts, and the cost budget | 3.3, 3.4, the walk of 3.5, and F5 |
 | **3.7** | What a file is: the stat family, `access`, `getdents64`, `/dev/null` | 3.5 |
 | **3.8** | Layers: from a pulled image to a packed file, and from its settings to a program | the reading of layers: nothing. The rest: 3.2 |
-| **3.9** | `mremap`, `madvise`, and limits on memory | 3.4 |
+| **3.9** | `mremap` and `madvise` | `mremap`: nothing. `madvise`: 3.4, 3.5 |
 | **3.10** | Standard input, and the receiving half of every stream | 3.1, 2.7, #4769 |
 | **3.11** | Clocks, users, and the small calls | 3.1 |
 | **3.12** | "Not yet" and "no memory" at each place of this slice | 3.5, 3.6, 3.7, 2.8 |
@@ -937,40 +937,166 @@ So **each layer is first read into a tree of its own, and that is laid over what
 
 ---
 
-### 3.9 `mremap`, `madvise` and limits (B)
+### 3.9 `mremap` and `madvise` (B)
 
-*Files:* `carrick-mem/src/space.rs`, `carrick-guest-linux/src/memory.rs`.
+*Files:* `carrick-mem/src/{space,list}.rs`, `carrick-guest-linux/src/memory.rs`, `carrick-linux-abi`'s flags and advice.
+
+*This plan is from 25 December 2026, and this text says what was built: `mremap`, and `madvise` on top of 3.4. Only a program's own data still waits for 3.5.* Where it says *(asked)*, real Linux 6.12.115 on x86-64 has answered. Those questions are the programs `remaps` and `advice`, with records.
+
+**Who calls them** *(traced on Debian 13)*. `mremap` comes from glibc's `realloc`, always with `MREMAP_MAYMOVE` alone: 98 times in `bash -c 'x=$(seq 100000)'`, two or three times in dash, 57 times in a small Python program. Of all advice I saw only `MADV_DONTNEED` and `MADV_FREE`: in `sort` with a large file, `curl`, Python and `rustc`. `gcc`, `git`, `tar`, `xz` and `openssl` gave none.
+
+**So it comes in two parts.** `mremap` needs nothing of 3.4, and `madvise` does. One thing waits for the loader that maps a program from its image (3.5): `MADV_DONTNEED` over a program's own data brings back what is in its file *(asked)*. Until then the kernel doesn't know that there is a file, because `load.rs` copies the parts into private memory. So the program finds zeros. docs/linux.md says so, and `advice data` stays on the list of unfinished cases.
+
+**We follow the newest stable Linux** (#4936). What may be different there is marked *(version)*. Real Linux 7.0 and 7.3 have been asked one of these questions, and 6.12 all of them.
+
+#### The memory side of `mremap`
+
+`Mappings` has two new methods, and their comments say what they promise:
+
+- **`extend`** is `map` with what the mapping below is like. The two become one by themselves (`join`), and with an alike one behind them too, as on Linux *(asked)*. A caller doesn't see which object a mapping has (3.4), so it can't do that itself.
+- **`relocate`** takes a part of one mapping to another place, which may be longer. At the old place it `Leaves` nothing or zeros. The second one is `MREMAP_DONTUNMAP`.
+
+**A move is one step for everybody else.** While it goes on, the space says so in `Layout::moves`. Whoever touches a page of either place then waits for `change`, which the mover has, and looks again. So nobody finds a hole or zeros where a page is only on its way, and no new page comes in between. The list of mappings changes once, at the end.
+
+1. *All that can fail comes first.* Whatever was at the new place goes. Then come the places for the list of mappings, a list of its own for each block that a child has too, and each new block. If any memory is missing, it's ENOMEM, and the old place is as it was. The new place may be empty then, as on Linux. A kill is heard here, and ends the same way.
+2. *The pages move, a block at a time.* In one hold of the layout: the old entries go, **one flush**, the pages change their lists, and the new entries come. Then the layout is let go. Nothing can fail here, and no kill is heard.
+3. *The mappings change.*
+
+- **At the same place in 2 MiB, a whole block moves as it is:** its list gets another number. That takes no memory, looks at no page's count, and works for a list that a child has too. Only the blocks at both ends go page by page.
+- **Otherwise each page moves by itself.** An earlier plan had two spare lists for that. They aren't enough if the pages lie unevenly, so every list is there before the first page moves.
+- **The new entries come at once, where the old place had some.** Without them each page would cost a fault. If there's no memory for a page table, the move goes on, and the first touch makes the entry, as after a fork.
+- **No page is copied, and none is counted.** A page that a child has too stays shared, without the right to write.
+- **Several mappings in one call** *(version)* would be a loop of `relocate` inside one `change`. Nothing here rules it out.
+
+**How long a move takes, and a kill waits.** No hold of a spinlock is longer than 6,000 steps, and `random_moves_keep_every_byte` checks that (`STEPS_IN_ONE_HOLD`). But a kill waits for all of step 2. A program on one CPU of a Ryzen 7950X3D (4.2 GHz, KVM) has measured moves like these, the best of five:
+
+| What moves | Linux 6.12, same place in 2 MiB | Linux, elsewhere | Here, same place | Here, elsewhere | Here with #4946, same place | and elsewhere |
+|---|---|---|---|---|---|---|
+| 256 MiB, all touched | 0.07 ms | 1.9 ms | 14 ms | 14 ms | 2.1 ms | 2.8 ms |
+| 1 GiB, all touched | 0.02 ms | 8.4 ms | 64 ms | 67 ms | 8.5 ms | 11.5 ms |
+| 32 GiB, one page in each 2 MiB touched | 0.02 ms | 66 ms | 1,400 ms | 1,390 ms | 180 ms | 275 ms |
+
+So nearly all of the time went into looking for one page after another, and #4946 mends that. After it, a kill waits about 12 ms for each GiB of touched memory. The worst case is one touched page in each 2 MiB. Then a GiB of the machine's memory is enough for about 65,000 blocks, and the kill waits for about a second. Linux moves whole page tables if the place in 2 MiB is the same, and we don't. No program that we know of asks for more: `realloc` has touched all that it moves, and touching it took far longer.
+
+*Not built:* a place in the same 2 MiB whenever the program leaves the choice to us. With and without #4946 that saves at most a third, and nobody has asked for it.
+
+#### Linux's side of `mremap`
+
+In this order. Nothing has changed after any of these answers. On Linux something may have: see docs/linux.md.
+
+| What | Answer |
+|---|---|
+| An unknown flag; `MREMAP_FIXED` or `MREMAP_DONTUNMAP` without `MREMAP_MAYMOVE`; `MREMAP_DONTUNMAP` with another length; an address inside a page; a new length of 0, also because the last page is more than an address can say | EINVAL |
+| Nothing is at the old address. What we keep free below the stack is nothing too: `is_reserved` | EFAULT, also if the new place is wrong *(version)* |
+| With one of these two flags: the new place is inside a page, reaches outside, or meets the old one, and be it only what is cut off | EINVAL |
+| An old length of 0 | EINVAL for private memory. Shared memory gets a second place, with 3.4: ENOMEM without `MREMAP_MAYMOVE`. EFAULT if that place begins where the first one does, and Linux has emptied it by then |
+| As long as before, and no flag names a place | The old address, whatever lies behind the first page, and however long that is |
+| Shorter, and no flag names a place | `unmap` of the end, which may have holes. EINVAL if it goes on behind the user half |
+| What moves or gets longer isn't all in one mapping | EFAULT *(version: 7.0 and 7.3 move several with `MREMAP_FIXED` and the same length)* |
+| More pages than `RLIMIT_AS` or `RLIMIT_DATA` lets it have | ENOMEM |
+| A new place that is too low | EPERM. With `MREMAP_DONTUNMAP` alone the place is a hint: 0 is none, any other that is too low is EPERM too, and where something is, it goes elsewhere |
+| More is promised than there is | ENOMEM *(version: the numbers)* |
+| Longer, it's the end of the mapping, and there is room behind it | `extend` |
+| Longer, and there isn't | `relocate` with `MREMAP_MAYMOVE`, and ENOMEM without it |
+
+- **How much is promised:** only the pages that are new count, and only by themselves. 60% of all memory can become 120%. With `MREMAP_DONTUNMAP` all of it counts once more. The list in `promises_are_kept_as_a_list_says` has that, and a copy of it in C has gone beside Linux: 40,000 programs with 195,000 calls of `mremap`, and no answer was another one unless Linux had kept alike neighbours apart.
+- **The mark goes along,** also that of the first stack. Of the stack the limits count only what Linux's would have by now (`SLICE2.md`, 2.2). A page that has moved out of it counts like one in any other mapping, but never as data: it still grows down. `FirstStack` tells them apart by where they are, because no stack here is longer than 8 MiB. *One error is left:* if a program puts such a page by name right below its stack, where we keep 1 MiB free, or has so many strings that this isn't enough room, all of the stack may count. Then it hears ENOMEM up to 8 MiB too early.
+- **`RLIMIT_AS` and `RLIMIT_DATA`** *(record: `remaps limits`)*. `may_have_more` asks before anything changes, for the pages that are new, and with `MREMAP_DONTUNMAP` for all of them. If none is new, nobody asks. So a program that has more than it may can still move and cut what it has. Unlike `mmap`, Linux makes room at a named place first. So what was there makes room for data only if it was data. A new place that is too low is EPERM only after that.
+- **With 3.4** a mapping also knows which object it shows, and from which page on. So a part that moves, and what a mapping gets behind it, have to go on in the object where they are, or a program sees other pages of its file, and nothing says so. `remaps shared` asks that, and what a second place for shared memory is like. Whoever lands second brings it. *I have tried the two together:* the random test for cuts in files then moves and extends them too, and notices the mistake.
+- **The heap** knows its two ends as numbers. So a page may move out of it, or a mapping may grow behind it, and `brk` answers as on Linux without a line of code. `remaps` asks that.
+
+#### `madvise`
 
 ```rust
-impl<S: Sys> Mappings<'_, S> {
-    /// Moves what is mapped, with its pages. `to` may be longer, and has new pages at its end then. Whatever was there is gone.
-    /// The old place is empty afterwards, or has zeros if `leaves` says so.
-    pub fn relocate(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, from: VaRange, to: VaRange, leaves: Leaves)
-        -> Result<(), MapError>;
-    /// Longer at its end. `Refused` if something is there.
-    pub fn extend(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, last: VaRange, pages: Pages) -> Result<(), MapError>;
-    /// Their pages go. The next touch finds what the mapping began with.
-    pub fn forget(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: VaRange) -> Result<(), MapError>;
-}
-/// `Zeros` is `MREMAP_DONTUNMAP`: the old place stays mapped, and is new.
-pub enum Leaves { Nothing, Zeros }
+/// The pages in `range` go, and what is mapped stays, as touched as it was. The next touch finds what the mapping begins with. Holes
+/// don't matter. Without memory nothing has changed.
+pub fn forget(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: VaRange) -> Result<(), MapError>;
+/// As before, but `goes` says of each mapping whether the copy has it too.
+pub fn duplicate(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, goes: impl Fn(&Part) -> bool) -> Result<Ref<Space<S>>, NoFork>;
 ```
 
-`Mappings` is 2.2's, and `Space::change` lends it out. **Linux's side chooses the place,** with `gap` or after a look with `first_in`, as its `mmap` does *(code: `memory.rs`, #4710)*. Nobody else maps anything between the choice and the move.
+**`forget` is `unmap` without the mappings.** It takes the lists that it needs before anything changes, as `Becomes::Empty` does, which `mremap` uses for its new place. A forgotten page has to go in any case, because the mapping still reaches it, while `unmap` may leave it in a list that a child has too. So without memory for a list it's EAGAIN. No mapping is cut, so the list of mappings needs no memory. The pieces, the flushes and the time to hear a kill are those of `unmap`.
 
-- **Pages move from place to place in the space's one set.** 2.2 built it so that this works. The old entries go out, a flush, and only then do the new ones come, as in `replace`. No page is copied.
-- **`MADV_DONTNEED` is `forget`:** over a file it shows the file again, over zeros zeros. It needs no rights, works on whole pages, and a child that shares the page keeps it *(#4701)*.
-- **What each piece of advice does.** `NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `HUGEPAGE`, `NOHUGEPAGE`, `COLD` and `DONTDUMP` may do nothing, and answer 0. Over a hole they say ENOMEM as well. `FREE` may do what `DONTNEED` does, but for shared memory it is EINVAL *(record: `advice`)*. **`DONTFORK` and `WIPEONFORK` change what a child has,** so they are flags of a mapping, and either work or are unwritten. My choice is unwritten until a program asks. The same goes for guard pages. An unknown advice is EINVAL, also for a length of 0 *(#4701)*.
-- **Over a hole** `madvise` says ENOMEM, and has done its work on both sides *(#4701)*.
-- **Neighbours that are alike are one mapping already.** 2.2 joins them at each change (`is_like` and `join` in `space.rs`, #4710), and 3.4 says when two over a file are alike. So `relocate` and `extend` take a range inside *one* mapping, and nothing here joins. A range over two, or over a hole, is EFAULT if it gets longer or goes to a place. As long as before, or shorter, it's fine: nothing moves, and the pages behind the new end go. If nothing is at the old place, the new one keeps what it has *(record: `moves`)*.
-- **Shared memory of zeros, over a fork:** 3.4 has the pages, and this piece the call, `MAP_SHARED | MAP_ANONYMOUS`.
-- **`RLIMIT_DATA` and `RLIMIT_AS`.** `mmap`, `brk`, `mprotect` and `execve` hold them already (`SLICE2.md`, 2.2), and shared memory counts for the addresses and not for the data *(records: `mmap-limits` and `prlimit64-memory-more`)*. This piece brings `mremap`, which asks as `mmap` does.
+- **It clears the places, and asks nobody what was there.** With 3.4 an empty place shows what the mapping has below: zeros, the image's page, or everybody's page. So a private page of a file that was written to shows the file again, and shared memory keeps its content, both without a line for it.
+- **The mapping still counts as touched.** After `MADV_DONTNEED`, `mprotect` to only reading keeps the promise of memory *(asked)*. A move takes that along too *(asked)*.
+- **Several mappings are one call.** Linux's side has the change lock all the time, so it looks first and forgets afterwards. `carrick-mem` hears neither of holes nor of refusals.
 
-*Tests:* #4701's list, one for each line. A model: random `map`, `unmap`, `protect`, `relocate`, `extend` and `forget` against a map from pages to bytes, on the fake CPU, with a second CPU that reads. *Planted:* `AMoveForgetsTheFlush`, `AMoveCopies`, `AGrownPartIsOld`, `DontneedForgetsTheFile`, `AHoleStopsTheRest`, `ProtectIsntCounted`.
+**`DONTFORK` is a bit in Linux's `Mark`.** So neighbours with and without it stay apart, a moved or longer mapping has it too, and `DOFORK` joins them again, all as on Linux *(asked)*. `madvise` sets it with `protect`, giving the rights that are there. So no entry changes, and nobody flushes *(code)*. `duplicate` asks `goes` about each mapping, so the neutral side doesn't learn what the bit means. What else follows:
+
+- *A block that no mapping of the child reaches doesn't come along,* or the child would keep its memory in use. In a block that has both kinds, the parent's page stays in the list. No mapping of the child reaches it, and whatever comes there later begins empty. `map` and `extend` see to that already, because a heap that has shrunk can leave such pages too.
+- *Such a mapping promises nothing for the child.* `can_be_promised_twice` leaves it out.
+- *The parent copies such a page at its next write, if it's in a block that the child has.* Linux doesn't. No program sees it unless a device writes to that memory, and there is none.
+
+**The order** *(records and asked)*:
+
+| What | Answer |
+|---|---|
+| An unknown advice, whatever else is wrong. Only the low half of the number counts | EINVAL |
+| An address inside a page, also for a length of 0; a length that goes round | EINVAL |
+| A length of 0, wherever that is | 0 |
+| A mapping that refuses the advice | EINVAL. What is before it is done, and nothing behind it. It wins over a hole |
+| A hole, what we keep free below the stack, or the end of the user half | ENOMEM, and the work is done on both sides |
+| No memory | EAGAIN. A `forget` has changed nothing then |
+
+| Advice | What we do |
+|---|---|
+| `DONTNEED`, `DONTNEED_LOCKED` | `forget`. There is no `mlock` yet, so nobody refuses |
+| `FREE` | `forget` too, at once: madvise(2) allows it at any time. Anything but private zeros refuses it, also a page of a file that was written to *(asked)*. `Part::shows` says which it is |
+| `DONTFORK`, `DOFORK` | The bit. Every mapping takes them, also shared memory and a file *(asked)* |
+| `KEEPONFORK` | Nothing, and 0. It undoes what nobody can have asked for |
+| `NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `COLD`, `PAGEOUT`, `MERGEABLE`, `UNMERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE`, `DONTDUMP`, `DODUMP` | Nothing, and 0. Debian's 6.12 says 0 for each, over every kind of memory that I tried *(asked, version)* |
+| `WIPEONFORK`, `REMOVE`, `POPULATE_READ`, `POPULATE_WRITE`, `COLLAPSE` | Unwritten, ENOSYS, and counted. "Accept and do nothing" would be a wrong answer |
+| 102 and 103, guard pages | They came with 6.13 *(version)*. 6.12 says EINVAL *(asked)*. A newer Linux has them, so whoever writes this has to ask one first |
+| `HWPOISON`, `SOFT_OFFLINE` | EINVAL, as a Linux without `CONFIG_MEMORY_FAILURE` |
+
+**Two differences that a program can see.** They are in docs/linux.md:
+
+- *Advice that does nothing here doesn't cut a mapping either.* On Linux 6.12 `RANDOM`, `SEQUENTIAL`, `MERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE` and `DONTDUMP` for a part of a mapping do, and one `mremap` over all of it is EFAULT then. The other advice in that row doesn't *(asked)*. Here `mremap` works. `advice cuts` has what Linux says to three of them, and stays on the list of unfinished cases.
+- *After `FREE` the content is gone at once.* Linux may keep it for a while, and a write to the page saves the rest of it *(asked)*. No program can count on that.
+
+#### Decided on 25 December
+
+1. **An `mremap` that can't work changes nothing.** Linux may have emptied the new place and cut the end off by then. docs/linux.md says so.
+2. **A move that has begun goes on to its end,** also after a kill. A child of `vfork` has its parent's memory (#4923), and half a move would help neither. It lets go of its locks between two blocks. `munmap` in such a child has the same question, and #4923's builder knows. `forget` is like `munmap`: a kill stops it between two pieces.
+3. **The piece is split,** with `mremap` first and `madvise` after 3.4. The program's own data comes with 3.5.
+4. **`MADV_DONTNEED` without memory for a list is EAGAIN,** and nothing has changed.
+5. **`WIPEONFORK` stays unwritten,** ENOSYS and counted. This was also decided for `DONTFORK`, but `mmapv8align` and `mmaptrimprotect` pass only if the answer is 0, and 3.4 leaves both to 3.9. They do what a trace of `node` showed, when it takes memory at its start. 0 without doing it would be a wrong answer, and doing it is a small thing. So it gets built, with `DOFORK`. `advice stays` asks for `DONTFORK` alone. `advice children` asks for both, and stays on the list of unfinished cases.
+
+#### Tests
+
+*Real Linux:* `remaps` has to pass, and does. So do `remaps limits` and `moves`. With 3.4, `mremap`, `mremapgrow`, `recursionguard`, `remaps shared` and `rlimitasdata` have to pass as well. They are in `RUN_ALREADY`. With `madvise`, `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage` pass too. `advice data` comes with 3.5.
+
+| What must hold | Test | Planted |
+|---|---|---|
+| Any `map`, `unmap`, `protect`, `relocate` and `extend`, with forks in between, leave what a table from pages to bytes says, for parent and child | `random_moves_keep_every_byte` | `AMoveLosesTheLastPage` |
+| Nobody writes to the old place once the call is back, whatever a CPU still remembers | `a_moved_page_is_gone_everywhere` | `AMoveForgetsTheFlush` |
+| What was at the new place, or behind a mapping, never comes back | `nothing_old_is_seen_again` | `AMoveMeetsWhatWasThere`, `AGrownPartIsOld` |
+| A touch at any moment of a move finds the page, never zeros or a hole, and one of another page waits for one block at most | `a_touch_at_any_look_of_a_move`, `a_touch_beside_a_move` | `ATouchMeetsAMove`, `AMoveKeepsTheList` |
+| A child keeps what it had, and a write at either side stays there | `a_child_keeps_what_its_parent_moves` | `ASharedListIsChanged` (was there already) |
+| Without memory the old place is as it was, at each place where some is asked for | `a_move_without_memory`, `memory_may_run_out_anywhere` with `again` | `AMoveBeginsTooEarly` |
+| A kill leaves all or nothing, and is heard before the first page moves | `a_kill_leaves_no_half_moved_mapping` | `AKillHalvesAMove`, `AMoveIsDeaf` |
+| A move takes no frame for pages, no copy, and one flush for each 2 MiB. After it nobody faults | `a_move_costs_exactly_this` | `AnEvenMoveGoesPageByPage`, `AMoveDropsTheEntries` |
+| The new place is right beside the old one, in the same block | `a_move_to_the_next_pages` | `ABlockGoesBeforeItsPagesCome`, `ABlockGoesWithTheOldMapping` |
+| A program with a limit gets no page too many, and still moves what it has | `programs_that_only_need_children` with `remaps limits` and `moves` | `AMoveHasNoLimit`, `AMoveOfAsManyIsMore`, `AMoveMakesRoomAsMmapDoes`, `PagesThatHaveLeftAreTheStack` |
+| Code runs at its new place, and other code at the old one | `moved_code_runs` | none: `publish_code` goes by the frame |
+| What is promised | `a_promise_is_for_one_mapping`, `promises_are_kept_as_a_list_says` | `AGrownPartIsFree`, `BothPlacesShareAPromise` and three more |
+| **`madvise`:** any `forget` in between leaves what the table says, for parent and child, also over a file or shared memory. A copy may leave mappings out | `random_moves_keep_every_byte`, `random_programs` | the next three rows have them |
+| Whoever forgets finds zeros, and its parent or child keeps the page. Without memory for a list nothing is forgotten | `a_relative_keeps_what_another_forgets` | `WhatIsForgottenMayStay` |
+| Whoever goes through such pages in order finds zeros, also in those that a touch before them has brought | `what_comes_in_order_after_a_forget_is_new` | none yet: a touch brings one new page until #4821 |
+| All memory of the pages goes back, with the list and the page table of an empty block | `what_is_forgotten_goes_back` | `ForgottenBlocksStay` |
+| Once the call is back, no CPU reads what was there | `a_forgotten_page_is_gone_everywhere` | `AForgetDoesntFlush` |
+| It flushes as often as an `unmap`, and not at all if nobody has touched the pages | `a_forget_flushes_as_an_unmap_does` | none: the pieces are those of `unmap` |
+| A copy that doesn't get a mapping finds nothing old at its place, and holds on to no block that has nothing for it | `a_copy_has_what_goes_along` | `ACopyHasEveryMapping`, `ACopyHasEveryBlock` |
+| Which advice there is, and that only the low half of the number counts | `what_the_advice_of_madvise_says` | `AnyAdviceWillDo`, `AdviceHasTwoHalves` |
+| The work is done on both sides of a hole, and not behind a mapping that refuses. What we keep free below the stack is a hole. `FREE` is for private zeros only | `cases_that_run_already` with `advice` | `AHoleTakesAdvice`, `AHoleStopsTheAdvice`, `ARefusalIsAHole`, `WhatIsKeptFreeTakesAdvice`, `AnythingMayBeFreed` |
+| A child hasn't got what `DONTFORK` was said to, also after a move, and `DOFORK` takes it back | `cases_that_run_already` with `advice stays` | `AChildGetsWhatStays` |
+| No memory is promised for it either. `DONTNEED` keeps a promise | `a_promise_is_for_one_mapping` | `WhatStaysIsPromisedToo` |
+
+*On KVM:* one row for a `realloc` that grows to 256 MiB, beside Docker, at the end of the slice.
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages.
 
-*Done when* `moves`, `advice`, `mremapgrow`, `rlimitasdata` and `recursionguard` pass, and the three that 3.4 leaves here because they call `madvise`: `mmaptrimprotect`, `mmapv8align` and `hugepage`.
+*Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and `advice data` with 3.5.
 
 ---
 
