@@ -768,6 +768,75 @@ fn orphans_go_to_the_nearest_that_wants_them() {
     )
 }
 
+/// A process has more children than go in one hold, and all but the first want a signal when it ends. After one hold of its end some have
+/// that. On real Linux an end is one step, so whoever has the signal can't see that its parent is still there. Three times somebody
+/// does something at that moment, and has to find that the parent has left:
+///
+/// - One that has its signal asks who its parent is.
+/// - The last one says that it wants none any more. It gets this one all the same, because others have it already.
+/// - The first one says that it wants one too. That is for the next parent.
+#[test]
+fn whoever_has_its_signal_has_another_parent() {
+    const IT: Signal = Signal::SIGTERM;
+    const ONE: AtItsParentsEnd = AtItsParentsEnd(Some(IT));
+    alone("family::tests::whoever_has_its_signal_has_another_parent", || {
+        first_process_of_each(3, |question, at, first| {
+            let nearest = has_a_child(at, first);
+            nearest.gets_orphans(at, Orphans::ComeHere);
+            let parent = has_a_child(at, &nearest);
+            let mut children = Vec::new();
+            for n in 0..=AT_ONCE {
+                let child = has_a_child(at, &parent);
+                child.signals.holds_back(at, IT);
+                if n > 0 {
+                    child.hears_of_its_parent(at, ONE)
+                }
+                children.push(child)
+            }
+            let known = &first.family.known;
+            let end = end_of(parent.pid);
+            let hold = known.with(at, |known, at| known.leaves(at, &parent, end));
+            assert!(!hold.is_done, "all of them go in one hold");
+            let has = |at: &mut At<'_, Top>, one: &Member<Fake>| one.signals.waiting(at).has(IT);
+            let they_have = children.iter().filter(|one| has(at, one)).count();
+            assert_eq!(they_have, AT_ONCE - 1, "how many have it after one hold");
+            match question {
+                0 => {
+                    let its = children[1].parent(at);
+                    assert_eq!(its, Some(nearest.pid), "whose child has its signal")
+                }
+                1 => children[AT_ONCE].hears_of_its_parent(at, AtItsParentsEnd(None)),
+                _ => children[0].hears_of_its_parent(at, ONE),
+            }
+            for (n, child) in children.iter().enumerate() {
+                let has_come = child.signals.has_come(at, IT);
+                assert_eq!(has_come, n > 0, "the signal of child {n} after question {question}")
+            }
+            for (n, child) in children.iter().enumerate() {
+                let what = std::format!("child {n} after question {question}");
+                assert_eq!(child.parent(at), Some(nearest.pid), "the parent of {what}")
+            }
+            parent.leaves(&mut at.lend(), end);
+            nearest.leaves(&mut at.lend(), end_of(nearest.pid));
+            for (n, child) in children.iter().enumerate() {
+                let wants = match n {
+                    0 => question == 2,
+                    AT_ONCE => question != 1,
+                    _ => true,
+                };
+                let has_come = child.signals.has_come(at, IT);
+                assert_eq!(has_come, wants, "the next signal of child {n} after question {question}")
+            }
+            for child in &children {
+                child.leaves(&mut at.lend(), end_of(child.pid))
+            }
+            let all = [&nearest, &parent].into_iter().chain(&children);
+            let all: Vec<_> = all.map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+
 /// Somebody in a plain list, which has the rules of setpgid(2), setsid(2) and wait(2), and those for orphans, as real Linux has them
 /// (6.12, x86-64: `heirs` and #4694). It is so short that anybody can compare the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -788,6 +857,10 @@ struct One {
     ignores: bool,
     /// Orphans from below come to it. Whoever it forks gets none.
     wants_orphans: bool,
+    /// The signal that it gets when its parent ends. Whoever it forks has said nothing yet.
+    wants: Option<Signal>,
+    /// What it has had of those. It holds all of them back.
+    heard: SignalSet,
 }
 /// They stand in the order in which they came to their parents.
 struct Plainly(Vec<One>);
@@ -811,6 +884,8 @@ impl Plainly {
             another: false,
             ignores: false,
             wants_orphans: false,
+            wants: None,
+            heard: SignalSet::EMPTY,
         };
         Plainly([first].to_vec())
     }
@@ -879,6 +954,7 @@ impl Plainly {
             parent: heir,
             ordinary: true,
             sends: true,
+            heard: one.heard.with(one.wants.map_or(SignalSet::EMPTY, SignalSet::from)),
             ..one
         });
         others.extend(come.filter(|one| !(one.over && ignores(self, heir))));
@@ -986,9 +1062,41 @@ impl<'a> World<'a> {
             sends: at_its_end == CHLD,
             another: false,
             wants_orphans: false,
+            wants: None,
+            heard: SignalSet::EMPTY,
             ..its
         });
         pid
+    }
+    /// It says which signal it wants at its parent's end, and holds that back from now on. If its parent is just leaving, that one has left
+    /// by then, so this counts for the next one.
+    fn wants_a_signal(&mut self, at: &mut At<'_, Top>, me: u32, signal: Option<Signal>) {
+        let member = self.get(me);
+        if let Some(signal) = signal {
+            member.signals.holds_back(at, signal)
+        }
+        member.hears_of_its_parent(at, AtItsParentsEnd(signal));
+        self.has_helped(at);
+        let its = self.plain.0.iter_mut().find(|one| one.pid == me);
+        its.expect("it lives").wants = signal
+    }
+    /// getppid(2). Whoever may have its signal already hears of its new parent, and then the old one has left for everybody.
+    fn asks_for_its_parent(&mut self, at: &mut At<'_, Top>, me: u32) {
+        let got = self.get(me).parent(at);
+        self.has_helped(at);
+        let its = self.plain.get(me).expect("it lives");
+        assert_eq!(got, Pid::new(its.parent), "whose child {me} is, and it wants {:?}", its.wants)
+    }
+    /// A call may have helped somebody to leave. Then all is done that comes after it.
+    fn has_helped(&mut self, at: &mut At<'_, Top>) {
+        let gone = self.who_has_gone(at);
+        if gone.is_some() {
+            let known = &self.first.family.known;
+            while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
+                drop(known.with(at, |known, at| known.leaves(at, &its, end_of(its.pid))))
+            }
+        }
+        self.has_left(at, gone)
     }
     fn ignores(&mut self, at: &mut At<'_, Top>, who: u32, ignores: bool) {
         let what = match (ignores, self.first_wants) {
@@ -1062,11 +1170,7 @@ impl<'a> World<'a> {
         let mut is_done = hold(at, who);
         let gone = self.who_has_gone(at);
         if gone.is_some() {
-            let rest = |known: &mut Known<Fake>, _: &mut At<'_, _>| {
-                let leaving = known.leaving.as_ref().filter(|leaving| leaving.has_left);
-                leaving.map(|leaving| leaving.who.clone())
-            };
-            while let Some(its) = known.with(at, rest) {
+            while let Some(its) = known.with(at, |known, _| known.has_the_rest_to_do()) {
                 // `who` may have lost its last child just now. Then it only goes, and helps nobody.
                 let helps = !who.children.with(at, |all, _| all.is_empty());
                 let by = if helps { who } else { &its };
@@ -1194,6 +1298,13 @@ impl<'a> World<'a> {
         assert_eq!(left, [], "whose number is taken in the end")
     }
 }
+impl Known<Fake> {
+    /// Whoever has left, and has children that nobody will wait for.
+    fn has_the_rest_to_do(&self) -> Option<Ref<Member<Fake>>> {
+        let leaving = self.leaving.as_ref().filter(|leaving| leaving.has_left);
+        leaving.map(|leaving| leaving.who.clone())
+    }
+}
 fn hears(got: Got) -> Hears {
     match got {
         Got::Child(pid, how) => {
@@ -1287,12 +1398,21 @@ fn what_a_sleeper_hears() {
 /// some want those of others. Whatever happens between two holds happens before all of that end or after it: another child ends, goes to
 /// another group or becomes another program, a parent that stays begins to want orphans, and process 1 forks, waits, sleeps in a wait, or
 /// begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just leaving it others (#4722).
+///
+/// Some children want a signal when their parent ends, and some change their mind meanwhile, or ask who their parent is. Once a parent has
+/// left, just those have it who wanted it then. Before that they may have it only if their parent has ended.
 #[test]
 fn leaving_is_one_step() {
     const ROUNDS: usize = if cfg!(miri) { 2 } else { 800 };
     alone("family::tests::leaving_is_one_step", || {
         first_process_of_each(ROUNDS, |round, at, first| {
             let mut mixed = Mixed(round as u32);
+            // For the signals. So all else is mixed as it would be without them.
+            let mut others_mixed = Mixed((round + ROUNDS) as u32);
+            let a_signal = |mixed: &mut Mixed| {
+                let which = mixed.below(4) as usize;
+                [Some(Signal::SIGTERM), Some(Signal::SIGUSR1), None, None][which]
+            };
             let mut all = World::new(at, first);
             let mut parents = [1].to_vec();
             for _ in 0..3 {
@@ -1306,6 +1426,9 @@ fn leaving_is_one_step() {
                     let child = all.forks(at, parent, CHLD.filter(|_| mixed.below(3) > 0));
                     if mixed.below(4) == 0 {
                         all.execve(at, child)
+                    }
+                    if let signal @ Some(_) = a_signal(&mut others_mixed) {
+                        all.wants_a_signal(at, child, signal)
                     }
                     if mixed.below(2) > 0 {
                         all.ends(at, child)
@@ -1333,6 +1456,13 @@ fn leaving_is_one_step() {
                     others.get(which as usize).copied()
                 };
                 let (one, another) = (other(), other());
+                match (others_mixed.below(8), one) {
+                    (0, Some(one)) => {
+                        all.wants_a_signal(at, one, a_signal(&mut others_mixed));
+                    }
+                    (1, Some(one)) if !first_leaves_too => all.asks_for_its_parent(at, one),
+                    _ => {}
+                }
                 let first_can = !first_leaves_too && all.sleeps.is_none();
                 match (mixed.below(14), one, another) {
                     (0 | 9 | 10, Some(one), _) => all.ends(at, one),
@@ -1397,7 +1527,7 @@ fn leaving_is_one_step() {
     })
 }
 /// While parents are leaving their children to others, whoever has some can ask for each number and each group, and each of the living for
-/// its parent.
+/// its parent. Those who want a signal at their parent's end ask that elsewhere, because it can change what everybody sees.
 fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
     let numbers = all.plain.numbers();
     assert_eq!(taken(at, all.first), numbers, "whose number is taken");
@@ -1425,9 +1555,23 @@ fn is_in_the_middle_as_plain(at: &mut At<'_, Top>, all: &World) {
         }
     }
     for one in &all.living {
-        let its = all.plain.get(one.pid.get()).expect("it lives").parent;
-        let got = one.parent(at);
-        assert_eq!(got, Pid::new(its), "whose child {:?} is", one.pid)
+        let its = all.plain.get(one.pid.get()).expect("it lives");
+        if its.wants.is_none() {
+            let got = one.parent(at);
+            assert_eq!(got, Pid::new(its.parent), "whose child {:?} is", one.pid)
+        }
+        let has = |all: &[Ref<Member<Fake>>], who| all.iter().any(|one| one.pid.get() == who);
+        if has(&all.ended, its.pid) {
+            continue;
+        }
+        let of_a_parent = SignalSet::from(Signal::SIGTERM).with(Signal::SIGUSR1.into());
+        let heard = one.signals.waiting(at).and(of_a_parent);
+        let early = its.wants.filter(|_| has(&all.ended, its.parent));
+        let early = its.heard.with(early.map_or(SignalSet::EMPTY, SignalSet::from));
+        assert!(
+            heard == its.heard || heard == early,
+            "what {its:?} has heard of its parents: {heard:?}"
+        )
     }
 }
 /// Whatever anybody can ask is answered as from the plain list.

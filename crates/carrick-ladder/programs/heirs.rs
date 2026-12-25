@@ -6,7 +6,7 @@
 //! have been handed on twice, and whether everybody has the signal by the time that anybody knows of the end. Real Linux has answered
 //! that.
 //!
-//! `prctl family` asks the rest, with one orphan at a time.
+//! `prctl family` asks the rest, with one orphan at a time. `heirs thousands` has no record: `tests/children.rs` runs it.
 //!
 //! Each process closes the ends of pipes that it has no use for before it waits for anybody. So if one of them can't go on, the others
 //! hear of that.
@@ -124,6 +124,84 @@ fn many_hear_of_it() {
     all.iter().for_each(|one| ended(*one, 0));
 }
 
+/// So many that no kernel should go through all of them while every other CPU waits.
+const THOUSANDS: usize = 3000;
+/// Their parent ends, and at the same moment two thirds of them change their mind: one third has wanted the signal all the time, one begins
+/// to want it, and one doesn't want it any more. Whoever begins looks whether its parent is still there, as a program does that wants to be
+/// sure, and if so, its signal is still to come. Whoever wants none any more has it by then or never gets it.
+///
+/// All that sleep hear of it once this process has waited for their parent. By then each signal has come.
+fn thousands_hear_of_it() {
+    const IS_LATE: u32 = 1;
+    const WANTS_NONE: u32 = 2;
+    title(b"thousands want a signal");
+    prctl([SET_CHILD_SUBREAPER, 1]);
+    let (go, over) = (Pipe::new(), Pipe::new());
+    let parent = child(|| {
+        let (me, ready) = (must(call(GETPID, [])), Pipe::new());
+        for n in 0..THOUSANDS {
+            child(|| {
+                let which = n % 3;
+                if which == 2 {
+                    block_only(only(SIGTERM))
+                }
+                if which != 1 {
+                    prctl([SET_PDEATHSIG, SIGTERM])
+                }
+                let ready = ready.writer();
+                ready.give(0);
+                ready.close();
+                go.reader().wait();
+                let over = over.reader();
+                match which {
+                    0 => over.wait(),
+                    1 => {
+                        prctl([SET_PDEATHSIG, SIGTERM]);
+                        if must(call(GETPPID, [])) != me {
+                            exit(IS_LATE.into())
+                        }
+                        over.wait()
+                    }
+                    _ => {
+                        prctl([SET_PDEATHSIG, 0]);
+                        let has = waiting();
+                        over.wait();
+                        if waiting() == has {
+                            exit(WANTS_NONE.into())
+                        }
+                    }
+                }
+                exit(3)
+            });
+        }
+        let ready = ready.reader();
+        for _ in 0..THOUSANDS {
+            ready.take();
+        }
+        go.reader().wait();
+    });
+    go.close();
+    ended(parent, 0);
+    over.close();
+    let [mut heard, mut want_none, mut others] = [0; 3];
+    for _ in 0..THOUSANDS {
+        let mut status = 0u32;
+        must(call(WAIT4, [u64::MAX, &raw mut status as u64]));
+        // wait(2): a signal is in the lowest bits, and an exit code is above them.
+        const KILLED: u32 = SIGTERM as u32;
+        const LATE: u32 = IS_LATE << 8;
+        const NONE: u32 = WANTS_NONE << 8;
+        match status {
+            KILLED | LATE => heard += 1,
+            NONE => want_none += 1,
+            _ => others += 1,
+        }
+    }
+    say(b"  died of it, or asked too late ", heard);
+    say(b"  wanted none any more ", want_none);
+    say(b"  all others ", others)
+}
+
 /// It still wants the signal when it has another parent. The first one it ignores, and by the second one it dies.
 fn again_and_again() {
     title(b"two parents end, one after the other");
@@ -208,12 +286,15 @@ fn whoever_ignores_them() {
 }
 
 fn main(start: Start) {
-    if !start.part.is_empty() {
-        no_such_part()
+    match start.part {
+        b"" => {
+            the_order();
+            many_hear_of_it();
+            again_and_again();
+            takes_it_back();
+            whoever_ignores_them();
+        }
+        b"thousands" => thousands_hear_of_it(),
+        _ => no_such_part(),
     }
-    the_order();
-    many_hear_of_it();
-    again_and_again();
-    takes_it_back();
-    whoever_ignores_them();
 }

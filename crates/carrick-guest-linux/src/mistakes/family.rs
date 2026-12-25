@@ -44,10 +44,39 @@ carrick_wire::mistakes! {
     /// A process ends, and while its children are on their way to process 1, one in between says that it wants orphans. Nobody asks for whom
     /// they are any more, so it hears that they are its own, and never gets them.
     WantsOrphansHalfway => [
-        "carrick-guest-linux family::tests::orphans_go_to_the_nearest_that_wants_them" says "whose child"];
+        "carrick-guest-linux family::tests::orphans_go_to_the_nearest_that_wants_them" says "whose child",
+        "carrick-kernel model::exits::many::one_begins_to_want_orphans" says "2 wants orphans, and gets no 4",
+        "carrick-kernel model::exits::one::one_begins_to_want_orphans" says "2 wants orphans, and gets no 4"];
     /// A child has asked for a signal when its parent ends, and hears nothing.
     ADeathIsNoSignal => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "has heard of its parents",
+        "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "how many have it after one hold",
+        "carrick-kernel model::exits::many::a_child_that_asks_for_a_signal" says "it never comes",
+        "carrick-kernel model::exits::one::a_child_that_asks_for_a_signal" says "it never comes",
         "carrick-ladder programs_from_the_manuals" says "heirs: not as on Linux"];
+    /// All children of a process change their parent in one hold of the lock. With some hundred of them, all other CPUs wait too long.
+    AllOrphansInOneHold => [
+        "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "all of them go in one hold",
+        "carrick-ladder three_thousand_hear_of_one_end" says "LOCK: too many steps in one hold"];
+    /// A child has the signal that it wanted at its parent's end, asks for its parent, and that is still the old one. Then it takes the
+    /// signal for somebody else's.
+    ItHasTheSignalAndTheParent => [
+        "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "whose child has its signal",
+        "carrick-kernel model::exits::many::whoever_has_its_signal_asks_for_its_parent" says "its parent, and it has its signal",
+        "carrick-kernel model::exits::one::whoever_has_its_signal_asks_for_its_parent" says "its parent, and it has its signal"];
+    /// A child says that it wants no signal at its parent's end, while that one is just leaving. Others have theirs already, and it gets
+    /// none.
+    WantsASignalHalfway => [
+        "carrick-guest-linux family::tests::whoever_has_its_signal_has_another_parent" says "the signal of child 16",
+        "carrick-kernel model::exits::many::a_child_that_wants_no_signal_any_more" says "it has its signal, and its parent is there",
+        "carrick-kernel model::exits::one::a_child_that_wants_no_signal_any_more" says "it has its signal, and its parent is there"];
+    /// A child has died of the signal at its parent's end. Whoever knows that waits for the parent, which hasn't ended, or for the child, and
+    /// that isn't there.
+    AWaitSeesHalfAnEnd => [
+        "carrick-kernel model::exits::many::whoever_knows_of_a_signal_waits_for_the_parent" says "has ended for its parent",
+        "carrick-kernel model::exits::one::whoever_knows_of_a_signal_waits_for_the_parent" says "has ended for its parent",
+        "carrick-kernel model::exits::many::whoever_knows_of_a_signal_waits_for_the_orphan" says "is its new parent's",
+        "carrick-kernel model::exits::one::whoever_knows_of_a_signal_waits_for_the_orphan" says "is its new parent's"];
     /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [

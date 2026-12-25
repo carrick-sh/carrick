@@ -1,7 +1,7 @@
 {
   "program": "heirs",
   "arch": "x86_64",
-  "program_sha256": "eeb3cac3eaf7ae3a8b3c2c26f8c10eb016bc16aa1f38822b2c371b6d5504a5f9",
+  "program_sha256": "93180646d533283f5483112fb998b8d0e96603b6b8f0f667812cc1d655b4e728",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "664affe36cc53c679731c744976eca1e8bfb72872069ef582c1eaf37a206c04c",
+    "by_sha256": "3609b38816a76505bc40a2f39a7fc159a1c73da28fbcda8130c4eb5865b2c1e4",
     "noticed": [
       0,
       1,

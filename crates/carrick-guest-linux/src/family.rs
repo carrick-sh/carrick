@@ -6,14 +6,14 @@
 use super::{about::About, fewer_in_the_model, signal, tests_beside, wrong};
 use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{
-    AtItsParentsEnd, Group, Orphans, Pid, Sees, Session, Signal, SignalSet, Status, Tid, ToGroup,
-    WaitOptions, Whom,
+    AtItsParentsEnd, Group, Itself, Orphans, Pid, Sees, Session, Signal, SignalSet, Status, Tid,
+    ToGroup, WaitOptions, Whom,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top,
 };
-use carrick_wire::{Count, check, must, stop};
+use carrick_wire::{check, must, stop};
 use core::{iter, mem, ptr};
 
 /// Where a kernel keeps its families.
@@ -40,7 +40,6 @@ impl<S: Sys> Families<S> {
             people,
             last: Pid::FIRST,
             leaving: None,
-            some_want_a_signal: false,
         });
         let family = Ref::new(at, &self.families, Family { known })?;
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
@@ -99,8 +98,6 @@ struct Known<S: Sys> {
     last: Pid,
     /// Whoever is just leaving children behind.
     leaving: Option<Leaving<S>>,
-    /// Some process has asked for a signal at its parent's end. This never goes back: without it, nobody has to look for one.
-    some_want_a_signal: bool,
 }
 impl<S: Sys> Law for Known<S> {
     /// Nobody waits for it: a parent waits for its own [`Children`].
@@ -452,9 +449,6 @@ impl<S: Sys> Known<S> {
         {
             planted::stays(&gone)
         }
-        if let Some(heir) = heir.filter(|_| has_heirs) {
-            self.tells_its_orphans(at, heir)
-        }
         if has_heirs
             && !parent.is_some_and(|parent| is_the_heir(parent))
             && let Some(heir) = heir
@@ -494,38 +488,19 @@ impl<S: Sys> Known<S> {
         }
         gone
     }
-    /// Their parent has ended, and they are just coming to this one. Whoever wants a signal then gets it: PR_SET_PDEATHSIG(2const). It
-    /// does what it would do if `kill` had sent it.
+    /// Its parent has ended, and it's just getting another one. If it wants a signal then, it gets that: PR_SET_PDEATHSIG(2const). It does
+    /// what it would do if `kill` had sent it.
     ///
-    /// On real Linux nobody can see that the parent has ended before all of them have their signal, nor the other way round. So this
-    /// goes through all of them in one hold, as [`Member::means`] does, but only if somebody has ever wanted one.
-    fn tells_its_orphans(&self, at: &mut At<'_, FamilyL>, heir: &Member<S>) {
-        if !self.some_want_a_signal || wrong!(ADeathIsNoSignal) {
+    /// On real Linux nobody can see that the parent has ended before all of its children have their signal, nor the other way round. The
+    /// first is so here too, because a parent leaves after its last child has. Whoever could see the second comes after the whole end:
+    /// see [`Known::knows_of_half_an_end`].
+    fn hears_of_its_parents_end(&self, at: &mut At<'_, FamilyL>, who: Pid) {
+        let Some(child) = self.living(who) else {
             return;
-        }
-        let mut after = None;
-        loop {
-            let next =
-                |all: &mut Children<S>, _: &mut At<'_, _>| all.living_one_of(all.coming?, after);
-            let Some((turn, pid)) = heir.children.with(at, next) else {
-                return;
-            };
-            after = Some(turn);
-            let orphan = must(self.living(pid), "it lives");
-            let AtItsParentsEnd(signal) =
-                (orphan.about).itself(at, |itself| itself.at_its_parents_end);
-            let Some(signal) = signal else {
-                continue;
-            };
-            let its = must(self.runs(pid), "whoever has a parent runs");
-            let its = (&*its.process, &*its.thread);
-            if orphan
-                .signals
-                .gets(at, its, signal, signal::To::Process)
-                .is_err()
-            {
-                S::count(Count::UnknownCall)
-            }
+        };
+        let AtItsParentsEnd(signal) = (child.about).itself(at, |itself| itself.at_its_parents_end);
+        if let Some(signal) = signal.filter(|_| !wrong!(ADeathIsNoSignal)) {
+            (child.signals).hears_of_its_parent(at, self.runs(who), signal)
         }
     }
     /// Who gets the children of this one, which has ended: whoever is above it, wants orphans, and is the nearest of those, or else the
@@ -566,6 +541,14 @@ impl<S: Sys> Known<S> {
                 *parent = Some(pid)
             }
         }
+    }
+    /// Whether `who` may have seen a part of the end that is just going on: its child leaves, or somebody leaves it orphans. One of these
+    /// may have its signal already, and may even have died of it.
+    fn knows_of_half_an_end(&self, who: Pid) -> bool {
+        self.leaving.as_ref().is_some_and(|leaving| {
+            let parent = self.stands_with(leaving.who.pid).map(|parent| parent.pid);
+            [leaving.heir, parent].contains(&Some(who))
+        })
     }
     /// The same process as `who`, and it lives. Its number may be somebody else's by now.
     fn knows(&self, who: &Member<S>) -> bool {
@@ -634,9 +617,11 @@ impl<S: Sys> Known<S> {
 /// The children of a process that has ended go to its heir, dead or alive, in the order in which they had come. If there is none any more,
 /// nobody will ever wait for them.
 ///
-/// On real Linux all of this is one step, however many children it has. Here only so many change their parent in one hold. No
-/// program sees that: until their parent itself has left, in the last of these holds, they are its children for everybody. See
-/// [`Children::coming`].
+/// On real Linux all of this is one step, however many children it has. Here only so many change their parent in one hold. Until their
+/// parent itself has left, in the last of these holds, they are its children for everybody. See [`Children::coming`].
+///
+/// Only the signal that a child wants at its parent's end comes in the same hold as its new parent, and so before that last one. Whoever
+/// may have seen it helps their parent to leave before it hears anything else: [`Known::knows_of_half_an_end`].
 ///
 /// If the heir ignores SIGCHLD in that last hold, nobody will wait for those that have ended already. They stay behind until their
 /// parent has left. Then they go, and each time the heir hears of it, because it may sleep in a wait for them.
@@ -687,7 +672,12 @@ impl<S: Sys> Leaving<S> {
         let dead_stay = heir.is_some_and(|heir| {
             heir.signals.what_remains(at) == Remains::Status || wrong!(IgnoredOrphanStays)
         });
-        for _ in 0..AT_ONCE {
+        let at_once = if wrong!(AllOrphansInOneHold) {
+            usize::MAX
+        } else {
+            AT_ONCE
+        };
+        for _ in 0..at_once {
             if let Some(heir) = heir.filter(|_| !dead_stay && !wrong!(IgnoredHalfwayStays))
                 && let Some((pid, place, child)) =
                     (heir.children).with(at, |all, _| all.gives_a_dead_one_back())
@@ -714,6 +704,7 @@ impl<S: Sys> Leaving<S> {
             if let Some(heir) = heir {
                 let from = (self.who.pid, self.batches);
                 (heir.children).with(at, |all, _| all.gets_an_orphan(place, pid, child, from));
+                known.hears_of_its_parents_end(at, pid);
                 if wrong!(ADeadOrphanIsHeardTooEarly) {
                     let runs = known.runs(heir.pid);
                     let sent = Signal::SIGCHLD.into();
@@ -817,15 +808,32 @@ impl<S: Sys> Member<S> {
         self.pid
     }
     /// `None` if that is outside the container, or has gone with it.
+    ///
+    /// One that wants a signal at its parent's end may have it already while that one is still leaving. Then this helps it to leave, and
+    /// says who comes after it.
     pub(crate) fn parent<H: Level>(&self, at: &mut At<'_, H>) -> Option<Pid> {
-        (self.family.known).with(at, |known, at| {
-            check(known.knows(self), ASKS);
-            let parent = known.stands_with(self.pid)?;
-            let still = |all: &mut Children<S>, _: &mut At<'_, _>| all.still_of(self.pid);
-            let leaves = known.leaving.is_some() && !wrong!(AnOrphanKnowsTooEarly);
-            let still = leaves.then(|| parent.children.with(at, still)).flatten();
-            Some(still.unwrap_or(parent.pid))
-        })
+        loop {
+            let parent = (self.family.known).with(at, |known, at| {
+                check(known.knows(self), ASKS);
+                let Some(parent) = known.stands_with(self.pid) else {
+                    return Ok(None);
+                };
+                let still = |all: &mut Children<S>, _: &mut At<'_, _>| all.still_of(self.pid);
+                let leaves = known.leaving.is_some() && !wrong!(AnOrphanKnowsTooEarly);
+                let still = leaves.then(|| parent.children.with(at, still)).flatten();
+                let Some(first) = still else {
+                    return Ok(Some(parent.pid));
+                };
+                let wants = |itself: &mut Itself| itself.at_its_parents_end.0.is_some();
+                if self.about.itself(at, wants) && !wrong!(ItHasTheSignalAndTheParent) {
+                    return Err(known.goes_on(at, self));
+                }
+                Ok(Some(first))
+            });
+            if let Ok(parent) = parent {
+                return parent;
+            }
+        }
     }
     /// What there is to know about whoever has this number, dead or alive. `who` is `None` for this process. `None` comes back if nobody
     /// is called so.
@@ -1107,16 +1115,29 @@ impl<S: Sys> Member<S> {
         }
     }
     /// Whether orphans from below come here from now on: PR_SET_CHILD_SUBREAPER(2const).
-    ///
-    /// On real Linux whoever ends leaves its children in one step. Here it may be in the middle of that, and it has chosen by who wanted
-    /// them at first. So this helps it to its end, and comes after it.
     pub(crate) fn gets_orphans(&self, at: &mut At<'_, Top>, orphans: Orphans) {
+        self.says(
+            at,
+            |itself| itself.orphans = orphans,
+            wrong!(WantsOrphansHalfway),
+        )
+    }
+    /// It wants this signal when its parent ends: PR_SET_PDEATHSIG(2const). If that has ended already, nobody sends it one.
+    pub(crate) fn hears_of_its_parent(&self, at: &mut At<'_, Top>, signal: AtItsParentsEnd) {
+        let says = |itself: &mut Itself| itself.at_its_parents_end = signal;
+        self.says(at, says, wrong!(WantsASignalHalfway))
+    }
+    /// It says something about itself that counts when somebody ends.
+    ///
+    /// On real Linux whoever ends leaves its children in one step. Here it may be in the middle of that. It has chosen by who wanted them at
+    /// first, and some of them have had their signal. So this helps it to its end, and comes after it.
+    fn says(&self, at: &mut At<'_, Top>, mut what: impl FnMut(&mut Itself), halfway: bool) {
         loop {
             let hold = (self.family.known).with(at, |known, at| {
-                if known.leaving.is_some() && !wrong!(WantsOrphansHalfway) {
+                if known.leaving.is_some() && !halfway {
                     return Some(known.goes_on(at, self));
                 }
-                self.about.itself(at, |itself| itself.orphans = orphans);
+                self.about.itself(at, &mut what);
                 None
             });
             if hold.is_none() {
@@ -1124,19 +1145,27 @@ impl<S: Sys> Member<S> {
             }
         }
     }
-    /// It wants this signal when its parent ends: PR_SET_PDEATHSIG(2const). If that has ended already, nobody sends it one.
-    pub(crate) fn hears_of_its_parent(&self, at: &mut At<'_, Top>, signal: AtItsParentsEnd) {
-        self.family.known.with(at, |known, at| {
-            self.about
-                .itself(at, |itself| itself.at_its_parents_end = signal);
-            known.some_want_a_signal |= signal.0.is_some()
-        })
+    /// Whoever is just leaving has left after this. It does nothing for those who begin later.
+    fn helps_whoever_leaves(&self, at: &mut At<'_, Top>) {
+        let mut whom = None;
+        loop {
+            let hold = (self.family.known).with(at, |known, at| {
+                let its = known.leaving.as_ref()?.who.pid;
+                (*whom.get_or_insert(its) == its).then(|| known.goes_on(at, self))
+            });
+            if hold.is_none() {
+                break;
+            }
+        }
     }
     /// Waits for a child, as `wants` has it. If one has ended, it is gone after this, unless somebody only looks.
     ///
     /// "Nobody" and "not yet" are only said in a hold of the family's lock. A process that ends tells its own parent and the one
     /// that gets its children, one after the other in one such hold. Whoever has heard of it from the first of the two finds it
     /// true at the other one as well, as on real Linux.
+    ///
+    /// Whoever has heard of an end from an orphan's signal has to find it true too, and that comes before the two are told. So if such an end
+    /// is just going on, this helps it once, and looks again.
     pub(crate) fn waits(
         &self,
         at: &mut At<'_, Top>,
@@ -1147,6 +1176,7 @@ impl<S: Sys> Member<S> {
         let own = || (self.family.known).with(at, |known, _| self.group_now(known));
         let whom = Means::new(whom, own);
         let wants = Wants { whom, how };
+        let mut has_helped = wrong!(AWaitSeesHalfAnEnd);
         let got = loop {
             let begins = |all: &mut Children<S>, _: &mut At<'_, _>| all.can_sleep(&wants);
             // Slice 5: a wait that ends with a handler asks once more, as one that begins now. Linux says "nobody" before EINTR.
@@ -1157,11 +1187,20 @@ impl<S: Sys> Member<S> {
             }
             let answer = |all: &mut Children<S>, _: &mut At<'_, _>| all.answers(&wants);
             let known = &self.family.known;
-            let got = if wrong!(AnswersBesideTheFamily) {
-                self.children.with(at, answer)
+            let (got, half) = if wrong!(AnswersBesideTheFamily) {
+                (self.children.with(at, answer), false)
             } else {
-                known.with(at, |_, at| self.children.with(at, answer))
+                known.with(at, |known, at| {
+                    let half = known.knows_of_half_an_end(self.pid);
+                    (self.children.with(at, answer), half)
+                })
             };
+            let nothing = matches!(got, Some(Got::NotYet | Got::Nobody));
+            if nothing && half && !has_helped {
+                has_helped = true;
+                self.helps_whoever_leaves(at);
+                continue;
+            }
             if let Some(got) = got {
                 break got;
             }
@@ -1253,13 +1292,6 @@ impl Turn {
     /// The first one in a batch.
     fn first_in(batch: Batch) -> Turn {
         Turn { batch, before: 0 }
-    }
-    /// The one right behind it. If there is none in its batch, that is the first one of the next.
-    fn next(self) -> Turn {
-        match self.before.checked_add(1) {
-            Some(before) => Turn { before, ..self },
-            None => Turn::first_in(self.batch.next()),
-        }
     }
     const FIRST: Turn = Turn {
         batch: Batch::FIRST,
@@ -1429,22 +1461,6 @@ impl<S: Sys> Children<S> {
             ..begin
         };
         (stand < end).then_some(pid)
-    }
-    /// The first of these orphans that still lives, or the one that stands behind this turn. All of them are ordinary children by now.
-    fn living_one_of(&self, orphans: Coming, after: Option<Turn>) -> Option<(Turn, Pid)> {
-        let turn = after.map_or(Turn::first_in(orphans.begins), Turn::next);
-        let begin = Stand {
-            group: None,
-            half: Half::Living,
-            sort: Sort::Ordinary,
-            turn,
-        };
-        let (&stand, &pid) = self.row.starting_at(&begin)?;
-        let end = Stand {
-            turn: Turn::first_in(orphans.ends),
-            ..begin
-        };
-        (stand < end).then_some((stand.turn, pid))
     }
     /// One that is still coming goes back, as it was there.
     fn gives_back(&mut self, pid: Pid) -> Option<(Place<S>, Child)> {

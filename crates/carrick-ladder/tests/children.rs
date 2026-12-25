@@ -625,6 +625,34 @@ fn programs_from_the_manuals() {
     })
 }
 
+/// A process ends, and 3,000 children get another parent, and most of them a signal. The kernel counts its steps in each hold of its one
+/// lock, and stops if there are too many. Meanwhile some children begin to want the signal, and others don't want it any more.
+///
+/// Whether they meet their parent's end is up to the CPUs. The scenarios of `exits.rs` in `carrick-kernel` force every order.
+#[test]
+fn three_thousand_hear_of_one_end() {
+    const SAYS: &str = "thousands want a signal
+  died of it, or asked too late 2000
+  wanted none any more 1000
+  all others 0
+";
+    let case = Case {
+        args: &["thousands"],
+        ..Case::plain("heirs")
+    };
+    alone(move || {
+        for cpus in [1, 4] {
+            let machine = machine(cpus, 1 << 30);
+            let running = machine.run(launch_case(&case)).expect("a launch");
+            let output = running.wait_with_output().expect("it runs");
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(said, SAYS, "on {cpus} CPUs: {:?}", output.end);
+            assert_eq!((output.end.how, output.end.code), (How::Exited, 0));
+            stop(machine);
+        }
+    })
+}
+
 /// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
 fn in_use(machine: &Machine) -> Out {
     count(machine).out
