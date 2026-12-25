@@ -4037,3 +4037,153 @@ fn a_group_without_its_leader() {
         in_this_order(all, begins, &[SECOND, FIRST])
     })
 }
+
+fn notes(what: String) {
+    use std::io::Write;
+    let f = std::fs::OpenOptions::new().create(true).append(true).open("/var/tmp/r4967x/v3/notes.txt");
+    writeln!(f.expect("file"), "{what}").expect("written")
+}
+fn review_piece(name: &str, frames: u64) {
+    const PLACE: u32 = 0x1000_0000;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.maps([PLACE, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Load(OWN));
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(PLACE.into(), 1));
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone(name, || {
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        for (job, size) in (1..).step_by(2).zip(0..SIZES as u64) {
+            [FIRST, SECOND, HAS_DROPPED, THERE]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_as(&mut host, LINUX, job, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            let steps = [
+                Step::Load(THERE + 8),
+                Step::Call([DROP_ONE, frames, size]),
+                Step::Load(THERE),
+                Step::Call([GIVE, 0, 0]),
+            ];
+            launch(&mut host, job + 1, [0; 3], &code(&steps));
+            slow.serve(&mut host, |_, _| ());
+            // Only one CPU hears of that. If it's the program's, it hears of it now, and before the program's next step.
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            places.sort();
+            assert_eq!(places, [SECOND, HAS_DROPPED], "a piece is on its way");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            let ended = |slow: &Slow| {
+                let news = slow.news.iter().rev().find(|(of, _)| *of == job);
+                matches!(news, Some((_, News::Ended(_))))
+            };
+            notes(format!("frames {frames} size {size}: ended before the drop {}", ended(&slow)));
+            if ended(&slow) { host.let_go(HAS_DROPPED); slow.serve(&mut host, |_, _| ()); host.let_go(THERE); slow.serve(&mut host, |_, _| ()); continue; }
+            host.let_go(HAS_DROPPED);
+            slow.serve(&mut host, |_, _| ());
+            notes(format!("frames {frames} size {size}: {:?}", slow.news.last()));
+            only_one_is_at(&host, THERE);
+            host.let_go(THERE);
+            slow.serve(&mut host, |_, _| ());
+        }
+        stop(host)
+    })
+}
+#[test]
+fn review_piece_1() {
+    review_piece("review_piece_1", 1)
+}
+#[test]
+fn review_piece_2() {
+    review_piece("review_piece_2", 2)
+}
+#[test]
+fn review_piece_3() {
+    review_piece("review_piece_3", 3)
+}
+#[test]
+fn review_piece_4() {
+    review_piece("review_piece_4", 4)
+}
+#[test]
+fn review_piece_5() {
+    review_piece("review_piece_5", 5)
+}
+#[test]
+fn review_piece_6() {
+    review_piece("review_piece_6", 6)
+}
+
+/// Review: a child reads a page that its parent has touched. The page and its list are there, and only page tables are missing. For
+/// the array of those it's refused a piece of 64 bytes, and then finds one.
+fn review_child(name: &str, frames: u64) {
+    const PLACE: u32 = 0x1000_0000;
+    let mut all = Family::new();
+    let child = all.here();
+    all.0.push(Step::Load(OWN));
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Load(PLACE.into()));
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Store(PLACE.into(), 1));
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    let program = program(&all.0, begins.0);
+    alone(name, || {
+        let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
+        for (job, size) in (1..).step_by(2).zip(0..SIZES as u64) {
+            [FIRST, SECOND, HAS_DROPPED, THERE]
+                .into_iter()
+                .for_each(|at| host.hold(at));
+            launch_as(&mut host, LINUX, job, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            let steps = [
+                Step::Load(THERE + 8),
+                Step::Call([DROP_ONE, frames, size]),
+                Step::Load(THERE),
+                Step::Call([GIVE, 0, 0]),
+            ];
+            launch(&mut host, job + 1, [0; 3], &code(&steps));
+            slow.serve(&mut host, |_, _| ());
+            // Only one CPU hears of that. If it's the program's, it hears of it now, and before the program's next step.
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            let mut places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            places.sort();
+            assert_eq!(places, [SECOND, HAS_DROPPED], "a piece is on its way");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            let ended = |slow: &Slow| {
+                let news = slow.news.iter().rev().find(|(of, _)| *of == job);
+                matches!(news, Some((_, News::Ended(_))))
+            };
+            notes(format!("child: frames {frames} size {size}: ended before the drop {}", ended(&slow)));
+            if ended(&slow) { host.let_go(HAS_DROPPED); slow.serve(&mut host, |_, _| ()); host.let_go(THERE); slow.serve(&mut host, |_, _| ()); continue; }
+            host.let_go(HAS_DROPPED);
+            slow.serve(&mut host, |_, _| ());
+            notes(format!("child: frames {frames} size {size}: {:?}", slow.news.last()));
+            only_one_is_at(&host, THERE);
+            host.let_go(THERE);
+            slow.serve(&mut host, |_, _| ());
+        }
+        stop(host)
+    })
+}
+#[test]
+fn review_child_0() {
+    review_child("review_child_0", 0)
+}
+#[test]
+fn review_child_1() {
+    review_child("review_child_1", 1)
+}
