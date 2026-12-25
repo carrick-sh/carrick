@@ -8,7 +8,8 @@
 //! - `cpu_limit keeps` asks what counts after a `fork` and an `execve`, and what a limit does that is over already.
 //! - `cpu_limit threads` asks whether threads count together.
 //!
-//! No limit is less than a second, so the questions of a part run side by side.
+//! No limit is less than a second, so the questions of a part run side by side. Every time is said in whole seconds, and rounded: what
+//! comes after one second may come after half of one more or less.
 
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -168,16 +169,19 @@ fn both_at_once(_: &CStr) {
     });
     child.say_end()
 }
-/// The page says that this counts as one second. It did once, and Linux has changed.
+/// The page says that this counts as one second. On Linux 6.12 and 7.0 it doesn't.
 fn no_second_at_all(_: &CStr) {
-    let (reader, writer) = Pipe::ends();
+    let word = Pipe::new();
     let child = Child::new(|| {
+        let word = word.reader();
         hears_it();
-        writer.give(0);
+        // It computes only once it has the limit. If its parent can't set that, nobody gives it the word, and it stops.
+        word.take();
         computes()
     });
-    reader.take();
+    let word = word.writer();
     may_compute(child.0, 0, 1);
+    word.give(0);
     child.say_end()
 }
 
