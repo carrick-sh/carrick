@@ -17,6 +17,7 @@ use carrick_wire::{
     Command, End, HostError, JobId, News, Offer, Reply, StartError, StreamId, Verb, wrong,
 };
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
     convert::Infallible,
     fs::File,
@@ -684,9 +685,12 @@ impl Board {
         let come = sink.asked.wrapping_sub(1);
         // Both numbers may have wrapped, and then the later one is the smaller.
         let missing = after.wrapping_sub(come).cast_signed();
-        let passes = missing > 0 && wrong!(ClosesBeforeAllHasCome)
-            || missing < 0 && wrong!(ACloseMayForgetSome);
-        if missing != 0 && !passes {
+        let is_wrong = match missing.cmp(&0) {
+            Ordering::Greater => !wrong!(ClosesBeforeAllHasCome),
+            Ordering::Less => !wrong!(ACloseMayForgetSome),
+            Ordering::Equal => false,
+        };
+        if is_wrong {
             return Err(format!(
                 "closes stream {} after {after} requests, and {come} have come",
                 stream.0
