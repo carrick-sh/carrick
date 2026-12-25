@@ -275,5 +275,5 @@ carrick_wire::mistakes! {
         "carrick-ladder a_child_with_no_signals_number_sends_nothing" says "how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
     /// Process 1 gets an orphan that had ended, and hears the signal that its first parent had asked for, and no SIGCHLD.
-    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "wait4-last-signals: not as on Linux"];
+    AnOrphanSendsItsOwnSignal => ["carrick-ladder programs_from_the_manuals" says "after_echild: not as on Linux"];
 }
