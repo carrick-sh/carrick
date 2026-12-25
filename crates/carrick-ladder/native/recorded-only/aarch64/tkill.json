@@ -1,7 +1,7 @@
 {
   "program": "tkill",
   "arch": "aarch64",
-  "program_sha256": "bcb09662e968312be6cab6e2fe6f7a0422e1e4838a879be748cf04912dc1992c",
+  "program_sha256": "826cc1332aa4ad9d0feef65a74feeac9154e1137ad3b078eb3436e9e5a2a82a6",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f154d25ef07247dd6d3ff94fc8c3531d0fdd296a6241c60e4f503b8eb1829534",
+    "by_sha256": "e9391be95fb156d1a3e43b2fa1067c43efd29448805715b62b5f9142d56dacab",
     "noticed": [
       57,
       59,

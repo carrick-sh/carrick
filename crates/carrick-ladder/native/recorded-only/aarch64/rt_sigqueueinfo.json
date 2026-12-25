@@ -1,7 +1,7 @@
 {
   "program": "rt_sigqueueinfo",
   "arch": "aarch64",
-  "program_sha256": "f6ced82048e57a9f615eef005aaf8f64a4d9eaa96e657267cae2b0d60c55c2ba",
+  "program_sha256": "e33951143cbf03ca6fda78c947895b598f9d85010ff86bf1d9a2e6b9616c276e",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "cfae5bcfb82a689100377f68eab8b08bbaca25d0980f4e889f2c713398f8d838",
+    "by_sha256": "265b889ef55381a829336687f5e158f130d237ede53ca833e86b4655d6d61074",
     "noticed": [
       57,
       59,

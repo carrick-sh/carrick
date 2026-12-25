@@ -1,0 +1,36 @@
+{
+  "program": "getrusage",
+  "arch": "aarch64",
+  "program_sha256": "276643867a3fb26aad50a51bebac20d6761949eeab749d95ffaf0f64b856c956",
+  "args": [
+    "times"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 379,
+  "stdout_sha256": "5f6cfdf43516910954c9c5d40d73e9a85b657a041f7e9c51da213dc70568b552",
+  "stdout": "times\n  it has worked 1\n  that isn't more than `getrusage` says 1\n  a new child's children have nothing 0\n  nobody has waited for its child 0\n  now somebody has 1\nwhat it answers\n  an error, if it has no place 0\n  it goes on during a sleep 1\n  numbers that have been written 4\n  where nothing is -14\n  in the kernel's memory -14\n  where one may only read -14\n    changed there 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c05bff9e552670adca68ef492fbdbeec2d5132efb03f72dfcd7ec645e52dff2e",
+    "noticed": [
+      64,
+      95,
+      101,
+      153,
+      165,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
