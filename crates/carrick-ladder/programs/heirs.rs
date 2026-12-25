@@ -124,18 +124,31 @@ fn many_hear_of_it() {
     all.iter().for_each(|one| ended(*one, 0));
 }
 
+/// Whether nobody has the other end of the pipe any more. poll(2): POLLHUP comes without being asked for.
+#[track_caller]
+fn is_closed(pipe: &Reader) -> bool {
+    // `struct pollfd`: the descriptor, and then what is asked for and what has come.
+    let mut asks = [pipe.0 as u32, 0];
+    let at_once = [0u64; 2];
+    let asks = asks.as_mut_ptr() as u64;
+    must(call(PPOLL, [asks, 1, at_once.as_ptr() as u64])) > 0
+}
 /// The parent of many ignores SIGCHLD, and ends. All of them die of that, or one that hears of it kills all others. On Linux an end is over
 /// before the next one begins. So all are this process's children when they die, and it can wait for each.
 fn many_end_because_of_it() {
     const ROUNDS: usize = 10;
-    let killed = |children: fn(Pipe)| {
+    let killed = |children: fn(Pipe, &Reader)| {
         let mut killed = 0;
         for _ in 0..ROUNDS {
+            let over = Pipe::new();
             let parent = child(|| {
                 Action::plain(IGNORE).set(SIGCHLD);
-                children(Pipe::new())
+                children(Pipe::new(), &over.reader())
             });
+            let over = over.writer();
             ended(parent, 0);
+            // By now everybody has the signal. If somebody hasn't, it goes on, and isn't counted.
+            over.close();
             let mut status = 0u32;
             while call(WAIT4, [u64::MAX, &raw mut status as u64]) > 0 {
                 killed += i64::from(status == SIGKILL as u32)
@@ -144,14 +157,14 @@ fn many_end_because_of_it() {
         killed
     };
     title(b"many end because their parent has, and that one ignores SIGCHLD");
-    let all_die = |ready: Pipe| {
+    let all_die = |ready: Pipe, over: &Reader| {
         for _ in 0..MANY {
             child(|| {
                 prctl([SET_PDEATHSIG, SIGKILL]);
                 let ready = ready.writer();
                 ready.give(0);
                 ready.close();
-                Pipe::silent().wait()
+                over.wait()
             });
         }
         let ready = ready.reader();
@@ -161,7 +174,7 @@ fn many_end_because_of_it() {
     };
     say(b"  each dies of it, ten times twenty ", killed(all_die));
     // If that one can't, it ends, and the others hear that nobody has the other end of their pipe any more.
-    let one_kills = |ready: Pipe| {
+    let one_kills = |ready: Pipe, over: &Reader| {
         let is_there = Pipe::new();
         let others: [u64; MANY] = core::array::from_fn(|_| {
             child(|| {
@@ -173,9 +186,10 @@ fn many_end_because_of_it() {
             block_only(only(SIGUSR1));
             prctl([SET_PDEATHSIG, SIGUSR1]);
             ready.writer().give(0);
-            until(|| waiting() == only(SIGUSR1));
-            for one in others {
-                must(call(KILL, [one, SIGKILL]));
+            let has_it = || waiting() == only(SIGUSR1);
+            until(|| has_it() || is_closed(over));
+            for one in others.iter().filter(|_| has_it()) {
+                must(call(KILL, [*one, SIGKILL]));
             }
         });
         ready.reader().take();
@@ -323,27 +337,23 @@ fn takes_it_back() {
     say(b"    which can wait for them ", (anybody() != 0).into())
 }
 
-/// Nobody waits for the children of one that ignores SIGCHLD. That is so for orphans too, also for one that had ended before.
+/// Nobody waits for the children of one that ignores SIGCHLD. That is so for orphans too, also for one that had ended before. If that one
+/// stayed, it would come to this process.
 fn whoever_ignores_them() {
     title(b"one that wants orphans, and ignores SIGCHLD");
     let ignores = child(|| {
         prctl([SET_CHILD_SUBREAPER, 1]);
-        let number = Pipe::new();
         Action::plain(IGNORE).set(SIGCHLD);
         let parent = child(|| {
             Action::plain(DEFAULT).set(SIGCHLD);
-            let over = child(|| ());
-            has_ended(over);
-            number.writer().give(over as i64);
+            has_ended(child(|| ()))
         });
-        let over = number.reader().take() as u64;
         has_ended(parent);
         say(b"  a wait finds nobody ", (anybody() == 0).into());
-        // Real Linux lets go of it a moment after the parent's end can be seen.
-        let answer = until_some(|| Some(call(KILL, [over, 0])).filter(|&answer| answer != 0));
-        say(b"  a signal for the orphan ", answer);
     });
-    ended(ignores, 0)
+    ended(ignores, 0);
+    let is_nobody = anybody() == 0;
+    say(b"  nor does the next one above it ", is_nobody.into())
 }
 
 fn main(start: Start) {
