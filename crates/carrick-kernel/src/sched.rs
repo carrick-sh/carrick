@@ -1152,6 +1152,10 @@ impl<A: Arch> Desk<A> {
             unsafe { self.cpu.enter(space) }
         } else if wrong!(TheKernelsOwnThreadGivesItBack) {
             drop(self.cpu.space.take())
+        } else if !wrong!(TheKernelsOwnThreadKeepsASpace) {
+            // Its program may end elsewhere meanwhile. The memory would stay with this CPU then, on no list, and nobody would
+            // wait for it.
+            self.cpu.leave_space();
         }
         trace::<Real<A>>(Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.

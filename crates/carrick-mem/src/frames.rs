@@ -251,10 +251,14 @@ struct Lack {
     /// Bare: a count of turns.
     turns: u64,
 }
-/// Its first frame, whether somebody may have had it before, and how long it is.
-///
-/// Bare until #4616: how long a run is, as a power of two.
-type Found = ((Frame, bool), u8);
+/// A run that is out from now on.
+struct Found {
+    first: Frame,
+    /// Somebody may have had it before.
+    used: bool,
+    /// Bare until #4616: how long a run is, as a power of two.
+    n: u8,
+}
 impl<S: Sys> State for FreeFrames<S> {
     type Want = Lack;
     type Got = Option<Found>;
@@ -310,10 +314,11 @@ impl<S: Sys> FreeFrames<S> {
     /// Bare until #4616: how long a run is, as a power of two.
     fn longest(&mut self, lengths: RangeInclusive<u8>) -> Option<Found> {
         let frames = &S::memory().frames;
-        let found = lengths
-            .rev()
-            .find_map(|n| frames.find(self, n).map(|found| (found, n)))?;
-        self.out += 1 << found.1;
+        let found = lengths.rev().find_map(|n| {
+            let (first, used) = frames.find(self, n)?;
+            Some(Found { first, used, n })
+        })?;
+        self.out += 1 << found.n;
         self.runs_out += 1;
         Some(found)
     }
@@ -423,7 +428,7 @@ impl<S: Sys> Frames<S> {
             Err(None) => None,
             Err(Some(lack)) => S::with_me(|me| self.free.wait_prompt(at, me, lack)).flatten(),
         };
-        let ((first, used), n) = found.ok_or(NoMemory)?;
+        let Found { first, used, n } = found.ok_or(NoMemory)?;
         let run = Run {
             first,
             n,

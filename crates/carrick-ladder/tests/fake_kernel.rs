@@ -585,13 +585,14 @@ fn a_program_that_loads_can_be_found() {
     runs("a_program_that_loads_can_be_found", it)
 }
 
-/// A program has been on a CPU, which now runs a thread of the kernel's own. That one has no program, so the CPU still has the
-/// program's space, and may look into its tables whenever it likes. The program goes on at the other CPU and becomes another
-/// one there: the old tables stay until the first CPU lets go of them.
+/// A program has been on a CPU, which now runs a thread of the kernel's own. That one has no program, so the CPU has let go of the
+/// program's space, and doesn't look into its tables any more. The program goes on at the other CPU and becomes another one there.
+/// The old space goes at once, though the first CPU is still busy. Otherwise its memory would be on nobody's way back, and
+/// whoever needs some would find none (#4964).
 ///
 /// The fake CPU stops everything if a space goes that a CPU still has.
 #[test]
-fn an_old_space_waits_for_the_other_cpu() {
+fn an_old_space_goes_beside_a_busy_cpu() {
     const ROUNDS: u32 = if cfg!(miri) { 2 } else { 500 };
     const KEEPS_ITS_CPU: u8 = 0;
     const MOVES: u8 = 1;
@@ -628,11 +629,10 @@ fn an_old_space_waits_for_the_other_cpu() {
                 assert_eq!(FakeCpu::cpu().id.0, WAS_ON.load(Relaxed), "another CPU");
                 STEP.store(MAY_GO, Release);
                 comes(CHANGED);
-                // It sleeps, and so its CPU lets go of the old space.
                 row.end_of(&moves);
                 row.end_of(&keeper);
             }
-            assert_eq!(MET.load(Relaxed), ROUNDS, "how often a CPU had the old one")
+            assert_eq!(MET.load(Relaxed), ROUNDS, "how often the old one went")
         },
         program: |cx, who| {
             if who == KEEPS_ITS_CPU {
@@ -655,15 +655,18 @@ fn an_old_space_waits_for_the_other_cpu() {
             cx.reopen(sole);
             old.release(&mut cx.at);
             cx.breathe().expect("nobody kills it");
-            assert!(frames() > before, "the old space went, and a CPU has it");
+            assert_eq!(
+                frames(),
+                before,
+                "the old space stays, and only a CPU has it"
+            );
             MET.fetch_add(1, Relaxed);
             STEP.store(CHANGED, Release);
-            until(|| frames() == before, "the old space never went");
             Err(StartError::BadProgram)
         },
         ..PLAIN
     };
-    runs("an_old_space_waits_for_the_other_cpu", it)
+    runs("an_old_space_goes_beside_a_busy_cpu", it)
 }
 
 /// Returns when both threads are here, so each has a CPU.
