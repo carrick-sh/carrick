@@ -1046,12 +1046,7 @@ impl<S: Sys> Space<S> {
                         stops = Some(start.get());
                         break;
                     };
-                    let taken = layout.take_from(piece, rooms);
-                    let (_, mut mapping) = must(taken, "its first page is mapped");
-                    self.change_rights(at, &mut layout.front, start, &mapping, new.rights, old);
-                    (mapping.rights, mapping.mark) = (new.rights, new.mark);
-                    next = behind(piece, mapping.pages);
-                    layout.put(rooms, start, mapping)
+                    next = self.change_first(at, layout, piece, new, rooms, old)
                 }
             }
         }
@@ -1070,6 +1065,24 @@ impl<S: Sys> Space<S> {
             Some(_) => Err(MapError::Refused),
             None => Ok(left),
         }
+    }
+    /// The first mapping in `piece` becomes as `new` says, as far as it is in there. Returns what is behind it.
+    fn change_first(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        piece: VaRange,
+        new: Allowed,
+        rooms: &mut Rooms<S>,
+        old: &mut Shootdown<'_, S>,
+    ) -> Option<VaRange> {
+        let taken = layout.take_from(piece, rooms);
+        let (start, mut mapping) = must(taken, "its first page is mapped");
+        self.change_rights(at, &mut layout.front, start, &mapping, new.rights, old);
+        (mapping.rights, mapping.mark) = (new.rights, new.mark);
+        let next = behind(piece, mapping.pages);
+        layout.put(rooms, start, mapping);
+        next
     }
     /// All that is mapped in this piece goes, and all pages there too, also those that no mapping has reached for a while. Those of
     /// a block that goes whole stay in its list, for [`give_back`](Space::give_back).
@@ -1552,19 +1565,7 @@ impl<S: Sys> Space<S> {
             Does::Fill(None) => wrong!(ZerosNotPublished),
         };
         let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
-        let new = match does {
-            Does::Keep => None,
-            Does::Show(its) => Some(its),
-            Does::Fill(old) => {
-                let new = must(has.page.take(), "it has all that it needs");
-                if let Some(old) = old
-                    && !wrong!(BreaksBesideAnother)
-                {
-                    copy_page(old, &new)
-                }
-                Some(PageRef::Ram(new))
-            }
-        };
+        let new = does.page(&mut has.page);
         if matches!(found, Found::Shared(_)) && writes && wrong!(ACopyKeepsTheOldPage) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(layout.front.slot_mut(page).share());
@@ -1679,6 +1680,24 @@ enum Does<S: Sys> {
     Show(PageRef<S>),
     /// A page of the space's own goes there: a copy of this, or zeros.
     Fill(Option<Copied>),
+}
+impl<S: Sys> Does<S> {
+    /// The page that goes there, with its bytes. If it's one of the space's own, that is `own`.
+    fn page(self, own: &mut Option<Counted<S>>) -> Option<PageRef<S>> {
+        match self {
+            Does::Keep => None,
+            Does::Show(its) => Some(its),
+            Does::Fill(old) => {
+                let new = must(own.take(), "it has all that it needs");
+                if let Some(old) = old
+                    && !wrong!(BreaksBesideAnother)
+                {
+                    copy_page(old, &new)
+                }
+                Some(PageRef::Ram(new))
+            }
+        }
+    }
 }
 /// What it takes to make a page usable, besides what is there.
 #[derive(Clone, Copy)]
