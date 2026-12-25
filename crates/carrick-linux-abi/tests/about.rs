@@ -137,6 +137,15 @@ fn what_ioctl_is_asked() {
     }
 }
 
+/// `each_kind_is_linuxs` has all kinds as Linux says them. Whatever is more than 16 bits is no mode, on any host.
+#[test]
+fn a_mode_has_no_more_bits() {
+    assert_eq!(Mode(0o100_644).kind(), Some(FileKind::File));
+    for more in 16..32 {
+        let mode = 0o100_644 | 1 << more;
+        assert_eq!(Mode(mode).kind(), None, "{mode:#o}");
+    }
+}
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

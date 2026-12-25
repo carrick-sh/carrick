@@ -139,11 +139,11 @@ carrick_wire::mistakes! {
     /// A program can give advice that nobody knows, and hears that all is well.
     AnyAdviceIsGood => ["carrick-linux-abi there_are_six_kinds_of_advice" says "advice 0x6"];
     /// A mode with more bits than there are seems to be a good one, and a program gets all of them.
-    AModeHasMoreBits => ["carrick-linux-abi each_kind_is_linuxs" says "more than a mode"];
+    AModeHasMoreBits => ["carrick-linux-abi a_mode_has_no_more_bits" says "0o300644"];
     /// A file from before 1970 seems to be from after it, by a second or two.
     TimesBefore1970AreMirrored => ["carrick-linux-abi a_time_before_1970_counts_forwards_too" says "-1 ns"];
     /// `statx` says that it knows when a file was made, and gives 1970.
-    AMaskPromisesMore => ["carrick-linux-abi statx_says_the_same_in_another_shape" says "stx_mask at 0"];
+    AMaskPromisesMore => ["carrick-guest-linux attributes::tests::linux_said_it_of_each_file" says "has filled: "];
     /// The limit that holds can be above the one that it can't go over.
     SoftAboveHard => ["carrick-ladder a_limit_is_remembered" says "carrick's answers to"];
     /// A program takes itself a higher limit than it was given.
