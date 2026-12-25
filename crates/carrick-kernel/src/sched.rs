@@ -1016,6 +1016,10 @@ impl<A: Arch> Desk<A> {
         let id = self.cpu.id();
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
+            // Trial of the review: no CPU keeps the space of a thread that has just left it.
+            if again.is_none() {
+                self.cpu.leave_space();
+            }
             let first = self.cpu.catch_up(at);
             self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
