@@ -1,7 +1,7 @@
 {
   "program": "wait4",
   "arch": "aarch64",
-  "program_sha256": "beb94474b9ede01d5c745eddb267cd902118dc1c5a33d767074d322a42eaad9b",
+  "program_sha256": "b5f64e4edd4d0d09fb85df91396174580cee1996e3fbf3d2ade5c9b76643aa6c",
   "args": [
     "options"
   ],

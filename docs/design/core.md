@@ -534,7 +534,7 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
   - `Reserved`
   - `Shared(Source)`
   - `Private(Option<Source>)`, and a `Source` is an object, the first of its pages that is mapped, and the most rights that anybody can get there
-- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are two addresses for the personality.
+- **`Space`**: `{ change: Mutex<Notes, ChangeL>, layout: RwMutex<Layout, LayoutL>, tables: Locked<Tables, TablesL> }`. The `Layout` has the mappings and the front. `change` is for whoever changes the mappings or copies them. The notes are three addresses for the personality.
 
 A private mapping is two levels deep at most: the front, then its back. I rejected chains of shadow objects, which grow with each fork and need collapsing.
 

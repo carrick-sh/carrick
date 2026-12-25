@@ -621,7 +621,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 | `MAP_PRIVATE` with `PROT_WRITE`, open for reading | works |
 | any of these mistakes, and too much memory as well | the mistake |
 
-The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs. **The limits on memory come next, and then the promise** that shared memory needs *(records: `mmap-limits`, `mmap`)*: if a limit says no, what was at a fixed place stays, and if there is no promise to be had, it's gone. So `may_map` of #4890 belongs between `Wanted::source` and `shared`. Shared memory counts for `RLIMIT_AS` and never for `RLIMIT_DATA`. A page of a file that is the program's own counts for both, once it may be written.
+The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs. **The limits on memory come next, and then the promise** that shared memory needs *(records: `mmap-limits`, `mmap`)*: if a limit says no, what was at a fixed place stays, and if there is no promise to be had, it's gone. So `may_map` stands between `Wanted::source` and `shared`. Shared memory counts for `RLIMIT_AS` and never for `RLIMIT_DATA`. A page of a file that is the program's own counts for both, once it may be written.
 
 `MAP_DENYWRITE` is ignored, as mmap(2) says. The loader of glibc sets it *(traced)*. `/dev/null` with ENODEV is what I saw, but not every device is like that.
 
@@ -631,7 +631,7 @@ The record of `mmap-descriptors` has all of them but `/dev/null`, for both CPUs.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork` and `mmap` pass. The last three need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmap limits` waits for #4890. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmap` and `mmap limits` pass. The last four need no file, and `cases_that_run_already` in `tests/children.rs` holds them to it. The others open one, and so does `mmap descriptors`, so they wait for a container with an image in the ladder. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 

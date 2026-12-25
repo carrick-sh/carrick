@@ -6,8 +6,8 @@ use carrick_ladder::folder::Folder;
 use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::plant::{
     How, PARTS, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of,
-    forgotten, is_in, left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids,
-    parse_test_list, part, run_built, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    forgotten, left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids,
+    parse_test_list, part, run_built, share, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::sources::{Build, missing_somewhere, run_by_nobody, tests_in};
 use carrick_wire::{Planted, Witness, mistake_number};
@@ -482,26 +482,48 @@ fn a_test_that_nobody_runs_is_named() {
         "#[cfg(all(carrick_planted, target_os = \"macos\"))]",
         "#[test]",
         "fn is_there_only_then() {}",
+        "#[cfg(all(carrick_planted, debug_assertions))]",
+        "#[test]",
+        "fn a_release_lacks_it() {}",
     ];
     let root = with_tests(&text.join("\n"));
     let tests = tests_in(&root).expect("one file");
     let lost = |all: &[Planted], steps: &str| run_by_nobody(&tests, all, steps);
     let errors = lost(&[], "# - run: cargo test within::needs_a_mistake");
-    assert_eq!(errors.len(), 2, "nobody misses it: {errors:?}");
+    assert_eq!(errors.len(), 3, "nobody misses it: {errors:?}");
     let first = "crates/p/tests/t.rs:12: only a planted build runs `p within::needs_a_mistake`";
     assert!(errors[0].starts_with(first), "{errors:?}");
     assert!(errors[1].contains("`p is_there_only_then`"), "{errors:?}");
+    assert!(errors[2].contains("`p a_release_lacks_it`"), "{errors:?}");
 
     // A mistake or a step of CI for each.
     let named = [planted(
         "a::B",
-        &[Witness {
-            test: "p is_there_only_then",
-            says: SAYS,
-        }],
+        &[
+            Witness {
+                test: "p is_there_only_then",
+                says: SAYS,
+            },
+            Witness {
+                test: "p a_release_lacks_it",
+                says: SAYS,
+            },
+        ],
     )];
-    let step = "- run: cargo test --test t within::needs_a_mistake";
-    assert_eq!(lost(&named, step), [""; 0]);
+    let run = "- run: cargo test --release -p p --test t within::needs_a_mistake";
+    let planted = "  env:\n    RUSTFLAGS: --cfg carrick_planted";
+    assert_eq!(lost(&named, &format!("{run}\n{planted}")), [""; 0]);
+    let of_another = run.replace("-p p", "-p q");
+    for step in [
+        run.into(),
+        format!("{run}\n- run: another\n{planted}"),
+        format!("{of_another}\n{planted}"),
+        // The test is ignored unless it's a release.
+        format!("{}\n{planted}", run.replace(" --release", "")),
+    ] {
+        let errors = lost(&named, &step);
+        assert_eq!(errors.len(), 1, "that step doesn't run it:\n{step}");
+    }
 }
 
 /// `TwoIsAYes` named one that only Linux has, and a Mac said so after 18 minutes (#4917). Any machine can say it at once.
@@ -539,6 +561,9 @@ fn a_test_that_a_mac_lacks_is_named() {
             1,
         ),
         ("#[cfg(unix)]", 0),
+        // The runner's build has them.
+        ("#[cfg(debug_assertions)]", 0),
+        ("#[cfg(not(debug_assertions))]", 2),
         // The runner has a planted build.
         ("#[cfg_attr(not(carrick_planted), ignore = \"\")]", 0),
         ("#[ignore = \"it only measures\"]", 2),
@@ -1395,13 +1420,42 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
 /// CI runs the parts side by side. A mistake that is in none of them would never be tried, and a part without a machine neither.
 #[test]
 fn every_mistake_is_in_one_part() {
-    for place in 0..100 {
-        let times = (0..PARTS).filter(|&part| is_in(part, place)).count();
+    const fn of(test: &'static str) -> Witness {
+        Witness { test, says: SAYS }
+    }
+    const ONE: &[Witness] = &[of("p one")];
+    const TWO: &[Witness] = &[of("p two")];
+    const THREE: &[Witness] = &[of("p three"), of("p one")];
+    const FOUR: &[Witness] = &[of("p four")];
+    let all = [
+        planted("a::A", ONE),
+        planted("a::B", ONE),
+        planted("a::C", TWO),
+        planted("a::D", THREE),
+        planted("a::E", ONE),
+        planted("a::F", FOUR),
+        planted("a::G", TWO),
+    ];
+    let names_in = |part| -> Vec<_> {
+        let its = share(all.to_vec(), part);
+        its.iter().map(|mistake| mistake.name).collect()
+    };
+    let parts: Vec<_> = (0..PARTS).map(|part| names_in(Some(part))).collect();
+    for Planted { name, .. } in all {
+        let times = parts.iter().flatten().filter(|it| **it == name).count();
         assert_eq!(
             times, 1,
-            "mistake {place} is tried {times} times, and not once"
+            "mistake {name} is tried {times} times instead of once"
         );
     }
+    // Every part runs a test with nothing planted before it plants a mistake for it. So one test is in one part.
+    for same in [&["a::A", "a::B", "a::E"][..], &["a::C", "a::G"]] {
+        let has = |part: &&Vec<_>| same.iter().any(|name| part.contains(name));
+        let parts = parts.iter().filter(has).count();
+        assert_eq!(parts, 1, "{same:?} have one test, and {parts} parts");
+    }
+    assert!(parts.iter().all(|part| !part.is_empty()), "{parts:?}");
+    assert_eq!(names_in(None).len(), all.len(), "a run without parts");
     let names: Vec<_> = (1..=PARTS).map(|n| format!("{n}/{PARTS}")).collect();
     for (nr, name) in names.iter().enumerate() {
         assert_eq!(part(name), Some(nr));
@@ -1418,6 +1472,8 @@ fn every_mistake_is_in_one_part() {
     for line in [
         format!("        part: [{}]", names.join(", ")),
         "      - run: scripts/mistakes.sh ${{ matrix.part }}".into(),
+        // One part has a step more. With another number of parts, none would have it.
+        format!("      - if: matrix.part == '{PARTS}/{PARTS}'"),
     ] {
         assert!(job.lines().any(|it| it == line), "it has no `{line}`");
     }

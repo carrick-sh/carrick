@@ -145,6 +145,15 @@ carrick_wire::mistakes! {
     EachPieceJoins => ["carrick-ladder rows::a_long_change_is_one" says "what is new, and nobody has touched"];
     /// Every CPU is interrupted for each piece of a change of rights, and not once for all of it.
     EachPieceFlushes => ["carrick-ladder rows::a_change_costs_one_flush" says "flushes, once the rights are"];
+    /// Somebody changes rights, lets go of the list, and flushes only then. Whoever uses a new right in between is refused again and
+    /// again, by what its CPU remembers.
+    AChangeFlushesLater => ["carrick-ladder rows::a_write_comes_before_the_flush" says "a fault that never ends"];
+    /// The same in the middle of a long change, which flushes at its end. Nobody waits for that.
+    NobodyWaitsForANewRight => ["carrick-ladder rows::a_write_comes_before_the_flush"
+        says "refusals of a write that is allowed"];
+    /// It waits until the change is over, lets go, and gets in line once more to look at the page.
+    AWaitForARightIsTwo => ["carrick-ladder whoever_waits_for_a_right_is_next"
+        says "a second change came before the write"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "PAGE: a new mapping has old pages"];
     /// A block stays when its last mapping has gone, and so does its page table.
@@ -229,6 +238,30 @@ carrick_wire::mistakes! {
     /// The same for a mapping that had no rights at all.
     ShowOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
+    /// A new child that reads what its parent has takes a fault for each page.
+    ReadBringsOnlyItself => ["carrick-ladder rows::a_read_brings_what_is_there" says "all others there"];
+    /// A read brings the pages around it, and those that others have too may be written.
+    ABroughtPageMayBeWritten => ["carrick-ladder rows::nobody_writes_through_what_a_read_brought"
+        says "a read opened somebody else's page"];
+    /// A read brings a page that may be written, and the next fork doesn't hear of it.
+    ABroughtEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_what_a_read_brought"
+        says "PAGE: a shared page may still be written"];
+    /// A read brings all pages of its 2 MiB with the rights of its own mapping, though other mappings have some of them.
+    ReadGoesPastTheMapping => ["carrick-ladder rows::a_read_stays_in_its_mapping"
+        says "a read went past its mapping"];
+    /// A read writes the entries once more that are there already. If one gets a right by that, a CPU goes on refusing by the old one,
+    /// because nobody flushes.
+    AReadWritesEachEntry => ["carrick-ladder rows::a_read_leaves_what_has_an_entry"
+        says "a fault that never ends"];
+    /// A write brings the pages around it too. So each one after it has to flush.
+    AWriteBringsToo => ["carrick-ladder rows::each_step_costs_what_it_must"
+        says "the child's first touch is a write",
+        "carrick-ladder rows::a_read_brings_what_is_there" says "a write brings its own page only"];
+    /// What a read brings is written, but no barrier follows before the lock opens.
+    BroughtEntriesArentPublished => ["carrick-ladder rows::a_read_beside_a_read"
+        says "new entries weren't published"];
+    /// Somebody is killed while its read brings 2 MiB, and goes on to the last page.
+    AReadIsDeaf => ["carrick-ladder a_kill_ends_a_read_within_a_turn" says "a read went on"];
     /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
     AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "every table was made"];
