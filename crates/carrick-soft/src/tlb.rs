@@ -1,6 +1,7 @@
-//! Per-CPU direct-mapped L1 software TLB (`read`, `write`, `exec` planes).
+//! Per-CPU L1 software TLB (`read`, `write`, `exec` planes).
 //!
-//! Each plane holds `1024` 16-byte [`SoftTlbEntry`] records indexed by `(va >> 12) & 0x3ff`.
+//! Each plane holds `1024` 16-byte [`SoftTlbEntry`] records. In a [`SoftTlb`], a page has the one place
+//! `(va >> 12) & 0x3ff`. Among the pages that are lent to translated code on arm64, it has two.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -22,6 +23,14 @@ pub const PAGE_SIZE_4K_USIZE: usize = PAGE_SIZE_4K as usize;
 pub const SOFT_TLB_BITS: u32 = 10;
 pub const SOFT_TLB_ENTRIES: usize = 1 << SOFT_TLB_BITS;
 pub const SOFT_TLB_INDEX_MASK: usize = SOFT_TLB_ENTRIES - 1;
+/// A page that is lent to translated code has two places in its [`SoftTlbPlane`], and so has every page with the same
+/// [`LOAN_SET_BITS`] in its number. With one place each, two pages that a loop reads by turns would throw each other out
+/// every time.
+pub const LOAN_SET_BITS: u32 = SOFT_TLB_BITS - 1;
+/// From a page's first place to its second, in entries.
+const LOAN_SETS: usize = 1 << LOAN_SET_BITS;
+/// The same in bytes.
+pub const LOAN_SECOND_PLACE: usize = LOAN_SETS * SoftTlbEntry::SIZE;
 pub const TLB_TAG_INVALID: u64 = u64::MAX;
 pub const TLB_TAG_CPL3_BIT: u64 = 1 << 0;
 pub const TLB_TAG_AC_BIT: u64 = 1 << 1;
@@ -138,7 +147,7 @@ impl PendingVaEvictions {
     }
 }
 
-/// Single 16-byte direct-mapped software TLB entry.
+/// Single 16-byte software TLB entry.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SoftTlbEntry {
@@ -175,7 +184,7 @@ impl Default for SoftTlbEntry {
     }
 }
 
-/// One 1024-entry direct-mapped TLB plane (`16 KiB`).
+/// One 1024-entry TLB plane (`16 KiB`).
 ///
 /// Entries cannot be installed directly from outside `carrick-soft` with a
 /// raw `HostVa`; inline soft-CPU planes must be populated through the
@@ -186,7 +195,7 @@ impl Default for SoftTlbEntry {
 /// use carrick_soft::{GuestVa, HostVa, SoftTlbPlane};
 ///
 /// let mut plane = SoftTlbPlane::new();
-/// let _ = plane.install_page_4k(GuestVa::new(0x1000), HostVa::new(0x2000));
+/// let _ = plane.install_page_4k(1, GuestVa::new(0x1000), HostVa::new(0x2000));
 /// ```
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
@@ -208,30 +217,49 @@ impl SoftTlbPlane {
         self.entries[index]
     }
     /// Base pointer to the contiguous `[SoftTlbEntry; SOFT_TLB_ENTRIES]`
-    /// direct-mapped table, shared by x86 and AArch64 inline JIT probes.
+    /// table, shared by x86 and AArch64 inline JIT probes.
     pub const fn entries_ptr(&self) -> *const SoftTlbEntry {
         self.entries.as_ptr()
     }
-    /// Install a direct-mapped 4 KiB page translation (`tag = va_page`,
-    /// `addend = host_page - va_page`) and return its slot index.
+    /// Install a 4 KiB page translation (`tag = va_page`,
+    /// `addend = host_page - va_page`) at `index`.
     ///
     /// Crate-private: external callers populate planes only through
     /// permission-typed [`InlineReadLease`] / [`InlineWriteLease`] handles.
     /// Refuses unaligned `va_page` or a null `host_page` without mutating the
     /// plane, preserving the invariant that every valid entry has bit 0 of
     /// `tag` clear (distinct from [`TLB_TAG_INVALID`]).
-    pub(crate) fn install_page_4k(&mut self, va_page: GuestVa, host_page: HostVa) -> Option<usize> {
+    pub(crate) fn install_page_4k(
+        &mut self,
+        index: usize,
+        va_page: GuestVa,
+        host_page: HostVa,
+    ) -> Option<()> {
         if (va_page.raw() & crate::domains::PAGE_OFFSET_MASK_4K) != 0 || host_page.raw() == 0 {
             return None;
         }
-        let index = SoftTlb::index_for(va_page);
         self.entries[index] = SoftTlbEntry {
             tag: va_page.raw(),
             addend: (host_page.raw() as u64).wrapping_sub(va_page.raw()),
         };
-        Some(index)
+        Some(())
     }
-    /// Invalidate a single direct-mapped slot (no-op if out of range).
+    /// The places of a page that is lent, the first one first.
+    const fn loan_places(va: GuestVa) -> [usize; 2] {
+        let first = SoftTlb::index_for(va) % LOAN_SETS;
+        [first, first | LOAN_SETS]
+    }
+    /// What translated code finds for this address, or [`SoftTlbEntry::INVALID`].
+    fn loan(&self, va: GuestVa) -> SoftTlbEntry {
+        if wrong!(LoansAreSoughtInOnePlace) {
+            return self.entries[SoftTlb::index_for(va)];
+        }
+        let found = Self::loan_places(va).map(|place| self.entries[place]);
+        let of_page =
+            |entry: &SoftTlbEntry| entry.is_valid() && entry.va_page() == page_base_4k(va);
+        found.into_iter().find(of_page).unwrap_or_default()
+    }
+    /// Invalidate a single slot (no-op if out of range).
     pub(crate) fn invalidate_slot(&mut self, index: usize) {
         if let Some(entry) = self.entries.get_mut(index) {
             *entry = SoftTlbEntry::INVALID;
@@ -387,7 +415,7 @@ enum InlineRamPageInner<'m> {
 }
 
 /// Permission-typed 4 KiB pinned host RAM page bound to backing lifetime `'m`,
-/// returned by a guest-memory provider for direct-mapped inline TLB
+/// returned by a guest-memory provider for inline TLB
 /// installation during an active run.
 ///
 /// Safe code cannot fabricate an `InlineRamPage` from a bare `HostVa`: both
@@ -476,7 +504,7 @@ impl<'m> InlineRamPage<'m> {
     }
 }
 
-/// Sealed read-only view of an active [`InlineReadLease`]'s direct-mapped
+/// Sealed read-only view of an active [`InlineReadLease`]'s
 /// [`SoftTlbPlane`].
 ///
 /// Distinct in type from [`WriteTlbView`]: a read view can never be passed as
@@ -505,9 +533,15 @@ impl<'a> ReadTlbView<'a> {
     pub const fn entry(self, index: usize) -> SoftTlbEntry {
         self.0.entry(index)
     }
+
+    /// What translated code finds for this address, or [`SoftTlbEntry::INVALID`].
+    #[must_use]
+    pub fn loan(self, va: GuestVa) -> SoftTlbEntry {
+        self.0.loan(va)
+    }
 }
 
-/// Sealed writable view of an active [`InlineWriteLease`]'s direct-mapped
+/// Sealed writable view of an active [`InlineWriteLease`]'s
 /// [`SoftTlbPlane`].
 #[derive(Clone, Copy, Debug)]
 pub struct WriteTlbView<'a>(&'a SoftTlbPlane);
@@ -521,6 +555,12 @@ impl<'a> WriteTlbView<'a> {
     #[must_use]
     pub const fn entry(self, index: usize) -> SoftTlbEntry {
         self.0.entry(index)
+    }
+
+    /// What translated code finds for this address, or [`SoftTlbEntry::INVALID`].
+    #[must_use]
+    pub fn loan(self, va: GuestVa) -> SoftTlbEntry {
+        self.0.loan(va)
     }
 }
 
@@ -564,9 +604,31 @@ impl InlinePlaneStorage {
         if !matches!(leaf_shift, 12 | 21 | 30) {
             return None;
         }
-        let index = self.plane.install_page_4k(va_page, host_page)?;
-        let old_shift = self.leaf_shifts[index];
-        if old_shift > 12 {
+        let [first, second] = SoftTlbPlane::loan_places(va_page);
+        let (thrown_out, its_shift) = (self.plane.entry(first), self.leaf_shifts[first]);
+        self.plane.install_page_4k(first, va_page, host_page)?;
+        self.occupy(first, leaf_shift);
+        if thrown_out.is_valid()
+            && thrown_out.va_page() != va_page.raw()
+            && !wrong!(LoansHaveOnePlace)
+        {
+            self.plane.entries[second] = thrown_out;
+            let its_shift = if wrong!(MovedLoansAreSmall) {
+                12
+            } else {
+                its_shift
+            };
+            self.occupy(second, its_shift);
+        } else if self.plane.entry(second).tag == va_page.raw() {
+            // An older loan of the same page. Its first place was free again.
+            self.clear_occupied_index(second);
+        }
+        Some(first)
+    }
+
+    /// Keeps the books for an entry that has just come to `index`.
+    fn occupy(&mut self, index: usize, leaf_shift: u8) {
+        if self.leaf_shifts[index] > 12 {
             self.large_page_entries = self.large_page_entries.saturating_sub(1);
         }
         if leaf_shift > 12 {
@@ -579,7 +641,6 @@ impl InlinePlaneStorage {
             self.occupied_bits[word] |= bit;
             self.occupied.push(index as u16);
         }
-        Some(index)
     }
 
     fn clear_occupied_index(&mut self, index: usize) {
@@ -606,11 +667,15 @@ impl InlinePlaneStorage {
     /// or 1 GiB leaf covering `va`), leaving all unrelated slots intact (#4036).
     fn evict_va(&mut self, va: GuestVa, match_kind: VaMatch) -> usize {
         let mut evicted = 0usize;
-        let direct = SoftTlb::index_for(va);
-        let direct_entry = self.plane.entry(direct);
-        if direct_entry.is_valid() && match_kind.covers(direct_entry.va_page(), va.raw(), 12) {
-            self.clear_occupied_index(direct);
-            evicted.up(1);
+        for (nth, place) in SoftTlbPlane::loan_places(va).into_iter().enumerate() {
+            let entry = self.plane.entry(place);
+            if entry.is_valid()
+                && match_kind.covers(entry.va_page(), va.raw(), 12)
+                && !(nth > 0 && wrong!(PageFlushLeavesSecondLoan))
+            {
+                self.clear_occupied_index(place);
+                evicted.up(1);
+            }
         }
         if self.large_page_entries > 0 {
             let mut i = 0usize;
@@ -637,6 +702,9 @@ impl InlinePlaneStorage {
         let count = self.occupied.len();
         for idx in self.occupied.drain(..) {
             let index = usize::from(idx);
+            if index >= LOAN_SETS && wrong!(FlushLeavesSecondLoans) {
+                continue;
+            }
             self.plane.invalidate_slot(index);
             self.leaf_shifts[index] = 0;
             self.occupied_bits[index >> 6] = 0;
@@ -646,7 +714,7 @@ impl InlinePlaneStorage {
     }
 }
 
-/// Pre-allocated backing storage for one direct-mapped inline **read** TLB
+/// Pre-allocated backing storage for one inline **read** TLB
 /// plane with O(occupied) flushing.
 ///
 /// Entries can only be installed through a lifetime-bound [`InlineReadLease`],
@@ -665,13 +733,14 @@ impl InlineReadTlbStorage {
     }
 
     #[must_use]
-    pub fn entry_is_valid(&self, index: usize) -> bool {
-        self.0.entry(index).is_valid()
-    }
-
-    #[must_use]
     pub(crate) fn entry(&self, index: usize) -> SoftTlbEntry {
         self.0.entry(index)
+    }
+
+    /// Whether translated code finds a page for this address.
+    #[must_use]
+    pub fn lends(&self, va: GuestVa) -> bool {
+        self.0.plane.loan(va).is_valid()
     }
 
     pub fn flush(&mut self) -> usize {
@@ -704,7 +773,7 @@ impl Default for InlineReadTlbStorage {
     }
 }
 
-/// Pre-allocated backing storage for one direct-mapped inline **write** TLB
+/// Pre-allocated backing storage for one inline **write** TLB
 /// plane with O(occupied) flushing.
 ///
 /// Entries can only be installed through a lifetime-bound [`InlineWriteLease`],
@@ -732,13 +801,14 @@ impl InlineWriteTlbStorage {
     }
 
     #[must_use]
-    pub fn entry_is_valid(&self, index: usize) -> bool {
-        self.0.entry(index).is_valid()
-    }
-
-    #[must_use]
     pub(crate) fn entry(&self, index: usize) -> SoftTlbEntry {
         self.0.entry(index)
+    }
+
+    /// Whether translated code finds a page for this address.
+    #[must_use]
+    pub fn lends(&self, va: GuestVa) -> bool {
+        self.0.plane.loan(va).is_valid()
     }
 
     pub fn flush(&mut self) -> usize {
@@ -801,6 +871,12 @@ impl<'backing> InlineReadLease<'_, 'backing> {
     #[must_use]
     pub fn entry(&self, index: usize) -> SoftTlbEntry {
         self.storage.entry(index)
+    }
+
+    /// Whether translated code finds a page for this address.
+    #[must_use]
+    pub fn lends(&self, va: GuestVa) -> bool {
+        self.storage.lends(va)
     }
 
     pub fn flush(&mut self) -> usize {
@@ -894,6 +970,12 @@ impl<'backing> InlineWriteLease<'_, 'backing> {
     #[must_use]
     pub fn entry(&self, index: usize) -> SoftTlbEntry {
         self.storage.entry(index)
+    }
+
+    /// Whether translated code finds a page for this address.
+    #[must_use]
+    pub fn lends(&self, va: GuestVa) -> bool {
+        self.storage.lends(va)
     }
 
     pub fn flush(&mut self) -> usize {
@@ -1793,11 +1875,11 @@ mod layout_pin_tests {
         let mut plane = SoftTlbPlane::new();
         // Negative witnesses: unaligned guest VA or null host page must be refused.
         assert_eq!(
-            plane.install_page_4k(GuestVa::new(0x1001), host_at(0)),
+            plane.install_page_4k(1, GuestVa::new(0x1001), host_at(0)),
             None
         );
         assert_eq!(
-            plane.install_page_4k(GuestVa::new(0x1000), HostVa::new(0)),
+            plane.install_page_4k(1, GuestVa::new(0x1000), HostVa::new(0)),
             None
         );
         assert!(
@@ -1813,8 +1895,9 @@ mod layout_pin_tests {
             (0x0000_0060_0017_4000u64, 0x20000u64, 0x080u64),
         ] {
             let host_page = host_at(host_off);
-            let idx = plane
-                .install_page_4k(GuestVa::new(va_page), host_page)
+            let idx = SoftTlb::index_for(GuestVa::new(va_page));
+            plane
+                .install_page_4k(idx, GuestVa::new(va_page), host_page)
                 .expect("aligned page must install");
             let entry = plane.entry(idx);
             assert!(entry.is_valid());
@@ -1891,7 +1974,7 @@ mod layout_pin_tests {
             "InlineReadLease::drop must flush populated read plane"
         );
         assert!(
-            !read_storage.entry_is_valid(SoftTlb::index_for(ro_va)),
+            !read_storage.lends(ro_va),
             "InlineReadLease::drop must invalidate read plane slot"
         );
         assert!(
@@ -1899,7 +1982,7 @@ mod layout_pin_tests {
             "InlineWriteLease::drop must flush populated write plane"
         );
         assert!(
-            !write_storage.entry_is_valid(SoftTlb::index_for(rw_va)),
+            !write_storage.lends(rw_va),
             "InlineWriteLease::drop must invalidate write plane slot"
         );
     }
@@ -2244,6 +2327,46 @@ mod layout_pin_tests {
 
         // Evicting last remaining entry leaves lease empty.
         assert_eq!(lease.evict_va(va_keep, VaMatch::Low56), 1);
+        assert!(lease.is_empty());
+    }
+
+    /// Three pages have the same two places, so the one that has been there longest goes. A page never has both.
+    #[test]
+    fn a_lent_page_has_one_of_two_places() {
+        let buf = [0u8; PAGE_SIZE_4K_USIZE];
+        let page = |nth: usize| GuestVa::new((1 << 30) + ((nth * LOAN_SETS) << 12) as u64);
+        let mut storage = InlineReadTlbStorage::new();
+        let mut lease = storage.lease();
+        let lend = |lease: &mut InlineReadLease<'_, '_>, nth, shift| {
+            // SAFETY: `buf` outlives `lease`.
+            let loan = unsafe { InlineRamPage::from_pinned_read_only(NonNull::from(&buf)) };
+            let place = lease.install_pinned_with_leaf_shift(page(nth), loan, shift);
+            assert!(place.is_some());
+        };
+        let lent = |lease: &InlineReadLease<'_, '_>| [0, 1, 2].map(|nth| lease.lends(page(nth)));
+        for nth in [0, 1, 1] {
+            lend(&mut lease, nth, 12);
+        }
+        assert_eq!(lent(&lease), [true, true, false]);
+        lend(&mut lease, 2, 12);
+        assert_eq!(lent(&lease), [false, true, true]);
+        // Page 1 is in the second place, and gets the first one, which is free.
+        assert_eq!(lease.evict_va(page(2), VaMatch::Low56), 1);
+        lend(&mut lease, 1, 12);
+        assert_eq!(lease.evict_va(page(1), VaMatch::Low56), 1);
+        assert!(lease.is_empty());
+        // Two addresses of one page, but for the byte that a program may use for itself.
+        let tagged = GuestVa::new(page(0).raw() | 0xab << 56);
+        lend(&mut lease, 0, 12);
+        // SAFETY: as above.
+        let loan = unsafe { InlineRamPage::from_pinned_read_only(NonNull::from(&buf)) };
+        assert!(lease.install_pinned_4k(tagged, loan).is_some());
+        assert_eq!(lease.evict_va(page(0), VaMatch::Low56), 2);
+        // And two pieces of one large page.
+        lend(&mut lease, 0, 30);
+        lend(&mut lease, 1, 30);
+        let gone = lease.evict_va(page(3), VaMatch::Low56);
+        assert_eq!(gone, 2, "a piece of a large page is still lent");
         assert!(lease.is_empty());
     }
 }

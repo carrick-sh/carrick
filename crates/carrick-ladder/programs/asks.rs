@@ -18,6 +18,10 @@
 //! | `vector` | writes each entry of the auxiliary vector as if two calls had answered its key and its value, and then 0 |
 //! | `named:K` | writes the string that the entry with key K points to, and a newline |
 //! | `features` | writes EDX of CPUID's function 1 as if a call had answered it, on x86-64 |
+//! | `id:N` | reads the ID register with number N, below c100, and writes it as if a call had answered it, on arm64 |
+//! | `id-nowhere:N` | the same into register 31, which is none, and writes 0 if that didn't end up in x0 |
+//! | `id-write:N` | writes 0 to it |
+//! | `uses:N` | does something with feature N, in the order of `use_feature`, and writes what came of it, on arm64 |
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
 //! | `fs:X`, `gs:X` | writes the 8 bytes at X behind where that segment begins, on x86-64 |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
@@ -48,6 +52,190 @@ core::arch::global_asm!(
     "bl {main}",
     main = sym main,
 );
+
+// Three instructions for each ID register: read it, write to it, and read it into nothing. The assembler wants their numbers
+// at build time. The first two use x0.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".balign 4",
+    "ids:",
+    ".set n, 0",
+    ".rept 0x100",
+    ".inst 0xd5380000 | n << 5",
+    "ret",
+    ".inst 0xd5180000 | n << 5",
+    "ret",
+    ".inst 0xd538001f | n << 5",
+    "ret",
+    // The first 128 have 0 for the second of their five numbers, and the others 1.
+    ".if n == 0x7f",
+    ".set n, 0x7ff",
+    ".endif",
+    ".set n, n + 1",
+    ".endr",
+);
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" {
+    static ids: u8;
+}
+/// Which of the three.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+enum Id {
+    Read,
+    Write,
+    Nowhere,
+}
+/// Runs it with 0 in x0, and gives back what is there then.
+#[cfg(target_arch = "aarch64")]
+fn id(which: Id, number: u64) -> u64 {
+    let place = match number {
+        0xc000..0xc080 => number - 0xc000,
+        0xc800..0xc880 => number - 0xc800 + 0x80,
+        _ => exit(2),
+    };
+    let at = (&raw const ids).wrapping_add(place as usize * 24 + which as usize * 8);
+    let value;
+    // SAFETY: two instructions, and they change nothing else.
+    unsafe { asm!("blr {}", in(reg) at, inout("x0") 0u64 => value, out("x30") _) }
+    value
+}
+/// What comes of an instruction that only a CPU with this feature has. Each has the same operands on every CPU.
+#[cfg(target_arch = "aarch64")]
+fn use_feature(which: u64) -> [u64; 2] {
+    /// Two words that change together have to be aligned like this.
+    #[repr(align(16))]
+    struct Pair([u64; 2]);
+    let mut there = Pair([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
+    let (at, given) = (
+        &raw mut there,
+        [0x1111_2222_3333_4444_u64, 0x5555_6666_7777_8888],
+    );
+    // SAFETY: they use only `there`, `given`, and registers that they name.
+    unsafe {
+        match which {
+            // A sum of two floating-point numbers: 1.5 + 2.25.
+            0 => {
+                asm!(".arch_extension fp", "fmov d0, #1.5", "fmov d1, #2.25", "fadd d0, d0, d1", "str d0, [{}]",
+                in(reg) at, out("v0") _, out("v1") _)
+            }
+            // Two sums at once.
+            1 => {
+                asm!(".arch_extension simd", "ldr q0, [{0}]", "ldr q1, [{1}]", "add v0.2d, v0.2d, v1.2d", "str q0, [{0}]",
+                in(reg) at, in(reg) &given, out("v0") _, out("v1") _)
+            }
+            2 => {
+                asm!(".arch_extension crc", "crc32x {1:w}, {1:w}, {2}", "crc32cx {2:w}, {1:w}, {2}", "stp {1}, {2}, [{0}]",
+                in(reg) at, inout(reg) 0xffff_ffffu64 => _, inout(reg) given[0] => _)
+            }
+            // It adds, then it swaps both words if they are what they should be.
+            3 => {
+                asm!(".arch_extension lse", "ldaddal {two}, {was}, [{at}]", "add x2, {was}, {two}", "ldr x3, [{at}, #8]",
+                "caspal x2, x3, x4, x5, [{at}]", at = in(reg) at, two = in(reg) 2u64, was = out(reg) _,
+                inout("x2") 0u64 => _, inout("x3") 0u64 => _, in("x4") given[0], in("x5") given[1])
+            }
+            // The first round of AES in FIPS 197, appendix B: its text, its key, and what is there after MixColumns.
+            4 => {
+                let text = [0x8d30_5a88_a8f6_4332_u64, 0x3407_37e0_a298_3131];
+                let key = [0xa6d2_ae28_1615_7e2b_u64, 0x3c4f_cf09_8815_f7ab];
+                asm!(".arch_extension aes", "ldr q0, [{}]", "ldr q1, [{}]", "aese v0.16b, v1.16b", "aesmc v0.16b, v0.16b",
+                "str q0, [{}]", in(reg) &text, in(reg) &key, in(reg) at, out("v0") _, out("v1") _)
+            }
+            // A product without carries, of 64 bits by 64.
+            5 => {
+                asm!(".arch_extension aes", "ldr d0, [{0}]", "ldr d1, [{1}]", "pmull v0.1q, v0.1d, v1.1d", "str q0, [{0}]",
+                in(reg) at, in(reg) &given, out("v0") _, out("v1") _)
+            }
+            6 => there.0 = digest::sha1(),
+            7 => there.0 = digest::sha256(),
+            _ => exit(2),
+        }
+    }
+    there.0
+}
+/// The first 16 bytes of a checksum of "abc", the first example for each in FIPS 180-4.
+#[cfg(target_arch = "aarch64")]
+mod digest {
+    use core::arch::aarch64::*;
+
+    /// The one block, as words: the text, a one, and how many bits the text has.
+    const BLOCK: [[u32; 4]; 4] = [[0x6162_6380, 0, 0, 0], [0; 4], [0; 4], [0, 0, 0, 24]];
+
+    /// Two numbers whose bytes are those of the checksum, in order.
+    ///
+    /// # Safety
+    /// None: it's a CPU of ours.
+    #[target_feature(enable = "neon")]
+    unsafe fn front(state: uint32x4_t) -> [u64; 2] {
+        let words = vreinterpretq_u64_u32(vrev64q_u32(state));
+        [vgetq_lane_u64::<0>(words), vgetq_lane_u64::<1>(words)]
+    }
+    /// # Safety
+    /// The CPU has FEAT_SHA1.
+    #[target_feature(enable = "neon,sha2")]
+    pub unsafe fn sha1() -> [u64; 2] {
+        let start = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        let [mut m0, mut m1, mut m2, mut m3] =
+            BLOCK.map(|four| unsafe { vld1q_u32(four.as_ptr()) });
+        let begin = unsafe { vld1q_u32(start.as_ptr()) };
+        let (mut state, mut e) = (begin, 0xc3d2_e1f0);
+        for round in 0..20 {
+            let k = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6][round / 5];
+            let now = vaddq_u32(m0, vdupq_n_u32(k));
+            let next = vsha1h_u32(vgetq_lane_u32::<0>(state));
+            state = match round / 5 {
+                0 => vsha1cq_u32(state, e, now),
+                2 => vsha1mq_u32(state, e, now),
+                _ => vsha1pq_u32(state, e, now),
+            };
+            e = next;
+            let new = vsha1su1q_u32(vsha1su0q_u32(m0, m1, m2), m3);
+            (m0, m1, m2, m3) = (m1, m2, m3, new);
+        }
+        unsafe { front(vaddq_u32(state, begin)) }
+    }
+    /// # Safety
+    /// The CPU has FEAT_SHA256.
+    #[target_feature(enable = "neon,sha2")]
+    pub unsafe fn sha256() -> [u64; 2] {
+        let start = [
+            [0x6a09_e667_u32, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a],
+            [0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19],
+        ];
+        let [mut m0, mut m1, mut m2, mut m3] =
+            BLOCK.map(|four| unsafe { vld1q_u32(four.as_ptr()) });
+        let [begin, mut efgh] = start.map(|four| unsafe { vld1q_u32(four.as_ptr()) });
+        let mut abcd = begin;
+        for k in &K {
+            let now = vaddq_u32(m0, unsafe { vld1q_u32(k.as_ptr()) });
+            let new = vsha256hq_u32(abcd, efgh, now);
+            efgh = vsha256h2q_u32(efgh, abcd, now);
+            abcd = new;
+            let new = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            (m0, m1, m2, m3) = (m1, m2, m3, new);
+        }
+        unsafe { front(vaddq_u32(abcd, begin)) }
+    }
+    /// FIPS 180-4, 4.2.2.
+    const K: [[u32; 4]; 16] = [
+        [0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5],
+        [0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5],
+        [0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3],
+        [0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174],
+        [0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc],
+        [0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da],
+        [0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7],
+        [0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967],
+        [0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13],
+        [0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85],
+        [0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3],
+        [0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070],
+        [0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5],
+        [0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3],
+        [0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208],
+        [0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2],
+    ];
+}
 
 #[cfg(target_arch = "x86_64")]
 const WRITE: u64 = 1;
@@ -317,6 +505,14 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64, row: &mut Row) {
             b"named" => line(CStr::from_ptr(entry(env, x) as *const _)),
             #[cfg(target_arch = "x86_64")]
             b"features" => say(core::arch::x86_64::__cpuid(1).edx.into()),
+            #[cfg(target_arch = "aarch64")]
+            b"id" => say(id(Id::Read, x)),
+            #[cfg(target_arch = "aarch64")]
+            b"id-nowhere" => say(id(Id::Nowhere, x)),
+            #[cfg(target_arch = "aarch64")]
+            b"id-write" => _ = id(Id::Write, x),
+            #[cfg(target_arch = "aarch64")]
+            b"uses" => use_feature(x).into_iter().for_each(say),
             #[cfg(target_arch = "x86_64")]
             b"read" => asm!("mov al, [{}]", in(reg) x, out("al") _),
             #[cfg(target_arch = "x86_64")]

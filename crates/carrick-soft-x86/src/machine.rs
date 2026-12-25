@@ -333,6 +333,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                 exit: None,
             });
         }
+        self.machine.cpu.context().whole()?;
         let _ = self.machine.cpu.poll_apic_timer();
 
         let ctx = self.machine.cpu.context();
@@ -399,6 +400,8 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                     .cpu
                     .step_block_in_run_polled(&mut self.machine.mem, fuel)
             };
+            // Before the clock hears of this block. Perhaps it was the clock that panicked.
+            self.machine.cpu.context().whole()?;
             // The blocks this entry ran: its first, and those it chained to
             // inside translated code, which the CPU already added to the
             // vCPU's retired total (before any counter read of the launch).
@@ -486,9 +489,16 @@ impl ChainedLaunch {
 
 impl<M: SoftMmuMemory> Drop for RunningMachine<'_, M> {
     fn drop(&mut self) {
-        // A vCPU that is not in its block loop holds no blocks back.
-        self.machine.cpu.context().msrs().publish_blocks();
-        self.machine.cpu.park_seat();
+        let cpu = &mut self.machine.cpu;
+        // First of all, so that nobody waits for this CPU if the clock panics.
+        cpu.park_seat();
+        // A vCPU that is not in its block loop holds no blocks back. If something has panicked, that may have been the clock.
+        // Then nobody asks it again: a second panic would hide the first, or end the process. A CPU that goes on tells it
+        // the next time.
+        let gone = cpu.context().broken.is_some() && !wrong!(BrokenCpuAsksTheTime);
+        if !gone && !std::thread::panicking() {
+            cpu.context().msrs().publish_blocks();
+        }
     }
 }
 

@@ -35,6 +35,23 @@ carrick_wire::mistakes! {
     /// Another register stands in for R14 in translated code. The engine takes the byte of a third one.
     ByteOfAnotherRegister => ["carrick-soft-x86 a_byte_of_a_register_that_the_engine_needs"
         says "it isn't what the CPU does"] only_on "x86_64";
+    /// A panic in a helper goes on into translated code, which nobody can unwind.
+    PanicsGoThrough => [
+        "carrick-soft-x86 a_panic_while_it_looks_for_memory" says "the process ended with its CPU",
+        "carrick-soft-x86 a_panic_while_it_stores_a_copy" says "the process ended with its CPU",
+        "carrick-soft-x86 a_panic_in_an_instruction_of_our_own" says "the process ended with its CPU"] only_on "x86_64";
+    /// Whoever stores into a page of code says so, and others wait for the end. If the store panics, nobody says that it's over.
+    PanicLeavesTheMark => [
+        "carrick-soft-x86 a_panic_in_a_store_into_code" says "another CPU doesn't get on",
+        "carrick-soft-x86 a_panic_between_two_blocks" says "another CPU doesn't get on"] only_on "x86_64";
+    /// A CPU that is broken still counts as in. Whoever has to be alone waits for it.
+    BrokenCpuStaysIn => ["carrick-soft-x86 a_panic_while_it_looks_for_memory"
+        says "another CPU doesn't get on"] only_on "x86_64";
+    /// Its session tells the clock how many blocks have run. If the clock is what panicked, it does so again.
+    BrokenCpuAsksTheTime => ["carrick-soft-x86 a_panic_while_it_looks_for_memory"
+        says "it asked the time again"] only_on "x86_64";
+    /// The helper that stores a copy panics, and its block goes on with the next instruction.
+    BlockGoesOnAfterACopy => ["carrick-soft-x86 a_panic_while_it_stores_a_copy" says "the block went on"] only_on "x86_64";
     /// `MOVSXD` to 16 bits reads four bytes. Only two of them have been checked.
     MovsxdReadsFour => ["carrick-soft-x86 movsxd_to_16_bits_reads_two_bytes"
         says "it doesn't read two bytes"] only_on "x86_64";

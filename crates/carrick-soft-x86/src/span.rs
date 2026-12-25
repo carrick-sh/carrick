@@ -10,6 +10,7 @@ use crate::{
     mmu::{SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_SIZE},
 };
 use carrick_soft::{AuthenticatedGpa, Checked, Way};
+use carrick_wire::wrong;
 
 /// What is behind an address of the guest.
 #[derive(Clone, Copy, Debug)]
@@ -162,16 +163,28 @@ pub(crate) fn string(
     true
 }
 
-/// Stores into frames that may hold code.
+/// Stores into frames that may hold code. Another CPU may be waiting until that is done, or until `store` has panicked.
 fn changing(
     ctx: &mut SoftCpuContext,
     code: [Option<AuthenticatedGpa>; 2],
     store: impl FnOnce(&mut SoftCpuContext),
 ) {
-    let token = (code.iter().any(Option::is_some)).then(|| ctx.seat.code().change(code));
-    store(ctx);
-    if let Some(token) = token {
-        ctx.seat.changed(token);
+    if code.iter().any(Option::is_some) {
+        let mark = ctx.seat.code().change(code);
+        if wrong!(PanicLeavesTheMark) {
+            store(ctx);
+            return ctx.seat.changed(mark);
+        }
+        ctx.changing = Some(mark);
+    }
+    let marked = Marked(ctx);
+    store(marked.0);
+}
+/// Takes the mark away again, whatever happens.
+struct Marked<'c>(&'c mut SoftCpuContext);
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        self.0.changed();
     }
 }
 

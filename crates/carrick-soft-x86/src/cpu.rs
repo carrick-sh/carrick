@@ -945,6 +945,7 @@ impl SoftCpu {
         poll_timer: bool,
         fuel: u64,
     ) -> Result<SoftCpuExit, EmitError> {
+        self.ctx.whole()?;
         self.dispatches.up(1);
         self.chained_blocks = 0;
         let chain_site = self.chain_site.take();
@@ -1480,6 +1481,7 @@ impl Engine<'_> {
                 gateway,
             )
         };
+        self.ctx.whole()?;
         Ok(Launched::Left(raw_exit))
     }
 
