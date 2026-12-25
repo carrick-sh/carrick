@@ -167,6 +167,11 @@ impl<S: Sys> Stream<S> {
         };
         let Channel { requests, id, .. } = &*self.channel;
         let late = gate.with(at, |flow, _| {
+            if matches!(copied, Err(AccessError::NoMemory)) && wrong!(TheKernelHangs) {
+                loop {
+                    spin_loop()
+                }
+            }
             flow.wrote(n);
             if wrong!(CountsOutsideTheLock) {
                 return Some(flow.written());
@@ -330,6 +335,9 @@ impl<S: Sys> Stream<S> {
             // A pipe's page comes out whole or not at all.
             n -= n % PAGE
         }
+        if matches!(copied, Err(AccessError::NoMemory)) && wrong!(NoMemoryCountsTheRest) {
+            n = before.min(there.iter().map(|span| index(span.len.into())).sum())
+        }
         if wrong!(AKilledCopyKeepsTheTurn) {
             me.word().alive().map_err(Ended::Killed)?
         }
@@ -374,8 +382,23 @@ impl<S: Sys> Stream<S> {
         self.channel.gate.with(at, |flow, _| {
             let inbox = &mut flow.incoming_mut().inbox;
             let found = inbox.found();
-            if found == Found::Nothing && !wrong!(ALookAsksForNothing) {
+            let wants = found == Found::Nothing || wrong!(ALookAsksForMore);
+            if wants && !wrong!(ALookAsksForNothing) {
                 inbox.want()
+            }
+            found
+        })
+    }
+    /// The same for somebody to whom it matters how many there are. They may ask until a whole message is there, and read nothing before
+    /// that. So the host hears each time that somebody wants more. A look for any bytes doesn't do that: it would fetch some that maybe
+    /// nobody wants.
+    pub fn count_bytes<H: Level>(&self, at: &mut At<'_, H>) -> Found {
+        self.channel.gate.with(at, |flow, _| {
+            let inbox = &mut flow.incoming_mut().inbox;
+            let found = inbox.found();
+            let wants = found == Found::Nothing || !wrong!(OneByteIsEnoughToCount);
+            if wants && !wrong!(ALookAsksForNothing) {
+                inbox.want_more()
             }
             found
         })

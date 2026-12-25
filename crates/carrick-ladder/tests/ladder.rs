@@ -15,7 +15,9 @@ use carrick_ladder::{
     times::not_timed_yet,
 };
 use carrick_linux::{Feature, Features};
-use carrick_linux_abi::{Call, CloneFlags, FileCommand, FromAnyArg, FromArg, aarch64, x86_64};
+use carrick_linux_abi::{
+    Call, CloneFlags, Control, FileCommand, FromAnyArg, FromArg, aarch64, x86_64,
+};
 use carrick_wire::{Count, How, Out};
 use std::{
     env,
@@ -571,7 +573,18 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Chdir
         | Call::Getcwd
         | Call::Readlink
-        | Call::Readlinkat => true,
+        | Call::Readlinkat
+        | Call::Stat
+        | Call::Lstat
+        | Call::Newfstatat
+        | Call::Statx
+        | Call::Access
+        | Call::Faccessat
+        | Call::Faccessat2 => true,
+        // Whether it has a terminal changes nothing, and whether 2 can wait does.
+        Call::Ioctl => Control::from_arg(second.into()).is_some(),
+        // None of its descriptors is a folder.
+        Call::Getdents64 | Call::Fadvise64 => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
@@ -600,20 +613,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // is a place to write to. It passes three.
         Call::Umask | Call::Prctl | Call::SetRobustList | Call::Prlimit64 => false,
         // Nobody has written these.
-        Call::Rseq
-        | Call::Stat
-        | Call::Lstat
-        | Call::Newfstatat
-        | Call::Statx
-        | Call::Access
-        | Call::Faccessat
-        | Call::Faccessat2
-        | Call::Getdents64
-        | Call::Fadvise64
-        | Call::Ioctl
-        | Call::Mremap
-        | Call::Madvise
-        | Call::Unknown(_) => false,
+        Call::Rseq | Call::Mremap | Call::Madvise | Call::Unknown(_) => false,
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before

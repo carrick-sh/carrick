@@ -26,7 +26,9 @@ carrick_wire::mistakes! {
     /// A path begins only at a folder that was opened with `O_PATH`.
     OnlyAPlaceIsAFolder => ["carrick-guest-linux open::tests::the_first_mistake_wins" says "begin in a folder"];
     /// Root runs what nobody may run.
-    RootNeedsNoX => ["carrick-guest-linux paths::tests::root_may" says "root wants 1"];
+    RootNeedsNoX => [
+        "carrick-guest-linux paths::tests::root_may" says "root wants 1",
+        "carrick-guest-linux attributes::tests::linux_said_who_may_what" says "/file"];
     /// `getcwd` climbs all the way up before it says that this is too long.
     GetcwdLooksAtTheEnd => ["carrick-guest-linux paths::tests::getcwd_stops_climbing" says "folders"];
 }

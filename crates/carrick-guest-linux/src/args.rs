@@ -209,6 +209,40 @@ impl Argument<2> for RoomForALink {
         Ok(RoomForALink { at, len })
     }
 }
+/// Where getdents64(2) puts its names. Whether anything is there is asked for each of them alone, so a bad address is no mistake if
+/// there is no name left, and none if there is no room. Its length is an `int`, and less than 0 is room for nothing.
+pub struct RoomForNames {
+    /// Bare: an address as the program passed it.
+    at: u64,
+    /// Bare: a count of bytes.
+    len: u32,
+}
+impl RoomForNames {
+    /// Bare: a count of bytes. No answer can be longer than this.
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "that there is room for nothing is no question of its own"
+    )]
+    pub fn len(&self) -> usize {
+        if self.len.cast_signed() < 0 && !wrong!(RoomForLessThanNothing) {
+            return 0;
+        }
+        (self.len as usize).min(ByteCount::MAX)
+    }
+    /// So many bytes of it, behind the first `done`.
+    ///
+    /// Bare: two counts of bytes.
+    pub(crate) fn part(&self, done: usize, len: usize) -> Result<UserRange, Errno> {
+        let at = self.at.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+        Arg(at).range(len as u64)
+    }
+}
+impl Argument<2> for RoomForNames {
+    type Read = RoomForNames;
+    fn read([at, len]: [Arg; 2]) -> RoomForNames {
+        at.room_for_names(len)
+    }
+}
 /// Where the list of `readv` and `writev` is: [`Arg::pieces`].
 pub enum PieceList {}
 impl Argument<2> for PieceList {
@@ -343,6 +377,11 @@ impl Text {
         Transfer::new(space, from).get(at, me, &Racy::of(into))?;
         self.at = here.checked_add(most as u64).and_then(UserVa::new);
         Ok(into)
+    }
+    /// `None` for a null pointer, if a call takes that for no string at all.
+    pub(crate) fn unless_null(self) -> Option<Text> {
+        let is_null = self.at.is_some_and(|at| at.get() == 0);
+        (!is_null).then_some(self)
     }
 }
 impl Argument<1> for Text {
@@ -726,6 +765,11 @@ impl Arg {
             len.0.min(ByteCount::MAX as u64)
         };
         self.range(most)
+    }
+    /// What getdents64(2) is given.
+    pub fn room_for_names(self, len: Arg) -> RoomForNames {
+        let (at, len) = (self.0, low_half(len.0));
+        RoomForNames { at, len }
     }
     /// Where a record is. A null pointer is a bad address like any other, but nobody knows that before the copy.
     pub fn place<T: Record>(self) -> Place<T> {

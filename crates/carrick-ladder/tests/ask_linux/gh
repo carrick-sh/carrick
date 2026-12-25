@@ -14,6 +14,14 @@ case "$*" in
     *) echo https://github.com/carrick-sh/carrick/actions/runs/777 ;;
     esac
     ;;
+*"/workflows/ask-linux.yml/runs?"*)
+    echo x >>"$ROOM/searched"
+    # Its run begins a moment later.
+    case "${SAYS-} $(wc -l <"$ROOM/searched" | tr -d ' ')" in
+    "nobody asked "* | *" 1") ;;
+    *) echo 777 ;;
+    esac
+    ;;
 */runs/777/jobs*) printf '1 completed ask (ubuntu-24.04)\n2 completed ask (ubuntu-24.04-arm)\n' ;;
 */jobs/1/logs) echo "the log of x86-64" ;;
 */jobs/2/logs) echo "the log of arm64" ;;
