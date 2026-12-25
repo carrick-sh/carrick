@@ -144,10 +144,9 @@ fn is_too_much<S: Sys>(pages: Pages) -> bool {
 pub(crate) fn goes_to_a_child<S: Sys>(part: &Part) -> Goes {
     let kept = Kept::of(part);
     let goes_too = !kept.stays_here || wrong!(AChildGetsWhatStays);
-    let is_promised = kept.promise == Promise::Given
-        && (goes_too || wrong!(WhatStaysIsPromisedToo))
-        && !wrong!(AForkPromisesNothing);
-    if is_promised && is_too_much::<S>(part.range.pages) {
+    let asks_for_it = goes_too || wrong!(WhatStaysIsPromisedToo);
+    let is_promised = kept.promise == Promise::Given && !wrong!(AForkPromisesNothing);
+    if asks_for_it && is_promised && is_too_much::<S>(part.range.pages) {
         Goes::IsTooMuch
     } else if goes_too {
         Goes::Along
