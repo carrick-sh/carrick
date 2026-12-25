@@ -796,11 +796,17 @@ impl Linux {
     /// `docker run` with this program, for what Docker does before a program runs. All else goes through [`Linux::run`], which has a limit from
     /// the moment that there is a container, and nothing of Docker's own.
     pub fn docker_run(&self, options: &[&str], command: &str) -> io::Result<RunDigest> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Relaxed);
+        let name = format!("carrick-ladder-first-{}-{number}", process::id());
         let mut run = Command::new("docker");
-        run.args(["run", "--rm", "--network=none", "--read-only"])
+        run.args(["run", "--network=none", "--read-only", "--name", &name])
             .args(options)
             .args([&self.image, command]);
-        watch(run, DOCKER_TIMEOUT, Input::Nothing)
+        let run = watch(run, DOCKER_TIMEOUT, Input::Nothing);
+        // Also if it still runs. With `--force` it's no mistake if there is none.
+        docker(Command::new("docker").args(["rm", "--force", &name]))?;
+        run
     }
     /// The whole image as one archive, put together by Docker. It also has the empty files and folders that Docker mounts something over.
     pub fn export(&self, to: &Path) -> io::Result<()> {
@@ -975,7 +981,7 @@ const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
 pub fn unpacks() -> io::Result<Unpacks> {
     let about = "{{.ServerVersion}} {{.Driver}} {{.DriverStatus}}";
     let about = docker(Command::new("docker").args(["info", "--format", about]))?;
-    eprintln!("Docker {about}");
+    say_now(&format!("Docker {about}"));
     let has = |what| about.contains(" overlay2 ") && about.contains(what);
     if has("[Native Overlay Diff true]") {
         Ok(Unpacks::Alone)

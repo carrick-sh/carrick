@@ -12,9 +12,9 @@
 | *(traced)* | I ran the programs on real Linux with `strace`. x86-64, Linux 7.0.14 |
 | *(asked)* | I asked the same Linux with a small program of my own |
 | *(inferred)* | I concluded it, and nobody has tried it |
-| *(record: NAME)* | 3.0 has asked, on 6.12 for x86-64 and on 7.0 for arm64. The answer is in the record with this name, in `native/recorded-only`, and a test asks Linux again in every run |
+| *(record: NAME)* | 3.0 has asked. The answer is in the record with this name, in `native/recorded-only`, and the record says which Linux it was. For x86-64, `advice`, `moves`, `forks_like_glibc`, `sigaltstack-exec` and most of the official images' are from 6.12, and the others from 7.0, as all are for arm64. A test asks GitHub's Linux, which is 7.0, again in every run, but not about the official images |
 
-Everything that was traced or asked comes from **7.0.14 on x86-64 only**. Carrick answers like 6.12 where they differ, and I couldn't ask 6.12, nor any arm64 machine. So 3.0 has asked both again, and its records decide. **I built nothing, so no signature here has been compiled.** That is what 3.1 is for.
+Everything that was traced or asked comes from **7.0.14 on x86-64 only**. Carrick answers like 6.12 where they differ, and I couldn't ask 6.12, nor any arm64 machine. So 3.0 has asked both again, and its records decide. The programs about files said the same on 6.12 on x86-64 at that time. Since then they ask more, and their records are from 7.0. **I built nothing, so no signature here has been compiled.** That is what 3.1 is for.
 
 ## 1. What will work
 
@@ -736,7 +736,7 @@ pub(crate) struct Position(u64);
 - **`chdir`, `getcwd`.** The working folder is a node. `getcwd` goes up by `parent` and `called` to the process's root, and writes from the end of its buffer to the front. It returns the length with the zero. Too small a buffer is ERANGE *(asked)*.
 - **`readlink`, `readlinkat`** cut without a word. A size of 0 is EINVAL, before anybody looks at the path.
 
-*Tests:* `walk` against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. Then real Linux with the same tree, by `paths`. `forty_links`, `a_walk_is_killed`, `two_processes_share_a_position`, also with reads of 3 MiB, `a_long_read_is_killed`, `emfile_touches_nothing`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `FortyOneLinks`, `AnEmptyPathIsTheFolder`, `ReadersHaveTheirOwnPosition`, `ALongReadGoesOnAnyway`, `PreadMovesThePosition`, `RootNeedsNoX`.
+*Tests:* `walk` against a second, simple one over a map, for all paths of up to five parts from nine names, on the host. It has links to files, folders, nothing, itself and the root. Then real Linux with the same tree, by `paths`. `forty_links`, `a_walk_is_killed`, `two_processes_share_a_position`, also with reads of 3 MiB, `a_long_read_is_killed`, `emfile_touches_nothing`. *Planted:* `DotsLeaveTheRoot`, `AnAbsoluteLinkLeaves`, `DotsGoBackInTheText`, `ASlashIsForgotten`, `FortyOneLinks`, `AnEmptyPathIsTheFolder`, `ReadersHaveTheirOwnPosition`, `ALongReadGoesOnAnyway`, `PreadMovesThePosition`, `RootNeedsNoX`, `OpenatForgetsCloexec` *(noticed by `paths`)*, `AShortReadWipesTheRest` *(`readfile`)*.
 
 *Leaves out:* `openat2`, `chroot`, `fchdir` (slice 6), mounts, `/proc`. A file's `readv` and `mmap` work as `read` does, and `mmap` is 3.4's.
 
@@ -853,14 +853,14 @@ One function makes a `FileInfo` from an `Attr`, and `stat`, `lstat`, `fstat`, `n
 | mode, user, group | from the image | |
 
 - **`statx`** fills what `STATX_BASIC_STATS` names, and leaves out when the file was made. Its mask says so, which statx(2) allows. The mistakes *(asked)*: the reserved bit of the mask, and both sync flags together, are EINVAL.
-- **`newfstatat`** *(asked)*: an unknown flag is EINVAL before the path. An empty path is ENOENT without `AT_EMPTY_PATH`, and with it the descriptor itself. A null pointer with `AT_EMPTY_PATH` works for a descriptor. For `AT_FDCWD` it works on 7.0, and 6.12 says EFAULT, so no record can have it. For `statx` both work on 6.12 *(record: `whatfiles`)*.
+- **`newfstatat`** *(asked)*: an unknown flag is EINVAL before the path. An empty path is ENOENT without `AT_EMPTY_PATH`, and with it the descriptor itself. A null pointer with `AT_EMPTY_PATH` works for a descriptor. For `AT_FDCWD` it works on 7.0, and 6.12 says EFAULT, so no record can have it. For `statx` both work, on 6.12 and on 7.0 *(record: `whatfiles`)*.
 - **`access`, `faccessat`, `faccessat2`** *(asked)*: `W_OK` on a read-only root is EROFS. Root may read anything, but `X_OK` wants at least one `x`, or it's EACCES, and that comes before EROFS if both are asked.
 - **`getdents64`** *(asked)*: `.` and `..` come first, and `..` of the root is the root. Each record is a multiple of 8 bytes. If not even one fits, it's EINVAL. A file is ENOTDIR, and a bad buffer EFAULT. `lseek` to 0 begins again, and to an earlier `d_off` goes on from there.
 - **`getdents64` writes one record at a time,** straight from where the name lies. If the program's buffer has a hole after the first record, it answers how much went in, and the next call goes on with the second *(record: `whatfiles-lists`)*.
 - **`ioctl`** *(asked)*: `TCGETS` and `TIOCGWINSZ` are ENOTTY on all that we have. `FIOCLEX`, `FIONCLEX`, `FIONBIO` and `FIONREAD` work, the last for files and pipes. Unknown ones are ENOTTY too, and aren't counted, because that is Linux's answer.
 - **`fadvise64`** *(asked)*: ESPIPE for a pipe, before the advice is looked at. An unknown advice is EINVAL, and so is a negative length. Otherwise 0, and it does nothing.
 
-*Tests:* `stat` in its five forms agrees with itself, for each file of the `yardstick` image. `a_list_with_each_size_of_buffer` finds each name once. *Planted:* `AHardLinkHasItsOwnNumber`, `ALinkIsItsTarget`, `AListForgetsWhereItWas`, `AListSplitsARecord`, `RootMayRunAnything`, `AMaskPromisesMore`.
+*Tests:* `stat` in its five forms agrees with itself, for each file of the `yardstick` image. `a_list_with_each_size_of_buffer` finds each name once. *Planted:* `AHardLinkHasItsOwnNumber`, `ALinkIsItsTarget`, `AListForgetsWhereItWas`, `AListSplitsARecord`, `RootMayRunAnything`, `AMaskPromisesMore`, `StatxOfADescriptorIsAnothers` *(noticed by `whatfiles`)*, `ALinkIsAFileInItsFolder` *(`whatfiles-lists`)*, `AZeroBehindALinksTarget` *(`whatfiles-others`)*, `FaccessatHasFlags` *(`readonly-access`)*.
 
 *Leaves out:* `statfs` and extended attributes (slice 6); times that change when somebody reads.
 
